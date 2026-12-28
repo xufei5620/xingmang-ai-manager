@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { APP_CENTER_DISPLAY_NAMES } from '../../../core/app-center-contract'
 import type { MailAppState, MailEvent, MailReport } from '../../../core/mail-contract'
-import { mailBodies, mailState, miaTranslation, todayReport } from '../../fixtures/mail'
+import { mailBodies, mailState, miaTranslation, sampleDraft, todayReport } from '../../fixtures/mail'
 import { describeDisclosure } from '../../pages/mail/mail-view'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
@@ -22,8 +22,16 @@ function fail(code: string, customerMessage: string) {
 const reportId = mailState.reports[0]!.reportId
 const report: MailReport = { ...todayReport, reportId }
 const ref = { reportId, mailId: 'chen' }
+const remaining = { ...mailState, mailboxes: mailState.mailboxes.filter(({ mailboxId }) => mailboxId !== 'box-qq') }
+const cleaned = { ...report, items: report.items.filter(({ mailboxId }) => mailboxId !== 'box-qq') }
 
-type Handler = (input: { reportId: string; mailId: string; expectedRevision: number; dailyTime?: string; filtered?: object }) => Promise<unknown>
+function delayed() {
+  let finish: (value: unknown) => void = () => undefined
+  const reply = new Promise((resolve) => { finish = resolve })
+  return { read: () => reply, finish }
+}
+
+type Handler = (input: { reportId: string; mailId: string; mailboxId: string; expectedRevision: number; dailyTime?: string; filtered?: object }) => Promise<unknown>
 
 function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } = {}, state: MailAppState = mailState) {
   let listener: ((event: MailEvent) => void) | null = null
@@ -31,7 +39,7 @@ function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } =
     getState: async () => ok(state), getReport: async ({ reportId: id }) => ok({ ...report, reportId: id }), readMail: async ({ mailId }) => ok(mailBodies[mailId]!),
     updateSettings: async ({ expectedRevision, dailyTime, filtered }) => ok({ ...mailState.settings, revision: expectedRevision + 1, ...(dailyTime ? { dailyTime } : {}), filtered: { ...mailState.settings.filtered, ...filtered } }),
     setSenderBlocked: async () => ok(mailState.frequentSenders), runNow: async () => ok({ ...report, reportId: 'fresh', status: 'running', items: [] }), acceptAndStart: async () => ok(report), rerun: async () => ok(report),
-    changeMail: async () => ok(report), connectMailbox: async () => ok(mailState.mailboxes[0]), disconnectMailbox: async () => ok({ ...mailState, reports: [] }),
+    changeMail: async () => ok(report), connectMailbox: async () => ok(mailState.mailboxes[0]), disconnectMailbox: async ({ mailboxId }) => ok({ ...state, mailboxes: state.mailboxes.filter((box) => box.mailboxId !== mailboxId), reports: [] }),
     draftReply: async () => fail('RESULT_UNKNOWN', '未收到结果'), translateMail: async () => ok(miaTranslation), openWebmail: async () => ok(null),
     ...change,
   } satisfies Partial<Record<keyof MailApi, Handler>>
@@ -228,6 +236,157 @@ describe('mail controller', () => {
     for (const mailId of ['chen', staying, 'gone']) fixture.memory.replyWork.change(mailId, (work) => ({ ...work, instruction: '写到一半' }))
     await fixture.controller.actions.disconnect(leaving)
     expect(['chen', staying, 'gone'].map((mailId) => fixture.memory.replyWork.get(mailId).instruction)).toEqual(['', '写到一半', ''])
+  })
+
+  it('drops a disconnected mailbox before reporting a cleanup failure, even if reloading the mixed report fails', async () => {
+    const cleanupNotice = '邮箱已断开，部分本机记录未能清理'
+    const fixture = createFixture({
+      getState: vi.fn().mockResolvedValueOnce(ok(mailState)).mockResolvedValue(ok(remaining)),
+      getReport: vi.fn().mockResolvedValueOnce(ok(report)).mockResolvedValueOnce(fail('SERVER_ERROR', '未能读取')).mockResolvedValue(ok(cleaned)),
+      disconnectMailbox: async () => fail('SERVER_ERROR', cleanupNotice),
+    })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe('chen')
+    for (const id of ['chen', 'mia']) fixture.memory.replyWork.change(id, (work) => ({ ...work, instruction: '写到一半' }))
+    const disconnect = fixture.controller.actions.disconnect('box-qq')
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...remaining, cleanupNotice } })
+    expect(fixture.controller.getSnapshot()).toMatchObject({ report: null, body: null, view: { mailId: null } })
+    expect(await disconnect).toEqual({ error: cleanupNotice })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ report: null, reportFailure: '未能读取', body: null, state: { cleanupNotice } })
+    expect(['chen', 'mia'].map((id) => fixture.memory.replyWork.get(id).instruction)).toEqual(['', '写到一半'])
+    fixture.controller.actions.reloadReport()
+    fixture.controller.reloadState()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().state?.cleanupNotice).toBeUndefined()
+    expect(fixture.controller.getSnapshot().report).toEqual(cleaned)
+  })
+
+  it('starts a fresh read without waiting for a disconnected report and ignores its late reply', async () => {
+    const prior = delayed()
+    const fixture = createFixture({ getReport: vi.fn().mockImplementationOnce(prior.read).mockResolvedValue(ok(cleaned)), disconnectMailbox: async () => ok(remaining) })
+    await fixture.settle()
+    await fixture.controller.actions.disconnect('box-qq')
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().report).toEqual(cleaned)
+    prior.finish(ok(report))
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().report).toEqual(cleaned)
+  })
+
+  it('rejects a stale mixed report even when it comes back from a fresh read', async () => {
+    const fixture = createFixture({
+      getReport: vi.fn().mockResolvedValueOnce(ok(report)).mockResolvedValueOnce(ok(report)).mockResolvedValue(ok(cleaned)),
+      disconnectMailbox: async () => ok(remaining),
+    })
+    await fixture.settle()
+    await fixture.controller.actions.disconnect('box-qq')
+    await fixture.settle()
+    const snapshot = fixture.controller.getSnapshot()
+    expect(snapshot.report).toBeNull()
+    expect(snapshot.reportFailure).toBeTruthy()
+    expect(fixture.inputsOf('getReport')).toHaveLength(2)
+    fixture.controller.actions.reloadReport()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().report).toEqual(cleaned)
+  })
+
+  it('ignores late state, body and mutation results after disconnecting without a state event', async () => {
+    const initial = delayed()
+    const body = delayed()
+    const changed = delayed()
+    const fixture = createFixture({
+      getState: vi.fn().mockResolvedValueOnce(ok(mailState)).mockImplementation(initial.read),
+      getReport: vi.fn().mockResolvedValueOnce(ok(report)).mockResolvedValue(ok(cleaned)),
+      readMail: body.read, changeMail: changed.read, disconnectMailbox: async () => ok(remaining),
+    })
+    await fixture.settle()
+    fixture.controller.reloadState()
+    fixture.controller.show({ screen: 'report', ...ref })
+    fixture.controller.actions.setDone(ref, true)
+    await fixture.controller.actions.disconnect('box-qq')
+    await fixture.settle()
+    initial.finish(ok(mailState))
+    body.finish(ok(mailBodies.chen))
+    changed.finish(ok(report))
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot()).toMatchObject({ state: remaining, report: cleaned, body: null, view: { mailId: null } })
+    expect(fixture.inputsOf('readMail')).toEqual([ref])
+  })
+
+  it('does not return a draft or translation from a mailbox disconnected while waiting', async () => {
+    const draft = delayed()
+    const translation = delayed()
+    const fixture = createFixture({ draftReply: draft.read, translateMail: translation.read, disconnectMailbox: async () => ok(remaining), getReport: vi.fn().mockResolvedValueOnce(ok(report)).mockResolvedValue(ok(cleaned)) })
+    await fixture.settle()
+    const source = { instruction: '好的' }
+    const writing = fixture.controller.actions.draftReply(ref, source)
+    const translating = fixture.controller.actions.translate(ref)
+    await fixture.settle()
+    await fixture.controller.actions.disconnect('box-qq')
+    // 同一邮箱重连后仍会读到同一编号，旧请求依然不能写回。
+    fixture.hear({ type: 'state', sessionRevision: 1, state: mailState })
+    fixture.hear({ type: 'report', sessionRevision: 1, report })
+    draft.finish(ok(sampleDraft(ref.mailId, source)))
+    translation.finish(ok(miaTranslation))
+    expect((await writing).data).toBeUndefined()
+    expect((await translating).data).toBeUndefined()
+  })
+
+  it('clears only the disconnected drafts when confirmation arrives after leaving the page', async () => {
+    const answer = delayed()
+    const fixture = createFixture({ disconnectMailbox: answer.read })
+    await fixture.settle()
+    for (const id of ['chen', 'mia']) fixture.memory.replyWork.change(id, (work) => ({ ...work, instruction: '写到一半' }))
+    const disconnect = fixture.controller.actions.disconnect('box-qq')
+    fixture.stop()
+    expect([...fixture.memory.draftOwners.keys()].sort()).toEqual(['chen', 'mia'])
+    answer.finish(ok(remaining))
+    await disconnect
+    expect(['chen', 'mia'].map((id) => fixture.memory.replyWork.get(id).instruction)).toEqual(['', '写到一半'])
+  })
+
+  it('does not apply a late disconnect acknowledgement to the next connection of the same mailbox', async () => {
+    const answer = delayed()
+    const fixture = createFixture({ disconnectMailbox: answer.read })
+    await fixture.settle()
+    const disconnect = fixture.controller.actions.disconnect('box-qq')
+    fixture.hear({ type: 'state', sessionRevision: 1, state: remaining })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: mailState })
+    fixture.hear({ type: 'report', sessionRevision: 1, report })
+    fixture.memory.replyWork.change('chen', (work) => ({ ...work, instruction: '重连后写的' }))
+    answer.finish(ok(remaining))
+    await disconnect
+    expect(fixture.memory.replyWork.get('chen').instruction).toBe('重连后写的')
+    expect(fixture.controller.getSnapshot().state?.mailboxes).toEqual(mailState.mailboxes)
+  })
+
+  it('keeps a connected mailbox intact if the disconnect was not committed', async () => {
+    const fixture = createFixture({ disconnectMailbox: async () => fail('SERVER_ERROR', '保存失败') })
+    await fixture.settle()
+    fixture.memory.replyWork.change('chen', (work) => ({ ...work, instruction: '保留' }))
+    expect(await fixture.controller.actions.disconnect('box-qq')).toEqual({ error: '保存失败' })
+    expect(fixture.controller.getSnapshot().report).toEqual(report)
+    expect(fixture.memory.replyWork.get('chen').instruction).toBe('保留')
+  })
+
+  it('hides unconfirmed mail when both the disconnect reply and the next state are lost', async () => {
+    const fixture = createFixture({
+      disconnectMailbox: async () => { throw new Error('lost') },
+      getState: vi.fn().mockResolvedValueOnce(ok(mailState)).mockRejectedValueOnce(new Error('lost')).mockResolvedValue(ok(remaining)),
+      getReport: vi.fn().mockResolvedValueOnce(ok(report)).mockResolvedValue(ok(cleaned)),
+    })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    await fixture.controller.actions.disconnect('box-qq')
+    expect(fixture.controller.getSnapshot()).toMatchObject({ state: null, report: null, body: null, stateFailure: '未能读取，请重试' })
+    fixture.controller.reloadState()
+    await fixture.settle()
+    fixture.hear({ type: 'report', sessionRevision: 1, report })
+    expect(fixture.controller.getSnapshot()).toMatchObject({ state: remaining, report: cleaned, body: null })
   })
 
   it('asks for another model only with the confirmation the page collected', async () => {

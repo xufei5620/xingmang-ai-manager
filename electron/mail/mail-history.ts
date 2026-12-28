@@ -4,6 +4,8 @@ import { MAX_DRAFTS, type StoredHandover, type StoredMail, type StoredMailEdit, 
 import { finishReport, wasHandedOver } from './mail-run'
 
 export const REPORT_DAYS = 7
+/** 和定时器换算本地时间的窗口一致，给换时区留出余量。 */
+export const CLOCK_MARGIN_MS = 26 * 3_600_000
 const MAX_HANDOVERS = 5_000
 export const emptyMailHistory: StoredMailHistory = { version: 1, handovers: [], edits: [] }
 
@@ -11,9 +13,9 @@ function fingerprint(mail: StoredMail): string {
   return createHash('sha256').update(JSON.stringify([mail.senderAddress, mail.subject, mail.text, mail.truncated])).digest('hex')
 }
 
-function toEdit(mail: StoredMail, day: number): StoredMailEdit {
+function toEdit(mail: StoredMail, day: number, connectionId?: string): StoredMailEdit {
   const { mailId, mailboxId, done, bucketOverride, important, drafts, translation, pendingRequests } = mail
-  return { mailId, mailboxId, day, fingerprint: fingerprint(mail), done, bucketOverride, important, drafts, translation, pendingRequests }
+  return { mailId, mailboxId, connectionId, day, fingerprint: fingerprint(mail), done, bucketOverride, important, drafts, translation, pendingRequests }
 }
 
 /** 回答已写进汇报、独立记录只存到发出那一步时，只补上对应的结果，不拿旧标记覆盖新操作。 */
@@ -51,7 +53,7 @@ export function mergeRecoveredHistory(original: StoredMailHistory, recovered: St
 }
 
 /** 也处理回退旧版期间新分析的信。只补缺口，不因为换了一份汇报就重算保留期。 */
-export function importHistory(history: StoredMailHistory, newestFirst: readonly StoredReport[], today: number): StoredMailHistory {
+export function importHistory(history: StoredMailHistory, newestFirst: readonly StoredReport[], today: number, connections: ReadonlyMap<string, string | undefined>): StoredMailHistory {
   const sent = new Set(history.handovers.filter(({ status }) => status !== 'not-charged').map(({ mailId }) => mailId))
   const missing = new Map<string, StoredHandover>()
   const edits = new Map(history.edits.map((entry) => [entry.mailId, entry]))
@@ -66,7 +68,7 @@ export function importHistory(history: StoredMailHistory, newestFirst: readonly 
       if (!('state' in mail)) continue
       const edit = edits.get(mailId)
       if (!edit && !(mail.done || mail.bucketOverride || mail.important || mail.drafts.length || mail.translation || mail.pendingRequests.length)) continue
-      const next = edit ? completePending(edit, mail) : toEdit(mail, day)
+      const next = edit ? completePending(edit, mail) : toEdit(mail, day, connections.get(mailboxId))
       if (next !== edit) {
         edits.set(mailId, next)
         changed = true
@@ -97,8 +99,8 @@ export function disconnectHistory(history: StoredMailHistory, gone: ReadonlySet<
   return { ...history, handovers, edits }
 }
 
-export function rememberEdit(history: StoredMailHistory, mail: StoredMail, today: number): StoredMailHistory {
-  return { ...history, edits: [...history.edits.filter(({ mailId }) => mailId !== mail.mailId), toEdit(mail, today)] }
+export function rememberEdit(history: StoredMailHistory, mail: StoredMail, today: number, connectionId?: string): StoredMailHistory {
+  return { ...history, edits: [...history.edits.filter(({ mailId }) => mailId !== mail.mailId), toEdit(mail, today, connectionId)] }
 }
 
 export function applyEdit(mail: StoredMail, edit: StoredMailEdit | undefined): StoredMail {
@@ -110,9 +112,13 @@ export function applyEdit(mail: StoredMail, edit: StoredMailEdit | undefined): S
 }
 
 /** 内容和过滤结果仍来自本轮收信。交接记录只会阻止自动发送，不会让被挡下的邮件进入候选。 */
-export function restoreHistory(report: StoredReport, history: StoredMailHistory, manual = false): StoredReport {
-  const sent = new Set(history.handovers.filter(({ status }) => status === 'sent' || (!manual && status === 'disconnected')).map(({ mailId }) => mailId))
-  const uncertainUntil = !manual && history.recoveredAt ? Date.parse(history.recoveredAt) : Number.NEGATIVE_INFINITY
+export function restoreHistory(report: StoredReport, history: StoredMailHistory, mode: 'automatic' | 'manual' | 'warned' = 'automatic'): StoredReport {
+  const sent = new Set(history.handovers.filter(({ status }) => status === 'sent' || (mode === 'automatic' && status === 'disconnected')).map(({ mailId }) => mailId))
+  // 只有暂停当天的手动入口说明了重复扣费风险。跨日后即使点了更新，也要另点「重新分析」。
+  const previous = history.collectedBeforeRecovery ? Date.parse(history.collectedBeforeRecovery) : Number.NEGATIVE_INFINITY
+  const uncertainUntil = history.recoveredAt && mode !== 'warned'
+    ? Math.max(Date.parse(history.recoveredAt), previous <= Date.parse(report.createdAt) + CLOCK_MARGIN_MS ? previous : Number.NEGATIVE_INFINITY)
+    : Number.NEGATIVE_INFINITY
   const edits = new Map(history.edits.map((entry) => [entry.mailId, entry]))
   const mails = report.mails.map((item): StoredMail => {
     const mail = applyEdit(item, edits.get(item.mailId))

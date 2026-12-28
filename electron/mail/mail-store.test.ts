@@ -154,6 +154,64 @@ describe('mail store', () => {
     expect(await readFile(file, 'utf8')).toBe(original)
   })
 
+  it.each([true, false])('holds uncertain mail for explicit reanalysis after midnight, restart: %s', async (restart) => {
+    const now = new Date(2026, 11, 26, 22, 15)
+    const createStore = () => open()
+    const mailboxes = profile.mailboxes.map((mailbox) => ({ ...mailbox, credential, receivedUntil: new Date(2026, 11, 26, 22).toISOString() }))
+    await open().saveProfile({ ...profile, mailboxes, before: undefined, after: '2026-12-26 22:00' })
+    const file = path.join(path.dirname((await listFiles())[0]!), 'history.dat')
+    await writeFile(file, 'broken')
+    let bench = await createMailBench({ now, createStore })
+    expect(unwrap(await bench.service.getState()).historyNotice).toContain('重复扣费')
+    bench.clock = new Date(2026, 11, 27, 0, 1)
+    if (restart) {
+      await bench.service.dispose()
+      bench = await createMailBench({ now: bench.clock, createStore })
+    }
+    bench.servers.qq.options.mails = [mailFrom(1, new Date(2026, 11, 26, 21, 59)), mailFrom(2, new Date(2026, 11, 26, 23))]
+    const ready = nextFinishedReport(bench)
+    unwrap(await bench.service.runNow({ clientRequestId: nextRequestId() }))
+    await ready
+    const latest = await bench.latest()
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 2']])
+    expect(latest).toMatchObject({ status: 'result-unknown', rerun: { mayHaveCharged: true } })
+    const confirmed = nextFinishedReport(bench)
+    unwrap(await bench.service.rerun({ reportId: latest.reportId, aiFamily: latest.aiFamily!, clientRequestId: nextRequestId() }))
+    await confirmed
+    expect(bench.model.calls[1]?.mails.map(({ subject }) => subject)).toEqual(['茶杯 1'])
+    await bench.service.dispose()
+    expect(await readFile(file, 'utf8')).toBe('broken')
+  })
+
+  it.each([true, false])('keeps the last known collection time when rebuilding on a slow clock, restart: %s', async (restart) => {
+    const now = new Date(2026, 11, 26, 21, 45)
+    const createStore = () => open()
+    const mailboxes = profile.mailboxes.map((mailbox) => ({ ...mailbox, credential, receivedUntil: new Date(2026, 11, 26, 22).toISOString() }))
+    await open().saveProfile({ ...profile, mailboxes, before: undefined, after: '2026-12-26 08:00' })
+    const file = path.join(path.dirname((await listFiles())[0]!), 'history.dat')
+    const original = fakeStorage().encryptString(JSON.stringify({ version: 2, ...owner })).toString('base64')
+    await writeFile(file, original)
+    let bench = await createMailBench({ now, createStore })
+    expect(unwrap(await bench.service.getState()).historyNotice).toContain('新版')
+    bench.clock = new Date(2026, 11, 26, 22, 1)
+    bench.service.wake()
+    if (restart) {
+      await bench.service.dispose()
+      bench = await createMailBench({ now: bench.clock, createStore })
+      unwrap(await bench.service.getState())
+    }
+    bench.servers.qq.options.mails = [mailFrom(1, new Date(2026, 11, 26, 21, 59)), mailFrom(2, new Date(2026, 11, 27, 7, 59))]
+    const scheduled = nextFinishedReport(bench)
+    bench.clock = new Date(2026, 11, 27, 8)
+    bench.service.wake()
+    await bench.advance(60_000)
+    await scheduled
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 2']])
+    expect(await bench.latest()).toMatchObject({ receivedCount: 2, rerun: { mayHaveCharged: true } })
+    await bench.service.dispose()
+    expect(await readFile(file, 'utf8')).toBe(original)
+  })
+
   it('gives back exactly what was saved', async () => {
     const store = open()
     expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })
@@ -186,6 +244,41 @@ describe('mail store', () => {
     expect(loaded.history?.handovers).toEqual([original, recent])
     expect(loaded.recoveredHistory).toBeUndefined()
     expect(await listFiles()).toHaveLength(2)
+  })
+
+  it('does not bring back marks or drafts from an original restored after disconnect and reconnect', async () => {
+    const now = new Date(2026, 11, 26, 9)
+    const createStore = () => open()
+    const bench = await createMailBench({ now, createStore })
+    const mailboxId = await bench.connect()
+    bench.servers.qq.options.mails = [mailFrom(1, new Date(now.getTime() - 10_000))]
+    const ready = nextFinishedReport(bench)
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' }))
+    await ready
+    const { reportId, items: [item] } = await bench.latest()
+    const ref = { reportId, mailId: item!.mailId }
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } }))
+    unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '以前的草稿' } }))
+    await bench.service.dispose()
+    const file = (await listFiles()).find((name) => name.endsWith('history.dat'))!
+    const before = await readFile(file)
+    await writeFile(file, 'broken')
+    const next = await createMailBench({ now, createStore, servers: bench.servers })
+    unwrap(await next.service.disconnectMailbox({ mailboxId }))
+    await next.connect()
+    const collected = nextFinishedReport(next)
+    unwrap(await next.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' }))
+    await collected
+    expect((await next.latest()).items).toMatchObject([{ mailId: ref.mailId, done: false }])
+    await next.service.dispose()
+    expect(await readFile(file, 'utf8')).toBe('broken')
+    await writeFile(file, before)
+    const restored = await createMailBench({ now, createStore, servers: bench.servers })
+    expect((await restored.latest()).items).toMatchObject([{ mailId: ref.mailId, done: false }])
+    await restored.service.dispose()
+    const history = (await open().load()).history!
+    expect(history.handovers).toMatchObject([{ mailId: ref.mailId, status: 'sent' }])
+    expect(JSON.stringify(history.edits)).not.toContain('以前的草稿')
   })
 
   it('never overwrites either unreadable copy after a second loss of local storage access', async () => {

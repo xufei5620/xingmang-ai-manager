@@ -258,6 +258,12 @@ describe('buildDraftParts', () => {
       expect(show(draft, [source])).toBe('周三下午三点。'.repeat(count) + '周二[日期]。')
       expect(performance.now() - started).toBeLessThan(1_000)
     }), { numRuns: 6 })
+
+    // 128 场同一时刻的约会，前 127 场共核对 32,512 次，最后一场会超过 32,768 次。
+    // 信和草稿各写两遍，已核对的仍保留，没核对完的两处都要留空。
+    const checked = Array.from({ length: 127 }, (_, i) => `${1 + Math.floor(i / 28)}月${1 + i % 28}日下午三点。`).join('')
+    const schedule = checked + '12月31日下午三点。'
+    expect(show(schedule.repeat(2), [schedule.repeat(2)])).toBe((checked + '12月31日[日期]。').repeat(2))
   })
 
   it('leaves a time open when too many distinct days would have to be paired with it', () => {

@@ -13,6 +13,8 @@ export const MAX_RETRY_IDS = 5_000
 
 export interface StoredMailbox {
   readonly mailboxId: string
+  /** 邮箱编号用于认出同一封信。另记这次连接，避免断开前的文件在重连后又显示出来。 */
+  readonly connectionId?: string
   readonly providerId: MailProviderId
   readonly address: string
   /** 只跟着整份加密文件走，不进日志，也没有任何方法把它返回去（I3）。 */
@@ -140,6 +142,7 @@ export interface StoredHandover {
 
 /** 不复制原信。只有同一份内容才能沿用以前的回信、翻译和未决请求。 */
 export interface StoredMailEdit extends Pick<StoredMail, 'mailId' | 'mailboxId' | 'done' | 'bucketOverride' | 'important' | 'drafts' | 'translation' | 'pendingRequests'> {
+  readonly connectionId?: string
   readonly day: number
   readonly fingerprint: string
 }
@@ -148,12 +151,16 @@ export interface StoredMailHistory {
   readonly version: 1
   /** 独立记录读不懂后开始重建的时刻。当天跳过自动整理，之前的信以后也不能自动重发。 */
   readonly recoveredAt?: string
+  /** 重建以前最后一次收信。只记一次，不能被重建之后的新汇报推向未来。 */
+  readonly collectedBeforeRecovery?: string
   readonly handovers: readonly StoredHandover[]
   readonly edits: readonly StoredMailEdit[]
 }
 
 export interface StoredReport {
   readonly reportId: string
+  /** 开始收信时的连接。旧版邮箱没有连接编号，按原来的邮箱编号核对。 */
+  readonly connectionIds?: readonly string[]
   readonly date: string
   readonly createdAt: string
   /** 客户点「重新分析」的时间，点一次换一次。 */
@@ -174,6 +181,7 @@ export interface StoredReport {
 /** 跟汇报分开存：汇报七天就清，提醒要活到期限前一天。 */
 export interface StoredReminder {
   readonly mailId: string
+  readonly connectionId?: string
   readonly mailboxId: string
   readonly dueDate: string
   readonly summary: string
@@ -236,6 +244,10 @@ function identifier(value: unknown): string {
   return isMailRecordId(value) ? value : fail()
 }
 
+function readConnection(value: unknown): { connectionId?: string } {
+  return value === undefined ? {} : { connectionId: identifier(value) }
+}
+
 function moment(value: unknown): string {
   const written = text(value, 40)
   return Number.isNaN(Date.parse(written)) ? fail() : written
@@ -264,9 +276,10 @@ function parse<T>(read: () => T): T | null {
 }
 
 function readMailbox(value: unknown): StoredMailbox {
-  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
+  const { mailboxId, connectionId, providerId, address, credential, health, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
   return {
     mailboxId: identifier(mailboxId),
+    ...readConnection(connectionId),
     providerId: isMailProviderId(providerId) ? providerId : fail(),
     address: normalizeMailAddress(text(address, 254)) ?? fail(),
     credential: text(credential, 64),
@@ -386,11 +399,15 @@ export function parseMailHistory(value: unknown): StoredMailHistory | null {
       const entry = record(item)
       return {
         mailId: identifier(entry.mailId), mailboxId: identifier(entry.mailboxId), day: count(entry.day),
-        fingerprint: identifier(entry.fingerprint), ...readEdits(entry),
+        fingerprint: identifier(entry.fingerprint), ...readConnection(entry.connectionId), ...readEdits(entry),
       }
     })
     if (new Set(handovers.map(({ mailId }) => mailId)).size !== handovers.length || new Set(edits.map(({ mailId }) => mailId)).size !== edits.length) fail()
-    return { version: 1, handovers, edits, ...(history.recoveredAt === undefined ? {} : { recoveredAt: moment(history.recoveredAt) }) }
+    return {
+      version: 1, handovers, edits,
+      ...(history.recoveredAt === undefined ? {} : { recoveredAt: moment(history.recoveredAt) }),
+      ...(history.collectedBeforeRecovery === undefined ? {} : { collectedBeforeRecovery: moment(history.collectedBeforeRecovery) }),
+    }
   })
 }
 
@@ -467,6 +484,7 @@ export function parseMailReport(value: unknown): StoredReport | null {
     if (rechecks.size > 25_000) fail()
     return {
       reportId: identifier(report.reportId),
+      ...(report.connectionIds === undefined ? {} : { connectionIds: list(report.connectionIds, MAIL_LIMITS.maxMailboxes, identifier) }),
       date: day(report.date),
       createdAt: moment(report.createdAt),
       ...(report.rerunAt === undefined ? {} : { rerunAt: moment(report.rerunAt) }),
@@ -486,6 +504,6 @@ export function parseMailReport(value: unknown): StoredReport | null {
 export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
   return parse(() => list(record(value).reminders, 1_000, (item) => {
     const reminder = record(item)
-    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
+    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
   }))
 }

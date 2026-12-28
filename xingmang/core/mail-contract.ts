@@ -285,6 +285,8 @@ export interface MailAppState {
   readonly nextRunAt: string | null
   /** 交接记录暂时无法核对时，说明手动整理的扣费风险。 */
   readonly historyNotice?: string
+  /** 邮箱已断开，仍有本机文件需要清理。重新读取时重试，不妨碍使用其他邮箱。 */
+  readonly cleanupNotice?: string
   /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
   /** 存着的邮箱和过滤设置读不出来了，每日汇报停着：要重新连接、重新设过滤。以前的汇报没有删。 */

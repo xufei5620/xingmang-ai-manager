@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { recordHandover, trimHistory } from './mail-history'
 import type { StoredMailHistory } from './mail-records'
 import { storedMail } from './mail-records.test-support'
-import { answerNormally, createFakeDisk, createMailBench, mailFrom, nextRequestId, unwrap, type MailBench } from './mail-service.test-support'
+import { answerNormally, createFakeDisk, createMailBench, leaseA, leaseB, mailFrom, nextRequestId, unwrap, type MailBench } from './mail-service.test-support'
 import { MailStoreError } from './mail-store'
 
 const HOUR = 3_600_000
@@ -160,6 +160,60 @@ describe('mail history across an interrupted rule recheck', () => {
     expect([...bench.disk.files].find(([name]) => name.endsWith('/history'))?.[1]).toContain('"done":true')
   })
 
+  it.each(['correct first', 'restart first', 'switch accounts first'])('keeps edits across a future report: %s', async (order) => {
+    const bench = await eveningInbox()
+    const { reportId, items: [mail] } = await bench.accept()
+    const ref = { reportId, mailId: mail!.mailId }
+    const request = { ...ref, source: { instruction: '可以安排' } }
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } }))
+    const draft = unwrap(await bench.service.draftReply(request))
+    const right = bench.clock
+    bench.clock = new Date(2030, 0, 1, 9)
+    bench.service.wake()
+    await bench.advance(60_000)
+    expect(unwrap(await bench.service.getState()).reports).toHaveLength(2)
+    let next = bench
+    if (order === 'switch accounts first') {
+      await bench.service.switchAccount(leaseB)
+      expect(unwrap(await bench.service.getState()).reports).toEqual([])
+      await bench.service.switchAccount(leaseA)
+      await bench.settle()
+    } else {
+      await bench.service.dispose()
+      next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: order === 'correct first' ? right : bench.clock })
+    }
+    next.clock = right
+    next.service.wake()
+    await next.settle()
+    const priorCalls = next === bench ? 2 : 0
+    expect(unwrap(await next.service.getReport({ reportId })).items).toMatchObject([{ done: true }])
+    expect(unwrap(await next.service.draftReply(request))).toEqual(draft)
+    expect(next.model.calls).toHaveLength(priorCalls)
+    expect([...bench.disk.files].find(([name]) => name.endsWith('/history'))?.[1]).toContain('可以安排')
+    expect((await next.runNow()).items).toMatchObject([{ done: true }])
+    expect(next.model.calls).toHaveLength(priorCalls)
+  })
+
+  it('rechecks a large jump for five minutes after reopening and then expires old reports', async () => {
+    const bench = await eveningInbox()
+    const { reportId } = await bench.accept()
+    await bench.service.dispose()
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(100)
+    try {
+      const next = await createMailBench({ disk: bench.disk, now: new Date(2030, 0, 1, 9) })
+      timer.mockReturnValue(100 + 299_999)
+      next.service.wake()
+      await next.settle()
+      expect((await next.service.getReport({ reportId })).ok).toBe(true)
+      timer.mockReturnValue(100 + 300_000)
+      next.service.wake()
+      await next.settle()
+      expect(await next.service.getReport({ reportId })).toMatchObject({ ok: false, error: { code: 'REPORT_NOT_FOUND' } })
+    } finally {
+      timer.mockRestore()
+    }
+  })
+
   it('remembers a batch actually submitted in the wrong year when the clock catches up', async () => {
     const bench = await eveningInbox()
     const right = bench.clock
@@ -172,6 +226,31 @@ describe('mail history across an interrupted rule recheck', () => {
     bench.service.wake()
     await bench.advance(60_000)
     expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it.each([true, false])('resumes new mail after correcting a future recovery date, empty collection before correction: %s', async (collectFirst) => {
+    const bench = await eveningInbox()
+    await bench.accept()
+    await bench.service.dispose()
+    const { files } = bench.disk
+    const history = [...files.keys()].find((name) => name.endsWith('/history'))!
+    const future = new Date(2030, 0, 1, 9)
+    files.set(history, JSON.stringify({ version: 1, handovers: [], edits: [], recoveredAt: future.toISOString() }))
+    for (const name of files.keys()) if (name.includes('/reports/')) files.delete(name)
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: future })
+    expect(unwrap(await next.service.getState()).historyNotice).toContain('今天暂停')
+    if (collectFirst) expect((await next.runNow()).receivedCount).toBe(0)
+    next.clock = bench.clock
+    next.service.wake()
+    await next.settle()
+    expect(unwrap(await next.service.getState()).historyNotice).toContain('今天暂停')
+    await next.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, servers: bench.servers, now: new Date(2026, 11, 24, 7, 58) })
+    reopened.servers.qq.options.mails.push(mailFrom(2, new Date(2026, 11, 24, 7)))
+    await reopened.advance(3 * 60_000)
+    expect(unwrap(await reopened.service.getState()).historyNotice).toBeUndefined()
+    expect(reopened.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 2']])
+    expect((await reopened.latest()).items).toHaveLength(2)
   })
 
   it('does not submit years of future mail during a clock reset', async () => {
@@ -236,6 +315,58 @@ describe('mail history across an interrupted rule recheck', () => {
     const next = await createMailBench({ disk: bench.disk, now: bench.clock })
     expect(unwrap(await next.service.getState())).toMatchObject({ mailboxes: [], reports: [] })
     expect([...files.keys()].some((name) => name.includes('/reports/'))).toBe(false)
+  })
+
+  it('withdraws the visible state before attempting to remove the disconnected report', async () => {
+    const bench = await eveningInbox()
+    const { reportId, items: [mail] } = await bench.accept()
+    const { files } = bench.disk
+    const remove = files.delete.bind(files)
+    let visibleDuringCleanup: unknown
+    files.delete = (name) => {
+      if (name.endsWith('/' + reportId)) visibleDuringCleanup = bench.events.filter(({ type }) => type === 'state').at(-1)
+      return remove(name)
+    }
+    unwrap(await bench.service.disconnectMailbox({ mailboxId: mail!.mailboxId }))
+    expect(visibleDuringCleanup).toMatchObject({ state: { mailboxes: [], reports: [] } })
+  })
+
+  it.each([true, false])('opens and retries cleanup of a locked report after disconnecting the last mailbox: %s', async (last) => {
+    const bench = await eveningInbox()
+    if (!last) {
+      await bench.connect('netease')
+      bench.servers.netease.options.mails = [mailFrom(2, new Date(bench.clock.getTime() - HOUR), { subject: '留下的信' })]
+    }
+    const { reportId, items } = await bench.accept()
+    const { mailId, mailboxId } = items.find((mail) => mail.providerId === 'qq')!
+    const { files } = bench.disk
+    const remove = files.delete.bind(files)
+    const save = files.set.bind(files)
+    const check = (name: string) => {
+      if (name.endsWith('/' + reportId)) throw new MailStoreError('文件正在使用')
+    }
+    files.delete = (name) => { check(name); return remove(name) }
+    files.set = (name, data) => { check(name); return save(name, data) }
+    expect(await bench.service.disconnectMailbox({ mailboxId })).toMatchObject({ ok: false, error: { retryable: true } })
+    await bench.service.dispose()
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    const state = unwrap(await next.service.getState())
+    expect(state.cleanupNotice).toContain('清理')
+    expect(state.mailboxes).toHaveLength(last ? 0 : 1)
+    expect((await next.service.readMail({ reportId, mailId })).ok).toBe(false)
+    if (!last) {
+      expect((await next.latest()).items.map(({ subject }) => subject)).toEqual(['留下的信'])
+      unwrap(await next.service.updateSettings({ expectedRevision: state.settings.revision, dailyTime: '10:00' }))
+    }
+    await next.connect()
+    await next.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    expect((await reopened.service.readMail({ reportId, mailId })).ok).toBe(false)
+    files.delete = remove
+    files.set = save
+    expect(unwrap(await reopened.service.getState()).cleanupNotice).toBeUndefined()
+    expect([...files.values()].join('')).not.toContain('茶杯')
+    if (!last) expect((await reopened.latest()).items.map(({ subject }) => subject)).toEqual(['留下的信'])
   })
 
   it('requires a manual decision when the next run after reconnecting is automatic', async () => {

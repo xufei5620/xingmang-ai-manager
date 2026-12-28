@@ -19,6 +19,7 @@ interface MailAppProps {
   replyWork: ReplyWorkStore
   back: BackTarget
   onView(view: MailView): void
+  onRetryCleanup?(): void
   notify(message: ToastMessage): void
 }
 
@@ -38,12 +39,24 @@ function NoReport({ data, actions }: { data: MailData; actions: MailActions }) {
   return <div className="mail-empty"><p role="status">{state.historyNotice ?? `首份汇报将于 ${showTime(state.settings.dailyTime)} 生成`}</p><Button disabled={state.runningReportId !== null} onClick={actions.runNow}>立即更新</Button></div>
 }
 
-export function MailApp({ data, view: requested, actions, replyWork, back, onView, notify }: MailAppProps) {
+export function MailApp({ data, view: requested, actions, replyWork, back, onView, onRetryCleanup, notify }: MailAppProps) {
   const view = settleMailView(requested, data.state)
   // 从设置里添加的，要回到设置才能换一家，所以记在这里，不记在那一页里。
   const [misplacedAddress, setMisplacedAddress] = useState('')
+  // 断开最后一个邮箱会回到引导页，清理提示放在几屏共用的左栏。
+  const column = (
+    <>
+      {data.state.cleanupNotice && (
+        <div className="mail-notice">
+          <span role="status">{data.state.cleanupNotice}</span>
+          {onRetryCleanup && <div className="mail-notice-buttons"><Button small onClick={onRetryCleanup}>重试清理</Button></div>}
+        </div>
+      )}
+      <MailColumn state={data.state} view={view} now={data.now} onView={onView} />
+    </>
+  )
   return (
-    <AppLayout appId="mail" back={back} column={<MailColumn state={data.state} view={view} now={data.now} onView={onView} />}>
+    <AppLayout appId="mail" back={back} column={column}>
       {view.screen === 'setup' ? <MailSetup data={data} view={view} actions={actions} onView={onView} onLeave={back.onBack} notify={notify} misplacedAddress={misplacedAddress} onMisplacedAddress={setMisplacedAddress} />
         : view.screen === 'settings' ? <MailSettings data={data} actions={actions} onView={onView} notify={notify} />
           : data.report ? <MailReportPage key={data.report.reportId} data={data} report={data.report} mailId={view.mailId} actions={actions} replyWork={replyWork} onView={onView} notify={notify} />
