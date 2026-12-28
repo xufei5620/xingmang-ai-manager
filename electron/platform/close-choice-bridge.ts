@@ -1,8 +1,11 @@
 import type { WindowCloseChoice } from '../window-lifecycle'
+import type { UiCloseAskedEvent } from '../ui-bridge/core/close-window-contract'
+
+export type UiCloseChoiceRequest = Pick<UiCloseAskedEvent, 'runningTaskCount' | 'quitWarning'>
 
 export interface UiCloseChoiceAsker {
   /** 请新界面问客户怎么关窗口。回 null = 界面没答应，调用方改用系统自带的询问框。 */
-  ask(request: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null>
+  ask(request: UiCloseChoiceRequest): Promise<WindowCloseChoice | null>
   /** 收掉正开着的询问框，当成客户选了取消。没开着时什么都不做。 */
   dismiss(): void
 }
@@ -11,7 +14,7 @@ export interface UiCloseChoiceAsker {
 // 用经典界面时没人接上，一直是 null，照旧弹系统询问框。
 let current: UiCloseChoiceAsker | null = null
 
-export function askUiCloseChoice(request: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null> {
+export function askUiCloseChoice(request: UiCloseChoiceRequest): Promise<WindowCloseChoice | null> {
   // 界面这边出任何错都不能让窗口关不掉。
   return current ? current.ask(request).catch(() => null) : Promise.resolve(null)
 }

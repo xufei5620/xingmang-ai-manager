@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { describeSupportLoss, useSupportWarning } from '../pages/account/SupportDraftWarning'
 import { Avatar } from '../ui/Avatar'
 import { Button, MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
@@ -25,7 +26,8 @@ interface AccountMenuProps {
   onThemeChange(theme: ThemeChoice): void
   onOpen(target: AccountMenuTarget): void
   onSwitchAccount(): void
-  onSignOut(): void
+  hasRunningConversations?: boolean
+  onSignOut(warned?: PendingSupportDraft): void
 }
 
 const themeOptions: ReadonlyArray<SegmentedOption<ThemeChoice>> = [
@@ -61,10 +63,10 @@ export function AccountMenu(props: AccountMenuProps) {
     )
   }
 
-  // 客服提醒在菜单里先问完。等 Bot 保存后直接交给页面，避免菜单和编辑框先后问同一笔失败。
+  // 还有对话在回答时，把客服提醒交给同一个退出框。菜单里已经问过的内容不用再问。
   function signOut() {
     setAsking(false)
-    guard(props.onSignOut)
+    guard(() => props.onSignOut(asking ? pending : undefined))
   }
 
   if (asking && pending) {
@@ -113,7 +115,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending ? setAsking(true) : signOut()} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending && !props.hasRunningConversations ? setAsking(true) : signOut()} />
       </PopoverCard>
     </>
   )

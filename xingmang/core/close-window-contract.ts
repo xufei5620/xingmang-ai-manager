@@ -12,6 +12,8 @@ export interface UiCloseAskedEvent {
   readonly type: 'close-asked'
   readonly requestId: string
   readonly runningTaskCount: number
+  /** 选退出时才显示的扣费、安装中断提醒，由主进程按正在做的任务给出。 */
+  readonly quitWarning?: string
   /** 还没存上的画布，不算在上面那个数里。退出以后就没了，要先跟客户说。 */
   readonly unsavedBoardCount: number
   readonly supportDraft?: PendingSupportDraft

@@ -65,7 +65,7 @@ import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migrat
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
-import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, describeNotKept, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
+import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, describeNotKept, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
 import { createUpdateInstallPrompter } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
@@ -3304,7 +3304,7 @@ if (!hasSingleInstanceLock) {
       onAccountNotice: (notice) => { lastRendererNotice = noticeFingerprint(notice) },
       relaunchApp: () => requestRelaunch?.() ?? Promise.resolve(false),
       confirmUpdateInstall: () => confirmUpdateInstall?.() ?? Promise.resolve(true),
-      confirmWindowsRestart: () => confirmWindowsRestart?.() ?? Promise.resolve(true),
+      confirmWindowsRestart: () => confirmWindowsRestart?.() ?? Promise.resolve(false),
       ...(process.platform === 'darwin'
         ? {
             uninstallApp: (request: AppUninstallRequest, backupCliConfigs: () => Promise<void>) => (
@@ -3882,19 +3882,18 @@ if (!hasSingleInstanceLock) {
         log: (event, message) => runtimeLog.log('info', 'updater', event, message),
       })
     }
-    // Node.js 装完、Codex 桌面端打不开那两个重启框的「立即重启」：重启电脑同样会停下聊天、视频剪辑、画布在做的事，
-    // 问的是同一句（D10）。点「等待完成」这次就不发重启，框留着，做完再点。
+    // 1.0 的安装条和智能体卡片都没有前置重启框。没有能确认的窗口时不发整机重启。
     confirmWindowsRestart = async () => {
-      if (mainWindow.isDestroyed()) return true
+      if (mainWindow.isDestroyed()) return false
       return await confirmWindowsRestartWork({
         queueBusy: () => {
           const queue = systemService.inspectInstallationQueue()
           return queue.activeKeys.length > 0 || queue.pendingKeys.length > 0
         },
         unfinishedWork: unfinishedRestartWork,
-        confirmWork: async (prompt) => mainWindow.isDestroyed() || await confirmUnfinishedRestartWork(prompt),
+        confirmWork: async (prompt) => !mainWindow.isDestroyed() && await confirmUnfinishedRestartWork(prompt) && !mainWindow.isDestroyed(),
         log: (event, message) => runtimeLog.log('info', 'maintenance', event, message),
-      })
+      }, uiShell.activeUi === '1.0' ? 'button' : 'dialog')
     }
     // 新版本在后台下好以后先跳框问要不要现在装，没装的 Mac 等电脑闲着时自己装（update-install-prompt.ts，#1380）。
     const updateInstallPrompter = createUpdateInstallPrompter({
@@ -4004,18 +4003,23 @@ if (!hasSingleInstanceLock) {
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
-        if (trayReady) {
+        function closeStatus() {
           const work = uiServices?.activeWork() ?? []
           const running = work.reduce((total, { count }) => total + count, 0)
-          // 从智能体页装的它自己报过了，别把同一个安装算两次。
-          const installing = !work.some(({ label }) => label === toolInstallWorkLabel) && resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) ? 1 : 0
-          const choice = await askUiCloseChoice({ runningTaskCount: running + installing })
+          // 智能体页和检测修复页自己报过的安装，不再从队列里算一次。
+          const reported = work.some(({ label }) => label === toolInstallWorkLabel || label === '安装')
+          const installing = reported || resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) !== null
+          return { runningTaskCount: running + (installing && !reported ? 1 : 0), quitWarning: buildCloseWindowWarning(work, installing) }
+        }
+        if (trayReady) {
+          const choice = await askUiCloseChoice(closeStatus())
           if (choice) return choice
         }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))
+        const { quitWarning } = closeStatus()
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: closeTitle, message: '关闭窗口后如何处理？',
-          detail, buttons,
+          detail: quitWarning ? `${detail}\n${quitWarning}` : detail, buttons,
           defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
           // 默认不勾：不勾就和以前一样每次都问。选「返回」时勾了也不记。
           checkboxLabel: `记住我的选择，以后不再询问（可在${uiPageNames().closeBehavior}中修改）`,

@@ -516,6 +516,25 @@ export default function register({ check, open, visit }) {
 
   const askToClose = (page, requestId) => page.evaluate((id) => window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: id, runningTaskCount: 2 }), requestId)
 
+  check('the close dialog explains interrupted work only on quit and needs no second question', async (page) => {
+    await openHost(page)
+    const warning = '正在进行的任务可能已扣费。安装会中断，下次需要重新下载并安装。'
+    await page.evaluate((quitWarning) => window.fakeHost.emit('closeWindow', {
+      type: 'close-asked', requestId: 'work', runningTaskCount: 2, unsavedBoardCount: 1, quitWarning,
+    }), warning)
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.getByText(/有 1 个画布还没存上/).waitFor()
+    assert.equal(await dialog.getByText(warning).count(), 0)
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    assert.equal(await dialog.getByText(warning).isVisible(), true)
+    await dialog.getByRole('radio', { name: /继续进行/ }).click()
+    assert.equal(await dialog.getByText(warning).count(), 0)
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    await dialog.getByRole('button', { name: '确定' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [[{ requestId: 'work', choice: 'quit', remember: false }]])
+  })
+
   check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
     await openSettings(page)
     await askToClose(page, 'first')
@@ -544,6 +563,36 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'answerClose'), [])
+  })
+
+  check('the account menu confirms an active reply before signing out and allows cancellation', async (page) => {
+    await openHost(page, { answering: true })
+    await page.getByRole('button', { name: '历史对话' }).first().click()
+    await page.getByRole('button', { name: '周报，更多' }).waitFor()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const signOut = async () => {
+      await openAccountMenu(page)
+      await page.getByRole('menuitem', { name: '退出登录' }).click()
+      await dialog.or(page.locator('.login-form')).first().waitFor()
+    }
+    await signOut()
+    assert.deepEqual(await called(page, 'logout'), [])
+    assert.match(await dialog.innerText(), /1 个进行中的任务将停止.*可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'logout'), [])
+    await signOut()
+    await dialog.getByRole('button', { name: '退出登录' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('the account menu still signs out directly when the last reply has finished', async (page) => {
+    await openHost(page, { answered: true })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.locator('.login-form').waitFor()
+    assert.equal((await called(page, 'logout')).length, 1)
   })
 
   check('signing out closes the settings', async (page) => {
