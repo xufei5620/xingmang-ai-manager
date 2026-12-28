@@ -7,6 +7,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildReleaseGuardPayload,
+  buildServiceSwitchesPayload,
   createServiceStatusMonitor,
   inspectReleaseGuardSignature,
   isOlderReleaseGuard,
@@ -14,6 +15,7 @@ import {
   parseReleaseGuard,
   parseServiceStatus,
   parseServiceStatusDocument,
+  parseServiceSwitches,
   readServiceStatus,
   releaseGuardSignatureField,
   resolveFeaturesOffFor,
@@ -400,12 +402,94 @@ describe('release platforms (#1155 item 5)', () => {
   })
 })
 
+describe('signed service switches', () => {
+  const fields = {
+    switchesUpdatedAt: '2026-09-23T07:30:00.000Z',
+    featuresOff: [{ feature: 'canvas-runtime', platforms: ['windows'] }],
+    paymentMethodsOff: [{ method: 'alipay' }],
+    knownIssues: [{ page: 'chat', message: '请稍后再试。' }],
+  }
+  const guard = { badVersions: ['0.2.27'], updatedAt: '2026-09-23T07:00:00.000Z' }
+  const canonical = loadStatusSignatureScript().canonicalJson
+  function signSwitches(document: Record<string, unknown>, site = 'xm') {
+    const text = `xingmang-service-switches/v2\n${canonical({ ...document, site })}\n`
+    return { ...document, serviceSwitchesSignature: sign(null, Buffer.from(text, 'utf8'), testKey.privateKey).toString('base64') }
+  }
+  function parse(document: Record<string, unknown>, packageSite: 'xm' | 'api' = 'xm') {
+    return parseServiceStatus(JSON.stringify(document), now, { ...signedKeys, packageSite })
+  }
+
+  it('pins the cross-site wire format, including array order and the trailing newline', () => {
+    const data = { ...fields, featuresOff: [{ feature: 'canvas-runtime' as const }], knownIssues: [] }
+    const xm = 'xingmang-service-switches/v2\n{"featuresOff":[{"feature":"canvas-runtime"}],"knownIssues":[],"paymentMethodsOff":[{"method":"alipay"}],"site":"xm","switchesUpdatedAt":"2026-09-23T07:30:00.000Z"}\n'
+    expect(buildServiceSwitchesPayload(data, 'xm')).toBe(xm)
+    expect(buildServiceSwitchesPayload(data, 'api')).toBe(xm.replace('"xm"', '"api"'))
+  })
+
+  it('keeps the two signatures independent and pins switches to the package site', () => {
+    const both = signGuard({ ...guard, ...signSwitches(fields) })
+    expect(parse(both)).toMatchObject({ ...guard, ...fields })
+    expect(parse({ ...both, updatedAt: now.toISOString() })).toMatchObject({ ...fields, releaseGuardRejected: 'signature' })
+    for (const rejected of [
+      parse(both, 'api'),
+      parse({ ...both, featuresOff: [] }),
+      parse({ ...both, knownIssues: [] }),
+      parse({ ...both, paymentMethodsOff: [] }),
+      parse({ ...both, serviceSwitchesSignature: undefined }),
+      parse({ ...both, switchesUpdatedAt: now.toISOString() }),
+    ]) {
+      expect(rejected).toMatchObject(guard)
+      expect(rejected).not.toHaveProperty('switchesUpdatedAt')
+      expect(rejected).not.toHaveProperty('knownIssues')
+      expect(rejected).not.toHaveProperty('featuresOff')
+      expect(rejected).not.toHaveProperty('paymentMethodsOff')
+    }
+    expect(parse(signSwitches(fields, 'api'), 'api')).toMatchObject(fields)
+  })
+
+  it('rejects the whole snapshot instead of dropping one invalid item from a signed list', () => {
+    for (const patch of [
+      { switchesUpdatedAt: '2026-09-23T07:30:00Z' },
+      { switchesUpdatedAt: '2026-09-25T07:30:00.000Z' },
+      { switchesUpdatedAt: '2026-02-30T07:30:00.000Z' },
+      { paymentMethodsOff: undefined }, { knownIssues: null }, { featuresOff: 'none' },
+      { paymentMethodsOff: [{ method: 'ali pay' }] },
+      { knownIssues: [{ page: 'chat', message: 'https://example.test/' }] },
+      { knownIssues: [{ page: 'home', message: '通知', action: 'visit' }] },
+      { featuresOff: [...fields.featuresOff, { feature: 'unknown' }] },
+      { featuresOff: [{ feature: 'canvas-runtime', versions: ['bad'] }] },
+      { featuresOff: [{ feature: 'canvas-runtime', platform: 'linux' }] },
+      { featuresOff: Array.from({ length: 33 }, () => ({ feature: 'canvas-runtime' })) },
+    ]) {
+      const status = parse(signSwitches({ ...fields, ...patch }))
+      expect(status).not.toHaveProperty('switchesUpdatedAt')
+      expect(status).not.toHaveProperty('featuresOff')
+      expect(status).not.toHaveProperty('knownIssues')
+    }
+  })
+
+  it('never treats a different switch value as the signed original with random inputs', () => {
+    const valid = signGuard({ ...guard, ...signSwitches(fields) })
+    fc.assert(fc.property(
+      fc.constantFrom('featuresOff', 'paymentMethodsOff', 'knownIssues', 'switchesUpdatedAt'),
+      fc.jsonValue(),
+      (name, value) => {
+        fc.pre(canonical(value) !== canonical(valid[name]))
+        const status = parse({ ...valid, [name]: value })
+        expect(status).toMatchObject(guard)
+        expect(status).not.toHaveProperty('switchesUpdatedAt')
+        expect(status).not.toHaveProperty('featuresOff')
+      },
+    ))
+  })
+})
+
 describe('known issues and payment method switches', () => {
   const windows = resolveReleasePlatforms({ platform: 'win32', arch: 'x64' })
   const intelMac = resolveReleasePlatforms({ platform: 'darwin', arch: 'x64', macRunsArm64: false })
 
   it('reads known issues with their page, button and scope, dropping entries it cannot show', () => {
-    const status = parseServiceStatus(JSON.stringify({
+    const status = parseServiceSwitches({
       knownIssues: [
         { page: 'recharge', message: ' 支付宝暂时打不开，\u202e请先用微信付款。 ', action: 'support', versions: ['v0.2.23', '0.2.23'], platforms: ['Windows'] },
         { message: '每一页都出', action: 'open-browser' },
@@ -417,28 +501,28 @@ describe('known issues and payment method switches', () => {
         { page: 'home', message: '平台表写坏了', platforms: ['windows', 'bsd'] },
         'not an object',
       ],
-    }), now)
+    })
     expect(status.knownIssues).toEqual([
       { page: 'recharge', message: '支付宝暂时打不开， 请先用微信付款。', action: 'support', versions: ['0.2.23'], platforms: ['windows'] },
       { page: 'all', message: '每一页都出' },
     ])
-    expect(parseServiceStatus(JSON.stringify({ knownIssues: [{ page: 'home' }] }), now)).not.toHaveProperty('knownIssues')
-    expect(parseServiceStatus(JSON.stringify({ knownIssues: 'none' }), now)).not.toHaveProperty('knownIssues')
+    expect(parseServiceSwitches({ knownIssues: [{ page: 'home' }] })).not.toHaveProperty('knownIssues')
+    expect(parseServiceSwitches({ knownIssues: 'none' })).not.toHaveProperty('knownIssues')
   })
 
   it('caps how many known issues one file can put on screen', () => {
     const knownIssues = Array.from({ length: 12 }, (_, index) => ({ page: 'home', message: `第 ${index} 条` }))
-    expect(parseServiceStatus(JSON.stringify({ knownIssues }), now).knownIssues).toHaveLength(8)
+    expect(parseServiceSwitches({ knownIssues }).knownIssues).toHaveLength(8)
   })
 
   it('shows a known issue only on the versions and packages it names', () => {
-    const status = parseServiceStatus(JSON.stringify({
+    const status = parseServiceSwitches({
       knownIssues: [
         { page: 'recharge', message: '只给 0.2.23 的 Windows', versions: ['0.2.23'], platforms: ['windows'] },
         { page: 'home', message: '只给 Intel 版 Mac', platforms: ['mac-x64'], action: 'update' },
         { page: 'chat', message: '谁都给' },
       ],
-    }), now)
+    })
     expect(resolveKnownIssuesFor(status, '0.2.23', windows)).toEqual([
       { page: 'recharge', message: '只给 0.2.23 的 Windows' },
       { page: 'chat', message: '谁都给' },
@@ -454,7 +538,7 @@ describe('known issues and payment method switches', () => {
   })
 
   it('reads payment method switches and hides only on the versions and packages they name', () => {
-    const status = parseServiceStatus(JSON.stringify({
+    const status = parseServiceSwitches({
       paymentMethodsOff: [
         { method: ' AliPay ', versions: ['0.2.23'], platforms: ['windows'] },
         { method: 'wxpay', platforms: ['mac'] },
@@ -465,7 +549,7 @@ describe('known issues and payment method switches', () => {
         { method: 'creem', platforms: 'windows' },
         { versions: ['0.2.23'] },
       ],
-    }), now)
+    })
     expect(status.paymentMethodsOff).toEqual([
       { method: 'alipay', versions: ['0.2.23'], platforms: ['windows'] },
       { method: 'wxpay', platforms: ['mac'] },
@@ -479,7 +563,7 @@ describe('known issues and payment method switches', () => {
   })
 
   it('reads feature switches from the fixed list only and switches off only on the versions and packages they name', () => {
-    const status = parseServiceStatus(JSON.stringify({
+    const status = parseServiceSwitches({
       featuresOff: [
         { feature: ' Video-Studio ', versions: ['0.2.23'], platforms: ['windows'] },
         { feature: 'install:codexdesktop', platforms: ['mac'] },
@@ -493,7 +577,7 @@ describe('known issues and payment method switches', () => {
         { versions: ['0.2.23'] },
         'tray-release',
       ],
-    }), now)
+    })
     expect(status.featuresOff).toEqual([
       { feature: 'video-studio', versions: ['0.2.23'], platforms: ['windows'] },
       { feature: 'install:codexDesktop', platforms: ['mac'] },
@@ -504,7 +588,7 @@ describe('known issues and payment method switches', () => {
     expect(resolveFeaturesOffFor(status, 'v0.2.24', intelMac)).toEqual(['install:codexDesktop', 'launch:grok'])
     expect(resolveFeaturesOffFor(parseServiceStatus('{}', now), '0.2.23', windows)).toEqual([])
     expect(resolveFeaturesOffFor(null, '0.2.23', windows)).toEqual([])
-    expect(parseServiceStatus(JSON.stringify({ featuresOff: 'video-studio' }), now).featuresOff).toBeUndefined()
+    expect(parseServiceSwitches({ featuresOff: 'video-studio' }).featuresOff).toBeUndefined()
   })
 
   it('reads back exactly what the publishing script writes', () => {
@@ -516,7 +600,11 @@ describe('known issues and payment method switches', () => {
     written = applyStatusChanges(written, { 'known-issue': 'all: 今晚 22 点前聊天可能慢一点。' }, now)
     written = applyStatusChanges(written, { 'payment-methods-off': 'alipay@0.2.23@windows wxpay' }, now)
     written = applyStatusChanges(written, { 'features-off': 'video-studio@0.2.23@windows install:codexDesktop' }, now)
-    const status = parseServiceStatusDocument(JSON.stringify(written), now)
+    const { signServiceSwitches } = load('../scripts/service-status.cjs') as {
+      signServiceSwitches: (input: Record<string, unknown>, site: string, key: KeyObject, pinned: string[]) => Record<string, unknown>
+    }
+    written = signServiceSwitches({ ...written, switchesUpdatedAt: now.toISOString() }, 'xm', testKey.privateKey, testPublicKeys)
+    const status = parseServiceStatusDocument(JSON.stringify(written), now, signedKeys)
     expect(status?.knownIssues).toEqual(written.knownIssues)
     expect(status?.paymentMethodsOff).toEqual(written.paymentMethodsOff)
     expect(status?.featuresOff).toEqual(written.featuresOff)
@@ -571,13 +659,13 @@ describe('release guard signature (D85)', () => {
     expect(signed).toMatchObject({ badVersions: ['0.2.21'], rollout: { version: '0.2.25', percent: 20 }, minimumVersion: '0.2.22', updatedAt: guard.updatedAt })
     expect(signed).not.toHaveProperty('releaseGuardRejected')
     const unsigned = parseServiceStatus(JSON.stringify({ ...guard, ...extras }), now, signedKeys)
+    expect(unsigned).not.toHaveProperty('featuresOff')
     expect(unsigned).toEqual({
       maintenance: { message: '升级中' },
       badVersions: [],
       rollout: null,
       minimumVersion: null,
       accountGroups: { codex: ['GPT'] },
-      featuresOff: [{ feature: 'video-studio' }],
       releaseGuardRejected: 'unsigned',
     })
   })
