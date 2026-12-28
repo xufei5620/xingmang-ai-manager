@@ -81,6 +81,92 @@ const guides: Record<string, Record<string, string[]>> = {
   },
 }
 
+// 查一件事怎么办的短文章。按钮名照样逐个核对，不要求每一篇都讲扣费和文件。
+const references: Record<string, Record<string, string[]>> = {
+  attach: {
+    'home/Composer.tsx': ['添加内容'],
+    'home/ComposerMenus.tsx': ['上传图片和文件', '上传文件', '工作文件夹'],
+  },
+  approval: {
+    'conversation/ApprovalCard.tsx': ['查看命令', '允许一次', '拒绝', '计划已制定', '开始执行', '继续完善'],
+    'conversation/approval.ts': ['需要管理员权限', '会覆盖已有文件', '直接删除，不进入回收站'],
+    'conversation/QuestionCard.tsx': ['跳过'],
+  },
+  interrupted: {
+    'conversation/stop-notice.ts': ['继续', '重试', '模型暂不可用', '发送结果未确认'],
+    [navigation]: ['历史对话'],
+  },
+  'history-manage': {
+    [navigation]: ['历史对话'],
+    'history/HistoryPage.tsx': ['更多', '重命名', '置顶', '导出对话', '从列表移除'],
+  },
+  recharge: {
+    '../app/AccountMenu.tsx': ['余额充值', '订单发票'],
+    'settings/purchase/PaymentDialog.tsx': ['重新打开支付窗口', '重新查询'],
+    'settings/purchase/payment-view.ts': ['暂未确认到账'],
+    'settings/orders/OrderRow.tsx': ['继续支付'],
+    'settings/orders/orders-view.ts': ['待确认'],
+    'settings/recharge/RechargeCodeDialog.tsx': ['使用充值码'],
+  },
+  invoice: {
+    '../app/AccountMenu.tsx': ['订单发票'],
+    'settings/orders/OrdersPage.tsx': ['发票'],
+    'settings/invoices/InvoicesPage.tsx': ['发票抬头', '管理', '开发票', '开票记录', '下载 PDF', '撤回申请'],
+    'settings/invoices/InvoiceDialogs.tsx': ['提交申请'],
+  },
+  'sign-in-expired': {
+    '../app/ReloginDialog.tsx': ['登录已过期', '登录'],
+    '../app/AccountMenu.tsx': ['退出登录'],
+  },
+  'tool-account': {
+    [navigation]: ['AI 智能体'],
+    'agents/AgentDialog.tsx': ['账号来源', '重新打开'],
+    '../host/pages/agents-view.ts': ['官方账号', '自有 API Key'],
+  },
+  'tool-manage': {
+    [navigation]: ['AI 智能体'],
+    'agents/AgentsPage.tsx': ['更新'],
+    'agents/AgentDialog.tsx': ['卸载'],
+    '../app/settings.ts': ['对话偏好'],
+    'settings/ConversationPage.tsx': ['命令行工具始终安装最新版本'],
+  },
+  'uninstall-app': {
+    '../../../build/installer.nsh': ['同时清除登录记录'],
+  },
+  'edit-image': {
+    [navigation]: ['无限画布'],
+    'canvas/CanvasColumn.tsx': ['修改图片', '高清放大'],
+    'canvas/EditImagePage.tsx': ['抠图', '裁剪'],
+    'canvas/UpscalePage.tsx': ['放大并下载'],
+    'canvas/board/BoardHeader.tsx': ['导出'],
+  },
+  'canvas-save': {
+    'canvas/board/BoardHeader.tsx': ['未能保存，点此重试', '文件夹里有另一份，点此另存这份'],
+    '../host/pages/canvas/CanvasFolderGate.tsx': ['素材文件夹找不到了'],
+    'storage/StorageFolderSection.tsx': ['找回原文件夹', '换新位置'],
+  },
+  'send-logs': {
+    'diagnosis/DiagnosisPage.tsx': ['检测修复', '导出诊断包', '运行日志'],
+    'help/SupportDialog.tsx': ['联系客服', '附带诊断报告', '预览', '复制并联系客服'],
+  },
+}
+
+function expectLabels(id: string, sources: Record<string, string[]>) {
+  const article = guide(id)
+  const labels = article.steps.flatMap(({ text }) => Array.from(text.matchAll(/“([^”]+)”/g), (match) => match[1]))
+  expect([...new Set(labels)].sort()).toEqual(Object.values(sources).flat().sort())
+  for (const { action } of article.steps) {
+    if (action) expect(labels).toContain(action.label)
+  }
+  for (const [file, names] of Object.entries(sources)) {
+    const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8')
+    for (const name of names) {
+      const literals = [`'${name}'`, `"${name}"`, `>${name}<`]
+      expect(literals.some((literal) => source.includes(literal)), `${file}: ${name}`).toBe(true)
+    }
+  }
+}
+
 function guide(id: string) {
   const article = helpArticles.find((item) => item.id === id)
   if (!article) throw new Error(`missing guide ${id}`)
@@ -123,6 +209,19 @@ describe('help guides', () => {
     expect(text).toMatch(/“新建文件夹”.*文件夹名.*“不使用文件夹”/)
     expect(text).toMatch(/“正在准备项目文件”.*“取消”.*“全部停止”/)
     expect(text).toMatch(/有改动.*“写入”.*一致.*“采用”/)
+  })
+
+  for (const [id, sources] of Object.entries(references)) {
+    it(`matches the control names in ${id} to the corresponding UI`, () => expectLabels(id, sources))
+  }
+
+  it('does not promise what the current pages cannot do', () => {
+    const text = (id: string) => guide(id).steps.map((step) => step.text).join(' ')
+    expect(text('attach')).toMatch(/开始后.*新建对话/)
+    expect(text('interrupted')).toMatch(/两种都会.*可能再次扣费/)
+    expect(text('recharge')).toMatch(/以页面显示为准/)
+    expect(text('edit-image')).toMatch(/抠图.*裁剪.*放大.*不扣费/)
+    expect(helpArticles.map(({ steps }) => steps.map((step) => step.text).join()).join()).not.toMatch(/在命令行中继续|企业网络证书|更多工具|任务完成后更新|验证码登录/)
   })
 
   for (const [id, sources] of Object.entries(guides)) {

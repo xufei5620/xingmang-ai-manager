@@ -29,6 +29,15 @@ describe('help host model', () => {
     expect(password('xingmang')).not.toMatch(/在官网重置密码|历史账号/)
   })
 
+  it('mentions two-step sign-in only for accounts that support it here', () => {
+    const signIn = (kind?: 'legacy' | 'xingmang') => articlesForOpenFeatures(helpArticles, new Set(), kind)
+      .find(({ id }) => id === 'sign-in-expired')?.steps.map(({ text }) => text).join(' ')
+    expect(signIn('xingmang')).toMatch(/两步验证.*6 位验证码.*“使用备用码”/)
+    expect(signIn('legacy')).toContain('登录已过期')
+    expect(signIn('legacy')).not.toMatch(/两步验证|备用码/)
+    expect(signIn()).not.toMatch(/两步验证|备用码/)
+  })
+
   it('matches a finished action to its request whichever arrives first', async () => {
     const waiter = createActionWaiter()
     waiter.settle({ type: 'action-settled', actionId: 'early', ok: false, customerMessage: '原因' })
