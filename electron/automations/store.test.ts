@@ -43,6 +43,13 @@ function readFolder(): readonly (readonly [string, string])[] {
 }
 
 describe('automation store', () => {
+  it('reads back a run blocked by an open Codex conversation', async () => {
+    const store = createAutomationStore({ userDataPath, storage: createStorage() })
+    const run = createRun({ status: 'failed', failureReason: 'conversation-in-use', conversationId: 'c1', hasProgress: true })
+    await store.write(owner, { tasks: [task], runs: [run] })
+    expect((await store.read(owner)).runs).toEqual([run])
+  })
+
   it('reads back what it wrote and leaves nothing readable on disk', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })

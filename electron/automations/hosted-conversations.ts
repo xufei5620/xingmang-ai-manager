@@ -34,6 +34,8 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
       return 'ai-unavailable'
     case 'TURN_ALREADY_RUNNING':
       return 'ai-busy'
+    case 'CONVERSATION_IN_USE':
+      return 'conversation-in-use'
     case 'TOOL_EXITED':
       return 'tool-exited'
     case 'APP_RESTARTED':

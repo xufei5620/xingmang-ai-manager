@@ -65,6 +65,8 @@ describe('why an answer stopped', () => {
     }
   })
 
+  const occupied = { code: 'CONVERSATION_IN_USE', providerName: 'Codex', hasProgress: false, unsent: true } as const
+
   it('offers to start over only when nothing was done yet', () => {
     for (const code of ['PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'APP_RESTARTED', 'TOOL_EXITED', 'UNSUPPORTED'] as const) {
       expect(buttons(code, false), code).toEqual(['retry'])
@@ -86,6 +88,35 @@ describe('why an answer stopped', () => {
   it('never offers to resend when it is unknown whether the message arrived', () => {
     expect(buttons('SEND_UNCONFIRMED', false)).toEqual([])
     expect(buttons('SEND_UNCONFIRMED', true)).toEqual([])
+  })
+
+  it('only offers to fork an unsent message in a standalone Codex conversation', () => {
+    expect(describeStop({ ...occupied, canFork: true })).toMatchObject({
+      title: '这段对话正在 Codex 里打开着',
+      detail: '完全退出 Codex 后可以重试，也可以接着这些内容新开一条',
+      actions: [
+        { id: 'fork', label: '新开一条接着聊', primary: true },
+        { id: 'retry', label: '重试', primary: false },
+      ],
+    })
+  })
+
+  it('offers only retry for an unsent message when Codex occupies a coding cell', () => {
+    expect(describeStop({ ...occupied, canFork: false })).toMatchObject({
+      title: '这段对话正在 Codex 里打开着',
+      detail: '完全退出 Codex 后可以重试',
+      actions: [{ id: 'retry', label: '重试', primary: true }],
+    })
+  })
+
+  it('shows no actions for an occupied conversation when busy or after delivery or progress', () => {
+    expect(describeStop(occupied).actions).toEqual([])
+    for (const canFork of [false, true]) {
+      for (const change of [{ unsent: false }, { requestSent: true }, { hasProgress: true }]) {
+        expect(describeStop({ ...occupied, canFork, ...change })).toMatchObject({ title: '这段对话正在 Codex 里打开着', actions: [] })
+      }
+    }
+    expect(buttons('CONVERSATION_IN_USE', false)).toEqual([])
   })
 
   it('only offers a new conversation once this one no longer fits', () => {

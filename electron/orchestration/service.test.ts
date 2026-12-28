@@ -752,6 +752,60 @@ describe('teamwork checks', () => {
 })
 
 describe('teamwork interruptions', () => {
+  it('keeps progress and explains why the resumed task was not sent to Codex', async () => {
+    const world = create(behaveWell(plan({ title: '甲' }), { work: (turn) => turn.fail('tool-exited', true) }))
+    await start(world)
+    const first = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    const refused = vi.fn(() => ({ outcome: 'not-sent', failure: 'conversation-in-use' } as const))
+    world.control.send = refused
+    unwrap(await world.domain.resume({ teamworkId: first.teamworkId, revision: first.revision }))
+    const blocked = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    expect(blocked.tasks[0].interruption).toMatchObject({
+      kind: 'conversation-in-use', hasProgress: true, allowTopup: false, customerMessage: expect.stringContaining('完全退出 Codex'),
+    })
+    expect(refused).toHaveBeenCalledTimes(1)
+    expect(rounds(world, 'work')).toHaveLength(1)
+  })
+
+  it('explains why the coordinator could not revise the plan', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    const { teamworkId } = await prepare(world)
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'conversation-in-use' })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '分成两项' }))
+    const blocked = await until(world, ({ status }) => status === 'plan-failed')
+    expect(blocked.startBlockedReason).toContain('完全退出 Codex')
+    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: blocked.startBlockedReason })
+    expect(rounds(world, 'plan')).toHaveLength(1)
+  })
+
+  it('keeps the usual plan failure without a Codex notice for other errors', async () => {
+    const world = create(behaveWell(null))
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'service-unreachable' })
+    expect(await prepare(world)).toMatchObject({ status: 'plan-failed', startBlockedReason: '任务清单未能生成，请重新生成。', entries: [] })
+  })
+
+  it('keeps the fallback summary and explains why Codex could not write it', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    world.control.send = () => world.turns.at(-1)?.purpose === 'review' ? { outcome: 'not-sent', failure: 'conversation-in-use' } : null
+    await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.summary).toEqual(['甲：甲做好了'])
+    expect(done.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('完全退出 Codex') })
+  })
+
+  it('explains an unsent coordinator message without redoing the completed work', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    const refused = vi.fn(() => ({ outcome: 'not-sent', failure: 'conversation-in-use' } as const))
+    world.control.send = refused
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再加一列' }))
+    const blocked = await until(world, ({ coordinatorBusy }) => !coordinatorBusy)
+    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('完全退出 Codex') })
+    expect(blocked).toMatchObject({ status: 'completed', summary: done.summary })
+    expect(refused).toHaveBeenCalledTimes(1)
+  })
+
   it('swaps the provider of a broken task and keeps what was already done', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'], provider: 'claude' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), {
       work: async (turn) => {

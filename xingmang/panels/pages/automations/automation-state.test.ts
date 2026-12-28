@@ -61,6 +61,12 @@ describe('automation schedule wording', () => {
 })
 
 describe('automation run actions', () => {
+  it('explains how to free the Codex conversation and keeps the normal continue action', () => {
+    const blocked = run('failed', { failureReason: 'conversation-in-use', resume: 'continue' })
+    expect(describeRun(blocked).label).toContain('完全退出 Codex')
+    expect(runActions(blocked)).toEqual(['continue'])
+  })
+
   it('never offers to allow a request from the list, only to decline it or look at it', () => {
     expect(runActions(run('awaiting-confirmation', { pendingRequestId: 'r' }))).toEqual(['decline', 'review'])
     expect(runActions(run('awaiting-confirmation', { pendingRequestId: null }))).toEqual(['review'])

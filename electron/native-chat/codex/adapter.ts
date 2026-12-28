@@ -323,6 +323,12 @@ function isToolNotInstalledError(error: unknown): boolean {
   return /enoent|not installed|未检测到|找不到.*codex|未安装|无法找到.*codex|缺少运行文件/i.test(message)
 }
 
+function isActiveWriterError(error: unknown, threadId: string): error is AppServerRequestError {
+  if (!(error instanceof AppServerRequestError) || error.code !== -32600) return false
+  const match = /\bthread\s+(\S+)\s+already has an active writer\b/i.exec(error.message)
+  return match?.[1]?.toLowerCase() === threadId.toLowerCase()
+}
+
 function extractModelProviderFromError(error: unknown): string | null {
   if (!(error instanceof AppServerRequestError)) return null
   const text = error.message || ''
@@ -2183,6 +2189,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
   async function spawnAndOpenThread(params: {
     input: NativeChatAdapterOpenOrResumeSessionInput
+    sourceThreadId: string | null
+    isFork: boolean
     codexHome: string
     childEnv: NodeJS.ProcessEnv
     command: ResolvedCliCommand
@@ -2245,8 +2253,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
 
     try {
-      const requestedThreadId = readNonEmptyString(params.input.nativeSessionId)
-      const isResume = requestedThreadId !== null
+      const { sourceThreadId: requestedThreadId, isFork } = params
+      const isResume = requestedThreadId !== null && !isFork
       const approvalPolicy = toCodexApprovalPolicy(requestedPermission, askBeforeEveryWrite, platform)
       const sandbox = toCodexThreadSandbox(requestedPermission, askBeforeEveryWrite)
       const config = {
@@ -2257,10 +2265,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
 
       let openReplyRaw: unknown
-      if (isResume) {
+      if (requestedThreadId) {
         try {
           openReplyRaw = await client.request(
-            'thread/resume',
+            isFork ? 'thread/fork' : 'thread/resume',
             {
               threadId: requestedThreadId,
               approvalPolicy,
@@ -2271,10 +2279,16 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               // The reply is one line. With every picture of a long
               // conversation in it, it no longer fits and nothing opens.
               excludeTurns: true,
+              ...(isFork ? { deferGoalContinuation: true } : {}),
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )
         } catch (error) {
+          // A fork may already have been saved. Never repeat it on provider recovery.
+          if (isFork) throw error
+          if (isActiveWriterError(error, requestedThreadId)) {
+            throw new NativeChatAdapterError('CONVERSATION_IN_USE', redactStringForContext(error.message), { retryable: true })
+          }
           let recoveredProvider = extractModelProviderFromError(error)
           if (!recoveredProvider && error instanceof AppServerRequestError && (error.code === -32600 || error.kind === 'modelProviderNotConfigured')) {
             try {
@@ -2325,8 +2339,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
       const openReply = isRecord(openReplyRaw) ? openReplyRaw : {}
       const threadRec = isRecord(openReply.thread) ? openReply.thread : undefined
-      const threadId = readNonEmptyString(threadRec?.id) ?? readNonEmptyString(openReply.threadId) ?? requestedThreadId
-      if (!threadId) {
+      const threadId = readNonEmptyString(threadRec?.id)
+        ?? (isFork ? null : readNonEmptyString(openReply.threadId) ?? requestedThreadId)
+      if (!threadId || (isFork && (
+        threadId.toLowerCase() === requestedThreadId?.toLowerCase()
+        || knownThreadProviders.has(threadId)
+        || (threadRec?.forkedFromId != null && readNonEmptyString(threadRec.forkedFromId) !== requestedThreadId)
+      ))) {
         throw new NativeChatAdapterError('PROVIDER_RESPONSE_FAILED', NATIVE_CHAT_GUARD_MESSAGES.missingUpstreamSessionId)
       }
 
@@ -2336,7 +2355,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         ?? params.modelProviderName
 
       const reportedCwd = readNonEmptyString(openReply.cwd) ?? readNonEmptyString(threadRec?.cwd)
-      if (isResume) {
+      if (requestedThreadId) {
         if (!reportedCwd || !sameWorkspaceFolder(reportedCwd, params.input.projectFolder, platform)) {
           await stopClientWithGrace(client, 200).catch(() => undefined)
           throw new NativeChatAdapterError(
@@ -2421,6 +2440,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   async function openOrResumeSession(
     input: NativeChatAdapterOpenOrResumeSessionInput,
   ): Promise<NativeChatSessionHandle> {
+    const isFork = input.forkFromNativeSessionId !== undefined
+    const sourceThreadId = readNonEmptyString(isFork ? input.forkFromNativeSessionId : input.nativeSessionId)
+    if (isFork && (!sourceThreadId || input.nativeSessionId != null)) {
+      throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
+    }
     if (!isSupportedPermissionMode(input.permissionMode)) {
       throw new NativeChatAdapterError(
         'PERMISSION_MODE_UNSUPPORTED',
@@ -2464,15 +2488,16 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       trustedOnly,
     })
 
-    const requestedThreadId = readNonEmptyString(input.nativeSessionId)
     const initialProviderName =
-      (requestedThreadId ? knownThreadProviders.get(requestedThreadId) : undefined)
+      (sourceThreadId ? knownThreadProviders.get(sourceThreadId) : undefined)
       ?? detectCodexModelProviderFromConfig(homeCtx.codexHome)
       ?? DEFAULT_CODEX_MODEL_PROVIDER
 
     try {
       const opened = await spawnAndOpenThread({
         input,
+        sourceThreadId,
+        isFork,
         codexHome: homeCtx.codexHome,
         childEnv,
         command,
