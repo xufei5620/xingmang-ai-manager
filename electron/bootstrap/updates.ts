@@ -9,7 +9,7 @@ import { previousAutoInstallFailureMessage, resolvePreviousAutoInstallFailure, t
 import { createCliModelHintsStore } from '../cli-model-hints-store'
 import { runWithTrustedWindowsProcessEnvironment, trustedCommandEnvironment } from '../command-runner'
 import { readDiskSpace, tightestDiskSpace, updateDownloadProbeTargets } from '../disk-space'
-import type { InstalledRelease } from '../installed-release'
+import { rememberManualUpgrade, type InstalledRelease } from '../installed-release'
 import type { PackageSite } from '../package-site'
 import { platformCapabilitiesFor } from '../platform-capabilities'
 import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveRootControlledExecutable, resolveSystemPackageOpener, systemInstallerEnvironment } from '../linux-deb-update'
@@ -45,6 +45,8 @@ export interface UpdaterWiringOptions {
   systemService: Pick<SystemService, 'readStoredConfig'>
   chromiumSessionFetch: (target: Electron.Session) => typeof fetch
   installedRelease: InstalledRelease
+  rollbackFromVersion: string | null
+  rollbackRecordUnreadable: boolean
   unsignedChannel: boolean
   pendingUpdateAtLaunch: PendingUpdateRecord
   releaseGuardStore: ReleaseGuardStore
@@ -135,7 +137,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
   // 更新服务建在版本记录、待装记录读好之后（下载完成那一刻就要用它们），比上面晚，由 main.ts 在原来的位置建。
   function createUpdater(wiring: UpdaterWiringOptions) {
     const {
-      managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, unsignedChannel, pendingUpdateAtLaunch,
+      managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, rollbackFromVersion, rollbackRecordUnreadable, unsignedChannel, pendingUpdateAtLaunch,
       releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode, packageSite,
     } = wiring
     let previousAutoInstallFailureReported = false
@@ -220,6 +222,8 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       quitForInstall: () => { app.quit() },
       windowsHandoffQuitTimeoutMs: windowsUpdateHandoffParentWaitMs + 5_000,
       installedRelease,
+      rollbackFromVersion,
+      rollbackRecordUnreadable,
       currentVersion: app.getVersion(),
       isPackaged: app.isPackaged,
       localBuild,
@@ -339,7 +343,12 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       installEnvironmentGuard: process.platform === 'win32'
         ? (launch) => runWithTrustedWindowsProcessEnvironment(launch)
         : undefined,
-      prepareInstallQuit: () => updateQuitHandoff()?.prepare(),
+      prepareInstallQuit: (manualTarget) => {
+        const ready = updateQuitHandoff()?.prepare()
+        if (!manualTarget) return ready
+        return Promise.resolve(ready).then(() => rememberManualUpgrade(managerDataDirectory, app.getVersion(), manualTarget)
+          .catch((cause: unknown) => runtimeLog.exception('updater', 'install.manual.record-failed', cause)))
+      },
       installQuitAborted: () => { updateQuitHandoff()?.abort() },
       reportBackgroundError: (error) => runtimeLog.exception('updater', 'download.background.failed', error),
       retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,

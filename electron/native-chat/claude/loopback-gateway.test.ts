@@ -179,6 +179,71 @@ describe('claude loopback-gateway', () => {
     expect(relay.records[0].url).toBe('/v1/models')
   })
 
+  it.each([
+    [403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'INSUFFICIENT_BALANCE'],
+    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, { siteId: 'xm' }, 'SUBSCRIPTION_LIMIT'],
+    [429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, { siteId: 'api' }, 'CHAT_ALLOWANCE_LIMIT'],
+    [403, { type: 'billing_error', message: 'insufficient balance' }, undefined, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { message: 'insufficient balance' }, { siteId: 'api' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [429, { code: 'insufficient_quota' }, { siteId: 'xm' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [402, {}, { siteId: 'api' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+  ] as const)('classifies HTTP %i quota failure %j for %j as %s', (status, error, context, code) => {
+    const failure = classifyUpstreamError(status, { error }, '', [], context)
+    expect(failure).toMatchObject({ code, statusCode: status, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' })
+  })
+
+  it.each([
+    '用户额度不足, insufficient quota',
+    '预扣费额度失败, You exceeded your current quota, please check your plan and billing details.',
+    '用户额度不足, usageLimitExceeded',
+  ])('keeps mixed Claude quota details retryable: %s', message => {
+    const body = { type: 'error', error: { type: 'new_api_error', message } }
+    const failure = classifyUpstreamError(403, body, '', [], { siteId: 'xm' })
+    expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', retryable: true })
+    expect(failure.message).not.toContain('充值')
+  })
+
+  it.each(['用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0'])(
+    'recognizes the code-free Claude error envelope without exposing the wallet detail: %s', message => {
+      const body = { type: 'error', error: { type: 'new_api_error', message } }
+      const failure = classifyUpstreamError(403, body, '', [], { siteId: 'xm' })
+      expect(failure).toMatchObject({ code: 'INSUFFICIENT_BALANCE', retryable: false })
+      expect(failure.message).toContain('充值')
+      expect(JSON.stringify(failure)).not.toContain('剩余额度')
+      for (const type of ['upstream_error', 'subscription_quota_exceeded', 'pre_consume_token_quota_failed']) {
+        expect(classifyUpstreamError(403, { ...body, type }, '', [], { siteId: 'xm' }).code)
+          .toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+      }
+    },
+  )
+
+  it('keeps a message refusal separate from auxiliary requests and forgets it on a later successful message', async () => {
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('empty-result')
+    const rejected = () => Response.json({ error: { type: 'billing_error', message: 'insufficient balance' } }, { status: 403 })
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(rejected()).mockResolvedValueOnce(rejected()).mockResolvedValueOnce(Response.json({ content: [] }))
+    const gateway = await startClaudeLoopbackGateway({
+      turnGate, fetchImpl, allowLoopbackUpstream: true,
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture-only' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+    })
+    cleanups.push(() => gateway.close())
+    for (const [route, status, failed] of [['count_tokens', 403, false], ['', 403, true], ['', 200, false]] as const) {
+      const response = await fetch(gateway.baseUrl + '/v1/messages' + (route ? '/' + route : ''), {
+        method: 'POST', headers: { Authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' }, body: '{}',
+      })
+      await response.text()
+      expect(response.status).toBe(status)
+      expect(gateway.getLastObservedFailure('message')?.code).toBe(failed ? 'INSUFFICIENT_BALANCE' : undefined)
+    }
+    expect(gateway.getLastObservedFailure()).toBeUndefined()
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+  })
+
   it('classifies Sub2API 403 billing_error, non-auth 403 guard blocks, 404 model unavailable, 413/context_length_exceeded, and SSE inline errors accurately', async () => {
     const realKey = 'sk-ant-classify-secret-111'
     expect(
@@ -187,6 +252,7 @@ describe('claude loopback-gateway', () => {
         { error: { type: 'billing_error', message: 'insufficient balance' } },
         '',
         [realKey],
+        { siteId: 'api' },
       ).code,
     ).toBe('INSUFFICIENT_BALANCE')
     expect(
@@ -234,8 +300,10 @@ describe('claude loopback-gateway', () => {
     cleanups.push(() => relay.close())
     const classifyGate = createLoopbackTurnGate()
     classifyGate.openTurn('req-test-classify')
+    let siteId: 'api' | 'xm' = 'api'
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      getQuotaContext: () => ({ siteId }),
       allowLoopbackUpstream: true,
       turnGate: classifyGate,
     })
@@ -303,6 +371,17 @@ describe('claude loopback-gateway', () => {
     await sseBillingRes.text()
     expect(gateway.getLastObservedFailure()?.code).toBe('INSUFFICIENT_BALANCE')
 
+    // The same upstream error forwarded by xm says nothing about this customer's wallet.
+    siteId = 'xm'
+    gateway.resetObservedTurnState()
+    const forwarded = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    await forwarded.text()
+    expect(gateway.getLastObservedFailure()?.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+
     // HTTP 200 SSE inline error: context_length_exceeded -> CONTEXT_FULL
     gateway.resetObservedTurnState()
     relay.setHandler((_req, res) => {
@@ -322,6 +401,77 @@ describe('claude loopback-gateway', () => {
     expect(sseCtxRes.status).toBe(200)
     await sseCtxRes.text()
     expect(gateway.getLastObservedFailure()?.code).toBe('CONTEXT_FULL')
+  })
+
+  it.each([
+    ['bare JSON', 'queue heartbeats'],
+    ['SSE', 'queue heartbeats'],
+    ['quoted text and tool input', 'queue heartbeats'],
+    ['oversized bare JSON', 'queue heartbeats'],
+    ['SSE', 'output'],
+    ['bare JSON', 'output'],
+    ['SSE', 'malformed data'],
+    ['bare JSON', 'oversized data'],
+    ['SSE', 'split oversized data'],
+  ])('handles %s across chunks following %s', async (format, prefix) => {
+    const apiKey = 'opaque-gateway-fixture'
+    const error = { type: 'billing_error', message: 'insufficient balance' }
+    const sample = JSON.stringify({ error })
+    const frames = [
+      { type: 'content_block_delta', delta: { type: 'text_delta', text: sample } },
+      { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: sample } },
+    ]
+    const chunks = ['data: {"type": "ping"}\r\n\r\n'.repeat(2)]
+    const afterOutput = prefix !== 'queue heartbeats'
+    const ignored = format === 'quoted text and tool input' || format === 'oversized bare JSON'
+    if (format === 'quoted text and tool input' || prefix === 'output') {
+      chunks.push(...frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`))
+    } else if (prefix === 'malformed data') {
+      chunks.push('data: {incomplete\n\n')
+    } else if (prefix.endsWith('oversized data')) {
+      const large = 'data: ' + 'x'.repeat(2 * 1024 * 1024)
+      if (prefix === 'split oversized data') chunks.push(large, '\n\n')
+      else chunks.push(large + '\n\n')
+    }
+    if (format === 'quoted text and tool input') {
+      chunks.push(JSON.stringify({ result: { error }, usage: { input_tokens: 42 } }), '\n{"error":')
+    } else if (format === 'oversized bare JSON') {
+      chunks.push(JSON.stringify({ error, padding: '文'.repeat(40) }), '\n')
+    } else {
+      const json = JSON.stringify({ error: { ...error, trace: apiKey } })
+      if (format === 'SSE') chunks.push('event: error\ndata: ')
+      chunks.push(json.slice(0, 8), json.slice(8))
+    }
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('queue-test')
+    const gateway = await startClaudeLoopbackGateway({
+      maxErrorBodyBytes: 128,
+      turnGate,
+      resolveCredentials: () => ({ baseUrl: 'https://relay.invalid', apiKey }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(Buffer.from(chunk))
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    cleanups.push(() => gateway.close())
+    const response = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{"stream":true}',
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+    const failure = gateway.getLastObservedFailure()
+    if (ignored) {
+      expect(failure).toBeUndefined()
+    } else {
+      expect(failure?.code).toBe(afterOutput ? 'MODEL_TEMPORARILY_UNAVAILABLE' : 'INSUFFICIENT_BALANCE')
+      expect(JSON.stringify(failure)).not.toContain(apiKey)
+    }
   })
 
   it('validates resolveUpstreamUrl and merges Anthropic message_start + message_delta usage even after >2MB SSE line overflow', async () => {
@@ -718,6 +868,7 @@ describe('claude loopback-gateway', () => {
     longGate.openTurn('req-test-long-sse')
     const longGw = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-long-stream-key' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 70,
       idleTimeoutMs: 110,
@@ -771,7 +922,7 @@ describe('claude loopback-gateway', () => {
     relay.setHandler((_req, res) => {
       errHits += 1
       res.writeHead(errHits === 1 ? 500 : 403, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: errHits === 1 ? { message: 'boom' } : { code: 'insufficient_user_quota', message: 'Insufficient account balance' } }))
+      res.end(JSON.stringify({ error: errHits === 1 ? { message: 'boom' } : { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' } }))
     })
     const res500 = await fetch(`${longGw.baseUrl}/v1/messages`, {
       method: 'POST',

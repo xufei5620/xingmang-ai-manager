@@ -34,8 +34,11 @@ function createService(options: SystemServiceOptions = {}) {
   const cancelPendingExternalRouteRecheck = vi.fn()
   const inspectRunningTools = vi.fn(async () => ({ running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }))
   const mergeToolRouteLocked = vi.fn()
-  const service = createToolRouteFollowService(context, { inspectRunningTools, cancelPendingExternalRouteRecheck, mergeToolRouteLocked })
-  return { service, context, cancelPendingExternalRouteRecheck, mergeToolRouteLocked }
+  const codexRouteRewritten = vi.fn()
+  const service = createToolRouteFollowService(context, {
+    inspectRunningTools, cancelPendingExternalRouteRecheck, mergeToolRouteLocked, codexRouteRewritten,
+  })
+  return { service, context, cancelPendingExternalRouteRecheck, mergeToolRouteLocked, codexRouteRewritten }
 }
 
 describe('tool route follow service', () => {
@@ -79,7 +82,7 @@ describe('tool route follow service', () => {
   it.each(['startup', 'session change'] as const)('forgets a successful targeted rewrite after a %s', async (boundary) => {
     const owner = JSON.stringify(['solov', 42])
     let revision = 1
-    const { service, context } = createService({
+    const { service, context, codexRouteRewritten } = createService({
       getExternalClientAccountId: () => owner, getExternalClientSessionRevision: () => revision,
       getRelaySiteId: () => 'solov',
       relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ solov: { line: 'direct', settled: true } })),
@@ -91,10 +94,12 @@ describe('tool route follow service', () => {
     const [file] = providerConfigPaths('codex', providerRoots)
     const before = fs.readFileSync(file)
     expect(await service.followToolRoutes({ reason: 'startup', providers: ['codex'] })).toEqual({ rewritten: ['codex'] })
+    expect(codexRouteRewritten).toHaveBeenCalledTimes(1)
     fs.writeFileSync(file, before)
     if (boundary === 'session change') revision++
     const reason = boundary === 'startup' ? 'startup' : 'verify'
     expect(await service.followToolRoutes({ reason, providers: ['codex'] })).toEqual({ rewritten: [] })
+    expect(codexRouteRewritten).toHaveBeenCalledTimes(1)
     expect(fs.readFileSync(file)).toEqual(before)
     expect(configOwnership.read('codex', inspectNativeProviderConfig('codex'), owner)).toBe('changed')
   })

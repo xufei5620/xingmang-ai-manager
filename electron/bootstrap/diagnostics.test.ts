@@ -1,9 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providerIds, type ProviderId } from '../catalog'
 import type { NativeConfigInspection } from '../config-files'
+import { MAX_NATIVE_CONFIG_BYTES } from '../config-files-context'
+import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
+import { buildCrashReportEnvelope, buildCrashReportEvent } from '../crash-report'
+import { createCrashReporter } from '../crash-reporter'
+import { createBundleRedactor } from '../diagnostic-bundle/redactor'
 import type { DiagnosticsDependencies, DiagnosticsReport } from '../diagnostics'
-import { redactDiagnosticText } from '../diagnostics-redaction'
+import { readCrashReportRedaction, redactDiagnosticText } from '../diagnostics-redaction'
 import { buildFeedbackSelfCheckLines } from '../feedback-self-check'
+import { rootedMainServiceOptions } from '../main-service-options'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { SystemSnapshot } from '../system-service'
 import { createDiagnostics, inspectConfiguredApiKeys, type DiagnosticsWiringOptions } from './diagnostics'
@@ -31,6 +40,7 @@ function create(overrides: Partial<DiagnosticsWiringOptions> = {}) {
     log: vi.fn(),
     exception: vi.fn(),
     attachEnvironmentDescriber: vi.fn(),
+    attachFeedbackRedaction: vi.fn(),
     attachHostDescriber: vi.fn(),
     attachSelfCheckDescriber: vi.fn(),
   }
@@ -193,6 +203,177 @@ describe('diagnostics export with an unreadable tool config', () => {
   beforeEach(() => {
     mocks.inspectProviderConfig.mockReset()
     mocks.runDiagnostics.mockReset()
+  })
+
+  const runtime = {
+    release: 'fixture', dist: 'win32-x64', environment: 'testing', homeDirectory: roots.userHome,
+    appVersion: '1.0.0', electronVersion: '45.0.0', nodeVersion: '22.0.0', osPlatform: 'win32', osRelease: '10.0', arch: 'x64',
+  }
+  const input = { mechanism: 'renderer-error', source: 'renderer', error: '读取失败 ' + keys.claude } as const
+
+  describe.each(['startup', 'running'] as const)('automatic reports during %s', (stage) => {
+    afterEach(removeTemporaryHomes)
+
+    async function fixture() {
+      const { inspectProviderConfig, providerConfigPaths } = await vi.importActual<typeof import('../config-files')>('../config-files')
+      const home = providerRoots(fs.realpathSync.native(temporaryHome()))
+      const codexContext = { ...home, codexEnv: {} }
+      mocks.inspectProviderConfig.mockImplementation(inspectProviderConfig)
+      const readRedaction = stage === 'startup'
+        ? () => readCrashReportRedaction(inspectProviderConfig, home)
+        : create({ codexContext, rootedOptions: rootedMainServiceOptions(codexContext) }).diagnostics.crashReportRedaction
+      const environment = { ...runtime, homeDirectory: home.userHome, readRedaction }
+      const sent: string[] = []
+      const failures: string[] = []
+      const reporter = createCrashReporter({
+        runtime: environment, dsn: 'https://example123@o88.ingest.sentry.io/88', clientName: 'fixture', isEnabled: () => true,
+        fetchImpl: async (_, init) => { sent.push(String(init.body)); return new Response('') },
+        onSendFailure: (error) => failures.push(String(error)),
+      })
+      function write(provider: ProviderId, content: string | Buffer, index = 0): void {
+        const file = providerConfigPaths(provider, home)[index]
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, content)
+      }
+      return { environment, reporter, sent, failures, write, inspect: (provider: ProviderId) => inspectProviderConfig(provider, home) }
+    }
+
+    it('allows absent and readable keyless files and masks a configured value', async () => {
+      const { reporter, sent, failures, write } = await fixture()
+      reporter.report({ ...input, error: '首次启动' })
+      await reporter.flush()
+      write('codex', '{"auth_mode":"chatgpt"}', 1)
+      write('grok', '[cli]\ninstaller = "npm"\n')
+      write('gemini', 'OTHER=1\n', 1)
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }))
+      reporter.report(input)
+      await reporter.flush()
+      expect(failures).toEqual([])
+      expect(sent).toHaveLength(2)
+      expect(sent[1]).toContain('读取失败 [REDACTED]')
+      expect(sent[1]).not.toContain(keys.claude)
+    })
+
+    it('rejects an oversized file at assembly even if it is repaired before sending', async () => {
+      const { reporter, sent, failures, write, inspect } = await fixture()
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }) + ' '.repeat(MAX_NATIVE_CONFIG_BYTES))
+      // Manual diagnostics stay best-effort, so an empty API key alone cannot authorize a send.
+      expect(inspect('claude')).toMatchObject({ exists: true, apiKey: '' })
+      reporter.report(input)
+      write('claude', '{}')
+      await reporter.flush()
+      expect(sent.length).toBe(0)
+      expect(failures).toEqual(['Error: 错误报告未通过发送前检查，已取消发送。'])
+    })
+
+    it('rejects a broken auth file appearing between assembly and send', async () => {
+      const { reporter, sent, failures, write } = await fixture()
+      reporter.report(input)
+      expect(failures).toEqual([])
+      write('codex', '{"OPENAI_API_KEY":"' + keys.claude + '"', 1)
+      await reporter.flush()
+      expect(sent.length).toBe(0)
+      expect(failures).toEqual(['Error: 错误报告未通过发送前检查，已取消发送。'])
+    })
+
+    it('stops on invalid bytes even when another tool has a readable key', async () => {
+      const { environment, write } = await fixture()
+      write('claude', JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: keys.claude } }))
+      write('gemini', Buffer.from([0xff]), 1)
+      expect(() => buildCrashReportEvent(input, environment, new Date())).toThrow(/发送前检查/)
+    })
+
+    it('rejects unreadable TOML with random inputs even without a tool-specific syntax warning', async () => {
+      const { environment, write, inspect } = await fixture()
+      fc.assert(fc.property(fc.nat(), (number) => {
+        // Mixed arrays are newer TOML syntax. The local parser cannot recover the configured value.
+        const marker = 'fixture' + number
+        write('grok', 'mix = [1, "x"]\n[models]\ndefault = "fixture"\n[model.fixture]\napi_key = "' + marker + '"\n')
+        expect(inspect('grok').configBroken).toBeUndefined()
+        expect(() => buildCrashReportEvent({ ...input, error: marker }, environment, new Date())).toThrow(/发送前检查/)
+      }), { numRuns: 8 })
+    })
+  })
+
+  it('uses the startup reader before the diagnostics service exists and stops on unavailable checks', () => {
+    const environment = { ...runtime, readRedaction: () => readCrashReportRedaction(mocks.inspectProviderConfig, roots) }
+    useConfigs([])
+    const event = buildCrashReportEvent(input, environment, new Date())
+    expect(event.exception.values[0].value).toBe('读取失败 [REDACTED]')
+    useConfigs(['codex'])
+    expect(() => buildCrashReportEnvelope(event, new Date())).toThrow(/发送前检查/)
+    expect(() => buildCrashReportEvent(input, environment, new Date())).toThrow(/发送前检查/)
+  })
+
+  it('includes known diagnostic values and fresh configuration with random inputs', async () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    await runOnce(diagnostics, [])
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    fc.assert(fc.property(fc.nat(), (number) => {
+      const mark = 'fixtureWord' + number
+      mocks.inspectProviderConfig.mockReturnValue({ apiKey: mark })
+      const event = buildCrashReportEvent({ ...input, context: '打开失败 ' + mark }, environment, new Date())
+      const envelope = buildCrashReportEnvelope(event, new Date())
+      expect(envelope).toContain('读取失败')
+      expect(envelope).toContain('打开失败')
+      expect(envelope).not.toContain(keys.claude)
+      expect(envelope).not.toContain(mark)
+    }), { numRuns: 12 })
+  })
+
+  it('checks crash payloads and the actual outgoing envelope against the same context as diagnostics', async () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    useConfigs([])
+    const check = createBundleRedactor({ ...roots, identityNames: [], secrets: diagnostics.redactionSecrets() })
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    const sent: string[] = []
+    const reporter = createCrashReporter({
+      runtime: environment, dsn: 'https://example123@o88.ingest.sentry.io/88', clientName: 'fixture', isEnabled: () => true,
+      fetchImpl: async (_, init) => { sent.push(String(init.body)); return new Response('') },
+    })
+    reporter.report(input)
+    await reporter.flush()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('读取失败')
+    expect(check.isClean(sent[0].split('\n')[2])).toBe(true)
+    const event = buildCrashReportEvent(input, environment, new Date())
+    expect(check.isClean(JSON.stringify(event))).toBe(true)
+    expect(JSON.stringify(event)).not.toContain(keys.claude)
+  })
+
+  it('rechecks changes to the diagnostic context before sealing an existing crash event', () => {
+    const { diagnostics } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    useConfigs([])
+    const environment = { ...runtime, readRedaction: diagnostics.crashReportRedaction }
+    const event = buildCrashReportEvent({ ...input, error: '读取失败 differentFixtureValue' }, environment, new Date())
+    mocks.inspectProviderConfig.mockReturnValue({ apiKey: 'differentFixtureValue' })
+    expect(() => buildCrashReportEnvelope(event, new Date())).toThrow(/发送前检查/)
+  })
+
+  it('supplies the report writer with a fresh privacy context only on demand', async () => {
+    const { diagnostics, runtimeLog } = create({ ...runnable(), codexContext: { ...roots, codexEnv: {} } })
+    await runOnce(diagnostics, [])
+    mocks.inspectProviderConfig.mockClear()
+    diagnostics.attachFeedbackDescribers({ latestTraySystem: () => null, readPrivacySwitches: () => ({ crashReporting: true, anonymousUsage: false }) })
+    expect(runtimeLog.attachFeedbackRedaction).toHaveBeenCalledOnce()
+    const [read] = runtimeLog.attachFeedbackRedaction.mock.calls[0] as [(cachedOnly?: boolean) => { secrets: readonly string[] }]
+    const cached = runtimeLog.attachFeedbackRedaction.mock.calls[0][1]
+    expect(cached).toBeTypeOf('function')
+    expect(cached()).toEqual(read(true))
+    expect(read(true).secrets).toContain(keys.claude)
+    expect(mocks.inspectProviderConfig).not.toHaveBeenCalled()
+    fc.assert(fc.property(fc.nat(), (index) => {
+      const marker = 'synthetic-value-' + index
+      mocks.inspectProviderConfig.mockImplementation(() => ({ apiKey: marker }))
+      const context = read()
+      expect(context).toMatchObject(roots)
+      expect(context.secrets).toContain(marker)
+      expect(context.secrets).toContain(keys.claude)
+      const reads = mocks.inspectProviderConfig.mock.calls.length
+      expect(cached()).toEqual(read(true))
+      expect(mocks.inspectProviderConfig).toHaveBeenCalledTimes(reads)
+      expect(read(true).secrets).toContain(marker)
+    }), { numRuns: 20 })
   })
 
   it('keeps the other tools\' Keys when one tool\'s config cannot be read', () => {

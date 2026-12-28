@@ -379,6 +379,30 @@ describe('macOS terminal launcher', () => {
     })).toThrow('absolute')
   })
 
+  it.runIf(zshAvailable)('adds the direct hosts after what the login shell set, and leaves NO_PROXY alone without them', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-no-proxy-'))
+    temporaryDirectories.push(directory)
+    function run(noProxyHosts: string[] | undefined, shell: Record<string, string>): unknown {
+      const launcher = path.join(fs.mkdtempSync(path.join(directory, 'launcher-')), 'launcher.zsh')
+      const output = path.join(directory, 'env.json')
+      fs.writeFileSync(launcher, buildMacosTerminalScript({
+        executable: process.execPath,
+        argv: ['-e', 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify([process.env.NO_PROXY, process.env.no_proxy]))', output],
+        workspace: directory,
+        launcherPath: launcher,
+        env: { HOME: directory, PATH: '/usr/bin:/bin' },
+        ...(noProxyHosts ? { noProxyHosts } : {}),
+      }), { mode: 0o700 })
+      execFileSync('/bin/zsh', ['-f', launcher], { env: { HOME: directory, PATH: '/usr/bin:/bin', ...shell } })
+      return JSON.parse(fs.readFileSync(output, 'utf8'))
+    }
+
+    expect(run(['a.test', 'b.test'], {})).toEqual(['a.test,b.test', 'a.test,b.test'])
+    expect(run(['a.test'], { no_proxy: 'corp.example' })).toEqual(['corp.example,a.test', 'corp.example,a.test'])
+    expect(run(['a.test'], { NO_PROXY: 'localhost', no_proxy: '*.lan' })).toEqual(['localhost,*.lan,a.test', 'localhost,*.lan,a.test'])
+    expect(run(undefined, { no_proxy: 'corp.example' })).toEqual([null, 'corp.example'])
+  })
+
   it.runIf(process.platform === 'darwin')('removes its launcher before a missing workspace makes execution fail', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-missing-workspace-'))
     temporaryDirectories.push(directory)

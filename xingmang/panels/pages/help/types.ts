@@ -137,6 +137,8 @@ export interface SupportMessage extends SupportRequest {
 export interface SupportCopied extends HostActionSuccess {
   /** 截图不是每次都能跟文字一起放进剪贴板，实际放进去了才写 true。 */
   readonly screenshotIncluded: boolean
+  /** 主进程已没有这张截图。区别于图片仍在，但系统剪贴板只收了文字。 */
+  readonly screenshotMissing?: true
 }
 
 export interface SupportCaptured extends HostActionSuccess {
@@ -158,6 +160,8 @@ export interface SupportDialogProps {
   onCopyMessage(message: SupportMessage): MaybePromise<SupportCopied | HostActionFailure>
   onCopyAccount?(text: string): MaybePromise<HostActionResult>
   onOpenConversation(): MaybePromise<HostActionResult>
+  /** 复制和打开对话都不代表已经发出，只有客户自己知道。 */
+  onSent?(): void
   /** unsent 是写了东西还没复制就关掉：外面提示一句“内容已保留”，给个“继续编辑”。 */
   onClose(unsent: boolean): void
   onNotify(toast: ToastMessage): void

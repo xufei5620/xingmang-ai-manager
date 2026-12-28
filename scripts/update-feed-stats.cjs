@@ -68,6 +68,10 @@ const INSTALL_REASONS = new Map([
   ['disk', '磁盘空间不足'], ['hash', '核对未通过'], ['node', '缺少可用的 Node.js'], ['os', '系统版本不支持'],
   ['time', '超时'], ['busy', '正在安装或文件被占用'], ['unk', '原因不明'],
 ])
+// 与 electron/problem-reports/codes.ts 对齐。安装和更新工具仍只认 INSTALL_REASONS。
+const PROBLEM_REASONS = new Set([
+  ...INSTALL_REASONS.keys(), 'miss', 'cfg', 'auth', 'cert', 'proxy', 'store', 'lang', 'write', 'crash', 'hang',
+])
 const USAGE_UPDATE_STEPS = [['chk', '星芒更新：检查失败'], ['dl', '星芒更新：下载失败'], ['ins', '星芒更新：安装失败']]
 const USAGE_HANGS = [
   ['w', '窗口没响应'], ['s', '整个界面卡住 2 秒以上'], ['ps', '付款页 10 秒以上才打开'], ['pf', '付款页没打开'], ['e', '上次意外退出（闪退）'],
@@ -749,11 +753,33 @@ const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
 // Never carry the raw query into the report. Old clients omit it, and a
 // malformed or future extension must not invalidate a valid daily check-in.
+function parseUsageQuery(query) {
+  if (typeof query !== 'string' || query.length > 1500) return null
+  const params = query.replace(/^\?/, '').split('&')
+  if (params.length > 2) return null
+  let installDetails
+  let problemCounts
+  for (const param of params) {
+    if (param.startsWith('j=') && !installDetails) {
+      installDetails = parseInstallTokens(param.slice(2))
+      if (!installDetails.length) return null
+    } else if (param.startsWith('p=') && !problemCounts) {
+      problemCounts = parseProblemTokens(param.slice(2))
+      if (!problemCounts.length) return null
+    } else return null
+  }
+  return { installDetails, problemCounts }
+}
+
 function parseInstallDetails(query) {
-  if (typeof query !== 'string' || query.length > 1500 || !/^\??j=[a-z0-9~_]+$/.test(query)) return []
+  return parseUsageQuery(query)?.installDetails ?? []
+}
+
+function parseInstallTokens(value) {
+  if (!/^[a-z0-9~_]+$/.test(value)) return []
   const details = []
   const seen = new Set()
-  for (const token of query.slice(query.indexOf('=') + 1).split('_')) {
+  for (const token of value.split('_')) {
     const parts = token.split('~')
     const [tool, step, reason, count] = parts
     if (parts.length !== 4 || !INSTALL_DETAIL_TOOLS.has(tool) || !INSTALL_STEPS.has(step)
@@ -764,6 +790,40 @@ function parseInstallDetails(query) {
     details.push({ label, count: Number(count) })
   }
   return details
+}
+
+// OpenCode 只保留在旧安装明细里。P01、P02 必须有工具和步骤，其他编号允许 app。
+function validProblemCode(code) {
+  if (code.length > 16) return false
+  const parts = code.split('-')
+  const [kind, target, stepOrReason, reason] = parts
+  const tool = target !== 'oc' && INSTALL_DETAIL_TOOLS.has(target)
+  if (kind === 'P01' || kind === 'P02') {
+    return parts.length === 4 && tool && INSTALL_STEPS.has(stepOrReason) && INSTALL_REASONS.has(reason)
+  }
+  return parts.length === 3 && /^P(?:0[3-9]|1[0-7])$/.test(kind)
+    && (tool || target === 'app') && PROBLEM_REASONS.has(stepOrReason)
+}
+
+function parseProblemTokens(value) {
+  const counts = []
+  const seen = new Set()
+  for (const token of value.split('_')) {
+    const fields = token.split('~')
+    const [schema, day, version, os, code, count] = fields
+    if (fields.length !== 6 || schema !== '1' || count !== '1' || parseUsageDay(day) === null
+      || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version) || !['windows', 'macos', 'linux'].includes(os)
+      || !validProblemCode(code)) return []
+    const key = day + '~' + code
+    if (seen.has(key)) return []
+    seen.add(key)
+    counts.push({ schema: 1, day, version, os, code, count: 1 })
+  }
+  return counts
+}
+
+function parseProblemCounts(query) {
+  return parseUsageQuery(query)?.problemCounts ?? []
 }
 
 // 日期按 UTC：客户端按 UTC 分天，Cloudflare 也是。
@@ -1757,6 +1817,7 @@ module.exports = {
   networkOf,
   parseInstallerPath,
   parseInstallDetails,
+  parseProblemCounts,
   parseUsagePath,
   planCountWindow,
   planWindow,

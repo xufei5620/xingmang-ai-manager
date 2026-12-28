@@ -157,7 +157,7 @@ describe('Codex Desktop AppModel launch diagnostics', () => {
         expect(shown).toBe(reason)
         expect(shown).toContain(processSeen ? '启动后随即退出' : '未能启动')
         expect(shown).toContain('等待 38 秒')
-        expect(shown).toContain('点击「开始使用」')
+        expect(shown).toContain('点击「打开原版」')
         expect(shown).toContain(`搜索「${name}」`)
         expect(shown).toContain('Codex CLI')
         expect(shown).toContain('联系客服')

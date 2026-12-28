@@ -1,3 +1,5 @@
+import type { PendingSupportDraft } from '../../core/close-window-contract'
+
 /** 一处做好了、还没到硬盘上的东西。 */
 export interface UnsavedSource {
   count(): number
@@ -8,9 +10,13 @@ export interface UnsavedSource {
 
 export interface UnsavedWork extends UnsavedSource {
   add(source: UnsavedSource): () => void
+  /** 截图不能写盘，不参加画布的计数和自动重存。 */
+  readonly supportDraft?: PendingSupportDraft
+  setSupportDraft(draft?: PendingSupportDraft): void
 }
 
 function createUnsavedWork(): UnsavedWork {
+  let supportDraft: PendingSupportDraft | undefined
   const sources = new Map<UnsavedSource, () => void>()
   const listeners = new Set<() => void>()
 
@@ -19,6 +25,12 @@ function createUnsavedWork(): UnsavedWork {
   }
 
   return {
+    get supportDraft() { return supportDraft },
+    setSupportDraft(next) {
+      if (next === supportDraft) return
+      supportDraft = next
+      changed()
+    },
     count: () => [...sources.keys()].reduce((total, source) => total + source.count(), 0),
     async save() {
       await Promise.allSettled([...sources.keys()].map((source) => source.save()))

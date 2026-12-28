@@ -4,7 +4,7 @@ import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { resolveHarnessDirectories } from '../harness-directories'
 import { createClaudeToolMemory, type ClaudeToolKnowledge } from './claude'
-import { createNativeChatGuard, type NativeChatGuard } from './guard'
+import { createNativeChatGuard, type NativeChatGuard, type NativeChatGuardOptions } from './guard'
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
@@ -115,7 +115,7 @@ export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChat
     hidden?: boolean
     /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
     deepSeekStateDirectory?: string
-    /** Only a code for the reason. */
+    /** History reason codes and redacted tool diagnostics. */
     log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   }
 
@@ -175,7 +175,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
       ...(options.hidden ? { codexHome, readClaudePreferences: undefined } : {}),
     }),
     forgetTool: (id) => { if (!id || id === 'claude') claudeTools.forget() },
-    onTiming: options.onTiming,
+    onTiming: options.onTiming, log: options.log,
     defaultProjectPath: lease => ownFolder(root, lease, 'workspace'),
   })
 }
@@ -194,6 +194,7 @@ interface ChatDependencies extends Host {
   now?: () => string
   forgetTool?: NativeChatCatalogDeps['forgetTool']
   onTiming?: (timing: NativeChatTiming) => void
+  log?: NativeChatServiceOptions['log']
 }
 
 async function unsupported(): Promise<ChatResult<never>> {
@@ -205,6 +206,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const scope = createChatScope(deps.currentLease, deps.now)
   const attachments = createNativeChatAttachments(scope, deps.attachments)
   const checks = new Set<NativeChatGuard>()
+  function openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log'] {
+    if (!deps.log) return
+    return (_level, event, message) => {
+      // Only the guard's redacted message. Neither the raw error nor its detail object is safe to log.
+      if (!event.startsWith('native-chat.open-session.') && event !== 'native-chat.read-options.failed') return
+      try { deps.log?.(event, { providerId, reason: message.slice(0, 2048) }) } catch { /* Keep the original error. */ }
+    }
+  }
   const folders = createNativeChatFolders({
     store, getLease: scope.getLease, isCurrent: scope.isCurrent,
     defaultProjectPath: deps.defaultProjectPath, chooseFolder: deps.chooseFolder,
@@ -234,9 +243,32 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, onTiming: deps.onTiming })
+  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming })
   const { restore, ...conversations } = createConversations({
-    scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy,
+    scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
+    async forkSession(lease, conversationId, projectFolder, source) {
+      // No beginTurn: the copy must never acquire a credential or be able to ask the model.
+      const runtime = createRuntime({ lease, providerId: 'codex', conversationId, isCurrent: () => scope.isCurrent(lease) })
+      const guard = createNativeChatGuard(runtime.adapter, {
+        initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues, log: openLog('codex'),
+      })
+      checks.add(guard)
+      try {
+        const { modelId, reasoningEffort, permissionMode, interactionMode } = source.selection
+        const opened = take(await guard.openOrResumeSession({
+          projectFolder, modelId, reasoningEffort, permissionMode, interactionMode, sessionRevision: lease.sessionRevision,
+          forkFromNativeSessionId: source.nativeSessionId,
+        }))
+        if (opened.resumed || !validId(opened.nativeSessionId) || opened.nativeSessionId === source.nativeSessionId) reject('CONVERSATION_READ_FAILED')
+        if (opened.permissionMode !== permissionMode) reject('PERMISSION_MODE_UNSUPPORTED')
+        if (opened.modelId && opened.modelId !== modelId) reject('MODEL_UNAVAILABLE')
+        return opened.nativeSessionId
+      } finally {
+        // Release the new writer before handing the new conversation to the regular send path.
+        const closed = await guard.shutdown().finally(() => checks.delete(guard))
+        if (!closed.ok || !closed.data.closed) reject('BACKEND_GUARD_BLOCKED')
+      }
+    },
     keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
   })
   function room(id: string): ChatRoom {
@@ -389,7 +421,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     },
     ...attachments.methods,
     getFileChangeDiff: unsupported, openFileChangeInSystemApp: unsupported, revealFileChangeInFolder: unsupported,
-    openInNativeApp: unsupported, forkConversationToCli: unsupported, compactContext: unsupported,
+    openInNativeApp: unsupported, compactContext: unsupported,
     getVoiceInputState: unsupported, downloadVoiceModel: unsupported, cancelVoiceModelDownload: unsupported,
     openSystemMicrophoneSettings: unsupported, startVoiceInput: unsupported, stopVoiceInput: unsupported,
   }

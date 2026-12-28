@@ -1,5 +1,8 @@
+import { useState } from 'react'
+import { describeSupportLoss, useSupportWarning } from '../pages/account/SupportDraftWarning'
 import { Avatar } from '../ui/Avatar'
-import { MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
+import { Button, MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
+import { useDeliberateClick } from '../ui/deliberate-click'
 import { Icon, type IconName } from '../ui/Icon'
 import { PopoverCard } from '../ui/Popover'
 import { formatBalance } from './balance'
@@ -40,6 +43,24 @@ interface AccountMenuEntry {
 
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
+  const { pending } = useSupportWarning()
+  const [asking, setAsking] = useState(false)
+  const confirm = useDeliberateClick()
+  if (asking && !pending) setAsking(false)
+
+  if (asking && pending) {
+    return (
+      <PopoverCard>
+        <div className="account-switcher-ask" role="alertdialog" aria-label="退出登录" aria-describedby="support-sign-out">
+          <p id="support-sign-out">{describeSupportLoss(pending, '退出登录')}</p>
+          <div>
+            <Button variant="quiet" autoFocus onClick={() => setAsking(false)}>取消</Button>
+            <Button variant="danger" onClick={(event) => confirm(event, props.onSignOut)}>退出登录</Button>
+          </div>
+        </div>
+      </PopoverCard>
+    )
+  }
 
   function renderRows(entries: ReadonlyArray<AccountMenuEntry>) {
     return entries.filter(({ target }) => openFeatures.has(target)).map(({ target, icon, label, hint = '', accentHint }) => (
@@ -73,7 +94,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={props.onSignOut} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending ? setAsking(true) : props.onSignOut()} />
       </PopoverCard>
     </>
   )

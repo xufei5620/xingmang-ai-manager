@@ -2,7 +2,7 @@ import path from 'node:path'
 import { redactSecretPatterns } from '../../redaction-patterns'
 import { resolveRelocatedPath } from '../../relocated-folders'
 import { redactChatContentText } from '../events'
-import { mapErrorToNativeChatError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
+import { mapErrorToNativeChatError, toChatUiError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
 import { isPathInside } from './history-files'
 import type {
   HistoryActivityKind,
@@ -133,15 +133,25 @@ export interface HistoryTurnBuilder {
 
 type Draft = { -readonly [K in keyof HistoryMessageRecord]: HistoryMessageRecord[K] }
 
+// Pages slice the original messages. Keep positive evidence on the tail
+// when the answer may be cut off, without adding a field to IPC or the index.
+const tailsAfterAnswer = new WeakSet<HistoryMessageRecord>()
+
+export function followsCompletedAnswer(message: HistoryMessageRecord): boolean {
+  return tailsAfterAnswer.has(message)
+}
+
 function capText(text: string, maximum: number): string {
   return text.length > maximum ? text.slice(0, maximum) : text
 }
 
 function toFailure(error: unknown): UiDomainError<ChatErrorCode> {
-  const { chatErrorCode, customerMessage, retryable, actionHint } = mapErrorToNativeChatError(error, {
+  const mapped = mapErrorToNativeChatError(error, {
     fallbackCode: 'PROVIDER_RESPONSE_FAILED',
   })
-  return { code: chatErrorCode, customerMessage, retryable, ...(actionHint ? { actionHint } : {}) }
+  // The transcript has no account or gateway evidence. Only a matching receipt may suggest a top-up.
+  return toChatUiError(mapped.chatErrorCode === 'INSUFFICIENT_BALANCE'
+    ? mapErrorToNativeChatError({ code: 'MODEL_TEMPORARILY_UNAVAILABLE' }) : mapped)
 }
 
 function mergeFileChange(
@@ -291,6 +301,11 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       if (!closing && (end.kind !== 'completed' || changes.size > 0)) {
         closing = push('end', 'assistant', '', at ?? last?.createdAt ?? new Date(0).toISOString())
       }
+      // 整轮标成完成却只留下步骤时，切页前记下这轮没有正文。单看末页的一步，
+      // 分不出之前是否已给过答复。是否真的中断仍要由同一轮的拒绝记录确认。
+      const tail = closing ?? last
+      if (end.kind === 'completed' && hasProgress && tail && !closing?.content) tail.hasProgress = true
+      if (end.kind === 'completed' && closing?.content.trim() && last && last !== closing) tailsAfterAnswer.add(last)
       if (closing) {
         if (changes.size > 0) {
           const items = [...changes.values()]
@@ -306,7 +321,6 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
         if (end.kind === 'failed') {
           closing.status = 'failed'
           closing.failure = toFailure(end.error)
-          if (closing.failure.code === 'INSUFFICIENT_BALANCE') closing.stopReason = 'insufficient-balance'
           if (closing.failure.code === 'CONTEXT_FULL') closing.stopReason = 'context-full'
         }
       }

@@ -7,12 +7,49 @@ import { createLoginActions } from './login-actions'
 const session = createFakeSession()
 const typed: LoginSubmitPayload = { site: 'xingmang', step: 'in', mode: 'pwd', identifier: 'member@example.com', username: '', password: 'typed-password', useSavedPassword: false, rememberPassword: true, code: '', backupCode: '', resetToken: '', inviteCode: '' } as LoginSubmitPayload
 
-function open(account: Partial<AccountDomainService>) {
+function open(account: Partial<AccountDomainService>, site: LoginSubmitPayload['site'] = 'xingmang') {
   const onSignedIn = vi.fn()
-  return { onSignedIn, actions: createLoginActions({ account: createFakeBridge({ account }).bridge.account, site: 'xingmang', codeLoginEnabled: false, onSignedIn }) }
+  return { onSignedIn, actions: createLoginActions({ account: createFakeBridge({ account }).bridge.account, site, codeLoginEnabled: false, onSignedIn }) }
 }
 
 describe('login actions', () => {
+  describe.each(['xingmang', 'legacy'] as const)('%s sign-in', (site) => {
+    it('asks for a password without blaming the saved password when the local read failed', async () => {
+      const customerMessage = '未能读取本机保存的登录信息，请重新输入密码。'
+      const { actions } = open({ login: async () => ({ ok: false, error: { code: 'INVALID_CREDENTIALS', customerMessage, retryable: false, storedCredentialUnavailable: true } }) }, site)
+      const result = await actions.onSubmit({ ...typed, site, useSavedPassword: true, password: '' })
+      expect(result).toMatchObject({ error: { message: customerMessage }, clearSavedPassword: true, focusField: 'pwd' })
+      expect(result).not.toHaveProperty('error.problemCode')
+    })
+
+    it.each([
+      ['连接账号服务超时，请检查网络后重试。', 'P05-app-time'],
+      ['系统中设置的代理无法连接，请检查代理或加速设置后重试。', 'P05-app-proxy'],
+      ['设备当前未连接网络，请先连接网络后重试。', 'P05-app-net'],
+      ['本次连接的安全证书日期不符。', 'P05-app-cert'],
+    ])('preserves the network guidance and %s on typed, remembered and saved-account attempts', async (customerMessage, problemCode) => {
+      const fail = async () => ({ ok: false as const, error: { code: 'NETWORK_ERROR' as const, customerMessage, retryable: true, problemCode } })
+      const { actions } = open({ login: fail, switchSavedAccount: fail }, site)
+      for (const result of [await actions.onSubmit({ ...typed, site }), await actions.onSubmit({ ...typed, site, useSavedPassword: true, password: '' }), await actions.onSelectSavedAccount('s8')]) {
+        expect(result).toMatchObject({ error: { message: customerMessage, problemCode, highlightBox: false } })
+        expect(result).not.toHaveProperty('clearSavedPassword')
+      }
+    })
+  })
+
+  it('keeps the problem code on password, saved-account and two-factor errors without changing recovery actions', async () => {
+    const problemCode = 'P05-app-auth'
+    const { actions } = open({
+      login: async () => ({ ok: false, error: { code: 'INVALID_CREDENTIALS', customerMessage: '登录失败', retryable: false, problemCode } }),
+      switchSavedAccount: async () => ({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '连接失败', retryable: true, problemCode: 'P05-app-net' } }),
+      submitTwoFactorCode: async () => ({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED', customerMessage: '验证已超时', retryable: false, problemCode } }),
+    })
+    await expect(actions.onSubmit(typed)).resolves.toMatchObject({ error: { problemCode, action: { kind: 'forgot-password' } }, focusField: 'pwd' })
+    await expect(actions.onSubmit({ ...typed, useSavedPassword: true })).resolves.toMatchObject({ error: { problemCode }, clearSavedPassword: true })
+    await expect(actions.onSelectSavedAccount('s8')).resolves.toMatchObject({ error: { problemCode: 'P05-app-net', highlightBox: false } })
+    await expect(actions.onVerifyCode('123456', 'two-factor')).resolves.toMatchObject({ nextStep: 'in', error: { problemCode, field: 'pwd', highlightBox: false } })
+  })
+
   it('signs in with the typed password', async () => {
     const login = vi.fn(async () => uiOk({ status: 'authenticated' as const, session }))
     const { actions, onSignedIn } = open({ login })

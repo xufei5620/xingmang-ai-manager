@@ -6,6 +6,7 @@ import { AvatarDialog } from '../../../pages/account/AvatarDialog'
 import { PasswordDialog } from '../../../pages/account/PasswordDialog'
 import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
+import { useSupportWarning } from '../../../pages/account/SupportDraftWarning'
 import type { AccountDevices } from '../../../pages/account/types'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
@@ -72,6 +73,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const [unsavedBoardCount, setUnsavedBoardCount] = useState(0)
   const [codeNote, setCodeNote] = useState('')
   const leave = useLeaveGuard()
+  const { pending: supportDraft } = useSupportWarning()
   const [photo, setPhoto] = useState<{ file: File }>()
   const [mailSentAt, setMailSentAt] = useState<number | null>(null)
   const capabilities = local.status === 'ready' && data.status === 'ready' ? local.value.session.capabilities : null
@@ -228,7 +230,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
           }}
         />
       )}
-      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} unsavedBoardCount={unsavedBoardCount} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
+      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} unsavedBoardCount={unsavedBoardCount} supportDraft={supportDraft} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
     </>
   )
 }

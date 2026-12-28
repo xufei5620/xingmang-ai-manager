@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
 import { ReloginDialog } from '../../app/ReloginDialog'
-import { offlineFailureMessage } from '../../pages/login/login-state'
+import { LeaveUnsavedDialog } from '../../pages/account/LeaveUnsavedDialog'
+import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/account/SupportDraftWarning'
 import { restartAppLabel } from './login-actions'
 
 export interface HostReloginProps {
@@ -18,23 +19,61 @@ export interface HostReloginProps {
 
 export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFactor, onForgotPassword, onSwitchAccount, onRestartApp }: HostReloginProps) {
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
-  const [restartNeeded, setRestartNeeded] = useState(false)
+  const [error, setError] = useState<{ message: string; problemCode?: string; restartNeeded?: boolean }>()
+  const { pending } = useSupportWarning()
+  const [leaving, setLeaving] = useState<{ proceed(): void; switching: boolean }>()
+  if (leaving && !pending) setLeaving(undefined)
+
+  // 原地续登不用问。去登录页后能改登别的账号，退出这一页前先提醒。
+  function leave(proceed: () => void, switching = false) {
+    if (pending) setLeaving({ proceed, switching })
+    else proceed()
+  }
 
   async function submit(loginPassword: string) {
     setBusy(true)
     setError(undefined)
-    setRestartNeeded(false)
     const result = await account.reauthenticate({ loginPassword }).catch(() => undefined)
     setBusy(false)
-    if (!result) setError('登录失败，请重试')
+    if (!result) setError({ message: '登录失败，请重试' })
     else if (!result.ok) {
-      setError(result.error.code === 'INVALID_CREDENTIALS' ? '密码错误' : result.error.code === 'NETWORK_ERROR' ? offlineFailureMessage : result.error.customerMessage)
-      setRestartNeeded(result.error.actionHint === 'restart-app')
+      const { code, customerMessage, actionHint, problemCode } = result.error
+      setError({
+        message: code === 'INVALID_CREDENTIALS' ? '密码错误' : customerMessage,
+        problemCode,
+        restartNeeded: actionHint === 'restart-app',
+      })
     }
     else if (result.data.status === 'authenticated') onSignedIn(result.data.session)
-    else onTwoFactor()
+    else leave(onTwoFactor)
   }
 
-  return <ReloginDialog name={name} accountLabel={accountLabel} busy={busy} error={error} errorAction={restartNeeded ? { label: restartAppLabel, onSelect: onRestartApp } : undefined} onSubmit={(password) => void submit(password)} onForgotPassword={onForgotPassword} onSwitchAccount={onSwitchAccount} />
+  return (
+    <>
+      <ReloginDialog
+        name={name}
+        accountLabel={accountLabel}
+        draftNotice={pending && describeSupportAfterRelogin(pending)}
+        busy={busy}
+        error={error?.message}
+        problemCode={error?.problemCode}
+        errorAction={error?.restartNeeded ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
+        onSubmit={(password) => void submit(password)}
+        onForgotPassword={() => leave(onForgotPassword)}
+        onSwitchAccount={() => leave(onSwitchAccount, true)}
+      />
+      {leaving && pending && (
+        <LeaveUnsavedDialog
+          switching={leaving.switching}
+          unsavedBoardCount={0}
+          supportDraft={pending}
+          onLeave={() => {
+            setLeaving(undefined)
+            leaving.proceed()
+          }}
+          onClose={() => setLeaving(undefined)}
+        />
+      )}
+    </>
+  )
 }

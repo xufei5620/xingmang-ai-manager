@@ -18,6 +18,9 @@
 .first-run-bar-text > * { white-space: nowrap; }
 .first-run-bar-text > span { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
 .first-run-bar:is(.waiting, .failed) .first-run-bar-text { flex-wrap: wrap; row-gap: 2px; min-width: 0; }
+.first-run-bar.failed:has(> .xm-problem-code) { flex-wrap: wrap; row-gap: 6px; }
+.first-run-bar.failed:has(> .xm-problem-code) .first-run-bar-text { flex-basis: 13em; }
+.first-run-bar.failed:has(> .xm-problem-code) .first-run-bar-text > * { white-space: normal; }
 .first-run-bar:has(> .first-run-progress) .first-run-bar-text { flex: none; }
 .first-run-stage { width: 114px; flex: none; color: var(--ink-3); white-space: nowrap; }
 .first-run-bar .first-run-progress, .first-run-others .first-run-progress { flex: 1; height: 6px; }
@@ -67,6 +70,7 @@
 .first-run-card b { font-size: 16px; line-height: 1.5; }
 .first-run-card > b { display: block; }
 .first-run-card > p { margin: 3px 0 14px; font-size: 14px; color: var(--ink-2); }
+.first-run-card > p:has(> .xm-problem-code) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .first-run-card.failed { background: #fdf1ef; box-shadow: inset 0 0 0 1px #cf5a4e40, var(--shadow-card); }
 .xm-app[data-theme='dark'] .first-run-card.failed { background: #3a2226; }
 .first-run-card.waiting { display: flex; align-items: center; gap: 12px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line), var(--shadow-card); }

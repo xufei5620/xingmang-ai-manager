@@ -18,11 +18,11 @@ import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import type { RelayBackendClient, RelayBackendCapabilities, RelayTopupCheckout } from '../relay-backend'
-import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
+import { sub2ApiPayable, withSub2ApiBillingCheck } from '../sub2api-billing-check'
 import type { BillingPaymentStore } from './billing-payment-store'
-import { createBillingPayments, type PaymentDraft } from './billing-payments'
+import { createBillingPayments, type PaymentAttempt, type PaymentDraft } from './billing-payments'
 import { createBillingBalance, type BillingReadObservers } from './billing-balance'
-import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
+import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, rejectChangedTopup, rejectUnconfirmedPrice, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
 import { toUiSubscriptionPlans, toUiSubscriptionSelf } from './billing-subscriptions'
 
 type BillingClient = Pick<RelayBackendClient,
@@ -83,14 +83,15 @@ function topupInfo(info: NewApiTopupInfo) {
     amountOptions: [...info.amountOptions], discounts: { ...info.discounts },
     ...(info.creditMultiplier !== undefined ? { creditMultiplier: info.creditMultiplier } : {}),
     ...(info.creditUnknownFrom !== undefined ? { creditUnknownFrom: info.creditUnknownFrom } : {}),
-    paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup }) => ({
-      type, displayName: name, provider, minTopup,
+    paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup, currency }) => ({
+      type, displayName: name, provider, minTopup, ...(currency !== undefined ? { currency } : {}),
     })),
   }
 }
 
 /** 这一单真正要收多少，以站点下单时给的为准：标价和试算都可能差手续费、汇率。没给就是 null，不猜。 */
 export function checkoutPayable(checkout: RelayTopupCheckout | NewApiSubscriptionCheckout): PaymentDraft['payable'] {
+  if (!isRecord(checkout)) return rejectBilling('PAYMENT_WINDOW_REJECTED')
   if ('payable' in checkout && checkout.payable) {
     return { amount: checkout.payable.amount, currency: checkout.payable.currency }
   }
@@ -243,10 +244,6 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   type PaymentTicket = { lease: BillingLease; tradeNo: string | null; closed: boolean; owner: object }
   let pending: PaymentTicket | null = null
   let windowOwner: object | null = null
-  function checkoutTradeNo(checkout: unknown): string | null {
-    if (!isRecord(checkout)) rejectBilling('PAYMENT_WINDOW_REJECTED')
-    return typeof checkout.tradeNo === 'string' ? checkout.tradeNo : null
-  }
   function mutate<T>(work: (lease: BillingLease) => Promise<T>, checkout = false) {
     return run(async lease => {
       if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen()))) {
@@ -280,14 +277,24 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     return result
   }
   /** 先记下这一单再开窗口；回到同一单时用的还是这份结账信息，不会再向站点下单。 */
-  async function track(lease: BillingLease, checkout: { tradeNo: string | null; expiresAt?: string | null }, draft: PaymentDraft, open: () => Promise<unknown>) {
-    const { tradeNo } = checkout
-    if (!payments || !tradeNo) return
-    await payments.begin(lease, tradeNo, checkout.expiresAt ?? null, draft, async current => {
+  async function openOrder<T>(lease: BillingLease, attempt: PaymentAttempt | undefined, checkout: { tradeNo: string | null; expiresAt?: string | null },
+    draft: PaymentDraft, quoted: PaymentDraft['payable'], open: () => Promise<T>) {
+    const tradeNo = typeof checkout.tradeNo === 'string' ? checkout.tradeNo : null
+    if (!payments || !attempt) return presentTracked(lease, tradeNo, open)
+    if (!tradeNo) {
+      attempt.check()
+      if (quoted && (quoted.amount !== draft.payable?.amount || quoted.currency !== draft.payable.currency)) rejectUnconfirmedPrice(false)
+      return presentTracked(lease, tradeNo, open)
+    }
+    const activate = await payments.prepare(lease, tradeNo, checkout.expiresAt ?? null, draft, async current => {
       if (writing) rejectBilling('BACKEND_GUARD_BLOCKED')
       const token = writing = {}
-      try { await present(current, tradeNo, open) } finally { if (writing === token) writing = null }
+      // 只有真正尝试开窗后才可能记为「未确认」，被别的写操作拦下时保留原状态。
+      try { await presentTracked(current, tradeNo, open) } finally { if (writing === token) writing = null }
     })
+    const pendingConfirmation = activate(attempt, quoted)
+    if (pendingConfirmation) return pendingConfirmation
+    return presentTracked(lease, tradeNo, open)
   }
   async function presentTracked<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {
     try { return await present(lease, tradeNo, open) } catch (error) {
@@ -327,49 +334,88 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       return { closed: true as const }
     })
   }
+  // 充值页把最后一次报价、查看规则和下单串行。只留本次登录最近的一份，不把预取的其他档位当成确认。
+  let shownTopup: { lease: BillingLease; info: ReturnType<typeof topupInfo> } | undefined
+  let shownPrice: { lease: BillingLease; amount: number; payableAmount: number } | undefined
   const topup = {
     getTopupInfo: () => run(async lease => {
       requireBilling()
-      return topupInfo(await paymentInfo(lease))
+      const info = topupInfo(await paymentInfo(lease))
+      check(lease)
+      shownTopup = { lease, info }
+      return info
     }, true),
-    quoteTopupAmount: (input: unknown) => run(async () => {
+    quoteTopupAmount: (input: unknown) => run(async lease => {
       requireBilling()
       const amount = parseBilling(() => parseAccountTopupAmountInput(fields(input, ['amount'])))
       const quote = await client.quoteTopupAmount(amount)
+      check(lease)
+      shownPrice = { lease, amount: quote.amount, payableAmount: quote.payableAmount }
       return { amount: quote.amount, payableAmount: quote.payableAmount }
     }, true),
     createTopupPayment: (input: unknown) => mutate(async lease => {
       requireBilling()
       const parsed = parseBilling(() => parseAccountTopupPaymentInput(input))
+      const offer = shownTopup
+      const price = shownPrice
+      const attempt = await payments?.assertCanStart(lease)
+      check(lease)
+      if (price && (!scope.active(price.lease) || price.amount !== parsed.amount)) rejectChangedTopup()
+      // 星芒站有单独的报价接口。历史站的报价和规则来自同一个接口，不能分两次取。
+      if (price && lease.siteId === 'xm') {
+        const latest = await client.quoteTopupAmount({ amount: parsed.amount })
+        check(lease)
+        if (latest.amount !== parsed.amount || latest.payableAmount !== price.payableAmount) rejectChangedTopup()
+      }
       const info = await paymentInfo(lease)
       // 余额试算和下单只走易支付。其余渠道供支持它们的订阅套餐使用。
       const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
       if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
-      await payments?.assertCanStart(lease)
+      const previousMethod = offer?.info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
+      if (offer && (!scope.active(offer.lease) || !previousMethod || previousMethod.currency !== method.currency
+        || offer.info.discounts[parsed.amount] !== info.discounts[parsed.amount]
+        || offer.info.creditMultiplier !== info.creditMultiplier
+        || (parsed.amount >= (offer.info.creditUnknownFrom ?? Infinity)) !== (parsed.amount >= (info.creditUnknownFrom ?? Infinity)))) {
+        rejectChangedTopup()
+      }
+      if (lease.siteId === 'api' && price && (info.rechargeFeeRate === undefined
+        || sub2ApiPayable(parsed.amount, info.rechargeFeeRate) !== price.payableAmount)) rejectChangedTopup()
+
+      const beforeOrder = () => {
+        check(lease)
+        if (price !== shownPrice || offer !== shownTopup) rejectChangedTopup()
+        attempt?.check()
+      }
+      beforeOrder()
+      // 主进程跟单开启时，客户端若先等了登录续期，也必须在真正发送前再看一次。
+      const checkout = attempt
+        ? await client.createTopupPayment(parsed, beforeOrder)
+        : await client.createTopupPayment(parsed)
       check(lease)
-      const checkout = await client.createTopupPayment(parsed)
-      check(lease)
-      const tradeNo = checkoutTradeNo(checkout)
-      const open = () => openTopupCheckout(checkout, paymentWindow, options.parent?.())
-      await track(lease, checkout, {
+      // 只比较客户实际看到的应付金额。历史站没有给出明确币种或只有试算时，不猜人民币。
+      const priced = lease.siteId === 'xm' || (method.currency === 'CNY' && info.creditMultiplier !== undefined
+        && parsed.amount < (info.creditUnknownFrom ?? Infinity))
+      const quoted = price && priced ? { amount: price.payableAmount, currency: 'CNY' } : null
+      return openOrder(lease, attempt, checkout, {
         kind: 'topup', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: parsed.amount,
         creditedUsd: parsed.amount >= (info.creditUnknownFrom ?? Infinity) ? null : info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
         planId: null, planTitle: null,
-      }, open)
-      return presentTracked(lease, tradeNo, open)
+      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
     }, true),
     closePaymentWindow,
-    listTopupOrders: (query?: unknown) => run(async () => {
+    listTopupOrders: (query?: unknown) => run(async lease => {
       requireBilling()
       const input = parseBilling(() => parseAccountTopupOrdersQuery(
         query === undefined ? undefined : fields(query, ['page', 'pageSize', 'keyword']),
       ))
       const { page, pageSize, total, orders } = await client.listTopupOrders(input)
       return { page, pageSize, total, orders: orders.map(order => ({
-        id: order.id, amount: order.amount, paidAmount: order.money,
+        id: order.id, amount: order.amount,
+        paidAmount: lease.siteId === 'api' && !order.paidCurrency ? 0 : order.money,
+        ...(lease.siteId === 'api' ? { paidCurrency: order.paidCurrency ?? null } : {}),
         tradeNo: order.tradeNo, paymentMethod: order.paymentMethod, paymentProvider: order.paymentProvider,
         createdAt: order.createdAt, completedAt: order.completedAt,
         // 钱收到了还没到账的，不能写成待支付或支付失败，客户会再付一次。
@@ -422,6 +468,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const cap = capabilities(lease.siteId)
       if (!cap.supportsSubscriptionOnlinePayment) rejectBilling('UNSUPPORTED')
       const seen = shown
+      const attempt = await payments?.assertCanStart(lease)
       const plan = (await visiblePlans(lease)).find(p => p.id === parsed.planId)
       check(lease)
       if (!plan) return rejectBilling('PLAN_NOT_FOUND')
@@ -430,30 +477,31 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       const method = info.paymentMethods.find(item => item.provider === parsed.provider &&
         (parsed.provider !== 'epay' || item.type === subscriptionPaymentType(parsed)))
       if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
-      await payments?.assertCanStart(lease)
+      const beforeOrder = () => {
+        check(lease)
+        checkPlan(seen, plan)
+        attempt?.check()
+      }
+      beforeOrder()
+      const checkout = attempt
+        ? await client.createSubscriptionPayment(parsed, beforeOrder)
+        : await client.createSubscriptionPayment(parsed)
       check(lease)
-      checkPlan(seen, plan)
-      const checkout = await client.createSubscriptionPayment(parsed)
-      check(lease)
-      const tradeNo = checkoutTradeNo(checkout)
-      const open = () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.())
-      await track(lease, checkout, {
+      return openOrder(lease, attempt, checkout, {
         kind: 'subscription', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
-      }, open)
-      return presentTracked(lease, tradeNo, open)
+      }, { amount: plan.priceAmount, currency: plan.currency.toUpperCase() }, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
     }, true),
     purchaseWithBalance: (input: unknown) => mutate(async lease => {
       if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')
       const id = parseBilling(() => parsePositiveSafeInteger(fields(input, ['planId']).planId, '订阅方案'))
       const seen = shown
+      const attempt = await payments?.assertCanStart(lease)
       const plan = (await visiblePlans(lease)).find(p => p.id === id)
       check(lease)
       if (!plan) return rejectBilling('PLAN_NOT_FOUND')
       if (!plan.allowBalancePay) rejectBilling('UNSUPPORTED')
-      await payments?.assertCanStart(lease)
-      check(lease)
       checkPlan(seen, plan)
       if (plan.currency.toUpperCase() === 'USD') {
         const balance = await client.getBalance()
@@ -463,28 +511,44 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         }
       }
       checkPlan(seen, plan)
+      // 只有发送前被本地拦下，才知道一定没有扣款。发出去以后换人仍然要保留待核对记录。
+      let refusedBeforeSend = false
+      const beforeOrder = () => {
+        try {
+          check(lease)
+          checkPlan(seen, plan)
+          attempt?.check()
+        } catch (error) {
+          refusedBeforeSend = true
+          throw error
+        }
+      }
       const purchase = async () => {
-        const result = await client.purchaseSubscriptionWithBalance(id)
+        beforeOrder()
+        const result = attempt
+          ? await client.purchaseSubscriptionWithBalance(id, beforeOrder)
+          : await client.purchaseSubscriptionWithBalance(id)
         if (!result.purchased) rejectBilling('SERVER_ERROR')
       }
       if (payments) {
         const latestSubscriptionId = await client.getSubscriptionSelf()
           .then(({ allSubscriptions }) => Math.max(0, ...allSubscriptions.map(item => item.id)), () => undefined)
-        check(lease)
-        checkPlan(seen, plan)
+        beforeOrder()
         await payments.spendBalance(lease, {
           ...(latestSubscriptionId === undefined ? {} : { latestSubscriptionId }),
           kind: 'subscription', payable: { amount: plan.priceAmount, currency: plan.currency },
           topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
-        }, purchase, isPurchaseRefused)
+        }, purchase, error => refusedBeforeSend || isPurchaseRefused(error))
       } else await purchase()
       await refresh(lease, true, true)
       return { purchased: true as const }
-    }),
+    }, true),
     closePaymentWindow,
   }
 
   function clear() {
+    shownTopup = undefined
+    shownPrice = undefined
     catalogRead = undefined
     shown = undefined
     writing = pending = null

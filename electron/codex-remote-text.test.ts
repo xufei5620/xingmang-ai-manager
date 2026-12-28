@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   approvalOutcomeTitle,
@@ -156,6 +157,16 @@ describe('codex-remote-text', () => {
 
   it('ignores secrets too short to redact safely', () => {
     expect(redactRemoteText('a b c', { secrets: ['a'], homeDirectory: '' })).toBe('a b c')
+  })
+
+  it('applies the display limit to protected text with random boundary offsets', () => {
+    fc.assert(fc.property(fc.integer({ min: 0, max: 5 }), (offset) => {
+      const prefix = '字'.repeat(99_980 + offset)
+      const marker = 'privateField second half'
+      const shown = redactRemoteText(prefix + ' ' + marker, { homeDirectory: '', secrets: [marker] })
+      expect(shown.includes('privateField')).toBe(false)
+      expect(shown.startsWith(prefix + ' [已隐去]')).toBe(true)
+    }), { numRuns: 8 })
   })
 
   it('hides a secret inside escaped or encoded output', () => {

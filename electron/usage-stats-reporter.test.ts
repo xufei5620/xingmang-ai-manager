@@ -89,6 +89,26 @@ function readState(filePath: string): Record<string, unknown> {
 }
 
 describe('usage stats reporter', () => {
+  it('sends reserved problem counts on the same daily request and confirms just that reservation', async () => {
+    const fetch = fakeFetch()
+    const settle = vi.fn(async () => undefined)
+    const suffix = 'p=1~20261027~0.9.58~windows~P01-cx-dl-cut~1'
+    const { reporter } = reporterWith({
+      fetchImpl: fetch.fetchImpl,
+      problems: {
+        record: vi.fn(), start: vi.fn(), retry: vi.fn(), stop: vi.fn(), discard: async () => {}, idle: async () => {},
+        prepareCounts: async (pathName) => ({
+          pathName: pathName + '&' + suffix, current: () => true, signal: new AbortController().signal, settle,
+        }),
+      },
+    })
+    reporter.record({ kind: 'install', target: 'codex', category: 'network', detail: { step: 'download', reason: 'interrupted' } })
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls).toHaveLength(1)
+    expect(new URL(fetch.calls[0].url).search).toBe('?j=cx~dl~cut~1&' + suffix)
+    expect(settle).toHaveBeenCalledExactlyOnceWith('sent')
+  })
+
   it('never collects or delivers without a readable active batch', async () => {
     const fetch = fakeFetch()
     const collect = vi.fn(async () => snapshot())
@@ -98,6 +118,38 @@ describe('usage stats reporter', () => {
     expect(collect).not.toHaveBeenCalled()
     expect(fetch.calls).toHaveLength(0)
     expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it('retains the original counters if problem data is unavailable or its reservation is revoked', async () => {
+    const stop = new AbortController()
+    const settle = vi.fn(async () => undefined)
+    const fetch = fakeFetch((_url, call) => {
+      if (call === 1) {
+        stop.abort()
+        return offline()
+      }
+      return new Response(null, { status: 404 })
+    })
+    const { reporter } = reporterWith({
+      fetchImpl: fetch.fetchImpl,
+      problems: {
+        record: vi.fn(), start: vi.fn(), retry: vi.fn(), stop: vi.fn(), discard: async () => {}, idle: async () => {},
+        async prepareCounts(pathName) {
+          if (stop.signal.aborted) throw new Error('offline disk')
+          return {
+            pathName: pathName + '?p=1~20261027~0.9.58~windows~P17-app-hang~1',
+            current: () => !stop.signal.aborted, signal: stop.signal, settle,
+          }
+        },
+      },
+    })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await expect(reporter.runOnce()).resolves.toBe('failed')
+    expect(fetch.calls).toHaveLength(1)
+    expect(fetch.calls[0].init.signal?.aborted).toBe(true)
+    expect(settle).toHaveBeenCalledExactlyOnceWith('unsent')
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls[1].url).toMatch(/\/h-s~1$/)
   })
 
   it('refuses to send if the day cannot be saved and retries once storage recovers', async () => {
@@ -149,7 +201,9 @@ describe('usage stats reporter', () => {
           run().catch(error => { console.error(error); process.exitCode = 1 })
         `,
       },
-      bundle: true, platform: 'node', outfile: entry,
+      // The strict queue reader uses jsonc-parser. Its UMD build resolves
+      // sibling modules at runtime, outside the temporary bundle.
+      bundle: true, platform: 'node', outfile: entry, mainFields: ['module', 'main'],
     })
     const filePath = path.join(directory, 'usage-stats.json')
     async function run(phase: string) {
@@ -697,7 +751,10 @@ describe('usage stats reporter', () => {
     expect(fetch.calls).toHaveLength(0)
 
     const entry = path.join(directory, 'reporter.cjs')
-    buildSync({ entryPoints: ['electron/usage-stats-reporter.ts'], bundle: true, platform: 'node', outfile: entry })
+    buildSync({
+      entryPoints: ['electron/usage-stats-reporter.ts'], bundle: true, platform: 'node', outfile: entry,
+      mainFields: ['module', 'main'],
+    })
     const { stdout } = await promisify(execFile)(process.execPath, ['-e', `
       const { createUsageStatsReporter } = require(process.argv[1])
       const reporter = createUsageStatsReporter({

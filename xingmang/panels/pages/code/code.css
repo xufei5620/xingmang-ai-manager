@@ -31,9 +31,8 @@
 .xm-column-folder:is(:hover, :focus-within):has(> .code-project-more) > .xm-column-name { padding-right: 66px; }
 
 /* 顶上一排 */
-.code-bar { position: absolute; left: 18px; right: 146px; top: 10px; height: 44px; display: flex; align-items: center; gap: 9px; }
+.code-bar { position: absolute; left: 18px; right: 14px; top: 10px; height: 44px; display: flex; align-items: center; gap: 9px; }
 .code-bar.wide { left: 12px; }
-[data-platform='macos'] .code-bar { right: 14px; }
 .code-bar > h1 { font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .code-bar .code-expand { margin: 0 -4px 0 -6px; }
 .code-bar .code-folder { width: 32px; height: 32px; margin-left: -4px; color: var(--ink-3); }

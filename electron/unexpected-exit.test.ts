@@ -86,6 +86,19 @@ describe('unexpected exit record', () => {
     expect(takeUnexpectedExitNotice(recordPath, now + 2 * minute)).toBeNull()
   })
 
+  it('passes only previously unreported timestamps to telemetry, independently of the notice window', () => {
+    const recordPath = unexpectedExitRecordPath(dataDirectory())
+    const times: number[] = []
+    recordUnexpectedExit(recordPath, { now: now - 60 * minute, error: 'old' })
+    recordUnexpectedExit(recordPath, { now, error: 'new' })
+    const notice = takeUnexpectedExitNotice(recordPath, now, pending => times.push(...pending))
+    expect(notice?.exits).toEqual([{ at: now, error: 'new' }])
+    expect(times).toEqual([now - 60 * minute, now])
+    recordUnexpectedExit(recordPath, { now: now + minute, error: 'again' })
+    takeUnexpectedExitNotice(recordPath, now + minute, pending => times.push(...pending))
+    expect(times).toEqual([now - 60 * minute, now, now + minute])
+  })
+
   it('records a stop without relaunch when relaunching is not allowed here', () => {
     const recordPath = unexpectedExitRecordPath(dataDirectory())
     expect(recordUnexpectedExit(recordPath, { now, error: 'Error: dev', allowRelaunch: false })).toEqual({ relaunch: false })

@@ -79,6 +79,15 @@ describe('usage stats path', () => {
     expect(buildUsageStatsPath('20261027', snapshot(), sampleCounters)).toBe(sharedSample)
   })
 
+  it('keeps exit times out of the daily counters and request', () => {
+    const legacy = buildUsageStatsPath('20261027', snapshot(), { 'h~e': 1 })
+    fc.assert(fc.property(fc.array(fc.integer()), (exitTimes) => {
+      const counts = countersOf({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
+      expect(counts).toEqual({ 'h~e': 1 })
+      expect(buildUsageStatsPath('20261027', snapshot(), counts)).toBe(legacy)
+    }))
+  })
+
   it('only ever sends to the two fixed origins over https', () => {
     expect(usageStatsOrigins).toEqual(['https://updatesnew.shenfengwl.fun', 'https://xm-direct.solov.cc'])
   })
@@ -297,6 +306,22 @@ describe('anonymous install failure details', () => {
     expect(counts['j~ds~cf~perm']).toBe(2)
     expect(buildUsageStatsPath('20261027', snapshot(), counts)?.split('?')[0]).not.toMatch(/(?:ds|ag|agd)~/)
     expect(() => createInstallFailureObserver(() => { throw new Error('unavailable') })('codex', 'EPERM')).not.toThrow()
+  })
+
+  it('distinguishes tool updates for problem reports while preserving the daily install counters', () => {
+    const operations: UsageOperation[] = []
+    const record = createInstallFailureObserver((operation) => operations.push(operation))
+    const error = new Error('read ECONNRESET')
+    record('codex', error, 'download', 'install')
+    record('codex', error, 'download', 'update')
+    record('codex', new InstallCancelledError(), 'download', 'update')
+    const events = operations.map(usageEventForOperation)
+    const install = { kind: 'install', target: 'codex', category: 'network', detail: { step: 'download', reason: 'interrupted' } }
+    expect(events).toStrictEqual([install, { ...install, toolUpdate: true }])
+    const counts = countersOf(...events.filter((event) => event !== null))
+    expect(counts).toEqual({ 'i~cx~net': 2, 'j~cx~dl~cut': 2 })
+    const legacy = buildUsageStatsPath('20261027', snapshot(), { 'i~cx~net': 2 })
+    expect(buildUsageStatsPath('20261027', snapshot(), counts)).toBe(legacy + '?j=cx~dl~cut~2')
   })
 
   it('keeps legacy counters and the URL bound even when the local store contains all breakdowns', () => {

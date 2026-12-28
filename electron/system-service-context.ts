@@ -64,6 +64,8 @@ import {
   installPythonRuntime as installPythonRuntime312,
 } from './python-runtime'
 import { modelProbeFailurePrefix } from './relay-quota-failure'
+import { environmentHasProxy } from './relay-no-proxy'
+import { relayStatusProbeUrl } from './relay-status-probe'
 import { createRelayEndpointRoutingSnapshot, relayApiProbeBaseUrl, relaySiteForProviderBaseUrl, type RelaySite } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
 import { bypassClosedLoopbackProxies, describeDroppedProxies, probeLoopbackProxy } from './stale-proxy-environment'
@@ -246,6 +248,28 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
       })
     }
     return bypass.env
+  }
+  /**
+   * 电脑里有代理会管到星芒时，这个工具正在用的那条线路不经代理连不连得上（relay-no-proxy.ts）。返回那条线路的
+   * 主机名 = 连得上；null = 连不上，只能照旧走代理；undefined = 不用管：没有代理，或者工具没在用星芒的线路。
+   * env 给 null = 代理写在哪看不到（Mac 的 ~/.zshrc），直接问。
+   */
+  async function relayHostPastProxy(provider: ProviderId, env: NodeJS.ProcessEnv | null): Promise<string | null | undefined> {
+    const { relayBehindSystemProxy, relayReachableDirectly } = serviceOptions
+    if (!relayReachableDirectly) return undefined
+    const site = relaySiteForProviderBaseUrl(activeRelaySite().id, provider, inspectNativeProviderConfig(provider).actualBaseUrl)
+    if (!site) return undefined
+    const url = relayStatusProbeUrl(site)
+    try {
+      if (env && !environmentHasProxy(env) && !await relayBehindSystemProxy?.(url).catch(() => false)) return undefined
+      const reachable = await relayReachableDirectly(url)
+      runtimeLog?.log('info', 'network', 'relay-no-proxy.checked', reachable
+        ? '不经代理连得上星芒，这一次让工具直接连'
+        : '不经代理连不上星芒，这一次照旧跟着电脑里的代理', { provider })
+      return reachable ? new URL(url).hostname : null
+    } catch {
+      return null
+    }
   }
   // 有多少次下载正跑在加速线路上。只用来决定安装源顺序，所以是个计数而不是
   // 布尔：两个工具同时装时，先装完的那个不能把后一个的官方优先撤掉。
@@ -739,6 +763,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     registryMetadataFetch,
     resolveSubprocessProxyEnvironment,
     withoutDeadLoopbackProxies,
+    relayHostPastProxy,
     acceleratedDownloadCount,
     resolveWindowsMachinePathsForService,
     installing,

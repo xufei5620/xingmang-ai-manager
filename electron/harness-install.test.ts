@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
 import * as cliInstall from './cli-install-service'
 import * as commands from './command-runner'
+import { classifyInstallFailure } from './first-run/install-failure'
 import * as managedPaths from './managed-cli-paths'
 import * as managedTrust from './managed-path-trust'
 import * as trustedTemp from './trusted-temp'
@@ -506,6 +507,182 @@ describe('official DeepSeek Harness installation', () => {
     expect(fetchMetadata).not.toHaveBeenCalled()
   })
 
+  it('identifies a timeout checking the local runtime before contacting a registry', async () => {
+    const { options, execute, fetchMetadata } = await fixture()
+    const timeout = commandError('', 'TIMED_OUT', '命令执行时间过长，已中止：node.exe')
+    execute.mockRejectedValueOnce(timeout)
+    const error = await ensureHarnessInstallation(options).catch((cause: unknown) => cause)
+    expect(classifyInstallFailure(error)).toEqual({ restart: false, kind: 'runtime-timeout' })
+    expect(error).toHaveProperty('cause', timeout)
+    expect(execute.mock.calls[0][0].argv).toEqual(['--version'])
+    expect(fetchMetadata).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32').each([
+    Object.assign(new Error('PowerShell'), { killed: true, signal: 'SIGTERM' }),
+    Object.assign(new Error('PowerShell'), { code: 'ETIMEDOUT' }),
+  ])('names an unanswered directory permission check and never continues unverified (%#)', async (timeout) => {
+    const { options, execute, fetchMetadata } = await fixture()
+    vi.spyOn(commands, 'primeTrustedHighIntegrityExecutable').mockResolvedValue()
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(options.userDataDirectory)
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(path.dirname(options.userDataDirectory))
+    vi.spyOn(trustedTemp, 'ensureTrustedDirectory').mockRejectedValue(timeout)
+    const error = await ensureHarnessInstallation({ ...options, windowsExecutionMode: 'trusted-only' }).catch((cause: unknown) => cause)
+    expect(classifyInstallFailure(error)).toEqual({ restart: false, kind: 'permission-timeout' })
+    expect(error).toHaveProperty('cause', timeout)
+    expect(execute).not.toHaveBeenCalled()
+    expect(fetchMetadata).not.toHaveBeenCalled()
+  })
+
+  it('retries both busy directory moves without another download and still verifies the result', async () => {
+    const { options, execute } = await fixture()
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    const rename = fs.promises.rename
+    let backup = 0
+    let promote = 0
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (from === active && ++backup === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      if (to === active && ++promote === 1) throw Object.assign(new Error('denied'), { code: 'EPERM' })
+      await rename(from, to)
+    })
+    const installed = await ensureHarnessInstallation(options)
+    expect([backup, promote]).toEqual([2, 2])
+    expect(execute.mock.calls.filter(([spec]) => spec.argv.includes('ci'))).toHaveLength(1)
+    expect(await inspectHarnessInstallation(options)).toEqual(installed)
+  })
+
+  it('rechecks a busy file in both locations without repeating the install', async () => {
+    const { options, execute } = await fixture()
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    const digest = vi.mocked(bounded.readBoundedFileDigest)
+    const read = digest.getMockImplementation()!
+    const checks = { staged: 0, active: 0 }
+    digest.mockImplementation(async (...args) => {
+      if (path.basename(args[0]) === 'bin.js') {
+        const location = args[0].startsWith(active + path.sep) ? 'active' : 'staged'
+        if (++checks[location] === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      return read(...args)
+    })
+    const result = await ensureHarnessInstallation(options)
+    expect(checks).toEqual({ staged: 2, active: 2 })
+    expect(execute.mock.calls.filter(([spec]) => spec.argv.includes('ci'))).toHaveLength(1)
+    expect(await inspectHarnessInstallation(options)).toEqual(result)
+  })
+
+  it('still rejects a wrong digest on the first successful read after a file lock', async () => {
+    const { options } = await fixture()
+    const digest = vi.mocked(bounded.readBoundedFileDigest)
+    const read = digest.getMockImplementation()!
+    digest.mockRejectedValueOnce(Object.assign(new Error('locked'), { code: 'EACCES' }))
+      .mockImplementationOnce(async (...args) => ({ ...await read(...args), sha256: fakeDigest }))
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('主程序校验失败')
+    expect(digest).toHaveBeenCalledTimes(2)
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+  })
+
+  it('does not download a replacement just because an existing file is briefly in use', async () => {
+    const { options, fetchMetadata } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    vi.mocked(bounded.readBoundedFileDigest).mockRejectedValueOnce(Object.assign(new Error('locked'), { code: 'EBUSY' }))
+    await expect(ensureHarnessInstallation(options)).resolves.toEqual(installed)
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([['EBUSY', 5], ['ENOSPC', 1]] as const)('bounds promotion attempts on %s and restores the old files', async (code, attempts) => {
+    const { options } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(installed.entrypoint, 'old contents')
+    const rename = fs.promises.rename
+    const failure = Object.assign(new Error('rename'), { code })
+    let promotions = 0
+    let restores = 0
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(from)) === 'package') {
+        promotions += 1
+        throw failure
+      }
+      if (path.basename(String(from)) === 'previous-prefix' && ++restores === 1) {
+        throw Object.assign(new Error('busy'), { code: 'EACCES' })
+      }
+      await rename(from, to)
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toBe(failure)
+    expect([promotions, restores]).toEqual([attempts, 2])
+    expect(await fs.promises.readFile(installed.entrypoint, 'utf8')).toBe('old contents')
+  })
+
+  it('checks the current directory again if another file appears while waiting for a retry', async () => {
+    const { options } = await fixture()
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    const customer = path.join(active, 'customer.txt')
+    const rename = fs.promises.rename
+    let attempts = 0
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (from === active && ++attempts === 1) {
+        await fs.promises.writeFile(customer, 'keep me')
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await rename(from, to)
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('未改动原文件')
+    expect(attempts).toBe(1)
+    expect(await fs.promises.readFile(customer, 'utf8')).toBe('keep me')
+  })
+
+  it('cancels a waiting promotion but still puts back the previous directory', async () => {
+    const { options } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(installed.entrypoint, 'old contents')
+    const cancel = new AbortController()
+    const reason = new Error('cancelled while waiting')
+    const rename = fs.promises.rename
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(from)) === 'package') {
+        cancel.abort(reason)
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await rename(from, to)
+    })
+    await expect(ensureHarnessInstallation({ ...options, signal: cancel.signal })).rejects.toBe(reason)
+    expect(await fs.promises.readFile(installed.entrypoint, 'utf8')).toBe('old contents')
+  })
+
+  it('never removes a replacement transaction directory after waiting for a busy rename', async () => {
+    const { options } = await fixture()
+    const root = path.join(options.userDataDirectory, 'harness', 'dsh')
+    const active = path.join(root, version)
+    const rename = fs.promises.rename
+    let replacement = ''
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (from !== active) return rename(from, to)
+      const transaction = path.dirname(String(to))
+      await rename(transaction, path.join(root, 'original'))
+      await fs.promises.mkdir(transaction)
+      replacement = path.join(transaction, 'other.txt')
+      await fs.promises.writeFile(replacement, 'unrelated')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('目录已变化')
+    expect(await fs.promises.readFile(replacement, 'utf8')).toBe('unrelated')
+  })
+
+  it('does not multiply the shared retry budget when retiring a verified backup', async () => {
+    const { options } = await fixture()
+    const rename = fs.promises.rename
+    let retirements = 0
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'superseded-prefix') {
+        retirements += 1
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await rename(from, to)
+    })
+    const installed = await ensureHarnessInstallation(options)
+    expect(retirements).toBe(5)
+    expect(await inspectHarnessInstallation(options)).toEqual(installed)
+  })
+
   it.runIf(process.platform === 'win32')('verifies existing machine ACLs without changing them on a cold start', async () => {
     const { options, fetchMetadata, execute } = await fixture()
     const installed = await ensureHarnessInstallation(options)
@@ -545,6 +722,28 @@ describe('official DeepSeek Harness installation', () => {
     expect(script).toContain('LanguageMode')
     expect(script).not.toMatch(/::new\(|Add-Type|\[pscustomobject\]/i)
     expect(script).not.toMatch(/Set-Acl|icacls|SetAccessControl/i)
+  })
+
+  it.runIf(process.platform === 'win32')('does not replace an existing version when its permission probe times out', async () => {
+    const { options, execute, fetchMetadata } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(path.dirname(options.userDataDirectory))
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(options.userDataDirectory)
+    vi.spyOn(trustedTemp, 'ensureTrustedDirectory').mockResolvedValue()
+    vi.spyOn(commands, 'primeTrustedHighIntegrityExecutable').mockResolvedValue()
+    vi.mocked(commands.isTrustedHighIntegrityExecutable).mockImplementation((file) => file !== active)
+    vi.spyOn(elevation, 'resolveWindowsPowerShellExecutable').mockReturnValue('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+    vi.spyOn(commands, 'trustedCommandEnvironment').mockImplementation((env) => ({ ...env }))
+    vi.spyOn(commands, 'runCommand').mockRejectedValue(commandError('', 'TIMED_OUT'))
+    const machine = { ...options, windowsExecutionMode: 'trusted-only' as const }
+    await expect(inspectHarnessInstallation(machine)).resolves.toBeNull()
+    execute.mockClear()
+    const error = await ensureHarnessInstallation(machine).catch((cause: unknown) => cause)
+    expect(classifyInstallFailure(error)).toEqual({ restart: false, kind: 'permission-timeout' })
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+    expect(await fs.promises.readFile(installed.entrypoint, 'utf8')).toBe(fakeEntrypoint)
   })
 
   it('does not publish a staged install after cancellation and cleans up its private cache', async () => {

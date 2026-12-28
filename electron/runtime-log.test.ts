@@ -4,6 +4,9 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CommandRunnerError } from './command-runner'
+import { describeBundleLogEntry } from './diagnostic-bundle/bundle'
+import { buildLogExport, presentLogEntries } from './diagnostic-bundle/log-view'
+import * as redaction from './diagnostic-bundle/redactor'
 import {
   buildFeedbackAccountLine,
   describeRuntimeLogWriteFailure,
@@ -64,6 +67,43 @@ function writeArchive(store: RuntimeLogStore, index: number, message: string): v
 }
 
 describe('summarizeRuntimeLogFile', () => {
+  it('keeps ordinary arguments but removes values following credential flags from old logs', () => {
+    const [entry] = summarizeRuntimeLogFile(JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+      message: '工具失败', detail: { argv: ['run', '--token', 'argumentMarker', '--verbose'] },
+    })).entries
+    expect(entry.detail?.argv).toEqual(['run', '--token', '[REDACTED]', '--verbose'])
+  })
+
+  it('protects dynamic field names and hides structured credentials before retaining old entries', () => {
+    const line = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+      message: '重试失败',
+      detail: {
+        'token=fieldMarker': 'ignored',
+        'signing_key': { value: 'nestedMarker' },
+        list: [{ passwd: [99007654, 'arrayMarker'] }],
+        keyboard: 'us',
+      },
+    })
+    const [entry] = summarizeRuntimeLogFile(line).entries
+    expect(JSON.stringify(entry)).not.toMatch(/fieldMarker|nestedMarker|99007654|arrayMarker/)
+    expect(entry.detail?.keyboard).toBe('us')
+  })
+
+  it('does not retain credentials in property names or non-string values with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 10000000, max: 99999999 }), fc.constantFrom('passwd', 'api_key', 'client_secret'), (number, field) => {
+      const marker = 'fieldMarker' + number
+      const line = JSON.stringify({
+        id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'system', event: 'failed',
+        message: '正常', detail: { ['token=' + marker]: 'ignored', [field]: [number, { marker }], attempts: 2 },
+      })
+      const { detail } = summarizeRuntimeLogFile(line).entries[0]
+      expect(JSON.stringify(detail)).not.toContain(String(number))
+      expect(detail?.attempts).toBe(2)
+    }))
+  })
+
   it('counts every line but only sanitizes the ones a snapshot can show', () => {
     const line = (index: number) => JSON.stringify({
       id: `id-${index}`, timestamp: '2026-09-22T00:00:00.000Z',
@@ -129,6 +169,355 @@ describe('summarizeRuntimeLogFile', () => {
 })
 
 describe('RuntimeLogStore', () => {
+  it('never turns binary content into a list of bytes on disk or in a report', async () => {
+    const store = createStore()
+    store.log('info', 'service', 'step', '收到附件', {
+      buffer: Buffer.from([177, 185, 193]), view: new Uint8Array([177, 185, 193]), attempts: 3,
+    })
+    const snapshot = await store.snapshot()
+    expect(snapshot.entries[0].detail?.attempts).toBe(3)
+    for (const output of [fs.readFileSync(store.filePath, 'utf8'), JSON.stringify(snapshot), await store.feedbackReport()]) {
+      expect(output).not.toContain('"0":177')
+    }
+  })
+
+  it('blocks the recovery report when the assembled output cannot be verified', async () => {
+    const create = redaction.createBundleRedactor
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => ({
+      ...create(context), isClean: (value) => !value.includes('反馈与诊断') || !value.includes('运行日志:'),
+    }))
+    await expect(createStore().feedbackReport()).rejects.toThrow()
+  })
+
+  it.each(['newline', 'tab', 'error'])('includes verified multiline details in preview and recovery reports (%s)', async (kind) => {
+    const store = createStore()
+    const json = '{\n  "attempt": 3,\n  "password": "fixtureMarker"' + (kind === 'tab' ? '\t' : '\n') + '}'
+    store.log('info', 'main', 'before', '读取完成')
+    store.log('error', 'install', 'failed', '安装失败', kind === 'error' ? { error: new Error(json) } : { stderr: json })
+    store.log('info', 'main', 'after', '检查完成')
+    const request = store.prepareFeedback()
+    for (const text of [(await request.capture(600, 2_000_000)).text, await store.feedbackReport()]) {
+      expect(text).toContain('读取完成')
+      expect(text).toContain('安装失败')
+      expect(text).toContain('attempt')
+      expect(text).not.toContain('fixtureMarker')
+      expect(text).toContain('检查完成')
+      expect(request.redactor.isClean(text)).toBe(true)
+    }
+  })
+
+  it('isolates unverifiable entries and still checks the complete assembled report', async () => {
+    const create = redaction.createBundleRedactor
+    const checked: string[] = []
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => {
+      const guard = create(context)
+      return {
+        ...guard,
+        isClean(value, fields) {
+          checked.push(value)
+          return !value.includes('无法核对') && guard.isClean(value, fields)
+        },
+      }
+    })
+    const store = createStore()
+    store.log('info', 'main', 'first', '记录一')
+    store.log('warn', 'main', 'bad', '无法核对', { detail: '不应单独留下' })
+    store.log('info', 'main', 'second', '记录二')
+    store.log('warn', 'main', 'bad', '旧记录', { detail: '无法核对' })
+    store.log('info', 'main', 'third', '记录三')
+    const report = await store.captureFeedbackReport()
+    expect(report.entries).toBe(5)
+    expect(report.text).toMatch(/记录一.*已隐去.*记录二.*已隐去.*记录三/s)
+    expect(report.text).not.toMatch(/无法核对|不应单独留下/)
+    expect(checked).toContain(report.text)
+  })
+
+  it('keeps neighboring records in reports with random mixed log details', async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({
+        note: fc.string({ maxLength: 80 }),
+        gap: fc.constantFrom('\r\n', '\n', '\t', ' ', ''),
+        kind: fc.constantFrom('stderr', 'error', 'reason'),
+      }), { minLength: 1, maxLength: 6 }),
+      async (mixed) => {
+        const store = createStore()
+        store.log('info', 'install', 'start', '开始检查')
+        for (const { note, gap, kind } of mixed) {
+          const detail = JSON.stringify({ note, password: 'fixtureMarker' }).slice(0, -1) + gap + '}'
+          store.log('warn', 'install', 'retry', '等待重试', { [kind]: detail })
+        }
+        store.log('info', 'install', 'end', '检查结束')
+        const report = await store.feedbackReport()
+        expect(report).toMatch(/开始检查.*检查结束/s)
+        expect(report).not.toContain('fixtureMarker')
+        expect(store.prepareFeedback().redactor.isClean(report)).toBe(true)
+      },
+    ), { numRuns: 24 })
+  })
+
+  it('removes personal names and paths from recovery reports and custom descriptions without rewriting the log', async () => {
+    vi.spyOn(os, 'hostname').mockReturnValue('deskMarker')
+    const store = createStore()
+    const line = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'deskMarker', event: 'failed',
+      message: '读取 D:\\workMarker\\notesMarker.txt 失败', detail: { '/Users/dirMarker/docs/fileMarker.json': '打开失败' },
+    }) + '\n'
+    fs.writeFileSync(store.filePath, line, 'utf8')
+    store.attachHostDescriber(async () => ['主机 deskMarker'])
+    store.attachEnvironmentDescriber(async () => ['安装于 /home/toolMarker/client/config.toml'])
+    store.attachSelfCheckDescriber(async () => ['检查失败 /Users/checkMarker/logs/config.toml'])
+    const recovery = await store.feedbackReport()
+    const custom = await store.captureFeedbackReport(200, 200_000, () => '打开失败 /Users/customMarker/notes.txt')
+    for (const output of [recovery, custom.text]) {
+      expect(output).not.toMatch(/(?:desk|work|notes|dir|file|tool|check|custom)Marker/)
+      expect(output).toContain('打开失败')
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8')).toBe(line)
+  })
+
+  it('shares known values with the self-check, protects values crossing field limits and leaves local logging independent', async () => {
+    const store = createStore()
+    const sensitive = 'crossMarkerLongOpaqueValue'
+    const describe = vi.fn(() => ({ userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [sensitive] }))
+    store.attachFeedbackRedaction(describe)
+    const selfCheck = vi.fn(async () => ['检查完成 ' + sensitive])
+    store.attachSelfCheckDescriber(selfCheck)
+    store.attachHostDescriber(async () => ['字'.repeat(8_180) + ' ' + sensitive])
+    store.log('warn', '字'.repeat(68) + ' ' + sensitive, '字'.repeat(108) + ' ' + sensitive, '正常记录 ' + sensitive, {
+      [sensitive]: '普通内容',
+      nested: '字'.repeat(8_180) + ' ' + sensitive,
+    })
+    await store.idle()
+    expect(describe).not.toHaveBeenCalled()
+    const report = await store.feedbackReport()
+    expect(describe).toHaveBeenCalledOnce()
+    expect(selfCheck).toHaveBeenCalledWith([sensitive])
+    expect(report).not.toContain('crossMarker')
+    expect(report).toContain('正常记录')
+  })
+
+  it('protects unseparated values before clipping fresh and archived fields in previews and recovery reports', async () => {
+    const store = createStore()
+    const sensitive = 'edgeMarkerOpaqueValue'
+    const context = { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [sensitive] }
+    const clipped = (limit: number) => '字'.repeat(limit - 10) + sensitive
+    const detail = { nested: [{ [clipped(8_192)]: clipped(8_192) }], attempts: 2 }
+    store.attachFeedbackRedaction(() => context)
+    writeArchive(store, 1, clipped(8_192))
+    store.log('warn', clipped(80), clipped(120), clipped(8_192), detail)
+    await store.idle()
+    const originals = [store.filePath, store.filePath + '.1'].map((file) => fs.readFileSync(file, 'utf8'))
+    const request = store.prepareFeedback()
+    const preview = await request.capture(600, 2_000_000)
+    const recovery = await store.feedbackReport()
+    for (const text of [preview.text, recovery]) {
+      expect(text.includes('edgeMarker')).toBe(false)
+      expect(text).toContain('字'.repeat(8_000))
+      expect(text).toContain('"attempts":2')
+      expect(request.redactor.isClean(text)).toBe(true)
+    }
+    expect([store.filePath, store.filePath + '.1'].map((file) => fs.readFileSync(file, 'utf8'))).toEqual(originals)
+    expect(detail.nested[0][clipped(8_192)]).toBe(clipped(8_192))
+  })
+
+  it('retains readable long installation errors in fresh and archived logs, previews and recovery exports', async () => {
+    const store = createStore()
+    const message = 'Cannot find the installation directory ' + 'disk space low '.repeat(600)
+    writeArchive(store, 1, message.slice(0, 8193))
+    const original = fs.readFileSync(store.filePath + '.1', 'utf8')
+    store.log('error', 'install', 'failed', message, { reason: message })
+    await store.idle()
+    const entries = (await store.snapshot()).entries
+    expect(entries).toHaveLength(2)
+    for (const entry of entries) {
+      expect(entry.message.startsWith(message.slice(0, 200))).toBe(true)
+      expect(entry.message.length).toBeLessThanOrEqual(8192)
+    }
+    expect(String(entries.find((row) => row.source === 'install')?.detail?.reason).startsWith(message.slice(0, 200))).toBe(true)
+    const preview = await store.prepareFeedback().capture(600, 2_000_000)
+    for (const text of [preview.text, await store.feedbackReport()]) {
+      expect(text.match(/Cannot find the installation directory/g)).toHaveLength(3)
+    }
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(original)
+  })
+
+  it('preserves diagnostic reasons in long plain, HTML and JSON lines across the 8192-character boundary', async () => {
+    const store = createStore()
+    const padding = 'disk space low, '.repeat(600)
+    const examples = [
+      ['19.0.1 missing file log.txt, ' + padding, '19.0.1 missing file log.txt, disk space low, '],
+      ['missing: react@19.0.1, vite@8.0.3, ' + padding, 'missing: react@19.0.1, vite@8.0.3, disk space low, '],
+      ['<html><body>Gateway unavailable, ' + padding + '</body></html>', 'Gateway unavailable, disk space low, '],
+      [JSON.stringify({ padding, message: 'Cannot unpack package, password=privateFixture', other: 'unneeded' }), 'Cannot unpack package'],
+    ]
+    for (const [message] of examples) store.log('warn', 'install', 'failed', message)
+    const archive = examples.map(([message]) => JSON.stringify({
+      id: 'archived', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'install', event: 'failed', message, detail: null,
+    })).join('\n')
+    fs.writeFileSync(store.filePath + '.1', archive)
+    const snapshot = await store.snapshot()
+    const report = await store.feedbackReport()
+    for (const [, reason] of examples) {
+      expect(snapshot.entries.filter((entry) => entry.message.includes(reason)), reason).toHaveLength(2)
+      expect(report.split(reason).length, reason).toBe(3)
+    }
+    expect(snapshot.entries.every((entry) => entry.message.length <= 8_192)).toBe(true)
+    expect(report.includes('privateFixture')).toBe(false)
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8') === archive).toBe(true)
+  })
+
+  it.each([8192, 8193])('retains the specific code and cause from a %i-character installer response', async (length) => {
+    const store = createStore()
+    const response = { message: '安装失败', error: { code: 'ENOSPC', message: '磁盘空间不足' }, padding: '' }
+    response.padding = '字'.repeat(length - JSON.stringify(response).length)
+    const message = JSON.stringify(response)
+    const archive = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'error', source: 'install', event: 'failed', message, detail: null,
+    })
+    fs.writeFileSync(store.filePath + '.1', archive)
+    store.log('error', 'install', 'failed', message)
+    const request = store.prepareFeedback()
+    const { entries } = await request.snapshot()
+    expect(entries).toHaveLength(2)
+    for (const row of entries) {
+      expect(row.message.length).toBeLessThanOrEqual(8192)
+      expect(row.message).toContain('ENOSPC')
+      expect(row.message).toContain('磁盘空间不足')
+    }
+    const { redactor } = request
+    for (const text of [
+      (await request.capture(600, 2_000_000)).text,
+      await store.feedbackReport(),
+      JSON.stringify(presentLogEntries(entries, redactor)),
+      buildLogExport(entries, redactor),
+      (await store.captureFeedbackReport(600, 200_000, (row) => describeBundleLogEntry(row, redactor))).text,
+    ]) {
+      expect(text.match(/ENOSPC/g)).toHaveLength(2)
+      expect(text.match(/磁盘空间不足/g)).toHaveLength(2)
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8')).toMatch(/ENOSPC.*磁盘空间不足/)
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(archive)
+  })
+
+  it('does not replace the rest of a diagnostic with a code when there is no message field', () => {
+    const message = JSON.stringify({ code: 'P010', reason: '文件夹不存在', padding: '字'.repeat(8500) })
+    const raw = JSON.stringify({ id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'install', event: 'failed', message, detail: null })
+    expect(summarizeRuntimeLogFile(raw).entries[0].message).toMatch(/P010.*文件夹不存在/)
+  })
+
+  it('protects the entire field with a memory-only context before a long log reaches disk', async () => {
+    const store = createStore()
+    const secret = 'cutMarker. tail words'
+    const context = { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [secret] }
+    const describe = vi.fn(() => context)
+    const cached = vi.fn(() => context)
+    store.attachFeedbackRedaction(describe, cached)
+    store.log('info', 'install', 'start', '正在检查')
+    expect(cached).not.toHaveBeenCalled()
+    const long = (limit: number) => '字'.repeat(limit - 10) + secret
+    const message = long(8_192)
+    store.log('warn', long(80), long(120), message, { nested: [{ [message]: message }], error: new Error(message) })
+    await store.idle()
+    expect(describe).not.toHaveBeenCalled()
+    expect(cached).toHaveBeenCalledOnce()
+    const written = fs.readFileSync(store.filePath, 'utf8')
+    expect(written.includes('cutMarker')).toBe(false)
+    expect(written.includes('字'.repeat(8_000))).toBe(true)
+  })
+
+  it('rechecks both freshly persisted cuts and uncut archive fields after a cold list has populated the cache', async () => {
+    const store = createStore()
+    const secrets = ['cutMarker. ', 'cutMarker中', 'cutMarker。', 'cutMarker[文件]'].map((start) => start + 'remaining private fixture')
+    const long = (limit: number, secret: string) => '字'.repeat(limit - 24) + secret
+    for (const secret of secrets) {
+      const message = long(8_192, secret)
+      store.log('warn', long(80, secret), long(120, secret), message, { [message]: [message], attempts: 2 })
+    }
+    const archive = [...secrets.map((secret) => JSON.stringify({
+      id: long(8_192, secret), timestamp: long(8_192, secret), level: 'warn', source: long(80, secret), event: long(120, secret),
+      message: long(8_192, secret), detail: { nested: { [long(8_192, secret)]: long(8_192, secret) } },
+    })), JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'cutMarker.[TRUNCATED]', event: 'old',
+      message: 'previous cutMarker.[TRUNCATED]', detail: { 'cutMarker中[TRUNCATED]': 'cutMarker。[TRUNCATED]' },
+    })].join('\n')
+    fs.writeFileSync(store.filePath + '.1', archive)
+    await store.snapshot()
+    const disk = fs.readFileSync(store.filePath, 'utf8')
+    store.attachFeedbackRedaction(() => ({ userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets }))
+    const request = store.prepareFeedback(true)
+    const listed = await store.snapshot(600, { redactor: request.redactor })
+    const preview = await request.capture(600, 2_000_000)
+    const recovery = await store.feedbackReport()
+    for (const text of [JSON.stringify(listed), preview.text, recovery]) {
+      expect(text.includes('cutMarker')).toBe(false)
+      expect(text.includes('字'.repeat(8_000))).toBe(true)
+      expect(text.includes('"attempts":2')).toBe(true)
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8') === disk).toBe(true)
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8') === archive).toBe(true)
+  })
+
+  it('checks cleaned command output before persisting it and never promotes a rewritten source', async () => {
+    const store = createStore()
+    const context = { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: ['cleanMarker. tail words'] }
+    store.attachFeedbackRedaction(() => context, () => context)
+    const source = JSON.stringify({ message: 'main', padding: 'x'.repeat(100) })
+    const message = '安装失败 clean\0Marker. tail words ' + '字'.repeat(8_200)
+    store.log('warn', source, 'failed', message)
+    const [entry] = (await store.snapshot()).entries
+    expect(entry.source).not.toBe('main')
+    expect(fs.readFileSync(store.filePath, 'utf8').includes('cleanMarker')).toBe(false)
+    expect(entry.message.startsWith('安装失败')).toBe(true)
+  })
+
+  it('never retains a partial opaque field at a log boundary with random inputs', () => {
+    const suffix = fc.string({ unit: fc.constantFrom(...'aB89_-'), minLength: 12, maxLength: 32 })
+    fc.assert(fc.property(suffix, fc.integer({ min: 3, max: 12 }), (value, left) => {
+      const content = (limit: number) => '字'.repeat(limit - left) + 'ZqX' + value
+      const summary = summarizeRuntimeLogFile(JSON.stringify({
+        id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: content(80),
+        event: content(120), message: content(8_192), detail: { info: content(8_192) },
+      }))
+      expect(JSON.stringify(summary).includes('ZqX')).toBe(false)
+      expect(summary.entries[0].message.length).toBeGreaterThan(8_000)
+    }))
+  })
+
+  it('gives a formatter a protected copy before it can shorten any field', async () => {
+    const store = createStore()
+    const value = 'formatterMarkerWithoutShape'
+    store.log('warn', 'chat', 'error', value, { raw: value })
+    const original = (await store.snapshot()).entries[0]
+    const report = await store.captureFeedbackReport(1, 200_000, (entry) => {
+      expect(entry.source).toBe('chat')
+      expect(JSON.stringify(entry)).not.toContain(value)
+      return '错误 ' + entry.message.slice(0, 15)
+    }, [value])
+    expect(report.text).not.toContain('formatterMarker')
+    expect(report.text).toContain('错误')
+    expect(original.message).toBe(value)
+    expect(original.detail).toEqual({ raw: value })
+  })
+
+  it('uses an existing export context and preserves the end of long, safe reports', async () => {
+    const store = createStore()
+    const describe = vi.fn((cachedOnly?: boolean) => {
+      if (!cachedOnly) throw new Error('本轮已有配置，不应再次读取')
+      return { userHome: '/Users/tester', codexHome: '/Users/tester/.codex', secrets: [] }
+    })
+    store.attachFeedbackRedaction(describe)
+    for (let index = 0; index < 34; index += 1) store.log('info', 'app', 'step', '正常信息 '.repeat(1_300))
+    store.log('info', 'app', 'step', '最后一条  longReportMarker')
+    const report = await store.captureFeedbackReport(100, 300_000, (entry) => entry.message, ['longReportMarker'])
+    expect(report.text.length).toBeGreaterThan(200_000)
+    expect(report.text).toContain('最后一条')
+    expect(report.text).not.toContain('longReportMarker')
+  })
+
+  it('does not suggest sending unfiltered files when feedback is too large', async () => {
+    await expect(createStore().captureFeedbackReport(1, 20)).rejects.not.toThrow('直接发送')
+  })
+
   it('redacts Windows home paths across casing, separators and JSON escaping', () => {
     const home = 'C:\\Users\\Peaker'
     const input = [
@@ -169,6 +558,19 @@ describe('RuntimeLogStore', () => {
     const entry: RuntimeLogEntry = { id: '1-2', timestamp: '2026-11-26T00:00:00.000Z', level: 'info', source: 'main', event: 'app.started', message: '启动于 /Users/alex/Applications', detail: null }
     expect(redactRuntimeLogEntriesHome([entry], '/Users/alex', 'darwin')).toEqual([{ ...entry, message: '启动于 %USERPROFILE%/Applications' }])
   })
+
+  it('also removes the home directory from legacy metadata and dynamic detail names', () => {
+    const location = '/Users/legacyMarker/.codex/config.toml'
+    const original: RuntimeLogEntry = {
+      id: location, timestamp: location, level: 'warn', source: location, event: location,
+      message: '打开失败', detail: { nested: { [location]: 1 } },
+    }
+    const [shown] = redactRuntimeLogEntriesHome([original], '/Users/legacyMarker', 'darwin')
+    expect(JSON.stringify(shown)).not.toContain('legacyMarker')
+    expect(shown.message).toBe('打开失败')
+    expect(original.detail?.nested).toEqual({ [location]: 1 })
+  })
+
 
   it('leaves no home folder in listed entries with random inputs', () => {
     const home = 'C:\\Users\\Peaker'

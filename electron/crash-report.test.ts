@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import * as crypto from 'node:crypto'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildCrashReportEnvelope,
   buildCrashReportEvent,
+  buildProblemReportEnvelope,
+  parseProblemReport,
+  problemCountToken,
   crashReportDist,
   crashReportDsn,
   crashReportEnvironmentName,
@@ -14,7 +19,16 @@ import {
   shouldReportCrashes,
   type CrashReportEnvironment,
 } from './crash-report'
+import { createCrashReporter } from './crash-reporter'
+import * as identity from './diagnostic-bundle/identity'
+import * as privacy from './diagnostic-bundle/redactor'
 import { shouldSendUsageStats } from './usage-stats'
+
+vi.mock('node:crypto', async (importActual) => {
+  const actual = await importActual<typeof import('node:crypto')>()
+  return { ...actual, randomUUID: vi.fn(actual.randomUUID) }
+})
+vi.mock('./diagnostic-bundle/identity', () => ({ readReportIdentityNames: () => ['TestMachine'] }))
 
 const runtime: CrashReportEnvironment = {
   release: 'xingmang-ai-manager@9.9.9',
@@ -30,6 +44,47 @@ const runtime: CrashReportEnvironment = {
 }
 
 const fixedNow = new Date('2026-09-19T04:00:00.000Z')
+
+describe('problem report wire format', () => {
+  const report = {
+    schema: 1, day: '20260919', version: '0.9.58', os: 'windows', code: 'P01-cx-dl-cut', count: 1,
+    checks: { tool: 'bad', os: 'ok', disk: 'na', runtime: 'time' }, changes: ['location', 'version'],
+  } as const
+
+  it('rebuilds both payloads from closed values even with arbitrary diagnostics attached', () => {
+    fc.assert(fc.property(fc.string({ unit: 'binary' }), (noise) => {
+      const raw = { ...report, error: noise, user: noise, path: noise, email: noise, key: noise, toJSON: () => noise }
+      const wire = buildProblemReportEnvelope(raw, fixedNow)!
+      const [header, item, payload, tail] = wire.split('\n')
+      expect(tail).toBe('')
+      const event = JSON.parse(payload)
+      expect(event).toEqual({
+        event_id: expect.stringMatching(/^[a-f0-9]{32}$/), timestamp: Math.floor(fixedNow.getTime() / 1000),
+        message: report.code, extra: { problem: report },
+      })
+      expect(JSON.parse(header)).toEqual({ event_id: event.event_id, sent_at: fixedNow.toISOString() })
+      expect(JSON.parse(item)).toEqual({ type: 'event', content_type: 'application/json', length: Buffer.byteLength(payload) })
+      expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(2048)
+      expect(problemCountToken(raw)).toBe('1~20260919~0.9.58~windows~P01-cx-dl-cut~1')
+      for (const key of ['day', 'os', 'version', 'code', 'checks', 'changes']) {
+        expect(buildProblemReportEnvelope({ ...report, [key]: '/' + noise }, fixedNow)).toBeNull()
+      }
+    }))
+  })
+
+  it('refuses invalid dates, unregistered combinations, extra checks and duplicate changes', () => {
+    for (const patch of [
+      { schema: 2 }, { count: 2 }, { day: '20260229' }, { day: '20261301' }, { version: '1.2.3-local' },
+      { code: 'P01-oc-dl-cut' }, { code: 'P01-cx-dl-cancel' }, { code: 'P02-cx-xx-cut' },
+      { code: 'P02-app-dl-cut' }, { code: 'P01-cx-dl-auth' }, { code: 'P03-cx-dl-cut' },
+      { code: 'P03-cx-miss', checks: { network: 'ok' } }, { code: 'P03-oc-miss' },
+      { code: 'P03-cx-miss\n' }, { checks: { os: 'yes' } }, { changes: ['version', 'version'] },
+      { changes: ['store', 'private'] }, { changes: new Array(2) }, { checks: [] },
+    ]) expect(parseProblemReport({ ...report, ...patch })).toBeNull()
+    expect(parseProblemReport({ ...report, day: '20240229', code: 'P05-app-auth', checks: { auth: 'bad' } })).toBeTruthy()
+    expect(buildProblemReportEnvelope(report, new Date(NaN))).toBeNull()
+  })
+})
 
 describe('redactCrashText', () => {
   it('replaces the reporting machine home directory in every spelling', () => {
@@ -62,6 +117,17 @@ describe('redactCrashText', () => {
 
   it('removes the account email address', () => {
     expect(redactCrashText('登录失败：buyer@example.com', '')).toBe('登录失败：[REDACTED_EMAIL]')
+  })
+
+  it('applies the shared command, header and cookie rules before stack-specific fields', () => {
+    const text = redactCrashText([
+      'launch --token fake-flag-value --key=fake-assignment',
+      'Authorization: Basic fake-basic-value',
+      'Cookie: sid=fake-first; refresh=fake-second',
+    ].join('\n'), '')
+    expect(text).not.toContain('fake-')
+    expect(text).toContain('launch')
+    expect(text).toContain('Authorization:')
   })
 
   // The next search starts where the last address ended, not only after a
@@ -120,6 +186,16 @@ describe('parseCrashReportDsn', () => {
 })
 
 describe('parseCrashStackFrames', () => {
+  it('masks a wrapped multiline value before extracting any apparent frame from it', () => {
+    const stack = [
+      '{\\"password\\":\\"test',
+      '    at hidden (xingmang://app/assets/personal.js:1:1)',
+      'end\\"}',
+      '    at render (xingmang://app/assets/view.js:7:12)',
+    ].join('\n')
+    expect(parseCrashStackFrames(stack, runtime.homeDirectory).map((frame) => frame.function)).toEqual(['render'])
+  })
+
   it('orders frames oldest first and marks dependency frames out of app', () => {
     const stack = [
       'Error: boom',
@@ -143,6 +219,35 @@ describe('parseCrashStackFrames', () => {
 
   it('drops lines that are not frames instead of guessing', () => {
     expect(parseCrashStackFrames('Error: boom\n  caused by something', '')).toEqual([])
+  })
+
+  it('never treats a line inside a multi-line secret as an application frame', () => {
+    const stack = [
+      '-----BEGIN PRIVATE KEY-----',
+      '    at fake-hidden (xingmang://app/assets/private-data.js:1:1)',
+      '-----END PRIVATE KEY-----',
+      '    at render (xingmang://app/assets/view.js:7:12)',
+    ].join('\n')
+    const frames = parseCrashStackFrames(stack, '')
+    expect(frames.map((frame) => frame.function)).toEqual(['render'])
+  })
+
+  it('bounds each serialized frame and the aggregate without losing the top application frame', () => {
+    const error = new Error('render')
+    error.stack = [
+      '    at render (xingmang://app/assets/view.js:7:12)',
+      '    at read (' + 'x'.repeat(12_000) + ':7:12)',
+      ...Array.from({ length: 80 }, () => '    at read (' + '文'.repeat(600) + ':1:2)'),
+    ].join('\n')
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error }, runtime, fixedNow)
+    const frames = event.exception.values[0].stacktrace?.frames ?? []
+    expect(frames.at(-1)).toMatchObject({ filename: 'app:///dist/assets/view.js', lineno: 7, colno: 12 })
+    for (const frame of frames) {
+      expect(frame.filename.length).toBeLessThanOrEqual(512)
+      expect(frame.abs_path).toBe(frame.filename)
+      expect(Buffer.byteLength(JSON.stringify(frame))).toBeLessThanOrEqual(4 * 1024)
+    }
+    expect(Buffer.byteLength(buildCrashReportEnvelope(event, fixedNow))).toBeLessThanOrEqual(64 * 1024)
   })
 
   it('files packaged frames under the address their source maps were uploaded to', () => {
@@ -194,6 +299,100 @@ describe('crashReportRelease and crashReportDist', () => {
 })
 
 describe('buildCrashReportEvent', () => {
+  afterEach(() => { vi.mocked(crypto.randomUUID).mockReset() })
+
+  // Real draws the privacy checks refuse: their bytes read like `?q=`, `#PA=` or a path.
+  const refusedIds = [
+    '43f713d2-440b-4182-a250-4ee3d9f11aed',
+    '2350413d-cb87-478d-bf19-a3c38b597c98',
+    'e7855476-2024-4647-a245-a8aca162aa32',
+  ] as const
+
+  it('draws another event id instead of dropping the report when a random one looks private', () => {
+    for (const id of refusedIds) vi.mocked(crypto.randomUUID).mockReturnValueOnce(id)
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    expect(event.event_id).toMatch(/^[a-f0-9]{32}$/)
+    expect(refusedIds.map((id) => id.replaceAll('-', ''))).not.toContain(event.event_id)
+    expect(buildCrashReportEnvelope(event, fixedNow)).toContain('页面异常')
+  })
+
+  it('still refuses such an id when the caller passes it, and gives up when every draw is refused', () => {
+    const input = { mechanism: 'renderer-error', source: 'renderer', error: '页面异常' } as const
+    for (const id of refusedIds) {
+      expect(() => buildCrashReportEvent(input, runtime, fixedNow, id.replaceAll('-', ''))).toThrow(/发送前检查/)
+    }
+    const draws = vi.mocked(crypto.randomUUID)
+    for (let attempt = 0; attempt < 8; attempt += 1) draws.mockReturnValueOnce(refusedIds[attempt % refusedIds.length])
+    expect(() => buildCrashReportEvent(input, runtime, fixedNow)).toThrow(/发送前检查/)
+  })
+
+  it('still caps long numeric build metadata and exact source map identifiers', () => {
+    const appVersion = '1.2.' + '0'.repeat(300)
+    const event = buildCrashReportEvent({ mechanism: 'main-error', source: 'main', error: '读取失败' },
+      { ...runtime, appVersion, release: crashReportRelease(appVersion) }, fixedNow)
+    expect(event.tags['app.version'].length).toBeLessThanOrEqual(200)
+    expect(event.release.length).toBeLessThanOrEqual(200)
+  })
+
+  it('protects local login and machine names in report fields, build metadata and source frames without changing the input', () => {
+    const names = vi.spyOn(identity, 'readReportIdentityNames').mockReturnValue(['FixtureHost', 'OtherLogin'])
+    try {
+      const error = Object.freeze({
+        name: 'OtherLogin error',
+        message: 'FixtureHost 读取失败',
+        stack: [
+          '    at render (xingmang://app/assets/view.js:7:12)',
+          '    at OtherLogin (xingmang://app/assets/FixtureHost.js:1:2)',
+          '    at read (node:internal/OtherLogin/task_queues:3:4)',
+          '    at save (C:\\Users\\yoyo\\app\\dist-electron\\FixtureHost.js:5:6)',
+        ].join('\n'),
+      })
+      const event = buildCrashReportEvent({
+        mechanism: 'renderer-error FixtureHost', source: 'renderer', error, context: 'OtherLogin',
+      }, { ...runtime, environment: 'FixtureHost', electronVersion: 'OtherLogin' }, fixedNow)
+      expect(JSON.stringify(event)).not.toMatch(/FixtureHost|OtherLogin|yoyo/i)
+      expect(buildCrashReportEnvelope(event, fixedNow)).not.toMatch(/FixtureHost|OtherLogin|yoyo/i)
+      expect(event.exception.values[0].value).toContain('读取失败')
+      expect(event.exception.values[0].stacktrace?.frames.at(-1)).toMatchObject({
+        filename: 'app:///dist/assets/view.js', function: 'render', lineno: 7, colno: 12,
+      })
+      expect(error.message).toBe('FixtureHost 读取失败')
+    } finally {
+      names.mockRestore()
+    }
+  })
+
+  it('rejects an unverified event before returning it or scheduling a send', async () => {
+    const create = privacy.createBundleRedactor
+    const guard = vi.spyOn(privacy, 'createBundleRedactor').mockImplementation((context) => ({ ...create(context), isClean: () => false }))
+    const fetchImpl = vi.fn(async () => new Response(''))
+    const onSendFailure = vi.fn()
+    const input = { mechanism: 'uncaughtException', source: 'main', error: 'fixture-record' } as const
+    try {
+      expect(() => buildCrashReportEvent(input, runtime, fixedNow)).toThrow(/^错误报告未通过发送前检查，已取消发送。$/)
+      const reporter = createCrashReporter({
+        runtime, dsn: 'https://example123@o88.ingest.sentry.io/88', clientName: 'fixture', isEnabled: () => true, fetchImpl, onSendFailure,
+      })
+      reporter.report(input)
+      await reporter.flush()
+      expect(fetchImpl).not.toHaveBeenCalled()
+      expect(onSendFailure).toHaveBeenCalledOnce()
+      expect(String(onSendFailure.mock.calls[0][0])).not.toContain('fixture-record')
+    } finally {
+      guard.mockRestore()
+    }
+  })
+
+  it('keeps the source map release and distribution when a profile shares an application word', () => {
+    for (const account of ['manager', 'win32', 'x64']) {
+      const event = buildCrashReportEvent({
+        mechanism: 'renderer-error', source: 'renderer', error: '页面异常',
+      }, { ...runtime, homeDirectory: 'C:\\Users\\' + account }, fixedNow)
+      expect(event.release).toBe(runtime.release)
+      expect(event.dist).toBe(runtime.dist)
+    }
+  })
+
   it('carries only the redacted exception, never identity or request data', () => {
     const error = new Error('保存失败 C:\\Users\\yoyo\\.codex\\auth.json sk-abcdef123456')
     error.stack = `Error: ${error.message}\n    at write (C:\\Users\\yoyo\\app\\a.js:3:9)`
@@ -227,9 +426,81 @@ describe('buildCrashReportEvent', () => {
     expect(event.exception.values[0].stacktrace).toBeUndefined()
     expect(event.level).toBe('error')
   })
+
+  it('reads only diagnostic data fields from a rejected object, without running accessors or serializers', () => {
+    const read = vi.fn(() => 'private-body')
+    const error = {
+      name: 'StorageError',
+      message: '读取失败',
+      stack: '    at open (xingmang://app/assets/view.js:2:4)',
+      response: { data: 'private-reply' },
+      toJSON: read,
+      get code() { return read() },
+    }
+    const event = buildCrashReportEvent({ mechanism: 'unhandledRejection', source: 'main', error }, runtime, fixedNow)
+    expect(read).not.toHaveBeenCalled()
+    expect(event.exception.values[0]).toMatchObject({ type: 'StorageError', value: '读取失败' })
+    expect(event.exception.values[0].stacktrace?.frames[0].filename).toBe('app:///dist/assets/view.js')
+    expect(JSON.stringify(event)).not.toContain('private-')
+  })
+
+  it('never serializes object-valued fields, cycles or arbitrary rejection details', () => {
+    const error = {
+      name: ['private-name'],
+      message: { value: 'private-message' },
+      code: { value: 'private-code' },
+      body: 'private-body',
+      toString: () => 'private-string',
+    }
+    const cycle = { ...error }
+    Object.assign(cycle, { self: cycle })
+    for (const reason of [error, { ...error, cause: error }, cycle]) {
+      const event = buildCrashReportEvent({ mechanism: 'unhandledRejection', source: 'main', error: reason }, runtime, fixedNow)
+      expect(event.exception.values[0]).toMatchObject({ type: 'Error', value: '未知错误' })
+      expect(JSON.stringify(event)).not.toContain('private-')
+    }
+  })
+
+  it('protects wrapped values and private locations in all report text while preserving source maps', () => {
+    const packed = Buffer.from('password=fake-packed-data').toString('base64')
+    const error = new Error('读取失败 ' + packed + ' buyer%40example.test')
+    error.name = 'Error --token fake-name'
+    error.stack = [
+      '    at fetch --token fake-function (xingmang://app/assets/view.js?tab=details:4:5)',
+      '    at read (D:\\private-work\\private-file.ts:1:3)',
+    ].join('\n')
+    const event = buildCrashReportEvent({
+      mechanism: 'renderer-error --token fake-mechanism',
+      source: 'renderer',
+      error,
+      context: String.raw`打开 {\"password\":\"fake-escaped\"} \\private-machine\share\private-file.pdf 192.168.7.24 /Users/Other Name/private-file.csv`,
+    }, { ...runtime, osRelease: 'OS --token fake-release' }, fixedNow)
+    const body = buildCrashReportEnvelope(event, fixedNow)
+    for (const part of [packed, 'fake-', 'private-', '192.168.7.24', 'Other Name', 'buyer', 'example.test']) {
+      expect(body.includes(part), part).toBe(false)
+    }
+    expect(body).toContain('读取失败')
+    expect(body).toContain('app:///dist/assets/view.js')
+    expect(event.release).toBe(runtime.release)
+    expect(event.dist).toBe(runtime.dist)
+  })
 })
 
 describe('buildCrashReportEnvelope', () => {
+  it('recognises the original identity even if it appears only in the final serialized event', () => {
+    const names = vi.spyOn(identity, 'readReportIdentityNames').mockReturnValue(['FixtureHost'])
+    try {
+      const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+      expect(buildCrashReportEnvelope(event, fixedNow)).toContain('页面异常')
+      for (const context of ['FixtureHost', 'yoyo', 'other \\u0079oyo']) {
+        event.extra = { context }
+        expect(() => buildCrashReportEnvelope(event, fixedNow)).toThrow(/^错误报告未通过发送前检查，已取消发送。$/)
+      }
+    } finally {
+      names.mockRestore()
+    }
+  })
+
   it('emits the three envelope lines with a byte-accurate item length', () => {
     const event = buildCrashReportEvent(
       { mechanism: 'uncaughtException', source: 'main', error: new Error('中文错误') },
@@ -243,6 +514,64 @@ describe('buildCrashReportEnvelope', () => {
     expect(itemHeader.type).toBe('event')
     expect(itemHeader.length).toBe(Buffer.byteLength(lines[2], 'utf8'))
     expect(JSON.parse(lines[2]).event_id).toBe('abcdef')
+  })
+
+  it('refuses residual credentials and oversized UTF-8 envelopes before they can reach the transport', () => {
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    for (const altered of [
+      { ...event, extra: { context: 'Authorization: Basic fake-residual' } },
+      { ...event, event_id: 'password=fake-id' },
+      { ...event, tags: { note: '文'.repeat(24_000) } },
+    ]) {
+      expect(() => buildCrashReportEnvelope(altered, fixedNow)).toThrow(/错误报告/)
+    }
+  })
+
+  it.each([
+    ['a wrapped value', Buffer.from('password=fake-packed-data').toString('base64')],
+    ['a private network address', '192.168.7.24'],
+    ['a private local path', '/Users/PrivatePerson/private-file.pdf'],
+  ])('rejects %s even when it was introduced after the event was built', (_kind, context) => {
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    event.extra = { context }
+    expect(() => buildCrashReportEnvelope(event, fixedNow)).toThrow(/^错误报告未通过发送前检查，已取消发送。$/)
+  })
+})
+
+describe('crash reporting with random inputs', () => {
+  it('never leaks a profile in a frame or a field crossing the display limit', () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: 999_999 }), fc.integer({ min: 2, max: 11 }), (n, offset) => {
+      const name = 'FixturePerson' + n
+      const error = {
+        message: '字'.repeat(2048 - offset) + name,
+        stack: '    at render (xingmang://app/assets/' + name + '.js:2:1)',
+      }
+      const event = buildCrashReportEvent({ mechanism: 'main-error', source: 'main', error },
+        { ...runtime, homeDirectory: 'C:\\Users\\' + name }, fixedNow, 'abcdef')
+      expect(buildCrashReportEnvelope(event, fixedNow)).not.toContain('Fi')
+      expect(event.exception.values[0].value).toContain('字')
+      expect(event.exception.values[0].value.length).toBeLessThanOrEqual(2048)
+    }))
+  })
+
+  it('redacts credentials spanning display limits before shortening any field', () => {
+    fc.assert(fc.property(fc.integer({ min: 4, max: 8 }), fc.integer({ min: 1, max: 999_999 }), (offset, suffix) => {
+      const crossing = (limit: number) => '字'.repeat(limit - offset) + 'sk-canary' + suffix
+      const error = new Error(crossing(2048))
+      error.name = crossing(200)
+      error.stack = '    at ' + crossing(200) + ' (xingmang://app/assets/view.js:2:1)'
+      const event = buildCrashReportEvent({
+        mechanism: crossing(200), source: 'renderer', error, context: crossing(1024),
+      }, runtime, fixedNow)
+      const exception = event.exception.values[0]
+      expect(JSON.stringify(event)).not.toContain('sk-c')
+      expect(JSON.stringify(event)).not.toMatch(/\[REDA?C?T?E?D?"/)
+      expect(exception.stacktrace?.frames[0].filename).toBe('app:///dist/assets/view.js')
+      expect(exception.type.length).toBeLessThanOrEqual(200)
+      expect(exception.value.length).toBeLessThanOrEqual(2048)
+      expect(exception.mechanism.type.length).toBeLessThanOrEqual(200)
+      expect(event.extra?.context.length).toBeLessThanOrEqual(1024)
+    }))
   })
 })
 

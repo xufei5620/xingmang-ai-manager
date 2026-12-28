@@ -1,6 +1,6 @@
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ResolvedChatCredential } from '../chat-credential-coordinator'
+import { ChatKeyQuotaExhaustedError, type ResolvedChatCredential } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { networkFailureMessages } from '../network-failure'
@@ -48,6 +48,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
   }
   const resolveCredential = vi.fn(async (_group: string) => credential)
   const resolveGroup = vi.fn(async (): Promise<string | null> => group)
+  const latestBalance = vi.fn<() => { quota: number; quotaPerUnit: number; readAt: number } | null>().mockReturnValue(null)
   const listAccountModels = vi.fn(async () => [modelId])
   const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => new Response('ok'))
   const codexhostHost: CodexhostHost = {
@@ -60,7 +61,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
     respondApproval: vi.fn(), respondQuestion: vi.fn(),
   }
   const factory = createNativeChatRuntimeFactory({
-    currentLease: () => state.lease, coordinator: { resolveCredential }, listAccountModels, resolveGroup,
+    currentLease: () => state.lease, coordinator: { resolveCredential }, listAccountModels, resolveGroup, latestBalance,
     codexhostHost, windowsExecutionMode: 'trusted-only', userDataPath: 'fixture-root', fetchImpl, bundledDeepSeekCodexModelCatalogPath: catalog,
     routes: { lines: () => ({
       solov: { line: state.line, settled: true }, 'solov-api': { line: state.line, settled: true },
@@ -78,7 +79,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
     }
   }
   return {
-    runtime, state, resolveCredential, resolveGroup, listAccountModels, resolve, credential, fetchImpl,
+    runtime, state, resolveCredential, resolveGroup, listAccountModels, resolve, credential, fetchImpl, latestBalance,
     codexhostHost, codex, claude, deepseek, turn: { ...request, modelId },
   }
 }
@@ -89,6 +90,59 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
+  it.each(['codex', 'claude', 'dsh'] as const)('uses only the current account and a recent balance for %s failures', async provider => {
+    for (const owner of [xm, legacy]) {
+      const f = fixture(provider, owner)
+      await f.runtime.beginTurn(f.turn)
+      const adapter = { codex: f.codex, claude: f.claude, dsh: f.deepseek }[provider]
+      const context = () => adapter?.getQuotaContext?.()
+      const quotaPerUnit = owner.siteId === 'api' ? 1 : 500000
+      expect(context()).toEqual({ siteId: owner.siteId, keyTail: 'tial' })
+      for (const [dollars, age, hasBalance] of [[12, 0, true], [0.01, 0, false], [0, 0, false], [12, 120000, undefined]] as const) {
+        f.latestBalance.mockReturnValue({ quota: dollars * quotaPerUnit, quotaPerUnit, readAt: Date.now() - age })
+        expect(context()).toEqual({ siteId: owner.siteId, hasBalance, keyTail: 'tial' })
+      }
+      f.state.lease = { ...owner, userId: owner.userId + 1 }
+      f.latestBalance.mockClear()
+      expect(context()).toEqual({ siteId: owner.siteId })
+      expect(f.latestBalance).not.toHaveBeenCalled()
+      expect(f.fetchImpl).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each([
+    ['模型查询失败，服务返回 402', 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['模型查询失败，服务返回 403：订阅额度不足或未配置订阅', 'SUBSCRIPTION_LIMIT'],
+    ['模型查询失败，服务返回 403：用户额度不足', 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [relayQuotaFailureMessages.keyLimit, 'CHAT_ALLOWANCE_LIMIT'],
+  ])('checks the existing balance before explaining a rejected credential lookup: %s', async (message, code) => {
+    const f = fixture()
+    f.latestBalance.mockReturnValue({ quota: 5000000, quotaPerUnit: 500000, readAt: Date.now() })
+    f.resolveCredential.mockRejectedValueOnce(new Error(message))
+    await expect(f.runtime.beginTurn(request)).rejects.toMatchObject({ code })
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('shows the same safe key tail for a capped key before dispatch and in a failed turn', async () => {
+    const f = fixture()
+    f.resolveCredential.mockRejectedValueOnce(new ChatKeyQuotaExhaustedError('tial'))
+    const before = await f.runtime.beginTurn(request).catch(mapErrorToNativeChatError)
+    expect(before?.customerMessage).toContain('尾号 tial')
+    await f.runtime.beginTurn(request)
+    const refusal = { statusCode: 403, error: { code: 'pre_consume_token_quota_failed', message: 'private-body' } }
+    const failed = mapErrorToNativeChatError(refusal, { quotaContext: f.codex?.getQuotaContext?.() })
+    // A prepayment refusal does not prove the very last unit was spent.
+    expect(before?.customerMessage).toContain('额度上限已用完')
+    expect(failed.customerMessage).toContain('尾号 tial')
+    expect(failed.customerMessage).toContain('剩余额度不足')
+    expect(failed.customerMessage).not.toContain('已用完')
+    expect(failed.customerMessage).toContain('改额度')
+    expect(mapErrorToNativeChatError(failed)).toEqual(failed)
+    expect(JSON.stringify([before, failed])).not.toMatch(/private|test-only/)
+    f.runtime.endTurn(request.requestId)
+    expect(f.codex?.getQuotaContext?.().keyTail).toBeUndefined()
+  })
+
   it('starts every tool with the execution mode of this app', () => {
     const { codex } = fixture('codex')
     const { claude } = fixture('claude')
@@ -360,8 +414,10 @@ describe('native chat runtime', () => {
 
   it.each([
     [new Error('请先登录账号'), 'UNAUTHENTICATED', 'sign-in'],
-    [new Error('余额不足'), 'INSUFFICIENT_BALANCE', 'topup'],
-    [new Error(relayQuotaFailureMessages.keyLimit), 'INSUFFICIENT_BALANCE', 'configure-tool'],
+    [new Error('余额不足'), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+    [new Error(relayQuotaFailureMessages.balance), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+    [{ statusCode: 403, error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, 'INSUFFICIENT_BALANCE', 'topup'],
+    [new Error(relayQuotaFailureMessages.keyLimit), 'CHAT_ALLOWANCE_LIMIT', 'configure-tool'],
     [new Error('网络 network timeout'), 'NETWORK_ERROR', 'retry'],
     [{ code: 'ENOENT' }, 'TOOL_NOT_INSTALLED', 'install-tool'],
     [{ code: 'STALE' }, 'ACCOUNT_SWITCHED', undefined],

@@ -3,12 +3,15 @@ import { Avatar } from '../ui/Avatar'
 import { Button } from '../ui/controls'
 import { Dialog } from '../ui/Dialog'
 import { Field } from '../ui/Field'
+import { ProblemCode } from '../ui/ProblemCode'
 
 interface ReloginDialogProps {
   name: string
   avatarUrl?: string
   accountLabel: string
+  draftNotice?: string
   error?: string
+  problemCode?: string
   /** 跟在那句错误后面的按钮。 */
   errorAction?: { readonly label: string; onSelect(): void }
   busy?: boolean
@@ -18,7 +21,7 @@ interface ReloginDialogProps {
 }
 
 /** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
-export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
+export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, error, problemCode, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
   const [password, setPassword] = useState('')
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -40,11 +43,18 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorActio
           label="密码"
           autoComplete="current-password"
           value={password}
-          feedback={error ? { kind: 'error', content: errorAction ? <>{error}<button type="button" className="xm-link" onClick={errorAction.onSelect}>{errorAction.label}</button></> : error } : undefined}
+          feedback={error ? {
+            kind: 'error',
+            content: <>
+              {error}
+              {errorAction && <button type="button" className="xm-link" onClick={errorAction.onSelect}>{errorAction.label}</button>}
+              <ProblemCode code={problemCode} />
+            </>,
+          } : undefined}
           action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
           onValueChange={setPassword}
         />
-        <p>当前页面与未发送的内容会保留</p>
+        <p>{draftNotice ?? '当前页面与未发送的内容会保留'}</p>
         <div className="xm-dialog-actions">
           <Button onClick={onSwitchAccount}>切换账号</Button>
           <Button variant="primary" type="submit">登录</Button>

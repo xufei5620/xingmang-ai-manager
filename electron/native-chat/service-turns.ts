@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { createNativeChatGuard, type NativeChatGuard } from './guard'
+import { createNativeChatGuard, type NativeChatGuard, type NativeChatGuardOptions } from './guard'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
   ChatDomainEvent,
@@ -14,12 +14,12 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
-import type { ChatRooms } from './service-rooms'
+import type { ChatRoom, ChatRooms } from './service-rooms'
 import type { NativeChatSupportedImageMime, ResolvedNativeChatAttachment } from './attachments'
 import type { NativeChatAttachments } from './service-attachments'
 import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
-import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
+import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServicePreferences, ServiceProviderId } from './service-model'
 import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -68,8 +68,18 @@ interface TurnDeps {
   catalog: NativeChatCatalog
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
+  openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log']
   onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
+}
+
+/** Only a refused resume on the current account gives the page a source to fork. */
+export interface OccupiedConversation {
+  lease: UiAccountLease
+  nativeSessionId: string
+  selection: ServicePreferences
+  copy?: { conversationId: string; nativeSessionId: string }
+  forkedId?: string
 }
 
 const unclosedMessage = 'AI 工具还没有完全关闭，请稍后再试。仍然不行时，请重启电脑。'
@@ -101,7 +111,7 @@ function createUnclosedTools() {
   }
 }
 
-function interruption(code: ChatErrorCode): ChatTurnStopReason {
+function interruption(code: ChatErrorCode): ChatTurnStopReason | undefined {
   switch (code) {
     case 'NETWORK_ERROR': return 'network-disconnected'
     case 'INSUFFICIENT_BALANCE': return 'insufficient-balance'
@@ -109,7 +119,9 @@ function interruption(code: ChatErrorCode): ChatTurnStopReason {
     case 'ATTACHMENT_LIMIT_EXCEEDED':
     case 'CONTEXT_FULL': return 'context-full'
     case 'APP_RESTARTED': return 'app-restarted'
-    default: return 'tool-exited'
+    case 'TOOL_EXITED': return 'tool-exited'
+    // A failed request is not evidence that the tool itself exited.
+    default: return undefined
   }
 }
 
@@ -144,7 +156,7 @@ type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
   deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>, sizes: ReturnType<typeof createRequestSizes>, lease: UiAccountLease, request: Submission,
-  origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, release: () => void,
+  origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, occupied: WeakMap<ChatRoom, OccupiedConversation>, release: () => void,
 ) {
   const { scope, rooms, catalog, store, folders, questions } = deps
   const { input } = request
@@ -168,6 +180,7 @@ function begin(
   let sessionId: string | undefined
   let openRefused = false
   let nativeTurnId: string | undefined
+  let startedAt: string | undefined
   let unsubscribe: (() => void) | undefined
   let reserved = false
   let dispatched = false
@@ -221,7 +234,11 @@ function begin(
   }
 
   function eventError(error: ChatFailure): NativeChatStreamResult {
-    return { status: 'failed', error, reason: interruption(error.code) }
+    // A later request in a turn that has already produced work cannot prove
+    // the customer's wallet prevented the answer from starting.
+    const detail = error.code === 'INSUFFICIENT_BALANCE' && stream?.hasProgress()
+      ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : error
+    return { status: 'failed', error: detail, reason: interruption(detail.code) }
   }
 
   function end(result: NativeChatStreamResult) {
@@ -291,6 +308,7 @@ function begin(
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
               nativeTurnId, reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
+              failure: result?.status === 'failed' ? result.error : undefined, startedAt,
             })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
@@ -398,6 +416,7 @@ function begin(
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
+    occupied.delete(room)
     reserved = true
     check()
     // Not earlier: once a message was accepted its files are gone, and asking
@@ -412,7 +431,7 @@ function begin(
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })
     guard = createNativeChatGuard(runtime.adapter, {
-      initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues,
+      initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues, log: deps.openLog(providerId),
     })
     await unlessStopped(runtime.beginTurn({ requestId, modelId }))
     check()
@@ -424,7 +443,12 @@ function begin(
       ...params, nativeSessionId: record.nativeSessionId, projectFolder: projectPath, sessionRevision: lease.sessionRevision,
     })
     measured('open')
-    openRefused = !reply.ok
+    // A writer proves the conversation exists. It is not a missing first turn.
+    openRefused = !reply.ok && reply.error.code !== 'CONVERSATION_IN_USE'
+    if (!reply.ok && reply.error.code === 'CONVERSATION_IN_USE' && origin === 'home' && providerId === 'codex' && record.nativeSessionId) {
+      check()
+      occupied.set(room, { lease, nativeSessionId: record.nativeSessionId, selection })
+    }
     const opened = take(reply)
     check()
     sessionId = opened.nativeSessionId
@@ -435,13 +459,14 @@ function begin(
     check()
     const { turnId, userMessageId } = log.receipt
     const context = { lease, conversationId, turnId, now: scope.now, emit: scope.emit, isCurrent: current }
+    startedAt = scope.now()
     stream = createNativeChatStream({
       ...context, providerId,
       isCurrent: () => room.live?.turnId === turnId,
       emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
       userMessage: {
-        turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
+        turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: startedAt, status: 'completed',
         ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),
         ...(input.skillIds ? { skillIds: input.skillIds } : {}),
       },
@@ -529,6 +554,7 @@ type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respond
 
 export function createTurns(deps: TurnDeps) {
   const { scope, store } = deps
+  const occupied = new WeakMap<ChatRoom, OccupiedConversation>()
   const active = new Map<string, ReturnType<typeof begin>>()
   const unclosed = createUnclosedTools()
   const sizes = createRequestSizes()
@@ -601,7 +627,7 @@ export function createTurns(deps: TurnDeps) {
       if (previous) return previous
       reject('BACKEND_GUARD_BLOCKED', heldMessage)
     }
-    const turn = begin(deps, unclosed, sizes, lease, request, origin, extras, () => {
+    const turn = begin(deps, unclosed, sizes, lease, request, origin, extras, occupied, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
@@ -647,6 +673,14 @@ export function createTurns(deps: TurnDeps) {
   }
   return {
     methods, respond,
+    forkSource(lease: UiAccountLease, room: ChatRoom): OccupiedConversation {
+      const source = occupied.get(room)
+      if (holds.size) reject('BACKEND_GUARD_BLOCKED', heldMessage)
+      if (unclosed.has(room.record.conversationId)) reject('BACKEND_GUARD_BLOCKED', unclosedMessage)
+      if (!source || source.lease !== lease || source.nativeSessionId !== room.record.nativeSessionId ||
+          room.record.providerId !== 'codex' || room.record.activeTurnId || room.live) reject('UNSUPPORTED')
+      return source
+    },
     hold(until: NativeChatHoldUntil = 'switched') {
       const id = Symbol('hold')
       holds.set(id, until)

@@ -17,6 +17,8 @@ const { feedReleaseNotes } = require('./scripts/extract-release-notes.cjs')
 const { NOTICES_FILE_NAME, OUTPUT_DIRECTORY_NAME: THIRD_PARTY_DIRECTORY, copyMacElectronLicenses } = require('./scripts/third-party-notices.cjs')
 const macDmgLayout = require('./scripts/macos-dmg-layout.cjs')
 const { stageSpeechEngine } = require('./scripts/stage-speech-engine.cjs')
+const { resolveDeveloperIdSigning, createNotaryHooks } = require('./scripts/macos-notarize.cjs')
+const developerIdSigning = resolveDeveloperIdSigning(process.env)
 const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMANG_ACCELERATION_BUNDLE_DIR)
 
 // 哪个站的包（yoyo 2026-12-03 选「两包」）：不写是星芒站那套，跟以前一样；XINGMANG_PACKAGE_SITE=api 是历史站那套。
@@ -52,7 +54,7 @@ if (releaseMode && freeMacReleaseMode) {
 if (unsignedReleaseMode && (releaseMode || freeMacReleaseMode)) {
   throw new Error('XINGMANG_UNSIGNED_RELEASE=1 不能与签名发布模式同时启用')
 }
-const publicReleaseMode = releaseMode || freeMacReleaseMode
+const publicReleaseMode = releaseMode || freeMacReleaseMode || Boolean(developerIdSigning)
 const updateEnabledMode = publicReleaseMode || unsignedReleaseMode
 if (publicReleaseMode && process.env.XINGMANG_UPDATE_DEV === '1') {
   throw new Error('公开发布模式不能启用 XINGMANG_UPDATE_DEV=1')
@@ -132,17 +134,21 @@ if (testingBuildMarker === '1' && freeMacReleaseMode && !ephemeralMacSigningMode
   throw new Error('XINGMANG_TESTING_BUILD=1 不能用于 macOS 免费发布通道：macOS 测试包只由一次性身份签名出')
 }
 const testingBuildMode = updateEnabledMode && (ephemeralMacSigningMode || testingBuildMarker === '1')
+// 0.9.x 也可能交给客户试用，版本号不能区分交付包和装机测试。只有发布构建能写这个标记。
+const deliveryBuild = process.env.CI === 'true'
+  ? process.env.GITHUB_WORKFLOW_REF?.startsWith('xufei5620/xingmang-ai-manager/.github/workflows/publish-release.yml@')
+  : process.env.XINGMANG_DELIVERY_BUILD === '1'
+const problemReports = packageUi === '1.0' && updateEnabledMode && deliveryBuild
+  && !testingBuildMode && !releaseRehearsalMode && process.env.XINGMANG_UPDATE_DEV !== '1'
 
-// XINGMANG_RELEASE=1 is the Windows Authenticode channel: the only release
-// workflow runs on windows-latest, and run-release-build.cjs verifies
-// win-unpacked artifacts. macOS distribution goes through the free self-signed
-// channel instead, and this repository contains no notarytool or stapler step
-// at all. A Developer ID signature without notarization is worse than refusing
-// to build: the packaging log stays green while Gatekeeper rejects the app on
-// every customer machine. Stop while nothing has been produced yet.
+// XINGMANG_RELEASE=1 is still Windows-only. Never infer a Mac release
+// channel from an available identity or an ambient Apple credential.
 function assertDistributableMacPlatform(electronPlatformName) {
+  if (developerIdSigning && (electronPlatformName !== 'darwin' || process.platform !== 'darwin')) {
+    throw new Error('Developer ID 通道只能在 Mac 上构建 macOS 产物。')
+  }
   if (electronPlatformName === 'darwin' && releaseMode) {
-    throw new Error('XINGMANG_RELEASE=1 是 Windows 正式发布通道，不能用来构建 macOS 产物；macOS 分发请改用 XINGMANG_MAC_FREE_RELEASE=1（免费自签通道），本仓库没有 notarization 实现。')
+    throw new Error('XINGMANG_RELEASE=1 是 Windows 正式发布通道，不能用来构建 macOS 产物。请单独选择免费自签或 Developer ID 通道。')
   }
 }
 
@@ -199,14 +205,9 @@ const updatePublisher = signingPublisher || '绍兴星芒文化传媒有限责�
 // with "mapping process and mapped file (non-platform) have different Team
 // IDs" before running a line of its own code.
 //
-// So for every signature this repository can currently produce, withholding
-// disable-library-validation protects nothing (there is no team for library
-// validation to compare against) while guaranteeing the app cannot start. The
-// product owner chose to grant it on 2026-09-19. The strict file stays for the
-// day a Developer ID signature exists, and this exception is withdrawn in the
-// same change. releaseMode is the Windows Authenticode channel and never
-// builds darwin at all.
-const adHocSigningMode = !ephemeralMacSigningMode && !freeMacReleaseMode && !releaseMode
+// The exception for ad-hoc and self-signed builds must never carry over
+// to a Developer ID Application signature, which has a team identifier.
+const adHocSigningMode = !ephemeralMacSigningMode && !freeMacReleaseMode && !releaseMode && !developerIdSigning
 const selfSignedMacSigningMode = adHocSigningMode || ephemeralMacSigningMode || freeMacReleaseMode
 const macEntitlementsPrefix = selfSignedMacSigningMode ? 'build/entitlements.mac.adhoc' : 'build/entitlements.mac'
 // 画布项目文件（.xingcanvas，D92）关联到星芒，双击直接在画布里打开（主进程那半在
@@ -291,6 +292,7 @@ module.exports = {
     // Files crash reports under Sentry's `testing` environment instead of
     // `production` (crash-report.ts crashReportEnvironmentName, R4).
     xingmangTestingBuild: testingBuildMode,
+    ...(problemReports ? { xingmangProblemReports: true } : {}),
     // The main process reads this to know that electron-updater will skip its
     // installer signature check (no publisherName below), and switches the
     // updater to user-confirmed download/install plus its own SHA-512 check.
@@ -446,6 +448,7 @@ module.exports = {
   },
   releaseInfo: resolveReleaseInfo(),
   forceCodeSigning: publicReleaseMode,
+  ...(developerIdSigning ? createNotaryHooks(developerIdSigning) : {}),
   mac: {
     ...(accelerationBundle.metadata?.version === 2 ? {
       extraResources: [{ from: 'dist-native', to: 'native', filter: ['macos-system-proxy-${arch}'] }],
@@ -473,16 +476,11 @@ module.exports = {
     // _FEMININE 这类后缀的是 Chromium 按语法性别分出来的目录，这三种语言的都只是 18 字节的
     // 空壳，原样留着，这三种语言的文件就跟改之前一模一样。
     electronLanguages: ['zh_CN', 'zh_TW', 'en'].flatMap((name) => [name, `${name}_FEMININE`, `${name}_MASCULINE`, `${name}_NEUTER`]),
-    // Local packages need an ad-hoc signature after Electron fuses are changed,
-    // otherwise macOS rejects the invalidated upstream seal. This is not a
-    // distributable Developer ID signature; release mode discovers that identity.
-    identity: ephemeralMacSigningMode ? '-' : freeMacReleaseMode ? freeMacSigningIdentity : releaseMode ? undefined : '-',
+    // Local packages need an ad-hoc signature after Electron fuses are changed.
+    identity: developerIdSigning?.identity ?? (ephemeralMacSigningMode ? '-' : freeMacReleaseMode ? freeMacSigningIdentity : releaseMode ? undefined : '-'),
+    ...(developerIdSigning ? { type: 'distribution', preAutoEntitlements: false, strictVerify: true } : {}),
     ...(ephemeralMacSigningMode ? { sign: './scripts/macos-ephemeral-signing.cjs' } : {}),
-    // macOS 只走免费自签通道，全仓没有 notarytool / stapler 实现，所以公证永远
-    // 是关的。**这一行不能删**：electron-builder 只在 notarize 显式为 false 时
-    // 跳过公证，留空(undefined)会让它在环境里碰巧存在 APPLE_ID / APPLE_API_KEY /
-    // APPLE_KEYCHAIN_PROFILE 时自动把 .app 送去 Apple 公证——签免费自签包的那台
-    // Mac 正是最可能装着这些凭据的机器。
+    // 禁止自动读取环境里的 APPLE_*。Developer ID 公证只走上面的 afterSign。
     notarize: false,
     ...(freeMacReleaseMode ? { timestamp: 'none' } : {}),
   },
@@ -496,7 +494,7 @@ module.exports = {
     contents: macDmgLayout.buildDmgContents(),
     // The free update channel is ZIP-only. DMGs remain manual installers and
     // must not create blockmaps or enter latest-mac.yml.
-    ...(freeMacReleaseMode ? { writeUpdateInfo: false } : {}),
+    ...((freeMacReleaseMode || developerIdSigning) ? { writeUpdateInfo: false } : {}),
   },
   win: {
     requestedExecutionLevel: 'asInvoker',

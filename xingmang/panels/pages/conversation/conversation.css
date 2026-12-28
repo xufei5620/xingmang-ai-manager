@@ -1,5 +1,10 @@
 .conversation { position: absolute; inset: 0; container: conversation / size; }
 .conversation > .xm-page-header > .xm-icon-button + .xm-icon-button { margin-left: 0; }
+.conversation > .xm-page-header:has(> .conversation-folder) > h1 { flex: 0 1 auto; }
+.conversation-folder { display: flex; align-items: center; gap: 6px; height: 28px; flex: 0 1 auto; min-width: 44px; max-width: 300px; margin-left: 4px; padding: 0 9px; border-radius: 8px; font-size: 13px; color: var(--ink-3); transition: background .14s, color .14s; }
+button.conversation-folder:hover { background: var(--hover); color: var(--ink); }
+.conversation-folder svg { flex: none; }
+.conversation-folder span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .conversation-column { position: absolute; top: 64px; bottom: 20px; left: 50%; width: min(800px, 100% - 32px); translate: -50% 0; display: flex; flex-direction: column; }
 /* 右边摊开“文件、过程”时，对话让到左半边 */
@@ -45,6 +50,7 @@
 .conversation-user-text.collapsed { max-height: 219px; overflow: hidden; mask: linear-gradient(#000 62%, transparent); }
 .conversation-user .xm-button { height: 30px; padding: 0 9px; font-size: 13.5px; gap: 4px; }
 .conversation-unsent { display: flex; align-items: center; gap: 6px; margin-top: -2px; font-size: 13.5px; color: var(--danger); }
+.conversation-retry { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; overflow-wrap: anywhere; }
 
 /* 回答 */
 .conversation-assistant { display: flex; align-items: flex-start; gap: 12px; }
@@ -209,6 +215,9 @@ button.conversation-prompt-folder:hover { background: var(--fill); }
 @container conversation (max-height: 600px) {
   .conversation-transcript { padding-top: 10px; gap: 18px; }
   .conversation-column { top: 58px; bottom: 14px; }
+  /* 前一个文件的改动收矮一点，底下露出下一个文件，看得出还有 */
+  .conversation-prompt-files { max-height: 35cqb; }
+  .conversation-prompt-files .conversation-diff { max-height: 23cqb; }
 }
 /* 只占一格的时候：没有标题栏，两边少留一点，按钮只剩图标 */
 .conversation.headless > .conversation-column { top: 0; bottom: 10px; width: min(800px, 100% - 20px); }

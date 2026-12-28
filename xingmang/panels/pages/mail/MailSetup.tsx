@@ -7,7 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { checkCredential, credentialGuides, describeDay, findMailOwner, localDate, mailProviderIds, mailProviderNames, stepDailyTime, type CredentialProblems } from './mail-view'
+import { checkCredential, credentialGuides, describeDay, findMailOwner, isKnownMailAddress, localDate, mailProviderIds, mailProviderNames, needsGoogleConfirmation, stepDailyTime, type CredentialProblems } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
@@ -60,10 +60,11 @@ function LostNotice({ title, text }: { title: string; text: string }) {
 interface ChooseStepProps {
   sampleDay: { monthDay: string; weekday: string }
   state: MailData['state']
+  connecting: MailData['connecting']
   onChoose(id: MailProviderId): void
 }
 
-function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
+function ChooseStep({ sampleDay, state, connecting, onChoose }: ChooseStepProps) {
   return (
     <div className="mail-choose">
       <h1>每天一份邮件汇报</h1>
@@ -72,7 +73,7 @@ function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
       <div className="mail-providers">
         {mailProviderIds.map((id) => <button key={id} type="button" className="mail-card" onClick={() => onChoose(id)}><MailLogo providerId={id} size={44} /><b>{mailProviderNames[id]}</b></button>)}
       </div>
-      <small>Outlook 与企业邮箱即将支持</small>
+      {connecting ? <small role="status">正在连接 {mailProviderNames[connecting]}</small> : <small>Outlook 与企业邮箱即将支持</small>}
       <div className="mail-card mail-sample" aria-hidden="true">
         <div className="mail-banner"><div><b>{sampleDay.monthDay}</b><span>{sampleDay.weekday}</span></div><h1>23 封新邮件，3 封待回复</h1></div>
         <div className="mail-list">
@@ -103,11 +104,16 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   const guide = credentialGuides[providerId]
   const name = mailProviderNames[providerId]
   const [address, setAddress] = useState(() => findMailOwner(misplacedAddress) === providerId ? misplacedAddress : '')
+  const [confirmedGoogleAddress, setConfirmedGoogleAddress] = useState<string>()
+  const [addressPhase, setAddressPhase] = useState<'typing' | 'finished'>('finished')
+  const askGoogle = confirmedGoogleAddress !== address && needsGoogleConfirmation(providerId, address, addressPhase)
   const [credential, setCredential] = useState('')
   const [problems, setProblems] = useState<CredentialProblems>({})
   /** 断网、服务器连不上：跟两格都没关系，只写字，不标哪一格。 */
   const [failure, setFailure] = useState<string>()
   const [connecting, setConnecting] = useState(false)
+  // 重画前也会收到第二次提交。连接一开始就占住表单，先前的粘贴也随之作废。
+  const pending = useRef<'connecting' | Promise<string> | null>(null)
   const credentialInput = useRef<HTMLInputElement>(null)
   const addressInput = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
@@ -118,6 +124,38 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     return () => { alive.current = false }
   }, [])
 
+  function clearCredential() {
+    setCredential('')
+    setProblems({})
+    setFailure(undefined)
+  }
+
+  function changeAddress(next: string) {
+    if (pending.current === 'connecting') return
+    // 首次填地址可以先填密码。换掉已认出的邮箱，或改回确认过的地址，都不能沿用原来的密码。
+    pending.current = null
+    if (confirmedGoogleAddress !== undefined || isKnownMailAddress(address) || needsGoogleConfirmation(providerId, next, 'typing')) clearCredential()
+    setConfirmedGoogleAddress(undefined)
+    setAddressPhase('typing')
+    setAddress(next)
+    onMisplacedAddress('')
+  }
+
+  function changeCredential(next: string) {
+    if (pending.current === 'connecting') return
+    pending.current = null
+    setCredential(next)
+    setProblems(({ address: addressProblem }) => addressProblem === undefined ? {} : { address: addressProblem })
+    setFailure(undefined)
+  }
+
+  function finishAddress() {
+    setAddressPhase('finished')
+    if (confirmedGoogleAddress === address || !needsGoogleConfirmation(providerId, address)) return true
+    clearCredential()
+    return false
+  }
+
   /** 哪一格错标哪一格，光标放进第一个错的格里。 */
   function markProblems(next: CredentialProblems) {
     setProblems(next)
@@ -127,7 +165,10 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
 
   async function connect(event: FormEvent) {
     event.preventDefault()
-    if (connecting) return
+    // 在地址框按回车也能提交，不一定先失焦。
+    if (pending.current === 'connecting' || data.connecting) return
+    if (data.connectionFailure) actions.clearConnectionFailure?.()
+    if (!finishAddress()) return
     // 左侧那四家只在第一次设置时有，见 MailColumn。从设置里添加的，返回后能选的是还没连上的那几家。
     const { enabled, mailboxes } = data.state
     const canGoBack = view.from === 'settings' && mailboxId === undefined && !mailboxes.some((mailbox) => mailbox.providerId === findMailOwner(address))
@@ -138,9 +179,11 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
       if (findMailOwner(address) !== providerId) onMisplacedAddress(address.trim())
       return
     }
+    pending.current = 'connecting'
     setConnecting(true)
     const result = await actions.connect({ providerId, address: address.trim(), credential, mailboxId })
     if (!alive.current) return
+    pending.current = null
     setConnecting(false)
     if (result.error !== undefined) {
       if (result.field === undefined) setFailure(result.error)
@@ -156,14 +199,25 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   }
 
   async function paste() {
-    const text = await actions.readClipboard()
-    if (!alive.current) return
+    const input = credentialInput.current
+    if (!input || pending.current === 'connecting') return
+    const request = actions.readClipboard()
+    pending.current = request
+    const text = await request
+    // 发起连接或换过邮箱后，旧的粘贴结果不能覆盖提交的内容或失败提示。
+    if (!alive.current || pending.current !== request || input !== credentialInput.current || addressInput.current?.value !== address) return
+    pending.current = null
     // 没读到也把光标放进去，客户按一下快捷键就能粘。
-    credentialInput.current?.focus()
+    input.focus()
     if (!text) return
-    setCredential(text.trim().slice(0, 64))
-    setProblems(({ address: addressProblem }) => addressProblem === undefined ? {} : { address: addressProblem })
-    setFailure(undefined)
+    changeCredential(text.trim().slice(0, 64))
+  }
+
+  // 只替换显示内容，确认未连上时恢复原来的两格，不把授权码放到跨页记忆里。
+  if (data.connectionCheck) {
+    const { failure, reload } = data.connectionCheck
+    return failure === null ? <div className="mail-empty" role="status"><p>正在读取</p></div>
+      : <div className="mail-empty" role="alert"><p>{failure}</p><Button onClick={reload}>重新读取</Button></div>
   }
 
   return (
@@ -189,18 +243,33 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
           </div>
         </div>
         <form className="mail-card mail-connect" onSubmit={(event) => void connect(event)} noValidate>
-          <label>邮箱地址<input ref={addressInput} type="email" autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} className={problems.address === undefined ? undefined : 'invalid'} aria-invalid={problems.address !== undefined} aria-describedby={problems.address === undefined ? undefined : 'mail-address-note'} onChange={(event) => { setAddress(event.target.value); onMisplacedAddress('') }} /></label>
+          <label>邮箱地址<input ref={addressInput} type="email" readOnly={connecting} autoComplete="off" spellCheck={false} placeholder={guide.addressPlaceholder} value={address} className={problems.address === undefined ? undefined : 'invalid'} aria-invalid={problems.address !== undefined} aria-describedby={problems.address === undefined ? undefined : 'mail-address-note'} onChange={(event) => changeAddress(event.target.value)} onBlur={finishAddress} /></label>
           {problems.address !== undefined && <div id="mail-address-note" role="alert" className="mail-connect-error">{problems.address}</div>}
-          <label>{guide.credentialName}
-            <span className={problems.credential === undefined ? undefined : 'invalid'}>
-              <input ref={credentialInput} type="password" autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={problems.credential !== undefined} aria-describedby="mail-connect-note" onChange={(event) => setCredential(event.target.value)} />
-              <button type="button" onClick={() => void paste()}>粘贴</button>
-            </span>
-          </label>
-          {failure !== undefined && <div role="alert" className="mail-connect-error">{failure}</div>}
-          <div id="mail-connect-note" role={problems.credential === undefined ? undefined : 'alert'} className={problems.credential === undefined ? 'mail-connect-note' : 'mail-connect-error'}>{problems.credential ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
+          {askGoogle ? (
+            <div className="mail-google-check" role="group" aria-labelledby="mail-google-question">
+              <div id="mail-google-question">这个邮箱由 Google 提供吗？</div>
+              <div className="mail-connect-note">不确定时，请先向邮箱管理员核实。</div>
+              <div className="mail-google-actions">
+                <Button small onClick={() => setConfirmedGoogleAddress(address)}>是，由 Google 提供</Button>
+                <Button small variant="quiet" onClick={() => addressInput.current?.focus()}>修改地址</Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <label>{guide.credentialName}
+                <span className={problems.credential === undefined ? undefined : 'invalid'}>
+                  <input ref={credentialInput} type="password" readOnly={connecting} autoFocus={confirmedGoogleAddress !== undefined} autoComplete="off" placeholder={`16 位${guide.credentialName}`} value={credential} aria-invalid={problems.credential !== undefined} aria-describedby="mail-connect-note" onChange={(event) => changeCredential(event.target.value)} />
+                  <button type="button" disabled={connecting} onClick={() => void paste()}>粘贴</button>
+                </span>
+              </label>
+              {failure !== undefined && <div role="alert" className="mail-connect-error">{failure}</div>}
+              <div id="mail-connect-note" role={problems.credential === undefined ? undefined : 'alert'} className={problems.credential === undefined ? 'mail-connect-note' : 'mail-connect-error'}>{problems.credential ?? <><Icon name="lock" size={14} />{data.state.sessionOnly ? '当前系统无法加密保存，授权码仅保留到退出软件' : '加密保存在本机，断开连接时删除'}</>}</div>
+            </>
+          )}
           <p id="mail-connect-charge" className="mail-connect-charge">{describeConnectCharge(mailboxId !== undefined, data.state.sessionOnly)}</p>
-          <Button type="submit" variant="primary" disabled={connecting} aria-describedby="mail-connect-charge">{connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />连接中</> : '连接'}</Button>
+          <Button type="submit" variant="primary" disabled={connecting || !!data.connecting || askGoogle} aria-describedby="mail-connect-charge">
+            {connecting || data.connecting ? <><Icon name="loader-circle" size={17} className="mail-spin" />{data.connecting ? `正在连接 ${mailProviderNames[data.connecting]}` : '连接中'}</> : '连接'}
+          </Button>
         </form>
       </div>
     </div>
@@ -280,9 +349,10 @@ export function MailSetup(props: MailSetupProps) {
   return (
     <ScrollArea>
       <div className="mail-setup">
-        <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
-        <Steps current={view.step} />
-        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
+        <div className="mail-setup-back">{canGoBack && !data.connectionCheck && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
+        {!data.connectionCheck && <Steps current={view.step} />}
+        {data.connectionFailure && <p className="mail-connect-error" role="status">上次连接未成功。{data.connectionFailure}</p>}
+        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} connecting={data.connecting} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
         {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
       </div>

@@ -14,7 +14,7 @@ import {
 import { staleAccountMessage } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { parseTwoFactorCode } from '../ipc/parsers/account'
-import { networkFailureMessages, proxyAuthRequiredMessage } from '../network-failure'
+import { classifyNetworkFailure, isProxyAuthFailure, networkFailureMessages, proxyAuthRequiredMessage, type NetworkFailureReason } from '../network-failure'
 import { RealmAccountError } from '../realm-account'
 import { realmVaultDiskFullMessage, realmVaultKeyStoreRefusedMessage } from '../realm-account-vault'
 import type { RealmAccountSiteId } from '../realm-account-service'
@@ -68,6 +68,7 @@ export interface AccountDomainError {
   readonly customerMessage: string
   readonly retryable: boolean
   readonly actionHint?: AccountActionHint
+  readonly storedCredentialUnavailable?: true
 }
 
 export type AccountResult<T> =
@@ -361,6 +362,25 @@ function toStorageFailure(cause: RealmAccountError, platform: NodeJS.Platform): 
   return accountErr('SERVER_ERROR', accountStorageUnreadableMessage)
 }
 
+// 仅主进程在生成登录编号时需要分类。按本次失败关联，不传底层异常，也不用从给客户看的字反推。
+const networkReasons = new WeakMap<AccountDomainError, NetworkFailureReason>()
+
+export function accountNetworkReason(error: AccountDomainError): NetworkFailureReason | undefined {
+  return networkReasons.get(error)
+}
+
+function networkFailure(reason: NetworkFailureReason | null, needsProxyAuth = false): AccountResult<never> {
+  if (reason === 'serviceUnavailable') {
+    return accountErr('SERVER_ERROR', networkFailureMessages.serviceUnavailable, { retryable: true, actionHint: 'retry' })
+  }
+  const customerMessage = reason === 'proxy' && needsProxyAuth
+    ? proxyAuthRequiredMessage
+    : reason ? networkFailureMessages[reason] : defaultMessages.NETWORK_ERROR
+  const error: AccountDomainError = { code: 'NETWORK_ERROR', customerMessage, retryable: true, actionHint: 'retry' }
+  if (reason) networkReasons.set(error, reason)
+  return { ok: false, error }
+}
+
 export function toAccountFailure(
   cause: unknown,
   options: { readonly readOnly?: boolean; readonly platform?: NodeJS.Platform } = {},
@@ -382,14 +402,7 @@ export function toAccountFailure(
     return accountErr('SESSION_EXPIRED', defaultMessages.SESSION_EXPIRED, { actionHint: 'sign-in' })
   }
   if (cause instanceof NewApiNetworkError) {
-    const customerMessage =
-      cause.reason === 'proxy' && cause.message.startsWith(proxyAuthRequiredMessage)
-        ? proxyAuthRequiredMessage
-        : networkFailureMessages[cause.reason]
-    if (cause.reason === 'serviceUnavailable') {
-      return accountErr('SERVER_ERROR', customerMessage, { retryable: true, actionHint: 'retry' })
-    }
-    return accountErr('NETWORK_ERROR', customerMessage, { retryable: true, actionHint: 'retry' })
+    return networkFailure(cause.reason, cause.message.startsWith(proxyAuthRequiredMessage))
   }
   if (cause instanceof RealmAccountError) {
     switch (cause.code) {
@@ -411,9 +424,9 @@ export function toAccountFailure(
       case 'UNAVAILABLE':
         return accountErr('SERVER_ERROR', networkFailureMessages.serviceUnavailable, { retryable: true, actionHint: 'retry' })
       case 'TIMEOUT':
-        return accountErr('NETWORK_ERROR', networkFailureMessages.timeout, { retryable: true, actionHint: 'retry' })
+        return networkFailure('timeout')
       case 'NETWORK':
-        return accountErr('NETWORK_ERROR', defaultMessages.NETWORK_ERROR, { retryable: true, actionHint: 'retry' })
+        return networkFailure(classifyNetworkFailure(cause.cause), isProxyAuthFailure(cause.cause))
       case 'UNSUPPORTED':
       case 'DISABLED':
       case 'OTHER_PACKAGE':

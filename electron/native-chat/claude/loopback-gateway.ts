@@ -8,11 +8,7 @@ import {
 } from '../../bounded-response'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { redactSecretShapes } from '../../redaction-patterns'
-import {
-  classifyRelayQuotaFailure,
-  classifySub2apiBillingFailure,
-  extractRelayErrorDetail,
-} from '../../relay-quota-failure'
+import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import {
   DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
@@ -26,7 +22,14 @@ import {
   type LoopbackTurnGate,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import { nativeChatRequestLimitBytes, type NativeChatErrorCode, type NativeChatTokenUsage } from '../types'
+import {
+  classifyChatQuotaError,
+  describeChatQuota,
+  nativeChatRequestLimitBytes,
+  type NativeChatErrorCode,
+  type NativeChatQuotaContext,
+  type NativeChatTokenUsage,
+} from '../types'
 
 export const CLAUDE_LOOPBACK_DEFAULT_CONNECT_TIMEOUT_MS = DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
 export const CLAUDE_LOOPBACK_DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
@@ -51,6 +54,7 @@ export interface ClaudeObservedFailure {
 
 export interface ClaudeLoopbackGatewayOptions {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
+  getQuotaContext?: () => NativeChatQuotaContext
   probeMode?: boolean
   turnGate?: LoopbackTurnGate
   allowLoopbackUpstream?: boolean
@@ -71,7 +75,7 @@ export interface ClaudeLoopbackGateway {
   isClosed(): boolean
   resetObservedTurnState(): void
   getLastObservedUsage(): NativeChatTokenUsage | undefined
-  getLastObservedFailure(): ClaudeObservedFailure | undefined
+  getLastObservedFailure(scope?: 'message'): ClaudeObservedFailure | undefined
   abortActiveRequests(): void
   close(): Promise<void>
 }
@@ -596,45 +600,25 @@ export function classifyUpstreamError(
   parsedBody: unknown,
   fallbackDetail: string,
   extraSecrets: readonly (string | undefined)[],
+  quotaContext?: NativeChatQuotaContext,
 ): ClaudeObservedFailure {
   const redactedBody = parsedBody !== undefined ? redactUnknownValue(parsedBody, extraSecrets) : undefined
   const extracted =
     redactedBody !== undefined ? extractRelayErrorDetail(redactedBody) : ''
   const detail = redactClaudeDiagnosticString(
-    extracted || fallbackDetail || `Upstream returned HTTP ${statusCode}`,
+    extracted || fallbackDetail.trim() || `HTTP ${statusCode}`,
     extraSecrets,
   )
 
-  const sub2apiBilling = classifySub2apiBillingFailure(redactedBody)
-  if (sub2apiBilling === 'balance') {
+  const quotaCode = classifyChatQuotaError(statusCode, redactedBody, detail, quotaContext)
+  if (quotaCode) {
+    const message = describeChatQuota(quotaCode, detail, quotaContext).customerMessage
     return {
-      code: 'INSUFFICIENT_BALANCE',
+      code: quotaCode,
       statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-
-  const quotaKind =
-    classifyRelayQuotaFailure(statusCode, detail) ??
-    (statusCode === 200 ? classifyRelayQuotaFailure(403, detail) : null)
-  if (quotaKind === 'balance' || quotaKind === 'keyLimit') {
-    return {
-      code: 'INSUFFICIENT_BALANCE',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-  if (quotaKind === 'keyInvalid') {
-    return {
-      code: 'TOOL_NOT_CONFIGURED',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
+      message,
+      detail: message,
+      retryable: quotaCode === 'MODEL_TEMPORARILY_UNAVAILABLE',
     }
   }
 
@@ -651,16 +635,6 @@ export function classifyUpstreamError(
   if (statusCode === 401) {
     return {
       code: 'UNAUTHENTICATED',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-
-  if (statusCode === 402) {
-    return {
-      code: 'INSUFFICIENT_BALANCE',
       statusCode,
       message: detail,
       detail,
@@ -741,6 +715,7 @@ export async function startClaudeLoopbackGateway(
   let turnEpoch = 0
   let lastObservedUsage: NativeChatTokenUsage | undefined
   let lastObservedFailure: ClaudeObservedFailure | undefined
+  let lastMessageFailure: ClaudeObservedFailure | undefined
   const activeControllers = new Map<number, AbortController>()
 
   const sendTurnGateRejected = (res: ServerResponse): void => {
@@ -793,6 +768,8 @@ export async function startClaudeLoopbackGateway(
     const isMessageRoute = sanitizedPath.pathname === '/v1/messages'
     if (isMessageRoute) {
       activeMessageSeq = reqSeq
+      lastObservedFailure = undefined
+      lastMessageFailure = undefined
     } else {
       activeAuxSeq = reqSeq
     }
@@ -816,6 +793,7 @@ export async function startClaudeLoopbackGateway(
       recordedThisRequestError = true
       if (canRecordForTurn()) {
         lastObservedFailure = failure
+        if (isMessageRoute) lastMessageFailure = failure
       }
     }
 
@@ -904,6 +882,8 @@ export async function startClaudeLoopbackGateway(
         return
       }
 
+      // 一次请求中的 HTTP 和流式错误都按发出请求时的账号判断。
+      const quotaContext = options.getQuotaContext?.()
       let upstreamUrl: URL
       try {
         upstreamUrl = resolveUpstreamUrl(
@@ -1098,6 +1078,7 @@ export async function startClaudeLoopbackGateway(
           parsedErrorJson,
           errorText,
           secrets,
+          quotaContext,
         )
         recordFailureOnce(failure)
 
@@ -1132,32 +1113,39 @@ export async function startClaudeLoopbackGateway(
         })
 
         let usageAcc: RawAnthropicUsageAccumulator = {}
+        let answerStarted = false
         let sseBuffer = ''
         let sseLineBytes = 0
         let skippingOverflowLine = false
         const decoder = new StringDecoder('utf8')
 
         const processSseLine = (line: string) => {
-          const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line
-          if (!trimmed.startsWith('data:')) {
-            return
-          }
-          const jsonPart = trimmed.slice(5).trim()
-          if (!jsonPart || jsonPart === '[DONE]') {
+          const isData = line.startsWith('data:')
+          const jsonPart = (isData ? line.slice(5) : line).trim()
+          // 历史站排队保活后可能直接接普通 JSON，只认整行的错误对象，不从正文或工具参数里找。
+          if (!jsonPart || (!isData && !jsonPart.startsWith('{'))) return
+          if (jsonPart === '[DONE]' || (!isData && Buffer.byteLength(line) > maxErrorBodyBytes)) {
+            answerStarted = true
             return
           }
           try {
             const eventPayload = JSON.parse(jsonPart) as Record<string, unknown>
-            if (eventPayload.type === 'error' || eventPayload.error) {
+            if (eventPayload.type === 'ping' && Object.keys(eventPayload).length === 1) return
+            const isError = isData
+              ? eventPayload.type === 'error' || eventPayload.error
+              : eventPayload.error && typeof eventPayload.error === 'object' && !Array.isArray(eventPayload.error)
+            if (isError) {
+              // 历史站只在排队结束、模型还没开始回答时复查余额。之后同一句话不能归到客户账户。
               const failure = classifyUpstreamError(
                 upstreamResponse.status,
                 eventPayload,
                 'Upstream stream error',
                 secrets,
+                answerStarted ? undefined : quotaContext,
               )
               recordFailureOnce(failure)
             }
-            if (sanitizedPath.pathname === '/v1/messages') {
+            if (isData && sanitizedPath.pathname === '/v1/messages') {
               const merged = mergeAnthropicTokenUsage(usageAcc, eventPayload)
               usageAcc = merged.raw
               if (merged.normalized && canRecordForTurn()) {
@@ -1165,8 +1153,9 @@ export async function startClaudeLoopbackGateway(
               }
             }
           } catch {
-            // ignore non-JSON SSE data lines
+            // 无法确认前面只有保活时，后续报错不能用来提示客户充值。
           }
+          answerStarted = true
         }
 
         const consumeSseChunk = (chunkText: string) => {
@@ -1183,6 +1172,7 @@ export async function startClaudeLoopbackGateway(
                 sseBuffer = ''
                 sseLineBytes = 0
                 skippingOverflowLine = true
+                answerStarted = true
                 options.onLog?.('warn', 'claude-loopback-sse-line-overflow', {
                   maxSseLineBytes,
                 })
@@ -1205,6 +1195,7 @@ export async function startClaudeLoopbackGateway(
             if (sseLineBytes + partBytes > maxSseLineBytes) {
               sseBuffer = ''
               sseLineBytes = 0
+              answerStarted = true
               options.onLog?.('warn', 'claude-loopback-sse-line-overflow', {
                 maxSseLineBytes,
               })
@@ -1330,6 +1321,7 @@ export async function startClaudeLoopbackGateway(
                 parsedJson,
                 'Upstream error payload',
                 secrets,
+                quotaContext,
               ),
             )
           }
@@ -1414,12 +1406,13 @@ export async function startClaudeLoopbackGateway(
       turnEpoch += 1
       lastObservedUsage = undefined
       lastObservedFailure = undefined
+      lastMessageFailure = undefined
     },
     getLastObservedUsage() {
       return lastObservedUsage
     },
-    getLastObservedFailure() {
-      return lastObservedFailure
+    getLastObservedFailure(scope) {
+      return scope === 'message' ? lastMessageFailure : lastObservedFailure
     },
     abortActiveRequests,
     async close() {

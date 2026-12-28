@@ -40,6 +40,7 @@ import {
 } from '../../business-common'
 import { feedbackTabs, type FeedbackTabValue } from '../../registry/business'
 import { useBackgroundWork } from '../../background-work'
+import { useLatestRequest } from '../../latest-request'
 import { feedbackMessageTypes, isFeedbackMessageType, type FeedbackMessageType } from '../../../../electron/feedback-message'
 import { subscribeFeedbackDraftIntent, takeFeedbackDraftIntent } from '../app/feedback-draft-intent'
 import {
@@ -94,16 +95,24 @@ function FeedbackSupportIdentity({
 }: {
   line: string
   lastFailure?: string | undefined
-  onCopy: () => void
+  onCopy: () => Promise<boolean> | void
 }) {
   const [copied, setCopied] = useState(false)
+  const copies = useLatestRequest()
   const timer = useRef<number | null>(null)
-  useEffect(() => () => {
+  useEffect(() => {
+    setCopied(false)
+    return () => {
+      copies.invalidate()
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    }
+  }, [copies, line, lastFailure])
+  const copy = async () => {
+    const current = copies.begin()
     if (timer.current !== null) window.clearTimeout(timer.current)
-  }, [])
-  const copy = () => {
-    onCopy()
-    if (timer.current !== null) window.clearTimeout(timer.current)
+    setCopied(false)
+    // 只有剪贴板确认成功才切换按钮。未回报结果的调用也不能当成成功。
+    if (!await onCopy() || !current()) return
     setCopied(true)
     timer.current = window.setTimeout(() => {
       timer.current = null
@@ -191,7 +200,8 @@ export function FeedbackPage({
   // 留言写了还没复制出去：窗口缩到托盘久了主进程会关掉界面省内存（renderer-release.ts），再叫出来字就没了。
   // 登记成手上有事，界面就不关；复制出去以后没再改过的不算，免得一直占着内存。
   const [copiedDescription, setCopiedDescription] = useState('')
-  const [copiedFlash, setCopiedFlash] = useState(false)
+  const [recentlyCopied, setRecentlyCopied] = useState(false)
+  const copiedFlash = recentlyCopied && description === copiedDescription && copiedDescription !== ''
   const copyFlashTimer = useRef<number | null>(null)
   useEffect(() => () => {
     if (copyFlashTimer.current !== null) window.clearTimeout(copyFlashTimer.current)
@@ -273,6 +283,8 @@ export function FeedbackPage({
       return
     }
     void operation.execute('send', async () => {
+      // 同一段留言再次复制也要重新核对。只有本次成功后，才允许回收这份草稿。
+      setCopiedDescription('')
       // 拼留言、现取报告、写剪贴板都交给主进程（J1）：页面写剪贴板要窗口在前台，慢的电脑等报告要好几秒，
       // 客户这时切去微信，复制就被拒了。报告生成不出来时主进程照样把客户写的复制出去，这边照样打开客服窗口（#1104 第 1 条）。
       const { reportMissing } = await api.copyFeedbackReport({
@@ -285,10 +297,10 @@ export function FeedbackPage({
       })
       setCopiedDescription(description)
       if (copyFlashTimer.current !== null) window.clearTimeout(copyFlashTimer.current)
-      setCopiedFlash(true)
+      setRecentlyCopied(true)
       copyFlashTimer.current = window.setTimeout(() => {
         copyFlashTimer.current = null
-        setCopiedFlash(false)
+        setRecentlyCopied(false)
       }, feedbackCopyFlashMs)
       support?.open()
       if (reportMissing) toast.show('反馈报告生成失败，已复制您填写的内容，请发送给客服', 'warn')
@@ -338,7 +350,8 @@ export function FeedbackPage({
           <Input
             label="联系方式（可选）"
             value={contact}
-            placeholder="微信号或邮箱（将一并复制，便于客服联系您）"
+            placeholder="微信号"
+            hint="建议填写微信号。无论是否附带报告，复制时都会隐藏部分邮箱地址，客服无法据此回信。"
             onChange={(event) => setContact(event.target.value)}
             testId="feedback-contact"
           />

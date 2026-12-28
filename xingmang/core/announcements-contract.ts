@@ -13,6 +13,8 @@ export interface AnnouncementSummary {
   readonly publishedAt: string | null
   /** 活动截止时间。公告里没写明的给 null，不拿估的当承诺。 */
   readonly endsAt: string | null
+  /** 是充值、邀请活动，但已经结束。还没结束的、本来就不是活动的不写。 */
+  readonly ended?: true
   readonly unread: boolean
   /** 活动选过「不再提醒」。 */
   readonly muted: boolean

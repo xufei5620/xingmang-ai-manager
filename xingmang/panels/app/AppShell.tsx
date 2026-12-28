@@ -3,8 +3,10 @@ import { classNames } from '../ui/class-names'
 import type { ToastMessage } from '../ui/Toast'
 import { ShellOverlayRoot } from './ShellOverlayRoot'
 import { Sidebar } from './Sidebar'
+import { TopBar, type TopBarProps } from './TopBar'
 import type { DesktopPlatform, SidebarProps } from './types'
-import { WindowControls, type WindowActions } from './WindowControls'
+import { VersionBar, type VersionBarProps } from './VersionBar'
+import type { WindowActions } from './WindowControls'
 
 interface AppShellProps {
   platform: DesktopPlatform
@@ -17,8 +19,8 @@ interface AppShellProps {
   insideApp?: boolean
   /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。打开着网页作品时不给，免得误按把它关掉。 */
   onBack?(): void
-  /** 页面顶上是整幅画面，窗口按钮改成浮在画上的样子。 */
-  overHero?: boolean
+  topBar: TopBarProps
+  version: VersionBarProps
   windowActions: WindowActions
   maximized?: boolean
   children: ReactNode
@@ -72,7 +74,6 @@ export function AppShell(props: AppShellProps) {
       platform={props.platform}
       theme={props.theme}
       collapsed={collapsed}
-      overHero={props.overHero}
       windowActions={props.windowActions}
       maximized={props.maximized}
       overlayRef={overlayRoot}
@@ -80,12 +81,13 @@ export function AppShell(props: AppShellProps) {
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
     >
-      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
-      <main className={classNames('xm-main', collapsed && 'wide', props.overHero && 'over-hero')}>
+      <Sidebar {...props.sidebar} accountRef={props.accountRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
+      <TopBar {...props.topBar} platform={props.platform} messagesRef={props.messagesRef} windowActions={props.windowActions} maximized={props.maximized} />
+      <main className={classNames('xm-main', collapsed && 'wide')}>
         <div className="xm-drag-strip" />
         {props.children}
-        {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
       </main>
+      <VersionBar {...props.version} />
     </ShellOverlayRoot>
   )
 }

@@ -5,6 +5,7 @@ import { administratorRequiredMessage, classifyInstallFailure, describeDiskSpace
 describe('classifyInstallFailure', () => {
   it.each([
     ['network', new Error('npm 官方源：无法解析下载源地址（错误码 ENOTFOUND）')],
+    ['network', new Error('Claude Code 安装失败：安装前需先在 npm 官方源核对安装清单，此步骤连接失败。请更换网络（如手机热点）后重试。')],
     ['network', new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } })],
     ['network', new Error('Node.js 自动安装失败：下载安装包时网络不通。请检查网络后点击「重试」。')],
     ['elevation-declined', new Error(`Node.js 自动安装失败：${windowsElevationCancelledMessage('Node.js ', 'administrator')}`)],
@@ -12,9 +13,22 @@ describe('classifyInstallFailure', () => {
     ['elevation-declined', new Error('Windows Installer 拒绝了机器级安装（错误 1925）。请在管理员授权提示中选择“是”')],
     ['disk-space', new Error('C 盘空间不足，只剩 200 MB，至少需要 1.0 GB，请先清理 C 盘再试')],
     ['disk-space', Object.assign(new Error('write'), { code: 'ENOSPC' })],
-    ['antivirus-or-permission', Object.assign(new Error('rename'), { code: 'EPERM' })],
-    ['antivirus-or-permission', new Error('DeepSeek Harness 主程序校验失败，请重新安装')],
+    ['file-access', Object.assign(new Error('rename'), { code: 'EPERM' })],
+    ['antivirus-or-permission', new Error('安装文件被安全软件拦截')],
+    ['file-access', new Error('DeepSeek Harness 安装失败：安装目录拒绝访问（错误码 EACCES）')],
+    ['file-busy', Object.assign(new Error('rename'), { code: 'EBUSY' })],
+    ['file-busy', new Error('DeepSeek Harness 安装失败：文件被占用（错误码 ETXTBSY）')],
+    ['permission-check', new Error('无法确认 DeepSeek Harness 安装位置安全，请检查文件夹权限')],
+    ['permission-check', new Error('无法确认 DeepSeek Harness 安装目录权限')],
+    ['permission-check', new Error('无法解析受保护目录 ACL 验证结果')],
+    ['permission-timeout', new Error('无法确认受保护目录 C:\\private 的所有者，已拒绝采信：spawnSync powershell.exe ETIMEDOUT')],
+    ['permission-timeout', new Error('DeepSeek Harness 安装目录权限核对超时', { cause: { code: 'ETIMEDOUT' } })],
+    ['runtime-timeout', new Error('DeepSeek Harness 运行环境版本检查超时', { cause: { code: 'TIMED_OUT' } })],
+    ['integrity-or-trust', new Error('DeepSeek Harness 主程序校验失败，请重新安装')],
+    ['integrity-or-trust', new Error('DeepSeek Harness 聊天组件校验失败')],
+    ['network', new Error('DeepSeek Harness 安装失败：下载超时（错误码 ETIMEDOUT）')],
     ['integrity-or-trust', new Error('DeepSeek Harness 官方安装包校验失败，已停止安装')],
+    ['integrity-or-trust', new Error('DeepSeek Harness 安装清单发生变化，已停止安装', { cause: new Error('ETIMEDOUT') })],
     ['integrity-or-trust', new Error('Node.js 自动安装失败：下载的安装包未通过校验，已删除。')],
     ['unknown', new Error('something else')],
     ['unknown', null],
@@ -35,6 +49,8 @@ describe('classifyInstallFailure', () => {
     ['Windows 正在安装其他程序（错误 1618），Node.js 尚未安装。', 'Windows 正在安装其他程序，请在其完成后重试。'],
     ['Windows Installer 安装失败（错误 1603）。请先重启 Windows 完成挂起的更新', '请重启电脑后重试。'],
     ['Node.js 安装完成后仍未检测到可用的 npm，请重启本程序后再试', '请重启星芒 AI 后重试。'],
+    ['安装完成后未找到可用的 Node.js', '未检测到可用的运行环境，请重试。'],
+    ['本次更新未能完成，且旧版本回滚失败，工具当前可能无法打开（错误码 EBUSY）。', '未能恢复旧版本，工具可能无法打开。请重新安装，如仍失败，请联系客服。'],
   ])('keeps the next step the installer already knows (%#)', (text, message) => {
     expect(classifyInstallFailure(new Error(text))).toEqual({ restart: false, kind: 'unknown', message })
   })

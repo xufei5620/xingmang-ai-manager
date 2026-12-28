@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAccountStartupGate } from '../account-startup-gate'
-import { NewApiTwoFactorRequiredError } from '../new-api-client'
-import { accountRealms } from '../realm-account'
+import { NewApiLoginRejectedError, NewApiNetworkError, NewApiTwoFactorRequiredError, twoFactorInvalidCodeMessage } from '../new-api-client'
+import { networkFailureMessages, proxyAuthRequiredMessage } from '../network-failure'
+import { accountRealms, RealmAccountError } from '../realm-account'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
 const savedId = '8'.repeat(64)
 
-function createFixture(startup?: UiAccountHostOptions['startup']) {
+function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememberLogin = false, realmId: keyof typeof accountRealms = 'xm-account') {
+  const { origin, siteId } = accountRealms[realmId]
+  const read = vi.fn<() => Promise<{ version: 1; identifier: string; password: string } | null>>().mockResolvedValue(null)
   let userId: number | null = startup ? null : 7
   let revision = 1
   let nextUserId: number | Error = 7
@@ -22,16 +25,16 @@ function createFixture(startup?: UiAccountHostOptions['startup']) {
   const switchSavedAccount = vi.fn(async (_id: string) => signIn())
   const realmAccounts = {
     switchSavedAccount,
-    listSavedAccounts: async () => [{ id: savedId, username: 'user-8', origin: accountRealms['xm-account'].origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
-    getSiteId: () => 'solov',
+    listSavedAccounts: async () => [{ id: savedId, username: 'user-8', origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
+    getSiteId: () => siteId,
     assertReady: () => undefined,
     client: {
       capabilities: {},
-      getActiveSiteId: () => 'solov',
+      getActiveSiteId: () => siteId,
       getSessionRevision: () => revision,
       getSessionState: () => ({
         authenticated: userId !== null,
-        account: userId === null ? null : { userId, username: `user-${userId}`, group: null },
+        account: userId === null ? null : { userId, username: `user-${userId}@example.test`, group: null },
       }),
       getStatus: vi.fn(),
     },
@@ -47,13 +50,132 @@ function createFixture(startup?: UiAccountHostOptions['startup']) {
   const clearSkillSecrets = vi.fn(async () => { order.push('clear') })
   const host = createUiAccountHost({
     realmAccounts, startup,
+    supportsRememberLogin: () => supportsRememberLogin,
+    credentialsStore: () => ({ read, save: vi.fn(), clear: vi.fn() }),
     stopAccountWork: () => { order.push('stop') },
     clearSkillSecrets,
   })
-  return { host, signIn, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
+  return { host, read, login: realmAccounts.login, signIn, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
 }
 
 describe('1.0 account host', () => {
+  describe.each(['xm-account', 'api-account'] as const)('%s login failures', (realmId) => {
+    const identifier = 'user-7@example.test'
+    const stored = { version: 1 as const, identifier, password: 'fixture-saved-password' }
+
+    it('asks for fresh input without reporting missing, unreadable or mismatched local credentials as rejected', async () => {
+      const { host, read, login } = createFixture(undefined, true, realmId)
+      read.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('private-store')).mockResolvedValueOnce({ ...stored, identifier: 'other@example.test' })
+      for (let i = 0; i < 3; i++) {
+        const result = await host.service.login({ identifier, useStoredCredential: true })
+        expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_CREDENTIALS', storedCredentialUnavailable: true, customerMessage: expect.stringContaining('重新输入') } })
+        expect(result).not.toHaveProperty('error.problemCode')
+        expect(JSON.stringify(result)).not.toMatch(/密码不正确|密码错误|private-store|example\.test|fixture-saved-password/)
+      }
+      expect(login).not.toHaveBeenCalled()
+      host.dispose()
+    })
+
+    it('numbers a definite service rejection for both typed and remembered passwords', async () => {
+      const { host, read, login, setNext } = createFixture(undefined, true, realmId)
+      read.mockResolvedValue(stored)
+      setNext(realmId === 'xm-account' ? new NewApiLoginRejectedError() : new RealmAccountError('LOGIN_REJECTED'))
+      for (const input of [{ identifier, loginPassword: 'fixture-typed-password' }, { identifier, useStoredCredential: true as const }]) {
+        const result = await host.service.login(input)
+        expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_CREDENTIALS', problemCode: 'P05-app-auth' } })
+        expect(result).not.toHaveProperty('error.storedCredentialUnavailable')
+        expect(JSON.stringify(result)).not.toMatch(/example\.test|fixture-(typed|saved)-password/)
+      }
+      expect(login).toHaveBeenCalledTimes(2)
+      host.dispose()
+    })
+
+    it.each([
+      ['timeout', 'ERR_TIMED_OUT', 'P05-app-time'],
+      ['proxy', 'ERR_PROXY_CONNECTION_FAILED', 'P05-app-proxy'],
+      ['offline', 'ERR_INTERNET_DISCONNECTED', 'P05-app-net'],
+      ['tls', 'ERR_CERT_AUTHORITY_INVALID', 'P05-app-cert'],
+      ['certDate', 'ERR_CERT_DATE_INVALID', 'P05-app-cert'],
+      ['proxy', 'ERR_PROXY_AUTH_REQUESTED', 'P05-app-proxy'],
+    ] as const)('keeps the safe message and code for %s (%s) through every sign-in path', async (reason, errorCode, problemCode) => {
+      const { host, read, setNext } = createFixture(undefined, true, realmId)
+      const customerMessage = errorCode === 'ERR_PROXY_AUTH_REQUESTED' ? proxyAuthRequiredMessage : networkFailureMessages[reason]
+      read.mockResolvedValue(stored)
+      setNext(realmId === 'xm-account' ? new NewApiNetworkError(reason, 'private-details', customerMessage)
+        : reason === 'timeout' ? new RealmAccountError('TIMEOUT') : new RealmAccountError('NETWORK', new Error(`net::${errorCode} private-details`)))
+      const results = [
+        await host.service.login({ identifier, loginPassword: 'fixture-typed-password' }),
+        await host.service.login({ identifier, useStoredCredential: true }),
+        await host.service.reauthenticate({ loginPassword: 'fixture-typed-password' }),
+        await host.service.switchSavedAccount({ savedAccountId: savedId }),
+      ]
+      for (const result of results) {
+        expect(result).toEqual({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true, actionHint: 'retry', customerMessage, problemCode } })
+      }
+      host.dispose()
+    })
+  })
+
+  it('adds a short authentication code without replacing the sign-in error or clearing secrets', async () => {
+    const fixture = createFixture()
+    fixture.setNext(new NewApiLoginRejectedError())
+    expect(await fixture.host.service.login({ identifier: 'b', loginPassword: 'wrong' })).toEqual({
+      ok: false,
+      error: {
+        code: 'INVALID_CREDENTIALS',
+        customerMessage: '账号或密码不正确，请核对后重试。',
+        retryable: false,
+        actionHint: 'sign-in',
+        problemCode: 'P05-app-auth',
+      },
+    })
+    expect(fixture.clearSkillSecrets).not.toHaveBeenCalled()
+  })
+
+  it('identifies network and authentication failures during reauthentication and saved-account switches', async () => {
+    const { host, setNext, clearSkillSecrets } = createFixture()
+    setNext(new RealmAccountError('NETWORK'))
+    expect(await host.service.reauthenticate({ loginPassword: 'wrong' })).toMatchObject({
+      ok: false, error: { code: 'NETWORK_ERROR', problemCode: 'P05-app-net', retryable: true },
+    })
+    expect(await host.service.switchSavedAccount({ savedAccountId: savedId })).toMatchObject({
+      ok: false, error: { code: 'NETWORK_ERROR', problemCode: 'P05-app-net' },
+    })
+    setNext(new RealmAccountError('SAVED_EXPIRED'))
+    expect(await host.service.switchSavedAccount({ savedAccountId: savedId })).toMatchObject({
+      ok: false, error: { code: 'SAVED_ACCOUNT_EXPIRED', problemCode: 'P05-app-auth', actionHint: 'sign-in' },
+    })
+    expect(clearSkillSecrets).not.toHaveBeenCalled()
+  })
+
+  it('numbers only a rejected second factor, not the challenge, malformed input or a stale submission', async () => {
+    const { host, setNext } = createFixture()
+    expect(await host.service.submitTwoFactorCode({ twoFactorCode: '123456' })).not.toHaveProperty('error.problemCode')
+    setNext(new NewApiTwoFactorRequiredError('flow-token', Date.now() + 60_000))
+    const challenge = await host.service.login({ identifier: 'b', loginPassword: 'password-b' })
+    expect(challenge).toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
+    expect(await host.service.submitTwoFactorCode({ twoFactorCode: '' })).not.toHaveProperty('error.problemCode')
+    setNext(new Error(twoFactorInvalidCodeMessage))
+    expect(await host.service.submitTwoFactorCode({ twoFactorCode: '123456' })).toMatchObject({
+      ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE', problemCode: 'P05-app-auth' },
+    })
+    host.dispose()
+  })
+
+  it('does not infer a code from message text, missing local credentials, cancellation or validation errors', async () => {
+    const { host, setNext } = createFixture(undefined, true)
+    const input = { identifier: 'b', loginPassword: 'password-b' }
+    setNext(new Error('账号或密码错误，请检查后重试'))
+    expect(await host.service.login(input)).not.toHaveProperty('error.problemCode')
+    setNext(new RealmAccountError('ABORTED'))
+    expect(await host.service.login(input)).not.toHaveProperty('error.problemCode')
+    const missing = await host.service.login({ useStoredCredential: true })
+    expect(missing).toMatchObject({ ok: false, error: { code: 'INVALID_CREDENTIALS' } })
+    expect(missing).not.toHaveProperty('error.problemCode')
+    expect(await host.service.login({ identifier: '', loginPassword: '' })).not.toHaveProperty('error.problemCode')
+    expect(await host.service.switchSavedAccount({ savedAccountId: 'bad' })).not.toHaveProperty('error.problemCode')
+  })
+
   it('keeps the first session read behind the startup budget while the saved account is still unknown', async () => {
     let finish!: () => void
     const settled = new Promise<void>((resolve) => { finish = resolve })

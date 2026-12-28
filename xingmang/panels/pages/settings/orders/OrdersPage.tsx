@@ -77,7 +77,7 @@ export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [],
         {onExport && <ExportButton disabled={!ready?.total} onExport={onExport} />}
       </div>
       <div className="rec-summary">
-        <b>{ready ? formatMoney(ready.summary.paidAmount, 'CNY') : '—'}</b>
+        <b>{ready && ready.summary.paidAmount !== null ? formatMoney(ready.summary.paidAmount, ready.summary.paidCurrency ?? 'CNY') : '—'}</b>
         <span>{ready && `已支付 ${ready.summary.paidCount} 笔，共 ${ready.total} 笔订单${ready.recentOnly ? `（仅统计最近 ${ready.recentOnly} 笔）` : ''}`}{filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}</span>
       </div>
       {data.status === 'loading' && <RecordsSkeleton rows={8} />}

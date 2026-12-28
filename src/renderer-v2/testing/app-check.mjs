@@ -7559,6 +7559,59 @@ test('the renderer remembers its page for a reload and tells the host it is busy
   } finally { await page.close() }
 })
 
+// 客服卡走真实的 useSupportContact，把剪贴板替换成可控的写入，单独决定每次完成的先后。
+for (const latestSucceeds of [true, false]) {
+  test(`feedback support copy reports only the latest ${latestSucceeds ? 'success' : 'failure'} after the clipboard settles`, async () => {
+    const page = await open('', false, () => {
+      window.__identityWrites = []
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: (text) => new Promise((resolve, reject) => {
+          window.__identityWrites.push({ text, settle: (ok) => ok ? resolve() : reject(new Error('denied')) })
+        }),
+      } })
+    })
+    try {
+      await page.evaluate(() => {
+        window.xingmang.getRuntimeLogs = async () => ({ currentProcessId: 4242, startedAt: '2026-10-06T00:00:00.000Z', entries: [] })
+      })
+      await page.getByTestId('nav-feedback').click()
+      const copy = page.getByTestId('feedback-support-copy')
+      const label = copy.locator('.is-visible')
+      const notices = () => page.evaluate(() => window.__v2Toasts.entries.map(({ text }) => text).filter((text) => text.includes('复制')))
+      const settle = (index, ok) => page.evaluate(([index, ok]) => window.__identityWrites[index].settle(ok), [index, ok])
+      const success = '已复制，请发送给客服'
+      const failure = '复制失败，请重试。'
+      await copy.click()
+      assert.equal(await label.innerText(), '复制')
+      assert.deepEqual(await notices(), [])
+      await copy.click()
+      const line = await page.getByTestId('feedback-support-identity-line').innerText()
+      assert.deepEqual(await page.evaluate(() => window.__identityWrites.map(({ text }) => text)), [line, line])
+      // 第二次先回来，第一次结果相反、来得更晚，不能翻转按钮或再报一条。
+      await settle(1, latestSucceeds)
+      await expect.poll(notices).toEqual([latestSucceeds ? success : failure])
+      await settle(0, !latestSucceeds)
+      await expect(label).toHaveText(latestSucceeds ? '已复制' : '复制')
+      // 上次闪烁期间再次点击，也必须等新的写入完成。
+      await copy.click()
+      assert.equal(await label.innerText(), '复制')
+      await settle(2, !latestSucceeds)
+      await expect.poll(notices).toEqual(latestSucceeds ? [success, failure] : [failure, success])
+      await expect(label).toHaveText(latestSucceeds ? '复制' : '已复制')
+      // 第一次先完成时，只要第二次还没写完，仍然不能报第一次的结果。
+      await copy.click()
+      await copy.click()
+      await settle(3, !latestSucceeds)
+      assert.equal(await label.innerText(), '复制')
+      assert.deepEqual(await notices(), latestSucceeds ? [success, failure] : [failure, success])
+      await settle(4, latestSucceeds)
+      await expect.poll(notices).toEqual(latestSucceeds ? [success, failure, success] : [failure, success, failure])
+      await expect(label).toHaveText(latestSucceeds ? '已复制' : '复制')
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 // 设置客服反馈复查第 3 条：留言写了还没复制出去时，缩到托盘久了界面不能被收走，不然字就没了；复制出去以后没再改过的不算。
 test('an unsent feedback message keeps the renderer from being released until it has been copied', async () => {
   const page = await open()
@@ -7582,6 +7635,38 @@ test('an unsent feedback message keeps the renderer from being released until it
     await expect.poll(latestReport).toBe(true)
     await description.fill('   ')
     await expect.poll(latestReport).toBe(false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('feedback protects the draft again when a later copy fails its privacy check', async () => {
+  const page = await open()
+  try {
+    await page.evaluate(() => {
+      window.xingmang.getRuntimeLogs = async () => ({ generatedAt: new Date().toISOString(), directory: 'C:/logs', filePath: 'C:/logs/runtime.log', sizeBytes: 0,
+        total: 0, truncated: false, counts: { debug: 0, info: 0, warn: 0, error: 0 }, sources: [], currentProcessId: 4242, startedAt: '2026-10-06T00:00:00.000Z', entries: [] })
+      let first = true
+      window.xingmang.copyFeedbackReport = async () => {
+        if (!first) throw new Error('隐私检查后未能保留问题内容，请去掉敏感信息后重新描述')
+        first = false
+        return { entries: 0 }
+      }
+    })
+    const busy = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'reportWindowActivity').at(-1)?.args[0].busy)
+    await page.getByTestId('nav-feedback').click()
+    const description = page.getByTestId('feedback-description')
+    const send = page.getByTestId('feedback-send')
+    await description.fill('无法登录，收不到验证码')
+    await expect.poll(busy).toBe(true)
+    await send.click()
+    await expect.poll(busy).toBe(false)
+    // 这次的核对结果可能已经改变，不能沿用上次成功时的草稿状态。
+    await page.getByTestId('feedback-attach').getByRole('switch').click()
+    await send.click()
+    await page.getByText(/请去掉敏感信息后重新描述/).first().waitFor()
+    assert.equal(await description.inputValue(), '无法登录，收不到验证码')
+    assert.equal(await send.getByText('已复制', { exact: true }).getAttribute('aria-hidden'), 'true')
+    await expect.poll(busy).toBe(true)
     await clean(page)
   } finally { await page.close() }
 })

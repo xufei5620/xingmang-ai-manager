@@ -29,6 +29,8 @@ export interface UpdateHandlers {
 interface UpdatePageProps extends UpdateHandlers {
   state: UpdateState
   currentVersion: string
+  pausedAfterRollback?: boolean
+  rollbackRecordUnreadable?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
   checkOnStart: boolean
@@ -47,15 +49,17 @@ interface UpdateSummary {
   failed?: boolean
 }
 
-export function describeUpdate(state: UpdateState, currentVersion: string): UpdateSummary {
-  const current = `当前版本 ${currentVersion}`
+export function describeUpdate(state: UpdateState, currentVersion: string, pausedAfterRollback = false): UpdateSummary {
+  const current = pausedAfterRollback ? `当前版本 v${currentVersion}` : `当前版本 ${currentVersion}`
   switch (state.status) {
-    case 'current': return { title: '已是最新版本', detail: current }
+    case 'current': return { title: pausedAfterRollback ? '已暂停自动更新' : '已是最新版本', detail: current }
     case 'checking': return { title: '正在检查更新', detail: current }
     case 'check-failed': return { title: '检查更新失败', detail: state.message, failed: true }
-    case 'available': return { title: `${state.version} 可更新`, detail: current }
+    case 'available': return { title: pausedAfterRollback ? `有新版本 v${state.version}` : `${state.version} 可更新`, detail: current }
     case 'downloading': return { title: `正在下载 ${state.version}`, detail: state.progressLabel }
-    case 'ready': return { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
+    case 'ready': return pausedAfterRollback
+      ? { title: '更新已下载', detail: `待安装版本 v${state.version}` }
+      : { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
     case 'failed': return { title: state.failedStep === 'install' ? '安装失败' : '下载失败', detail: state.message, failed: true }
   }
 }
@@ -78,8 +82,8 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
 
 export function UpdatePage(props: UpdatePageProps) {
   const [dialog, setDialog] = useState<'notes' | 'restart' | 'uninstall'>()
-  const { state, uninstall } = props
-  const summary = describeUpdate(state, props.currentVersion)
+  const { state, uninstall, pausedAfterRollback } = props
+  const summary = describeUpdate(state, props.currentVersion, pausedAfterRollback)
   const closeDialog = () => setDialog(undefined)
   return (
     <SettingsPage section="updates">
@@ -90,13 +94,14 @@ export function UpdatePage(props: UpdatePageProps) {
           <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
           <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
         </div>
+        {pausedAfterRollback && <p className="settings-update-note">{props.rollbackRecordUnreadable ? '无法确认上次运行的版本' : '您已装回旧版'}，自动更新已暂停。您仍可手动更新。</p>}
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
       </SettingsCard>
       <SettingsHeading>更新</SettingsHeading>
       <SettingsCard>
         <SettingsRow title="启动时检查更新"><Switch label="启动时检查更新" checked={props.checkOnStart} onChange={(checkOnStart) => props.onPreferencesChange({ checkOnStart })} /></SettingsRow>
-        <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>
+        {!pausedAfterRollback && <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>}
       </SettingsCard>
       {uninstall && (
         <>

@@ -86,7 +86,6 @@ import type {
   NewApiTopupOrdersQuery,
   NewApiTopupPaymentInput,
   NewApiUsableGroup,
-  CheckoutPayable,
   PaymentOrderProgress,
 } from './new-api-client'
 
@@ -126,22 +125,7 @@ export type RelayNoticeReadMode = 'cached'
 /** Checkout payload returned by a relay top-up endpoint. Forms are the
  * legacy new-api POST flow; URL/QR payloads are handled by the main process
  * payment window and never exposed to the renderer. */
-export type RelayTopupCheckout = NewApiPaymentForm | {
-  kind: 'url'
-  url: string
-  tradeNo: string | null
-  expiresAt: string | null
-  /** 这一单真正要收多少。站点没说就没有，不拿下单前的数顶替。 */
-  payable?: CheckoutPayable
-} | {
-  kind: 'qrcode'
-  code: string
-  tradeNo: string | null
-  expiresAt: string | null
-  amount: number
-  currency: string
-  payable?: CheckoutPayable
-}
+export type RelayTopupCheckout = NewApiPaymentForm | Extract<NewApiSubscriptionCheckout, { kind: 'url' | 'qrcode' }>
 
 // Optional operation flags preserve legacy NewAPI sessions. Other backends
 // must explicitly opt in; a read capability never implies write support.
@@ -244,7 +228,7 @@ export interface RelayBackendClient {
   /** ipc.ts: account:quote-topup */
   quoteTopupAmount(input: NewApiTopupAmountInput): Promise<NewApiTopupAmountQuote>
   /** ipc.ts: account:create-topup-payment */
-  createTopupPayment(input: NewApiTopupPaymentInput): Promise<RelayTopupCheckout>
+  createTopupPayment(input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<RelayTopupCheckout>
   /** ipc.ts: account:list-topup-orders */
   listTopupOrders(input?: NewApiTopupOrdersQuery): Promise<NewApiTopupOrdersPage>
   /** Main-only verification of an existing order, never a create/payment operation. */
@@ -262,9 +246,9 @@ export interface RelayBackendClient {
   /** ipc.ts: account:update-subscription-preference */
   updateSubscriptionPreference(preference: NewApiBillingPreference): Promise<NewApiBillingPreference>
   /** ipc.ts: account:create-subscription-payment */
-  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput): Promise<NewApiSubscriptionCheckout>
+  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput, beforeOrder?: () => void): Promise<NewApiSubscriptionCheckout>
   /** ipc.ts: account:purchase-subscription-balance */
-  purchaseSubscriptionWithBalance(planId: number): Promise<NewApiSubscriptionPurchaseResult>
+  purchaseSubscriptionWithBalance(planId: number, beforeOrder?: () => void): Promise<NewApiSubscriptionPurchaseResult>
   /** ipc.ts: account:get-profile */
   getProfile(): Promise<NewApiAccountProfileDetail>
   /** ipc.ts: account:update-display-name */

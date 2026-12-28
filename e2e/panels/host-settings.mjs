@@ -40,16 +40,18 @@ function installFakeBridge() {
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
+    problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
       launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
       route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      ...setup.privacy,
     },
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
-  const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  const setUpdate = (state, change = {}) => { update = { ...update, ...change, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, remainingAmount: null, unlimited: true, status, expiresAt: null })
   let entries = setup.exhaustedKey
     ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
@@ -88,6 +90,7 @@ function installFakeBridge() {
       }),
       switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
       login: record('login', async () => {
+        if (setup.loginProblem) return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '登录失败', problemCode: 'P05-app-net', retryable: true } }
         if (setup.keychainRefused) return keychainRefused
         if (!signedOut) return ok({ status: 'needs-two-factor' })
         signedOut = false
@@ -178,8 +181,17 @@ function installFakeBridge() {
           getSettings: async () => ok(snapshot),
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
-            if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
+            if (setup.saveFails) return fail('SAVE_FAILED', setup.saveFailureMessage ?? '设置未能保存，请稍后重试。')
+            if (input.problemReportingNoticeShown === true) {
+              setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
+              return ok(snapshot)
+            }
             setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            if (setup.delayReportReply && 'sendErrorReports' in input) {
+              const saved = snapshot
+              await new Promise((resolve) => { release = resolve })
+              return ok(saved)
+            }
             return ok(snapshot)
           }),
           saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
@@ -668,6 +680,201 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
   })
 
+  const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
+  const reportingExplanation = '出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。'
+
+  for (const signedOut of [true, false]) {
+    check(`problem reporting is explained once ${signedOut ? 'on the sign-in screen' : 'after restoring a session'}`, async (page) => {
+      await page.setViewportSize({ width: 960, height: 560 })
+      await openHost(page, { signedOut, problemReportingNoticeShown: false })
+      const notice = problemNotice(page)
+      assert.ok((await notice.getByRole('status').innerText()).includes(reportingExplanation))
+      await notice.getByText('可以在「设置 › 数据隐私」里关掉。').waitFor()
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
+      if (signedOut) {
+        const login = await page.locator('.login-panel').boundingBox()
+        const info = await notice.boundingBox()
+        assert.ok(info.x + info.width <= login.x, '首次说明不能遮住登录表单和底部操作')
+      }
+      await notice.getByRole('button', { name: '知道了' }).click()
+      await notice.waitFor({ state: 'detached' })
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+      await openHost(page, { signedOut, problemReportingNoticeShown: true })
+      assert.equal(await problemNotice(page).count(), 0)
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+    })
+  }
+
+  check('problem reporting waits for readable preferences and never restores a disabled switch', async (page) => {
+    await openHost(page, { problemReportingNoticeShown: false, unavailable: ['shareUsageStatistics'] })
+    const notify = (settings, shown = false) => page.evaluate(async ({ settings, shown }) => {
+      const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
+      window.fakeHost.emit('settings', {
+        type: 'settings-changed',
+        snapshot: { ...result.data, settings: { ...result.data.settings, ...settings }, unavailable: [], problemReportingNoticeShown: shown },
+      })
+    }, { settings, shown })
+    const notice = problemNotice(page)
+    assert.equal(await notice.count(), 0)
+    await notify({})
+    await notice.waitFor()
+    await notify({ shareUsageStatistics: false })
+    await notice.waitFor({ state: 'detached' })
+    await notify({})
+    await notice.waitFor()
+    await notify({ sendErrorReports: false })
+    await notice.waitFor({ state: 'detached' })
+    await notify({}, true)
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+  })
+
+  check('problem reporting can be dismissed after a failed save without changing privacy choices', async (page) => {
+    await openHost(page, { problemReportingNoticeShown: false, saveFails: true })
+    const notice = problemNotice(page)
+    await notice.getByRole('button', { name: '知道了' }).click()
+    await notice.waitFor({ state: 'detached' })
+    await page.evaluate(async () => {
+      const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
+      window.fakeHost.emit('settings', { type: 'settings-changed', snapshot: result.data })
+    })
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+    await openHost(page, { problemReportingNoticeShown: false })
+    await problemNotice(page).waitFor()
+  })
+
+  check('problem reporting keeps old opt-outs and responds to either privacy switch', async (page) => {
+    await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')
+    const privacy = settings(page)
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByText(reportingExplanation).waitFor()
+    assert.equal(await problemNotice(page).count(), 0)
+    const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
+    const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
+    assert.equal(await errors.getAttribute('aria-checked'), 'false')
+    await errors.click()
+    await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+    // 弹窗还在时说明隐藏着，不能把“看不见”当作已经移除。
+    const reminder = page.locator('.xm-problem-notice')
+    await reminder.waitFor({ state: 'attached' })
+    assert.equal(await reminder.isVisible(), false)
+    await usage.click()
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    await reminder.waitFor({ state: 'detached' })
+    assert.equal(await problemNotice(page).count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: true }], [{ shareUsageStatistics: false }]])
+  })
+
+  async function reopenPrivacy(page) {
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await settings(page).getByRole('button', { name: '数据隐私', exact: true }).click()
+  }
+
+  for (const [key, label] of [['sendErrorReports', '自动发送错误报告'], ['shareUsageStatistics', '匿名使用统计']]) {
+    check(`privacy save keeps ${key} unconfirmed until the write finishes, even after reopening`, async (page) => {
+      await openSettings(page, { held: 'updateSettings' }, '数据隐私')
+      const privacy = settings(page)
+      const toggle = privacy.getByRole('switch', { name: label })
+      await toggle.click()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      assert.equal(await toggle.isDisabled(), true)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      await privacy.getByText('正在保存隐私设置').waitFor()
+      await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+      await reopenPrivacy(page)
+      await privacy.getByText('正在保存隐私设置').waitFor()
+      assert.equal(await toggle.isDisabled(), true)
+      await toggle.evaluate((button) => button.click())
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ [key]: false }]])
+      await page.evaluate(() => window.fakeHost.release())
+      await privacy.getByText('问题自动上报已关闭').waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await toggle.isEnabled(), true)
+    })
+
+    check(`privacy save warns if ${key} fails after the settings have closed`, async (page) => {
+      await openSettings(page, { held: 'updateSettings', saveFails: true }, '数据隐私')
+      const privacy = settings(page)
+      const toggle = privacy.getByRole('switch', { name: label })
+      await toggle.click()
+      await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+      await privacy.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.fakeHost.release())
+      await page.getByRole('status').getByText(`“${label}”未能保存`).waitFor()
+      await reopenPrivacy(page)
+      await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      assert.equal(await toggle.isEnabled(), true)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+    })
+
+    check(`privacy save hides unreadable ${key} and explains the pause`, async (page) => {
+      await openSettings(page, { unavailable: [key], privacy: { [key]: false } }, '数据隐私')
+      const privacy = settings(page)
+      await privacy.getByText('隐私', { exact: true }).waitFor()
+      assert.equal(await privacy.getByRole('switch', { name: label }).count(), 0)
+      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      await privacy.getByText('设置恢复前不会自动发送问题报告。').waitFor()
+    })
+  }
+
+  check('privacy save ignores a late reply after the other switch has already changed', async (page) => {
+    await openSettings(page, { delayReportReply: true }, '数据隐私')
+    const privacy = settings(page)
+    const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
+    const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
+    await errors.click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.sendErrorReports)
+    await usage.click()
+    await page.waitForFunction(async () => !(await window.xingmangUi.domains.forSession(null).settings.getSettings()).data.settings.shareUsageStatistics)
+    assert.equal(await privacy.getByText('正在保存隐私设置').count(), 1)
+    await page.evaluate(() => window.fakeHost.release())
+    await privacy.getByText('问题自动上报已关闭').waitFor()
+    for (const toggle of [errors, usage]) {
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await toggle.isEnabled(), true)
+    }
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: false }], [{ shareUsageStatistics: false }]])
+  })
+
+  check('privacy save keeps a specific warning when the host cannot confirm the write', async (page) => {
+    const warning = '“自动发送错误报告”未能确认保存，请重新检查'
+    await openSettings(page, { saveFails: true, saveFailureMessage: warning }, '数据隐私')
+    const errors = settings(page).getByRole('switch', { name: '自动发送错误报告' })
+    await errors.click()
+    await page.locator('.xm-toast').waitFor()
+    assert.equal(await page.locator('.xm-toast').innerText(), warning)
+    await settings(page).getByText('问题自动上报', { exact: true }).waitFor()
+    assert.equal(await errors.getAttribute('aria-checked'), 'true')
+  })
+
+  check('a sign-in problem copies its short code and offers a manual fallback', async (page) => {
+    await openHost(page, { signedOut: true, loginProblem: true })
+    await page.evaluate(() => {
+      window.copiedCodes = []
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: async (text) => {
+          window.copiedCodes.push(text)
+          if (window.copiedCodes.length === 1) throw new Error('clipboard unavailable')
+        },
+      } })
+    })
+    await page.locator('.login-submit').click()
+    const copy = page.getByRole('button', { name: '复制问题编号' })
+    await copy.click()
+    await page.getByText('复制失败，请手动复制').waitFor()
+    assert.equal(await copy.innerText(), 'P05-app-net')
+    await copy.press('Enter')
+    await page.getByText('已复制', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.copiedCodes), ['P05-app-net', 'P05-app-net'])
+    assert.equal((await called(page, 'login')).length, 1)
+  })
+
   check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {
     await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
     const clean = settings(page).getByRole('button', { name: '清理重复的旧副本' })
@@ -837,6 +1044,31 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('尚未备份').count(), 0)
     await settings(page).getByRole('button', { name: '查看运行日志' }).click()
     assert.equal((await called(page, 'openLogs')).length, 1)
+  })
+
+  check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {
+    await openSettings(page, {}, '版本更新')
+    const panel = settings(page)
+    const automatic = panel.getByRole('switch', { name: '自动下载更新' })
+    await automatic.waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: true }))
+    await panel.getByText('已暂停自动更新', { exact: true }).waitFor()
+    assert.equal(await panel.getByText('已是最新版本').count(), 0)
+    assert.equal(await automatic.count(), 0)
+    await panel.getByRole('button', { name: '检查更新' }).click()
+    await panel.getByText('有新版本 v1.0.1').waitFor()
+    assert.equal((await called(page, 'download')).length, 0)
+    await panel.getByRole('button', { name: '下载更新' }).click()
+    await panel.getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await panel.getByText('重启后可能弹出系统密码框').waitFor()
+    assert.equal((await called(page, 'install')).length, 0)
+    await panel.getByRole('button', { name: '重启更新' }).click()
+    assert.equal((await called(page, 'install')).length, 1)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: false }))
+    await automatic.waitFor()
+    assert.equal(await automatic.getAttribute('aria-checked'), 'true')
+    assert.equal((await called(page, 'updateSettings')).length, 0)
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {
@@ -1066,6 +1298,111 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
     // 充值还没接进设置，左边不能列一个点了没反应的。
     assert.equal(await settings(page).getByRole('button', { name: '余额充值' }).count(), 0)
+  })
+
+  check('a downloaded update can be installed from the sidebar, after saying what the system will ask for', async (page) => {
+    await openHost(page)
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await page.getByRole('button', { name: '版本 1.0.0' }).waitFor()
+    assert.equal(await restart.count(), 0)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await restart.waitFor()
+    // 刚冒出来就落在它上面的那一下，是冲着别处去的。
+    await restart.dispatchEvent('click')
+    const question = page.getByRole('dialog', { name: '重启更新' })
+    assert.equal(await question.count(), 0)
+    await readTheQuestion(page)
+    // 双击的第二下不能把确认也点掉。
+    await restart.dblclick()
+    await question.getByText('重启后可能弹出系统密码框').waitFor()
+    await question.getByRole('button', { name: '稍后' }).click()
+    await question.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'install'), [])
+    await restart.click()
+    await readTheQuestion(page)
+    await question.getByRole('button', { name: '立即重启' }).click()
+    await question.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'install'), [[]])
+  })
+
+  check('an update that would not install from the sidebar opens the page that says why', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.emit('updates', { type: 'update-changed', snapshot: { state: { status: 'ready', version: '1.0.1' }, currentVersion: '1.0.0', releases: [], required: false, needsSystemInstaller: false, installNote: null } }))
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    assert.deepEqual(await called(page, 'install'), [[]])
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', failedStep: 'install', message: '安装程序被系统拦下' }))
+    await settings(page).getByText('安装程序被系统拦下').waitFor()
+    assert.equal(await restart.count(), 0)
+  })
+
+  check('a restart that finds the downloaded package gone says so and offers the download again', async (page) => {
+    await openHost(page)
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }, { installNote: null }))
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    assert.deepEqual(await called(page, 'install'), [[]])
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '未找到已下载的安装包，可能已被清理软件删除。' }))
+    await settings(page).getByText('未找到已下载的安装包').waitFor()
+    await settings(page).getByRole('button', { name: '重新下载' }).click()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    // 重新下载又断了，是后台的事，不再弹一次。
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '网络中断' }))
+    assert.equal(await settings(page).count(), 0)
+  })
+
+  check('an update that was withdrawn takes its restart question with it, and never installs the next one unasked', async (page) => {
+    await openHost(page, { domains: ['avatars', 'bots', 'settings', 'updates'], failedDomains: ['access'] })
+    const ready = (version, installNote) => page.evaluate(([value, note]) => window.fakeHost.setUpdate({ status: 'ready', version: value }, note === undefined ? {} : { installNote: note }), [version, installNote])
+    const withdraw = () => page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }))
+    const restart = page.getByRole('button', { name: /^重启更新到/ })
+    const question = page.getByRole('dialog', { name: '重启更新' })
+    await ready('1.0.1', '重启后可能弹出系统密码框')
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    await question.waitFor()
+    await withdraw()
+    await question.waitFor({ state: 'detached' })
+    await ready('1.0.2', '重启后可能弹出系统密码框')
+    await restart.waitFor()
+    assert.equal(await question.count(), 0)
+
+    // 停在“不保存”那一问的时候换了一版：答应的是旧的那一版，左侧栏和设置里都要重新点。
+    await ready('1.0.2', null)
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await page.getByRole('textbox', { name: '描述 Bot 的任务' }).fill('每周五把三张销售表合成一份')
+    const leaving = page.getByRole('dialog', { name: '有没保存的内容' })
+    const swapWhileAsked = async (version) => {
+      await leaving.waitFor()
+      await withdraw()
+      await ready(version, null)
+      await readTheQuestion(page)
+      await leaving.getByRole('button', { name: '不保存' }).click()
+      await page.getByText(`更新已换成 ${version}，请重新点击“重启更新”`).waitFor()
+    }
+    await readTheQuestion(page)
+    await restart.click()
+    await swapWhileAsked('1.0.3')
+    await page.getByRole('button', { name: '版本 1.0.0' }).click()
+    await settings(page).getByRole('button', { name: '重启更新', exact: true }).click()
+    await swapWhileAsked('1.0.4')
+    assert.deepEqual(await called(page, 'install'), [])
+  })
+
+  check('the version in the corner opens the update page, and a failed download stays quiet', async (page) => {
+    await openHost(page)
+    const version = page.getByRole('button', { name: '版本 1.0.0' })
+    await version.waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '网络中断' }))
+    assert.equal(await settings(page).count(), 0)
+    await version.click()
+    await settings(page).getByRole('heading', { name: '版本更新' }).waitFor()
   })
 
   check('a conversation that starts again while its removal is being confirmed stays in the list', async (page) => {

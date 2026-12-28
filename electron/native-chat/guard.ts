@@ -1039,6 +1039,10 @@ export function createNativeChatGuard(
     }
 
     const requestedSessionId = typeof input.nativeSessionId === 'string' ? input.nativeSessionId.trim() : ''
+    const source = input.forkFromNativeSessionId
+    if (source !== undefined && (adapter.providerId !== 'codex' || requestedSessionId || typeof source !== 'string' || !source.trim())) {
+      return failInvalidInput('native-chat.invalid-input', 'Invalid Codex fork source')
+    }
     if (requestedSessionId) {
       const existing = activeSessions.get(requestedSessionId)
       if (existing && existing.revision === sessionRevision) {
@@ -1133,6 +1137,7 @@ export function createNativeChatGuard(
           permissionMode: resolved.value.permissionMode,
           interactionMode: resolved.value.interactionMode,
           ...(requestedSessionId ? { nativeSessionId: requestedSessionId } : {}),
+          ...(source ? { forkFromNativeSessionId: source } : {}),
           ...(input.signal ? { signal: input.signal } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         })

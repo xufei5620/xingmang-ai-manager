@@ -177,4 +177,9 @@ describe('teamwork over the hosted chats', () => {
     expect(classifyChatFailure('NETWORK_ERROR', true)).toBe('service-unreachable')
     expect(classifyChatFailure('INSUFFICIENT_BALANCE', true)).toBe('insufficient-balance')
   })
+
+  it('keeps a Codex conversation in use separate from both network and unknown failures', () => {
+    expect(classifyChatFailure('CONVERSATION_IN_USE', true)).toBe('conversation-in-use')
+    expect(classifyChatFailure('CONVERSATION_IN_USE', false)).toBe('conversation-in-use')
+  })
 })

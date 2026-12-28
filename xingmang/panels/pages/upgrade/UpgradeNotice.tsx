@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Button } from '../../ui/controls'
 import './upgrade.css'
@@ -13,17 +13,28 @@ interface UpgradeNoticeProps {
   onDismiss(): void
 }
 
-/** 箭头尖到提示底边的距离，跟 upgrade.css 里箭头的位置对应。 */
+/** 平时箭头尖到提示底边的距离，跟 upgrade.css 里箭头的位置对应。 */
 const arrowHeight = 73
+/** 箭头是转了 45 度的小方块，尖在它的正中间。 */
+const arrowHalf = 7
 
 export function describeKept(toolCount: number | undefined, hasApiKey: boolean): string {
   const tools = toolCount ? `${toolCount} 个 AI 工具` : 'AI 工具'
   return hasApiKey ? `${tools}和 API Key 已保留。` : `${tools}已保留。`
 }
 
-/** 左侧栏会收成图标，窗口矮的时候行高也会变，所以量出来再放，不写死。 */
-export function placeNotice(anchor: { right: number; top: number; height: number }, rootHeight: number): { left: number; bottom: number } {
-  return { left: Math.round(anchor.right + 16), bottom: Math.max(12, Math.round(rootHeight - anchor.top - anchor.height / 2 - arrowHeight)) }
+/**
+ * 左侧栏会收成图标，窗口矮的时候行高也会变，所以量出来再放，不写死。
+ * 那一行离窗口底太近时提示不能再往下，改由箭头自己往下跟，始终对着那一行的中间。
+ */
+export function placeNotice(anchor: { right: number; top: number; height: number }, rootHeight: number): { left: number; bottom: number; arrow: number } {
+  const middle = rootHeight - anchor.top - anchor.height / 2
+  const bottom = Math.max(8, Math.round(middle - arrowHeight))
+  return { left: Math.round(anchor.right + 16), bottom, arrow: Math.round(middle - bottom) - arrowHalf }
+}
+
+function placementStyle({ left, bottom, arrow }: ReturnType<typeof placeNotice>): CSSProperties {
+  return { left, bottom, '--upgrade-arrow': `${arrow}px` } as CSSProperties
 }
 
 /** 老客户升级后第一次打开，告诉他原来的安装配置在哪。只出现一次，不抢正在打字的光标，也不拦后面的画面。 */
@@ -65,7 +76,7 @@ export function UpgradeNotice({ anchor, toolCount, hasApiKey = false, onView, on
       role="region"
       // 看得见的人靠箭头知道“此处”是哪，听的人要念出名字。
       aria-label="安装配置已移至 AI 智能体"
-      style={inline ? undefined : place?.offset ?? { visibility: 'hidden' }}
+      style={inline ? undefined : place ? placementStyle(place.offset) : { visibility: 'hidden' }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape') return
         event.stopPropagation()

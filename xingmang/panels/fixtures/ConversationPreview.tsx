@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { OpenFeatures } from '../app/features'
 import { settleSelection } from '../pages/home/composer-state'
 import type { ComposerSelection } from '../pages/home/types'
+import type { ConversationHeader } from '../pages/conversation/ConversationFrame'
 import { ConversationPage } from '../pages/conversation/ConversationPage'
 import type { BackTarget } from '../ui/BackButton'
 import type { ToastMessage } from '../ui/Toast'
@@ -14,13 +15,15 @@ interface ConversationPreviewProps {
   openFeatures: OpenFeatures
   /** 不给就没有标题栏，用来看放进一格里的样子。 */
   back?: BackTarget
+  /** 左边有工具自己的一栏时，标题前后放什么由那边给。 */
+  header?: Omit<ConversationHeader, 'title'>
   onNotify(message: ToastMessage): void
 }
 
 const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|pdf|docx?)$/i
 
 /** 用示例数据把对话页跑起来，只给预览和比对用。 */
-export function ConversationPreview({ scenario, openFeatures, back, onNotify }: ConversationPreviewProps) {
+export function ConversationPreview({ scenario, openFeatures, back, header = back && { back }, onNotify }: ConversationPreviewProps) {
   const providerId = scenario.provider ?? 'codex'
   const provider = composerProviders.find(({ id }) => id === providerId)
   const [text, setText] = useState('')
@@ -62,7 +65,7 @@ export function ConversationPreview({ scenario, openFeatures, back, onNotify }: 
         outgoing={live.sent ? undefined : fixture.outgoing}
         earlier={live.earlier === 'loading' ? 'loading' : fixture.earlier}
         now={live.sent ? undefined : fixture.now}
-        header={back && { title: scenario.title ?? '合并订单与退货记录', back }}
+        header={header && { ...header, title: scenario.title ?? '合并订单与退货记录' }}
         workPanelOpen={scenario.workPanelOpen}
         questionLog={live.questionLog}
         isSystemOpenable={(name) => openableExtensions.test(name)}

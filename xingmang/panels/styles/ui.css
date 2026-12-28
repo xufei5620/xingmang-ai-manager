@@ -70,9 +70,9 @@ img.xm-avatar { object-fit: cover; }
 .xm-app[data-theme='dark'] .xm-provider-logo.monochrome.on-light { filter: none; }
 
 /* 弹出层 */
-/* 不能拖窗口的遮罩从顶栏下面开始。顶栏里点别的控件仍先关菜单，右边留出窗口按钮（8 + 10 + 3 × 42）。 */
-.xm-popover-scrim { position: absolute; inset: 64px 0 0; z-index: 59; }
-.xm-popover-scrim::before { content: ''; position: absolute; bottom: 100%; left: 0; right: 144px; height: 64px; }
+/* 不能拖窗口的遮罩从最上面那一条下面开始。那一条里点别的控件仍先关菜单，右边留出窗口按钮（10 + 3 × 42）。 */
+.xm-popover-scrim { position: absolute; inset: var(--bar) 0 0; z-index: 59; }
+.xm-popover-scrim::before { content: ''; position: absolute; bottom: 100%; left: 0; right: 136px; height: var(--bar); }
 [data-platform='macos'] .xm-popover-scrim::before { right: 0; }
 .xm-popover { position: absolute; z-index: 60; overflow: hidden auto; background: var(--popover); border-radius: 22px; padding: 8px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); animation: xm-rise .16s ease-out; }
 .xm-popover.compact { border-radius: 18px; padding: 6px; }

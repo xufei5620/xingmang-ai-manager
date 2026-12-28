@@ -6,13 +6,49 @@ import { DataPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
-import { describeUpdate, UpdatePage } from './UpdatePage'
+import { describeUpdate, UpdatePage, type UpdateState } from './UpdatePage'
 import { KeyboardPage } from './KeyboardPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
 
 describe('update actions', () => {
+  function drawPaused(state: UpdateState, rollbackRecordUnreadable = false) {
+    return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      pausedAfterRollback rollbackRecordUnreadable={rollbackRecordUnreadable}
+      installNote="安装时需要确认" checkOnStart downloadAutomatically runningTaskCount={0}
+      onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+  }
+
+  it('explains why automatic updates are paused, without hiding the manual check', () => {
+    const html = drawPaused({ status: 'current' })
+    expect(html).toContain('已暂停自动更新')
+    expect(html).toContain('装回旧版')
+    expect(html).toContain('当前版本 v1.0.0')
+    expect(html).toContain('检查更新')
+    expect(html).toContain('启动时检查更新')
+    expect(html).not.toMatch(/最新版本|自动下载更新/)
+  })
+
+  it('does not claim a rollback when the version history cannot be read', () => {
+    const html = drawPaused({ status: 'current' }, true)
+    expect(html).toContain('无法确认上次运行的版本')
+    expect(html).not.toMatch(/装回旧版|最新版本/)
+  })
+
+  it('keeps manual actions, errors and the Mac notice visible without promising a silent install', () => {
+    const offer = drawPaused({ status: 'available', version: '1.0.1' })
+    expect(offer).toContain('有新版本 v1.0.1')
+    expect(offer).toContain('下载更新')
+    const ready = drawPaused({ status: 'ready', version: '1.0.1' })
+    expect(ready).toContain('更新已下载')
+    expect(ready).toContain('1.0.1')
+    expect(ready).toContain('重启更新')
+    expect(ready).toContain('安装时需要确认')
+    expect(ready).not.toMatch(/重启后完成|重启后生效/)
+    expect(drawPaused({ status: 'check-failed', message: '网络中断' })).toContain('网络中断')
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {
@@ -45,13 +81,53 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(legalDocuments?: typeof previewLegalDocuments): string {
-  return renderToStaticMarkup(<DataPage legalDocuments={legalDocuments} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
+function drawData(change: Partial<Parameters<typeof DataPage>[0]> = {}): string {
+  return renderToStaticMarkup(<DataPage storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} {...change} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
+  it('explains which two existing switches control automatic problem reports', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
+    expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
+    expect(html).toContain('出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。')
+    expect(html.match(/role="switch"/g)).toHaveLength(2)
+    expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
+    expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')
+  })
+
+  it('does not treat an unavailable usage preference as a working on switch', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true, usageUnavailable: true })
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).not.toContain('aria-label="匿名使用统计"')
+    expect(html).toContain('aria-label="自动发送错误报告"')
+  })
+
+  it('never shows a fallback value as a readable error reporting preference', () => {
+    for (const usageUnavailable of [false, true]) {
+      const html = drawData({ reportsUnavailable: true, usageUnavailable, sendErrorReports: false, shareUsageStatistics: true })
+      expect(html).not.toContain('aria-label="自动发送错误报告"')
+      expect(html.includes('aria-label="匿名使用统计"')).toBe(!usageUnavailable)
+      expect(html).toContain('暂时读不到')
+      expect(html).toContain('设置恢复前不会自动发送问题报告。')
+      expect(html).not.toContain('问题自动上报已关闭')
+    }
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('waits for confirmation before saying reporting is off while saving %s', (key) => {
+    const html = drawData({ savingPrivacy: [key] })
+    expect(html).toContain('正在保存隐私设置')
+    expect(html).not.toContain('问题自动上报已关闭')
+  })
+
+  it('shows the progress of a readable switch even if the other one is unavailable', () => {
+    const html = drawData({ usageUnavailable: true, savingPrivacy: ['sendErrorReports'] })
+    expect(html).toContain('正在保存')
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).toContain('设置恢复前不会自动发送问题报告。')
+  })
+
   it('keeps logs and available legal documents on the privacy page without a license row', () => {
-    const html = drawData(previewLegalDocuments)
+    const html = drawData({ legalDocuments: previewLegalDocuments })
     expect(html).toContain('查看运行日志')
     expect(html).toContain('查看用户协议和隐私政策')
     expect(html).not.toContain('开源许可')

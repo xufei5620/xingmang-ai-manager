@@ -1,6 +1,7 @@
 import type { ClientRequestConstructorOptions, Session } from 'electron'
 import { createFreshConnectionFetch } from './fresh-connection-fetch'
 import { createManualRedirectFetch, type ManualRedirectClientRequest } from './manual-redirect-fetch'
+import { checkPaymentSubmit } from './payment-submit-check'
 
 export interface ChromiumSessionFetchDependencies {
   request(options: ClientRequestConstructorOptions): ManualRedirectClientRequest
@@ -22,7 +23,11 @@ export function createChromiumSessionFetch({ request, fromPartition }: ChromiumS
   function manualRedirectSessionFetch(target: Session): typeof fetch {
     return createManualRedirectFetch(
       (input, init) => target.fetch(input instanceof URL ? input.href : input, init),
-      (options) => request({ ...options, session: target }),
+      (options) => {
+        // 等代理和新连接准备好时订单可能已改变，换线重发也走这里。
+        checkPaymentSubmit(options.method, options.url)
+        return request({ ...options, session: target })
+      },
     )
   }
 

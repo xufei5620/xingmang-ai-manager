@@ -67,6 +67,7 @@ describe('service switch wiring', () => {
         chromiumSessionFetch: () => async () => new Response(response),
         systemService: { readStoredConfig: vi.fn(() => ({ autoUpdate: false })) } as unknown as UpdaterWiringOptions['systemService'],
         installedRelease: { justUpdated: false, previousVersion: null, notes: null },
+        rollbackFromVersion: null, rollbackRecordUnreadable: false,
         unsignedChannel: false, pendingUpdateAtLaunch: emptyPendingUpdateRecord,
         releaseGuardStore: { read: () => null, write: async () => {} }, releaseGuardAtLaunch: null,
         updateQuitHandoff: () => null, setToolRouteRewriteMode: vi.fn(),

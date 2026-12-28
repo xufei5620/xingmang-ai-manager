@@ -87,7 +87,7 @@ export interface AgentTool {
   canOpenLocation?: boolean
   /** 例如“最近备份：今天 18:05”。没有备份就不给，不显示这一行。 */
   backupLabel?: string
-  /** 「开始使用」是回首页对话的那几个命令行工具，详情里另给「在终端中打开」。 */
+  /** 支持首页对话，也有独立终端的工具，详情里保留「在终端中打开」。 */
   canOpenInTerminal?: boolean
   canReinstall?: boolean
   canUninstall?: boolean
@@ -119,7 +119,7 @@ export interface AgentsPageProps {
   onUpdate(id: string): void
   onReinstall(id: string): void
   onUninstall(id: string): void
-  onLaunch(id: string): void
+  onLaunch(id: string, destination: 'home' | 'original'): void
   onOpenInTerminal(id: string): void
   onRestart(id: string): void
   /** 软件不能替客户重启电脑时不给，按钮就不显示。 */

@@ -49,7 +49,10 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
       setHighlighted((current + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length)
     } else if (event.key === 'Enter') {
       const chosen = matches[current]
-      if (chosen) onOpen(chosen.id)
+      if (!chosen) return
+      // 打开结果时焦点可能立刻移到对话输入框，别让同一次回车再往草稿里插一行。
+      event.preventDefault()
+      onOpen(chosen.id)
     }
   }
 

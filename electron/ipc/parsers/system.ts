@@ -134,3 +134,12 @@ export function parseFeedbackMessageCopyRequest(value: unknown): FeedbackMessage
     attachReport: value.attachReport,
   }
 }
+
+export function parseSupportTextCheck(value: unknown): string {
+  if (!isRecord(value) || Object.keys(value).length !== 1 || !Object.hasOwn(value, 'verifySupportText')) throw new Error('客服信息格式错误')
+  const text = value.verifySupportText
+  // The renderer writes the exact original, including whitespace. Never
+  // acknowledge a trimmed, truncated or otherwise different string.
+  if (typeof text !== 'string' || !text.trim() || text.length > 200_000 || text.includes('\0')) throw new Error('客服信息格式错误')
+  return text
+}

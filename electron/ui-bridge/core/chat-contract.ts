@@ -709,11 +709,16 @@ export interface ChatMessageAttachmentInput {
   readonly sizeBytes: number
 }
 
+export const CHAT_CONVERSATION_IN_USE_MESSAGE = '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。'
+
 export type ChatErrorCode =
   | 'UNAUTHENTICATED'
   | 'ACCOUNT_SWITCHED'
   | 'INVALID_INPUT'
   | 'INSUFFICIENT_BALANCE'
+  | 'CHAT_ALLOWANCE_LIMIT'
+  | 'SUBSCRIPTION_LIMIT'
+  | 'MODEL_TEMPORARILY_UNAVAILABLE'
   | 'BACKEND_GUARD_BLOCKED'
   | 'TOOL_NOT_INSTALLED'
   | 'TOOL_NOT_CONFIGURED'
@@ -740,6 +745,7 @@ export type ChatErrorCode =
   /** 选好的技能在发送之前被移除、停用或改名了。这一条没有发出去，也没有扣费。 */
   | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_IN_USE'
   | 'CONVERSATION_READ_FAILED'
   /** 本机的对话列表打不开。原样留着，客户可以用 `resetConversationRecords` 保留旧文件、重新开始。 */
   | 'CONVERSATION_RECORDS_UNREADABLE'
@@ -1028,6 +1034,7 @@ export type ChatOpenInNativeAppResult =
 export type ChatForkToCliResult =
   | {
       readonly forked: true
+      /** 星芒里接着聊的新对话编号。工具自己的编号不传给界面。 */
       readonly forkedSessionRef: string
       readonly originalConversationId: string
       readonly originalUnchanged: true
@@ -1152,6 +1159,18 @@ export interface ChatDraftExtra {
   readonly name: string
 }
 
+/** 被占用挡下的那一句。另有草稿时两段字分开，已放回输入框时只需记选择，模型为 null 就必须先重选。 */
+export interface ChatDraftContinuation extends Pick<ChatConversationDefaultsSnapshot, 'modelId' | 'reasoningEffort' | 'permissionMode' | 'interactionMode' | 'fastMode'> {
+  readonly retryText?: string
+  readonly retryExtras?: readonly ChatDraftExtra[]
+}
+
+/** 较早被占用挡下的一句。放弃重试后仍保留原话，供客户复制。 */
+export interface ChatHeldQuestion extends ChatDraftContinuation {
+  readonly retryText: string
+  readonly dismissed?: boolean
+}
+
 /** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
 export interface ChatDraft {
   /** null 是首页的输入框。 */
@@ -1165,6 +1184,9 @@ export interface ChatDraft {
   readonly unconfirmedExtras?: readonly ChatDraftExtra[]
   /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
   readonly unconfirmedRepeats?: number
+  readonly continuation?: ChatDraftContinuation
+  /** 只在对话里保存，和当前正在处理的那一句分开。 */
+  readonly heldQuestions?: readonly ChatHeldQuestion[]
 }
 
 /** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */
@@ -1175,7 +1197,7 @@ export interface ChatDraftsSnapshot {
   /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
   readonly maxTextLength: number
   readonly drafts: readonly ChatDraft[]
-  /** 文件正被别的程序占着、暂时读不了的那几段，null 是首页。读到以前不要交那一处的新字，免得盖掉。没有就不写。 */
+  /** 文件被占用或剩余容量不够读全的那几段，null 是首页。读到以前不要交那一处的新字，免得盖掉。没有就不写。 */
   readonly unread?: readonly (string | null)[]
   /** 有几段还没写进这台电脑，现在关掉就没了。都写进去了就不写。 */
   readonly notWritten?: boolean
@@ -1220,9 +1242,9 @@ export interface ChatDomainService {
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
   /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
   openProjectFolder(input: { readonly folderId: string }): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
-  /** 这个账号上次没发出去的字。只存在这台电脑上，每个账号各存各的。文件坏了当没有；正被别的程序占着时报 `CONVERSATION_READ_FAILED`，过一会儿再读。 */
+  /** 这个账号上次没发出去的字。按账号保存在本机。目录读不了时报 `CONVERSATION_READ_FAILED`，个别草稿暂时读不了见 `unread`。 */
   listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
-  /** 每改一次叫一次，由主程序攒着写盘，写过了才回话。两段都是空的就清掉。`no-room` 时以前存的那一份也不留，免得回来时少了半截。 */
+  /** 每改一次叫一次，由主程序攒着写盘。文字、选择的名称和待处理的问题都空了才清掉。`no-room` 时不写入这次修改，保留上一份完整草稿。 */
   saveDraft(input: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>>
   listConversations(input?: {
     readonly providerId?: string

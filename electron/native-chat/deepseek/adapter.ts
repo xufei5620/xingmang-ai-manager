@@ -51,6 +51,7 @@ import {
   type NativeChatPermissionBoundaryEntry,
   type NativeChatProviderAdapter,
   type NativeChatProviderOptions,
+  type NativeChatQuotaContext,
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
@@ -145,6 +146,7 @@ export interface DeepSeekNativeChatAdapterDeps {
   readonly attachmentTempRoot?: string
   readonly userHome?: string
   readonly getSensitiveValues?: () => readonly string[]
+  readonly getQuotaContext?: () => NativeChatQuotaContext
   readonly allowLoopbackUpstream?: boolean
   readonly connectTimeoutMs?: number
   readonly idleTimeoutMs?: number
@@ -393,56 +395,43 @@ export function createDeepSeekNativeChatAdapter(
     }
   }
 
-  function toAdapterError(
-    error: unknown,
-    upstreamError?: DeepSeekLoopbackUpstreamError,
-  ): NativeChatAdapterError {
-    if (error instanceof NativeChatAdapterError) return error
-
-    if (upstreamError) {
-      if (upstreamError.code === 'ATTACHMENT_LIMIT_EXCEEDED') {
-        const msg = sanitizeText(upstreamError.message) || NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED
-        return new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', msg, {
-          customerMessage: msg,
-          retryable: false,
-          statusCode: upstreamError.statusCode,
-        })
-      }
-      const normalized = mapErrorToNativeChatError(
-        {
-          statusCode: upstreamError.statusCode,
-          code: upstreamError.code,
-          kind: upstreamError.kind,
-          message: upstreamError.message,
-          error: upstreamError.errorObject,
-        },
-        { redact: sanitizeText },
-      )
-      return new NativeChatAdapterError(normalized.code, sanitizeText(upstreamError.message), {
-        customerMessage: normalized.customerMessage,
-        retryable: normalized.retryable,
-        ...(normalized.actionHint !== undefined ? { actionHint: normalized.actionHint } : {}),
-        statusCode: upstreamError.statusCode,
-        ...(upstreamError.kind !== undefined ? { kind: upstreamError.kind } : {}),
-      })
+  function toNormalizedError(error: unknown, upstreamError?: DeepSeekLoopbackUpstreamError) {
+    const options = { redact: sanitizeText, quotaContext: deps.getQuotaContext?.() }
+    if (!upstreamError || error instanceof NativeChatAdapterError) {
+      return mapErrorToNativeChatError(error && typeof error === 'object' ? error : sanitizeText(String(error)), options)
     }
+    if (upstreamError.code === 'ATTACHMENT_LIMIT_EXCEEDED' && !upstreamError.errorObject) {
+      const msg = sanitizeText(upstreamError.message) || NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED
+      return mapErrorToNativeChatError(new NativeChatAdapterError('ATTACHMENT_LIMIT_EXCEEDED', msg, {
+        customerMessage: msg,
+        retryable: false,
+        statusCode: upstreamError.statusCode,
+      }), options)
+    }
+    // Both HTTP and SSE records already include the full envelope. Keep its nested
+    // billing fields, but never let an upstream choose customerMessage or actionHint.
+    return mapErrorToNativeChatError({
+      statusCode: upstreamError.statusCode,
+      code: upstreamError.code,
+      kind: upstreamError.kind,
+      message: upstreamError.message,
+    }, {
+      redact: sanitizeText,
+      quotaContext: upstreamError.answerStarted ? undefined : options.quotaContext,
+      quotaPayload: upstreamError.errorObject,
+      inStream: upstreamError.inStream,
+    })
+  }
 
-    const rawMsg = error instanceof Error ? error.message : String(error)
-    const safeMsg = sanitizeText(rawMsg)
-    const normalized = mapErrorToNativeChatError(
-      error && typeof error === 'object' ? error : safeMsg,
-      { redact: sanitizeText },
-    )
+  function toAdapterError(error: unknown): NativeChatAdapterError {
+    if (error instanceof NativeChatAdapterError) return error
+    const normalized = toNormalizedError(error)
+    const safeMsg = sanitizeText(error instanceof Error ? error.message : String(error))
     return new NativeChatAdapterError(normalized.code, safeMsg, {
       customerMessage: normalized.customerMessage,
       retryable: normalized.retryable,
       ...(normalized.actionHint !== undefined ? { actionHint: normalized.actionHint } : {}),
     })
-  }
-
-  function toNormalizedError(error: unknown, upstreamError?: DeepSeekLoopbackUpstreamError) {
-    const adapterErr = toAdapterError(error, upstreamError)
-    return mapErrorToNativeChatError(adapterErr, { redact: sanitizeText })
   }
 
   function disconnectSession(
@@ -504,7 +493,7 @@ export function createDeepSeekNativeChatAdapter(
       }
       case 'textDelta': {
         if (!turn || turn.stopped || turn.settled) return
-        if (event.channel !== 'reasoning' && event.delta.length > 0) {
+        if (event.channel !== 'reasoning' && event.delta.trim()) {
           turn.receivedAssistantText = true
         }
         emitEvent({
@@ -1050,10 +1039,9 @@ export function createDeepSeekNativeChatAdapter(
       if (session.closing || session.disconnected || turn.stopped) return
 
       const upstreamErr = session.gateway.getLastUpstreamError()
-      const hasMainOutput =
-        Boolean(sendResult.text?.trim())
-        || turn.receivedAssistantText
-        || session.gateway.hasSucceededRequestInTurn()
+      // A successful request for an earlier step is not itself an answer.
+      // Keep actual text even if the tool made a trailing request that failed.
+      const hasMainOutput = Boolean(sendResult.text?.trim()) || turn.receivedAssistantText
       if (sendResult.outcome === 'failed' || (upstreamErr && !hasMainOutput)) {
         emitEvent({
           type: 'turn-failed',

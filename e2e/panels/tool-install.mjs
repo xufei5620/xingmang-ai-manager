@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：首页和「AI 智能体」两页问的是同一台电脑。装没装、装到哪由用例说了算。不联网。 */
-async function installFakeHost() {
+async function installFakeHost(platform) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   /** 没写的方法一律回“不支持”。 */
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })) })
   function channel() {
     const listeners = new Set()
-    return { emit: (event) => { for (const listener of [...listeners]) listener(event) }, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }
+    return { size: () => listeners.size, emit: (event) => { for (const listener of [...listeners]) listener(event) }, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }
   }
   const chatEvents = channel()
   const firstRunEvents = channel()
   const agentEvents = channel()
+  const accountEvents = channel()
   const session = {
     authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 },
     account: { userId: 7, username: 'member-7', displayName: '客户 7', group: 'default' },
@@ -28,18 +29,24 @@ async function installFakeHost() {
   let firstRun = { sessionRevision: 1, homeInputReady: true, defaultTool, installState: installState('dsh', 'ready'), pendingSend, upgradeNotice, artifacts: [] }
   const agentIds = { dsh: 'deepseek', codex: 'codex', claude: 'claude' }
   const agentStatus = {}
+  const ownKeySources = new Set()
   /** 桌面应用那一排，要用时才放一个。 */
   const desktopTools = []
   const agentsSnapshot = () => ({
     accountLabel: '星芒账号',
     tools: [...Object.entries(agentIds), ...desktopTools].map(([provider, id]) => ({
       id, status: agentStatus[id] ?? (installed[provider] ? { kind: 'installed', version: '1.0.0', updateVersion: null } : { kind: 'not-installed' }),
-      sources: ['account'], source: 'account', needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
+      sources: id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
+      source: ownKeySources.has(id) ? 'customer-own-credential' : 'account',
+      needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
     })),
   })
   let reachable = true
+  // 一页只加载一次夹具。断网恢复时要连续重建两次名单，不能每次在 evaluate 里重新发起异步导入。
+  let catalogModule
   async function catalog() {
-    const { createFakeCatalog, createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
+    catalogModule ??= import('/xingmang/panels/host/fake-bridge.ts')
+    const { createFakeCatalog, createFakeProvider } = await catalogModule
     return createFakeCatalog(Object.entries(names).map(([id, displayName]) => createFakeProvider(id, {
       displayName, ...(installed[id] && reachable ? {} : { availability: reachable ? 'not-installed' : 'unavailable', models: [], permissionSupport: { supported: false } }),
     })), 'dsh')
@@ -71,6 +78,25 @@ async function installFakeHost() {
     return inOwnTask()
   }
   world.addDesktop = () => { desktopTools.push(['codex-desktop', 'codex-desktop']) }
+  world.replaceKey = () => { ownKeySources.add('codex-desktop') }
+  world.agentListeners = agentEvents.size
+  world.accountListeners = accountEvents.size
+  world.launchSucceeded = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message })
+  world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
+  world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
+  world.sourceChanged = (toolId, message = '账号已切换', extra = {}) => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message, ...extra })
+  world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+  world.expire = () => accountEvents.emit({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+  world.switchAccount = (userId = 8, sessionRevision = 2) => {
+    const lease = { siteId: 'xm', userId, sessionRevision }
+    const account = { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' }
+    accountEvents.emit({ type: 'account-scope-reset', sessionRevision, lease })
+    accountEvents.emit({ type: 'session-changed', sessionRevision, session: { ...session, sessionRevision, lease, account } })
+  }
+  world.grokUpdateFailed = () => {
+    agentIds.grok = 'grok'
+    world.showAgent('grok', { kind: 'failed', task: 'update', installed: true, shortLabel: '更新失败', title: '未能更新', detail: '稍后再试' })
+  }
   world.showAgent = (id, status) => {
     agentStatus[id] = status
     agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
@@ -100,26 +126,53 @@ async function installFakeHost() {
         return ok(firstRun.installState)
       }),
     }),
-    agents: service({ subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), launch: record('launch'), install: record('agents.install') }),
+    agents: service({
+      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), install: record('agents.install'),
+      launch: (input) => {
+        if (world.cannotLaunch) throw new Error('unavailable')
+        return record('launch')(input)
+      },
+      setSource: (input) => {
+        world.calls.push(['setSource', input])
+        return world.changeSource?.() ?? Promise.resolve(ok({ accepted: true }))
+      },
+      saveOwnKey: ({ toolId }) => new Promise((resolve) => {
+        world.notSaved = () => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage: '未能保存，请重新填写。', retryable: true } })
+        world.saved = (restartHint) => {
+          ownKeySources.add(toolId)
+          agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
+          resolve(ok({ accepted: true, restartHint }))
+        }
+      }),
+    }),
     settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
   }
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
-    account: service({ getSession: async () => ok(session), subscribe: quiet }),
+    window: service({ subscribe: quiet, getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
+    domains: {
+      list: async () => ok({ ready: Object.keys(domains), failed: [] }),
+      // 和正式的 preload 一样，每次登录只把自己这轮的结果交给页面。
+      forSession: (revision) => ({
+        ...domains,
+        agents: service({ ...domains.agents, subscribe: (listener) => agentEvents.subscribe((event) => {
+          if (event.sessionRevision === revision) listener(event)
+        }) }),
+      }),
+    },
   }
 }
 
 export default function register({ check, open, visit }) {
   /** 用正式入口另开一页，用完关掉。设了 XINGMANG_SHOT_DIR 时顺手截一张，给人看改前改后。 */
-  async function withHost(shared, run) {
+  async function withHost(shared, run, platform = 'windows') {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
-      await page.addInitScript(installFakeHost)
+      await page.addInitScript(installFakeHost, platform)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
       await run(page)
@@ -232,9 +285,14 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true }))
     await card.getByRole('progressbar').waitFor()
     await page.evaluate(() => window.world.finish('dsh', 'DeepSeek Harness 已装好，可以开始对话'))
-    await card.getByRole('button').first().waitFor()
+    await page.getByText('DeepSeek Harness 已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor({ timeout: 3000 })
     await shoot(page, '6-装好以后')
-    await card.getByRole('button', { name: '开始使用' }).click({ timeout: 3000 })
+    await card.getByRole('button', { name: '管理 DeepSeek Harness' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+    await dialog.getByText('已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: /打开原版|在终端中打开/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    await card.getByRole('button', { name: '在星芒里用' }).click({ timeout: 3000 })
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
   }))
@@ -245,7 +303,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /Codex/ }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor()
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button').first().click()
+    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor({ timeout: 3000 })
   }))
 
@@ -325,6 +383,31 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByText('安装未完成').count(), 0)
   }))
 
+  check('an installation problem keeps the short code separate from retry and discards old copy results', (shared) => withHost(shared, async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: (code) => new Promise((resolve) => {
+        window.copiedCode = code
+        window.finishCopy = resolve
+      }) } })
+      window.world.missing('dsh')
+      window.world.showInstall('dsh', 'failed', { failureKind: 'network', retryable: true, problemCode: 'P01-ds-dl-cut' })
+    })
+    const bar = page.locator('.first-run-bar')
+    const copy = bar.getByRole('button', { name: '复制问题编号' })
+    await copy.click()
+    assert.equal(await page.evaluate(() => window.copiedCode), 'P01-ds-dl-cut')
+    assert.deepEqual(await calls(page), [])
+    await page.evaluate(() => window.world.showInstall('dsh', 'failed', { failureKind: 'disk-space', problemCode: 'P01-ds-ck-disk' }))
+    await bar.getByText('P01-ds-ck-disk').waitFor()
+    await page.evaluate(() => window.finishCopy())
+    assert.equal(await bar.getByText('已复制').count(), 0)
+    assert.equal(await copy.evaluate((button) => button.scrollWidth <= button.clientWidth && button.getBoundingClientRect().right <= innerWidth), true)
+    await bar.getByRole('button', { name: '重试' }).click()
+    await copy.waitFor({ state: 'detached' })
+    assert.equal((await calls(page)).length, 1)
+  }))
+
   check('both pages give the same reason and the same button when an install did not work', (shared) => withHost(shared, async (page) => {
     const spaceless = { requiredBytes: 1024 ** 3, availableBytes: 640 * 1024 ** 2, volumeLabel: 'C 盘' }
     const reasons = [
@@ -332,6 +415,11 @@ export default function register({ check, open, visit }) {
       ['elevation-declined', { failureKind: 'elevation-declined' }, '未获得 Windows 授权', '重新授权'],
       ['disk-space', { failureKind: 'disk-space', diskSpace: spaceless }, 'C 盘空间不足', '重试'],
       ['antivirus-or-permission', { failureKind: 'antivirus-or-permission' }, '安装文件被安全软件拦截', '重试'],
+      ['file-access', { failureKind: 'file-access' }, '无法访问安装文件', '重试'],
+      ['file-busy', { failureKind: 'file-busy' }, '安装文件被占用', '重试'],
+      ['permission-check', { failureKind: 'permission-check' }, '无法确认安装目录权限', '重试'],
+      ['permission-timeout', { failureKind: 'permission-timeout' }, '核对安装权限超时', '重试'],
+      ['runtime-timeout', { failureKind: 'runtime-timeout' }, '检查运行环境超时', '重试'],
       ['needs-restart', { phase: 'needs-restart' }, '需要重启电脑', undefined],
     ]
     const buttons = (box) => box.getByRole('button').evaluateAll((all) => all.map((button) => button.textContent).filter((text) => ['重试', '重新授权', '安装', '继续安装'].includes(text)))
@@ -370,7 +458,7 @@ export default function register({ check, open, visit }) {
     }
   }))
 
-  check('an installed Codex starts in a conversation on the home page, and the terminal stays in its details', (shared) => withHost(shared, async (page) => {
+  check('an installed Codex keeps the terminal shortcut in its details alongside home chat', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => window.world.finish('codex'))
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     const card = page.getByRole('article', { name: 'Codex', exact: true })
@@ -382,7 +470,7 @@ export default function register({ check, open, visit }) {
       await shoot(page, `开始使用-Codex详情-${size.width}`)
     }
     await page.keyboard.press('Escape')
-    await card.getByRole('button', { name: '开始使用' }).click()
+    await card.getByRole('button', { name: '在星芒里用' }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
     await shoot(page, '开始使用-点完')
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [])
@@ -392,6 +480,343 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await findCut(details.locator('.agents-dialog-foot')), [])
     await details.getByRole('button', { name: '在终端中打开' }).click()
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'launch'), [['launch', { toolId: 'codex' }]])
+  }))
+
+  check('agent cards launch the original tool or choose the corresponding home provider, never both', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(async () => {
+      window.world.addDesktop()
+      window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+      await window.world.finish('claude')
+    })
+    for (const [id, name, provider] of [['codex-desktop', 'Codex 桌面端', 'Codex'], ['claude', 'Claude Code', 'Claude Code'], ['codex', 'Codex', 'Codex']]) {
+      if (id === 'codex') await page.evaluate(() => window.world.finish('codex'))
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const card = page.getByRole('article', { name, exact: true })
+      await card.waitFor()
+      const before = (await calls(page)).length
+      await card.getByRole('button', { name: '打开原版', exact: true }).click({ timeout: 3000 })
+      assert.deepEqual((await calls(page)).slice(before), [['launch', { toolId: id }]])
+      await card.getByRole('button', { name: '在星芒里用' }).click()
+      await page.getByRole('button', { name: `切换 AI，当前：${provider}` }).waitFor({ timeout: 3000 })
+      const home = (await calls(page)).slice(before + 1)
+      if (id === 'codex-desktop') {
+        // 只装了桌面端，回首页后由客户决定是否装命令行，不能把桌面端当成已经装好的命令行。
+        await page.getByText('本机尚未安装 Codex').waitFor({ timeout: 3000 })
+        assert.deepEqual(home, [])
+      } else {
+        assert.deepEqual(home, [['setDefaultProvider', { providerId: id }]])
+      }
+    }
+  }))
+
+  async function launchOriginalAndGoHome(page) {
+    await page.evaluate(() => window.world.finish('claude'))
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    await card.getByRole('button', { name: '打开原版', exact: true }).click()
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.deepEqual(await calls(page), [['launch', { toolId: 'claude' }]])
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    return before
+  }
+
+  const accountWarning = '已打开 Claude Code。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」'
+  for (const [warning, message] of [
+    ['account', accountWarning],
+    ['read-only folder', '已打开 Claude Code，所选文件夹为只读，AI 无法修改其中的文件'],
+  ]) {
+    check(`an agent launch shows the ${warning} warning once on home after a successful open`, (shared) => withHost(shared, async (page) => {
+      const before = await launchOriginalAndGoHome(page)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text), message)
+      const notice = page.getByText(message, { exact: true })
+      await notice.waitFor({ timeout: 3000 })
+      assert.equal(await notice.count(), 1)
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+      // 结果已经收齐，提示还在时只看是否换了账号。提示消失，这份订阅也必须收掉。
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before + 1)
+      await notice.waitFor({ state: 'detached' })
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    }))
+  }
+
+  check('an agent launch drops the previous account warning after switching accounts on home', (shared) => withHost(shared, async (page) => {
+    const before = await launchOriginalAndGoHome(page)
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号', exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.getByText(accountWarning, { exact: true }).count(), 0)
+  }))
+
+  for (const change of ['switchAccount', 'expire']) {
+    check(`an agent launch withdraws an already visible warning on home upon ${change}`, (shared) => withHost(shared, async (page) => {
+      const before = await launchOriginalAndGoHome(page)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+      const notice = page.getByText(accountWarning, { exact: true })
+      await notice.waitFor({ timeout: 3000 })
+      await page.evaluate((fn) => window.world[fn](), change)
+      if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号', exact: true }).waitFor({ timeout: 3000 })
+      else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await notice.count(), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    }))
+  }
+
+  check('concurrent agent launches keep both warnings ahead of a plain success and remove queued results on account switch', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(async () => {
+      window.world.addDesktop()
+      window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+      await window.world.finish('codex')
+      await window.world.finish('claude')
+    })
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    for (const name of ['Claude Code', 'Codex', 'Codex 桌面端']) {
+      await page.getByRole('article', { name, exact: true }).getByRole('button', { name: '打开原版' }).click()
+    }
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    const readOnly = '已打开 Codex，所选文件夹为只读，AI 无法修改其中的文件'
+    await page.evaluate(([account, folder]) => {
+      window.world.launchSucceeded('claude', account)
+      window.world.launchSucceeded('codex', folder)
+      window.world.launchSucceeded('codex-desktop', '已打开 Codex 桌面端')
+    }, [accountWarning, readOnly])
+    await page.getByText(accountWarning, { exact: true }).waitFor({ timeout: 3000 })
+    await page.getByText(readOnly, { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
+
+  async function openKeyForm(page, name, replacing = false) {
+    if (replacing) await page.evaluate(() => window.world.replaceKey())
+    await page.evaluate(async () => {
+      window.world.addDesktop()
+      window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+      await window.world.finish('codex')
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: `管理 ${name}`, exact: true }).click()
+    await page.getByRole('dialog', { name, exact: true }).getByRole('radio', { name: /自有 API Key/ }).click()
+    const form = page.getByRole('dialog', { name: `${name} 的 API Key` })
+    await form.getByRole('heading', { name: replacing ? '更换 API Key' : '使用自有 API Key' }).waitFor()
+    await form.getByLabel('API Key', { exact: true }).fill('preview-only')
+    await form.getByRole('button', { name: '保存' }).click()
+    await form.getByRole('button', { name: '正在验证' }).waitFor()
+    return form
+  }
+
+  const restartHint = '如果 Codex 桌面端还开着，请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
+
+  async function chooseOfficial(page, reply) {
+    await page.evaluate(async (mode) => {
+      await window.world.finish('codex')
+      window.world.changeSource = () => {
+        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: '正在处理上一次切换。', retryable: true } }
+        if (mode === 'busy') return Promise.resolve(failure)
+        if (mode === 'throw') throw new Error('unavailable')
+        if (mode === 'wait') return new Promise((resolve, reject) => {
+          window.world.refuse = () => resolve(failure)
+          window.world.rejectChange = () => reject(new Error('unavailable'))
+        })
+        return Promise.resolve({ ok: true, data: { accepted: true } })
+      }
+    }, reply)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    await page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'official' }])
+  }
+
+  check('a source switch refused after leaving the page does not reach a new login', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'wait')
+    await page.keyboard.press('Escape')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    await page.evaluate(() => window.world.refuse())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  for (const [change, reply, late] of [['switchAccount', 'busy', 'refuse'], ['expire', 'throw', 'rejectChange']]) {
+    check(`a source switch refusal follows the customer home but clears with the queued result upon ${change}`, (shared) => withHost(shared, async (page) => {
+      await chooseOfficial(page, reply)
+      const refusal = page.getByText(reply === 'busy' ? '正在处理上一次切换。' : '操作未完成，请重试', { exact: true })
+      await refusal.waitFor({ timeout: 3000 })
+      await page.evaluate(() => window.world.sourceChanged('codex', '上一次切换没有完成。', { tone: 'problem' }))
+      await page.keyboard.press('Escape')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+      await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+      assert.ok(await refusal.isVisible())
+      await page.evaluate((fn) => window.world[fn](), change)
+      if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+
+    check(`a source switch drops both an event at ${change} and a late ${late} after returning to the original customer`, (shared) => withHost(shared, async (page) => {
+      await chooseOfficial(page, 'wait')
+      await page.keyboard.press('Escape')
+      await page.evaluate((fn) => {
+        window.world[fn]()
+        // 旧页面此时仍有它的订阅，React 还没来得及换到下一次登录。
+        window.world.sourceChanged('codex', '旧登录的切换失败。', { tone: 'problem' })
+      }, change)
+      if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      await page.evaluate(() => window.world.switchAccount(7, 3))
+      await page.getByRole('button', { name: '客户 7 的账号' }).waitFor({ timeout: 3000 })
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('article', { name: 'Codex', exact: true }).waitFor()
+      await page.evaluate((finish) => {
+        window.world[finish]()
+        window.world.sourceChanged('codex', '旧登录的切换失败。', { tone: 'problem' })
+      }, late)
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      await page.evaluate(() => window.world.sourceChanged('codex', '这次切换失败。', { tone: 'problem', sessionRevision: 3 }))
+      await page.getByText('这次切换失败。', { exact: true }).waitFor({ timeout: 3000 })
+      await page.evaluate(() => window.world.switchAccount(8, 4))
+      await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+  }
+
+  check('a source switch keeps a long check result separate from the quit instruction in a small window', (shared) => withHost(shared, async (page) => {
+    await resize(page, { width: 960, height: 560 })
+    await chooseOfficial(page, 'accepted')
+    const message = '已改用当前账号。已经打开的工具仍会使用先前的设置，请保存好工作。当前账号余额不足。请检查账号和用量，确认可用后再试。'
+    await page.evaluate(([text, hint]) => window.world.sourceChanged('codex', text, { restartHint: hint }), [message, restartHint])
+    const notice = page.locator('.xm-toast > span')
+    await notice.waitFor({ timeout: 3000 })
+    assert.equal(await notice.innerText(), `${message}\n${restartHint}`)
+    const size = await notice.evaluate((node) => ({ shown: node.clientHeight, full: node.scrollHeight, bottom: node.getBoundingClientRect().bottom }))
+    assert.ok(size.full <= size.shown + 1 && size.bottom < 560, JSON.stringify(size))
+  }, 'macos'))
+
+  check('the whole Codex switch warning and quit instruction fit in a narrow Mac window', (shared) => withHost(shared, async (page) => {
+    await resize(page, { width: 960, height: 560 })
+    await page.evaluate(() => window.world.finish('codex'))
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('article', { name: 'Codex', exact: true }).waitFor()
+    const message = '已改用当前账号，但账号余额不足。请先检查账号和用量，确认可用后再试。Codex 还在运行。已经打开的窗口仍会使用先前的设置，请退出后重新打开。如果桌面端还在运行，也请退出再重新打开，以便让刚设置的账号生效。没有保存的内容请先保存。' + restartHint
+    await page.evaluate((text) => window.world.sourceChanged('codex', text), message)
+    const notice = page.getByText(message, { exact: true })
+    await notice.waitFor({ timeout: 3000 })
+    const size = await notice.evaluate((node) => ({ shown: node.clientHeight, full: node.scrollHeight, bottom: node.getBoundingClientRect().bottom }))
+    assert.ok(size.full <= size.shown + 1 && size.bottom < 560, JSON.stringify(size))
+  }, 'macos'))
+
+  for (const name of ['Codex', 'Codex 桌面端']) {
+    check(`saving a personal key for ${name} shows the restart guidance with the confirmation`, (shared) => withHost(shared, async (page) => {
+      const form = await openKeyForm(page, name, name === 'Codex 桌面端')
+      await page.evaluate((hint) => window.world.saved(hint), restartHint)
+      await form.waitFor({ state: 'detached' })
+      assert.equal(await page.locator('.xm-toast > span').innerText(), `API Key 已保存。\n${restartHint}`)
+      await page.evaluate(() => window.world.switchAccount())
+      await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }, 'macos'))
+  }
+
+  check('saving a personal key without a restart instruction keeps the short confirmation', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.saved())
+    await form.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.xm-toast > span').innerText(), 'API Key 已保存')
+  }))
+
+  check('a delayed personal key confirmation never reaches another account', (shared) => withHost(shared, async (page) => {
+    await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.switchAccount())
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    await page.evaluate((hint) => window.world.saved(hint), restartHint)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  check('a visible personal key error and its input disappear when the login expires', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.notSaved())
+    const error = form.getByText('未能保存，请重新填写。', { exact: true })
+    await error.waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.expire())
+    await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+    assert.equal(await page.getByText('未能保存，请重新填写。', { exact: true }).count(), 0)
+    assert.equal(await page.getByRole('dialog', { name: 'Codex 的 API Key', includeHidden: true }).count(), 0)
+  }))
+
+  check('an agent launch failure follows the customer home once and releases its listener', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.grokUpdateFailed())
+    const agents = page.getByRole('button', { name: 'AI 智能体' }).first()
+    const open = page.getByRole('article', { name: 'Grok', exact: true }).getByRole('button', { name: '打开', exact: true })
+    const home = page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true })
+    const reason = '未能打开 Grok，请检查安装位置。'
+    await agents.click()
+    await open.click()
+    await home.click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.deepEqual(await calls(page), [['launch', { toolId: 'grok' }]])
+    await page.evaluate((text) => {
+      window.world.launchFailed('claude', '其他工具的结果')
+      window.world.sourceChanged('grok')
+      window.world.launchFailed('grok', text)
+    }, reason)
+    await page.getByText(reason, { exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    await agents.click()
+    await open.waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await open.click()
+    await page.evaluate(() => window.world.launchFailed('grok', '第二次打开也未成功'))
+    await page.getByText('第二次打开也未成功', { exact: true }).waitFor()
+    await home.click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+  }))
+
+  check('an agent launch that throws immediately releases its listener and clears the error on expiry', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(async () => {
+      await window.world.finish('codex')
+      window.world.cannotLaunch = true
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const before = await page.evaluate(() => window.world.agentListeners())
+    await page.getByRole('article', { name: 'Codex', exact: true }).getByRole('button', { name: '打开原版' }).click()
+    await page.getByText('操作未完成，请重试', { exact: true }).waitFor({ timeout: 3000 })
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), before)
+    await page.evaluate(() => window.world.expire())
+    await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  check('an agent launch keeps one listener across repeat clicks and clears it on cancellation or sign-out', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.finish('codex'))
+    const agents = page.getByRole('button', { name: 'AI 智能体' }).first()
+    const open = page.getByRole('article', { name: 'Codex', exact: true }).getByRole('button', { name: '打开原版', exact: true })
+    for (const cancel of [true, false]) {
+      await agents.click()
+      await open.dblclick()
+      await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+      await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+      if (cancel) await page.evaluate(() => window.world.cancelOpen('codex'))
+      else await page.evaluate(() => window.world.signOut())
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    }
+    assert.deepEqual(await calls(page), Array(2).fill(['launch', { toolId: 'codex' }]))
   }))
 
   check('both pages name the same step of an install and write a number only when there is one', (shared) => withHost(shared, async (page) => {

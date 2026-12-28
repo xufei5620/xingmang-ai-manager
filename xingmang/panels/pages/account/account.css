@@ -81,6 +81,7 @@
 .account-switcher-row > .xm-icon-button { position: absolute; right: 8px; top: 12px; width: 32px; height: 32px; opacity: 0; }
 .account-switcher-row:hover > .xm-icon-button, .account-switcher-row > .xm-icon-button:focus-visible { opacity: 1; }
 .account-switcher-failure { padding: 8px 11px; font-size: 13px; color: var(--danger); }
+.account-switcher-failure:has(> .xm-problem-code) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 
 /* 退出、注销 */
 .account-sign-out .settings-sub-body { display: flex; flex-direction: column; align-items: center; text-align: center; }

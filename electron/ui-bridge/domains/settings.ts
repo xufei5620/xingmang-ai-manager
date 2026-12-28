@@ -44,7 +44,11 @@ const settingReaders: SettingReaders = {
 export const uiSettingKeys = Object.keys(settingReaders) as readonly UiSettingKey[]
 
 function parseSettingsUpdate(value: unknown): UiUpdateSettingsInput {
-  const input = requirePlainObject(value, uiSettingKeys, '设置')
+  const input = requirePlainObject(value, [...uiSettingKeys, 'problemReportingNoticeShown'], '设置')
+  if (Object.hasOwn(input, 'problemReportingNoticeShown')) {
+    if (input.problemReportingNoticeShown !== true || Object.keys(input).length !== 1) fail('问题上报告知记录格式错误')
+    return { problemReportingNoticeShown: true }
+  }
   const given = uiSettingKeys.filter((key) => input[key] !== undefined)
   if (given.length === 0) fail('没有要改的设置')
   return Object.fromEntries(given.map((key) => [key, settingReaders[key](input[key])]))

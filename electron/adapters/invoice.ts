@@ -66,9 +66,14 @@ interface SubmitInput {
 }
 /** 一次提交要发的东西，第一次就定死。没收到结果再点时原样再发，服务端认得出是同一次。 */
 interface Submission {
-  fingerprint: string
   profileChange: Record<string, unknown> | null
   request: Record<string, unknown>
+}
+interface SubmissionAttempt {
+  ids: Set<string>
+  fingerprint: string
+  pending?: Promise<InvoiceRequest>
+  prepared?: Submission
 }
 
 const requestsPerPage = 20
@@ -179,7 +184,7 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
   // 开票只跟开票服务来往，不算账号工作：换账号不等它，直接断开。
   const scope = createBillingScope(client, assertReady, { run: (operation) => operation() })
   const listeners = new Set<(event: InvoiceEvent) => void>()
-  const submissions = new Map<string, Submission>()
+  const submissions = new Set<SubmissionAttempt>()
   let open: { account: string; api: InvoiceApi } | null = null
 
   let submitting = 0
@@ -245,7 +250,7 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
   }
 
   /** 第一次点提交时照最新的订单和抬头核对一遍，跟客户看到的不一样就停下，不悄悄改。 */
-  async function prepareSubmission(lease: BillingLease, input: SubmitInput, fingerprint: string): Promise<Submission> {
+  async function prepareSubmission(lease: BillingLease, input: SubmitInput): Promise<Submission> {
     const [{ orders, minimumMinor }, profiles, earlier] = await Promise.all([
       readOrders(lease),
       readProfiles(lease),
@@ -262,7 +267,6 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
     if (total < minimumMinor) return reject('BELOW_MINIMUM')
     const { id, revision, ...fields } = profile
     return {
-      fingerprint,
       profileChange: profile.email === input.email ? null : toProfileParams({ ...fields, email: input.email, profileId: id, expectedRevision: revision, clientRequestId: `${input.clientRequestId}-email` }),
       request: {
         idempotency_key: input.clientRequestId,
@@ -275,20 +279,39 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
     }
   }
 
-  async function submit(lease: BillingLease, input: SubmitInput): Promise<InvoiceRequest> {
-    const key = JSON.stringify([lease.siteId, lease.userId, input.clientRequestId])
+  function submit(lease: BillingLease, input: SubmitInput): Promise<InvoiceRequest> {
+    const account = [lease.siteId, lease.userId, lease.sessionRevision]
+    const key = JSON.stringify([account, input.clientRequestId])
     // 抬头的版本不算内容：上一次可能已经把邮箱存进去、版本加了一，只是没收到回话。
     // 再点时照旧发原来那一份；抬头真被改过的话，开票服务会按版本拦下。
-    const { expectedProfileRevision: _revision, ...content } = input
-    const fingerprint = JSON.stringify(content)
-    const known = submissions.get(key)
+    const { expectedProfileRevision: _revision, clientRequestId: _id, ...content } = input
+    const fingerprint = JSON.stringify([account, content])
+    const attempts = [...submissions]
+    const known = attempts.find((item) => item.ids.has(key))
     if (known && known.fingerprint !== fingerprint) return reject('CONFLICT')
-    const submission = known ?? await prepareSubmission(lease, input, fingerprint)
-    submissions.set(key, submission)
-    for (const oldest of submissions.keys()) {
-      if (submissions.size <= maximumSubmissions) break
+    // 先登记再核对订单。重开页面可能换了编号，仍在途或没收到结果的同一份申请要沿用原来的请求。
+    const matching = known ?? attempts.find((item) => item.fingerprint === fingerprint)
+    if (!matching && submissions.size >= maximumSubmissions) {
+      const oldest = attempts.find((item) => !item.pending)
+      if (!oldest) return reject('RATE_LIMITED')
       submissions.delete(oldest)
     }
+    // 每份申请只占一个位置。重复点击带来的其他编号不能挤掉原编号。
+    const attempt: SubmissionAttempt = matching ?? { fingerprint, ids: new Set() }
+    if (attempt.ids.size < maximumSubmissions) attempt.ids.add(key)
+    if (attempt.pending) return attempt.pending
+    submissions.add(attempt)
+    submitting += 1
+    attempt.pending = Promise.resolve().then(() => submitOnce(lease, input, attempt)).finally(() => {
+      submitting -= 1
+      attempt.pending = undefined
+      if (!attempt.prepared) submissions.delete(attempt)
+    })
+    return attempt.pending
+  }
+
+  async function submitOnce(lease: BillingLease, input: SubmitInput, attempt: SubmissionAttempt): Promise<InvoiceRequest> {
+    const submission = attempt.prepared ??= await prepareSubmission(lease, input)
     try {
       if (submission.profileChange) {
         const change = submission.profileChange
@@ -304,13 +327,13 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
       }
       const value = await step(lease, (api) => api.act('invoices.request.submit', submission.request))
       const request = readActed(value.request, parseInvoiceRequest)
-      submissions.delete(key)
+      attempt.prepared = undefined
       changed(lease)
       return request
     } catch (error) {
       // 明确没办成的，下次点要重新核对；说不准的留着，再点时发的还是同一份。
       const unsure = error instanceof InvoiceApiError && (error.mayHaveHappened || error.kind === 'network' || error.kind === 'server')
-      if (!unsure && scope.active(lease)) submissions.delete(key)
+      if (!unsure && scope.active(lease)) attempt.prepared = undefined
       if (error instanceof InvoiceApiError && error.mayHaveHappened && scope.active(lease)) changed(lease)
       throw error
     }
@@ -353,10 +376,7 @@ export function createInvoiceAdapter({ client, assertReady, defaults: defaultsSt
       const change = readDefaultsChange(input)
       return { ...await defaultsStore.update(lease, change), type: 'ordinary' as const }
     }),
-    submitRequest: (input: unknown) => run(async (lease) => {
-      submitting += 1
-      try { return await submit(lease, readSubmitInput(input)) } finally { submitting -= 1 }
-    }),
+    submitRequest: (input: unknown) => run((lease) => submit(lease, readSubmitInput(input))),
     withdrawRequest: (input: unknown) => run(async (lease) => {
       const value = readObject(input, ['clientRequestId', 'requestId', 'expectedRevision'])
       const params = { idempotency_key: readClientRequestId(value.clientRequestId), request_id: readId(value.requestId), expected_revision: readRevision(value.expectedRevision) }

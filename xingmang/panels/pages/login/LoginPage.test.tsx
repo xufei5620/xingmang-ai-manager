@@ -133,6 +133,23 @@ afterEach(() => {
 })
 
 describe('LoginPage', () => {
+  it('puts one copyable code beside the current sign-in error with or without a recovery action', () => {
+    const cases = [
+      { step: 'in', mode: 'pwd', error: { message: '账号或密码错误', problemCode: 'P05-app-auth', action: { kind: 'forgot-password', label: '找回密码' } } },
+      { step: 'in', mode: 'pwd', error: { message: '网络未连接', problemCode: 'P05-app-net', highlightBox: false } },
+      { step: 'code', codePurpose: '2fa', error: { message: '验证码错误', problemCode: 'P05-app-auth', field: 'c6' } },
+      { step: 'bak', error: { message: '备用码错误', problemCode: 'P05-app-auth', field: 'bk' } },
+    ] satisfies LoginPageProps['initialState'][]
+    for (const initialState of cases) {
+      const html = renderToStaticMarkup(<LoginPage initialState={initialState} />)
+      expect(html).toContain(initialState.error.message)
+      expect(html).toContain(initialState.error.problemCode)
+      expect(html.match(/aria-label="复制问题编号"/g)).toHaveLength(1)
+      if (initialState.error.action) expect(html).toContain('找回密码')
+    }
+    expect(renderToStaticMarkup(<LoginPage {...loginFixtures.登录1_网络中断} />)).not.toContain('复制问题编号')
+  })
+
   it('renders all 26 login batch scenarios with expected headings, labels, and icon-only button labels', () => {
     const keys = Object.keys(loginFixtures)
     expect(keys).toHaveLength(26)

@@ -28,6 +28,14 @@ function fingerprint(requestId: string): string {
   return createHash('sha256').update(requestId).digest('hex').slice(0, fingerprintLength)
 }
 
+/** A fork already has history even before its first new message. Codex may
+ * have saved the first turn even if its acknowledgement never reached us.
+ * Keep its number retired too, without treating it as an accepted receipt. */
+export function inheritedRequests(item: IndexedConversation): string {
+  return (item.retiredRequests + item.receipts.filter(r => r.status !== 'pending').map(r => fingerprint(r.requestId)).join(''))
+    .slice(-recentReceipts * fingerprintLength)
+}
+
 /** This number was accepted long ago. All that is left to say is that it must not be sent again. */
 export function isRetired(item: IndexedConversation, requestId: string): boolean {
   const { retiredRequests } = item

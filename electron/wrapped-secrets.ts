@@ -1,4 +1,5 @@
-import { redactSecretPatterns, SECRET_FIELD_NAME } from './redaction-patterns'
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { maskEmailAddresses, redactSecretPatterns, SECRET_FIELD_NAME } from './redaction-patterns'
 
 // 公用那张表（redaction-patterns.ts）认的是照原样打印的密钥。这里补外面又包了一层的：转义过的 JSON、
 // 编码过的内容。没有直接加进那张表：它还被拿来判断“这个名字、这条命令里有没有密钥”，要认得快、认得窄。
@@ -7,7 +8,7 @@ const redacted = '[REDACTED]'
 
 // 引号的几种包法：前面带反斜杠（几层都算）、写成 \u0022、写成网页里的 &quot;。
 const wrappedQuote = '\\\\+["\']|\\\\*u00(?:22|27)|&quot;|&#(?:34|39);'
-const wrappedSecretField = new RegExp(`${SECRET_FIELD_NAME}(${wrappedQuote})\\s*[:=]\\s*\\1`, 'gi')
+const wrappedSecretField = new RegExp(`${SECRET_FIELD_NAME}(${wrappedQuote})\\s*[:=：]\\s*\\1`, 'gi')
 
 /** 值读到同一层的引号为止，中间换了行也算；更深一层的引号前面多一个反斜杠，不算。没有就返回 -1。 */
 function closingQuoteAt(value: string, quote: string, from: number): number {
@@ -16,7 +17,7 @@ function closingQuoteAt(value: string, quote: string, from: number): number {
   return at
 }
 
-function redactEscapedFields(value: string): string {
+function redactEscapedFields(value: string, closeMaskedFields: boolean): string {
   const unclosed = new Set<string>()
   let result = ''
   let copied = 0
@@ -25,14 +26,18 @@ function redactEscapedFields(value: string): string {
     const start = wrappedSecretField.lastIndex
     const quote = field[1]
     // 从前面找不到的，从后面也找不到：记下来，免得每一处都读到头。
-    let end = unclosed.has(quote) ? -1 : closingQuoteAt(value, quote, start)
-    if (end < 0) {
+    const closing = unclosed.has(quote) ? -1 : closingQuoteAt(value, quote, start)
+    let end = closing
+    if (closing < 0) {
       // 没有收尾的（被截断的）只读到换行：再往后是别的话，一起遮掉就看不出后面写了什么。
       unclosed.add(quote)
       const rest = value.slice(start).search(/[\r\n]/)
       end = rest < 0 ? value.length : start + rest
     }
     result += `${value.slice(copied, start)}${redacted}`
+    // Formatting a report joins independently redacted records. A missing
+    // delimiter must not consume the next record during the final pass.
+    if (closing < 0 && closeMaskedFields) result += quote
     copied = end
     wrappedSecretField.lastIndex = end
   }
@@ -68,35 +73,91 @@ function sameShown(left: string, right: string): boolean {
 const maximumDepth = 3
 // 一整串不断开又这么长的不会是给人看的字。整串换掉，不解开：解几兆的内容会卡住主进程。
 const maximumRun = 20_000
+// A diagnostic can contain 200 KB of ordinary letters without whitespace.
+// Still bound the work on arbitrary multi-megabyte input from a child process.
+const maximumLetterRun = 256 * 1024
 // 先取一整段再看里面有没有编码：写成一条规则，没有编码的长行要从每一处都读到头。
 const unbrokenRun = /[^\s"'<>]+/g
 const encodedByte = /(?:%[0-9A-F]{2})+/gi
 // 名字之间用 `/`、`-`、`_` 连着的一长串也在这个范围里，是不是真的编码过，解开看读不读得通。
-const packedRun = /[A-Za-z0-9+/_-]{20,}={0,2}/g
-const hexRun = /[0-9a-f]{32,}/gi
+// `pwd=x` is only five bytes (seven unpadded base64 characters). Short
+// printable fragments alone are weak evidence: only hide them on a positive
+// secret match, never because a few bytes of a hash happen to be readable.
+const packedRun = /[A-Za-z0-9+/_-]{4,}={0,2}/g
+const hexRun = /[0-9a-f]{6,}/gi
 // 按字节看：看得见的英文、换行，和 UTF-8 里两三个字节的字。随机内容连着十六个字节都落在这里面，几乎不会有。
 const readableBytes = /(?:[\t\n\r\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2})+/g
-const minimumReadableBytes = 16
+const minimumReadableBytes = 5
+const minimumOpaqueBytes = 16
 
 /** 中文一大段没有空格很正常，只有编码那几种字连着这么长的才算。 */
 function hasHugePack(run: string): boolean {
-  return run.split(/[^A-Za-z0-9+/_=-]/).some((part) => part.length > maximumRun)
+  for (const [part] of run.matchAll(/[A-Za-z0-9+/_=-]+/g)) {
+    if (part.length > maximumRun && (part.length > maximumLetterRun || /[^A-Za-z]/.test(part))) return true
+  }
+  return false
+}
+
+// A binary string keeps one character per byte for readableBytes. A browser's
+// "latin1" decoder would reinterpret UTF-8 continuation bytes as Windows-1252.
+function hexBytes(digits: string): string {
+  let bytes = ''
+  for (let at = 0; at + 1 < digits.length; at += 2) {
+    bytes += String.fromCharCode(Number.parseInt(digits.slice(at, at + 2), 16))
+  }
+  return bytes
+}
+
+// Preserve an initial U+FEFF even when an encoded run starts mid-sentence.
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
+
+function decodeBytes(bytes: string): string {
+  const data = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i++) data[i] = bytes.charCodeAt(i)
+  return utf8.decode(data)
 }
 
 export function decodePercent(value: string): string {
-  return value.replace(encodedByte, (bytes) => Buffer.from(bytes.replaceAll('%', ''), 'hex').toString('utf8'))
+  return value.replace(encodedByte, (bytes) => decodeBytes(hexBytes(bytes.replaceAll('%', ''))))
 }
 
-/** 解开以后读得通的几段。前后可能粘着别的字，所以每种对齐都试。 */
-function readablePieces(run: string): string[] {
-  const bodies = [0, 1, 2, 3].map((offset) => Buffer.from(run.slice(offset), 'base64'))
-  for (const [digits] of run.matchAll(hexRun)) bodies.push(Buffer.from(digits, 'hex'), Buffer.from(digits.slice(1), 'hex'))
-  return bodies.flatMap((body) => (body.toString('latin1').match(readableBytes) ?? [])
-    .filter((piece) => piece.length >= minimumReadableBytes)
-    .map((piece) => Buffer.from(piece, 'latin1').toString('utf8')))
+/** 前后可能粘着别的字，所以每种对齐都试。短片段必须整段可读，或者确实带着敏感值。 */
+function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) => boolean): boolean {
+  if (run === 'REDACTED' || run === 'REDACTED_EMAIL' || run === 'TRUNCATED') return false
+  function check(body: string, complete: boolean): boolean {
+    for (const [piece] of body.matchAll(readableBytes)) {
+      const whole = complete && piece.length === body.length
+      if (piece.length < (whole ? 3 : minimumReadableBytes)) continue
+      if (hideAll && piece.length >= minimumOpaqueBytes) return true
+      // A short identifier can round-trip to just a few punctuation marks.
+      // Always inspect the decoded bytes against the actual sensitive values.
+      if (hideAll && whole && piece.length >= minimumReadableBytes) {
+        const label = /^(?:[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?|\d{10})$/.test(run)
+        if (!label || !/^[\x20-\x7e]{5,7}$/.test(piece) || /[a-z0-9]{4}/i.test(piece)) return true
+      }
+      if (sensitive(decodeBytes(piece))) return true
+    }
+    return false
+  }
+  const base64 = run.replace(/={1,2}$/, '').replaceAll('-', '+').replaceAll('_', '/')
+  for (let offset = 0; offset < 4 && (!offset || run.length - offset >= 7); offset++) {
+    // packedRun guarantees the alphabet. A lone trailing sextet cannot form
+    // a byte, but must not prevent inspection of earlier complete bytes.
+    const part = base64.slice(offset)
+    const body = atob(part.length % 4 === 1 ? part.slice(0, -1) : part)
+    const complete = offset === 0 && body.length < minimumOpaqueBytes &&
+      btoa(body).replace(/={1,2}$/, '') === base64
+    if (check(body, complete)) return true
+  }
+  for (const [digits] of run.matchAll(hexRun)) {
+    if (check(hexBytes(digits), digits.length === run.length && digits.length % 2 === 0)) return true
+    if (digits.length > 10 && check(hexBytes(digits.slice(1)), false)) return true
+  }
+  return false
 }
 
 export interface WrappedSecretOptions {
+  readonly closeMaskedFields?: boolean
   /** 照原样打印时怎么遮。解开以后遮了跟没遮不一样，就是里面有要遮的。 */
   readonly redactPlain?: (value: string) => string
   /** 解开以后读得通的一律遮掉，不管里面是什么。诊断包用：里面可能是聊天内容。 */
@@ -105,21 +166,97 @@ export interface WrappedSecretOptions {
   readonly mentions?: (decoded: string) => boolean
 }
 
-/** 太长的只留前面一截，停在空白处：断在密钥中间就认不出来了。 */
-export function cutAtBreak(value: string, maximum: number): string {
+const privacyMarkers = [redacted, '[已隐去]', '[REDACTED_EMAIL]', '[REDACTED_URL]', '[TRUNCATED]', '[ABSOLUTE_PATH]', '[USER]', '[CODEX_HOME]', '[MEDIA]', '[IP]', '[文件]', '%USERPROFILE%']
+
+// 启动早期还读不到配置。那时已缩短的字段，等有了配置再看一遍记号前的尾巴。
+// 只对单个字段做，不能在拼好的报告里跨行匹配。用前缀表避免遇到一长串重复字时反复回读。
+export function redactTruncatedSuffix(value: string, secretForms: readonly string[]): string {
+  const marker = '[TRUNCATED]'
+  if (!value.endsWith(marker)) return value
+  const end = value.length - marker.length
+  let longest = 0
+  for (const secret of secretForms) {
+    const size = Math.min(secret.length, end)
+    if (size <= longest || !secret.slice(0, size).includes(value[end - 1])) continue
+    const prefix = new Uint32Array(size)
+    function advance(matched: number, character: string): number {
+      while (matched && secret[matched] !== character) matched = prefix[matched - 1]
+      return secret[matched] === character ? matched + 1 : 0
+    }
+    for (let i = 1; i < size; i++) prefix[i] = advance(prefix[i - 1], secret[i])
+    let matched = 0
+    for (let i = end - size; i < end; i++) matched = advance(matched, value[i])
+    longest = Math.max(longest, matched)
+  }
+  if (!longest || (longest <= redacted.length && value.endsWith(redacted, end))) return value
+  const start = end - longest
+  // A different complete value may straddle the new boundary. Its exact
+  // match would be lost after replacing the suffix. Neither side of this
+  // window fits a whole value, so any hit crosses the proposed cut.
+  for (const secret of secretForms) {
+    if (secret.length < 2 || secret.length > end) continue
+    const window = value.slice(Math.max(0, start - secret.length + 1), Math.min(end, start + secret.length - 1))
+    if (window.includes(secret)) return redacted + marker
+  }
+  return value.slice(0, start) + redacted + marker
+}
+
+// Long installer output has no fixed sentence delimiter. Keep complete words,
+// version pins and file names in the leading diagnostic, stopping at an
+// assignment or an opaque run. Do not end inside a tag or an attribute.
+function diagnosticPrefix(prefix: string): string {
+  if (/^\s*(?:<!doctype\s+html\b|<(?:html|head|body|title|h[1-6]|div|p|pre)\b)/i.test(prefix)) {
+    const tag = prefix.lastIndexOf('<')
+    const closed = prefix.lastIndexOf('>')
+    const end = tag > closed ? tag : Math.max(closed + 1, prefix.lastIndexOf(' '), prefix.lastIndexOf('\t'))
+    return prefix.slice(0, Math.max(0, end)).trimEnd()
+  }
+  const word = /[ \t]*(?:\[(?:DEBUG|INFO|WARN|ERROR)\]|[A-Za-z]{1,32}|\d{3}|-|(?:[A-Za-z0-9_-]{1,48}@|v?)\d{1,8}(?:\.\d{1,8}){1,5}|[A-Za-z0-9_-]{1,48}(?:\.[A-Za-z0-9_-]{1,16}){1,4})(?:,|[:!]?[ \t]+)/y
+  let end = 0
+  while (word.test(prefix)) end = word.lastIndex
+  return prefix.slice(0, end).trimEnd()
+}
+
+/** 已脱敏的内容优先停在空白处。中文长段落没有空格时也要留出正文，别把记号或代理对切开。 */
+export function cutAtBreak(value: string, maximum: number, mode: 'protected' | 'pending-secrets' = 'protected'): string {
+  if (maximum <= 0) return ''
   if (value.length <= maximum) return value
   const head = value.slice(0, maximum)
-  return head.slice(0, Math.max(0, head.lastIndexOf(' '), head.lastIndexOf('\n')))
+  const mark = Math.max(head.lastIndexOf('['), head.lastIndexOf('%'))
+  if (mark >= 0 && privacyMarkers.some((text) => value.startsWith(text, mark) && mark + text.length > maximum)) return head.slice(0, mark)
+  if (mode === 'pending-secrets') {
+    // Reserve the maximum configured key length for the prose fallback.
+    // A value may also span punctuation or Chinese text. The caller marks
+    // the cut so a later context can check the exact overlap above.
+    const prose = diagnosticPrefix(head.slice(0, Math.max(0, maximum - 4_096)))
+    for (let end = head.length; end > prose.length; end -= 1) {
+      const last = head[end - 1]
+      if (/[\p{Script=Han}。！？；\r\n]/u.test(last)
+        || (/[.!?;]/.test(last) && /\s/.test(value[end]))
+        || ((last === ']' || last === '%') && privacyMarkers.some((text) => head.endsWith(text, end)))) {
+        return head.slice(0, end)
+      }
+    }
+    return prose
+  }
+  const boundary = Math.max(head.lastIndexOf(' '), head.lastIndexOf('\n'), head.lastIndexOf('\t'))
+  if (boundary > 0 && !/\p{Script=Han}/u.test(head.slice(boundary))) return head.slice(0, boundary)
+  if (/^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9+/_=-]+$/.test(value)) return ''
+  return /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head
 }
 
 /**
  * 遮掉包了一层的密钥。编码过的内容整段换掉，不解开写回去：解开的字没有别的规则再看一遍。
  */
 export function redactWrappedSecrets(value: string, options: WrappedSecretOptions = {}): string {
+  // An entire oversized blob has no neighbouring text to keep. Recognise
+  // it before repeatedly scanning megabytes for individual fields.
+  if (value.length > maximumLetterRun && !/[^A-Za-z0-9+/_%-]/.test(value)
+    && (!value.includes('%') || /%[0-9a-f]{2}/i.test(value))) return redacted
   const redactPlain = options.redactPlain ?? redactSecretPatterns
 
   function hides(decoded: string, depth: number): boolean {
-    return redactAt(decoded, depth + 1) !== decoded
+    return maskEmailAddresses(decoded) !== decoded || redactAt(decoded, depth + 1) !== decoded
   }
 
   /** 解开一层再看：密钥、名字里的字写成 \u0073、\/ 时，不解开认不出。 */
@@ -142,7 +279,7 @@ export function redactWrappedSecrets(value: string, options: WrappedSecretOption
   }
 
   function redactAt(text: string, depth: number): string {
-    const plain = redactEscapedFields(redactPlain(text))
+    const plain = redactEscapedFields(redactPlain(text), options.closeMaskedFields === true)
     if (depth >= maximumDepth) return plain
     return plain
       .replace(unbrokenRun, (run) => {
@@ -151,8 +288,10 @@ export function redactWrappedSecrets(value: string, options: WrappedSecretOption
         return encoded ? redactPercent(run, depth) : run
       })
       .replace(packedRun, (run) => {
-        const pieces = readablePieces(run)
-        return pieces.length > 0 && (options.hideAllPacked || pieces.some((piece) => hides(piece, depth) || options.mentions?.(piece))) ? redacted : run
+        // Fewer than five bytes can only match a caller's explicit values.
+        if (run.length < 7 && !options.redactPlain && !options.mentions) return run
+        return hidesPacked(run, options.hideAllPacked === true,
+          (piece) => hides(piece, depth) || !!options.mentions?.(piece)) ? redacted : run
       })
       .replace(/[^\r\n]+/g, (line) => redactEscapedLine(line, depth))
   }

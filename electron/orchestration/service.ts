@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readDirectoryEntries } from '../bounded-directory'
 import { copyBoundedFileExclusive } from '../bounded-file'
-import { CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE, CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
 import type { TaskChangeRecorder, TaskReviewRunner } from '../task-rollback'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import { fileKey, openProjectFolder, reopenProjectFolder, resolveFolderFile } from '../task-rollback/file-state'
@@ -732,13 +732,16 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function finishWithoutCoordinator(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind): Promise<void> {
+    const inUse = kind === 'conversation-in-use' ? CHAT_CONVERSATION_IN_USE_MESSAGE : null
+    // 清单失败页只显示通用提示，汇总失败则沿用各项的摘要。这两处都要把占用原因另记进对话。
+    if (inUse && (round.purpose === 'plan' || round.purpose === 'summary')) addEntry(team, { kind: 'notice', icon: 'kept', text: inUse })
     if (round.purpose === 'plan') {
       team.status = 'plan-failed'
       team.planProblem = kind === 'insufficient-balance' ? '余额不足，请充值后重新生成任务清单。'
-        : kind === 'local-network-offline' ? '网络已断开，请检查网络后重新生成任务清单。' : '任务清单未能生成，请重新生成。'
+        : kind === 'local-network-offline' ? '网络已断开，请检查网络后重新生成任务清单。' : inUse ?? '任务清单未能生成，请重新生成。'
     } else if (round.purpose === 'message') {
       addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? '余额不足，主 AI 未能回复。请充值后重新发送。'
-        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : '主 AI 未能回复，请重新发送。' })
+        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : inUse ?? '主 AI 未能回复，请重新发送。' })
       await commit(team)
       await pump(team)
       return
@@ -746,7 +749,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await finishTeam(team, [])
       return
     } else if (round.purpose === 'extra-review') {
-      await recordExtraReview(team, round, 'failed', '检查没有完成，请稍后重试。')
+      await recordExtraReview(team, round, 'failed', inUse ?? '检查没有完成，请稍后重试。')
     }
     await commit(team)
   }

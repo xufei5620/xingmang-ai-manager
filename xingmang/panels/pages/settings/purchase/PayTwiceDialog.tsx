@@ -1,9 +1,8 @@
 import { Button } from '../../../ui/controls'
 import { Dialog } from '../../../ui/Dialog'
 import { PaymentMark } from '../orders/PaymentMethod'
-import { formatMoney } from '../records/money'
 import { CopyableText } from '../records/RecordParts'
-import { describePayTwice, type PaymentRecord } from './payment-view'
+import { describePayable, describePayTwice, type PaymentRecord } from './payment-view'
 import '../records/records.css'
 import './payment.css'
 
@@ -16,14 +15,14 @@ interface PayTwiceDialogProps {
 }
 
 export function PayTwiceDialog({ payment, onCopy, onPayAnyway, onCancel }: PayTwiceDialogProps) {
-  const { method, payable, payableCurrency, tradeNo } = payment
+  const { method, tradeNo } = payment
   const { title, description } = describePayTwice(payment)
   return (
     <Dialog label="确认再次付款" width={460} topPercent={206 / 9} className="pay-dialog" onClose={onCancel}>
       <div className="pay-body">
         <span className="pay-logo"><PaymentMark method={method} size={34} /></span>
         <h2>{title}</h2>
-        <b className="pay-amount">{payable === null ? '—' : formatMoney(payable, payableCurrency)}</b>
+        <b className="pay-amount">{describePayable(payment)}</b>
         <p>{description}</p>
         {tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}
       </div>

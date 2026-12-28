@@ -24,10 +24,11 @@ interface MailAppProps {
 
 /** 还没点过“同意并开始”的，不管从哪里进来都停在设置的那几步；连好了邮箱的直接到最后一步。 */
 export function settleMailView(view: MailView, state: MailData['state']): MailView {
-  if (state.enabled && state.mailboxes.length > 0) return view.screen === 'setup' && view.from === 'setup' ? { screen: 'report', reportId: null, mailId: null } : view
-  if (view.screen === 'setup') return view.step === 'privacy' && state.mailboxes.length === 0 ? { ...view, step: 'choose' } : view
   const first = state.mailboxes[0]
-  return { screen: 'setup', step: first ? 'privacy' : 'choose', providerId: first?.providerId ?? 'qq', from: 'setup' }
+  if (first && state.enabled) return view.screen === 'setup' && view.from === 'setup' ? { screen: 'report', reportId: null, mailId: null } : view
+  if (first) return { screen: 'setup', step: 'privacy', providerId: first.providerId, from: 'setup' }
+  if (view.screen === 'setup') return view.step === 'privacy' ? { ...view, step: 'choose' } : view
+  return { screen: 'setup', step: 'choose', providerId: 'qq', from: 'setup' }
 }
 
 /** 汇报还没显示出来的几种情形。正在读、没读到的时候都不给“立即更新”，免得客户白花一次钱。 */
@@ -43,7 +44,7 @@ export function MailApp({ data, view: requested, actions, replyWork, back, onVie
   // 从设置里添加的，要回到设置才能换一家，所以记在这里，不记在那一页里。
   const [misplacedAddress, setMisplacedAddress] = useState('')
   return (
-    <AppLayout appId="mail" back={back} column={<MailColumn state={data.state} view={view} now={data.now} onView={onView} />}>
+    <AppLayout appId="mail" back={back} column={!data.connectionCheck && <MailColumn state={data.state} view={view} now={data.now} onView={onView} />}>
       {view.screen === 'setup' ? <MailSetup data={data} view={view} actions={actions} onView={onView} onLeave={back.onBack} notify={notify} misplacedAddress={misplacedAddress} onMisplacedAddress={setMisplacedAddress} />
         : view.screen === 'settings' ? <MailSettings data={data} actions={actions} onView={onView} notify={notify} />
           : data.report ? <MailReportPage key={data.report.reportId} data={data} report={data.report} mailId={view.mailId} actions={actions} replyWork={replyWork} onView={onView} notify={notify} />

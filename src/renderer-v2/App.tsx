@@ -72,7 +72,7 @@ import { LaunchInstallNotice } from './features/app/LaunchInstallNotice'
 import { readLocalPreference, writeLocalPreference } from './features/app/preferences'
 import { currentWindowOs, windowOsFor } from './features/app/window-os'
 import { rememberTourPending, rememberTourSeen, tourReplayPending } from './features/shell/tour-state'
-import { SupportIdentity, buildSupportBundle, type SupportFailure } from './features/app/SupportIdentity'
+import { SupportIdentity, buildSupportBundle, copySupportText, type SupportFailure } from './features/app/SupportIdentity'
 import { accountOrigin, accountScope, accountSiteId, accountSupports, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, visibleAccountTab } from './account-context'
 import { accountReadErrorAction } from './features/app/account-read-error'
 import { AccountBalanceContext, AccountBalanceSelect, useAccountBalanceSelector, useAccountBalanceStore, useUsableSubscription } from './features/app/balance-context'
@@ -765,11 +765,13 @@ function RuntimeApp({ native, accelerationPreview = false, workbenchHostMode }: 
       ]}
       onOpen={(id, action) => {
         if ('supportFailure' in action) {
-          // 复制上了才收起卡片；没复制上就打开帮助框，那里的文字能手动选中复制。
+          // 核对未通过时保留卡片，不把客户引到手动发送的路径。
           const text = buildSupportBundle(supportInput, action.supportFailure)
-          const copied = navigator.clipboard?.writeText ? navigator.clipboard.writeText(text) : Promise.reject(new Error('clipboard unavailable'))
-          void copied.then(() => { dismissStartupNotice(id); toast.show('已复制，请发送给客服', 'ok') },
-            () => { setHelp(true); toast.show('复制失败，请在「帮助与客服」中手动选中文字复制。', 'warn') })
+          const current = accountEpoch.capture()
+          void copySupportText(text, current).then(
+            () => { if (current()) { dismissStartupNotice(id); toast.show('已复制，请发送给客服', 'ok') } },
+            () => { if (current()) toast.show('复制失败，请重试。', 'warn') },
+          )
           return
         }
         dismissStartupNotice(id)

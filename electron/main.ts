@@ -89,7 +89,7 @@ import { buildUnexpectedExitRelaunchArgs, describeUnexpectedExitError, recordUne
 import { clearDisplayCrashRecord, inspectDisplayLaunch, isDisplayCrash, pruneStaleDisplayCrashRecord, recordDisplayCrash, type DisplayLaunch } from './display-compat'
 import { ConfigBackupStore } from './backups'
 import { crashReportDist, crashReportDsn, crashReportEnvironmentName, crashReportRelease, crashReportSelfTestEnvironmentKey, shouldReportCrashes } from './crash-report'
-import { createCrashReporter } from './crash-reporter'
+import { createCrashReporter, createReportBudget } from './crash-reporter'
 import { collectRendererCallStack, mainHangReportInput, rendererHangReportInput, shouldReportHangsThisSession } from './hang-report'
 import { createMainHangWatchdog } from './main-hang-watchdog'
 import { classifyNetworkFailure } from './network-failure'
@@ -160,7 +160,8 @@ import { macosAppManagementSettingsUrl } from './macos-desktop-app-update'
 import { attachPlatformAuditLog } from './platform/runtime-log-bridge'
 import { migrateLegacyWindowsLoginItem } from './platform/system-service'
 import { recordStartupFailure, redactHomeDirectory } from './startup-log'
-import { syncXingmangImageMcpConfigs } from './config-files'
+import { inspectProviderConfig, syncXingmangImageMcpConfigs } from './config-files'
+import { readCrashReportRedaction } from './diagnostics-redaction'
 import { attachNotUtf8ConfigRewriteLog } from './config-files-context'
 import { configReadCacheMaxAgeMs } from './config-read-cache'
 import { rootedMainServiceOptions } from './main-service-options'
@@ -168,6 +169,8 @@ import {
   buildMacosInstallLocationNotice, buildMacosMoveFailureNotice, inspectMacosInstallLocation,
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
+import { probeRelayStatus } from './diagnostics-proxy-software-check'
+import { relayDirectProbeTimeoutMs } from './relay-no-proxy'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createChromiumSessionFetch } from './chromium-session-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
@@ -887,7 +890,7 @@ function crashReportingEnabled(): boolean {
     // The fallback is the opt-out, not the default: if the preference cannot
     // be read at all, staying silent is the answer the user cannot object to.
     crashReporting: appValue(
-      () => readAppSettings(path.join(app.getPath('userData'), 'settings.json')).crashReporting,
+      () => new AppSettingsStore(path.join(app.getPath('userData'), 'settings.json')).read().crashReporting,
       false,
     ),
     env: process.env,
@@ -901,10 +904,14 @@ function crashReportingEnabled(): boolean {
  * can leave the machine is built and redacted by crash-report.ts; this only
  * supplies the runtime facts and answers "is the switch on".
  */
+const reportBudget = createReportBudget()
+let crashReportRedaction = () => readCrashReportRedaction(inspectProviderConfig)
 const crashReporter = createCrashReporter({
+  budget: reportBudget,
   dsn: crashReportDsn,
   clientName: `xingmang-ai-manager/${appValue(() => app.getVersion(), '0.0.0')}`,
   runtime: {
+    readRedaction: () => crashReportRedaction(),
     release: crashReportRelease(appValue(() => app.getVersion(), '0.0.0')),
     dist: crashReportDist(process.platform, process.arch),
     environment: crashReportEnvironmentName({
@@ -1212,8 +1219,9 @@ if (!hasSingleInstanceLock) {
     })
     // 上次是不是意外退出的：读完就记成「说过了」，这次启动里一直挂在窗口能力上，界面据此说一句。
     let unexpectedExit: UnexpectedExitNotice | null = null
+    let exitTimes: readonly number[] = []
     try {
-      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now())
+      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now(), times => { exitTimes = times })
     } catch (error) {
       runtimeLog.exception('main', 'app.unexpected-exit.read-failed', error)
     }
@@ -1622,6 +1630,17 @@ if (!hasSingleInstanceLock) {
       // 查版本也走 Chromium：主进程自带的 Node fetch 不认公司或安全软件装在这台电脑
       // 上的证书，公司电脑装工具会卡在第一步（system-certificate-trust.ts）。
       registryFetch: downloadFetch,
+      relayReachableDirectly: async (url) => (
+        await probeRelayStatus(networkRoutes.siteDirectFetch, url, AbortSignal.timeout(relayDirectProbeTimeoutMs)) === 'ok'
+      ),
+      // 自动配置脚本卡住时 Chromium 一直不回话，等不到就当没开代理，不拖住打开。
+      relayBehindSystemProxy: async (url) => {
+        const result = await Promise.race([
+          networkRoutes.resolveSystemProxy(url),
+          new Promise<null>((resolve) => { setTimeout(() => resolve(null), relayDirectProbeTimeoutMs).unref() }),
+        ])
+        return parseChromiumProxyResult(result) !== null
+      },
       resolveSubprocessProxyEnvironment: async () => {
         // 临时线路本身就是回环端点，直接交给子进程；没有临时线路时仍然沿用
         // 系统代理那条老路（跨提权边界的过滤在 download-proxy.ts 里）。
@@ -1739,6 +1758,7 @@ if (!hasSingleInstanceLock) {
       readBillingAccountScope: () => readBillingAccountScope(),
     })
     const { diagnosticsService } = diagnostics
+    crashReportRedaction = diagnostics.crashReportRedaction
     const updateFeed = createUpdateFeed({ applicationPackage, routes: networkRoutes, runtimeLog })
     // Builds made with XINGMANG_UNSIGNED_RELEASE=1 carry no publisherName, so
     // electron-updater returns from verifySignature before the strict verifier
@@ -1747,11 +1767,11 @@ if (!hasSingleInstanceLock) {
     // (yoyo 2026-09-25), so the user's click is no longer the compensating step.
     const unsignedChannel = app.isPackaged && applicationPackage.xingmangUnsignedRelease === true
     const lastRunVersion = createLastRunVersionStore({ filePath: path.join(managerDataDirectory, 'last-run-version.json') })
-    const recordedVersion = lastRunVersion.read()
+    const launchVersions = lastRunVersion.readForLaunch(app.getVersion())
     const installedRelease = resolveInstalledRelease({
       currentVersion: app.getVersion(),
-      recordedVersion,
-      hadPriorRun,
+      recordedVersion: launchVersions.recordedVersion,
+      hadPriorRun: hadPriorRun && !launchVersions.rollbackRecordUnreadable,
       notes: readBundledReleaseNotes(app.getAppPath(), app.getVersion()),
     })
     if (installedRelease.justUpdated) {
@@ -1761,14 +1781,12 @@ if (!hasSingleInstanceLock) {
         bundledNotes: installedRelease.notes?.length ?? 0,
       })
     }
-    // 写失败最多下次启动再提示一次，不值得挡住启动。
-    if (recordedVersion !== app.getVersion()) {
-      void lastRunVersion.write(app.getVersion()).catch((error: unknown) => {
-        runtimeLog.log('warn', 'updater', 'version.record-failed', '上次运行版本没有记下来', {
-          error: error instanceof Error ? error.message : String(error),
-        })
+    // 历史版可能已写下当前版本，却没清理退回记录。是否需要写盘由两份记录一起决定。
+    void launchVersions.persist().catch((error: unknown) => {
+      runtimeLog.log('warn', 'updater', 'version.record-failed', '运行版本记录没有保存完整', {
+        error: error instanceof Error ? error.message : String(error),
       })
-    }
+    })
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
@@ -1830,6 +1848,8 @@ if (!hasSingleInstanceLock) {
       systemService,
       chromiumSessionFetch,
       installedRelease,
+      rollbackFromVersion: launchVersions.rollbackFromVersion,
+      rollbackRecordUnreadable: launchVersions.rollbackRecordUnreadable,
       unsignedChannel,
       pendingUpdateAtLaunch,
       releaseGuardStore,
@@ -2468,6 +2488,8 @@ if (!hasSingleInstanceLock) {
     }
     const usageStats = createUsageStatsReporter({
       filePath: path.join(managerDataDirectory, 'usage-stats.json'),
+      budget: reportBudget,
+      crashReportingEnabled,
       readBatch: readUsageBatch,
       collect: async () => {
         const siteId = accounts.getSiteId()
@@ -2500,7 +2522,7 @@ if (!hasSingleInstanceLock) {
       onLocalFailure: (error) => { runtimeLog.exception('usage-stats', 'local.failed', error) },
     })
     noteUsageEvent = (event) => { usageStats.record(event) }
-    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit' })
+    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
     usageStats.start()
     // 客户端版本上报（client-version-report.ts，yoyo 11-20 选的「软件主动报给控制台」）：登录着才报，每天最多一次
     // 站点、这个站的用户编号、版本、系统、芯片，给 console.solov.cc 的用户详情用。跟上面的匿名统计是两路，不受那个开关管。
@@ -3462,6 +3484,8 @@ if (!hasSingleInstanceLock) {
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
     const nativeChatOptions: NativeChatServiceOptions = {
+      latestBalance: () => latestTrayBalance && latestTrayBalanceAt !== null
+        ? { quota: latestTrayBalance.quota, quotaPerUnit: latestTrayBalance.quotaPerUnit, readAt: latestTrayBalanceAt } : null,
       currentLease: () => resolveOrcaAccountLeaseFromSession(
         accounts.getSiteId(),
         accounts.client.getSessionState(),
@@ -4040,7 +4064,7 @@ if (!hasSingleInstanceLock) {
           if (!update) return 'quit'
         }
         const version = update.version
-        const installMethod = updaterService.getState().installMethod
+        const { installMethod, pausedAfterRollback } = updaterService.getState()
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {
@@ -4069,7 +4093,7 @@ if (!hasSingleInstanceLock) {
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
         if (!mainWindow.isVisible()) showMainWindow()
-        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback)
+        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback, pausedAfterRollback)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: closeTitle,
           message: prompt.message,
