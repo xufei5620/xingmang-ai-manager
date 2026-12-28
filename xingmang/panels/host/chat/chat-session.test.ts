@@ -1122,6 +1122,18 @@ describe('chat session in a conversation', () => {
     expect(notes).toEqual(['网络连接失败'])
   })
 
+  it.each(['CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
+    const { session, sendMessage, view } = await openTalk()
+    session.noteBalance(0, '$0.00')
+    sendMessage.mockResolvedValueOnce(uiErr(code, '请检查'))
+    session.say('talk-1', '继续')
+    await settle()
+    session.noteBalance(20, '$20.00')
+    expect(view('talk-1')?.outgoing?.status).toMatchObject({ kind: 'blocked', code })
+    expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
   it('offers to go on after a recharge only in the conversation that ran out of balance', async () => {
     const { session, stored, view } = await openTalk()
     stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))

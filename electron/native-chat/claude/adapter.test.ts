@@ -541,6 +541,43 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     }
   })
 
+  it('preserves the observed quota reason through Claude turn failures without exposing relay text', async () => {
+    const sb = makeSandbox()
+    const fetchImpl = vi.fn<typeof fetch>()
+    let siteId: 'api' | 'xm' = 'api'
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-credential' }),
+      getQuotaContext: () => ({ siteId }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+      fetchImpl,
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe((event) => events.push(event))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    const billing = { type: 'billing_error', message: 'insufficient balance' }
+    for (const [site, status, error, code, actionHint] of [
+      ['api', 403, billing, 'INSUFFICIENT_BALANCE', 'topup'],
+      ['xm', 403, billing, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+      ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完 private-detail' }, 'CHAT_KEY_LIMIT', 'configure-tool'],
+      ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅 private-detail' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
+      ['api', 403, { code: 'API_KEY_EXPIRED', message: 'private-detail' }, 'TOOL_NOT_CONFIGURED', 'retry'],
+    ] as const) {
+      siteId = site
+      fetchImpl.mockResolvedValueOnce(Response.json({ error }, { status }))
+      const requestId = `quota-${code}`
+      await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({
+        type: 'turn-failed', requestId, error: { code, actionHint, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' },
+      }))
+    }
+    expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
+    expect(fetchImpl).toHaveBeenCalledTimes(5)
+  })
+
   it('isolates subagent frames, filters quiet <synthetic>, maps <synthetic> errors safely without leaking secrets, and supports single-turn exclusivity', async () => {
     const sb = makeSandbox()
     const relay = await startFakeAnthropicRelay()
@@ -594,6 +631,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
 
     const errAdapter = createClaudeNativeChatAdapter({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      getQuotaContext: () => ({ siteId: 'api' }),
       allowLoopbackUpstream: true,
       tempRootDir: sb.tempRootDir,
       resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
@@ -603,7 +641,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
         USERPROFILE: sb.homeDir,
         CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
         FAKE_CLAUDE_SCENARIO: 'synthetic-error-leak',
-        FAKE_CLAUDE_LEAK_SECRET: realKey,
+        FAKE_CLAUDE_LEAK_SECRET: `${realKey} API key 额度已用完`,
       },
     })
     const errGuard = createNativeChatGuard(errAdapter, { userHome: sb.homeDir })
@@ -626,6 +664,9 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       expect(errEvents.some((e) => e.type === 'turn-failed')).toBe(true)
     })
     expect(JSON.stringify(errEvents)).not.toContain(realKey)
+    expect(errEvents.find((event) => event.type === 'turn-failed')).toMatchObject({
+      error: { code: 'CHAT_KEY_LIMIT', actionHint: 'configure-tool' },
+    })
     expect(errEvents.some((e) => e.type === 'text-delta')).toBe(false)
   })
 
@@ -2097,6 +2138,7 @@ rl.on('line', async (line) => {
     const fetchImpl = vi.fn<typeof fetch>()
     const adapter = createClaudeNativeChatAdapter({
       resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'sk-ant-fake' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
       allowLoopbackUpstream: true,
       tempRootDir: sb.tempRootDir,
       resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
@@ -2114,18 +2156,20 @@ rl.on('line', async (line) => {
     const sendUserMessage = vi.spyOn(client, 'sendUserMessage')
     const setModel = vi.spyOn(client, 'setModel')
 
-    for (const [reason, code, actionHint] of [
+    for (const [reason, code, actionHint, detail = ''] of [
       ['TIMEOUT', 'NETWORK_ERROR', 'retry'],
       ['PROCESS_EXITED', 'TOOL_EXITED', 'continue'],
       ['STDIN_CLOSED', 'TOOL_EXITED', 'continue'],
       ['INSUFFICIENT_BALANCE', 'INSUFFICIENT_BALANCE', 'topup'],
       [408, 'NETWORK_ERROR', 'retry'],
-      [402, 'INSUFFICIENT_BALANCE', 'topup'],
+      [402, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
+      [429, 'CHAT_KEY_LIMIT', 'configure-tool', 'API key 额度已用完'],
+      [403, 'SUBSCRIPTION_LIMIT', 'choose-other-payment', '订阅额度不足'],
       [404, 'MODEL_UNAVAILABLE', undefined],
     ] as const) {
       const generation = gate.getGeneration()
       if (typeof reason === 'number') {
-        fetchImpl.mockResolvedValueOnce(Response.json({ error: { message: raw } }, { status: reason }))
+        fetchImpl.mockResolvedValueOnce(Response.json({ error: { message: detail + raw } }, { status: reason }))
       } else {
         setModel.mockRejectedValueOnce(new streamClient.ClaudeControlRequestError(raw, reason))
       }
@@ -2136,8 +2180,9 @@ rl.on('line', async (line) => {
       const message = code === 'MODEL_UNAVAILABLE' ? '这个型号现在用不了，请换一个' : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
       expect(failure).toBeInstanceOf(NativeChatAdapterError)
       expect(failure).toMatchObject({ code, message })
+      if (code === 'INSUFFICIENT_BALANCE') expect(failure).toMatchObject({ actionHint })
       const normalized = mapErrorToNativeChatError(failure)
-      expect(normalized).toMatchObject({ code, customerMessage: message, retryable: code === 'NETWORK_ERROR' })
+      expect(normalized).toMatchObject({ code, customerMessage: message, retryable: actionHint === 'retry' })
       expect(normalized.actionHint).toBe(actionHint)
       expect(JSON.stringify([failure, normalized])).not.toContain(raw)
       expect(gate.getGeneration()).toBe(generation + 1)
@@ -2145,6 +2190,6 @@ rl.on('line', async (line) => {
       expect(gateway.getLastObservedFailure()).toBeUndefined()
       expect(sendUserMessage).not.toHaveBeenCalled()
     }
-    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(fetchImpl).toHaveBeenCalledTimes(5)
   })
 })

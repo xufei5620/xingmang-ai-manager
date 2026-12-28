@@ -8,11 +8,7 @@ import {
 } from '../../bounded-response'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { redactSecretShapes } from '../../redaction-patterns'
-import {
-  classifyRelayQuotaFailure,
-  classifySub2apiBillingFailure,
-  extractRelayErrorDetail,
-} from '../../relay-quota-failure'
+import { extractRelayErrorDetail, relayQuotaFailureMessages } from '../../relay-quota-failure'
 import {
   DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
@@ -26,7 +22,14 @@ import {
   type LoopbackTurnGate,
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
-import { nativeChatRequestLimitBytes, type NativeChatErrorCode, type NativeChatTokenUsage } from '../types'
+import {
+  NATIVE_CHAT_CUSTOMER_MESSAGES,
+  classifyChatQuotaError,
+  nativeChatRequestLimitBytes,
+  type NativeChatErrorCode,
+  type NativeChatQuotaContext,
+  type NativeChatTokenUsage,
+} from '../types'
 
 export const CLAUDE_LOOPBACK_DEFAULT_CONNECT_TIMEOUT_MS = DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
 export const CLAUDE_LOOPBACK_DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
@@ -51,6 +54,7 @@ export interface ClaudeObservedFailure {
 
 export interface ClaudeLoopbackGatewayOptions {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
+  getQuotaContext?: () => NativeChatQuotaContext
   probeMode?: boolean
   turnGate?: LoopbackTurnGate
   allowLoopbackUpstream?: boolean
@@ -596,6 +600,7 @@ export function classifyUpstreamError(
   parsedBody: unknown,
   fallbackDetail: string,
   extraSecrets: readonly (string | undefined)[],
+  quotaContext?: NativeChatQuotaContext,
 ): ClaudeObservedFailure {
   const redactedBody = parsedBody !== undefined ? redactUnknownValue(parsedBody, extraSecrets) : undefined
   const extracted =
@@ -605,36 +610,17 @@ export function classifyUpstreamError(
     extraSecrets,
   )
 
-  const sub2apiBilling = classifySub2apiBillingFailure(redactedBody)
-  if (sub2apiBilling === 'balance') {
+  const quotaCode = classifyChatQuotaError(statusCode, redactedBody, detail, quotaContext)
+  if (quotaCode) {
+    const message = quotaCode === 'TOOL_NOT_CONFIGURED'
+      ? relayQuotaFailureMessages.keyInvalid
+      : NATIVE_CHAT_CUSTOMER_MESSAGES[quotaCode]
     return {
-      code: 'INSUFFICIENT_BALANCE',
+      code: quotaCode,
       statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-
-  const quotaKind =
-    classifyRelayQuotaFailure(statusCode, detail) ??
-    (statusCode === 200 ? classifyRelayQuotaFailure(403, detail) : null)
-  if (quotaKind === 'balance' || quotaKind === 'keyLimit') {
-    return {
-      code: 'INSUFFICIENT_BALANCE',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-  if (quotaKind === 'keyInvalid') {
-    return {
-      code: 'TOOL_NOT_CONFIGURED',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
+      message,
+      detail: message,
+      retryable: quotaCode === 'MODEL_TEMPORARILY_UNAVAILABLE',
     }
   }
 
@@ -651,16 +637,6 @@ export function classifyUpstreamError(
   if (statusCode === 401) {
     return {
       code: 'UNAUTHENTICATED',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-
-  if (statusCode === 402) {
-    return {
-      code: 'INSUFFICIENT_BALANCE',
       statusCode,
       message: detail,
       detail,
@@ -904,6 +880,8 @@ export async function startClaudeLoopbackGateway(
         return
       }
 
+      // 一次请求中的 HTTP 和流式错误都按发出请求时的账号判断。
+      const quotaContext = options.getQuotaContext?.()
       let upstreamUrl: URL
       try {
         upstreamUrl = resolveUpstreamUrl(
@@ -1098,6 +1076,7 @@ export async function startClaudeLoopbackGateway(
           parsedErrorJson,
           errorText,
           secrets,
+          quotaContext,
         )
         recordFailureOnce(failure)
 
@@ -1154,6 +1133,7 @@ export async function startClaudeLoopbackGateway(
                 eventPayload,
                 'Upstream stream error',
                 secrets,
+                quotaContext,
               )
               recordFailureOnce(failure)
             }
@@ -1330,6 +1310,7 @@ export async function startClaudeLoopbackGateway(
                 parsedJson,
                 'Upstream error payload',
                 secrets,
+                quotaContext,
               ),
             )
           }

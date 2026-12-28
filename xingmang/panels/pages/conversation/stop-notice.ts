@@ -64,6 +64,14 @@ function describeCause(cause: StopCause): StopNotice {
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
     case 'INSUFFICIENT_BALANCE':
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
+    case 'CHAT_KEY_LIMIT': {
+      const key = /^对话密钥（尾号 [A-Za-z0-9_-]{4}）/.exec(cause.customerMessage ?? '')?.[0] ?? '对话密钥'
+      return { tone: 'warning', icon: 'settings', title: `${key}的额度上限已用完`, detail: '请在「设置 › API Key」中找到这把密钥，点「更多」里的「改额度」调高上限', actions: actions(resume) }
+    }
+    case 'SUBSCRIPTION_LIMIT':
+      return { tone: 'warning', icon: 'wallet', title: '订阅额度已用完', detail: '请查看订阅或调整扣费方式', actions: actions(resume) }
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+      return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':

@@ -179,6 +179,20 @@ describe('claude loopback-gateway', () => {
     expect(relay.records[0].url).toBe('/v1/models')
   })
 
+  it.each([
+    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm' }, 'INSUFFICIENT_BALANCE'],
+    [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, { siteId: 'xm' }, 'SUBSCRIPTION_LIMIT'],
+    [429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, { siteId: 'api' }, 'CHAT_KEY_LIMIT'],
+    [403, { type: 'billing_error', message: 'insufficient balance' }, undefined, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [403, { message: 'insufficient balance' }, { siteId: 'api' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [429, { code: 'insufficient_quota' }, { siteId: 'xm' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [402, {}, { siteId: 'api' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+  ] as const)('classifies HTTP %i quota failure %j for %j as %s', (status, error, context, code) => {
+    const failure = classifyUpstreamError(status, { error }, '', [], context)
+    expect(failure).toMatchObject({ code, statusCode: status, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' })
+  })
+
   it('classifies Sub2API 403 billing_error, non-auth 403 guard blocks, 404 model unavailable, 413/context_length_exceeded, and SSE inline errors accurately', async () => {
     const realKey = 'sk-ant-classify-secret-111'
     expect(
@@ -187,6 +201,7 @@ describe('claude loopback-gateway', () => {
         { error: { type: 'billing_error', message: 'insufficient balance' } },
         '',
         [realKey],
+        { siteId: 'api' },
       ).code,
     ).toBe('INSUFFICIENT_BALANCE')
     expect(
@@ -234,8 +249,10 @@ describe('claude loopback-gateway', () => {
     cleanups.push(() => relay.close())
     const classifyGate = createLoopbackTurnGate()
     classifyGate.openTurn('req-test-classify')
+    let siteId: 'api' | 'xm' = 'api'
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      getQuotaContext: () => ({ siteId }),
       allowLoopbackUpstream: true,
       turnGate: classifyGate,
     })
@@ -302,6 +319,17 @@ describe('claude loopback-gateway', () => {
     expect(sseBillingRes.status).toBe(200)
     await sseBillingRes.text()
     expect(gateway.getLastObservedFailure()?.code).toBe('INSUFFICIENT_BALANCE')
+
+    // The same upstream error forwarded by xm says nothing about this customer's wallet.
+    siteId = 'xm'
+    gateway.resetObservedTurnState()
+    const forwarded = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    await forwarded.text()
+    expect(gateway.getLastObservedFailure()?.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
 
     // HTTP 200 SSE inline error: context_length_exceeded -> CONTEXT_FULL
     gateway.resetObservedTurnState()
@@ -718,6 +746,7 @@ describe('claude loopback-gateway', () => {
     longGate.openTurn('req-test-long-sse')
     const longGw = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-long-stream-key' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 70,
       idleTimeoutMs: 110,
@@ -771,7 +800,7 @@ describe('claude loopback-gateway', () => {
     relay.setHandler((_req, res) => {
       errHits += 1
       res.writeHead(errHits === 1 ? 500 : 403, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: errHits === 1 ? { message: 'boom' } : { code: 'insufficient_user_quota', message: 'Insufficient account balance' } }))
+      res.end(JSON.stringify({ error: errHits === 1 ? { message: 'boom' } : { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' } }))
     })
     const res500 = await fetch(`${longGw.baseUrl}/v1/messages`, {
       method: 'POST',

@@ -7,6 +7,28 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it('offers a top-up only for wallet failures and never replays completed work', () => {
+    const cause = { providerName: 'Codex', hasProgress: false, requestSent: true }
+    expect(buttons('INSUFFICIENT_BALANCE', false)).toEqual(['recharge'])
+    const key = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT' })
+    expect(key.title).toContain('对话密钥')
+    expect(key.detail).toContain('改额度')
+    const named = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: '对话密钥（尾号 X7a9）的额度上限已用完，请调高上限。' })
+    expect(named.title).toContain('尾号 X7a9')
+    const untrusted = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: 'private account details' })
+    expect(JSON.stringify(untrusted)).not.toContain('private')
+    const subscription = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT' })
+    expect(subscription.title).toContain('订阅额度')
+    const model = describeStop({ ...cause, code: 'MODEL_TEMPORARILY_UNAVAILABLE' })
+    expect(model.title).toBe('这个模型暂时用不了，换一个模型试试')
+    expect(model.actions.map(action => action.label)).toEqual(['更换模型', '重试'])
+    expect(model.detail).toContain('重试可能再次扣费')
+    for (const code of ['CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const) {
+      expect(JSON.stringify(describeStop({ ...cause, code }))).not.toMatch(/余额不足|充值|recharge/)
+      expect(buttons(code, true)).not.toContain('retry')
+    }
+  })
+
   it('offers to start over only when nothing was done yet', () => {
     for (const code of ['PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'APP_RESTARTED', 'TOOL_EXITED', 'UNSUPPORTED'] as const) {
       expect(buttons(code, false), code).toEqual(['retry'])

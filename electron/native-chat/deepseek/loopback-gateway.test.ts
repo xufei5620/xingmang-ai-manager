@@ -305,9 +305,9 @@ describe('DeepSeek loopback HTTP gateway', () => {
       readonly expectedCode: string
     }> = [
       { status: 401, body: { error: { message: `无效的令牌 ${secret}`, code: 'invalid_api_key' } }, expectedCode: 'TOOL_NOT_CONFIGURED' },
-      { status: 402, body: { error: { message: 'Payment Required', code: 'insufficient_balance' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
+      { status: 402, body: { error: { message: 'Payment Required', code: 'insufficient_balance' } }, expectedCode: 'MODEL_TEMPORARILY_UNAVAILABLE' },
       { status: 403, body: { error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
-      { status: 403, body: { error: { message: 'token quota is not enough', code: 'pre_consume_token_quota_failed' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
+      { status: 403, body: { error: { message: 'token quota is not enough', code: 'pre_consume_token_quota_failed' } }, expectedCode: 'CHAT_KEY_LIMIT' },
       { status: 413, body: { error: { message: 'context_length_exceeded' } }, expectedCode: 'CONTEXT_FULL' },
       { status: 429, body: { error: { message: 'rate limit exceeded' } }, expectedCode: 'PROVIDER_RESPONSE_FAILED' },
       { status: 503, body: { error: { message: 'upstream unavailable' } }, expectedCode: 'NETWORK_ERROR' },
@@ -342,13 +342,16 @@ describe('DeepSeek loopback HTTP gateway', () => {
       const recorded = gateway.getLastUpstreamError()
       expect(recorded).toBeDefined()
       expect(recorded?.message).not.toContain(secret)
+      const payload = recorded!.errorObject
+      expect(JSON.stringify(payload)).not.toContain(secret)
+      expect(payload).toMatchObject({ error: expect.any(Object) })
       const mapped = mapErrorToNativeChatError({
         statusCode: recorded!.statusCode,
         code: recorded!.code,
         kind: recorded!.kind,
         message: recorded!.message,
-        error: recorded!.errorObject,
-      })
+        error: payload?.error,
+      }, { quotaContext: { siteId: 'xm' } })
       expect(mapped.code).toBe(c.expectedCode)
     }
 

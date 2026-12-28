@@ -54,10 +54,13 @@ export interface DeepSeekLoopbackUpstreamTarget {
 
 export interface DeepSeekLoopbackUpstreamError {
   readonly statusCode: number
+  /** An error inside a successful HTTP response, not an HTTP rejection. */
+  readonly inStream?: true
   readonly code?: string
   readonly kind?: string | null
   readonly message: string
-  readonly errorObject?: unknown
+  /** The full redacted response body, including the error envelope when present. */
+  readonly errorObject?: Readonly<Record<string, unknown>>
 }
 
 export interface DeepSeekLoopbackGatewayOptions {
@@ -388,6 +391,7 @@ export async function startDeepSeekLoopbackGateway(
       const status = typeof errSub?.status === 'number' ? errSub.status : 403
       onError({
         statusCode: status,
+        inStream: true,
         ...(code ? { code } : {}),
         ...(kind ? { kind } : {}),
         message: msg || 'Upstream stream error',

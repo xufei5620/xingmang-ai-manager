@@ -1,9 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { CHAT_ATTACHMENT_LIMITS } from '../../ai-chat-attachments'
-import {
-  classifyRelayQuotaFailure,
-  classifySub2apiBillingFailure,
-} from '../../relay-quota-failure'
 import type { ResolveCliCommandOptions } from '../../tool-installation'
 import type { WindowsCliExecutionMode } from '../../windows-elevation'
 import {
@@ -29,6 +25,7 @@ import {
   NATIVE_CHAT_GUARD_MESSAGES,
   NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
+  classifyChatQuotaError,
   mapErrorToNativeChatError,
   normalizePermissionBoundaryEntry,
   type ChatInteractionMode,
@@ -52,6 +49,7 @@ import {
   type NativeChatPermissionBoundaryEntry,
   type NativeChatProviderAdapter,
   type NativeChatProviderOptions,
+  type NativeChatQuotaContext,
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
@@ -145,6 +143,7 @@ const DEFAULT_STOP_GRACEFUL_TIMEOUT_MS = 1_500
 
 export interface ClaudeNativeChatAdapterDependencies {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
+  getQuotaContext?: () => NativeChatQuotaContext
   allowLoopbackUpstream?: boolean
   executionMode?: 'same-user' | 'trusted-only'
   windowsExecutionMode?: WindowsCliExecutionMode
@@ -833,17 +832,10 @@ function isQuietSyntheticRepairText(text: string): boolean {
 function classifySyntheticOrResultTextCode(
   text: string,
   payload: unknown,
+  quotaContext?: NativeChatQuotaContext,
 ): NativeChatErrorCode | undefined {
-  if (classifySub2apiBillingFailure(payload) === 'balance') {
-    return 'INSUFFICIENT_BALANCE'
-  }
-  const quotaKind = classifyRelayQuotaFailure(403, text)
-  if (quotaKind === 'balance' || quotaKind === 'keyLimit') {
-    return 'INSUFFICIENT_BALANCE'
-  }
-  if (quotaKind === 'keyInvalid') {
-    return 'TOOL_NOT_CONFIGURED'
-  }
+  const quotaCode = classifyChatQuotaError(undefined, payload, text, quotaContext)
+  if (quotaCode) return quotaCode
   if (/context_length_exceeded|context length|context window|maximum context|too many tokens|prompt is too long/i.test(text)) {
     return 'CONTEXT_FULL'
   }
@@ -1274,11 +1266,12 @@ export function createClaudeNativeChatAdapter(
                   : NATIVE_CHAT_CUSTOMER_MESSAGES[explicitCode],
               { ...(statusCode !== undefined ? { statusCode } : {}) },
             ),
-            { redact },
+            { redact, quotaContext: deps.getQuotaContext?.() },
           )
         : mapErrorToNativeChatError(rawError, {
             fallbackCode: 'PROVIDER_RESPONSE_FAILED',
             redact,
+            quotaContext: deps.getQuotaContext?.(),
           })
 
     if (preserveCustomerMessage && isPlainRecord(normalized)) {
@@ -1397,6 +1390,7 @@ export function createClaudeNativeChatAdapter(
 
       probeGateway = await startClaudeLoopbackGateway({
         resolveCredentials: wrapCredentialResolver(),
+        getQuotaContext: deps.getQuotaContext,
         probeMode: true,
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
         connectTimeoutMs: deps.gatewayConnectTimeoutMs,
@@ -2188,7 +2182,7 @@ export function createClaudeNativeChatAdapter(
             secrets,
           )
           const classifiedCode =
-            gatewayFailure?.code ?? classifySyntheticOrResultTextCode(safeText, frame)
+            gatewayFailure?.code ?? classifySyntheticOrResultTextCode(safeText, frame, deps.getQuotaContext?.())
           turn.pendingSyntheticError = {
             message: safeText,
             ...(classifiedCode ? { code: classifiedCode } : {}),
@@ -2402,7 +2396,7 @@ export function createClaudeNativeChatAdapter(
           (typeof frame.result === 'string' ? frame.result : '') ||
           (typeof frame.subtype === 'string' ? frame.subtype : 'Claude turn failed')
         const fallbackClassifiedCode =
-          turn.pendingSyntheticError?.code ?? classifySyntheticOrResultTextCode(rawErrText, frame)
+          turn.pendingSyntheticError?.code ?? classifySyntheticOrResultTextCode(rawErrText, frame, deps.getQuotaContext?.())
         settleTurnFailed(
           session,
           turn,
@@ -2788,6 +2782,7 @@ export function createClaudeNativeChatAdapter(
       const observedSecrets = new Set<string>()
       gateway = await startClaudeLoopbackGateway({
         resolveCredentials: wrapCredentialResolver(observedSecrets),
+        getQuotaContext: deps.getQuotaContext,
         probeMode: false,
         turnGate,
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
@@ -2911,6 +2906,7 @@ export function createClaudeNativeChatAdapter(
                       new NativeChatAdapterError(failure.code, failure.detail, {
                         statusCode: failure.statusCode,
                       }),
+                      { quotaContext: deps.getQuotaContext?.() },
                     )
                   : mapErrorToNativeChatError(
                       new NativeChatAdapterError(
@@ -3231,12 +3227,20 @@ export function createClaudeNativeChatAdapter(
           if (controlCode === 'PROCESS_EXITED' || controlCode === 'STDIN_CLOSED') {
             throw new NativeChatAdapterError('TOOL_EXITED', NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_EXITED)
           }
-          if (gatewayCode === 'INSUFFICIENT_BALANCE' || controlCode === 'INSUFFICIENT_BALANCE') {
-            const message = NATIVE_CHAT_CUSTOMER_MESSAGES.INSUFFICIENT_BALANCE
-            throw new NativeChatAdapterError('INSUFFICIENT_BALANCE', message, {
-              customerMessage: message,
-              actionHint: 'topup',
-            })
+          const quotaContext = deps.getQuotaContext?.()
+          const quotaCode = gatewayCode ?? classifyChatQuotaError(
+            undefined,
+            modelErr,
+            [typeof controlCode === 'string' ? controlCode : '', modelErr instanceof Error ? modelErr.message : ''].join(' '),
+            quotaContext,
+          )
+          if (
+            quotaCode === 'INSUFFICIENT_BALANCE' || quotaCode === 'CHAT_KEY_LIMIT' ||
+            quotaCode === 'SUBSCRIPTION_LIMIT' || quotaCode === 'MODEL_TEMPORARILY_UNAVAILABLE' ||
+            quotaCode === 'TOOL_NOT_CONFIGURED'
+          ) {
+            const quota = mapErrorToNativeChatError({ code: quotaCode }, { quotaContext })
+            throw new NativeChatAdapterError(quota.code, quota.customerMessage, quota)
           }
           const message = '这个型号现在用不了，请换一个'
           throw new NativeChatAdapterError('MODEL_UNAVAILABLE', message, {

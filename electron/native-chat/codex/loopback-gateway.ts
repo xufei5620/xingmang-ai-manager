@@ -69,6 +69,8 @@ export interface CodexLoopbackUpstreamTarget {
 
 export interface CodexLoopbackUpstreamError {
   readonly statusCode: number
+  /** An error inside a successful HTTP response, not an HTTP rejection. */
+  readonly inStream?: true
   readonly code?: string
   readonly kind?: string | null
   readonly message: string
@@ -474,6 +476,7 @@ export async function startCodexLoopbackGateway(
       const status = typeof errSub?.status === 'number' ? errSub.status : 502
       onError({
         statusCode: status,
+        inStream: true,
         ...(code ? { code } : {}),
         ...(kind ? { kind } : {}),
         message: msg || 'Upstream stream error',
