@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomBytes as nodeRandomBytes } from 'node:crypto'
+import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto'
 import { lookup as nodeLookup } from 'node:dns/promises'
 import https from 'node:https'
 import { BlockList, isIP, type LookupFunction } from 'node:net'
@@ -152,6 +152,9 @@ export type AiAssetProxyFetch = (input: string, init: RequestInit) => Promise<Re
 /** 暂存收在哪：disk = 软件自己的数据文件夹（重开还在），memory = 只在内存里（退出就没了）。 */
 export type AiImageKeptPlace = 'disk' | 'memory'
 
+/** The existing two-argument handoff forwards this view unchanged, including from project stores. */
+export type UnsavedImageBytes = Buffer & { readonly publishedAssetId?: string }
+
 export interface AiAssetStoreOptions {
   outputRoot: string
   /** Private main-process journal directory for isolated store fixtures. */
@@ -181,7 +184,7 @@ export interface AiAssetStoreOptions {
    * AI_IMAGE_KEPT_UNSAVED_ERROR_CODE；回 'memory' 表示只留在内存里，换成 AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE；
    * 回 null 或它自己出错，照旧是写不进去那个错误。
    */
-  keepUnsaved?: (userId: number, bytes: Buffer) => Promise<AiImageKeptPlace | null>
+  keepUnsaved?: (userId: number, bytes: UnsavedImageBytes) => Promise<AiImageKeptPlace | null>
 }
 
 interface OwnedAssetRecord {
@@ -683,7 +686,7 @@ export class AiAssetStore {
   private readonly downloadRetryDelaysMs: readonly number[]
   private readonly unwritableGuidance: string
   private readonly readDiskSpace: (target: string) => Promise<DiskSpaceReading | null>
-  private readonly keepUnsaved: ((userId: number, bytes: Buffer) => Promise<AiImageKeptPlace | null>) | undefined
+  private readonly keepUnsaved: AiAssetStoreOptions['keepUnsaved']
   private readonly records = new Map<string, OwnedAssetRecord>()
   private readonly locator: OwnedAssetLocator
 
@@ -848,6 +851,28 @@ export class AiAssetStore {
     return this.persist(userId, bytes, null, { preferredAssetId: scopedLocalAssetId(this.outputRoot, userId, bytes) })
   }
 
+  async restorePublishedImage(userId: number, bytes: Buffer, assetId: string, check?: () => void): Promise<AiStoredAsset> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    check?.()
+    try {
+      const original = await this.readOwned(userId, assetId)
+      if (original.bytes.equals(bytes)) return original.asset
+    } catch (error) {
+      // A sharing violation is not evidence that the original is lost. Leave
+      // the stash intact so the next attempt rejoins the same publication.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code && code !== 'ENOENT') throw error
+    }
+    // A missing/invalid receipt gives us no authority over the old names.
+    // The stash's id is a lookup hint, never a write destination. Bind the
+    // independent fallback to this generation as well as the scoped bytes.
+    check?.()
+    const fallback = createHash('sha256').update('xingmang-restored-image-v1\0')
+      .update(assetId).update(scopedLocalAssetId(this.outputRoot, userId, bytes)).digest('base64url')
+    return this.persist(userId, bytes, null, { preferredAssetId: fallback, check })
+  }
+
   async readOwned(userId: number, assetId: string): Promise<AiOwnedAssetRead> {
     const record = await this.resolveOwned(userId, assetId)
     const bytes = await this.readRecordedFile(assetId, record.filePath)
@@ -898,6 +923,9 @@ export class AiAssetStore {
       mediaType: 'image',
       filePattern: /^xingmang-([A-Za-z0-9_-]{43})\.(png|jpg|webp)$/,
       label: FILE_LABEL,
+      resumeLinkedFile: filePath => resumeAssetPublication(
+        { userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes,
+      ),
       onFile: (assetId, filePath) => this.locator.remember(userId, assetId, filePath),
     })
   }
@@ -1071,11 +1099,15 @@ export class AiAssetStore {
     meta?: AiAssetMetadata,
   ): Promise<AiStoredAsset> {
     let cleanupPending = false
+    let publishedAssetId: string | undefined
     try {
-      return await this.persist(userId, bytes, declaredMime, { meta, onCleanupPending: () => { cleanupPending = true } })
+      return await this.persist(userId, bytes, declaredMime, {
+        meta, onPublished: id => { publishedAssetId = id }, onCleanupPending: () => { cleanupPending = true },
+      })
     } catch (error) {
       if ((error as { code?: unknown }).code === AI_ASSET_WRITE_FAILED_ERROR_CODE) {
-        const kept = cleanupPending ? 'disk' : await this.keepUnsaved?.(userId, bytes).catch(() => null)
+        const pending = publishedAssetId ? Object.assign(bytes.subarray(), { publishedAssetId }) : bytes
+        const kept = cleanupPending ? 'disk' : await this.keepUnsaved?.(userId, pending).catch(() => null)
         if (kept === 'disk') Object.assign(error as Error, { code: AI_IMAGE_KEPT_UNSAVED_ERROR_CODE })
         if (kept === 'memory') Object.assign(error as Error, { code: AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE })
       }
@@ -1087,7 +1119,13 @@ export class AiAssetStore {
     userId: number,
     bytes: Buffer,
     declaredMime: string | null,
-    options: { meta?: AiAssetMetadata; preferredAssetId?: string; onCleanupPending?: () => void } = {},
+    options: {
+      meta?: AiAssetMetadata
+      preferredAssetId?: string
+      check?: () => void
+      onPublished?: (id: string) => void
+      onCleanupPending?: () => void
+    } = {},
   ): Promise<AiStoredAsset> {
     const { meta, preferredAssetId, onCleanupPending } = options
     if (bytes.length > this.maximumImageBytes) throw new Error('单张图片超过 64 MB 安全上限')
@@ -1099,6 +1137,7 @@ export class AiAssetStore {
     if (preferredAssetId) {
       const existing = await this.readMatchingContent(userId, assetId, bytes)
       if (existing) return existing
+      options.check?.()
     }
     const accountRoot = path.join(this.outputRoot, `user-${userId}`)
     const directory = path.join(accountRoot, dateDirectoryName(this.now()))
@@ -1113,6 +1152,7 @@ export class AiAssetStore {
       ensureSafeDataDirectory(directory, FILE_LABEL)
       await storeAssetBytes({
         userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
+        onPublished: () => options.onPublished?.(assetId),
         onPublicationRecordUnavailable: this.onPublicationRecordUnavailable, onCleanupPending,
       }, bytes)
     } catch (error) {

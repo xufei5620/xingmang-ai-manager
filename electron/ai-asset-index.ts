@@ -43,12 +43,14 @@ export interface AiAssetIndexOptions {
    * about to hydrate needs no second search. The path never leaves the store.
    */
   onFile?: (assetId: string, filePath: string) => void
+  /** Only the owning store can finish a publication interrupted between link and cleanup. */
+  resumeLinkedFile?: (filePath: string) => Promise<void>
 }
 
 /**
- * Enumerates every stored asset file for one account without reading a single
- * byte of media. Listing used to inspect full file contents to derive width,
- * height and a content hash, which forced a hard 500 item ceiling; searching
+ * Enumerates completed files without reading media. An interrupted publication
+ * still needs the store's checks before it can count. Listing used to inspect
+ * full file contents for dimensions and a hash, forcing a 500 item ceiling. Searching
  * and sorting then ran on that truncated slice and reported it as the total.
  * The index trades those derived fields for a complete, honest result set, and
  * the caller hydrates only the page it is about to display.
@@ -87,9 +89,16 @@ export async function indexOwnedAssetFiles(options: AiAssetIndexOptions): Promis
       const created = await mapWithConcurrency(window, LSTAT_CONCURRENCY, async (candidate) => {
         if (seen.has(candidate.assetId)) return null
         try {
-          return (await fs.promises.lstat(candidate.filePath)).birthtime.toISOString()
+          let stats = await fs.promises.lstat(candidate.filePath)
+          if (options.resumeLinkedFile && stats.nlink !== 1) {
+            if (!stats.isFile() || stats.nlink !== 2) return null
+            await options.resumeLinkedFile(candidate.filePath)
+            stats = await fs.promises.lstat(candidate.filePath)
+            if (!stats.isFile() || stats.nlink !== 1) return null
+          }
+          return stats.birthtime.toISOString()
         } catch {
-          // A file removed between readdir and lstat is simply not in the library.
+          // Missing or unfinished entries must not consume a page slot or hide a usable copy.
           return null
         }
       })

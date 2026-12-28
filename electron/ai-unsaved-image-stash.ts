@@ -3,18 +3,17 @@
 // 以前存不进去就只剩一句「图片已生成但本地保存失败」，已经扣过费的那张图跟着丢了。现在字节先写进
 // 软件自己的数据文件夹（和作品库通常不在同一个文件夹，「文档」被拦、画布项目文件夹被拔掉时这里多半
 // 还写得进）；这里也写不进（同一块盘满了），就先留在内存里。之后三个时候补存：重新登录或重开软件、
-// 软件开着时隔一阵自己再试一次。补存走作品库自己的「本机导入」那条路，同一张图按内容只存一份，
-// 补存到一半退出也不会存出两张。
+// 软件开着时隔一阵自己再试一次。目标文件已写入的先按原编号找回，其余照旧按内容补存。
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { DEFAULT_MAXIMUM_IMAGE_BYTES, inspectAiImage, type AiImageKeptPlace, type AiStoredAsset } from './ai-asset-store'
+import { DEFAULT_MAXIMUM_IMAGE_BYTES, inspectAiImage, type AiImageKeptPlace, type AiStoredAsset, type UnsavedImageBytes } from './ai-asset-store'
 import { readBoundedFile } from './bounded-file'
 import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile, removeSafeDataFileSync, writeAtomicSafeBinaryFile } from './safe-local-data'
 import { classifyStorageFailure } from './startup-failure'
 
 const FILE_LABEL = '暂存的 AI 图片'
-const STASHED_FILE_PATTERN = /^[a-f0-9]{64}\.(png|jpg|webp)$/
+const STASHED_FILE_PATTERN = /^(?:([A-Za-z0-9_-]{43})\.)?[a-f0-9]{64}\.(png|jpg|webp)$/
 const USER_DIRECTORY_PATTERN = /^user-([1-9]\d{0,15})$/
 // 一张图最大 64 MB（AiAssetStore 的上限）。暂存只是兜底，盘上、内存里各自有个总量上限，所有账号合起来算，
 // 超了就不再收：宁可这一张照旧丢掉，也不能把本来就快满的盘或者内存再撑爆。
@@ -31,10 +30,11 @@ export type AiUnsavedImageEvent =
   | { kind: 'restored'; userId: number; place: AiUnsavedImagePlace; assetId: string }
   | { kind: 'restore-failed'; userId: number; place: AiUnsavedImagePlace; error: unknown }
 
-/** 补存去的地方：账号的作品库。两条都按内容定编号，同一张图补存两次也只有一份。 */
+/** 补存去的地方：账号的作品库。原件已落盘的那一笔要先按生成编号核对。 */
 export interface AiUnsavedImageTarget {
   storeLocalFile(userId: number, filePath: string): Promise<AiStoredAsset>
   storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset>
+  restorePublishedImage?(userId: number, bytes: Buffer, assetId: string, check?: () => void): Promise<AiStoredAsset>
 }
 
 type RecoveryDisposition = 'classic' | 'complete' | 'review'
@@ -130,6 +130,14 @@ export function stashedImageFileName(bytes: Buffer): string {
   return `${createHash('sha256').update(bytes).digest('hex')}.${extension}`
 }
 
+function stashName(userId: number, bytes: Buffer, assetId?: string): string {
+  if (assetId === undefined) return stashedImageFileName(bytes)
+  if (!/^[A-Za-z0-9_-]{43}$/.test(assetId)) throw new Error('暂存图片的作品编号无效')
+  const { extension } = inspectAiImage(bytes)
+  const digest = createHash('sha256').update(String(userId) + '\0' + assetId + '\0').update(bytes).digest('hex')
+  return assetId + '.' + digest + '.' + extension
+}
+
 async function listStashedFiles(directory: string, session?: StashSession): Promise<Array<{ name: string; size: number }>> {
   if (session) {
     session.check()
@@ -166,11 +174,12 @@ async function assertClassic(session: StashSession): Promise<void> {
   if (mode !== 'classic') throw new Error('暂存图片已转交找回服务，请稍后核对')
 }
 
-async function readStashedImage(filePath: string, session: StashSession): Promise<Buffer> {
-  session.check()
+async function readStashedImage(filePath: string, userId: number, session?: StashSession): Promise<Buffer> {
+  session?.check()
   const bytes = await readBoundedFile(filePath, DEFAULT_MAXIMUM_IMAGE_BYTES, FILE_LABEL)
-  session.check()
-  if (stashedImageFileName(bytes) !== path.basename(filePath)) throw new Error('暂存图片内容与文件名不符')
+  session?.check()
+  const name = path.basename(filePath)
+  if (stashName(userId, bytes, STASHED_FILE_PATTERN.exec(name)?.[1]) !== name) throw new Error('暂存图片内容与文件名不符')
   return bytes
 }
 
@@ -212,11 +221,11 @@ export class AiUnsavedImageStash {
    * replace the error the person reads. Returns where the bytes ended up, or
    * null when they could not be kept anywhere.
    */
-  keep(userId: number, bytes: Buffer): Promise<AiUnsavedImagePlace | null> {
+  keep(userId: number, bytes: UnsavedImageBytes): Promise<AiUnsavedImagePlace | null> {
     const session = this.capture(userId)
     return this.enqueue(async () => {
       assertUserId(userId)
-      const fileName = stashedImageFileName(bytes)
+      const fileName = stashName(userId, bytes, bytes.publishedAssetId)
       let diskError: unknown
       try {
         await this.keepOnDisk(userId, fileName, bytes, session)
@@ -307,21 +316,26 @@ export class AiUnsavedImageStash {
     return files
   }
 
-  private async keepOnDisk(userId: number, fileName: string, bytes: Buffer, session?: StashSession): Promise<void> {
+  private async keepOnDisk(userId: number, fileName: string, bytes: UnsavedImageBytes, session?: StashSession): Promise<void> {
     session?.check()
     const classic = !session || await session.recovery.inspect(userId) === 'classic'
     session?.check()
-    const root = classic ? this.root : this.newImageRoot
+    // The cross-version inbox only understands the original digest-only names.
+    // New receipts must remain reachable even if takeover occurs before retry.
+    const root = session && (!classic || bytes.publishedAssetId) ? this.newImageRoot : this.root
     const directory = this.userDirectory(userId, root)
     ensureSafeDataDirectory(root, FILE_LABEL)
     ensureSafeDataDirectory(directory, FILE_LABEL)
     const files = await this.measureDirectory(directory, session)
     session?.check()
     if (files.some((file) => file.name === fileName)) {
-      if (session) await readStashedImage(path.join(directory, fileName), session)
+      if (session || bytes.publishedAssetId) await readStashedImage(path.join(directory, fileName), userId, session)
       return
     }
-    if (session && classic) await this.measureDirectory(this.userDirectory(userId, this.newImageRoot), session)
+    if (session && classic) {
+      const other = root === this.root ? this.newImageRoot : this.root
+      await this.measureDirectory(this.userDirectory(userId, other), session)
+    }
     const used = session ? [...this.knownDiskBytes.values()].reduce((sum, size) => sum + size, 0) : await this.diskBytesInUse()
     if (used + bytes.length > this.maximumDiskBytes) throw new Error('暂存的 AI 图片已经太多了')
     if (session && classic) await assertClassic(session)
@@ -357,6 +371,13 @@ export class AiUnsavedImageStash {
     return true
   }
 
+  private restoreBytes(userId: number, key: string, bytes: Buffer, session?: StashSession): Promise<AiStoredAsset> {
+    const assetId = STASHED_FILE_PATTERN.exec(key)?.[1]
+    if (!assetId) return this.target.storeLocalBytes(userId, bytes)
+    if (!this.target.restorePublishedImage) throw new Error('暂存图片需核对原作品，请稍后重试')
+    return this.target.restorePublishedImage(userId, bytes, assetId, session?.check)
+  }
+
   private async flushUser(userId: number, session?: StashSession, classic = true): Promise<{ restored: number; pending: boolean }> {
     assertUserId(userId)
     let restored = 0
@@ -365,7 +386,7 @@ export class AiUnsavedImageStash {
     for (const entry of [...entries]) {
       session?.check()
       try {
-        const asset = await this.target.storeLocalBytes(userId, entry.bytes)
+        const asset = await this.restoreBytes(userId, entry.key, entry.bytes, session)
         session?.check()
         entries.splice(entries.indexOf(entry), 1)
         restored += 1
@@ -402,10 +423,11 @@ export class AiUnsavedImageStash {
           session?.check()
           // The classic store enforces I8 itself. The separate directory also
           // binds the imported bytes to the digest and format in the file name.
-          const bytes = session && !legacy ? await readStashedImage(filePath, session) : undefined
+          const bytes = (session && !legacy) || STASHED_FILE_PATTERN.exec(file.name)?.[1]
+            ? await readStashedImage(filePath, userId, session) : undefined
           session?.check()
           const asset = bytes
-            ? await this.target.storeLocalBytes(userId, bytes)
+            ? await this.restoreBytes(userId, file.name, bytes, session)
             : await this.target.storeLocalFile(userId, filePath)
           if (legacy) await assertClassic(legacy)
           session?.check()
