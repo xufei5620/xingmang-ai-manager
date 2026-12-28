@@ -486,6 +486,30 @@ describe('agents service', () => {
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
   })
 
+  it.each([
+    ['改用当前账号未完成：该文件已被设为只读（错误码 EPERM）。原配置未改动。', /未改动.*取消只读/],
+    ['切回官方账号未完成：该工具的设置文件夹归电脑管理员所有（错误码 EACCES）。已恢复到切换前的配置。', /已恢复.*管理员/],
+    ['切换前的备份未完成，已取消切换，配置未改动：EACCES', /备份.*未改动/],
+    [`改用当前账号未完成：${'很长的原因'.repeat(42)}。自动恢复也未完成（EPERM），请在设置中恢复切换前的备份。`, /自动恢复.*未完成.*备份/],
+    ['切回官方账号未完成：该文件已被设为只读（错误码 EPERM）。自动恢复也未完成（EACCES），请在设置中恢复切换前的备份。', /自动恢复.*未完成.*备份/],
+    ['EPERM', /未能切换/],
+  ] as const)('keeps the known switch outcome without exposing technical details (%#)', async (message, expected) => {
+    const fixture = createFixture({ 'config:switch-account-source': () => { throw new Error(message) } })
+    await fixture.ready()
+    await fixture.service.setSource({ toolId: 'claude', source: 'official' })
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1))
+    expect(fixture.notices()[0]).toMatch(expected)
+    expect(fixture.notices()[0]).not.toMatch(/仍使用原来|错误码|EPERM|EACCES|很长的原因/)
+  })
+
+  it('does not promise the old settings after a failed credential save or hide a recovery failure', () => {
+    const describe = (reason: string) => describeOwnKeyFailure(new Error(reason), 'private-input')
+    expect(describe('配置写入失败，且部分文件无法自动回滚；请从 .bak 备份恢复')).toMatch(/恢复.*未完成.*备份/)
+    expect(describe('配置已写入，但临时文件无法安全清理')).toContain('已写入')
+    expect(describe('该文件已被设为只读（错误码 EPERM）')).toContain('取消只读')
+    expect(describe('private-input EPERM')).not.toMatch(/原来的设置|private-input|EPERM/)
+  })
+
   it('switches the account source through the one path that backs up and rolls back', async () => {
     const fixture = createFixture({
       'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: { running: ['claude'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } }),

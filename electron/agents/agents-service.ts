@@ -6,6 +6,7 @@ import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import { configWriteBlockerIn } from '../config-write-blocker'
 import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
 import { measureDiskShortage } from '../first-run/install-failure'
@@ -20,6 +21,7 @@ import type { RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallFailure, ToolInstallRun } from '../tool-install-board'
+import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import {
   AGENT_TOOL_IDS,
@@ -158,10 +160,39 @@ const ownKeyRefusals: Readonly<Record<RelayQuotaFailure, string>> = {
   keyInvalid: 'API Key 无效、已停用或额度已用完，请核对后重新填写。',
 }
 
+/** 只用本地写入步骤确定的结论。错误原文可能夹着路径、错误码，或长过普通提示的上限。 */
+function configFailureHint(text: string): string | null {
+  const restored = text.endsWith('已恢复到切换前的配置。')
+  if (/自动恢复也(?:没有|未)完成/.test(text)) return `自动恢复未完成，请在${uiPageNames().backups}中恢复切换前的备份。`
+  if (!restored && text.includes('部分文件无法自动回滚')) return '自动恢复未完成，请联系客服从备份恢复配置。'
+  if (!restored && text.includes('配置已写入，但临时文件无法安全清理')) return '配置已写入，但临时文件未能清理，请联系客服。'
+  const unchanged = text.includes('配置未改动')
+  const outcome = restored ? '已恢复到切换前的配置。' : unchanged ? '配置未改动。' : ''
+  switch (configWriteBlockerIn(text)) {
+    case 'readOnly': return `${outcome}配置文件是只读的，请先取消只读属性再试。`
+    case 'adminOwned': return `${outcome}设置文件夹归电脑管理员所有，请联系管理员或客服。`
+  }
+  if (text.startsWith('切换前的备份未完成')) return '切换前的备份未完成，配置未改动。'
+  return null
+}
+
+function describeChangeFailure(error: unknown, fallback: string): string {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  const hint = configFailureHint(text)
+  if (hint) return hint
+  const outcome = text.endsWith('已恢复到切换前的配置。') ? '已恢复到切换前的配置。'
+    : text.endsWith('原配置未改动。') ? '原配置未改动。' : ''
+  return customerSentence(text, fallback + outcome)
+}
+
 /** 服务器的回话可能带着密钥，或者一段打码的；凡是带着的整句不要。 */
 export function describeOwnKeyFailure(error: unknown, apiKey: string): string {
-  const fallback = 'API Key 未能保存，仍使用原来的设置。'
+  const fallback = '未能确认密钥是否已保存，请重新检测。'
   const text = error instanceof Error ? error.message : ''
+  if (!text.startsWith(modelProbeFailurePrefix)) {
+    const hint = configFailureHint(text)
+    if (hint) return hint
+  }
   if (isKeyGroupRejectionMessage(text)) return '该 API Key 所在的分组不可用，请更换后重试。'
   const refusal = relayQuotaFailureInMessage(text)
   if (refusal) return ownKeyRefusals[refusal]
@@ -592,7 +623,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.change-failed', error, { tool: id })
         await refresh(partsFor(id))
-        notify(id, 'problem', customerSentence(error, fallback))
+        notify(id, 'problem', describeChangeFailure(error, fallback))
       } finally {
         changing.delete(key)
         // 没改成时界面上那个选中的也要跳回原来的。
@@ -903,7 +934,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async setSource({ toolId, source }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       if (currentSource(toolId, facts) === source) return accepted
-      return change(toolId, '账号未能切换，仍使用原来的账号。', () => changeSource(toolId, source))
+      return change(toolId, '账号未能切换。', () => changeSource(toolId, source))
     },
     async saveOwnKey({ toolId, ownApiKey }) {
       const provider = configProvider(toolId)

@@ -1,4 +1,5 @@
 import { cliCatalog, type ProviderId } from './catalog'
+import { configWriteBlockerReasons, type ConfigWriteBlocker } from './config-write-blocker'
 import type { ConnectionCheckLayer, ConnectionCheckResult } from './connection-check'
 import { networkFailureMessages } from './network-failure'
 import { describeRunningTools, type RunningToolsReport } from './running-tools'
@@ -40,6 +41,10 @@ export interface AccountSourceSwitchResult {
 }
 
 export interface AccountSourceSwitchDependencies {
+  /** 只读检查这次要写的配置。没有确定的阻碍时仍走完整的备份、写入和恢复流程。 */
+  configWriteBlocker?(provider: ProviderId, target: AccountSourceTarget): ConfigWriteBlocker | null
+  /** 没有明确的写入边界时照旧从备份恢复，包括写入中途才遇上只读的情况。 */
+  writeStarted?(): boolean
   /** 切换前 CLI 是否选的是官方账号（决定回滚时把记号恢复成什么）。 */
   wasOfficial(provider: ProviderId): boolean
   createBackup(provider: ProviderId): { id: string }
@@ -117,7 +122,8 @@ function toolName(provider: ProviderId): string {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : String(error)
+  const reason = error instanceof Error ? error.message : error
+  return typeof reason === 'string' && reason.trim() ? reason : '未提供错误详情'
 }
 
 /** 接在「……没有完成：」后面再补句号的那一段：原话自己带句号时不再叠一个（「后再试。。」）。 */
@@ -150,6 +156,18 @@ export async function switchAccountSource(
   provider: ProviderId,
   target: AccountSourceTarget,
 ): Promise<AccountSourceSwitchResult> {
+  // 只有写入前能确定未改动。写入中同样的「只读」可能来自第二个文件，仍要恢复整份备份和凭据。
+  const action = target === 'account' ? '改用当前账号' : '切回官方账号'
+  let blocker: ConfigWriteBlocker | null
+  try {
+    blocker = deps.configWriteBlocker?.(provider, target) ?? null
+  } catch (error) {
+    throw new Error(`${action}未完成：${reasonClause(error)}。原配置未改动。`, { cause: error })
+  }
+  if (blocker) {
+    const advice = blocker === 'readOnly' ? '请先取消只读属性后重试。' : '请联系管理员恢复写入权限后重试。'
+    throw new Error(`${action}未完成：${configWriteBlockerReasons[blocker]}。原配置未改动。${advice}`)
+  }
   const wasOfficial = deps.wasOfficial(provider)
   let backupId: string
   try {
@@ -171,7 +189,7 @@ export async function switchAccountSource(
   }
 
   function failure(prefix: string, rollbackFailure: string | null): Error {
-    return new Error(rollbackFailure
+    return new Error(rollbackFailure !== null
       ? `${prefix}自动恢复也未完成（${rollbackFailure}），请在${uiPageNames().backups}中恢复切换前的备份。`
       : `${prefix}已恢复到切换前的配置。`)
   }
@@ -192,6 +210,7 @@ export async function switchAccountSource(
     try {
       await deps.writeOfficialConfig(provider)
     } catch (error) {
+      if (deps.writeStarted?.() === false) throw new Error(`切回官方账号未完成：${reasonClause(error)}。原配置未改动。`)
       throw failure(`切回官方账号未完成：${reasonClause(error)}。`, await rollBack())
     }
     const present = deps.officialLoginPresent(provider)
@@ -208,10 +227,11 @@ export async function switchAccountSource(
   try {
     await deps.writeAccountConfig(provider)
   } catch (error) {
-    if (error instanceof AccountSourceServiceUnavailableError) {
+    if (error instanceof AccountSourceServiceUnavailableError && deps.writeStarted?.() !== true) {
       deps.log?.('warn', 'account-source.service-unavailable', `${toolName(provider)} 切到当前账号时服务暂时不可用，配置没有改动`, { provider, backupId })
       throw new Error(`改用当前账号未完成：${error.message}原配置未改动。`)
     }
+    if (deps.writeStarted?.() === false) throw new Error(`改用当前账号未完成：${reasonClause(error)}。原配置未改动。`)
     throw failure(`改用当前账号未完成：${reasonClause(error)}。`, await rollBack())
   }
 
@@ -223,8 +243,11 @@ export async function switchAccountSource(
   }
   const verdict = check ? judgeSwitchCheck(check) : null
   if (check && verdict === 'rollback') {
-    deps.log?.('warn', 'account-source.rolled-back', `${toolName(provider)} 切到当前账号后自检没通过，已回滚`, { provider, layer: check.layer, backupId })
-    throw failure(`当前账号在 ${toolName(provider)} 上未能连通：${check.summary}。${check.nextStep ? `${check.nextStep}。` : ''}`, await rollBack())
+    const rollbackFailure = await rollBack()
+    if (rollbackFailure === null) {
+      deps.log?.('warn', 'account-source.rolled-back', `${toolName(provider)} 切到当前账号后自检没通过，已回滚`, { provider, layer: check.layer, backupId })
+    }
+    throw failure(`当前账号在 ${toolName(provider)} 上未能连通：${check.summary}。${check.nextStep ? `${check.nextStep}。` : ''}`, rollbackFailure)
   }
   const verified = verdict === 'passed'
   const { hint, runningTools } = await runningHint()

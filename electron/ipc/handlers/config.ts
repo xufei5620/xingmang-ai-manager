@@ -1,6 +1,7 @@
 // 主窗口业务通道的处理器：工具配置的读写、切换账号来源、修提醒设置、补模板缺省项、查型号。
 // 换线路定点改写要的账号信息也在这里交给 system-service，撤销时一并收回。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
+import fs from 'node:fs'
 import os from 'node:os'
 import { validateStandingInstructions } from '../../standing-instructions'
 import { apiKeyDigest } from '../../backups'
@@ -11,6 +12,7 @@ import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
 import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
+import { assertSafeConfigPath, providerConfigPaths, resolveConfigWriteBlocker } from '../../config-files-context'
 import { defaultProviderConfigRoots, providerConfigRoot } from '../../codex-home'
 import type { CliModelHints } from '../../cli-model-defaults'
 import type { ToolModelCheck, ToolTemplateFillResult } from '../../ipc-contract'
@@ -230,7 +232,36 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     // 恢复出来的配置照样按来源登记，首页不会因此冒出「配置被改过」。
     const identity = currentBackupAccountId()
     const context = await readBackupAccountContext()
+    let saveStarted = false
     const result = await switchAccountSource({
+      writeStarted: () => saveStarted,
+      configWriteBlocker: (id) => {
+        // 只查主进程给这次启动选定的配置位置，不另猜用户主目录。预检不代替写入时的路径复核。
+        const roots = options.providerRoots
+        if (!roots || options.previewOnboarding) return null
+        const root = providerConfigRoot(id, roots)
+        const targets = providerConfigPaths(id, roots)
+        // 管理员的目录可能连里面的文件名都不让看，先核对目录本身，再检查单个文件。
+        for (const file of targets) assertSafeConfigPath(file, root, 'parent')
+        const blocker = resolveConfigWriteBlocker(targets, root, 'write')
+        if (blocker !== 'adminOwned') {
+          for (const file of targets) assertSafeConfigPath(file, root, 'file')
+          return blocker
+        }
+        // Mac、Linux 上只要能在目录里建文件并替换原件，文件归管理员也能成功。只在确实没权限时提前拦。
+        try {
+          fs.accessSync(root, fs.constants.W_OK | fs.constants.X_OK)
+          for (const file of targets) {
+            assertSafeConfigPath(file, root, 'file')
+            if (fs.existsSync(file)) fs.accessSync(file, fs.constants.R_OK)
+          }
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code
+          if (code === 'EACCES' || code === 'EPERM') return blocker
+          throw error
+        }
+        return null
+      },
       wasOfficial: (id) => (service.readStoredConfig().officialProviders ?? []).includes(id),
       createBackup: (id) => options.backupStore.create(id, 'pre-save', undefined, context),
       restoreBackup: async (id) => {
@@ -263,16 +294,25 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
         const model = accountSourcePreferredModel(current, () => service.relayModelBeforeOfficial?.(id))
         // 用户亲手点的切换：intent 'explicit' 才穿得过「来源未确认不自动改写」那道闸。
         // 切换来源没有确认丢弃读坏的额度记录；签发仍走保留限制、读坏就停止的入口。
+        // 签发、查型号和保存都会报「服务暂时不可用」。进入保存后就不能再保证配置和官方凭据都没动过。
         const outcome = await configureManagedClis(
-          automaticProvisioning, service, [id], model ? { [id]: model } : {}, options.previewOnboarding, options.managedCliKeys, mode, 'explicit',
+          automaticProvisioning, {
+            fetchAvailableModels: (...args) => service.fetchAvailableModels(...args),
+            noteRouteFollowRestart: service.noteRouteFollowRestart?.bind(service),
+            saveConfig: (...args) => {
+              saveStarted = true
+              return service.saveConfig(...args)
+            },
+          }, [id], model ? { [id]: model } : {}, options.previewOnboarding, options.managedCliKeys, mode, 'explicit',
         )
         logManagedCliFailures(outcome)
-        if (outcome.failed.some((item) => item.serviceUnavailable)) throw new AccountSourceServiceUnavailableError()
+        if (!saveStarted && outcome.failed.some((item) => item.serviceUnavailable)) throw new AccountSourceServiceUnavailableError()
         if (outcome.failed.length) throw new Error(outcome.failed.map((item) => item.message).join('；'))
         if (!outcome.configured.includes(id)) throw new Error('工具没有返回配置写入结果')
       },
       writeOfficialConfig: async (id) => {
         const repairGrok = id === 'grok' && service.getConfig(options.previewOnboarding).providers.grok?.configBroken === true
+        saveStarted = true
         await service.switchToOfficialAccount(id, repairGrok ? 'repair' : 'merge')
       },
       setOfficialPreference: async (id, official) => { await service.setOfficialSourcePreference?.(id, official) },
