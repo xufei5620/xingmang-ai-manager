@@ -8,6 +8,16 @@
 .invoice-available b { display: block; font-size: 26px; line-height: 1.3; }
 .invoice-available > span:not(.invoice-mark) { font-size: 14px; color: var(--ink-3); }
 .invoice-available > .xm-button { height: 42px; padding: 0 24px; }
+.invoice-credits { margin: 0 20px; border-top: 1px solid var(--line); font-size: 14px; color: var(--ink-2); }
+.invoice-credits > button, .invoice-credits li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.invoice-credits > button { width: 100%; min-height: 44px; border-radius: 8px; }
+.invoice-credits > button span { display: flex; align-items: center; gap: 4px; color: var(--blue); white-space: nowrap; }
+.invoice-credits > button:hover span { text-decoration: underline; }
+.invoice-credits p { padding-top: 6px; color: var(--ink-3); }
+.invoice-credits ul { padding: 6px 0 12px; list-style: none; font-variant-numeric: tabular-nums; }
+.invoice-credits li { padding: 8px 0; }
+.invoice-credits li + li { border-top: 1px solid var(--line); }
+.invoice-credits b { color: var(--ink); }
 .invoice-setting { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .invoice-setting + .xm-button { margin-left: 12px; }
 

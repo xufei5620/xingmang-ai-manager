@@ -1,15 +1,16 @@
-import type { InvoiceOverview, InvoiceRequest, InvoiceType } from '../../../../core/invoice-contract'
+import { useState } from 'react'
+import type { InvoiceOrder, InvoiceOverview, InvoiceRequest, InvoiceType } from '../../../../core/invoice-contract'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
 import { BillingTabs } from '../orders/OrdersPage'
-import { describeRecentDay, toLocalDay, type Day } from '../records/calendar'
+import { describeRecentDay, toLocalDay, toLocalTime, type Day } from '../records/calendar'
 import { formatFen } from '../records/money'
 import { CopyableText, EmptyRecords, Facts, RecordRow, RecordTableHead, RecordsFailed, RecordsSkeleton, StateLabel } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsHeading, SettingsRow } from '../records/SettingsRows'
 import { findProfile } from './invoice-draft'
-import { describeAvailableCount, hasIssuedNumber, invoiceStatuses, invoiceTypeLabels, listAvailableOrders, sumOrders } from './invoice-view'
+import { hasIssuedNumber, invoiceStatuses, invoiceTypeLabels, listAvailableOrders, sumOrders, summarizeAvailableOrders } from './invoice-view'
 import { InvoiceTypeChoice } from './InvoiceTypeChoice'
 import '../records/records.css'
 import './invoices.css'
@@ -118,6 +119,31 @@ function InvoiceRow({ request, overview, showsType, today, expanded, busy, onTog
   )
 }
 
+function SupportCredits({ label, adjustments }: { label: string; adjustments: ReadonlyArray<InvoiceOrder> }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <div className="invoice-credits">
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {label}
+        <span>{expanded ? '收起明细' : '查看明细'}<Icon name={expanded ? 'chevron-up' : 'chevron-down'} size={16} /></span>
+      </button>
+      {expanded && (
+        <>
+          <p>客服入账不计入「订单」页的已支付笔数。</p>
+          <ul aria-label="客服入账明细">
+            {adjustments.map(({ orderRef, occurredAt, amountMinor }) => (
+              <li key={orderRef}>
+                <time dateTime={occurredAt}>{toLocalDay(occurredAt)} {toLocalTime(occurredAt, true)}</time>
+                <b>{formatFen(amountMinor)}</b>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  )
+}
+
 export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMore, onExpand, onShowOrders, onCreate, onManageProfiles, onChangeType, onChangeEmail, onLoadMore, onRetry, ...rowActions }: InvoicesPageProps) {
   const trailing = <BillingTabs current="invoices" onChange={onShowOrders} />
   if (data.status === 'loading') return <SettingsPage section="orders" actions={trailing}><RecordsSkeleton rows={8} /></SettingsPage>
@@ -128,17 +154,22 @@ export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMo
   const available = listAvailableOrders(overview.orders)
   const total = sumOrders(available)
   const enough = available.length > 0 && total >= minimumMinor
+  const { label, adjustments } = summarizeAvailableOrders(available, enough)
   const profile = findProfile(profiles, defaults.profileId)
   const offersTypes = capabilities.types.length > 1
   /** 以后服务端只留一种，以前开过的另一种也要认得出来。 */
   const showsType = offersTypes || requests.some(({ type }) => type !== 'ordinary')
   return (
     <SettingsPage section="orders" actions={trailing}>
-      <div className="rec-card invoice-available">
-        <span className="invoice-mark large"><Icon name="receipt" size={23} /></span>
-        <div><small>可开票金额</small><b>{formatFen(total)}</b></div>
-        <span>{enough ? describeAvailableCount(available) : available.length > 0 ? `还差 ${formatFen(minimumMinor - total)} 可开票` : '暂无可开票订单'}</span>
-        <Button variant="primary" disabled={!enough} onClick={onCreate}>开发票</Button>
+      <div className="rec-card">
+        <div className="invoice-available">
+          <span className="invoice-mark large"><Icon name="receipt" size={23} /></span>
+          <div><small>可开票金额</small><b>{formatFen(total)}</b></div>
+          {!enough && <span>{available.length > 0 ? `还差 ${formatFen(minimumMinor - total)} 可开票` : '暂无可开票订单'}</span>}
+          {enough && adjustments.length === 0 && <span>{label}</span>}
+          <Button variant="primary" disabled={!enough} onClick={onCreate}>开发票</Button>
+        </div>
+        {adjustments.length > 0 && <SupportCredits label={label} adjustments={adjustments} />}
       </div>
       <SettingsHeading>开票设置</SettingsHeading>
       <div className="rec-card">

@@ -450,6 +450,57 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
   })
 
+  check('support credits expand on the invoices tab without opening or sending an invoice', async (page) => {
+    await openRecharge(page)
+    await page.evaluate(() => {
+      const { orders } = window.fakeHost.overview
+      const credit = { ...orders[0], kind: 'adjustment', tradeNo: null, topupOrderId: null }
+      orders.push(
+        { ...credit, orderRef: 'credit-a', occurredAt: '2026-12-05T06:07:08Z', amountMinor: 525 },
+        { ...credit, orderRef: 'credit-b', occurredAt: '2026-12-06T09:10:11Z', amountMinor: 650 },
+        { ...credit, orderRef: 'credit-c', state: 'held', amountMinor: 900 },
+      )
+    })
+    const view = settings(page)
+    await view.getByRole('button', { name: '订单发票' }).click()
+    await view.getByRole('radio', { name: '发票' }).or(view.getByRole('tab', { name: '发票' })).first().click()
+    await view.getByText('¥29.75', { exact: true }).waitFor()
+    const toggle = view.getByRole('button', { name: /含客服入账 2 笔/ })
+    const list = view.getByRole('list', { name: '客服入账明细' })
+    assert.equal(await toggle.count(), 1)
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    assert.equal(await list.isVisible(), false)
+    await toggle.click()
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+    await view.getByText('客服入账不计入「订单」页的已支付笔数。').waitFor()
+    assert.deepEqual(await list.locator('time').evaluateAll((items) => items.map((item) => item.dateTime)), ['2026-12-06T09:10:11Z', '2026-12-05T06:07:08Z'])
+    const rows = await list.getByRole('listitem').allTextContents()
+    assert.equal(rows.length, 2)
+    assert.match(rows[0], /¥6\.50/)
+    assert.match(rows[1], /¥5\.25/)
+    assert.equal(await page.getByRole('dialog', { name: '开发票' }).count(), 0)
+    await toggle.press('Enter')
+    assert.equal(await list.isVisible(), false)
+    await page.evaluate(() => {
+      window.fakeHost.overview.minimumMinor = 3000
+      window.fakeHost.overview.orders.find((order) => order.orderRef === 'credit-b').state = 'issued'
+      window.fakeHost.emitInvoices()
+    })
+    await view.getByText('还差 ¥6.75 可开票').waitFor()
+    assert.equal(await view.getByRole('button', { name: '开发票' }).isDisabled(), true)
+    await view.getByRole('button', { name: /含客服入账 1 笔/ }).click()
+    assert.equal(await list.getByRole('listitem').count(), 1)
+    assert.match(await list.innerText(), /¥5\.25/)
+    await page.evaluate(() => {
+      window.fakeHost.overview.orders.find((order) => order.orderRef === 'credit-a').state = 'held'
+      window.fakeHost.emitInvoices()
+    })
+    await view.getByText('还差 ¥12.00 可开票').waitFor()
+    assert.equal(await list.count(), 0)
+    assert.equal(await view.getByRole('button', { name: /客服入账/ }).count(), 0)
+    assert.deepEqual(await called(page, 'submit'), [])
+  })
+
   check('a refunded order cannot be invoiced from the orders or from the invoices', async (page) => {
     await openRecharge(page)
     await page.evaluate(() => { window.fakeHost.orders[0].status = 'refunded' })
