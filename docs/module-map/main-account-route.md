@@ -132,7 +132,7 @@
 
 ## 网络环境检查
 - `stale-proxy-environment.ts` — 找出并清掉「指向本机、代理软件却没开」的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`。这种残留设置下，本软件自己联网正常，从这里打开的工具和 npm 却全连不上。Windows 上读、清当前账号和整台电脑的设置，用固定路径的 PowerShell + `execFile` + `trustedCommandEnvironment`（I1 / I2 / I14）。Mac 上的同一套规则在 `macos-platform.ts`，改这里要一起改
-- `relay-no-proxy.ts` / `codex-relay-dotenv.ts` — 客户自己的 VPN、代理软件开着却不转发星芒时，让工具直接连星芒：前一个给从星芒打开的命令行工具补 `NO_PROXY`（Mac 上接在 `~/.zshrc` 后面，见 `macos-platform.ts`），后一个给 Codex 桌面端写 `~/.codex/.env` 里自己那几行。两边都只在直接连得上时才加，连不上就撤掉。Codex 长连接关着的型号会跟着系统代理走，Claude 桌面端只认系统代理、这里管不到
+- `relay-no-proxy.ts` / `codex-relay-dotenv.ts` — 客户自己的 VPN、代理软件开着却不转发星芒时，让工具直接连星芒：前一个给从星芒打开的命令行工具补 `NO_PROXY`（Mac 上接在 `~/.zshrc` 后面，见 `macos-platform.ts`），后一个给 Codex 桌面端写 `~/.codex/.env` 里自己那几行。两边都只写正在用、刚试过能直接连的那条线路，连不上就撤掉；换线路改写 Codex 配置后（`tool-route-follow-service.ts`）按新线路再试再写。Codex 长连接关着的型号会跟着系统代理走，Claude 桌面端只认系统代理、这里管不到
 - `certificate-trust-probe.ts` — 检查页的「安全证书」一项：用跑工具的那个 Node.js 握手两次，一次只用自带根证书，一次加上 `NODE_USE_SYSTEM_CA=1`，两次一对比就知道是不是公司证书在拦截、星芒替工具开的「信任系统证书」生效没有。`diagnostics-network-checks.ts` 在用
 
 ## 清单里与账号无关的小模块

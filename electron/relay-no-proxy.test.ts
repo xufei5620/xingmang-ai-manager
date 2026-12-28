@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { environmentHasProxy, withRelayNoProxy } from './relay-no-proxy'
-import { relayDirectHosts, relaySiteEndpointChoices, relaySites } from './relay-sites'
 
 describe('environmentHasProxy', () => {
   it('sees a proxy in any spelling, and nothing else', () => {
@@ -11,14 +10,6 @@ describe('environmentHasProxy', () => {
 })
 
 describe('withRelayNoProxy', () => {
-  it('lists every host a tool configuration can point at, on both sites and both lines', () => {
-    const entries = withRelayNoProxy({}, 'linux').NO_PROXY?.split(',')
-    for (const site of relaySites) {
-      for (const endpoint of relaySiteEndpointChoices(site.id)) expect(entries).toContain(new URL(endpoint.origin).hostname)
-    }
-    expect(entries).toEqual(relayDirectHosts())
-  })
-
   it('keeps what the customer listed in either spelling and leaves the proxy itself alone', () => {
     const env = { HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'localhost, corp.example', no_proxy: 'corp.example,.lan', PATH: '/usr/bin' }
     expect(withRelayNoProxy(env, 'darwin', ['relay.test'])).toEqual({
@@ -35,7 +26,7 @@ describe('withRelayNoProxy', () => {
   })
 
   it('does not repeat a host that is already there', () => {
-    const once = withRelayNoProxy({}, 'linux')
-    expect(withRelayNoProxy(once, 'linux')).toEqual(once)
+    const once = withRelayNoProxy({}, 'linux', ['relay.test'])
+    expect(withRelayNoProxy(once, 'linux', ['relay.test'])).toEqual(once)
   })
 })

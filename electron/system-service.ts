@@ -1388,6 +1388,7 @@ export function createSystemService(
     inspectRunningTools,
     cancelPendingExternalRouteRecheck,
     mergeToolRouteLocked: (provider, before, assertCurrent) => mergeToolRouteLocked(provider, before, assertCurrent),
+    codexRouteRewritten: () => { void followCodexRelayDotenv().catch(() => undefined) },
   })
   // 官方账号与当前账号来回切、挪开或放回官方 Console Key 那一段在 official-credential-service.ts（#1070 第 3 步）。
   const {
@@ -1536,6 +1537,7 @@ export function createSystemService(
     inspectCodexWorkspacePermissionsForService,
     trustCodexWorkspaceForService,
     setCodexDesktopLocale,
+    followCodexRelayDotenv,
   } = createProviderLaunchService(context, {
     providerEnvironment,
     inspectCodexDesktop,

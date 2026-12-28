@@ -249,22 +249,26 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     }
     return bypass.env
   }
-  /** 电脑里有没有代理会管到星芒：环境里写的，或者系统设置里开的。 */
-  async function relayBehindProxy(env: NodeJS.ProcessEnv): Promise<boolean> {
-    if (environmentHasProxy(env)) return true
-    try { return await serviceOptions.relayBehindSystemProxy?.(relayStatusProbeUrl(activeRelaySite())) ?? false }
-    catch { return false }
-  }
-  /** 从星芒打开的工具能不能直接连星芒（relay-no-proxy.ts）：能才在 NO_PROXY 里写上它的地址。 */
-  async function relayReachableDirectly(provider: ProviderId): Promise<boolean> {
+  /**
+   * 电脑里有代理会管到星芒时，这个工具正在用的那条线路不经代理连不连得上（relay-no-proxy.ts）。返回那条线路的
+   * 主机名 = 连得上；null = 连不上，只能照旧走代理；undefined = 不用管：没有代理，或者工具没在用星芒的线路。
+   * env 给 null = 代理写在哪看不到（Mac 的 ~/.zshrc），直接问。
+   */
+  async function relayHostPastProxy(provider: ProviderId, env: NodeJS.ProcessEnv | null): Promise<string | null | undefined> {
+    const { relayBehindSystemProxy, relayReachableDirectly } = serviceOptions
+    if (!relayReachableDirectly) return undefined
+    const site = relaySiteForProviderBaseUrl(activeRelaySite().id, provider, inspectNativeProviderConfig(provider).actualBaseUrl)
+    if (!site) return undefined
+    const url = relayStatusProbeUrl(site)
     try {
-      const reachable = await serviceOptions.relayReachableDirectly?.(relayStatusProbeUrl(activeRelaySite())) ?? false
+      if (env && !environmentHasProxy(env) && !await relayBehindSystemProxy?.(url).catch(() => false)) return undefined
+      const reachable = await relayReachableDirectly(url)
       runtimeLog?.log('info', 'network', 'relay-no-proxy.checked', reachable
         ? '不经代理连得上星芒，这一次让工具直接连'
         : '不经代理连不上星芒，这一次照旧跟着电脑里的代理', { provider })
-      return reachable
+      return reachable ? new URL(url).hostname : null
     } catch {
-      return false
+      return null
     }
   }
   // 有多少次下载正跑在加速线路上。只用来决定安装源顺序，所以是个计数而不是
@@ -759,8 +763,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     registryMetadataFetch,
     resolveSubprocessProxyEnvironment,
     withoutDeadLoopbackProxies,
-    relayBehindProxy,
-    relayReachableDirectly,
+    relayHostPastProxy,
     acceleratedDownloadCount,
     resolveWindowsMachinePathsForService,
     installing,

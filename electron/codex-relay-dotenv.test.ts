@@ -5,7 +5,7 @@ import * as fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildCodexRelayDotenv, codexDotenvIsOnlyRelayBlock, stripCodexRelayDotenv, syncCodexRelayDotenv } from './codex-relay-dotenv'
 
-const hosts = ['relay.test', 'relay2.test']
+const host = 'relay.test'
 const directories: string[] = []
 
 function codexHome(): string {
@@ -19,47 +19,61 @@ afterEach(() => {
 })
 
 describe('buildCodexRelayDotenv', () => {
-  it('adds the direct hosts after what the computer already had, in both spellings', () => {
-    const content = buildCodexRelayDotenv(null, true, ['corp.example, relay.test', undefined], hosts)
+  it('adds the direct host after what the computer already had, in both spellings', () => {
+    const content = buildCodexRelayDotenv(null, host, ['corp.example, relay.test', undefined])
     // 本机地址要在：这份文件会盖过首页 Codex 对话给的 NO_PROXY，少了它本机转发就被送进代理。
-    const value = 'corp.example,relay.test,relay2.test,127.0.0.1,localhost,::1'
+    const value = 'corp.example,relay.test,127.0.0.1,localhost,::1'
     expect(content).toContain(`\nNO_PROXY='${value}'\nno_proxy='${value}'\n`)
     expect(codexDotenvIsOnlyRelayBlock(content ?? '')).toBe(true)
   })
 
   it('keeps what the customer wrote, writes once, and takes only its own lines out', () => {
     const own = '# mine\r\nMY_KEY="a b"'
-    const once = buildCodexRelayDotenv(own, true, [], hosts)
+    const once = buildCodexRelayDotenv(own, host)
     expect(once?.startsWith(`${own}\n`)).toBe(true)
-    expect(buildCodexRelayDotenv(once, true, [], hosts)).toBe(once)
-    expect(buildCodexRelayDotenv(once, false, [], hosts)).toBe(own)
+    expect(buildCodexRelayDotenv(once, host)).toBe(once)
+    expect(buildCodexRelayDotenv(once, null)).toBe(own)
     expect(codexDotenvIsOnlyRelayBlock(once ?? '')).toBe(false)
   })
 
   it.each(['NO_PROXY=mine.example\n', 'export no_proxy = mine.example\n'])('leaves a NO_PROXY of the customer in charge (%s)', (own) => {
-    expect(buildCodexRelayDotenv(own, true, [], hosts)).toBe(own)
+    expect(buildCodexRelayDotenv(own, host)).toBe(own)
   })
 
   it.each(["a'\nEVIL=1", 'a$HOME', 'a\\b', 'a"b'])('writes nothing when the inherited value could leave its quotes (%j)', (value) => {
-    expect(buildCodexRelayDotenv('A=1\n', true, [value], hosts)).toBe('A=1\n')
+    expect(buildCodexRelayDotenv('A=1\n', host, [value])).toBe('A=1\n')
   })
 
   it('does not swallow customer lines after a block that lost its end', () => {
-    const [start] = (buildCodexRelayDotenv(null, true, [], hosts) ?? '').split('\n')
+    const [start] = (buildCodexRelayDotenv(null, host) ?? '').split('\n')
     expect(stripCodexRelayDotenv(`${start}\nA=1\nB=2\nC=3\nD=4\n`)).toBe('A=1\nB=2\nC=3\nD=4\n')
   })
 
+  it('takes its own lines out from around a line the customer put between them', () => {
+    const lines = (buildCodexRelayDotenv('A=1\n', host) ?? '').split('\n')
+    lines.splice(3, 0, 'BETWEEN=1')
+    expect(buildCodexRelayDotenv(lines.join('\n'), null)).toBe('A=1\nBETWEEN=1\n')
+    expect(buildCodexRelayDotenv(lines.filter((line) => !line.includes('结束')).join('\n'), null)).toBe("A=1\nBETWEEN=1\n"
+      + `${lines[4]}\n`)
+  })
+
+  it('replaces the line it let through when the tool moved to another one', () => {
+    const moved = buildCodexRelayDotenv(buildCodexRelayDotenv('A=1\n', host), 'relay2.test')
+    expect(moved).toBe(buildCodexRelayDotenv('A=1\n', 'relay2.test'))
+    expect(moved).not.toContain('relay.test')
+  })
+
   it('keeps what the customer added after its lines', () => {
-    expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv(null, true, [], hosts)}LATER=1\n`, false)).toBe('LATER=1\n')
-    expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv('A=1', true, [], hosts)}LATER=1`, false)).toBe('A=1\nLATER=1')
+    expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv(null, host)}LATER=1\n`, null)).toBe('LATER=1\n')
+    expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv('A=1', host)}LATER=1`, null)).toBe('A=1\nLATER=1')
   })
 
   it('gives back exactly what was there with random inputs', () => {
     const line = fc.oneof(fc.string(), fc.constantFrom('', '\r', 'A=1', '# 说明'))
     fc.assert(fc.property(fc.option(fc.array(line).map((lines) => lines.join('\n'))), fc.string(), (own, inherited) => {
-      const added = buildCodexRelayDotenv(own, true, [inherited], hosts)
-      expect(buildCodexRelayDotenv(added, true, [inherited], hosts)).toBe(added)
-      expect(buildCodexRelayDotenv(added, false)).toBe(own)
+      const added = buildCodexRelayDotenv(own, host, [inherited])
+      expect(buildCodexRelayDotenv(added, host, [inherited])).toBe(added)
+      expect(buildCodexRelayDotenv(added, null)).toBe(own)
     }))
   })
 })
@@ -68,21 +82,30 @@ describe('syncCodexRelayDotenv', () => {
   it('creates the file, leaves it alone when nothing changed, and removes it again', async () => {
     const home = codexHome()
     const file = path.join(home, '.env')
-    expect(await syncCodexRelayDotenv(home, false, {})).toBe(false)
+    expect(await syncCodexRelayDotenv(home, null, {})).toBe(false)
     expect(fs.existsSync(file)).toBe(false)
-    expect(await syncCodexRelayDotenv(home, true, { No_Proxy: 'corp.example' })).toBe(true)
+    expect(await syncCodexRelayDotenv(home, host, { No_Proxy: 'corp.example' })).toBe(true)
     expect(fs.readFileSync(file, 'utf8')).toContain("NO_PROXY='corp.example,")
-    expect(await syncCodexRelayDotenv(home, true, { No_Proxy: 'corp.example' })).toBe(false)
-    expect(await syncCodexRelayDotenv(home, false, {})).toBe(true)
+    expect(await syncCodexRelayDotenv(home, host, { No_Proxy: 'corp.example' })).toBe(false)
+    expect(await syncCodexRelayDotenv(home, null, {})).toBe(true)
     expect(fs.existsSync(file)).toBe(false)
+  })
+
+  it('only updates lines that are already there when asked to', async () => {
+    const home = codexHome()
+    expect(await syncCodexRelayDotenv(home, host, {}, true)).toBe(false)
+    expect(fs.existsSync(path.join(home, '.env'))).toBe(false)
+    await syncCodexRelayDotenv(home, host, {})
+    expect(await syncCodexRelayDotenv(home, 'relay2.test', {}, true)).toBe(true)
+    expect(fs.readFileSync(path.join(home, '.env'), 'utf8')).toContain("NO_PROXY='relay2.test,")
   })
 
   it('leaves an empty file of the customer in place', async () => {
     const home = codexHome()
     const file = path.join(home, '.env')
     fs.writeFileSync(file, '')
-    await syncCodexRelayDotenv(home, true, {})
-    await syncCodexRelayDotenv(home, false, {})
+    await syncCodexRelayDotenv(home, host, {})
+    await syncCodexRelayDotenv(home, null, {})
     expect(fs.readFileSync(file, 'utf8')).toBe('')
   })
 
@@ -96,8 +119,18 @@ describe('syncCodexRelayDotenv', () => {
     const home = codexHome()
     const file = path.join(home, '.env')
     fs.writeFileSync(file, original)
-    await expect(syncCodexRelayDotenv(home, true, {})).rejects.toThrow('不是 UTF-8')
-    await expect(syncCodexRelayDotenv(home, false, {})).rejects.toThrow('不是 UTF-8')
+    await expect(syncCodexRelayDotenv(home, host, {})).rejects.toThrow('不是 UTF-8')
+    expect(await syncCodexRelayDotenv(home, null, {})).toBe(false)
+    expect(fs.readFileSync(file).equals(original)).toBe(true)
+  })
+
+  it('gives a UTF-8 file with a mark back byte for byte', async () => {
+    const home = codexHome()
+    const file = path.join(home, '.env')
+    const original = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('# 中文\r\nA=1')])
+    fs.writeFileSync(file, original)
+    expect(await syncCodexRelayDotenv(home, host, {})).toBe(true)
+    expect(await syncCodexRelayDotenv(home, null, {})).toBe(true)
     expect(fs.readFileSync(file).equals(original)).toBe(true)
   })
 
@@ -106,7 +139,7 @@ describe('syncCodexRelayDotenv', () => {
     const target = path.join(codexHome(), 'elsewhere')
     fs.writeFileSync(target, 'A=1\n', 'utf8')
     fs.symlinkSync(target, path.join(home, '.env'))
-    await expect(syncCodexRelayDotenv(home, true, {})).rejects.toThrow()
+    await expect(syncCodexRelayDotenv(home, host, {})).rejects.toThrow()
     expect(fs.readFileSync(target, 'utf8')).toBe('A=1\n')
   })
 })
