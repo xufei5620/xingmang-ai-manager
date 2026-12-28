@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-matrix'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
 import * as mail from '../../mail/mail-service'
+import type { CustomerNotification } from '../../desktop-notifications'
+import { attachRendererDelivery, detachRendererDelivery } from '../../platform/renderer-delivery-bridge'
 import { createFakeModel, createMailBench, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -45,13 +47,16 @@ async function createFixture() {
   const sockets: Duplex[] = []
   const model = createFakeModel()
   const log = vi.fn()
-  const notifyCustomer = vi.fn(() => 'requested' as const)
+  const notifyCustomer = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   const openExternal = vi.fn(async () => undefined)
   const runtime = createMailRuntime({
     userDataDirectory,
     runtimeLog: { log, exception: vi.fn() },
     accountSessionReady: Promise.resolve(),
-    captureAccount: () => (lease && !isSwitching ? { lease, isCurrent: () => true } : null),
+    captureAccount: () => {
+      const captured = lease
+      return captured && !isSwitching ? { lease: captured, isCurrent: () => !isSwitching && lease === captured } : null
+    },
     notifyCustomer,
     hostOptions: {
       externalShell: { openExternal, openPath: vi.fn() },
@@ -116,6 +121,27 @@ afterEach(async () => {
 })
 
 describe('mail runtime', () => {
+  it('respects task preferences for reminders and opens mail only for the original account', async () => {
+    const factory = vi.spyOn(mail, 'createMailService')
+    const open = vi.fn()
+    const sendNow = (_key: string, send: () => void) => send()
+    attachRendererDelivery(sendNow, open)
+    const fixture = await createFixture()
+    try {
+      factory.mock.calls[0][0].notifyReminder({ reminderId: 'm1', dueDate: '2027-01-02' })
+      const [notice] = fixture.notifyCustomer.mock.calls[0]
+      expect(notice).toMatchObject({ kind: 'task', title: '邮件提醒', body: '有一封邮件将于 1 月 2 日到期' })
+      notice.onClick?.()
+      await fixture.switchTo(bob)
+      notice.onClick?.()
+      expect(open.mock.calls).toEqual([['mail']])
+    } finally {
+      detachRendererDelivery(sendNow)
+      factory.mockRestore()
+      await fixture.runtime.dispose?.()
+    }
+  })
+
   it('waits a full half minute after a short nap even when the route listener reports online first', async () => {
     const bench = await createMailBench({ now: new Date(2026, 11, 27, 7, 59) })
     const mailbox = bench.servers.qq

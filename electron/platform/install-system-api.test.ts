@@ -49,6 +49,7 @@ function notificationRuntimeFixture() {
 function installFixture(
   notificationRuntime?: ReturnType<typeof notificationRuntimeFixture>['runtime'],
   openExternal?: (url: string) => Promise<void>,
+  classic = true,
 ) {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), 'xingmang-platform-install-'),
@@ -101,13 +102,13 @@ function installFixture(
   const dispose = installPlatformSystemApi({
     app: app as unknown as App,
     nativeTheme: nativeTheme as unknown as NativeTheme,
-    renderer: {
+    renderer: classic ? {
       ipcMain: ipcMain as unknown as IpcMain,
       policy: () => ({
         rendererRoot: root,
         devServerUrl: 'http://127.0.0.1:5174',
       }),
-    },
+    } : undefined,
     platformPreloadPath: path.join(root, 'platform-preload.js'),
     onError,
     ...(notificationRuntime ? { notificationRuntime } : {}),
@@ -231,6 +232,39 @@ describe('additional sandbox preload registration', () => {
 })
 
 describe('host activity notifications', () => {
+  it('opens the matching 1.0 page after restore without calling the classic renderer', async () => {
+    const notifications = notificationRuntimeFixture()
+    const { app, window, contents, dispose } = installFixture(notifications.runtime, undefined, false)
+    Object.assign(window, { isMinimized: () => false, show: vi.fn(), focus: vi.fn() })
+    app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
+    await Promise.resolve()
+    const held: (() => void)[] = []
+    const hold = (_key: string, send: () => void) => { held.push(send) }
+    const open = vi.fn()
+    attachRendererDelivery(hold, open)
+    try {
+      const requests = [
+        { activity: 'balance', eventKey: 'balance:1' },
+        { activity: 'announcement', eventKey: 'notice-42' },
+        { activity: 'announcement', eventKey: 'promo:42' },
+        { activity: 'cliUpdate', eventKey: 'tools:2' },
+        { activity: 'install', eventKey: 'install:1' },
+        { activity: 'spend', eventKey: 'spend:1', detail: { cents: 900, multiple: 5 } },
+      ] as const
+      for (const request of requests) {
+        expect(hostNotifier()(request)).toBe('requested')
+        notifications.created.at(-1)!.click!()
+      }
+      expect(open).not.toHaveBeenCalled()
+      for (const send of held) send()
+      expect(open.mock.calls).toEqual([['recharge'], ['messages'], ['home'], ['agents'], ['agents'], ['usage']])
+      expect(contents.send).not.toHaveBeenCalled()
+    } finally {
+      detachRendererDelivery(hold)
+      dispose()
+    }
+  })
+
   it('shows the main process balance alert with the renderer wording and holds its click-through page until the renderer is ready', async () => {
     const notifications = notificationRuntimeFixture()
     const { app, window, contents, dispose } = installFixture(notifications.runtime)

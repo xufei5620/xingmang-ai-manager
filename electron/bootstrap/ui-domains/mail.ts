@@ -5,6 +5,7 @@ import { buildMailMessages } from '../../mail/mail-notices'
 import { createMailStore } from '../../mail/mail-store'
 import { mailWebUrls } from '../../mail/providers'
 import type { OpenMailSocket } from '../../mail/imap-session'
+import { requestUiPage } from '../../platform/renderer-delivery-bridge'
 import { mailDigestOffMessage } from '../../remote-features'
 import { resolveAllowedExternalUrl } from '../../security'
 import { createExternalShellLauncher } from '../../system-shell'
@@ -71,7 +72,13 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     setTimer: startTimer,
     readFeatureOff,
     openUrl,
-    notifyReminder: ({ reminderId, dueDate }) => { notifyCustomer({ key: `mail:${reminderId}`, title: '邮件提醒', body: describeReminder(dueDate) }) },
+    notifyReminder({ reminderId, dueDate }) {
+      const account = environment.captureAccount()
+      notifyCustomer({
+        key: `mail:${reminderId}`, kind: 'task', title: '邮件提醒', body: describeReminder(dueDate),
+        onClick: () => { if (account) requestUiPage('mail', account.isCurrent) },
+      })
+    },
     // 只记出了什么类型的错：报错原文里可能带着路径、地址或信里的字（I13）。
     onError: (error) => { runtimeLog.log('error', 'main', 'mail.failed', '每日邮件有一步没有完成', { name: error instanceof Error ? error.name : typeof error }) },
     onRunFinished: (counts) => { runtimeLog.log('info', 'main', 'mail.run-finished', '每日邮件整理结束', { ...counts }) },

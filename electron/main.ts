@@ -1975,6 +1975,12 @@ if (!hasSingleInstanceLock) {
     })
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
+      readUpdatesEnabled: () => {
+        if (uiShell.activeUi !== '1.0') return true
+        // 后台的首次检查可能早于主窗口，平台服务还没建好。
+        const { notifications } = new PlatformSettingsStore(platformPreferencesPath).read()
+        return notifications?.install !== false && notifications?.cliUpdate !== false
+      },
       focusMainWindow: () => {
         if (!managedMainWindow || managedMainWindow.isDestroyed()) return
         if (managedMainWindow.isMinimized()) managedMainWindow.restore()
@@ -4210,7 +4216,7 @@ if (!hasSingleInstanceLock) {
     mainRendererRelease = rendererRelease
     rendererReleases.set(mainWindow.webContents, rendererRelease)
     const deliverWhenRendererReady = (key: string, send: () => void) => { rendererRelease.deliver(key, send) }
-    attachRendererDelivery(deliverWhenRendererReady)
+    attachRendererDelivery(deliverWhenRendererReady, uiShell.activeUi === '1.0' ? (page) => uiServices?.requestPage(page) : undefined)
     mainWindow.on('hide', () => { rendererRelease.noteHidden() })
     // 托盘、第二个实例、系统通知、Dock 把窗口叫出来，最后都会走到其中一个。
     mainWindow.on('show', () => { rendererRelease.noteShown() })

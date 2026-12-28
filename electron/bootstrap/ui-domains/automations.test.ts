@@ -4,6 +4,8 @@ import path from 'node:path'
 import { safeStorage } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
+import * as automations from '../../automations/service'
+import { attachRendererDelivery, detachRendererDelivery } from '../../platform/renderer-delivery-bridge'
 import type { CustomerNotification } from '../../desktop-notifications'
 import { createFakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
 import type { HostedChats } from '../../native-chat/internal/types'
@@ -157,6 +159,36 @@ afterEach(async () => {
 })
 
 describe('automations runtime', () => {
+  it('routes a paused task through interruption preferences and ignores its click after account changes', async () => {
+    const factory = vi.spyOn(automations, 'createAutomationService')
+    const held: (() => void)[] = []
+    const hold = (_key: string, send: () => void) => { held.push(send) }
+    const open = vi.fn()
+    let current = true
+    attachRendererDelivery(hold, open)
+    const fixture = await createFixture({ captureAccount: () => ({ lease: alice, isCurrent: () => current }) })
+    try {
+      const { host } = factory.mock.calls[0][0]
+      for (const kind of ['paused', 'failed', 'completed', 'awaiting-answer', 'awaiting-confirmation'] as const) {
+        host.notify({ key: kind, kind, title: '日报', body: '查看任务', conversationId: null })
+      }
+      expect(fixture.notices.map((notice) => notice.kind)).toEqual(['cliTrouble', 'cliTrouble', 'task', 'task', 'task'])
+      fixture.notices[0].onClick?.()
+      fixture.notices[2].onClick?.()
+      expect(held).toHaveLength(2)
+      held[0]()
+      current = false
+      held[1]()
+      fixture.notices[1].onClick?.()
+      expect(held).toHaveLength(2)
+      expect(open.mock.calls).toEqual([['automations']])
+    } finally {
+      detachRendererDelivery(hold)
+      factory.mockRestore()
+      await fixture.runtime.dispose?.()
+    }
+  })
+
   it('runs a trial in the chosen folder without showing its path, and reports it as running', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime
