@@ -10,6 +10,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
 import { useNativeApp } from './native-app'
+import type { TalkStatuses } from './talk-status'
 import { searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
 import type { ToolLists } from './tool-lists'
 
@@ -22,6 +23,7 @@ export interface ToolColumnView {
 export interface ToolFrameProps {
   readonly chat: ChatSession
   readonly lists: ToolLists
+  readonly statuses: TalkStatuses
   readonly provider: ComposerProvider
   readonly providers: ReadonlyArray<ComposerProvider>
   /** 正看着的那条。正在新建时没有。 */
@@ -51,7 +53,7 @@ export interface ToolFrameProps {
 const recentStep = 60
 
 /** 一个 AI 工具的对话：左边是它自己的一栏，在里面怎么切，这一栏都不重来。 */
-export function ToolFrame({ chat, lists, provider, providers, activeId, strandedIds, choosingFolder, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
+export function ToolFrame({ chat, lists, statuses, provider, providers, activeId, strandedIds, choosingFolder, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
   const state = useSyncExternalStore(lists.subscribe, lists.getState, lists.getState)
   const toolId = provider.id
   const list = state[toolId]
@@ -60,9 +62,9 @@ export function ToolFrame({ chat, lists, provider, providers, activeId, stranded
   const [searchText, setSearchText] = useState('')
   const [recent, setRecent] = useState({ toolId, count: recentStep })
   const recentCount = recent.toolId === toolId ? recent.count : recentStep
-  const conversations = useMemo(() => list ? toToolConversations(list, recentCount, strandedIds) : { status: 'loading' as const }, [list, recentCount, strandedIds])
-  const found = useMemo(() => list && searchText.trim() !== '' ? searchConversations(list, searchText) : undefined, [list, searchText])
-  const tools = useMemo(() => toColumnTools(providers, state, toolId), [providers, state, toolId])
+  const conversations = useMemo(() => list ? toToolConversations(list, recentCount, strandedIds, statuses) : { status: 'loading' as const }, [list, recentCount, strandedIds, statuses])
+  const found = useMemo(() => list && searchText.trim() !== '' ? searchConversations(list, searchText, statuses) : undefined, [list, searchText, statuses])
+  const tools = useMemo(() => toColumnTools(providers, state, toolId, statuses), [providers, state, toolId, statuses])
   const openNativeApp = useNativeApp(agents, toolId, showToast)
 
   const idsIn = (id: string) => list?.projects.find(({ projectId }) => projectId === id)?.conversationIds ?? []

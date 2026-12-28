@@ -1,7 +1,7 @@
 import { mostUrgent, type MarkStatus } from '../../ui/marks'
 import { formatClock } from '../conversation/format'
 import { formatUpdatedAt } from '../history/history-list'
-import type { ToolConversation, ToolConversations, ToolProject } from './types'
+import type { ColumnTool, TalkMarks, ToolConversation, ToolConversations, ToolProject } from './types'
 
 const firstCount = 5
 
@@ -10,9 +10,29 @@ export function pickShown({ conversations }: ToolProject, showsAll: boolean, act
   return showsAll ? conversations : conversations.filter(({ id }, index) => index < firstCount || id === activeId)
 }
 
+/** 正看着的那条，新回答就在右边，不用再提醒。 */
+export function readTalkMarks({ id, status, openInNativeApp, unread }: ToolConversation, activeId: string | undefined): TalkMarks {
+  return { status, openInNativeApp, unread: unread && id !== activeId }
+}
+
 /** 文件夹收着时亮出里面最急的一件。 */
-export function readProjectStatus({ status, conversations }: ToolProject): MarkStatus | undefined {
-  return mostUrgent([status, ...conversations.map((conversation) => conversation.status)])
+export function readProjectMarks({ status, conversations }: ToolProject, activeId: string | undefined): TalkMarks {
+  const marks = conversations.map((conversation) => readTalkMarks(conversation, activeId))
+  return {
+    status: mostUrgent([status, ...marks.map((each) => each.status)]),
+    openInNativeApp: marks.some(({ openInNativeApp }) => openInNativeApp),
+    unread: marks.some(({ unread }) => unread),
+  }
+}
+
+/** 换工具的菜单收着时也要知道别的工具在等：先说等客户处理的，再说有新回答的。只是正在做的不用客户过去，不亮。 */
+export function readOtherTools(tools: ReadonlyArray<ColumnTool>, currentId: string): { marks: TalkMarks; label: string } | undefined {
+  const others = tools.filter(({ id }) => id !== currentId)
+  const waiting = others.filter(({ status }) => status === 'waiting')
+  const answered = others.filter(({ unread }) => unread)
+  const describe = (found: ReadonlyArray<ColumnTool>, what: string) => `${found.map(({ name }) => name).join('、')} ${what}`
+  if (waiting.length > 0) return { marks: { status: 'waiting' }, label: describe(waiting, '待确认') }
+  return answered.length > 0 ? { marks: { unread: true }, label: describe(answered, '有新回答') } : undefined
 }
 
 /** 正在做的、等客户处理的，移走以后就没地方看、没地方答了。 */

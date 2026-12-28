@@ -403,6 +403,85 @@ export default function register({ check, open }) {
     assert.equal(await title(page).textContent(), '导出客户名单')
   })
 
+  const marks = (place) => place.getByRole('img').evaluateAll((all) => all.map((each) => each.getAttribute('aria-label')))
+  const markIs = (place, name) => place.getByRole('img', { name, exact: true }).waitFor({ timeout: 5000 })
+  const finish = (page, id) => page.evaluate((conversationId) => window.homeHost.finish(conversationId), id)
+  /** 客户切到别的软件去了，或者回来了。 */
+  const setInFront = (page, inFront) => page.evaluate((value) => {
+    document.hasFocus = () => value
+    window.dispatchEvent(new Event(value ? 'focus' : 'blur'))
+  }, inFront)
+
+  check('an answer nobody saw is marked until the customer opens it', async (page) => {
+    await enter(page)
+    await openTalk(page, '按供应商拆分明细')
+    await titleIs(page, '按供应商拆分明细')
+    await markIs(row(page, '导出客户名单'), '有新回答')
+    assert.deepEqual(await marks(row(page, '按供应商拆分明细')), ['正在 Codex 中打开'])
+    assert.deepEqual(await calls(page, 'read'), [])
+    await row(page, '导出客户名单').click()
+    await titleIs(page, '导出客户名单')
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'read'))
+    await row(page, '按供应商拆分明细').click()
+    await titleIs(page, '按供应商拆分明细')
+    assert.deepEqual(await marks(row(page, '导出客户名单')), [])
+    const read = await calls(page, 'read')
+    assert.deepEqual(read.map(({ conversationId, readSessionId }) => [conversationId, readSessionId]), [['codex-orders-3', 'session-1']])
+  })
+
+  check('an answer that comes while the customer is in another program counts as read only once they are back', async (page) => {
+    await enter(page)
+    await openTalk(page, '核对 12 月进货单价')
+    await titleIs(page, '核对 12 月进货单价')
+    await setInFront(page, false)
+    await finish(page, 'codex-orders-2')
+    await page.getByText('全部做完了').first().waitFor()
+    await page.waitForTimeout(300)
+    assert.deepEqual(await calls(page, 'read'), [])
+    await setInFront(page, true)
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'read'))
+    // 就在眼前做完的，不再说它是新的。
+    await row(page, '合并订单与退货记录').click()
+    await titleIs(page, '合并订单与退货记录')
+    assert.deepEqual(await marks(row(page, '核对 12 月进货单价')), [])
+  })
+
+  check('a folded folder and the name of the tool tell what waits elsewhere', async (page) => {
+    await enter(page)
+    await openTalk(page, '写一封催款邮件')
+    const switcher = column(page).locator('.tool-switcher')
+    await markIs(switcher, 'Codex、Claude Code 待确认')
+    await markIs(folder(page, '进货表整理').locator('.tool-project-row'), '有新回答')
+    const centers = await column(page).evaluate((element) => ['.tool-switcher .xm-waiting-dot', '.tool-project-row .tool-unread'].map((selector) => {
+      const { left, width } = element.querySelector(selector).getBoundingClientRect()
+      return left + width / 2
+    }))
+    assert.ok(Math.abs(centers[0] - centers[1]) <= 1, JSON.stringify(centers))
+    // 展开以后记号在那一条上，不在项目上再写一遍。
+    await folder(page, '进货表整理').locator('.tool-project-name').click()
+    await markIs(row(page, '写一份补货提醒模板'), '有新回答')
+    assert.deepEqual(await marks(folder(page, '进货表整理').locator('.tool-project-row')), [])
+    await finish(page, 'codex-pottery-0')
+    await finish(page, 'claude-pottery-0')
+    await markIs(switcher, 'Codex、Claude Code 有新回答')
+    await switcher.click()
+    await page.getByRole('menuitemradio', { name: 'Codex' }).click()
+    await switcher.click()
+    await markIs(page.getByRole('menuitemradio', { name: 'DeepSeek' }), '有新回答')
+  })
+
+  check('nothing is marked as new or open elsewhere when the main process cannot tell', async (page) => {
+    await enter(page, { query: '&status=refused' })
+    await openTalk(page, '按供应商拆分明细')
+    await titleIs(page, '按供应商拆分明细')
+    await markIs(row(page, '核对 12 月进货单价'), '进行中')
+    await markIs(folder(page, '陶艺课网站').locator('.tool-project-row'), '待确认')
+    for (const name of ['有新回答', '正在 Codex 中打开']) assert.equal(await column(page).getByRole('img', { name }).count(), 0)
+    await row(page, '导出客户名单').click()
+    await titleIs(page, '导出客户名单')
+    assert.deepEqual(await calls(page, 'read'), [])
+  })
+
   check('a folded column stays folded on the next visit, with the way back beside the title', async (page) => {
     await enter(page)
     await openTalk(page, '按供应商拆分明细')

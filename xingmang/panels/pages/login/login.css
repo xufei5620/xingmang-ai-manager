@@ -53,7 +53,7 @@
   align-items: center;
 }
 
-[data-platform='macos'] .login-brand {
+[data-platform='macos']:not([data-full-screen]) .login-brand {
   top: clamp(40px, 5cqb, 48px);
 }
 

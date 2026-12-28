@@ -2,19 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { classNames } from '../../ui/class-names'
 import { MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
-import { StatusMark } from '../../ui/marks'
 import { RemoveConversationDialog } from '../history/RemoveConversationDialog'
 import { RenameInput } from '../history/RenameInput'
 import { RowMenu, useRowMenu } from './RowMenu'
-import { readBusy } from './tool-column-view'
+import { readBusy, readTalkMarks } from './tool-column-view'
+import { TrailingMark } from './TrailingMark'
 import type { ColumnTool, ToolColumnActions, ToolConversation } from './types'
-
-/** 一行只有一个记号：等客户处理、没做完、正在做，都没有时才说在原版里开着、有新回答。 */
-function TrailingMark({ conversation: { status, openInNativeApp, unread }, toolName }: { conversation: ToolConversation; toolName: string }) {
-  if (status) return <StatusMark status={status} />
-  if (openInNativeApp) return <span className="tool-native-mark" role="img" aria-label={`正在 ${toolName} 中打开`}><Icon name="app-window" size={15} /></span>
-  return unread ? <i className="tool-unread" role="img" aria-label="有新回答" /> : null
-}
 
 interface ConversationRowProps {
   conversation: ToolConversation
@@ -61,7 +54,7 @@ export function ConversationRow({ conversation, tool, active, pinned = false, fl
           <button ref={opener} type="button" className="tool-talk-open" aria-current={active ? 'page' : undefined} onClick={() => actions.onOpen(id)}>
             {pinned && <span className="tool-pin" role="img" aria-label="已置顶"><Icon name="pin" size={15} /></span>}
             <span className="tool-label">{title}</span>
-            <TrailingMark conversation={conversation} toolName={tool.name} />
+            <TrailingMark marks={readTalkMarks(conversation, active ? id : undefined)} toolName={tool.name} />
           </button>
         )}
       {!renaming && (

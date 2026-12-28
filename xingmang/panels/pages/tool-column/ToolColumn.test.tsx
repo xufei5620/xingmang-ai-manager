@@ -58,11 +58,22 @@ describe('the column of one AI tool', () => {
   })
 
   it('shows one mark per row, the most urgent first', () => {
-    const list = (extra: Partial<ToolConversation>) => render({ list: { status: 'ready', pinned: [], projects: [{ ...orders, conversations: [{ ...conversation, ...extra }], total: 1 }], recent: [] } })
+    const list = (extra: Partial<ToolConversation>) => render({ activeId: undefined, list: { status: 'ready', pinned: [], projects: [{ ...orders, conversations: [{ ...conversation, ...extra }], total: 1 }], recent: [] } })
     expect(list({ openInNativeApp: true, unread: true })).toContain('正在 Codex 中打开')
     expect(list({ openInNativeApp: true, unread: true })).not.toContain('有新回答')
     expect(list({ status: 'waiting', openInNativeApp: true })).not.toContain('正在 Codex 中打开')
     expect(list({ unread: true })).toContain('有新回答')
+  })
+
+  it('does not call the answer on screen new', () => {
+    const list: ToolColumnProps['list'] = { status: 'ready', pinned: [], projects: [{ ...orders, conversations: [{ ...conversation, unread: true }], total: 1 }], recent: [] }
+    expect(render({ list, activeId: 'one' })).not.toContain('有新回答')
+  })
+
+  it('lights the name of the tool when another one waits for the customer', () => {
+    const claude: ColumnTool = { id: 'claude', name: 'Claude Code', logo: 'claude-code', status: 'waiting' }
+    expect(render({ tools: [codex, claude] })).toMatch(/class="tool-switcher" title="切换 AI 工具" aria-label="Codex" aria-describedby="([^"]+)".*?<span id="\1" class="tool-switcher-others">.*?aria-label="Claude Code 待确认"/)
+    expect(render({ tools: [{ ...codex, status: 'waiting' }, { ...claude, status: 'running' }] })).not.toContain('tool-switcher-others')
   })
 
   it('lists a pinned conversation once when ordered by time', () => {

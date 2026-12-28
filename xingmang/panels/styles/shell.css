@@ -148,8 +148,8 @@
 .over-hero .xm-window-controls button:hover { background: #fff3; }
 .xm-window-controls button.close:hover { background: #cf3f33; color: #fff; }
 
-/* Mac：系统的三个按钮在左上角，标志让到下面一行 */
-[data-platform='macos'] .xm-sidebar { padding-top: var(--bar); }
+/* Mac：系统的三个按钮在左上角，标志让到下面一行。全屏时没有那三个按钮，不用让 */
+[data-platform='macos']:not([data-full-screen]) .xm-sidebar { padding-top: var(--bar); }
 
 .xm-overlay-root { position: absolute; inset: 0; pointer-events: none; z-index: 40; }
 .xm-overlay-root > * { pointer-events: auto; }

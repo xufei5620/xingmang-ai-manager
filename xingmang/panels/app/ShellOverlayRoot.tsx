@@ -15,6 +15,7 @@ export interface ShellOverlayRootProps {
   overHero?: boolean
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   overlayRef?: RefObject<HTMLDivElement | null>
   onKeyDown?(event: KeyboardEvent<HTMLDivElement>): void
   children: ReactNode
@@ -44,7 +45,7 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
       <DialogWindowContext.Provider value={dialogWindow}>
-        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
+        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-full-screen={props.fullScreen || undefined} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
           {props.children}
           <div
             className="xm-overlay-root"

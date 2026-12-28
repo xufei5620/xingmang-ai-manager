@@ -3,6 +3,7 @@ import { describeStatus } from '../../pages/history/history-list'
 import type { ComposerProvider } from '../../pages/home/types'
 import type { ColumnTool, ToolConversation, ToolConversations } from '../../pages/tool-column/types'
 import { mostUrgent, type MarkStatus } from '../../ui/marks'
+import { nothingKnown, type TalkStatuses } from './talk-status'
 import type { ToolList, ToolListsState } from './tool-lists'
 
 const looseProjectName = '未选择文件夹'
@@ -17,10 +18,19 @@ function mapProjects({ projects }: ToolList): ReadonlyMap<string, ChatProjectSum
   return new Map(projects.flatMap((project) => project.conversationIds.map((id) => [id, project] as const)))
 }
 
-/** 客户给项目改过名的，到处都写改过的那个。 */
-function toToolConversation(summary: ChatConversationSummary, project: ChatProjectSummary | undefined): ToolConversation {
+/** 客户给项目改过名的，到处都写改过的那个。原版开没开着、看没看过，主程序说准了才标。 */
+function toToolConversation(summary: ChatConversationSummary, project: ChatProjectSummary | undefined, statuses: TalkStatuses): ToolConversation {
   const { conversationId, title, updatedAt, projectFolder } = summary
-  return { id: conversationId, title, status: readMark(summary), updatedAt, projectName: projectFolder.isDefaultWorkspace ? undefined : project?.displayName ?? projectFolder.displayName }
+  const known = statuses.get(conversationId)
+  return {
+    id: conversationId,
+    title,
+    status: readMark(summary),
+    openInNativeApp: known?.nativeState === 'open',
+    unread: known?.unread === true,
+    updatedAt,
+    projectName: projectFolder.isDefaultWorkspace ? undefined : project?.displayName ?? projectFolder.displayName,
+  }
 }
 
 /** 项目移除了，里面的不再列在这一栏。单独置顶的是客户另外留下的，还在。 */
@@ -33,9 +43,14 @@ function readToolStatus(list: ToolList | undefined): MarkStatus | undefined {
   return mostUrgent((list?.conversations ?? []).map(readMark).filter((status) => status !== 'failed'))
 }
 
+/** 移除了的项目里的不算：点过去那一栏里没有它，记号就一直灭不掉。 */
+function hasUnread(list: ToolList | undefined, statuses: TalkStatuses): boolean {
+  return list?.conversations.some((summary) => statuses.get(summary.conversationId)?.unread === true && isListed(list, summary)) ?? false
+}
+
 /** 换工具的菜单只列现在用得了的；正看着的这个卸载了也留着，不然不知道自己在哪。 */
-export function toColumnTools(providers: ReadonlyArray<ComposerProvider>, lists: ToolListsState, currentId: string): ReadonlyArray<ColumnTool> {
-  return providers.filter(({ id, unavailable }) => !unavailable || id === currentId).map(({ id, name, logo }) => ({ id, name, logo, status: readToolStatus(lists[id]) }))
+export function toColumnTools(providers: ReadonlyArray<ComposerProvider>, lists: ToolListsState, currentId: string, statuses = nothingKnown): ReadonlyArray<ColumnTool> {
+  return providers.filter(({ id, unavailable }) => !unavailable || id === currentId).map(({ id, name, logo }) => ({ id, name, logo, status: readToolStatus(lists[id]), unread: hasUnread(lists[id], statuses) }))
 }
 
 /** 归组没读到的对话也要有地方列。每选一次文件夹编号都不一样，只能按名字放在一起。 */
@@ -55,14 +70,14 @@ function isLeftBehind(stranded: ChatConversationSummary, members: ReadonlyArray<
  * 给的已经是最近用过的在前，项目的先后就是第一次碰到它的先后，置顶的排在最前面。
  * `strandedIds` 是发送时才知道文件夹不在了的那几条。没选过文件夹的那一组不是哪个项目，不写它不存在。
  */
-export function toToolConversations(list: ToolList, recentCount: number, strandedIds: ReadonlySet<string> = new Set()): ToolConversations {
+export function toToolConversations(list: ToolList, recentCount: number, strandedIds: ReadonlySet<string> = new Set(), statuses = nothingKnown): ToolConversations {
   const { status, projects, problem } = list
   if (status === 'loading') return { status }
   if (status === 'failed') return { status, problem }
   const projectOf = mapProjects(list)
   const conversations = list.conversations.filter((summary) => isListed(list, summary))
   const recent = conversations.filter(({ pinned }) => !pinned)
-  const draw = (summary: ChatConversationSummary) => toToolConversation(summary, projectOf.get(summary.conversationId))
+  const draw = (summary: ChatConversationSummary) => toToolConversation(summary, projectOf.get(summary.conversationId), statuses)
   const groupIdOf = (summary: ChatConversationSummary) => projectOf.get(summary.conversationId)?.projectId ?? spareGroupId(projects, summary)
   const groups = new Map<string, { id: string; name: string; loose: boolean; pinned: boolean; conversations: ToolConversation[] }>()
   for (const summary of recent) {
@@ -92,11 +107,11 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
 }
 
 /** 按名称找，也按项目名找：客户常常只记得是哪个文件夹里的。移除了的项目里的也找得到。 */
-export function searchConversations(list: ToolList, text: string): 'searching' | ReadonlyArray<ToolConversation> {
+export function searchConversations(list: ToolList, text: string, statuses = nothingKnown): 'searching' | ReadonlyArray<ToolConversation> {
   if (list.status !== 'ready') return 'searching'
   const projectOf = mapProjects(list)
   const words = text.trim().toLocaleLowerCase()
-  return list.conversations.map((summary) => toToolConversation(summary, projectOf.get(summary.conversationId))).filter(({ title, projectName }) => `${title}\n${projectName ?? ''}`.toLocaleLowerCase().includes(words))
+  return list.conversations.map((summary) => toToolConversation(summary, projectOf.get(summary.conversationId), statuses)).filter(({ title, projectName }) => `${title}\n${projectName ?? ''}`.toLocaleLowerCase().includes(words))
 }
 
 /** 切到一个工具时先开哪一条：这次看过的那条还在就是它，不然是最近用过的。 */
