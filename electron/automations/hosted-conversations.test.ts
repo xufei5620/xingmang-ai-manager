@@ -145,7 +145,7 @@ describe('hosted conversations for scheduled tasks', () => {
     chats.turns[0].text('做到一半')
     chats.loseTool()
     await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
-    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', hasProgress: true, stillOpen: true })
+    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', clientRequestId: number, hasProgress: true, stillOpen: true })
     await send(await open())
     chats.turns[1].fail()
     expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false, stillOpen: true })

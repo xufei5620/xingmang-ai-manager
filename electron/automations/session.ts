@@ -33,9 +33,14 @@ export interface AutomationEnvironment {
   readonly now: () => Date
   readonly setTimer: (callback: () => void, delayMs: number) => () => void
   readonly startDelay?: (taskId: string) => number
-  readonly update?: { readonly currentVersion: string; installing(): boolean }
+  readonly currentVersion?: string
   /** 只收种类和报错，不收任务名、内容和文件夹。 */
   readonly onError: (error: unknown) => void
+}
+
+export interface AutomationQuit {
+  readonly updateFrom?: string
+  readonly chatStopped?: Promise<void>
 }
 
 /** 一个账号的自动任务。换账号就关掉这一份，另开一份。 */
@@ -67,7 +72,7 @@ export interface AutomationSession {
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
   resumed(): void
-  close(reason: 'app-restarted' | 'account-switched'): Promise<void>
+  close(reason: 'app-restarted' | 'account-switched', quit?: AutomationQuit): Promise<void>
 }
 
 type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
@@ -96,6 +101,8 @@ interface Flight {
 const MAX_CONCURRENT_RUNS = 2
 const MAX_ACTIVE_MS = 3_600_000
 const STOP_TIMEOUT_MS = 20_000
+/** 退出清理一共两秒，留出时间把未确认的结果写盘。 */
+const QUIT_STOP_TIMEOUT_MS = 1_000
 const OPEN_TIMEOUT_MS = 60_000
 /** AI 工具冷启动会慢，给得宽一些；到时还没回应按「不知道发没发出去」算。 */
 const SEND_TIMEOUT_MS = 3 * 60_000
@@ -110,6 +117,33 @@ export function normalizeTitle(title: string, content: string): string {
 
 function isShortId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 200
+}
+
+/** 对话和各领域一起停。只等自动任务自己的结果，不让其他对话拖住写盘。 */
+function collectQuitStops() {
+  const results = new Map<string, Extract<AutomationConversationEvent, { type: 'stopped' }>>()
+  let check = (): void => undefined
+  function resultFor(run: StoredRun) {
+    const id = run.requestIds.at(-1)
+    const result = id ? results.get(id) : undefined
+    return result?.conversationId === run.conversationId ? result : undefined
+  }
+  return {
+    receive(event: AutomationConversationEvent) {
+      if (event.type !== 'stopped' || !event.clientRequestId) return
+      results.set(event.clientRequestId, event)
+      check()
+    },
+    finished(runs: readonly StoredRun[]): Promise<void> {
+      return new Promise((resolve) => {
+        check = () => {
+          if (runs.every((run) => run.status === 'queued' || resultFor(run))) resolve()
+        }
+        check()
+      })
+    },
+    confirmed: (run: StoredRun) => resultFor(run)?.stillOpen === false,
+  }
 }
 
 function assertRequestId(clientRequestId: string): void {
@@ -453,10 +487,10 @@ export function createAutomationSession(
   }
 
   /** 停止在队里等着做，对话那边没有回应也不能把后面的全堵住。返回有没有确认停下。 */
-  async function stopConversation(conversationId: string | null): Promise<boolean> {
-    if (!conversationId) return true
+  async function stopConversation(conversationId: string | null, forQuit = false): Promise<boolean> {
+    if (!conversationId) return !forQuit
     try {
-      return await withDeadline(conversations.stop({ lease, conversationId }).then(() => true), STOP_TIMEOUT_MS, false)
+      return await withDeadline(conversations.stop({ lease, conversationId, forQuit }).then(() => true), STOP_TIMEOUT_MS, false)
     } catch (error) {
       environment.onError(error)
       return false
@@ -768,7 +802,7 @@ export function createAutomationSession(
     }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
-    await record({ tasks, runs: runs.map((run) => reopenRun(run, endedAt, environment.update?.currentVersion)) })
+    await record({ tasks, runs: runs.map((run) => reopenRun(run, endedAt, environment.currentVersion)) })
     if (loaded.restored && !restored) {
       restored = true
       announceFile('restored', '任务文件损坏，已恢复上一次保存的内容')
@@ -825,7 +859,10 @@ export function createAutomationSession(
     })
   }
 
+  // 退出时对话服务和自动任务同时停。对话服务已不接新调用，但仍会给当轮送来最后一次通知。
+  let quitStops: ReturnType<typeof collectQuitStops> | undefined
   const unsubscribe = conversations.subscribe((event) => {
+    if (quitStops) return quitStops.receive(event)
     void enqueue(() => applyEvent(event)).catch(environment.onError)
   })
 
@@ -996,9 +1033,9 @@ export function createAutomationSession(
     }),
     wake: () => scheduler.wake(),
     resumed: () => scheduler.resumed(),
-    async close(reason) {
+    async close(reason, quit) {
       if (closed) return
-      const updateFrom = reason === 'app-restarted' && environment.update?.installing() ? environment.update.currentVersion : undefined
+      if (quit?.chatStopped) quitStops = collectQuitStops()
       scheduler.dispose()
       cancelReload()
       for (const flight of flights.values()) {
@@ -1008,18 +1045,31 @@ export function createAutomationSession(
       waiting.length = 0
       await enqueue(async () => {
         closed = true
-        unsubscribe()
         const active = state.runs.filter(isActive)
         const stopped = new Set<string>()
+        try {
+          if (quit?.chatStopped && quitStops) {
+            const done = Promise.race([quit.chatStopped, quitStops.finished(active)])
+            await withDeadline(done, QUIT_STOP_TIMEOUT_MS, undefined).catch(environment.onError)
+          }
+        } finally {
+          unsubscribe()
+        }
         await Promise.all(active.map(async (run) => {
-          if (await stopConversation(run.conversationId)) stopped.add(run.runId)
+          if (run.status === 'queued') {
+            stopped.add(run.runId)
+            return
+          }
+          const confirmed = quitStops ? quitStops.confirmed(run) : await stopConversation(run.conversationId, reason === 'app-restarted')
+          // 收到开始事件时发送的回执可能还没回来，关掉工具不能证明这次交接的结果。
+          if (confirmed && (reason !== 'app-restarted' || flights.get(run.runId)?.outcome === 'accepted')) stopped.add(run.runId)
         }))
         const endedAt = isoNow()
         // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
         if (active.length > 0) {
           await record({
             ...state,
-            runs: state.runs.map((run) => interruptRun(run, reason, endedAt, { confirmed: stopped.has(run.runId), updateFrom })),
+            runs: state.runs.map((run) => interruptRun(run, reason, endedAt, { confirmed: stopped.has(run.runId), updateFrom: quit?.updateFrom })),
           })
         }
         flights.clear()

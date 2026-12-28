@@ -542,6 +542,53 @@ describe('automation service', () => {
     expect((await fixture.overview()).runs).toMatchObject([{ status: 'stopped', failureReason: 'app-restarted', requestCount: 0, resume: 'retry' }])
   })
 
+  it('saves its own stop without waiting for unrelated chats and never accepts a different request', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ clientRequestId, conversationId }] = fixture.conversations.sent
+    let drained = (): void => undefined
+    const chatStopped = new Promise<void>((resolve) => { drained = resolve })
+    const quitting = fixture.service.suspend({ chatStopped, updateFrom: '1.0.0' })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId: 'earlier', stillOpen: false })
+    await fixture.settle()
+    expect(JSON.parse(fixture.files.get('1')!).runs[0].status).toBe('running')
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    await fixture.settle()
+    expect(JSON.parse(fixture.files.get('1')!).runs[0]).toMatchObject({ status: 'stopped', pendingUpdateFrom: '1.0.0' })
+    drained()
+    await quitting
+    expect(fixture.conversations.listenerCount()).toBe(0)
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it.each(['answer', 'confirmation'] as const)('leaves a live %s request unconfirmed when chat does not finish before exit', async (kind) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind, requestId: 'pending', canRemember: false })
+    await fixture.settle()
+    const quitting = fixture.service.suspend({ chatStopped: new Promise<void>(() => undefined), updateFrom: '1.0.0' })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 2_000))
+    await quitting
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'unconfirmed', resume: null, pendingRequestId: null }])
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('does not offer to continue an early turn whose send receipt is still missing', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.send = ({ conversationId, clientRequestId }) => {
+      fixture.conversations.emit(conversationId, { type: 'turn-started', clientRequestId })
+      return new Promise(() => undefined)
+    }
+    await fixture.advanceTo(nine)
+    await fixture.service.suspend({ updateFrom: '1.0.0' })
+    await fixture.service.switchAccount(alice)
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'unconfirmed', resume: null, requestCount: 1 })
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
   it('stops running work when the account changes and ignores what arrives late', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)

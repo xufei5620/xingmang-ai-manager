@@ -43,7 +43,7 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
   }
 }
 
-/** 已经不是这次登录了：对话服务换账号时把它的都停了，没有还在跑的。 */
+/** 换账号时由对话服务接手清理，退出时仍要单独核实工具的结果。 */
 function isGone({ code }: HostedChatError): boolean {
   return code === 'ACCOUNT_SWITCHED' || code === 'UNAUTHENTICATED' || code === 'CONVERSATION_NOT_FOUND'
 }
@@ -62,7 +62,7 @@ function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): Auto
     case 'context-full':
       return { ...end, type: 'failed', reason: 'other' }
     default:
-      return { ...end, type: 'stopped' }
+      return { ...end, type: 'stopped', clientRequestId: event.clientRequestId }
   }
 }
 
@@ -195,9 +195,9 @@ export function createHostedConversations(
       if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
       return { outcome: sent.outcome }
     },
-    async stop({ lease, conversationId }) {
+    async stop({ lease, conversationId, forQuit }) {
       const result = await connect()?.stop({ lease, conversationId })
-      if (result && (result.ok ? result.data.toolClosed : isGone(result.error))) return
+      if (result && (result.ok ? result.data.toolClosed === true : !forQuit && isGone(result.error))) return
       // 没法证明已经停下，任务那边记「结果未确认」。
       throw new Error('没有确认停下')
     },

@@ -1,7 +1,8 @@
 import type { AppCloseBehavior } from './window-preferences'
 
 export type WindowCloseDecision = 'hide' | 'quit' | 'cancel'
-export type QuitConfirmation = 'quit' | 'cancel' | 'install-update'
+export type QuitReason = 'quit' | 'install-update'
+export type QuitConfirmation = QuitReason | 'cancel'
 /** 询问框里勾了「记住我的选择」时带上 remember；选「返回」不记。 */
 export interface WindowCloseChoice {
   decision: WindowCloseDecision
@@ -58,7 +59,8 @@ export interface WindowLifecycleOptions {
    * 缺省 = 旧行为，不推迟。
    */
   needsShutdownCleanup?(): boolean
-  prepareToQuit(): Promise<void>
+  /** 清理在调用安装器之前，只有这次的退出选择能说明是不是为安装而停。 */
+  prepareToQuit(reason: QuitReason): Promise<void>
   /** 只有安装器发起的退出真撤回时，才重新启用退出准备暂停的后台任务。 */
   onUpdateQuitAborted?(): void
   flushWindowState(): Promise<void>
@@ -222,7 +224,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     // background task must never veto that choice or wait on a renderer.
     extendQuitCleanup = new Set()
     await Promise.all([
-      cleanup(options.prepareToQuit, budgetMs, extendQuitCleanup),
+      cleanup(() => options.prepareToQuit(installUpdate && !systemShuttingDown() ? 'install-update' : 'quit'), budgetMs, extendQuitCleanup),
       cleanup(options.flushWindowState, budgetMs, extendQuitCleanup),
     ])
     // 关机预告可能在清理期间才到（#2587）。撤回安装记录也是清理的一部分：写完或
@@ -353,7 +355,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     prepareUpdateQuit() {
       if (quitting) return undefined
       if (disposed) return Promise.reject(new Error('窗口已关闭，无法安装更新'))
-      return Promise.all([cleanup(options.prepareToQuit), cleanup(options.flushWindowState)]).then(() => {
+      return Promise.all([cleanup(() => options.prepareToQuit('install-update')), cleanup(options.flushWindowState)]).then(() => {
         if (disposed) throw new Error('窗口已关闭，无法安装更新')
         quitting = true
         updateQuit = true

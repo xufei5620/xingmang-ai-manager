@@ -81,15 +81,15 @@ export function interruptRun(
       if (run.status === 'running' && stop?.confirmed) return { ...run, ...stopped, hasProgress: true }
       return { ...run, status: 'unconfirmed', hasProgress: true, endedAt }
     case 'awaiting-confirmation':
-      // 安装可能撤回，原工具还在时不能把同一件事再交出去。
-      if (stop?.updateFrom && !stop.confirmed) {
+    case 'awaiting-answer':
+      // 上次重开后一直等客户另发答案的，没有正在等回应的工具。
+      if (run.status === 'awaiting-answer' && run.pendingRequestId === null) return run
+      if (reason === 'app-restarted' && stop?.confirmed === false) {
         return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt }
       }
-      // 批准跟着那一刻的工具进程走，重开以后不能再拿来点。
+      // 回答可以另发一条，批准只能交给当时的工具进程。
+      if (run.status === 'awaiting-answer') return { ...run, pendingRequestId: null }
       return { ...run, ...stopped, hasProgress: true, pendingRequestId: null }
-    case 'awaiting-answer':
-      // 一直等着，不过期。客户之后答的，对话页当一条新消息发出去。
-      return { ...run, pendingRequestId: null }
     default:
       return run
   }
