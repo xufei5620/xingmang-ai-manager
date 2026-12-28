@@ -74,6 +74,39 @@ describe('canvas board store', () => {
     }
   })
 
+  it('keeps pending board requests and unfinished outputs out of copies and older formats', async () => {
+    const { folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const retryOutputId = randomUUID()
+    const document = {
+      ...empty,
+      pendingTurns: [{ turnId: randomUUID() }, { turnId: randomUUID(), retryOutputId }],
+      promptDraft: { text: '两张', remainingOutputIds: [retryOutputId, randomUUID()] },
+    }
+    const saved = await store.save(folder, projectId, canvasRevision(empty), document)
+    expect(saved.version).toBe(3)
+    expect((await store.open(folder, projectId)).project.document).toEqual(document)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    const waiting = { ...empty, pendingTurns: document.pendingTurns }
+    expect((await store.save(folder, projectId, canvasRevision(document), waiting)).version).toBe(3)
+    expect((await store.save(folder, projectId, canvasRevision(waiting), empty)).version).toBe(1)
+  })
+
+  it('bounds registration and retry tracking to unique known identifiers', () => {
+    const turnId = randomUUID()
+    const ticket = { turnId, retryOutputId: randomUUID() }
+    expect(isCanvasBoardDocument({ ...empty, pendingTurns: [ticket] })).toBe(true)
+    for (const pendingTurns of [[], new Array(1), [ticket, ticket], [{ turnId: 'bad' }], [{ turnId, extra: 1 }], [{ turnId, retryOutputId: 'bad' }], Array.from({ length: maximumCanvasNodes + 1 }, () => ({ turnId: randomUUID() }))]) {
+      expect(isCanvasBoardDocument({ ...empty, pendingTurns })).toBe(false)
+    }
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '四张', remainingOutputIds: Array.from({ length: 4 }, () => randomUUID()) })).toBe(true)
+    expect(valid({ text: '两张', turnId, remainingOutputIds: [randomUUID()] })).toBe(false)
+    for (const remainingOutputIds of [[], new Array(1), ['bad'], [turnId, turnId], Array.from({ length: 5 }, () => randomUUID())]) {
+      expect(valid({ text: '两张', remainingOutputIds })).toBe(false)
+    }
+  })
+
   it('refuses to save over a newer copy and leaves that copy alone', async () => {
     const { folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)

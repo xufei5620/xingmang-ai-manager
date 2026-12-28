@@ -89,8 +89,10 @@ export interface CanvasBoardEdge {
 export interface CanvasBoardDocument {
   readonly nodes: readonly CanvasBoardNode[]
   readonly edges: readonly CanvasBoardEdge[]
-  /** 这张画布底部还没用完的描述。登记了生成也先留着，收到这一轮的结果再清。 */
-  readonly promptDraft?: { readonly text: string; readonly turnId?: string }
+  /** 原稿先跟整轮。单张重试后，改记这一批里还没成功的几张，最多四张。 */
+  readonly promptDraft?: { readonly text: string; readonly turnId?: string; readonly remainingOutputIds?: readonly string[] }
+  /** 受理回话还没到。按请求编号查回原单，重试只接替指定的那一格。 */
+  readonly pendingTurns?: readonly { readonly turnId: string; readonly retryOutputId?: string }[]
 }
 
 export interface CanvasProjectSummary {

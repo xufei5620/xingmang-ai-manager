@@ -9,6 +9,7 @@ import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoa
 import type { ToastMessage } from '../../../ui/Toast'
 import { createCanvasController, needsFolder, type CanvasControllerOptions } from './canvas-controller'
 import type { CanvasApi } from './canvas-mapping'
+import { canvasOf, showCanvas } from './kept-canvas'
 
 const sampleOptions: CanvasGenerationOptions = {
   image: [
@@ -109,7 +110,7 @@ function createFakeCanvas() {
     restoreAsset: vi.fn<CanvasDomainService['restoreAsset']>(async () => uiOk(null)),
     getGenerationOptions: vi.fn<CanvasDomainService['getGenerationOptions']>(async () => uiOk(sampleOptions)),
     listTurns: vi.fn<CanvasDomainService['listTurns']>(async ({ place, projectId }) => uiOk(turns.filter((turn) => turn.place === place && turn.projectId === projectId))),
-    generateImages: vi.fn<CanvasDomainService['generateImages']>(async ({ clientRequestId, projectId, prompt, count, ratio, resolution, referenceAssetIds }) => uiOk(
+    generateImages: vi.fn<CanvasApi['generateImages']>(async ({ clientRequestId, projectId, prompt, count, ratio, resolution, referenceAssetIds }) => uiOk(
       register(projectId ? 'board' : 'image', clientRequestId, count, { projectId, prompt, ratio, resolution, referenceAssetIds }),
     )),
     editImage: vi.fn<CanvasDomainService['editImage']>(async ({ clientRequestId, assetId, count }) => uiOk(register('edit', clientRequestId, count, { referenceAssetIds: [assetId] }))),
@@ -1219,6 +1220,30 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.snapshot(projectId).document.promptDraft?.text).toBe(draw.prompt)
   })
 
+  it.each(['failed', 'running', 'unconfirmed'] as const)('waits for the %s sibling after one picture is retried, even across restarts', async (status) => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const [{ turnId }] = fake.turns
+    fake.settle(turnId, { status: 'failed' })
+    fake.settle(turnId, { status }, 1)
+    const [first, second] = nodes()
+    await controller.board.retryNode(first.id)
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'first' })
+    await controller.saveAll()
+    expect(fake.snapshot(projectId).document.promptDraft?.text).toBe(draw.prompt)
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.prompt).toBe(draw.prompt)
+    if (status === 'failed') await next.board.retryNode(second.id)
+    fake.settle(status === 'failed' ? fake.turns[2].turnId : turnId, { status: 'done', assetId: 'second' }, status === 'failed' ? 0 : 1)
+    await next.saveAll()
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('promptDraft')
+    expect(fake.snapshot(projectId).document.nodes.map((node) => node.assetId)).toEqual(['first', 'second'])
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(status === 'failed' ? 3 : 2)
+  })
+
   it('clears the submitted prompt when a completed turn is first seen after reopening', async () => {
     const { fake, controller, projectId, disconnect } = await openWithBoard()
     controller.board.setPrompt(draw.prompt)
@@ -1289,10 +1314,145 @@ describe('canvas controller, paid work on a board', () => {
     controller.board.setPrompt(draw.prompt)
     await controller.board.generate(draw)
     expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    expect(fake.snapshot(projectId).document.promptDraft?.text).toBe(draw.prompt)
     disconnect()
     fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'coffee' })
     const next = await reopenBoard(fake, projectId)
     expect(next.getState().board?.prompt).toBe('')
+    expect(next.getState().board?.history.present.nodes).toEqual([expect.objectContaining({ assetId: 'coffee' })])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  function loseReplyAndFirstLookup(fake: ReturnType<typeof createFakeCanvas>) {
+    const register = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await register(input)
+      fake.service.listTurns.mockRejectedValueOnce(new Error('record busy'))
+      throw new Error('no reply')
+    })
+  }
+
+  it.each(['UNAVAILABLE', 'ACCOUNT_SWITCHED'] as const)('keeps the original ticket when the bridge cannot confirm registration (%s)', async (code) => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    const register = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await register(input)
+      return uiErr(code, '请先核对结果。')
+    })
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    await controller.saveAll()
+    disconnect()
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'paid' })
+    const back = await reopenBoard(fake, projectId)
+    expect(back.getState().board?.history.present.nodes.map((node) => node.assetId)).toEqual(['paid'])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('asks before sending another request for a draft whose original turn is still missing', async () => {
+    const { fake, controller } = await openWithBoard()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    await controller.board.generate(draw)
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    controller.answerUnresolved(true)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.service.generateImages.mock.lastCall![0].startNew).toBe(true)
+  })
+
+  it('looks up the original request before paying for the same draft when the first lookup failed too', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    loseReplyAndFirstLookup(fake)
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    expect(nodes()).toHaveLength(0)
+    const [hidden] = fake.turns
+    fake.turns[0] = { ...hidden, outputs: [{ ...hidden.outputs[0], status: 'done', assetId: 'found' }] }
+    await Promise.all([controller.board.generate(draw), controller.board.generate(draw)])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(nodes().map((node) => node.assetId)).toEqual(['found'])
+    expect(controller.getState().board?.prompt).toBe('')
+  })
+
+  it('only checks the missing retry and does not describe a recovered picture as missing', async () => {
+    const { fake, controller, nodes, texts } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed' })
+    const [{ id }] = nodes()
+    loseReplyAndFirstLookup(fake)
+    await controller.board.retryNode(id)
+    expect(nodes()[0].state).toBe('unconfirmed')
+    const hidden = fake.turns[1]
+    fake.turns[1] = { ...hidden, outputs: [{ ...hidden.outputs[0], status: 'done', assetId: 'retry' }] }
+    const before = texts()
+    await controller.board.checkNode(id)
+    expect(nodes().map((node) => node.assetId)).toEqual(['retry'])
+    expect(texts()).toEqual(before)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.service.checkOutput).not.toHaveBeenCalled()
+  })
+
+  it('recovers a paid retry in the original slot even when neither its reply nor its event arrived', async () => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed' })
+    const [{ id }] = nodes()
+    loseReplyAndFirstLookup(fake)
+    await controller.board.retryNode(id)
+    await controller.saveAll()
+    disconnect()
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'retry' })
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.history.present.nodes).toEqual([expect.objectContaining({ id, assetId: 'retry', state: undefined })])
+    expect(next.getState().board?.prompt).toBe('')
+    await next.board.retryNode(id)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([true, false])('keeps a delayed registration on the same board after leaving and returning (edited: %s)', async (edited) => {
+    const { fake, controller, projectId, disconnect } = await openWithBoard()
+    const scope = {}
+    const hide = showCanvas(scope, controller)
+    let answer = () => undefined as void
+    const register = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      const result = await register(input)
+      await new Promise<void>((resolve) => { answer = resolve })
+      return result
+    })
+    controller.board.setPrompt(draw.prompt)
+    const request = controller.board.generate(draw)
+    await settleWork()
+    hide()
+    disconnect()
+    const back = canvasOf(scope) ?? createCanvasController({ notify: vi.fn() })
+    const leave = showCanvas(scope, back)
+    const stop = back.connect(fake.service)
+    await settleWork()
+    back.board.open(projectId)
+    await settleWork()
+    if (edited) back.board.setPrompt('第二稿')
+    await settleWork()
+    fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'late' })
+    await settleWork()
+    answer()
+    await request
+    await settleWork()
+    expect(back.getState().board?.history.present.nodes).toEqual([expect.objectContaining({ assetId: 'late' })])
+    expect(back.getState().board?.saveProblem).toBeUndefined()
+    expect(back.getState().board?.prompt).toBe(edited ? '第二稿' : '')
+    leave()
+    stop()
+    expect(canvasOf(scope)).toBeUndefined()
+    const reopened = await reopenBoard(fake, projectId)
+    expect(reopened.getState().board?.history.present.nodes.map((node) => node.assetId)).toEqual(['late'])
+    expect(reopened.getState().board?.prompt).toBe(edited ? '第二稿' : '')
     expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 

@@ -164,7 +164,7 @@ function installFakeBridge() {
   }
   /**
    * 点了会花钱的画布，只给用得上的用例：`disk.paid.turns` 是早先那几次的记录，全都没查清，
-   * 没说「重新生成」的一次也不收。`asks` 是说了以后还要再问几遍。
+   * 没说「重新生成」的一次也不收。`asks` 是说了以后还要再问几遍。指定 `board` 的用例单独模拟画布的出图结果。
    */
   const refusePaid = ({ startNew }) => {
     if (startNew && !(disk.paid.asks > 0)) return false
@@ -172,9 +172,18 @@ function installFakeBridge() {
     return true
   }
   const paidWork = (name, placeOf, toOutputs) => record(name, async (input) => {
-    if (refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+    const board = input.projectId && disk.paid.board
+    if (!board && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
     const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
-    return ok({ turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
+    const turn = { turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) }
+    if (!board) return ok(turn)
+    // 主进程已经记下结果。窗口在等回话时关掉，重开只能靠盘上的记录找回这次生成。
+    for (const output of turn.outputs) Object.assign(output, board === 'fail-first' && !input.retryOutputId
+      ? { status: 'failed', charge: 'not-charged' }
+      : { status: 'done', assetId: crypto.randomUUID() })
+    change({ paid: { ...disk.paid, turns: [...disk.paid.turns, turn] } })
+    if (board === 'lose-reply') return new Promise(() => {})
+    return ok(turn)
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
@@ -182,7 +191,7 @@ function installFakeBridge() {
     listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
     listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
-    getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
+    ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
   }
@@ -366,6 +375,45 @@ export default function register({ check, open, visit }) {
     await reopen(page)
     await cards(page).first().click()
     assert.equal(await prompt.inputValue(), '只有描述')
+  })
+
+  check('a board recovers the picture without generating again when the window missed the reply', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'lose-reply' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('一杯咖啡')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).paid.turns.length > 0)
+    assert.equal((await called(page, 'generateImages')).length, 1)
+
+    await reopen(page)
+    await cards(page).first().click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal(await page.locator('[data-node]').count(), 1)
+    assert.equal(await page.locator('[data-node] .canvas-node-state.problem').count(), 0)
+    assert.equal(await page.getByRole('button', { name: '重试' }).count(), 0)
+    assert.equal(await prompt.inputValue(), '')
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  check('retrying one of two failed pictures keeps the board prompt for the other one', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'fail-first' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('两杯咖啡')
+    await page.locator('.canvas-board-prompt .canvas-chip').first().click()
+    await page.getByRole('menu').getByRole('radio', { name: '2 张' }).click()
+    await page.keyboard.press('Escape')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    const retry = page.locator('[data-node]').getByRole('button', { name: '重试' })
+    await retry.nth(1).waitFor()
+    await retry.first().click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal(await retry.count(), 1)
+    assert.equal(await prompt.inputValue(), '两杯咖啡')
+    assert.deepEqual((await called(page, 'generateImages')).map(([{ count }]) => count), [2, 1])
   })
 
   check('leaving the canvas page keeps an unsaved board and offers the way back', async (page) => {

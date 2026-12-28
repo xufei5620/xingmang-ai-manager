@@ -350,17 +350,21 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     set({ submitting: true })
     const current = api
     const result = await ask(() => run(current, { clientRequestId: crypto.randomUUID(), ...(startNew ? { startNew: true as const } : {}) }))
-    set({ submitting: false })
-    if (result.ok) return accept(result.data)
-    if (result.error.code === 'PREVIOUS_UNRESOLVED') {
-      payAgain = () => void pay(run, accept, true)
-      return set({ unresolved: earlier })
+    try {
+      if (result.ok) return accept(result.data)
+      if (result.error.code === 'PREVIOUS_UNRESOLVED') {
+        payAgain = () => void pay(run, accept, true)
+        return set({ unresolved: earlier })
+      }
+      if (result.error.code === 'NO_ANSWER') {
+        notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
+        return await refreshTurns()
+      }
+      refuse(result.error)
+    } finally {
+      // 先把受理结果交回画布再允许释放，切页时不能在这两步之间丢掉这一张。
+      set({ submitting: false })
     }
-    if (result.error.code === 'NO_ANSWER') {
-      notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
-      return refreshTurns()
-    }
-    refuse(result.error)
   }
 
   /** 客户在弹窗里选好了。选「先不生成」、关掉弹窗都不发。 */
@@ -432,6 +436,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         set({ ...(session === created ? { board: created.read() } : {}), projects: withCover(state.projects, created.read()), unsaved: listUnsaved() })
       },
       full: () => notify({ text: boardFullText }),
+      left: (count) => tell(describeLeft(count)),
       folderLost,
       pictureSize: (assetId) => pictures.load(assetId, 'thumbnail'),
     }, nameDraft(), opened)
@@ -445,7 +450,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     for (const [oldId, old] of sessions) {
       if (sessions.size <= keptSessions) break
       // 没存上的不能放掉，盘上没有它。
-      if (old === session || old === board || old.isUnsaved()) continue
+      if (old === session || old === board || old.isUnsaved() || old.hasPendingTurns()) continue
       sessions.delete(oldId)
     }
   }
@@ -597,6 +602,28 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     }))
   }
 
+  async function submitBoard(
+    current: BoardSession, ticket: PaidTicket, target: Parameters<BoardSession['prepareTurn']>[1], send: (projectId: string) => PaidResult,
+  ): PaidResult {
+    const projectId = await current.prepareTurn(ticket.clientRequestId, target)
+    if (!projectId) {
+      const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
+      return { ok: false, error: { code: 'WRITE_FAILED', customerMessage, retryable: true } }
+    }
+    // 接口中断和主进程无法确认结果时，先查这张画布自己的记录。换账号时只能等原账号回来再查。
+    const result = await ask(() => send(projectId))
+    if (result.ok) return result
+    const { code, customerMessage } = result.error
+    if (code === 'NO_ANSWER' || code === 'UNAVAILABLE') {
+      await refreshBoardTurns(projectId, current)
+      const found = current.turns().find((turn) => turn.turnId === ticket.clientRequestId)
+      if (found) return { ok: true, data: found }
+      return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。', retryable: false } }
+    }
+    if (code !== 'ACCOUNT_SWITCHED') current.cancelTurn(ticket.clientRequestId)
+    return { ok: false, error: { code, customerMessage, retryable: false } }
+  }
+
   const board = {
     create: newBoard,
     open: (id: string) => void openBoard(id),
@@ -681,38 +708,52 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       const followPrompt = current.capturePrompt(prompt)
+      const pendingId = current.pendingPrompt(prompt)
       await pay(
         // 先存画布也算在「正在提交」里：存得慢的时候再点一下，不能变成两次。
         async (latest, ticket) => {
+          // 漏了受理回话，紧接着读记录也可能失败。原稿再点时只查原单，查不到才问要不要重新付费。
+          if (pendingId) {
+            const { projectId } = current.read()
+            if (projectId) await refreshBoardTurns(projectId, current)
+            const found = current.turns().find((turn) => turn.turnId === pendingId)
+            if (found) return { ok: true, data: found }
+            if (!ticket.startNew) return unresolved
+          }
           // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
           if (unclear && !retryOutputId && !ticket.startNew) return unresolved
           // 主进程把请求编号用作生成编号。先随画布存下，错过回话也能从记录里认出结果。
           followPrompt(ticket.clientRequestId)
-          const projectId = await current.save()
-          if (!projectId) {
-            const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
-            return { ok: false, error: { code: 'WRITE_FAILED', customerMessage, retryable: true } }
-          }
-          const result = await latest.generateImages({ ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}) })
+          const result = await submitBoard(current, ticket, { targetId, fromIds, center, ratio: choice.ratio }, (projectId) => latest.generateImages({
+            ...ticket, ...choice, projectId, prompt: words, referenceAssetIds: referenceAssetIds.slice(0, maximumReferences), ...(retryOutputId ? { retryOutputId } : {}),
+          }))
           if (!retryOutputId || result.ok || result.error.code !== 'NOT_FOUND') return result
           // 主进程那边也没有这一次的记录，什么都没发。同样先问，客户要做就不再带着它。
           retryOutputId = undefined
           return unresolved
         },
-        (turn) => tell(describeLeft(current.placeTurn(turn, { targetId, fromIds, center }, choice.ratio))),
+        current.acceptTurn,
       )
     },
     async retryNode(nodeId: string) {
       const current = session
+      if (state.submitting || current?.read().history.present.nodes.some((node) => node.id === nodeId && node.assetId)) return
       const found = current?.findTurn(nodeId)
       if (!current || !found) return notify({ text: '没有找到上次的描述，请重新写一句再生成。' })
-      await pay(repeat(found.turn, 1, found.outputId), (turn) => current.retryNode(nodeId, found.turn.turnId, turn))
+      await pay(
+        (latest, ticket) => submitBoard(current, ticket, found, (projectId) => repeat({ ...found.turn, projectId }, 1, found.outputId)(latest, ticket)),
+        current.acceptTurn,
+      )
     },
     async checkNode(nodeId: string) {
       const current = session
       const projectId = current?.read().projectId
       // 上次记录没读出来的，先再读一次；还是读不出来会说原因。
-      if (current && projectId && !current.findTurn(nodeId) && !await refreshBoardTurns(projectId, current, false)) return
+      if (current && projectId && !current.findTurn(nodeId)) {
+        if (!await refreshBoardTurns(projectId, current, false)) return
+        // 查回来的图已经就位，成功的格子不再带生成编号。
+        if (current.read().history.present.nodes.some((node) => node.id === nodeId && node.assetId)) return
+      }
       const found = current?.findTurn(nodeId)
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
       await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
