@@ -102,7 +102,7 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
         if (!result.ok) return describeFailure(result.error, 'lnk')
         const { data } = result
         if (data.status === 'signed-in') return finish(data.session, '密码已重置')
-        if (data.status === 'needs-two-factor') return { nextStep: 'code', codePurpose: '2fa', error: null, toast: '密码已重置', focusField: 'c6' }
+        if (data.status === 'needs-two-factor') return { nextStep: 'code', codePurpose: '2fa', error: null, toast: '请完成两步验证，新密码才会生效', focusField: 'c6' }
         if (data.session?.authenticated) return finish(data.session, data.customerMessage)
         return { nextStep: 'in', nextMode: 'pwd', error: { message: data.customerMessage, field: 'pwd', highlightBox: false }, focusField: 'pwd' }
       }

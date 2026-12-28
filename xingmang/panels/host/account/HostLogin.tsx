@@ -111,6 +111,7 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
       onRestartApp={onRestartApp}
       onReturnToClassic={canReturnToClassic ? async () => {
         const result = await bridge.recovery.returnToClassic().catch(() => null)
+        if (result?.ok && !result.data.restarting) return 'cancelled'
         return { toast: result?.ok ? '正在切回经典界面' : '未切回经典界面，请重试' }
       } : undefined}
       onContactSupport={() => onOpenLink('support')}

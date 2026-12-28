@@ -66,7 +66,7 @@ function installFakeBridge() {
     recovery: {
       returnToClassic: record('returnToClassic', async () => setup.switchFailed
         ? fail('UNAVAILABLE', '未能切换')
-        : ok({ restarting: true })),
+        : ok({ restarting: !setup.switchCancelled })),
     },
     account: {
       getSession: async () => ok(session()),
@@ -94,6 +94,7 @@ function installFakeBridge() {
       switchSavedAccount: record('switchAccount', async () => setup.keychainRefused ? keychainRefused : ok({ switched: true })),
       login: record('login', async () => {
         if (setup.keychainRefused) return keychainRefused
+        if (setup.requireTwoFactor) return ok({ status: 'two-factor-required', expiresAt: '', customerMessage: '' })
         if (!signedOut) return ok({ status: 'needs-two-factor' })
         signedOut = false
         emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
@@ -981,17 +982,77 @@ export default function register({ check, open, visit }) {
 
   check('a failed trial switch keeps the login draft and allows retry on Windows', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
-    await openHost(page, { trial: true, signedOut: true, capabilities: { supportsSavedAccountSwitch: false }, switchFailed: true, theme: 'dark' })
+    await openHost(page, { trial: true, signedOut: true, capabilities: { supportsSavedAccountSwitch: false }, switchFailed: true, theme: 'dark', held: 'returnToClassic' })
     const field = page.locator('[data-login-field="u"]')
     await field.fill('draft@example.com')
     const button = page.getByRole('button', { name: '切回经典界面' })
     assert.equal(await button.count(), 1)
     await button.press('Enter')
+    assert.equal(await button.getAttribute('aria-busy'), 'true')
+    // 等浏览器把忙碌态画出来再查焦点，不能靠下一次 press 自动聚焦。
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await button.evaluate((node) => node === document.activeElement), true)
+    assert.equal(await button.evaluate((node) => node.disabled), false)
+    assert.equal(await button.getAttribute('aria-disabled'), 'true')
+    await page.keyboard.press('Space')
+    assert.deepEqual(await called(page, 'returnToClassic'), [[]])
+    await page.evaluate(() => window.fakeHost.release())
     await page.getByText('未切回经典界面，请重试').waitFor()
     assert.equal(await field.inputValue(), 'draft@example.com')
-    await button.click()
+    assert.equal(await button.evaluate((node) => node === document.activeElement), true)
+    await page.keyboard.press('Enter')
     assert.deepEqual(await called(page, 'returnToClassic'), [[], []])
+    await page.evaluate(() => window.fakeHost.release())
     assert.deepEqual(await called(page, 'login'), [])
+  })
+
+  check('cancelling a trial switch leaves the sign-in form and its original notice alone', async (page) => {
+    await openHost(page, { trial: true, signedOut: true, keychainRefused: true, switchCancelled: true, held: 'returnToClassic' })
+    const notice = page.getByText('Mac 钥匙串未授权')
+    await notice.waitFor()
+    const button = page.getByRole('button', { name: '切回经典界面' })
+    await button.press('Enter')
+    assert.equal(await button.getAttribute('aria-busy'), 'true')
+    await page.evaluate(() => window.fakeHost.release())
+    await page.locator('.login-footer [aria-busy="true"]').waitFor({ state: 'detached' })
+    assert.equal(await page.getByText(/正在切回经典界面|未切回经典界面/).count(), 0)
+    assert.equal(await notice.isVisible(), true)
+    assert.equal(await page.locator('[data-login-field="u"]').inputValue(), 'demo')
+    assert.equal(await button.isEnabled(), true)
+    assert.equal(await button.evaluate((node) => node === document.activeElement), true)
+    assert.deepEqual(await called(page, 'returnToClassic'), [[]])
+  })
+
+  check('a trial hides the switch during password reset verification including backup codes', async (page) => {
+    await openHost(page, { trial: true, signedOut: true, requireTwoFactor: true })
+    const button = page.getByRole('button', { name: '切回经典界面' })
+    await button.waitFor()
+    await page.getByRole('button', { name: '忘记密码？' }).click()
+    await page.locator('[data-login-field="u"]').fill('demo@example.com')
+    await page.getByRole('button', { name: '发送邮件' }).click()
+    await page.locator('[data-login-field="lnk"]').fill('https://example.com/user/reset?token=9f2c4be1a07d4c8e')
+    await page.locator('[data-login-field="npw"]').fill('newpass123')
+    await page.getByRole('button', { name: '保存并登录' }).click()
+    const verify = page.getByRole('heading', { name: '两步验证' })
+    await verify.waitFor()
+    assert.equal(await button.count(), 0)
+    assert.equal(await page.getByText('密码已重置').count(), 0)
+    await page.getByRole('button', { name: '使用备用码' }).click()
+    await page.getByRole('heading', { name: '使用备用码' }).waitFor()
+    assert.equal(await button.count(), 0)
+    const back = page.getByRole('button', { name: '返回', exact: true })
+    await back.click()
+    await verify.waitFor()
+    assert.equal(await button.count(), 0)
+    await back.click()
+    await button.waitFor()
+    assert.deepEqual(await called(page, 'cancelCode'), [[]])
+    // 普通密码登录的两步验证没有待生效的新密码。
+    await page.getByLabel('密码', { exact: true }).fill('typed-password')
+    await page.locator('.login-submit').click()
+    await verify.waitFor()
+    assert.equal(await button.isVisible(), true)
+    assert.deepEqual(await called(page, 'returnToClassic'), [])
   })
 
   check('signing in to another account while a trial session is active offers no interface switch', async (page) => {

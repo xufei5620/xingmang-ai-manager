@@ -144,16 +144,28 @@ describe('ui recovery', () => {
     expect(options.returnToClassic).toHaveBeenLastCalledWith('crash')
   })
 
-  it('keeps the build and lifecycle gates on sign-in and reports a cancelled switch', async () => {
+  it('keeps the build and lifecycle gates on sign-in and treats cancellation as a normal reply', async () => {
     const customer = createFixture({ canReturnToClassic: false, isSignedOut: () => true })
     await expect(customer.recovery.service.returnToClassic()).rejects.toThrow('现在不能切回经典界面')
     expect(customer.options.returnToClassic).not.toHaveBeenCalled()
     const { recovery, options } = createFixture({ isSignedOut: () => true })
     options.returnToClassic.mockResolvedValueOnce(false)
-    await expect(recovery.service.returnToClassic()).rejects.toThrow('没有切回经典界面')
+    await expect(recovery.service.returnToClassic()).resolves.toEqual({ ok: true, data: { restarting: false } })
+    expect(options.runtimeLog.exception).not.toHaveBeenCalled()
+    expect(options.runtimeLog.log).not.toHaveBeenCalled()
     recovery.dispose()
     await expect(recovery.service.returnToClassic()).rejects.toThrow('现在不能切回经典界面')
     expect(options.returnToClassic).toHaveBeenCalledOnce()
+  })
+
+  it('still reports a failed relaunch and never leaves the crash page waiting for a cancelled restart', async () => {
+    const { recovery, options } = createFixture({ isSignedOut: () => true })
+    options.returnToClassic.mockRejectedValueOnce(new Error('relaunch failed'))
+    await expect(recovery.service.returnToClassic()).rejects.toThrow('relaunch failed')
+    recovery.fail('code-error')
+    options.returnToClassic.mockResolvedValueOnce(false)
+    await expect(recovery.service.returnToClassic()).rejects.toThrow('没有切回经典界面')
+    expect(options.returnToClassic).toHaveBeenLastCalledWith('crash')
   })
 
   it('keeps secrets out of the log', async () => {

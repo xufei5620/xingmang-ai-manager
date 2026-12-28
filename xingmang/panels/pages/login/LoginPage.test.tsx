@@ -133,6 +133,17 @@ afterEach(() => {
 })
 
 describe('LoginPage', () => {
+  it('keeps a restored two-factor challenge safe when its origin is no longer known', () => {
+    const onReturnToClassic = async () => ({ toast: '正在切回经典界面' })
+    for (const step of ['code', 'bak'] as const) {
+      const html = renderToStaticMarkup(<LoginPage initialState={{ step, codePurpose: '2fa' }} onReturnToClassic={onReturnToClassic} />)
+      expect(html).not.toContain('切回经典界面')
+      expect(html).toContain('返回')
+    }
+    const login = renderToStaticMarkup(<LoginPage initialState={{ step: 'code' }} onReturnToClassic={onReturnToClassic} />)
+    expect(login).toContain('切回经典界面')
+  })
+
   it('renders all 26 login batch scenarios with expected headings, labels, and icon-only button labels', () => {
     const keys = Object.keys(loginFixtures)
     expect(keys).toHaveLength(26)

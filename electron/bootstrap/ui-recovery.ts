@@ -144,8 +144,11 @@ export function createUiRecovery(options: UiRecoveryOptions): UiRecovery {
       if (disposed || !options.canReturnToClassic || page === 'dialog' || (page === 'interface' && !options.isSignedOut?.())) {
         throw new Error('现在不能切回经典界面')
       }
-      if (!await options.returnToClassic(page)) throw new Error('没有切回经典界面')
-      return { ok: true, data: { restarting: true } }
+      const from = page
+      const restarting = await options.returnToClassic(from)
+      // 登录页还会问一次是否退出。兜底页已经问过，收到成功回复就会一直等重启。
+      if (!restarting && from === 'crash') throw new Error('没有切回经典界面')
+      return { ok: true, data: { restarting } }
     },
   }
 
