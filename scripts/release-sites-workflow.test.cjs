@@ -6,6 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
+const { ARCHITECTURES, releaseArtifactNames } = require('./macos-artifact-names.cjs')
 
 const bash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
 const needsBash = { skip: !bash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH' }
@@ -14,8 +15,8 @@ const publish = jobs.publish
 const protectedFiles = ['latest.yml', 'latest-mac.yml', 'service-status.json']
 const prefixes = { xm: 'xingmang-manager', api: 'xingmang-manager-api' }
 const stages = [
-  'Refuse to overwrite a version that already shipped',
   'protected',
+  'Refuse to overwrite a version that already shipped',
   'Upload the installers and their blockmaps',
   'Verify the uploaded files are downloadable and byte-identical',
   'rollout',
@@ -25,11 +26,24 @@ const stages = [
   'protected-check',
 ]
 
+test('checks the excluded feed before a missing tag could be recreated', () => {
+  const snapshot = publish.steps.findIndex(step => step.id === 'protected')
+  const recreate = publish.steps.findIndex(step => step.run?.includes('gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs"'))
+  assert.ok(snapshot >= 0 && snapshot < recreate)
+  assert.equal(publish.steps[snapshot]['continue-on-error'], undefined)
+})
+
 // 只执行真实作业里读写更新目录的步骤。每步独立子 shell，保留工作流顺序；不给子进程继承任何凭据。
 // 显式用函数挡住 Git Bash 自带的 curl。Node 只许本地检查、计算放量、读取清单版本，不签名。
 const offline = `
 set -euo pipefail
-gh() { echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; }
+gh() {
+  case "$*" in
+    *matching-refs*) if [[ "$FAULT" != substitute* ]]; then echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; fi ;;
+    *'--method POST'*) echo 'create tag' >> operations ;;
+    *) return 90 ;;
+  esac
+}
 node() {
   case "$1 $2" in
     'scripts/service-status-signature.cjs sign')
@@ -70,6 +84,7 @@ curl() {
     return
   fi
   cp "served/$key" "$output"
+  if [ "$FAULT" = "substitute $key" ] || [ "$FAULT" = "substitute $PHASE $key" ]; then cp substitute "$output"; fi
   if [ "$FAULT" = "html $key" ]; then printf '<html>maintenance</html>' > "$output"; fi
   if [ "$FAULT" = "broken $PHASE $key" ]; then printf '{"version":"0.2.27"}' > "$output"; fi
   if [ "$FAULT" = "truncated $PHASE $key" ]; then printf '{"badVersions":' > "$output"; fi
@@ -92,6 +107,13 @@ function artifacts(site, version) {
   return { [name]: bytes, [`${name}.blockmap`]: Buffer.from(`map ${site} ${version}`), 'latest.yml': Buffer.from(manifest) }
 }
 
+function macManifest(version) {
+  const files = ARCHITECTURES.map(arch => ({
+    url: releaseArtifactNames(version, arch).zip, sha512: createHash('sha512').update(arch).digest('base64'), size: 12,
+  }))
+  return YAML.stringify({ version, files, path: files[0].url, sha512: files[0].sha512, releaseNotes: '- 第一条\n- 第二条' })
+}
+
 function fixture(t, sites) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
@@ -102,7 +124,7 @@ function fixture(t, sites) {
   for (const site of Object.keys(prefixes)) {
     const live = sites === 'api' && site === 'xm' ? '1.0.0' : '0.2.26'
     const files = artifacts(site, live)
-    files['latest-mac.yml'] = files['latest.yml'].toString().replaceAll('Setup.exe', 'arm64.zip')
+    files['latest-mac.yml'] = macManifest(live)
     files['service-status.json'] = JSON.stringify({ badVersions: [site === 'xm' ? '0.2.6' : '0.2.7'] })
     fs.mkdirSync(feed(site), { recursive: true })
     for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(feed(site), name), content)
@@ -185,7 +207,12 @@ function fixture(t, sites) {
       assert.ok(put >= 0 && checked > put && checked < operations.indexOf(`put ${prefix}/latest.yml`))
     }
   }
-  return { run, verify, feed, before }
+  function substitute(site, name, bytes, phase) {
+    fs.writeFileSync(path.join(cwd, 'substitute'), bytes)
+    // 首次就异常时让两次读取返回同样的内容，防止只按字节比较就误判成功。
+    return run(`substitute ${phase === 'after' ? 'after ' : ''}${prefixes[site]}/${name}`)
+  }
+  return { run, verify, feed, before, substitute }
 }
 
 for (const sites of ['xm', 'api', 'xm api']) {
@@ -204,6 +231,28 @@ test('a failed installer readback stops before switching feeds and can be retrie
   }
   job.verify()
 })
+
+for (const phase of ['before', 'after']) {
+  for (const [problem, excluded, name, bytes] of [
+    ['Windows manifest in place of Mac', 'xm', 'latest-mac.yml', artifacts('xm', '0.2.28')['latest.yml']],
+    ['Mac manifest in place of Windows', 'api', 'latest.yml', macManifest('0.2.27')],
+    ['JSON error', 'api', 'service-status.json', '{"error":"Service Unavailable","code":503}'],
+    ['duplicate withdrawals', 'xm', 'service-status.json', '{"badVersions":["0.2.29"],"bad\\u0056ersions":[]}'],
+    ['invalid UTF-8', 'xm', 'service-status.json', Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff]), Buffer.from('"}')])],
+  ]) {
+    test(`rejects HTTP 200 with ${problem} on the excluded site ${phase} upload`, needsBash, (t) => {
+      const job = fixture(t, excluded === 'xm' ? 'api' : 'xm')
+      const result = job.substitute(excluded, name, bytes, phase)
+      assert.equal(result.status, 1, result.output)
+      assert.ok(result.operations.includes(`get ${phase} ${prefixes[excluded]}/${name}`))
+      assert.ok(result.output.includes(`无法解析未发布站点 ${excluded} 的 ${name}`), result.output)
+      assert.doesNotMatch(result.output, /Service Unavailable|badVersions/)
+      assert.equal(result.operations.includes('create tag'), phase === 'after')
+      if (phase === 'before') assert.deepEqual(result.writes, [])
+      else assert.ok(result.writes.length > 0)
+    })
+  }
+}
 
 for (const name of protectedFiles) {
   test(`rejects identical HTTP 200 maintenance pages for the excluded ${name} before any upload`, needsBash, (t) => {
@@ -286,7 +335,7 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
         esac
       }
       curl() {
-        local url="\${@: -1}" site=xm output
+        local url="\${@: -1}" site=xm output prefix=selected
         echo "$url" >> reads
         if [[ "$url" == *'/xingmang-manager-api/'* ]]; then site=api; fi
         while [ "$1" != --output ]; do shift; done
@@ -294,11 +343,8 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
         case "$url" in
           *'/latest-linux'*) printf 404; return ;;
           *'/service-status.json') echo '{}' > "$output" ;;
-          *) if [[ " $SITES " != *" $site "* ]]; then
-               echo "version: $OTHER_VERSION" > "$output"
-             else
-               echo 'version: 0.2.26' > "$output"
-             fi ;;
+          *) if [[ " $SITES " != *" $site "* ]]; then prefix=other; fi
+             cp "$prefix-$(basename "$url")" "$output" ;;
         esac
         printf 200
       }
@@ -318,11 +364,18 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       SITES=$(sed -n 's/^sites=//p' feed)
       ${sign.map(step => step.run).join('\n')}
     `
-    const run = (oldTag, otherVersion, hasRelease = 'no') => spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+    function run(oldTag, otherVersion, hasRelease = 'no') {
+      for (const [prefix, live] of [['selected', '0.2.26'], ['other', otherVersion]]) {
+        fs.writeFileSync(path.join(cwd, prefix + '-latest.yml'), artifacts(prefix, live)['latest.yml'])
+        fs.writeFileSync(path.join(cwd, prefix + '-latest-mac.yml'), macManifest(live))
+      }
+      return runPlan(oldTag, hasRelease)
+    }
+    const runPlan = (oldTag, hasRelease) => spawnSync(bash, ['--noprofile', '--norc', '-s'], {
       cwd, input, encoding: 'utf8',
       env: {
         PATH: '/usr/bin:/bin', TEST_NODE: process.execPath.replaceAll('\\', '/'),
-        OLD_TAG: oldTag, OTHER_VERSION: otherVersion, HAS_RELEASE: hasRelease,
+        OLD_TAG: oldTag, HAS_RELEASE: hasRelease,
         HOME: cwd, RUNNER_TEMP: '.', GITHUB_OUTPUT: 'targets', GITHUB_REPOSITORY: 'test/fixture',
         DISPATCH_REF: 'refs/heads/main', SHIPPED_SHA: 'a'.repeat(40), CONFIRM_VERSION: version,
         PLATFORMS: 'both', PUBLISH_LINUX: 'true', ARCHIVE_ONLY: 'false',
@@ -344,11 +397,17 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       assert.deepEqual(reads.map(url => path.basename(url)).sort(), [...protectedFiles, 'latest-linux.yml', 'latest-linux-arm64.yml'].sort())
     }
     if (sites !== 'xm api') {
-      for (const [oldTag, otherVersion, release] of [['', version], ['b'.repeat(40), version], ['', '0.2.26', 'yes']]) {
+      const conflicts = [
+        ['', version, 'no', /仓库里却没有/],
+        ['b'.repeat(40), version, 'no', /上过更新源/],
+        ['', '0.2.26', 'yes', /Release.*tag 没动/],
+      ]
+      if (sites === 'api') conflicts.push(['b'.repeat(40), '0.2.26', 'no', /历史站.*人工.*tag 没动/])
+      for (const [oldTag, otherVersion, release, reason] of conflicts) {
         for (const file of ['targets', 'plan', 'routed']) fs.writeFileSync(path.join(cwd, file), '')
         const conflict = run(oldTag, otherVersion, release)
         assert.equal(conflict.status, 1, conflict.stdout + conflict.stderr)
-        assert.match(conflict.stderr, release ? /Release.*tag 没动/ : /上过更新源|仓库里却没有/)
+        assert.match(conflict.stderr, reason)
         assert.doesNotMatch(lines('plan').join('\n'), /action=/)
         assert.equal(fs.readFileSync(path.join(cwd, 'routed'), 'utf8'), '')
       }

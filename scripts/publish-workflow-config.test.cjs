@@ -1119,8 +1119,11 @@ test('the tag plan creates, keeps or moves the tag only while the version has ne
   assert.deepEqual(plan({ tagTarget: SHIPPED, releaseExists: true, liveManifests: { 'latest.yml': manifestText('0.2.15', 'windows') } }), { action: 'keep' })
   // 上一次触发占了 tag、没发出去就取消，合进修复后重新触发（「补进来重出包」）。
   assert.deepEqual(plan({ tagTarget: EARLIER, liveManifests: older }), { action: 'move', from: EARLIER })
-  // 这个作业不装 yaml，清单只读最外层的 version 一行；带引号、带注释也认得。
-  assert.deepEqual(plan({ tagTarget: EARLIER, liveManifests: { 'latest.yml': "version: '0.2.14' # 上一版\nfiles: []\n" } }), { action: 'move', from: EARLIER })
+  // 这个作业不装 yaml，带引号、带注释也认得。光有版本号不能确认平台。
+  const quoted = older['latest.yml'].replace('version: 0.2.14', "version: '0.2.14' # 上一版")
+  assert.deepEqual(plan({ tagTarget: EARLIER, liveManifests: { 'latest.yml': quoted } }), { action: 'move', from: EARLIER })
+  assert.throws(() => plan({ tagTarget: EARLIER, liveManifests: { 'latest.yml': "version: '0.2.14' # 上一版\nfiles: []\n" } }), /读回来看不懂/)
+  assert.throws(() => plan({ tagTarget: EARLIER, liveManifests: { 'latest.yml': older['latest-mac.yml'] } }), /读回来看不懂/)
 })
 
 test('the tag plan refuses a version that already shipped or was withdrawn', () => {
@@ -1219,7 +1222,9 @@ function runPlanStep({
   liveCodes = {},
   // 历史站目录（0.2.27 起）里线上的文件。
   historyLive = sites === 'xm' ? {
-    'latest.yml': 'version: 0.2.14\n', 'latest-mac.yml': 'version: 0.2.14\n', 'service-status.json': '{}',
+    'latest.yml': manifestText('0.2.14', 'windows'),
+    'latest-mac.yml': manifestText('0.2.14', 'mac', 'XingMang-AI-Manager-0.2.14-arm64-mac.zip'),
+    'service-status.json': '{}',
   } : {},
   fragments = [],
 } = {}) {
@@ -1563,7 +1568,8 @@ test('the tag plan step reads the history-site directory on a two-site Windows o
 
   // 只出 Linux 也共用同一个 tag。历史站撤回过它时不能当新版本重新占用。
   const linux = runPlanStep({ version: '0.2.26', platforms: 'linux', publishLinux: 'true', historyLive: {
-    'latest.yml': 'version: 0.2.25\n', 'latest-mac.yml': 'version: 0.2.25\n',
+    'latest.yml': manifestText('0.2.25', 'windows'),
+    'latest-mac.yml': manifestText('0.2.25', 'mac', 'XingMang-AI-Manager-0.2.25-arm64-mac.zip'),
     'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }),
   } })
   assert.notEqual(linux.status, 0, linux.output)
@@ -2499,6 +2505,9 @@ test('the publish guard refuses a version on the withdrawn list', () => {
   // 看不懂的状态文件不能当成「没有撤回名单」。
   assert.throws(() => assertNotWithdrawn(ours, '<!doctype html><html></html>', 'latest.yml'), /看不懂/)
   assert.throws(() => assertNotWithdrawn(ours, JSON.stringify({ badVersions: '0.2.11' }), 'latest.yml'), /格式不对/)
+  assert.throws(() => assertNotWithdrawn(ours, '{"error":"maintenance"}', 'latest.yml'), /看不懂/)
+  assert.throws(() => assertNotWithdrawn(ours, '{"badVersions":["0.2.11"],"badVersions":[]}', 'latest.yml'), /看不懂/)
+  assert.throws(() => assertNotWithdrawn(ours, '{"badVersions":["0.2.11\uFFFD"]}', 'latest.yml'), /格式不对|看不懂/)
 })
 
 test('re-running the publish of a withdrawn version after a rollback stops before any upload', posixOnly, () => {

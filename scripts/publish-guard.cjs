@@ -27,8 +27,8 @@
 // 开关，出来的就是两套一模一样的星芒站包，历史站目录里放的是星芒站那套。逐个文件比 SHA-512，有一个
 // 一样就停下。
 const fs = require('node:fs')
-const { UPDATE_MANIFEST_NAMES, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
-const { parseCurrentStatus } = require('./service-status.cjs')
+const { UPDATE_MANIFEST_NAMES, assertReleaseManifestPlatform, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
+const { parseReleaseWithdrawals } = require('./service-status.cjs')
 const { assertReleaseSite } = require('./release-sites.cjs')
 
 const MANIFEST_NAMES = new Set(UPDATE_MANIFEST_NAMES)
@@ -75,18 +75,13 @@ function assessPublish(localText, liveText, name, site) {
 function assertNotWithdrawn(localText, statusText, name) {
   if (statusText === null || statusText === undefined) return
   const version = String(parseLatestMetadata(localText, name).version).replace(/^v/i, '')
-  let status
+  let withdrawn
   try {
-    status = parseCurrentStatus(statusText)
-  } catch {
-    throw new PublishGuardError('线上的 service-status.json 读回来看不懂，确认不了这一版有没有被撤回，线上什么都没改；过几分钟重跑')
+    withdrawn = parseReleaseWithdrawals(statusText).includes(version)
+  } catch (error) {
+    throw new PublishGuardError(`线上的 ${error.message}，确认不了这一版有没有被撤回，线上什么都没改；过几分钟重跑`)
   }
-  const badVersions = status.badVersions
-  if (badVersions === undefined) return
-  if (!Array.isArray(badVersions)) {
-    throw new PublishGuardError('线上 service-status.json 的撤回名单格式不对，确认不了这一版有没有被撤回，线上什么都没改')
-  }
-  if (badVersions.some((entry) => typeof entry === 'string' && entry.trim().replace(/^v/i, '') === version)) {
+  if (withdrawn) {
     throw new PublishGuardError(`${version} 已经被撤回，不能再发它的 ${name}：修好的版本请提升版本号再发；真要让它重新上线，先用 service-status 工作流把它移出撤回名单（填 -${version}）`)
   }
 }
@@ -113,14 +108,15 @@ function assertSitesDiffer(localText, otherSiteText, name) {
 function checkExcludedFile(site, name, file) {
   siteLabel(site)
   try {
-    const text = fs.readFileSync(file, 'utf8')
+    const bytes = fs.readFileSync(file)
     if (name === 'latest.yml' || name === 'latest-mac.yml') {
-      parseLatestMetadata(text, name)
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      assertReleaseManifestPlatform(parseLatestMetadata(text, name), name)
       return
     }
-    if (name === 'service-status.json' && Buffer.byteLength(text) <= 16 * 1024) {
-      const { badVersions } = parseCurrentStatus(text)
-      if (badVersions === undefined || Array.isArray(badVersions)) return
+    if (name === 'service-status.json') {
+      parseReleaseWithdrawals(bytes)
+      return
     }
   } catch {
     // 远端响应和解析器附带的原文都不能写入工作流日志。
@@ -159,7 +155,7 @@ function main(argv) {
     const localText = fs.readFileSync(options.local, 'utf8')
     if (options['other-site'] !== undefined) assertSitesDiffer(localText, fs.readFileSync(options['other-site'], 'utf8'), options.name)
     const verdict = assessPublish(localText, liveText, options.name, options.site)
-    assertNotWithdrawn(localText, options.status ? fs.readFileSync(options.status, 'utf8') : null, options.name)
+    assertNotWithdrawn(localText, options.status ? fs.readFileSync(options.status) : null, options.name)
     const messages = {
       first: `线上还没有 ${options.name}，这是这个平台的第一次发布`,
       upgrade: `${options.name}：线上是旧版本，可以发`,

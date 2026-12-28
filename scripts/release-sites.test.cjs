@@ -6,6 +6,8 @@ const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const test = require('node:test')
 const YAML = require('yaml')
+const { ARCHITECTURES, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { debFileName, manifestArchitecture } = require('./linux-artifact-names.cjs')
 const { liveNodesUrl } = require('./acceleration-nodes.cjs')
 const { assertReleaseSite, buildReleasePlan } = require('./release-sites.cjs')
 const { planReleaseTag } = require('./release-tag-plan.cjs')
@@ -52,16 +54,23 @@ test('a classic api-only hotfix checks its own feed and still honors withdrawals
   assert.notEqual(run().status, 0)
   const api = ['--sites', 'api', '--api-live-dir', directory, '--api-status', status]
   fs.writeFileSync(status, '{}')
-  fs.writeFileSync(path.join(directory, 'latest.yml'), 'version: 0.2.28\n')
+  fs.writeFileSync(path.join(directory, 'latest.yml'), installerManifest('0.2.28', 'windows'))
   assert.notEqual(run(...api).status, 0, 'the shared tag cannot be checked with only one feed')
   const xm = path.join(directory, 'xm')
   fs.mkdirSync(xm)
-  for (const name of ['latest.yml', 'latest-mac.yml']) fs.writeFileSync(path.join(xm, name), 'version: 1.0.0\n')
+  for (const [name, text] of Object.entries(desktopFeed('1.0.0'))) fs.writeFileSync(path.join(xm, name), text)
   fs.writeFileSync(path.join(xm, 'service-status.json'), '{}')
   api.push('--live-dir', xm, '--status', path.join(xm, 'service-status.json'))
   const first = run(...api)
   assert.equal(first.status, 0, first.stderr)
   assert.match(first.stdout, /action=create/)
+  const xmStatus = path.join(xm, 'service-status.json')
+  fs.writeFileSync(xmStatus, Buffer.concat([Buffer.from('{"badVersions":["0.2.29'), Buffer.from([0xff]), Buffer.from('"]}')]))
+  const unreadable = run(...api)
+  assert.equal(unreadable.status, 1)
+  assert.match(unreadable.stderr, /service-status\.json.*tag 没动/)
+  assert.doesNotMatch(unreadable.stdout, /action=/)
+  fs.writeFileSync(xmStatus, '{}')
   fs.writeFileSync(status, '{"badVersions":["0.2.29"]}')
   assert.match(run(...api).stderr, /历史站.*撤回/)
 })
@@ -69,7 +78,7 @@ test('a classic api-only hotfix checks its own feed and still honors withdrawals
 test('an unselected feed cannot lose its shared tag or have it recreated on another commit', () => {
   const shippedSha = 'a'.repeat(40)
   const earlier = 'b'.repeat(40)
-  const previous = { 'latest.yml': 'version: 0.2.28\n', 'latest-mac.yml': 'version: 0.2.27\n' }
+  const previous = { ...desktopFeed('0.2.28'), 'latest-mac.yml': desktopFeed('0.2.27')['latest-mac.yml'] }
   for (const selectedSites of ['xm', 'api']) {
     const plan = (tagTarget, other, status = '{}', releaseExists = false) => planReleaseTag({
       version: '0.2.29', shippedSha, tagTarget, selectedSites, releaseExists,
@@ -80,7 +89,8 @@ test('an unselected feed cannot lose its shared tag or have it recreated on anot
     })
     for (const tagTarget of ['', earlier]) {
       for (const name of ['latest.yml', 'latest-mac.yml', 'latest-linux.yml', 'latest-linux-arm64.yml']) {
-        assert.throws(() => plan(tagTarget, { ...previous, [name]: 'version: 0.2.29\n' }), /tag 没动/)
+        const current = desktopFeed('0.2.29')[name] ?? installerManifest('0.2.29', 'deb', debFileName('0.2.29', manifestArchitecture(name)))
+        assert.throws(() => plan(tagTarget, { ...previous, [name]: current }), /上过更新源|仓库里却没有/)
       }
       assert.throws(() => plan(tagTarget, {}, '{}'), /tag 没动/)
       assert.throws(() => plan(tagTarget, previous, null), /tag 没动/)
@@ -88,18 +98,87 @@ test('an unselected feed cannot lose its shared tag or have it recreated on anot
       assert.throws(() => plan(tagTarget, previous, '{}', true), /Release/)
       assert.throws(() => plan(tagTarget, { ...previous, 'latest.yml': '<html>maintenance</html>' }), /读回来看不懂/)
     }
-    const newer = { ...previous, 'latest.yml': 'version: 1.0.0\n' }
+    const newer = { ...previous, 'latest.yml': installerManifest('1.0.0', 'newer') }
     assert.deepEqual(plan('', newer), { action: 'create' })
     assert.deepEqual(plan(shippedSha, newer), { action: 'keep' })
     assert.throws(() => plan(earlier, newer), /tag 没动/)
-    assert.deepEqual(plan(earlier, previous), { action: 'move', from: earlier })
+    if (selectedSites === 'api') {
+      assert.throws(() => plan(earlier, previous), /历史站.*人工.*tag 没动/)
+    } else {
+      assert.deepEqual(plan(earlier, previous), { action: 'move', from: earlier })
+    }
   }
 })
 
-function installerManifest(version, bytes) {
-  const name = `XingMang-AI-Manager-${version}-Setup.exe`
+function installerManifest(version, bytes, name = `XingMang-AI-Manager-${version}-Setup.exe`) {
   const sha512 = createHash('sha512').update(bytes).digest('base64')
   return YAML.stringify({ version, files: [{ url: name, sha512, size: Buffer.byteLength(bytes) }], path: name, sha512, releaseDate: '2026-12-01T00:00:00.000Z' })
+}
+
+function desktopFeed(version) {
+  const files = ARCHITECTURES.map(arch => ({
+    url: releaseArtifactNames(version, arch).zip, sha512: createHash('sha512').update(arch).digest('base64'), size: 12,
+  }))
+  return {
+    'latest.yml': installerManifest(version, 'setup'),
+    'latest-mac.yml': YAML.stringify({ version, files, path: files[0].url, sha512: files[0].sha512 }),
+  }
+}
+
+test('reads the builder release notes without mistaking their contents for manifest fields', () => {
+  const feed = desktopFeed('0.2.28')
+  for (const name of Object.keys(feed)) {
+    const manifest = YAML.parse(feed[name])
+    manifest.releaseNotes = '- 修复显示\n- 改进下载\nversion: 1.0.0\nfiles:\n  - url: note.txt'
+    manifest.files[0].xingmangSiteSignature = 's'.repeat(88)
+    feed[name] = YAML.stringify(manifest).replaceAll('\n', '\r\n')
+  }
+  assert.deepEqual(planReleaseTag({
+    version: '0.2.29', shippedSha: 'a'.repeat(40), selectedSites: 'api', liveManifests: feed, statusText: '{}',
+  }), { action: 'create' })
+})
+
+for (const selectedSites of ['xm', 'api']) {
+  const previous = desktopFeed('0.2.28')
+  function plan(tagTarget, other = previous, status = '{}') {
+    return planReleaseTag({
+      version: selectedSites === 'api' ? '0.2.29' : '1.0.0',
+      selectedSites, tagTarget, shippedSha: 'a'.repeat(40),
+      liveManifests: selectedSites === 'api' ? other : previous,
+      apiLiveManifests: selectedSites === 'xm' ? other : previous,
+      statusText: selectedSites === 'api' ? status : '{}',
+      apiStatusText: selectedSites === 'xm' ? status : '{}',
+    })
+  }
+
+  test(`refuses tag creation and movement with a mismatched platform (${selectedSites})`, () => {
+    for (const tagTarget of ['', 'b'.repeat(40)]) {
+      for (const [name, wrong] of [
+        ['latest-mac.yml', previous['latest.yml']],
+        ['latest.yml', previous['latest-mac.yml']],
+        ['latest-mac.yml', 'version: 0.2.28\n'],
+        ['latest-mac.yml', previous['latest-mac.yml'].replace('Intel-x64.zip', 'Setup.exe')],
+      ]) {
+        assert.throws(() => plan(tagTarget, { ...previous, [name]: wrong }), /读回来看不懂.*tag 没动/)
+      }
+    }
+  })
+
+  test(`refuses tag creation and movement with an ambiguous status (${selectedSites})`, () => {
+    for (const tagTarget of ['', 'b'.repeat(40)]) {
+      for (const status of [
+        '{"error":"Service Unavailable"}', '{"code":503,"message":"maintenance"}',
+        '{"success":false,"data":null}', '{"badVersions":["0.2.29"],"badVersions":[]}',
+        '{"badVersions":["1.0.0"],"bad\\u0056ersions":[]}', '{"badVersions":[null]}',
+        '{"badVersions":["0.2.29\uFFFD"]}', '{"badVersions":["1.0.0"],"error":"maintenance"}',
+      ]) {
+        assert.throws(() => plan(tagTarget, previous, status), /service-status\.json.*tag 没动/)
+      }
+    }
+    const legitimate = '\uFEFF{"maintenance":{"active":true,"message":"{\\"badVersions\\":[]}"},"extra":{"message":"ok"},"badVersions":[]}'
+    assert.equal(plan('', previous, legitimate).action, 'create')
+    assert.equal(plan('a'.repeat(40), previous, legitimate).action, 'keep')
+  })
 }
 
 test('the publish guard refuses even a first 1.0 release to the excluded site', (t) => {

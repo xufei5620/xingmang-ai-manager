@@ -1524,6 +1524,36 @@ jobs:
             sha256sum "$directory"/*
           done
 
+      # 这一步也要早于补建 tag。只存档必定选中两站，没有未选站需要读。
+      # 维护页也可能两次都回 HTTP 200。两次都先解析，比较用原始字节，不打印文件内容。
+      - &snapshot-excluded
+        name: Snapshot the excluded feed before the first upload
+        id: protected
+        env:
+          SITES: ${{ steps.feed.outputs.sites }}
+          PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          PHASE: before
+        run: &check-excluded-feed |
+          set -euo pipefail
+          case "$SITES" in
+            xm) base=$API_PUBLIC_BASE; site=api ;;
+            api) base=$PUBLIC_BASE; site=xm ;;
+            'xm api') exit 0 ;;
+            *) echo '::error::没有有效的发布站点'; exit 1 ;;
+          esac
+          for name in latest.yml latest-mac.yml service-status.json; do
+            file="$RUNNER_TEMP/excluded-$site-$PHASE-$name"
+            code=$(curl --silent --show-error --max-time 60 --max-filesize 4194304 --output "$file" --write-out '%{http_code}' "$base/$name")
+            if [ "$code" != 200 ] || [ ! -s "$file" ]; then
+              echo "::error::无法读取未发布站点 $site 的 $name（HTTP $code），不能确认原件"; exit 1
+            fi
+            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name"
+            if [ "$PHASE" = after ] && ! cmp -s "$RUNNER_TEMP/excluded-$site-before-$name" "$file"; then
+              echo "::error::未发布站点 $site 的 $name 内容发生变化，请立即核对"; exit 1
+            fi
+          done
+
       # 第零步：往更新目录写任何东西之前，确认这一版可以发（#493）。放在上传前而不是
       # 收尾：只发 Mac 时原来要到最后打 tag 才发现版本号撞车，线上的 Mac 包那时已经被
       # 同名覆盖了。三件事：
@@ -1650,34 +1680,6 @@ jobs:
             fi
             echo "$tag 不在了，已补建在本次出包的 $SHIPPED_SHA 上"
           fi
-
-      # 维护页也可能两次都回 HTTP 200。两次都先解析，比较用原始字节，不打印文件内容。
-      - name: Snapshot the excluded feed before the first upload
-        id: protected
-        env:
-          SITES: ${{ steps.feed.outputs.sites }}
-          PUBLIC_BASE: ${{ steps.feed.outputs.base }}
-          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
-          PHASE: before
-        run: &check-excluded-feed |
-          set -euo pipefail
-          case "$SITES" in
-            xm) base=$API_PUBLIC_BASE; site=api ;;
-            api) base=$PUBLIC_BASE; site=xm ;;
-            'xm api') exit 0 ;;
-            *) echo '::error::没有有效的发布站点'; exit 1 ;;
-          esac
-          for name in latest.yml latest-mac.yml service-status.json; do
-            file="$RUNNER_TEMP/excluded-$site-$PHASE-$name"
-            code=$(curl --silent --show-error --max-time 60 --max-filesize 4194304 --output "$file" --write-out '%{http_code}' "$base/$name")
-            if [ "$code" != 200 ] || [ ! -s "$file" ]; then
-              echo "::error::无法读取未发布站点 $site 的 $name（HTTP $code），不能确认原件"; exit 1
-            fi
-            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name"
-            if [ "$PHASE" = after ] && ! cmp -s "$RUNNER_TEMP/excluded-$site-before-$name" "$file"; then
-              echo "::error::未发布站点 $site 的 $name 内容发生变化，请立即核对"; exit 1
-            fi
-          done
 
       # 第一步：安装包与 blockmap。这些文件先落地，客户端此刻还不知道有新版本。
       # 两个站各传进各的目录（两套包的文件同名，传错目录就是互相覆盖）。下面每一步都要两个站都
@@ -2190,6 +2192,7 @@ jobs:
       - *sign-windows
       - *sign-macos
       - *verify-macos
+      - *snapshot-excluded
       - *guard-release
       - name: Archive and verify both sites without switching the feeds
         env:

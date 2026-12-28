@@ -175,6 +175,47 @@ function clientVersion(value) {
   return CLIENT_VERSION.test(version) ? version : null
 }
 
+// JSON.parse 已核过语法，但它只留下同名字段的最后一个值。逐个对象核对原文中的键，
+// 同一字段写成转义形式也算重复；字符串值里的冒号、括号不参与判断。
+function hasDuplicateFields(text) {
+  const objects = []
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    if (token === '{') objects.push(new Set())
+    else if (token === '}') objects.pop()
+    else if (token.endsWith(':')) {
+      const key = JSON.parse(token.slice(0, -1))
+      const keys = objects.at(-1)
+      if (keys.has(key)) return true
+      keys.add(key)
+    }
+  }
+  return false
+}
+
+// 只有发布流程需要据此断言某个版本「从未撤回」。保留空对象、扩展字段和嵌套的维护通知，
+// 但不能把服务报错、解码损坏或相互矛盾的记录当成空名单。错误不携带远端内容。
+function parseReleaseWithdrawals(input) {
+  const unreadable = new StatusInputError('service-status.json 读回来看不懂')
+  let status
+  try {
+    if (Buffer.byteLength(input) > MAX_STATUS_BYTES) throw unreadable
+    const text = typeof input === 'string' ? input : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input)
+    status = parseCurrentStatus(text)
+    if (text.includes('\uFFFD') || hasDuplicateFields(text)) throw unreadable
+  } catch {
+    throw unreadable
+  }
+  if (status.success === false || status.ok === false ||
+      Object.keys(status).some(key => /^(?:errors?|error_?(?:code|message|description)|status(?:_?code)?|code|message)$/i.test(key))) {
+    throw unreadable
+  }
+  const { badVersions = [] } = status
+  if (!Array.isArray(badVersions) || badVersions.some(entry => !clientVersion(entry))) {
+    throw new StatusInputError('service-status.json 的撤回名单格式不对')
+  }
+  return badVersions.map(clientVersion)
+}
+
 /** 「mac-x64|linux」这样的平台表。写错直接报错：客户端遇到认不出的会当成对所有平台生效，发布者得当场知道。 */
 function releasePlatforms(value, context) {
   const names = [...new Set(String(value ?? '').split(/[|｜]/).map((entry) => entry.trim().toLowerCase()))]
@@ -1130,4 +1171,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { LINK_LIKE, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, buildServiceSwitchesPayload, signServiceSwitches, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, validReleasePlatforms }
+module.exports = { LINK_LIKE, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, buildServiceSwitchesPayload, signServiceSwitches, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, parseReleaseWithdrawals, validReleasePlatforms }
