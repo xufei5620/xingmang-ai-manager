@@ -22,6 +22,7 @@ import {
   updateBubbleRepeatsUpdatesPage,
   updateBubbleTitle,
   updateCardTitle,
+  updateCheckSuccessMessage,
   updateDiskShortfallText,
   updateDownloadDetail,
   formatDownloadRemaining,
@@ -34,6 +35,7 @@ import {
   shellUpdateIndicator,
   updateSidebarEntry,
   updateStatusLabel,
+  updateTakesEffectOnRestart,
   withdrawnVersionAdvice,
 } from './business';
 
@@ -411,6 +413,27 @@ describe('renderer-v2 version card wording', () => {
     expect(updateStatusLabel({ ...base, phase: 'available', availableVersion: '0.2.20' })).toBe('有新版本 v0.2.20');
     expect(updateStatusLabel({ ...base, phase: 'downloaded', availableVersion: '0.2.20' })).toBe('已下载，重启后生效');
     expect(updateStatusLabel(base)).toBe('已是最新版本');
+  });
+
+  it('describes a local pause only while idle or without an offer and preserves more specific states', () => {
+    const paused = { ...base, pausedAfterRollback: true };
+    expect(updateCardTitle({ ...paused, phase: 'idle' })).toBe('已暂停自动更新');
+    expect(updateStatusLabel(paused)).toBe('已暂停自动更新');
+    expect(updateStatusLabel({ ...paused, phase: 'checking' })).toBe('正在检查新版本…');
+    expect(updateStatusLabel({ ...paused, phase: 'downloading' })).toBe('正在下载更新…');
+    expect(updateStatusLabel({ ...paused, phase: 'error' })).toBe('更新未完成');
+    expect(updateStatusLabel({ ...paused, currentVersionWithdrawn: true })).toBe('当前版本存在已知问题');
+    expect(updateStatusLabel({ ...paused, phase: 'available', availableVersion: '1.0.0', requiredVersion: '1.0.1' })).toBe('需要更新版本');
+    expect(updateStatusLabel({ ...base, pausedAfterRollback: false })).toBe('已是最新版本');
+  });
+
+  it('does not announce a hidden offer as current or a paused download as ready on restart', () => {
+    expect(updateCheckSuccessMessage(base)).toBe('已经是最新版本 v0.2.19');
+    expect(updateCheckSuccessMessage({ ...base, pausedAfterRollback: true })).toBe('');
+    expect(updateCheckSuccessMessage({ ...base, currentVersionWithdrawn: true })).toBe('');
+    const ready = { ...base, phase: 'downloaded', availableVersion: '1.0.0' } as const;
+    expect(updateTakesEffectOnRestart(ready)).toBe(true);
+    expect(updateTakesEffectOnRestart({ ...ready, pausedAfterRollback: true })).toBe(false);
   });
 
   // Linux 要点「安装新版本」、账号不是管理员的 Windows 要输管理员密码：都不是重启就生效。

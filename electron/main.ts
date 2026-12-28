@@ -1639,11 +1639,11 @@ if (!hasSingleInstanceLock) {
     // (yoyo 2026-09-25), so the user's click is no longer the compensating step.
     const unsignedChannel = app.isPackaged && applicationPackage.xingmangUnsignedRelease === true
     const lastRunVersion = createLastRunVersionStore({ filePath: path.join(managerDataDirectory, 'last-run-version.json') })
-    const recordedVersion = lastRunVersion.read()
+    const launchVersions = lastRunVersion.readForLaunch(app.getVersion())
     const installedRelease = resolveInstalledRelease({
       currentVersion: app.getVersion(),
-      recordedVersion,
-      hadPriorRun,
+      recordedVersion: launchVersions.recordedVersion,
+      hadPriorRun: hadPriorRun && !launchVersions.rollbackRecordUnreadable,
       notes: readBundledReleaseNotes(app.getAppPath(), app.getVersion()),
     })
     if (installedRelease.justUpdated) {
@@ -1653,14 +1653,12 @@ if (!hasSingleInstanceLock) {
         bundledNotes: installedRelease.notes?.length ?? 0,
       })
     }
-    // 写失败最多下次启动再提示一次，不值得挡住启动。
-    if (recordedVersion !== app.getVersion()) {
-      void lastRunVersion.write(app.getVersion()).catch((error: unknown) => {
-        runtimeLog.log('warn', 'updater', 'version.record-failed', '上次运行版本没有记下来', {
-          error: error instanceof Error ? error.message : String(error),
-        })
+    // 历史版可能已写下当前版本，却没清理退回记录。是否需要写盘由两份记录一起决定。
+    void launchVersions.persist().catch((error: unknown) => {
+      runtimeLog.log('warn', 'updater', 'version.record-failed', '运行版本记录没有保存完整', {
+        error: error instanceof Error ? error.message : String(error),
       })
-    }
+    })
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
@@ -1722,6 +1720,8 @@ if (!hasSingleInstanceLock) {
       systemService,
       chromiumSessionFetch,
       installedRelease,
+      rollbackFromVersion: launchVersions.rollbackFromVersion,
+      rollbackRecordUnreadable: launchVersions.rollbackRecordUnreadable,
       unsignedChannel,
       pendingUpdateAtLaunch,
       releaseGuardStore,
@@ -3604,7 +3604,7 @@ if (!hasSingleInstanceLock) {
           if (!update) return 'quit'
         }
         const version = update.version
-        const installMethod = updaterService.getState().installMethod
+        const { installMethod, pausedAfterRollback } = updaterService.getState()
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {
@@ -3633,7 +3633,7 @@ if (!hasSingleInstanceLock) {
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
         if (!mainWindow.isVisible()) showMainWindow()
-        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback)
+        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback, pausedAfterRollback)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: '关闭星芒AI管理工具',
           message: prompt.message,

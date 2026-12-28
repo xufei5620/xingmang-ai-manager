@@ -125,6 +125,12 @@ describe('requiredUpdateGate', () => {
 })
 
 describe('requiredUpdateFollowUp', () => {
+  it('does not apply an earlier click to a different version offered by the fallback feed', () => {
+    const offer = snapshot({ availableVersion: '1.0.1', requiredVersion: '1.0.0', needsDownloadConfirmation: true })
+    expect(requiredUpdateGate(offer)).toMatchObject({ action: 'download', label: '立即更新', availableVersion: '1.0.1' })
+    expect(requiredUpdateFollowUp(offer)).toBeNull()
+  })
+
   it('downloads what was found and installs what was downloaded, but never after a failure', () => {
     expect(requiredUpdateFollowUp(snapshot())).toBe('download')
     expect(requiredUpdateFollowUp(snapshot({ phase: 'downloaded' }))).toBe('install')

@@ -21,6 +21,45 @@ function snapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
   }
 }
 
+describe('VersionCard after returning to an older version', () => {
+  const paused = snapshot({
+    phase: 'not-available',
+    currentVersion: '0.2.28',
+    availableVersion: null,
+    requiredVersion: null,
+    autoUpdateSupported: false,
+    pausedAfterRollback: true,
+  })
+
+  it('shows the pause instead of claiming a hidden version is current and keeps manual checks enabled', () => {
+    const html = renderToStaticMarkup(<VersionCardView update={paused} autoUpdateOn={false} />)
+    expect(html).toContain('当前版本 v0.2.28')
+    expect(html).toContain('已暂停自动更新')
+    expect(html).not.toContain('最新版本')
+    expect(html).toContain('检查更新')
+    expect(resolveVersionCardActionKind(paused, null)).toEqual({ kind: 'check', label: '检查更新', loading: false, disabled: false })
+  })
+
+  it('keeps a real offer and manual installation visible without promising installation on restart', () => {
+    const offer = { ...paused, phase: 'available', availableVersion: '1.0.0' } as const
+    const found = renderToStaticMarkup(<VersionCardView update={offer} autoUpdateOn={false} />)
+    expect(found).toContain('有新版本 v1.0.0')
+    expect(found).toContain('下载更新')
+    const ready = renderToStaticMarkup(<VersionCardView update={{ ...offer, phase: 'downloaded' }} autoUpdateOn={false} />)
+    expect(ready).toContain('更新已下载')
+    expect(ready).toContain('重启并安装')
+    expect(ready).not.toContain('重启后生效')
+  })
+
+  it('does not infer a rollback from an unsigned channel without automatic updates', () => {
+    const unsigned = snapshot({ phase: 'not-available', availableVersion: null, requiredVersion: null, unsignedChannel: true, autoUpdateSupported: false })
+    const html = renderToStaticMarkup(<VersionCardView update={unsigned} autoUpdateOn={false} />)
+    expect(html).toContain('已是最新版本')
+    expect(html).toContain('updates-channel-unsigned')
+    expect(html).not.toContain('已暂停自动更新')
+  })
+})
+
 describe('VersionCard (2617-1 required version consistency)', () => {
   it('hides old package install/download entry when downloaded 1.0.2 is below requiredVersion 1.0.3 and offers check-for-updates', () => {
     const staleDownloaded = snapshot()
