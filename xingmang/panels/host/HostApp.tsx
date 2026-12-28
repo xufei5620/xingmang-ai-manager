@@ -610,11 +610,13 @@ export function HostApp(props: HostAppProps) {
       )
     }
     if (trail.current === 'conversation' && conversationId !== null) {
+      const folderId = chatState.conversations[conversationId]?.detail?.projectFolder.folderId
       return (
         <HostConversation
           chat={chat}
           state={chatState}
           conversationId={conversationId}
+          onOpenFolder={folderId ? () => void chat.openFolder(folderId) : undefined}
           openFeatures={workingFeatures}
           back={back}
           onNewConversation={() => {

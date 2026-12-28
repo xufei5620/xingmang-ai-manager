@@ -89,18 +89,23 @@ function describeClaudeTool(name: string, input: Record<string, unknown>): Omit<
 function readClaudeFileChange(result: unknown): HistoryFileChangeInput[] {
   if (!isRecord(result) || !text(result.filePath)) return []
   if (result.type === 'create') {
-    return [{ path: text(result.filePath), kind: 'added', linesAdded: countLines(text(result.content)), linesRemoved: 0 }]
+    return [{ path: text(result.filePath), kind: 'added', diff: text(result.content), linesAdded: countLines(text(result.content)), linesRemoved: 0 }]
   }
   if (!Array.isArray(result.structuredPatch)) return []
   let linesAdded = 0
   let linesRemoved = 0
+  const patch: string[] = []
   for (const hunk of result.structuredPatch) {
+    if (isRecord(hunk) && Number.isSafeInteger(hunk.oldStart) && Number.isSafeInteger(hunk.newStart)) {
+      patch.push('@@ -' + hunk.oldStart + ' +' + hunk.newStart + ' @@')
+    }
     for (const line of isRecord(hunk) && Array.isArray(hunk.lines) ? hunk.lines : []) {
+      patch.push(text(line))
       if (text(line).startsWith('+')) linesAdded += 1
       else if (text(line).startsWith('-')) linesRemoved += 1
     }
   }
-  return [{ path: text(result.filePath), kind: 'modified', linesAdded, linesRemoved }]
+  return [{ path: text(result.filePath), kind: 'modified', diff: patch.join('\n'), linesAdded, linesRemoved }]
 }
 
 function readClaudeToolResult(block: Record<string, unknown>, row: Record<string, unknown>): HistoryStepResult {

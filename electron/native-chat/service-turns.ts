@@ -437,6 +437,7 @@ function begin(
     const context = { lease, conversationId, turnId, now: scope.now, emit: scope.emit, isCurrent: current }
     stream = createNativeChatStream({
       ...context, providerId,
+      ...(origin === 'home' ? { projectPath } : {}),
       isCurrent: () => room.live?.turnId === turnId,
       emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,

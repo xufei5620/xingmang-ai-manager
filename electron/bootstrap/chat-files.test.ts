@@ -7,8 +7,9 @@ import { createChatScope } from '../native-chat/service-scope'
 import { buildAttachmentFilters, createChatFileHost } from './chat-files'
 
 const openPath = vi.hoisted(() => vi.fn(async (_: string) => undefined))
+const showItemInFolder = vi.hoisted(() => vi.fn())
 const createDomainExternalShell = vi.hoisted(() => vi.fn((_: unknown) => ({ openPath })))
-vi.mock('electron', () => ({ app: {}, clipboard: {}, dialog: {}, nativeImage: {} }))
+vi.mock('electron', () => ({ app: {}, clipboard: {}, dialog: {}, nativeImage: {}, shell: { showItemInFolder } }))
 vi.mock('./ai-services', () => ({ nativeChatImageCodec: {} }))
 vi.mock('./ui-domains/external-shell', () => ({ createDomainExternalShell }))
 
@@ -18,6 +19,17 @@ describe('opening the chosen folder', () => {
     for (const mode of ['same-user', 'trusted-only', undefined] as const) await openFolder('/work/shop', mode)
     expect(createDomainExternalShell.mock.calls.map(([parts]) => (parts as { windowsExecution: { highIntegrity: boolean } }).windowsExecution.highIntegrity)).toEqual([false, true, true])
     expect(openPath.mock.calls).toEqual([['/work/shop'], ['/work/shop'], ['/work/shop']])
+  })
+
+  it('uses the same launcher for allowed files, and only selects a file when asked to reveal it', async () => {
+    const { openFile, revealFile } = createChatFileHost(() => null)
+    const file = '/work/shop/note.txt'
+    await openFile(file, 'trusted-only')
+    expect(createDomainExternalShell).toHaveBeenLastCalledWith(expect.objectContaining({ windowsExecution: { highIntegrity: true, mode: 'trusted-only' } }))
+    expect(openPath).toHaveBeenLastCalledWith(file)
+    await revealFile('/work/shop/app.cmd')
+    expect(showItemInFolder).toHaveBeenCalledWith('/work/shop/app.cmd')
+    expect(openPath).not.toHaveBeenCalledWith('/work/shop/app.cmd')
   })
 })
 

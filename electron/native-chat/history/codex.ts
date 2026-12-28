@@ -112,17 +112,17 @@ function describeCommand(item: Record<string, unknown>): string {
   return (only?.type === 'unknown' && text(only.command)) || text(item.command)
 }
 
-function readFileChanges(item: Record<string, unknown>): HistoryFileChangeInput[] {
+export function readCodexFileChanges(item: Record<string, unknown>): HistoryFileChangeInput[] {
   const changes: HistoryFileChangeInput[] = []
   for (const change of list(item.changes)) {
     if (!isRecord(change) || !text(change.path)) continue
     const kind = isRecord(change.kind) ? change.kind : {}
     const diff = text(change.diff)
-    if (kind.type === 'add') changes.push({ path: text(change.path), kind: 'added', linesAdded: countLines(diff), linesRemoved: 0 })
+    if (kind.type === 'add') changes.push({ path: text(change.path), kind: 'added', diff, linesAdded: countLines(diff), linesRemoved: 0 })
     else if (kind.type === 'delete') changes.push({ path: text(change.path), kind: 'deleted', linesAdded: 0, linesRemoved: countLines(diff) })
     else if (text(kind.move_path)) {
-      changes.push({ path: text(kind.move_path), previousPath: text(change.path), kind: 'renamed', ...countDiffLines(diff) })
-    } else changes.push({ path: text(change.path), kind: 'modified', ...countDiffLines(diff) })
+      changes.push({ path: text(kind.move_path), previousPath: text(change.path), kind: 'renamed', diff, ...countDiffLines(diff) })
+    } else changes.push({ path: text(change.path), kind: 'modified', diff, ...countDiffLines(diff) })
   }
   return changes
 }
@@ -175,7 +175,7 @@ function addCodexItem(turn: HistoryTurnBuilder, item: unknown, turnTime: string)
         { output: text(item.aggregatedOutput) },
       )
     case 'fileChange': {
-      const fileChanges = readFileChanges(item)
+      const fileChanges = readCodexFileChanges(item)
       return step(
         { toolName: 'fileChange', kind: 'edit-file', files: fileChanges.map((change) => change.path) },
         { fileChanges },

@@ -16,6 +16,7 @@ import {
   UNKNOWN_TIME,
   countLines,
   createHistoryTurn,
+  describeReplacement,
   toIsoTime,
   type HistoryFileChangeInput,
   buildHistoryPathScope,
@@ -106,13 +107,14 @@ function readFileChanges(meta: unknown, args: Record<string, unknown>): HistoryF
   if (!isRecord(meta)) return []
   const target = text(meta.path)
   if (meta.operation === 'create' && target) {
-    return [{ path: target, kind: 'added', ...(typeof args.content === 'string' ? { linesAdded: countLines(args.content), linesRemoved: 0 } : {}) }]
+    return [{ path: target, kind: 'added', ...(typeof args.content === 'string' ? { diff: args.content, linesAdded: countLines(args.content), linesRemoved: 0 } : {}) }]
   }
   if (meta.operation === 'delete' && target) return [{ path: target, kind: 'deleted' }]
   const changed = new Set(records(meta.diffs).map((diff) => text(diff.path)).filter(Boolean))
   // 只有带对比的才算改动：读文件这类步骤的 meta 里也有 path。
   if (changed.size === 0) return []
-  return [...(target ? [target] : changed)].map((file) => ({ path: file, kind: 'modified' }))
+  const diff = changed.size === 1 ? describeReplacement(args) : undefined
+  return [...(target ? [target] : changed)].map((file) => ({ path: file, kind: 'modified', diff }))
 }
 
 function contentText(content: unknown): string {

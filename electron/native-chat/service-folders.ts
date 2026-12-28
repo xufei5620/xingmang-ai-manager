@@ -46,7 +46,7 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
   locate(lease: UiAccountLease, folderId: string): UiResult<string, ChatErrorCode>
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
-  confirm(lease: UiAccountLease, conversation: IndexedConversation): Promise<void>
+  confirm(lease: UiAccountLease, conversation: IndexedConversation, options?: { existingOnly: boolean }): Promise<void>
   /**
    * For a folder that another feature of the main process has already been
    * given by the customer. Never pass a path on from a renderer.
@@ -279,7 +279,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
     }
   }
 
-  async function verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean> {
+  async function verify(lease: UiAccountLease, conversation: IndexedConversation, createWorkspace = true): Promise<boolean> {
     const scope = current()
     if (!scope || !sameLease(lease, scope.lease)) return false
     try {
@@ -287,7 +287,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       const saved = await lookup(scope, conversationId)
       if (current() !== scope || !saved || conversationId !== conversation.conversationId
         || !sameProject(saved, conversation)) return false
-      if (saved.projectFolder.isDefaultWorkspace) return workspace(scope, true) === saved.projectPath
+      if (saved.projectFolder.isDefaultWorkspace) return workspace(scope, createWorkspace) === saved.projectPath
       const fingerprint = directoryIdentity(saved.projectPath)
       const grant = scope.bound.get(saved.projectFolder.folderId)
       if (!grant) {
@@ -381,8 +381,9 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       }
     },
     verify,
-    async confirm(lease, conversation) {
-      if (await verify(lease, conversation)) return
+    async confirm(lease, conversation, options) {
+      // A new turn may need a workspace. Looking at an earlier one must not create an empty replacement.
+      if (await verify(lease, conversation, !options?.existingOnly)) return
       const scope = current()
       if (!scope || !sameLease(lease, scope.lease)) reject('ACCOUNT_SWITCHED')
       if (folderIsGone(conversation.projectPath)) reject('PROJECT_FOLDER_NOT_FOUND')

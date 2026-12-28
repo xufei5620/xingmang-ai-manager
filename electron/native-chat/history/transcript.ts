@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { redactSecretPatterns } from '../../redaction-patterns'
 import { resolveRelocatedPath } from '../../relocated-folders'
+import { CHAT_FILE_CHANGE_SCAN_LIMITS } from '../../ui-bridge/core/chat-contract'
 import { redactChatContentText } from '../events'
 import { mapErrorToNativeChatError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
 import { isPathInside } from './history-files'
@@ -91,6 +93,8 @@ export interface HistoryFileChangeInput {
   readonly kind: HistoryFileChangeKind
   readonly linesAdded?: number
   readonly linesRemoved?: number
+  /** Added files carry their initial text. Updates carry a patch, never a path to read later. */
+  readonly diff?: string
 }
 
 export interface HistoryStepInput {
@@ -144,10 +148,45 @@ function toFailure(error: unknown): UiDomainError<ChatErrorCode> {
   return { code: chatErrorCode, customerMessage, retryable, ...(actionHint ? { actionHint } : {}) }
 }
 
-function mergeFileChange(
+interface ChangePreview {
+  readonly diffText: string
+  readonly truncated: boolean
+}
+
+// Only the original item kept by the main process can retrieve its preview.
+// Cloning a message for IPC copies neither a patch nor a pointer to its contents.
+const previews = new WeakMap<HistoryFileChangeItem, ChangePreview>()
+
+export function readChangePreview(item: HistoryFileChangeItem): ChangePreview | undefined {
+  return previews.get(item)
+}
+
+/** For tools which report a single replacement instead of a unified patch. */
+export function describeReplacement(args: Record<string, unknown>): string | undefined {
+  const { old_string: before, new_string: after } = args
+  if (typeof before !== 'string' || typeof after !== 'string' || before === after || args.replace_all === true) return
+  function mark(text: string, sign: string): string[] {
+    return text ? text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map(line => sign + line) : []
+  }
+  return [...mark(before, '-'), ...mark(after, '+')].join('\n')
+}
+
+function makePreview(diff: string, added: boolean, scope: HistoryPathScope): ChangePreview | undefined {
+  const { maxDiffPreviewLines, maxDiffPreviewBytes } = CHAT_FILE_CHANGE_SCAN_LIMITS
+  const safe = redactSecretPatterns(hideLocalPaths(diff, scope)).replace(/\r\n?/g, '\n')
+    .replace(/[\x01-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd')
+  const lines = safe.replace(/\n$/, '').split('\n', maxDiffPreviewLines + 1)
+  const text = lines.slice(0, maxDiffPreviewLines).map(line => added ? '+' + line : line).join('\n')
+  if (!text) return
+  const bytes = Buffer.from(text.slice(0, maxDiffPreviewBytes + 1))
+  let end = Math.min(bytes.length, maxDiffPreviewBytes)
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--
+  return { diffText: bytes.toString('utf8', 0, end), truncated: end < bytes.length || lines.length > maxDiffPreviewLines }
+}
+
+export function mergeFileChange(
   changes: Map<string, HistoryFileChangeItem>,
   change: HistoryFileChangeInput,
-  turnId: string,
   scope: HistoryPathScope,
 ): void {
   const file = describeHistoryFile(change.path, scope)
@@ -161,18 +200,25 @@ function mergeFileChange(
   const kind = existing?.kind === 'added'
     ? 'added'
     : existing?.kind === 'deleted' && change.kind === 'added' ? 'modified' : change.kind
-  changes.set(change.path, {
-    changeId: existing?.changeId ?? `${turnId}:change:${changes.size + 1}`,
+  // A later edit does not describe the whole turn. Keep the filename but
+  // never offer only the last patch as a complete comparison.
+  const isText = !change.diff?.includes('\0') && !/\.(?:png|jpe?g|gif|webp|pdf|docx?|xlsx?|pptx?|zip|exe|mp[34])$/i.test(file.name)
+  const preview = !existing && isText && !file.outside && !previous?.outside && kind !== 'deleted' && change.diff
+    ? makePreview(change.diff, kind === 'added', scope) : undefined
+  const item: HistoryFileChangeItem = {
+    changeId: existing?.changeId ?? randomUUID(),
     relativePath: file.name,
     ...(previous ? { previousRelativePath: previous.name } : {}),
     kind,
     // 改过几次的行数不能相加（后一次可能改掉前一次加的行），算不准就不给。
     ...(!existing && change.linesAdded !== undefined ? { linesAdded: change.linesAdded } : {}),
     ...(!existing && change.linesRemoved !== undefined ? { linesRemoved: change.linesRemoved } : {}),
-    isText: true,
-    diffAvailable: false,
+    isText,
+    diffAvailable: !!preview,
     outsideProjectFolder: file.outside,
-  })
+  }
+  if (preview) previews.set(item, preview)
+  changes.set(change.path, item)
 }
 
 export function createHistoryTurn(turnId: string, scope: HistoryPathScope): HistoryTurnBuilder {
@@ -275,7 +321,7 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       }
       if (result.status === 'failed') draft.status = 'failed'
       if (result.status === 'completed') {
-        for (const change of result.fileChanges ?? []) mergeFileChange(changes, change, turnId, scope)
+        for (const change of result.fileChanges ?? []) mergeFileChange(changes, change, scope)
       }
     },
     finish(end, at) {
