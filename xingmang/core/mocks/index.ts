@@ -1,7 +1,7 @@
 import type { AccountDomainService } from '../account-contract'
 import type { AppCenterDomainService } from '../app-center-contract'
 import type { BillingDomainService } from '../billing-contract'
-import type { ChatConversationSummary, ChatDomainService, ChatPermissionSupport } from '../chat-contract'
+import type { ChatBridgeService, ChatConversationSummary, ChatPermissionSupport } from '../chat-contract'
 import type { CodeWorkbenchDomainService } from '../code-workbench-contract'
 import type { FirstRunDomainService, FirstRunPendingSendDraft } from '../first-run-contract'
 import type { OrchestrationDomainService } from '../orchestration-contract'
@@ -51,7 +51,7 @@ export interface MockUiBackendOptions {
 }
 
 export interface MockUiBackend {
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   readonly billing: BillingDomainService
   readonly appCenter: AppCenterDomainService
   readonly orchestration: OrchestrationDomainService

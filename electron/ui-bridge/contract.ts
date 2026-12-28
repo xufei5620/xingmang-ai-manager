@@ -2,7 +2,7 @@
 // 账号、充值、对话的类型来自 ./core 里那份原样抄来的契约（scripts/sync-ui-contracts.cjs），这里只写窗口和通道。
 import type { AccountDomainService } from './core/account-contract'
 import type { BillingDomainService } from './core/billing-contract'
-import type { ChatDomainService } from './core/chat-contract'
+import type { ChatBridgeService } from './core/chat-contract'
 import type { UiPlatformId, UiResult, UiUnsubscribe } from './core/common'
 import type { UiDomainAccess } from './domains/types'
 
@@ -81,7 +81,7 @@ export interface UiWindowService {
 export interface XingmangUiApi {
   readonly account: AccountDomainService
   readonly billing: BillingDomainService
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   readonly window: UiWindowService
   readonly recovery: UiRecoveryService
   /** 其余领域都从这里拿，见 domains/ 和 docs/1.0/17-add-a-domain.md。 */
@@ -141,6 +141,7 @@ export const uiBridgeInvokeChannels = {
   chatListDrafts: 'xingmang-ui:chat.listDrafts',
   chatSaveDraft: 'xingmang-ui:chat.saveDraft',
   chatListConversations: 'xingmang-ui:chat.listConversations',
+  chatListProjects: 'xingmang-ui:chat.listProjects',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
   chatOpenFileChangeInSystemApp: 'xingmang-ui:chat.openFileChangeInSystemApp',

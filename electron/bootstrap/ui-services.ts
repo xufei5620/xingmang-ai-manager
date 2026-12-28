@@ -6,6 +6,7 @@ import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
 import type { NativeChatHoldUntil } from '../native-chat/service'
+import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import { RealmAccountError } from '../realm-account'
@@ -19,6 +20,7 @@ import {
 import type {
   AccountDomainService,
   BillingDomainService,
+  ChatBridgeService,
   ChatDomainService,
   UiDomainError,
   UiPlatformId,
@@ -32,6 +34,7 @@ import type {
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
+import { createChatProjects } from './chat-projects'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 import { createUiDomainsHost } from './ui-domains/host'
 import type { QuitReason } from '../window-lifecycle'
@@ -273,7 +276,7 @@ export function createUnsupportedAccountService(): AccountDomainService {
 /**
  * 1.0 阶段尚未接入真实宿主对话服务的占位实现：全部方法严格返回 UNSUPPORTED，不返回示例数据。
  */
-export function createUnsupportedChatService(): ChatDomainService {
+export function createUnsupportedChatService(): ChatBridgeService {
   return {
     listProviders: () => unsupportedResult(),
     getDefaultProvider: () => unsupportedResult(),
@@ -288,6 +291,7 @@ export function createUnsupportedChatService(): ChatDomainService {
     listDrafts: () => unsupportedResult(),
     saveDraft: () => unsupportedResult(),
     listConversations: () => unsupportedResult(),
+    listProjects: () => unsupportedResult(),
     getConversation: () => unsupportedResult(),
     getFileChangeDiff: () => unsupportedResult(),
     openFileChangeInSystemApp: () => unsupportedResult(),
@@ -556,6 +560,11 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
 
   const account = options.account ? createUiAccountHost(options.account) : null
   const chat = options.chat ?? null
+  // Only the main window's public index belongs in the sidebar. Its store
+  // shares the native chat read/write queue and never loads tool histories.
+  const projects = chat && options.domains
+    ? createChatProjects(createNativeChatIndexStore(options.userDataDirectory), options.domains.readAccountLease)
+    : null
 
   const registerBridge = options.registerBridge ?? registerUiBridgeHandlers
   const unregisterBridge = registerBridge({
@@ -568,7 +577,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     getSessionRevision: () => options.accountClient.getSessionRevision?.() ?? 0,
     account: account?.service ?? createUnsupportedAccountService(),
     billing: billingAdapter.service,
-    chat: chat?.service ?? createUnsupportedChatService(),
+    chat: chat ? {
+      ...chat.service,
+      listProjects: projects?.listProjects ?? (() => unsupportedResult()),
+    } : createUnsupportedChatService(),
     windowService,
     recovery: options.recovery ?? createUnavailableRecoveryService(),
   })
@@ -622,6 +634,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     chatPaused = false
     chatPausing = null
     chatOwner = owner
+    projects?.settle()
     // 登录过期、退出以后没有人：只停着，不说换了人。同一个人回来能接着聊，换成别人时对话服务自己会清。
     if (options.accountClient.getSessionState().account == null || !options.accountClient.getSessionState().authenticated) {
       chatStopped = chat.quiesce().catch((error) => {
@@ -637,6 +650,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
 
   function pauseChat(): void {
     if (!chat) return
+    projects?.pause()
     chatPaused = true
     chatStopped = chat.quiesce().catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
@@ -650,6 +664,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   function pauseChatAfterDomains(): void {
     if (!domains) return pauseChat()
     if (!chat) return
+    projects?.pause()
     chatPaused = true
     // 等各领域停下的这段时间里新消息不收，不然刚发出去就被停掉，钱照扣。收场时 accountSwitched 会放开。
     chat.holdNewTurns()
@@ -795,6 +810,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       detachWindowListeners?.()
       windowListeners.clear()
       account?.dispose()
+      projects?.close()
       void chat?.dispose().catch(() => undefined)
       billingAdapter.dispose()
     },

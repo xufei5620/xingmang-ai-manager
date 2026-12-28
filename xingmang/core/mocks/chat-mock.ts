@@ -1,4 +1,5 @@
 import {
+  buildChatProjectPage,
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
@@ -24,7 +25,7 @@ import {
   type ChatCreateConversationInput,
   type ChatDefaultProviderSnapshot,
   type ChatDomainEvent,
-  type ChatDomainService,
+  type ChatBridgeService,
   type ChatDownloadVoiceModelResult,
   type ChatDraft,
   type ChatErrorCode,
@@ -1326,7 +1327,7 @@ function buildPostReplyContextUsage(
 }
 
 export interface MockChatController {
-  readonly service: ChatDomainService
+  readonly service: ChatBridgeService
   getProvidersSnapshot(includeUnverified?: boolean): readonly ChatProviderOption[]
   resolveStagedAttachmentInputs(attachmentIds: readonly string[]): readonly ChatMessageAttachmentInput[]
   inspectStagedAttachmentsStrict(attachmentIds: readonly string[]): UiResult<readonly ChatMessageAttachmentInput[], ChatErrorCode>
@@ -2188,7 +2189,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return { ok: false, error: uiErr('FILE_CHANGE_NOT_FOUND', '未找到对应的文件改动记录。') }
   }
 
-  const service: ChatDomainService = {
+  const service: ChatBridgeService = {
     async listProviders(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
@@ -2696,6 +2697,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (draft.text.trim() || draft.unconfirmedText) own.set(draft.conversationId, structuredClone(draft))
       else own.delete(draft.conversationId)
       return uiOk({ kept: true })
+    },
+
+    async listProjects(input = {}) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (input.providerId !== undefined && !findProvider(input.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
+      const records = [...conversations.values()].map(entry => entry.detail)
+        .filter(item => item.owner.siteId === lease.siteId && item.owner.userId === lease.userId)
+      const page = buildChatProjectPage(records, input, ({ projectFolder }) =>
+        `mock-${lease.siteId}-${lease.userId}-${projectFolder.isDefaultWorkspace ? 'default' : projectFolder.folderId}`)
+      return page ? uiOk(page) : uiErr('INVALID_INPUT', '请检查项目列表的分页参数。')
     },
 
     async listConversations(input) {

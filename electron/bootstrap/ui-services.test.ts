@@ -12,7 +12,7 @@ import { NativeChatAdapterError } from '../native-chat/types'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
 import { installPlatformSystemApi } from '../platform/install-system-api'
-import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
+import { uiBridgeEventChannels, uiBridgeInvokeChannels, type ChatBridgeService, type UiWindowEvent } from '../ui-bridge/contract'
 import { exampleDomain } from '../ui-bridge/domains/example.test-support'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -538,6 +538,7 @@ describe('ui-services bootstrap host', () => {
       chat.listDrafts(),
       chat.saveDraft({ owner: { siteId: 'xm', userId: 1 }, conversationId: null, text: '字' }),
       chat.listConversations(),
+      chat.listProjects(),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
       chat.updateConversationOptions({ conversationId: 'c1' }),
@@ -965,6 +966,7 @@ describe('quitting for an update that is called off', () => {
     let holdChat = false
     const calls: string[] = []
     let environment!: UiDomainEnvironment
+    let listProjects!: ChatBridgeService['listProjects']
     const who = (): string => String(environment.captureAccount()?.lease.userId ?? '没有人')
     const createDomains: typeof createUiDomainsHost = (given) => createUiDomainsHost({
       ...given,
@@ -993,6 +995,10 @@ describe('quitting for an update that is called off', () => {
         getSessionState: () => ({ authenticated: person !== null, account: person && { userId: person.userId } }) as never,
       },
       createDomains,
+      registerBridge(options) {
+        listProjects = options.chat.listProjects
+        return () => {}
+      },
       domains: { runtimeLog, readAccountLease: () => person, accountSessionReady: new Promise<void>(() => undefined) } as unknown as NonNullable<UiServicesHostOptions['domains']>,
       accountSessionReady: new Promise<void>(() => undefined),
       chat: {
@@ -1010,7 +1016,7 @@ describe('quitting for an update that is called off', () => {
       },
     })
     return {
-      host, calls, runtimeLog,
+      host, calls, runtimeLog, listProjects,
       back: () => calls.filter((call) => call.startsWith('领域接着干活')),
       settle: () => new Promise((resolve) => { setTimeout(resolve, 20) }),
       slowChat() { holdChat = true },
@@ -1025,6 +1031,23 @@ describe('quitting for an update that is called off', () => {
       },
     }
   }
+
+  it('invalidates sidebar reads immediately on switch, even before chat has stopped', async () => {
+    const app = await openApp()
+    try {
+      const pending = app.listProjects()
+      app.beginSwitch()
+      expect(await app.listProjects()).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      app.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+      expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(await app.listProjects()).toEqual({ ok: true, data: { items: [], hasMore: false, nextCursor: null } })
+      app.beginSwitch()
+      app.finishSwitch(null)
+      expect(await app.listProjects()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    } finally {
+      app.host.dispose()
+    }
+  })
 
   it('tells every domain to go on, once, and only after the chat takes messages again', async () => {
     const app = await openApp()

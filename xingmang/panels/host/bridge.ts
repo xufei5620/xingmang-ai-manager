@@ -1,7 +1,7 @@
 import type {
   AccountDomainService,
   BillingDomainService,
-  ChatDomainService,
+  ChatBridgeService,
   UiPlatformId,
   UiResult,
   UiUnsubscribe,
@@ -107,7 +107,7 @@ export interface UiDomainAccess {
 export interface XingmangUiBridgeApi {
   readonly account: AccountDomainService
   readonly billing: BillingDomainService
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   readonly window: UiWindowService
   readonly recovery: UiRecoveryService
   readonly domains: UiDomainAccess

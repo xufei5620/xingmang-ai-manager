@@ -25,6 +25,7 @@ import {
   uiBridgeInvokeChannels,
   type AccountDomainService,
   type BillingDomainService,
+  type ChatBridgeService,
   type ChatDomainService,
   type UiRecoveryService,
   type UiWindowService,
@@ -111,6 +112,7 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.listDrafts': [],
   'xingmang-ui:chat.saveDraft': [{ owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '还没写完' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
+  'xingmang-ui:chat.listProjects': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
   'xingmang-ui:chat.openFileChangeInSystemApp': [{ conversationId: 'conv-1', changeId: 'change-1' }],
@@ -258,7 +260,7 @@ function createBridgeFixture(overrides?: {
     },
   }
 
-  const chat: ChatDomainService = {
+  const chat: ChatBridgeService = {
     listProviders: okAsync() as never,
     getDefaultProvider: okAsync() as never,
     setDefaultProvider: okAsync() as never,
@@ -272,6 +274,7 @@ function createBridgeFixture(overrides?: {
     listDrafts: okAsync() as never,
     saveDraft: okAsync() as never,
     listConversations: okAsync() as never,
+    listProjects: okAsync() as never,
     getConversation: okAsync() as never,
     getFileChangeDiff: okAsync() as never,
     openFileChangeInSystemApp: okAsync() as never,
@@ -374,14 +377,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (89 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (90 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(89)
+    expect(registeredChannels).toHaveLength(90)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -413,7 +416,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(89)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(90)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -479,6 +482,21 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
         .resolves.toEqual(uiOk({ ok: true }))
     }
 
+    fixture.dispose()
+  })
+
+  it('scopes project reads to the active account and rejects caller-supplied identity or paths', async () => {
+    const fixture = createBridgeFixture()
+    const channel = 'xingmang-ui:chat.listProjects'
+    const run = fixture.handlers.get(channel)!
+    expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
+    for (const input of [{ userId: 7 }, { siteId: 'xm' }, { projectPath: 'folder' }, { limit: 201 }, { cursor: 'a\nb' }]) {
+      await expect(Promise.resolve(run(fixture.trustedEvent(), input))).resolves.toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+    expect(fixture.chat.listProjects).not.toHaveBeenCalled()
+    const query = { providerId: 'dsh', limit: 2, cursor: 'dsh.page' }
+    await run(fixture.trustedEvent(), query)
+    expect(fixture.chat.listProjects).toHaveBeenCalledWith(query)
     fixture.dispose()
   })
 

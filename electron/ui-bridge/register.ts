@@ -4,7 +4,9 @@ import {
   uiBridgeInvokeChannels,
   type AccountDomainService,
   type BillingDomainService,
+  type ChatBridgeService,
   type ChatDomainService,
+  type ChatListProjectsInput,
   type UiBridgeEventChannel,
   type UiBridgeInvokeChannel,
   type UiRecoveryService,
@@ -26,7 +28,7 @@ export interface RegisterUiBridgeOptions extends UiBridgeConnection {
   readonly getSessionRevision: () => number
   readonly account: AccountDomainService
   readonly billing: BillingDomainService
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   readonly windowService: UiWindowService
   readonly recovery: UiRecoveryService
 }
@@ -144,6 +146,7 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.chatListDrafts, () => chat.listDrafts())
   handle(uiBridgeInvokeChannels.chatSaveDraft, (input: Parameters<ChatDomainService['saveDraft']>[0]) => chat.saveDraft(input))
   handle(uiBridgeInvokeChannels.chatListConversations, (input: Parameters<ChatDomainService['listConversations']>[0]) => chat.listConversations(input))
+  handle(uiBridgeInvokeChannels.chatListProjects, (input: ChatListProjectsInput | undefined) => chat.listProjects(input))
   handle(uiBridgeInvokeChannels.chatGetConversation, (input: Parameters<ChatDomainService['getConversation']>[0]) => chat.getConversation(input))
   handle(uiBridgeInvokeChannels.chatGetFileChangeDiff, (input: Parameters<ChatDomainService['getFileChangeDiff']>[0]) => chat.getFileChangeDiff(input))
   handle(uiBridgeInvokeChannels.chatOpenFileChangeInSystemApp, (input: Parameters<ChatDomainService['openFileChangeInSystemApp']>[0]) => chat.openFileChangeInSystemApp(input))

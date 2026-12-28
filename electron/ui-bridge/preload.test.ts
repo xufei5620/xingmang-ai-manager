@@ -105,6 +105,16 @@ describe('1.0 UI bridge sandbox preload', () => {
     expect(exposed.xingmangPlatform).toBeUndefined()
   })
 
+  it('lists chat projects for one tool or all tools without passing an account or a directory', async () => {
+    const { api, invoke } = loadPreloadInSandbox()
+    await api.chat.listProjects({ providerId: 'codex', limit: 10 })
+    await api.chat.listProjects()
+    expect(invoke.mock.calls).toEqual([
+      ['xingmang-ui:chat.listProjects', { providerId: 'codex', limit: 10 }],
+      ['xingmang-ui:chat.listProjects'],
+    ])
+  })
+
   it('forwards invoke calls cleanly without appending empty undefined arguments', async () => {
     const { api, invoke } = loadPreloadInSandbox()
     await api.window.getState()

@@ -1025,6 +1025,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.listDrafts': assertNoArgs,
   'xingmang-ui:chat.saveDraft': validateSaveDraft,
   'xingmang-ui:chat.listConversations': validateListConversations,
+  'xingmang-ui:chat.listProjects': validateListConversations,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
   'xingmang-ui:chat.openFileChangeInSystemApp': validateFileChangeRef,
