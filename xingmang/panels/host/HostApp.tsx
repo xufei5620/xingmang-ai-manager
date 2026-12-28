@@ -53,6 +53,7 @@ import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from '.
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
+import { KnownPricesContext, useAccountPrices } from './settings/billing/known-prices'
 import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
 import { CloseWindowPrompt } from './settings/local/CloseWindowPrompt'
@@ -177,6 +178,7 @@ export function HostApp(props: HostAppProps) {
   useLeftoverClicks(hostState.phase === 'signed-out' || hostState.phase === 'expired' || signingInTo !== null)
 
   const owner = ownerOf(hostState)
+  const accountPrices = useAccountPrices(owner)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
@@ -484,7 +486,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
-    <UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
+    <KnownPricesContext value={accountPrices}><UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
       pages={settingsPages}
       open={openSettings}
       authenticated={hostState.authenticated}
@@ -504,7 +506,7 @@ export function HostApp(props: HostAppProps) {
       navigate={(id) => leaveSettings(() => openPage(id, 'page'))}
       openSection={openSection}
       onClose={() => leaveSettings()}
-    /></UnsavedTextProvider>
+    /></UnsavedTextProvider></KnownPricesContext>
   )
 
   // 没登录时一样能关窗口，三种样子都要放。
