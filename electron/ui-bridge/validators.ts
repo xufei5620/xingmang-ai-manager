@@ -1,4 +1,5 @@
 import { isRecord } from '../input-guards'
+import { isChatProjectDisplayName } from './core/chat-contract'
 import type {
   AccountChangePasswordInput,
   AccountEmailCodeInput,
@@ -37,6 +38,7 @@ import type {
   ChatUpdateConversationInput,
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
+  ChatUpdateProjectInput,
   SubscriptionBillingPreference,
   SubscriptionPaymentInput,
   SubscriptionPaymentProvider,
@@ -94,6 +96,7 @@ const CHAT_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste'
 const CHAT_ATTACHMENT_KINDS = new Set<ChatAttachmentKind>(['image', 'text', 'file'])
 const CHAT_PERMISSION_DECISIONS = new Set(['allow-once', 'allow-always', 'deny'] as const)
 const CHAT_PLAN_DECISIONS = new Set<ChatPlanDecision>(['continue-refining', 'start-execution'])
+const CHAT_PROJECT_PROVIDERS = new Set(['codex', 'claude', 'dsh'] as const)
 const CLIENT_REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 const WINDOW_RESTART_WORK = new Set(['chat', 'video-compose', 'video-image'] as const)
 const WINDOW_THEME_CHOICES = new Set<UiThemeChoice>(['light', 'dark', 'auto'])
@@ -646,6 +649,34 @@ function validateListConversations(args: readonly unknown[]): {
   }
 }
 
+function requireChatProjectId(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) fail('项目标识格式错误')
+  return value
+}
+
+function validateUpdateProject(args: readonly unknown[]): ChatUpdateProjectInput {
+  const raw = requireSingleArg(args)
+  if (!isRecord(raw)) fail('项目更新参数格式错误')
+  const { action } = raw
+  if (action === 'rename') {
+    const { projectId, displayName } = requirePlainObject(raw, ['action', 'projectId', 'displayName'], '项目改名参数')
+    if (displayName !== null && !isChatProjectDisplayName(displayName)) fail('项目名称格式错误')
+    return { action, projectId: requireChatProjectId(projectId), displayName: displayName === null ? null : displayName.trim() }
+  }
+  if (action !== 'pin' && action !== 'remove') fail('项目操作类型格式错误')
+  const fields = action === 'pin' ? ['action', 'projectId', 'providerId', 'pinned'] : ['action', 'projectId', 'providerId']
+  const obj = requirePlainObject(raw, fields, '项目更新参数')
+  const projectId = requireChatProjectId(obj.projectId)
+  const providerId = requireEnumValue(obj.providerId, CHAT_PROJECT_PROVIDERS, '工具标识')
+  if (action === 'pin') return { action, projectId, providerId, pinned: requireBoolean(obj.pinned, '项目置顶状态') }
+  return { action, projectId, providerId }
+}
+
+function validateReselectProjectFolder(args: readonly unknown[]): { readonly projectId: string } {
+  const obj = requirePlainObject(requireSingleArg(args), ['projectId'], '重新选择项目目录参数')
+  return { projectId: requireChatProjectId(obj.projectId) }
+}
+
 function validateConversationIdOnly(args: readonly unknown[]): { readonly conversationId: string } {
   const obj = requirePlainObject(requireSingleArg(args), ['conversationId'], '对话参数')
   return { conversationId: requireIdentifier(obj.conversationId, '对话标识') }
@@ -1026,6 +1057,8 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.saveDraft': validateSaveDraft,
   'xingmang-ui:chat.listConversations': validateListConversations,
   'xingmang-ui:chat.listProjects': validateListConversations,
+  'xingmang-ui:chat.updateProject': validateUpdateProject,
+  'xingmang-ui:chat.reselectProjectFolder': validateReselectProjectFolder,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
   'xingmang-ui:chat.openFileChangeInSystemApp': validateFileChangeRef,

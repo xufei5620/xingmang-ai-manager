@@ -539,6 +539,8 @@ describe('ui-services bootstrap host', () => {
       chat.saveDraft({ owner: { siteId: 'xm', userId: 1 }, conversationId: null, text: '字' }),
       chat.listConversations(),
       chat.listProjects(),
+      chat.updateProject({ action: 'rename', projectId: 'a'.repeat(64), displayName: '演示' }),
+      chat.reselectProjectFolder({ projectId: 'a'.repeat(64) }),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
       chat.updateConversationOptions({ conversationId: 'c1' }),
