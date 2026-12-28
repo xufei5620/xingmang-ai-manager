@@ -79,7 +79,7 @@ function PasswordRule({
   )
 }
 
-type LoginBusyAction = 'submit' | 'verify' | 'resend' | 'skip' | 'saved-account'
+type LoginBusyAction = 'submit' | 'verify' | 'resend' | 'skip' | 'saved-account' | 'classic'
 
 export function LoginPage(props: LoginPageProps) {
   const site = props.site ?? 'xingmang'
@@ -1390,6 +1390,17 @@ export function LoginPage(props: LoginPageProps) {
         </div>
         <div className="login-footer">
           <Button variant="quiet" onClick={props.onContactSupport}>联系客服</Button>
+          {props.onReturnToClassic && (
+            <Button
+              variant="quiet"
+              title="重新打开星芒，切回经典界面"
+              disabled={busy}
+              aria-busy={busyAction === 'classic' || undefined}
+              onClick={() => void runHostAction({ action: 'classic', run: props.onReturnToClassic })}
+            >
+              切回经典界面
+            </Button>
+          )}
         </div>
       </section>
       {legalDialogId && legalDocuments && legalDocuments.some((doc) => doc.id === legalDialogId) && (

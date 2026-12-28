@@ -63,6 +63,11 @@ function installFakeBridge() {
   let olderBytes = 97 * 1024 ** 2
   const setFolder = (change) => { folder = { ...folder, ...change }; emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder }) }
   window.xingmangUi = {
+    recovery: {
+      returnToClassic: record('returnToClassic', async () => setup.switchFailed
+        ? fail('UNAVAILABLE', '未能切换')
+        : ok({ restarting: true })),
+    },
     account: {
       getSession: async () => ok(session()),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
@@ -109,7 +114,7 @@ function installFakeBridge() {
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), retrySignIn: record('retrySignIn', async () => {
+    window: { getState: async () => ok({ platform: setup.platform ?? 'windows', maximized: false, theme: setup.theme ?? 'light' }), retrySignIn: record('retrySignIn', async () => {
       if (setup.signInLost) {
         offline = false
         signedOut = true
@@ -225,7 +230,8 @@ export default function register({ check, open, visit }) {
       installed = true
     }
     await open('首页5_消息')
-    await visit(page, '/xingmang/panels/host/index.html', setup.signedOut ? '.login-form' : '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify(setup)))
+    const url = '/xingmang/panels/host/index.html' + (setup.trial ? '?classic=1' : '')
+    await visit(page, url, setup.signedOut ? '.login-form' : '.composer', () => page.evaluate((value) => { window.name = value }, JSON.stringify(setup)))
   }
   async function openSettings(page, setup = {}, section) {
     await openHost(page, setup)
@@ -952,9 +958,50 @@ export default function register({ check, open, visit }) {
   check('a refused keychain is explained as soon as the sign-in page opens', async (page) => {
     await openHost(page, { signedOut: true, keychainRefused: true })
     await page.getByText('Mac 钥匙串未授权').waitFor()
+    assert.equal(await page.getByRole('button', { name: '切回经典界面' }).count(), 0)
     assert.deepEqual(await called(page, 'login'), [])
     await page.getByRole('button', { name: '重新打开星芒' }).click()
     assert.equal((await called(page, 'restartApp')).length, 1)
+  })
+
+  check('a refused keychain still lets a signed-out trial switch once without a tray or a login', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openHost(page, { trial: true, signedOut: true, keychainRefused: true, platform: 'macos', held: 'returnToClassic' })
+    await page.getByText('Mac 钥匙串未授权').waitFor()
+    const button = page.getByRole('button', { name: '切回经典界面' })
+    assert.equal(await button.count(), 1)
+    assert.equal(await page.getByRole('button', { name: '联系客服', exact: true }).isVisible(), true)
+    await button.dblclick()
+    assert.equal(await button.isDisabled(), true)
+    assert.deepEqual(await called(page, 'returnToClassic'), [[]])
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('正在切回经典界面').waitFor()
+    for (const name of ['login', 'restartApp', 'logout']) assert.deepEqual(await called(page, name), [])
+  })
+
+  check('a failed trial switch keeps the login draft and allows retry on Windows', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openHost(page, { trial: true, signedOut: true, capabilities: { supportsSavedAccountSwitch: false }, switchFailed: true, theme: 'dark' })
+    const field = page.locator('[data-login-field="u"]')
+    await field.fill('draft@example.com')
+    const button = page.getByRole('button', { name: '切回经典界面' })
+    assert.equal(await button.count(), 1)
+    await button.press('Enter')
+    await page.getByText('未切回经典界面，请重试').waitFor()
+    assert.equal(await field.inputValue(), 'draft@example.com')
+    await button.click()
+    assert.deepEqual(await called(page, 'returnToClassic'), [[], []])
+    assert.deepEqual(await called(page, 'login'), [])
+  })
+
+  check('signing in to another account while a trial session is active offers no interface switch', async (page) => {
+    await openHost(page, { trial: true })
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /old/ }).click()
+    await page.getByRole('button', { name: '返回 示例' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '切回经典界面' }).count(), 0)
+    assert.deepEqual(await called(page, 'returnToClassic'), [])
   })
 
   check('extra clicks on the sign-in button do not reach the home page', async (page) => {

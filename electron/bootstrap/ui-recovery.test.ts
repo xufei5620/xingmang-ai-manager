@@ -131,6 +131,31 @@ describe('ui recovery', () => {
     expect(customer.options.returnToClassic).not.toHaveBeenCalled()
   })
 
+  it('allows a trial switch from sign-in only while the main process still sees a signed-out account', async () => {
+    let signedOut = true
+    const { options, recovery } = createFixture({ isSignedOut: () => signedOut })
+    expect(await recovery.service.returnToClassic()).toEqual({ ok: true, data: { restarting: true } })
+    expect(options.returnToClassic).toHaveBeenCalledExactlyOnceWith('interface')
+    signedOut = false
+    await expect(recovery.service.returnToClassic()).rejects.toThrow('现在不能切回经典界面')
+    expect(options.returnToClassic).toHaveBeenCalledOnce()
+    recovery.fail('code-error')
+    await recovery.service.returnToClassic()
+    expect(options.returnToClassic).toHaveBeenLastCalledWith('crash')
+  })
+
+  it('keeps the build and lifecycle gates on sign-in and reports a cancelled switch', async () => {
+    const customer = createFixture({ canReturnToClassic: false, isSignedOut: () => true })
+    await expect(customer.recovery.service.returnToClassic()).rejects.toThrow('现在不能切回经典界面')
+    expect(customer.options.returnToClassic).not.toHaveBeenCalled()
+    const { recovery, options } = createFixture({ isSignedOut: () => true })
+    options.returnToClassic.mockResolvedValueOnce(false)
+    await expect(recovery.service.returnToClassic()).rejects.toThrow('没有切回经典界面')
+    recovery.dispose()
+    await expect(recovery.service.returnToClassic()).rejects.toThrow('现在不能切回经典界面')
+    expect(options.returnToClassic).toHaveBeenCalledOnce()
+  })
+
   it('keeps secrets out of the log', async () => {
     const { options, recovery } = createFixture()
     await recovery.service.reportFailure({ page: 'interface', message: 'failed with sk-abcdefghijklmnopqrstuvwxyz0123456789' })

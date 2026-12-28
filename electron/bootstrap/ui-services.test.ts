@@ -561,6 +561,36 @@ describe('ui-services bootstrap host', () => {
     expect(() => chat.subscribe(() => {})()).not.toThrow()
   })
 
+  it('switches a signed-out testing build back and forth without replacing user data or settings', async () => {
+    const dir = await makeTempUserDataDir()
+    const settings = path.join(dir, 'settings.json')
+    const draft = path.join(dir, 'draft.txt')
+    await fs.writeFile(settings, '{"theme":"dark"}')
+    await fs.writeFile(draft, '先前保存的内容')
+    const build = {
+      isPackaged: true,
+      metadata: { xingmangUi: '1.0', xingmangTestingBuild: true },
+      userDataDirectory: dir,
+      appRootDirectory: dir,
+      mainDirectory: path.join(dir, 'dist-electron'),
+    }
+    for (const [from, to] of [['1.0', 'classic'], ['classic', '1.0']] as const) {
+      const uiShell = resolveUiShellSelection(build)
+      expect(uiShell.activeUi).toBe(from)
+      expect(uiShell.trayUiSwitch?.targetUi).toBe(to)
+      const harness = createHostHarness(dir, from, true, { uiShell })
+      try {
+        expect(await harness.host.switchTrialUi()).toBe(true)
+        expect(harness.relaunchApp).toHaveBeenCalledOnce()
+        expect(resolveUiShellSelection(build).activeUi).toBe(to)
+        expect(await fs.readFile(settings, 'utf8')).toBe('{"theme":"dark"}')
+        expect(await fs.readFile(draft, 'utf8')).toBe('先前保存的内容')
+      } finally {
+        harness.host.dispose()
+      }
+    }
+  })
+
   it('registers nothing in classic mode while still allowing trial UI switch back to 1.0', async () => {
     const dir = await makeTempUserDataDir()
     const harness = createHostHarness(dir, 'classic', true)

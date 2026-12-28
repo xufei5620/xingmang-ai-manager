@@ -86,6 +86,9 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
   }
 
   if (!start) return null
+  // 与兜底页一样，地址只决定入口显隐。已登录时添加账号也会用到这个页面。
+  const canReturnToClassic = !returnTo && !host.authenticated && typeof window !== 'undefined'
+    && new URLSearchParams(window.location.search).get('classic') === '1'
   return (
     <LoginPage
       {...actions}
@@ -106,6 +109,10 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
       // 各家邮箱的网址不在允许打开的名单里，先请客户自己打开。
       onNotify={(text) => onNotify(text === mailboxOpenedText ? '请在浏览器中打开邮箱查看' : text)}
       onRestartApp={onRestartApp}
+      onReturnToClassic={canReturnToClassic ? async () => {
+        const result = await bridge.recovery.returnToClassic().catch(() => null)
+        return { toast: result?.ok ? '正在切回经典界面' : '未切回经典界面，请重试' }
+      } : undefined}
       onContactSupport={() => onOpenLink('support')}
       onOpenWebsite={(purpose) => {
         if (purpose !== 'mailbox') onOpenLink(purpose === 'terms' || purpose === 'privacy' ? purpose : 'account-website')
