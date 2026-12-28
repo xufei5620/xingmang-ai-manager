@@ -1,5 +1,5 @@
 import type { AccountWorkGate } from '../account-work-gate'
-import { BillingRejection } from '../billing-rejection'
+import { BillingRejection, buildUnidentifiedOrderMessage } from '../billing-rejection'
 import { NewApiAuthenticationError, NewApiNetworkError, NewApiSessionChangedError } from '../new-api-client'
 import type { NewApiBalance } from '../new-api-client'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
@@ -59,6 +59,9 @@ export function rejectUnconfirmedPrice(saved: boolean): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', saved
     ? '订单已保留，请先核对实付金额。'
     : '未收到订单号，无法核对实付金额。请先查看订单，避免重复付款。')
+}
+export function rejectUnidentifiedOrder(): never {
+  throw new BillingError('PAYMENT_WINDOW_REJECTED', buildUnidentifiedOrderMessage('订单发票'))
 }
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
