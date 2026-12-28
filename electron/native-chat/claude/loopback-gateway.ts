@@ -606,7 +606,7 @@ export function classifyUpstreamError(
   const extracted =
     redactedBody !== undefined ? extractRelayErrorDetail(redactedBody) : ''
   const detail = redactClaudeDiagnosticString(
-    extracted || fallbackDetail || `Upstream returned HTTP ${statusCode}`,
+    extracted || fallbackDetail.trim() || `HTTP ${statusCode}`,
     extraSecrets,
   )
 

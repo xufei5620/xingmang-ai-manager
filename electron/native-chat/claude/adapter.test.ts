@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { relayQuotaFailureMessages } from '../../relay-quota-failure'
 import { createNativeChatGuard } from '../guard'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
@@ -12,6 +13,7 @@ import {
   NATIVE_CHAT_GUARD_MESSAGES,
   NativeChatAdapterError,
   mapErrorToNativeChatError,
+  toStoredQuotaFailure,
   type NativeChatAdapterEvent,
   type NativeChatGuardEvent,
 } from '../types'
@@ -591,6 +593,49 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     }
     expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
     expect(fetchImpl).toHaveBeenCalledTimes(16)
+  })
+
+  it('keeps bare 401s out of quota receipts when Claude only emits a synthetic error', async () => {
+    const sb = makeSandbox()
+    const clients = vi.spyOn(streamClient, 'spawnClaudeStreamClient')
+    cleanups.push(() => { clients.mockRestore() })
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture-only' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'synthetic-error-leak',
+      },
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe(event => events.push(event))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    const callbacks = clients.mock.calls.at(-1)?.[0].callbacks
+    const onFrame = callbacks?.onFrame
+    if (!callbacks || !onFrame) throw new Error('missing Claude frame handler')
+    for (const [requestId, content] of [['bare', ''], ['blank', ' \t'], ['result', ''], ['forwarded', 'Provider synthetic error']] as const) {
+      callbacks.onFrame = frame => onFrame({
+        ...frame,
+        ...(frame.type === 'assistant' && { message: { model: '<synthetic>', content } }),
+        ...(frame.type === (requestId === 'result' ? 'result' : 'assistant') && { apiErrorStatus: 401 }),
+      })
+      await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: 'turn-failed', requestId }))
+      const last = events.at(-1)
+      if (last?.type !== 'turn-failed') throw new Error('missing synthetic refusal')
+      if (content.trim()) {
+        expect(last.error.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+      } else {
+        expect.soft(last.error).toMatchObject({
+          code: 'TOOL_NOT_CONFIGURED', retryable: false, actionHint: 'retry', customerMessage: relayQuotaFailureMessages.keyInvalid,
+        })
+        expect.soft(toStoredQuotaFailure(last.error)).toBeUndefined()
+      }
+    }
   })
 
   it('uses the current Claude message refusal even after a failed token count', async () => {

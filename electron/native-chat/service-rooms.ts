@@ -133,15 +133,27 @@ function withQuotaFailures(
   })
 }
 
-/** The order the tool gives stays as it is. A note goes behind everything that was said before it. */
-function withNotes(messages: readonly ChatMessageRecord[], notes: readonly ChatMessageRecord[]): ChatMessageRecord[] {
-  const all = [...messages]
+function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageRecord[], record?: IndexedConversation): void {
+  if (!notes.length) return
+  const last = messages.at(-1)
+  // The tool may timestamp the whole turn to the second. Its ending must
+  // stay last even on a one-message page. Only the local receipt identifies
+  // which questions belong to it, since the tool uses a different turn ID.
+  const localTurn = record?.receipts.at(-1)?.turnId
+  const ending = localTurn && last && (last.requestSent !== undefined || last.stopReason || (record?.lastStopReason && last.hasProgress))
+    ? last : undefined
+  let start = ending ? messages.findIndex(message => message.turnId === ending.turnId) : -1
   for (const note of notes) {
-    let index = all.length
-    while (index > 0 && all[index - 1].createdAt > note.createdAt) index--
-    all.splice(index, 0, note)
+    let index = messages.length
+    while (index > 0 && messages[index - 1].createdAt > note.createdAt) index--
+    if (ending && note.turnId === localTurn) {
+      messages.splice(Math.max(start, Math.min(index, messages.length - 1)), 0, { ...note, turnId: ending.turnId })
+    } else {
+      // An earlier question must not become a separate, actionable last turn.
+      if (ending) index = Math.min(index, start++)
+      messages.splice(index, 0, note)
+    }
   }
-  return all
 }
 
 /** A tool may keep whole seconds only. */
@@ -277,9 +289,11 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const boundary = older.at(-1)?.turnId
     while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
-    const explained = withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)
-    const combined = withNotes(explained, notes)
-    if (newest && !room.since && !restoreMissingTurn(combined, current)) explain(combined, current)
+    const combined = [...withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)]
+    const restoring = newest && !room.since
+    if (restoring && !restoreMissingTurn(combined, current)) explain(combined, current)
+    // Loading an earlier page can also bring in questions from the last turn.
+    insertNotes(combined, notes, !room.since && overlap === room.messages.length ? current : undefined)
     room.messages.splice(0, overlap, ...combined)
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'

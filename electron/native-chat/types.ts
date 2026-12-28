@@ -1345,6 +1345,12 @@ export function mapErrorToNativeChatError(
   const normalized = !nested && !options.inStream && statusCode === undefined && !rawMessage
     && (classified !== 'INSUFFICIENT_BALANCE' || !options.quotaContext
       || (error && typeof error === 'object' && 'chatErrorCode' in error && error.chatErrorCode === classified))
+  // A missing configuration shares this code. Only carry our exact key refusal through the guard.
+  if (normalized && rawCode === 'TOOL_NOT_CONFIGURED' && error && typeof error === 'object'
+    && 'chatErrorCode' in error && error.chatErrorCode === rawCode
+    && 'customerMessage' in error && error.customerMessage === relayQuotaFailureMessages.keyInvalid) {
+    explicitCustomerMessage = relayQuotaFailureMessages.keyInvalid
+  }
   const quota = classified && (error instanceof NativeChatAdapterError || normalized)
     ? classified
     : classifyChatQuotaError(options.inStream ? 200 : statusCode, payload, [rawMessage, rawKind].filter(Boolean).join(' '), options.quotaContext)

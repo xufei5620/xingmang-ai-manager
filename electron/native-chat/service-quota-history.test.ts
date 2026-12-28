@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatConversationDetail, ChatMessageRecord } from '../ui-bridge/core/chat-contract'
 import { readCodexTurn } from './history/codex'
 import { createClaudeTranscriptParser } from './history/claude'
@@ -9,6 +9,7 @@ import { createDeepSeekTranscriptParser } from './history/deepseek'
 import { buildHistoryPathScope } from './history/transcript'
 import type { HistoryMessageRecord } from './history/types'
 import { decodeNativeChatIndex, encodeNativeChatIndex } from './service-index-codec'
+import { createNativeChatQuestionLog } from './service-question-log'
 import type { NativeChatHistory } from './service-rooms'
 import { take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
@@ -87,6 +88,90 @@ describe('interrupted turns after restarting the service', () => {
       expect(first.answerText).toBe('已经做完')
     }
   }
+
+  it('keeps the interruption on the real last turn when the app closes during a question', async () => {
+    const questions = createNativeChatQuestionLog(fixture().root)
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], requireQuestion: {
+      questionId: 'format', questions: [{ id: 'format', question: '用哪种格式？', options: [], allowFreeText: true, multiSelect: false }],
+    } } }, { questions, now: () => new Date(start + 350).toISOString() })
+    const conversationId = await f.create()
+    const sent = take(await f.send(conversationId))
+    if (!sent.accepted) throw new Error('Expected the question to be accepted')
+    await vi.waitFor(async () => expect((await f.read(conversationId)).pendingRequest?.kind).toBe('question'))
+    const snapshot = await f.store.read(account)
+    await f.chat.dispose()
+    const [note] = await questions.read(account, conversationId)
+    expect(note).toMatchObject({ turnId: sent.turnId, question: { state: 'expired' } })
+    // Model an exit after the note was flushed but before the turn was settled.
+    await f.store.update(account, index => { index.conversations = snapshot.conversations })
+    const messages = codex('native', 'interrupted')
+    const again = f.build({ history: history(messages) })
+    const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+    expect(opened.messages).toMatchObject([{
+      turnId: 'native', status: 'stopped', stopReason: 'app-restarted', hasProgress: true, requestSent: true,
+    }])
+    const earlier = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+    expect(earlier.messages).toEqual([messages[0], { ...note, turnId: 'native' }])
+    const all = take(await again.getConversation({ conversationId }))
+    expect(all.messages).toEqual([...earlier.messages, ...opened.messages])
+    await checkNotice(all, '回答已中断')
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('keeps a confirmed refusal after a local question in %s history', async provider => {
+    const now = new Date(start).toISOString()
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], emitTurnFailed: balance } }, { now: () => now })
+    const conversationId = await f.create(provider)
+    const sent = take(await f.chat.sendMessage({ ...f.input(conversationId), text: words }))
+    if (!sent.accepted) throw new Error('Expected the question to be accepted')
+    await f.idle()
+    await f.chat.dispose()
+    const questions = createNativeChatQuestionLog(f.root)
+    await questions.append(account, conversationId, {
+      messageId: 'note', turnId: sent.turnId, role: 'system', content: '', status: 'completed', createdAt: now,
+      question: { requestId: 'ask', state: 'answered', items: [{ question: '用哪种格式？', selected: ['表格'] }] },
+    })
+    const claude = createClaudeTranscriptParser(() => scope)
+    const deepseek = createDeepSeekTranscriptParser(scope)
+    claude.row({ type: 'user', uuid: 'uuid-1', message: { role: 'user', content: words }, timestamp: now })
+    deepseek.row({ type: 'turn/start', data: { turn: 1 }, time: now })
+    deepseek.row({ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: words }] }, time: now })
+    const messages = provider === 'codex' ? codex('native', 'interrupted') : (provider === 'claude' ? claude : deepseek).finish().messages
+    const again = f.build({ history: history(messages), questions })
+    const opened = take(await again.getConversation({ conversationId }))
+    const summary = { runState: 'failed', lastStopReason: 'insufficient-balance', lastStopRequestSent: true }
+    expect(opened).toMatchObject(summary)
+    expect(opened.messages.filter(message => message.question)).toMatchObject([{ messageId: 'note', turnId: messages[0].turnId }])
+    expect(opened.messages.at(-1)).toMatchObject({ failure: toChatUiError(balance), requestSent: true })
+    expect(take(await again.listConversations()).items[0]).toMatchObject(summary)
+  })
+
+  it('keeps a question loaded on the previous page in the interrupted turn and preserves the retry warning', async () => {
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], emitTurnFailed: network } }, {
+      now: () => new Date(start + 2_000).toISOString(),
+    })
+    const conversationId = await f.create()
+    const sent = take(await f.send(conversationId))
+    if (!sent.accepted) throw new Error('Expected the question to be accepted')
+    await f.idle()
+    await f.chat.dispose()
+    const questions = createNativeChatQuestionLog(f.root)
+    await questions.append(account, conversationId, {
+      messageId: 'asked', turnId: sent.turnId, role: 'system', content: '', status: 'completed',
+      createdAt: new Date(start + 500).toISOString(),
+      question: { requestId: 'ask', state: 'answered', items: [{ question: '用哪种格式？', selected: ['表格'] }] },
+    })
+    const messages = codex('native', 'interrupted').map(message => message.role === 'user'
+      ? message : { ...message, createdAt: new Date(start + 1_000).toISOString() })
+    const again = f.build({ history: history(messages), questions })
+    const newest = take(await again.getConversation({ conversationId, limit: 1 }))
+    expect(newest.messages.at(-1)).toMatchObject({ stopReason: 'network-disconnected', hasProgress: false, requestSent: true })
+    take(await again.getConversation({ conversationId, beforeMessageId: newest.messages[0].messageId }))
+    const opened = take(await again.getConversation({ conversationId }))
+    expect(opened.messages.map(message => message.turnId)).toEqual(['native', 'native', 'native'])
+    expect(opened.messages[1].messageId).toBe('asked')
+    expect(opened.messages[2]).toEqual(newest.messages[0])
+  })
 
   it('stores only a validated Codex turn fingerprint and can still read an older receipt', async () => {
     const f = fixture({ defaultScript: { turnId: 'private-native-turn', deltas: [], emitTurnFailed: network } })
