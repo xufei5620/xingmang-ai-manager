@@ -8,7 +8,7 @@ import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import type { AccountDevices } from '../../../pages/account/types'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
-import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { useSettingsAction, type SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { saveBeforeLeaving } from '../../unsaved-work'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
@@ -20,7 +20,7 @@ import { useAvatar } from './use-avatar'
 
 interface LocalAccount {
   readonly session: AccountSessionSnapshot
-  readonly remembered: boolean
+  readonly remembered: boolean | null
 }
 
 const systemLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux' } as const
@@ -29,7 +29,7 @@ const systemLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux' } as c
 async function readLocalAccount(account: AccountDomainService): Promise<UiResult<LocalAccount, AccountErrorCode>> {
   const [session, remembered] = await Promise.all([account.getSession(), account.getRememberedLogin()])
   if (!session.ok) return session
-  return { ok: true, data: { session: session.data, remembered: remembered.ok && remembered.data.hasStoredCredential } }
+  return { ok: true, data: { session: session.data, remembered: remembered.ok ? remembered.data.hasStoredCredential : null } }
 }
 
 /** 改密码、重置密码出错时标红哪一格。认不出来的标在新密码那一格。 */
@@ -61,6 +61,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const loadLocal = useCallback(() => readLocalAccount(account), [account])
   const loadProfile = useCallback(() => account.getProfile(), [account])
   const { data: local, retry: retryLocal, refresh: refreshLocal } = useLoaded(loadLocal)
+  const clearing = useSettingsAction()
   const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
   const refresh = useCallback(() => {
     refreshLocal()
@@ -105,11 +106,11 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
     if (message) showToast({ text: message })
   }
 
-  async function changeRemember(remember: boolean) {
-    // 软件里不留密码原文，要记住只能在登录时勾选。
-    if (remember) return showToast({ text: '下次登录时勾选“记住密码”即可' })
-    const result = await toAction(() => account.clearRememberedLogin())
-    if (result.ok) refresh()
+  async function clearRemembered() {
+    const result = await clearing.run(() => toAction(() => account.clearRememberedLogin()))
+    if (!result) return
+    // 清除后不再保留上次读到的「已记住」，也不用重新联网读资料。
+    if (result.ok) retryLocal()
     else showToast({ text: result.message })
   }
 
@@ -119,6 +120,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         profile={{ kind, name, username: profile.username, email, avatarUrl: imageUrl, hasPassword: true }}
         devices={devices}
         rememberPassword={capabilities.supportsRememberLogin ? remembered : undefined}
+        clearingPassword={clearing.pending}
         onRename={capabilities.supportsDisplayNameUpdate ? async (displayName) => {
           const result = await toAction(() => account.updateDisplayName({ displayName }))
           if (result.ok) {
@@ -140,7 +142,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         onCopyUsername={copyUsername}
         needsNewPassword={needsNewPassword}
         onChangePassword={capabilities.supportsChangePassword ? () => setDialog('password') : undefined}
-        onRememberPasswordChange={(remember) => void changeRemember(remember)}
+        onRememberPasswordChange={() => void clearRemembered()}
         onReloadDevices={reloadDevices}
         onSignOutDevice={async (deviceSessionId) => {
           const result = await toAction(() => account.revokeLoginDevice({ deviceSessionId }))

@@ -66,8 +66,12 @@ function installFakeBridge() {
     account: {
       getSession: async () => ok(session()),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
-      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
-      clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
+      getRememberedLogin: async () => setup.rememberedReadFails ? fail('SERVER_ERROR', '暂时读不到') : ok({ identifier: 'demo', hasStoredCredential: remembered }),
+      clearRememberedLogin: record('clearRemembered', async () => {
+        if (setup.clearFails) return fail('SERVER_ERROR', '密码未能清除，请重试')
+        remembered = false
+        return ok({ cleared: true })
+      }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
       sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
       resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
@@ -80,7 +84,6 @@ function installFakeBridge() {
       cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
-      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
       listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
       removeSavedAccount: record('removeAccount', async ({ savedAccountId }) => {
         savedAccounts = savedAccounts.filter((entry) => entry.savedAccountId !== savedAccountId)
@@ -252,6 +255,34 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '保存' }).click()
     await page.getByText('昵称已修改').waitFor()
     assert.deepEqual(await called(page, 'rename'), [[{ displayName: '新名字' }]])
+  })
+
+  check('clearing a remembered password leaves instructions instead of an unusable switch', async (page) => {
+    await openSettings(page, { held: 'clearRemembered' })
+    await settings(page).getByText('demo@example.com').waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    const clear = settings(page).getByRole('button', { name: '清除已记住的密码' })
+    await clear.evaluate((button) => { button.click(); button.click() })
+    assert.equal(await clear.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await settings(page).getByText(/下次登录时勾选/).waitFor()
+    assert.equal(await clear.count(), 0)
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    assert.deepEqual(await called(page, 'clearRemembered'), [[]])
+  })
+
+  check('a failed remembered password read or clear never claims the password is gone', async (page) => {
+    await openSettings(page, { rememberedReadFails: true })
+    await settings(page).getByText('demo@example.com').waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    assert.equal(await settings(page).getByText(/下次登录时勾选/).count(), 0)
+    await settings(page).getByText(/暂时无法确认是否已记住密码/).waitFor()
+    await openSettings(page, { clearFails: true })
+    const clear = settings(page).getByRole('button', { name: '清除已记住的密码' })
+    await clear.click()
+    await page.getByText('密码未能清除，请重试').waitFor()
+    assert.equal(await clear.isEnabled(), true)
+    assert.equal(await settings(page).getByText(/下次登录时勾选/).count(), 0)
   })
 
   check('a profile that could not be read can be read again', async (page) => {

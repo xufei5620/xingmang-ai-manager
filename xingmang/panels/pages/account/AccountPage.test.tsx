@@ -27,6 +27,15 @@ function draw(change: Partial<AccountPageProps> = {}): string {
 }
 
 describe('account page', () => {
+  it('only offers to clear a remembered password and explains where to opt in', () => {
+    const saved = draw({ rememberPassword: true })
+    const empty = draw({ rememberPassword: false })
+    expect(saved).toContain('清除已记住的密码')
+    expect(empty).not.toContain('清除已记住的密码')
+    expect(empty).toContain('下次登录时勾选')
+    for (const html of [saved, empty]) expect(html).not.toContain('role="switch"')
+  })
+
   it('shows only what this account can do', () => {
     const html = draw()
     for (const hidden of ['修改昵称', '修改密码', '记住密码', '登录设备', '注销账号']) expect(html).not.toContain(hidden)
