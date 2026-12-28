@@ -4,6 +4,7 @@ import { resolveAntigravityManagedKey, type AntigravityManagedKey } from '../../
 import type { AccountSourceTarget } from '../../account-source-switch'
 import type { QueuedAccountWork } from '../../account-work-gate'
 import type { AntigravityProgress, AntigravityService, AntigravityTarget } from '../../antigravity-service'
+import { handOffInstallCancellation } from '../../install-cancellation'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
 import { parseWorkspace } from '../parsers/tools'
@@ -66,7 +67,8 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGua
     const feature = parsed === 'cli' ? 'install:antigravityCli' : 'install:antigravityDesktop'
     return runWhenOn(options.remoteFeatures, feature, toolInstallOffMessage(antigravityNames[parsed]), async () => {
       await ctx.assertInstallAccount(parsed === 'cli' ? 'antigravityCli' : 'antigravityDesktop')
-      return antigravity().install(parsed, resolveKey, report)
+      const signal = handOffInstallCancellation(sender)
+      return signal ? antigravity().install(parsed, resolveKey, report, signal) : antigravity().install(parsed, resolveKey, report)
     })
   })
 

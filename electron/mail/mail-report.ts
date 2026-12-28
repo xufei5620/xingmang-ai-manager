@@ -81,6 +81,7 @@ export function buildReportView(report: StoredReport, phase: MailRunPhase | null
     reportId: report.reportId, date: report.date, status: report.status, phase,
     receivedCount: report.mails.length + report.filtered.length,
     skippedCount: Object.values(report.skipped).reduce((total, count) => total + count, 0),
+    undatedCount: Object.values(report.undated ?? {}).reduce((total, count) => total + count, 0),
     items: report.mails.map((mail) => buildMailItem(mail, reminders, now)),
     filtered: countReasons(report.filtered),
     failedMailboxIds: report.failedMailboxIds,

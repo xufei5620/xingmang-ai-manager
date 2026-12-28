@@ -203,4 +203,53 @@ describe('hosted conversations for scheduled tasks', () => {
     chats.port.readLatestAnswer = async () => ({ ok: true, data: { status: 'found', text: '上次的', turnId: null } })
     expect(await port.readNewAnswer({ lease: alice, conversationId })).toBeNull()
   })
+
+  it('only forwards the receipt of the attached request, turn and original sign-in', async () => {
+    const chats = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    const subscribe = chats.port.subscribe
+    const events: AutomationConversationEvent[] = []
+    chats.port.subscribe = listener => subscribe(event => {
+      if (event.type === 'completed') {
+        listener({ ...event, clientRequestId: 'earlier', answer: '上一条' })
+        listener({ ...event, turnId: 'earlier', answer: '上一轮' })
+        listener({ ...event, sessionRevision: bob.sessionRevision, answer: '另一次登录' })
+      }
+      listener(event)
+    })
+    const port = createHostedConversations(() => chats.port, { pathOf: async () => null })
+    port.subscribe(event => events.push(event))
+    const opened = await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId: null })
+    if (!opened.ok) throw new Error(opened.reason)
+    await port.send({ lease: alice, conversationId: opened.conversationId, clientRequestId: number, text: '做日报' })
+    chats.changeLease(null)
+    expect(await port.stop({ lease: alice, conversationId: opened.conversationId })).toBe('unconfirmed')
+    chats.turns[0].complete('这一条')
+    expect(events).toMatchObject([{ type: 'turn-started' }, { type: 'completed', text: '这一条' }])
+  })
+
+  it('keeps listening for the matching closed receipt after an uncertain stop', async () => {
+    const chats = createFakeHostedChatPort({ origin: 'automation', lease: alice })
+    const subscribe = chats.port.subscribe
+    chats.port.subscribe = listener => subscribe(event => {
+      if (event.type === 'stopped') {
+        listener({ ...event, toolClosed: false })
+        listener({ ...event, turnId: 'earlier' })
+      }
+      listener(event)
+    })
+    const port = createHostedConversations(() => chats.port, { pathOf: async () => null })
+    const events: AutomationConversationEvent[] = []
+    const unsubscribe = port.subscribe(event => events.push(event))
+    const opened = await port.open({ lease: alice, title: '日报', providerId: 'codex', folderId: null })
+    if (!opened.ok) throw new Error(opened.reason)
+    const ref = { lease: alice, conversationId: opened.conversationId }
+    await port.send({ ...ref, clientRequestId: number, text: '做日报' })
+    await port.stop({ ...ref, forQuit: true })
+    expect(events).toMatchObject([
+      { type: 'turn-started' },
+      { type: 'stopped', clientRequestId: number, stillOpen: true },
+      { type: 'stopped', clientRequestId: number, stillOpen: false },
+    ])
+    unsubscribe()
+  })
 })

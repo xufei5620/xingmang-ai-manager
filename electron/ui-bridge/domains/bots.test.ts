@@ -12,6 +12,7 @@ function read(name: MethodName, value: unknown): unknown {
 
 const examples: Readonly<Partial<Record<MethodName, Record<string, unknown>>>> = {
   getCompanion: { companionId: 'a' },
+  saveRequestDraft: { text: '  每天  对账 📊  ' },
   addPreset: { kind: 'tidy' },
   describeDraft: { clientRequestId: 'r', request: '汇总销售表' },
   updateDraft: { draftId: 'd', revision: 2, name: '对账', avatar: 'owl', description: '核对', schedule: { frequency: 'weekly', weekday: 1, time: '09:00' }, ai: 'gpt', folderAllowed: true, webAllowed: false, addSite: 'example.com', selectedFileIds: ['f'] },
@@ -62,7 +63,16 @@ describe('bots domain input', () => {
   })
 
   it('does not log what the customer wrote', () => {
+    expect(botsDomain.methods.getRequestDraft.log).toBe('secret')
+    expect(botsDomain.methods.saveRequestDraft.log).toBe('secret')
     for (const name of ['describeDraft', 'updateDraft', 'tryDraft', 'updateSettings', 'updateNewsSettings', 'answerQuestion', 'saveMemory', 'updateTidyPlan'] as const) expect(botsDomain.methods[name].log, name).toBe('secret')
+  })
+
+  it('accepts a clear but never lets the page choose the account or exceed the request limit', () => {
+    expect(read('saveRequestDraft', { text: '' })).toEqual({ text: '' })
+    for (const input of [{ text: 'x', userId: 1 }, { text: 'x', siteId: 'xm' }, { text: 'x'.repeat(121) }, { text: null }, {}]) {
+      expect(() => read('saveRequestDraft', input)).toThrow()
+    }
   })
 
   it('refuses times, avatars and revisions that do not exist', () => {

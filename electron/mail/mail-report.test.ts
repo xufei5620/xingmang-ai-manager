@@ -49,6 +49,8 @@ describe('what leaves the main process', () => {
 
   it('counts every mail once and names no address', () => {
     const view = buildReportView(report, null, [{ mailId: 'mail-000001', mailboxId: mailboxA, dueDate: '2026-12-30', summary: '报价' }], now)
+    expect(view.undatedCount).toBe(0)
+    expect(buildReportView({ ...report, undated: { [mailboxA]: 3 } }, null, [], now)).toMatchObject({ receivedCount: 4, skippedCount: 10, undatedCount: 3 })
     expect(view).toMatchObject({ receivedCount: 4, skippedCount: 10, filtered: { bank: 1, verification: 1, custom: 0 }, rerun: { kind: 'none' } })
     expect(view.items.map(({ reminder }) => reminder)).toEqual(['on', 'unavailable'])
     expect(JSON.stringify([view, buildReportSummary(report), buildMailBody(report.mails[0]!)])).not.toMatch(/chen@example|mail-000009|matched|checkedKeywords/)

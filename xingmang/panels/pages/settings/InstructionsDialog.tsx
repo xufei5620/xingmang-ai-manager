@@ -5,7 +5,7 @@ import { FailureLine } from './SettingsParts'
 import { SettingsSubdialog } from './SettingsSubdialog'
 import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
 
-const maximumLength = 1500
+const maximumLength = 2000
 const suggestions = ['使用中文回答', '修改文件前先告知我', '代码附带注释', '回答尽量简洁'] as const
 
 /** 接在原来的后面：去掉末尾的句号分号，用分号隔开。放不下就不加。 */
@@ -52,7 +52,7 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       footer={<><Button variant="quiet" onClick={discard}>取消</Button><span className="xm-spacer" /><Button variant="primary" disabled={pending || length > maximumLength || draft.trim() === value.trim()} onClick={() => void save()}>保存</Button></>}
     >
       <h2>自定义指令</h2>
-      <p className="settings-lead">对新对话生效</p>
+      <p className="settings-lead">写入 Claude Code、Codex 和 Grok 的全局指令，对新对话生效。不适用于内置 DeepSeek。</p>
       <div className="settings-instructions">
         <textarea
           data-autofocus
@@ -66,7 +66,7 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
             setFailure(undefined)
           }}
         />
-        <span className={length > maximumLength ? 'over' : undefined}>{length.toLocaleString('en-US')} / 1,500</span>
+        <span className={length > maximumLength ? 'over' : undefined}>{length.toLocaleString('en-US')} / {maximumLength.toLocaleString('en-US')}</span>
       </div>
       <div className="settings-suggestions">
         <span>添加</span>

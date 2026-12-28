@@ -123,6 +123,7 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
       const store = createBotStore({ userDataPath: kit.userData, storage })
       const service = createBotsService({
         store: {
+          ...store,
           load: (owner) => clock.track((kit.failingLoads -= 1) >= 0 ? Promise.reject(new Error('读不出来')) : store.load(owner)),
           save: (owner, bot, isCurrent) => clock.track(store.save(owner, bot, isCurrent)),
           remove: (owner, botId) => clock.track(store.remove(owner, botId)),

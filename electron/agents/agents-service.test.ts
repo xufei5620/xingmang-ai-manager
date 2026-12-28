@@ -8,6 +8,7 @@ import type { ActiveProviderId } from '../catalog'
 import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
 import { classifyConnectionResponse } from '../connection-check'
 import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
+import { registerAntigravityHandlers } from '../ipc/handlers/antigravity'
 import type { IpcHandlerContext } from '../ipc/handlers/context'
 import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
 import { registerToolHandlers } from '../ipc/handlers/tools'
@@ -284,6 +285,78 @@ describe('agents service', () => {
       }
     },
   )
+
+  it('does not turn a manual WorkBuddy install into a failed task, alone or in a batch', async () => {
+    const finished = vi.fn()
+    const install = vi.fn(async () => { throw new Error('当前系统不支持一键安装') })
+    const app = createFixture({
+      'external-clients:scan': () => [{ tool: 'workbuddy', installed: false, installSupported: false }],
+      'external-clients:install': install,
+    }, undefined, { onInstallFinished: finished })
+    await app.ready()
+    expect(await app.service.install({ toolIds: ['workbuddy'] })).toMatchObject({
+      ok: false, error: { code: 'NOT_SUPPORTED', customerMessage: expect.stringContaining('自行安装') },
+    })
+    expect(await app.service.install({ toolIds: ['workbuddy', 'codex'] })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(install).not.toHaveBeenCalled()
+    expect(await app.statusOf('workbuddy')).toEqual({ kind: 'not-installed' })
+    expect(finished).toHaveBeenCalledExactlyOnceWith({ name: 'Codex', task: 'install', succeeded: true })
+  })
+
+  it.each(['antigravity', 'antigravity-desktop'] as const)('cancels only the current %s download and refuses to interrupt its installer', async (toolId) => {
+    const operations: Record<string, Handler> = {}
+    const registerTrustedHandler: IpcHandlerContext['registerTrustedHandler'] = (channel, handler) => {
+      if (channel === 'antigravity:install') operations[channel] = (args, target) => handler({ sender: target } as Parameters<typeof handler>[0], ...args)
+    }
+    const checking = deferred<void>()
+    const writing = deferred<void>()
+    const finished = vi.fn()
+    const signals: AbortSignal[] = []
+    const install = vi.fn(async (target: string, _resolve: unknown, report: (event: object) => void, signal?: AbortSignal) => {
+      if (!signal) throw new Error('没有收到取消信号')
+      signals.push(signal)
+      report({ target, phase: 'downloading', percent: 42 })
+      if (signals.length === 1) {
+        await new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+      } else {
+        report({ target, phase: 'installing', percent: null })
+        await writing.promise
+        throw new Error('安装程序出现错误')
+      }
+    })
+    registerAntigravityHandlers({
+      registerTrustedHandler, assertInstallAccount: () => checking.promise,
+      options: {}, service: { antigravity: { install, bindFollowKey: vi.fn() } },
+    } as unknown as IpcHandlerContext, { confirmNewLaunchWorkspace: vi.fn() })
+    const app = createFixture(operations, undefined, { onInstallFinished: finished })
+    await app.ready()
+    try {
+      await app.service.install({ toolIds: [toolId] })
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: true })
+      checking.resolve()
+      await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+      expect(install).not.toHaveBeenCalled()
+      await app.service.install({ toolIds: [toolId] })
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ step: 'download', percent: 42, cancellable: true }))
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' }))
+      expect(signals[0].aborted).toBe(true)
+      expect(finished).not.toHaveBeenCalled()
+      expect(app.notices()).toEqual([])
+      await app.service.install({ toolIds: [toolId] })
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ step: 'install', cancellable: false }))
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '正在安装，请稍等。' } })
+      expect(signals[1].aborted).toBe(false)
+      writing.resolve()
+      await vi.waitFor(async () => expect(await app.statusOf(toolId)).toMatchObject({ kind: 'failed', detail: '安装程序出现错误' }))
+      expect(finished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ succeeded: false }))
+    } finally {
+      checking.resolve()
+      writing.resolve()
+      app.service.dispose()
+    }
+  })
 
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()

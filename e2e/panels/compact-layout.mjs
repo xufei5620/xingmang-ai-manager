@@ -124,6 +124,25 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  check('the payment dialogs keep every button on screen in the smallest window', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, compact]) {
+      await page.setViewportSize(viewport)
+      for (const screen of ['付款1_等待支付', '付款2_支付成功', '付款3_未到账', '付款4_失败']) {
+        await open(screen, '.pay-dialog')
+        await page.evaluate(() => { document.documentElement.dataset.largeText = 'true' })
+        const cut = await page.locator('.pay-dialog').evaluate((dialog) => {
+          const { bottom } = dialog.getBoundingClientRect()
+          const body = dialog.querySelector('.pay-body')
+          return {
+            buttons: [...dialog.querySelectorAll('.pay-actions button')].filter((button) => button.getBoundingClientRect().bottom > Math.min(bottom, innerHeight)).map((button) => button.textContent),
+            scrolled: body.scrollHeight - body.clientHeight,
+          }
+        })
+        assert.deepEqual(cut, { buttons: [], scrolled: 0 }, `${screen} ${viewport.width}x${viewport.height}`)
+      }
+    }
+  })
+
   check('the narrow orders table has room for the type heading and subscription names', async (page) => {
     await page.setViewportSize(compact)
     await open('设置_订单发票_1订单', '.order-table .rec-line')

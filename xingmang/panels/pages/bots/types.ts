@@ -6,6 +6,7 @@ import type {
   CompanionOverview,
   CompanionSchedule,
 } from '../../../core/companion-contract'
+import type { UiResult } from '../../../core/common'
 import type { ReactNode } from 'react'
 import type { ToastMessage } from '../../ui/Toast'
 import type { BackTarget } from '../../ui/BackButton'
@@ -24,7 +25,7 @@ export interface MailBot {
 
 export type BotsView =
   | { readonly page: 'overview' }
-  /** request 是刚停下的那句话，放回输入框。 */
+  /** 只在刚提交或主动点「重新描述」「停止」时带上原话。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
   | { readonly page: 'detail'; readonly bot: CompanionDetail }
 
@@ -112,7 +113,18 @@ export interface BotsActions {
   onNotify(message: ToastMessage): void
 }
 
+export interface RequestDraft {
+  read(): Promise<UiResult<string | null>>
+  save(text: string): Promise<UiResult<null>>
+  /** 上一页离开时还没写完的那一笔，在这个账号下等它回来。 */
+  readonly pending?: { readonly text: string; readonly done: Promise<UiResult<null>> }
+  handled(done: Promise<UiResult<null>>): void
+  /** 失败已经交给本页的离开询问。退出和换人仍需看到它，直到客户离开编辑框。 */
+  showFailure(done: Promise<UiResult<null>>): () => void
+}
+
 export interface BotsPageProps {
+  readonly requestDraft?: RequestDraft
   readonly view: BotsView
   readonly overview: CompanionOverview
   readonly mail: MailBot | null

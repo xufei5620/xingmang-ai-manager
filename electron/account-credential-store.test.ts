@@ -87,6 +87,55 @@ describe('AccountCredentialStore', () => {
     await expect(store.read()).resolves.toBeNull()
   })
 
+  it('checks the identifier inside the write queue so a pending save cannot be cleared by the previous owner', async () => {
+    const store = new AccountCredentialStore(tempFilePath(), fakeStorage())
+    await store.save('alice', 'first')
+    const save = store.save('bob', 'second')
+    const clear = store.clear((identifier) => {
+      if (identifier !== 'alice') throw new Error('owner changed')
+    })
+    await save
+    await expect(clear).rejects.toThrow('owner changed')
+    await expect(store.read()).resolves.toMatchObject({ identifier: 'bob' })
+    await store.clear((identifier) => { expect(identifier).toBe('bob') })
+    await expect(store.read()).resolves.toBeNull()
+  })
+
+  it('reads an existing v1 file and preserves unreadable bytes on a guarded clear', async () => {
+    const file = tempFilePath()
+    const store = new AccountCredentialStore(file, fakeStorage())
+    const previous = Buffer.from('enc:{"version":1,"identifier":"alice","password":"previous"}').toString('base64')
+    fs.writeFileSync(file, previous)
+    await expect(store.read()).resolves.toMatchObject({ version: 1, identifier: 'alice' })
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+    fs.writeFileSync(file, 'unreadable')
+    await expect(store.clear((identifier) => {
+      if (identifier !== 'alice') throw new Error('unknown owner')
+    })).rejects.toThrow('unknown owner')
+    expect(fs.readFileSync(file, 'utf8')).toBe('unreadable')
+  })
+
+  it('distinguishes unreadable credentials from a missing file for the profile only', async () => {
+    const file = tempFilePath()
+    const store = new AccountCredentialStore(file, fakeStorage())
+    await expect(store.read('profile')).resolves.toBeNull()
+    fs.writeFileSync(file, 'unreadable')
+    await expect(store.read('profile')).rejects.toThrow()
+    await expect(store.read()).resolves.toBeNull()
+    expect(fs.readFileSync(file, 'utf8')).toBe('unreadable')
+  })
+
+  it('waits for the final owner check before removing a credential', async () => {
+    const store = new AccountCredentialStore(tempFilePath(), fakeStorage())
+    await store.save('alice', 'first')
+    const check = Promise.reject(new Error('owner changed'))
+    // Observe the rejection even on a client that discards the guard's promise.
+    void check.catch(() => undefined)
+    const clear = store.clear(() => check)
+    await expect(clear).rejects.toThrow('owner changed')
+    await expect(store.read()).resolves.toMatchObject({ identifier: 'alice' })
+  })
+
   it('degrades to "nothing remembered" when encryption is unavailable, and never writes plaintext', async () => {
     const filePath = tempFilePath()
     const unavailable = fakeStorage({ isEncryptionAvailable: () => false })

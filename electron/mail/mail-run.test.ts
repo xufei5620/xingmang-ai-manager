@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { StoredReport } from './mail-records'
+import { parseMailReport, type StoredReport } from './mail-records'
 import { mailboxA, mailboxB, mailRules, storedConclusion, storedMail, storedReport } from './mail-records.test-support'
 import {
-  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, isEmptyReport, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, resolveFailedStatus, reviewMail, selectBatch,
+  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, isEmptyReport, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, resolveFailedStatus, reviewMail, selectBatch,
 } from './mail-run'
 
 const bankOff = mailRules({ filtered: { bank: false, medical: true, payroll: true } })
@@ -69,6 +69,24 @@ describe('putting a day together', () => {
   it('gives mail left over yesterday another try', () => {
     const merged = mergeReceived(storedReport(), storedReport({ mails: [storedMail('1', { state: 'unsent' })] }), [outcome()], () => undefined, mailRules())
     expect(merged.mails[0]!.state).toBe('waiting')
+  })
+
+  it('keeps only the identity and handover flag while a recheck is outstanding and drops them on disconnect', () => {
+    const mail = storedMail('1', { truncated: true })
+    const previous = storedReport({ mails: [mail] })
+    const recheck = { mailId: mail.mailId, mailboxId: mailboxA, wasSent: false }
+    const pending = mergeReceived(storedReport(), previous, [outcome({ skipped: 1, recheckIds: new Set([mail.mailId]) })], () => undefined, mailRules({ blockedKeywords: ['官司'] }))
+    expect(pending).toMatchObject({ mails: [], filtered: [], rechecks: [recheck], skipped: { [mailboxA]: 1 } })
+    expect(parseMailReport(JSON.parse(JSON.stringify(pending)))).toEqual(pending)
+    expect(parseMailReport({ ...pending, rechecks: [{ ...recheck, wasSent: 'no' }] })).toBeNull()
+    const sent = adoptOutcomes(pending, storedReport({ mails: [{ ...mail, state: 'sent' }] }))
+    expect(sent.rechecks).toEqual([{ ...recheck, wasSent: true }])
+    const restored = mergeReceived(storedReport(), sent, [outcome({ received: [storedMail('1')] })], () => undefined, mailRules())
+    expect(restored.mails[0]?.state).toBe('unknown')
+    expect(selectBatch(restored, mailRules()).mails).toEqual([])
+    const disconnected = removeMailbox(sent, mailboxA)
+    expect(listMailboxIds([disconnected], []).size).toBe(0)
+    expect(disconnected.rechecks).toEqual([])
   })
 })
 
@@ -180,6 +198,28 @@ describe('writing down the result', () => {
 })
 
 describe('disconnecting a mailbox', () => {
+  it('keeps date counts only for outstanding messages from the right mailbox', () => {
+    const previous = storedReport({ skipped: { [mailboxA]: 3, [mailboxB]: 5 }, undated: { [mailboxA]: 2, [mailboxB]: 3 } })
+    const merged = mergeReceived(storedReport(), previous, [
+      outcome({ failure: 'unreachable' }), outcome({ mailboxId: mailboxB, skipped: 2, undated: 1 }),
+    ], () => undefined, mailRules())
+    expect(merged).toMatchObject({ skipped: { [mailboxA]: 3, [mailboxB]: 2 }, undated: { [mailboxA]: 2, [mailboxB]: 1 } })
+    expect(parseMailReport(merged)).toEqual(merged)
+    const remaining = removeMailbox(merged, mailboxA)
+    expect(remaining.undated).toEqual({ [mailboxB]: 1 })
+    expect(isEmptyReport(remaining)).toBe(false)
+    expect(listMailboxIds([remaining], [])).toEqual(new Set([mailboxB]))
+    expect(isEmptyReport(removeMailbox(remaining, mailboxB))).toBe(true)
+  })
+
+  it('accepts legacy reports but rejects inconsistent date counts on disk', () => {
+    const report = storedReport({ skipped: { [mailboxA]: 2 } })
+    expect(parseMailReport(report)).toEqual(report)
+    for (const undated of [{ [mailboxA]: 3 }, { [mailboxA]: -1 }, { [mailboxB]: 1 }]) {
+      expect(parseMailReport({ ...report, undated })).toBeNull()
+    }
+  })
+
   it('removes only its own mail', () => {
     const report = storedReport({ status: 'result-unknown', mails: [storedMail('1', { state: 'unknown' }), storedMail('2', { mailboxId: mailboxB, state: 'done' })], skipped: { [mailboxA]: 1, [mailboxB]: 2 }, failedMailboxIds: [mailboxA] })
     expect(removeMailbox(report, mailboxA)).toMatchObject({ status: 'ready', mails: [{ mailboxId: mailboxB }], skipped: { [mailboxB]: 2 }, failedMailboxIds: [] })

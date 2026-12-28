@@ -1004,6 +1004,108 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(1)
   })
 
+  it('does not open a conversation when sign-in ends during the scheduled claim write', async () => {
+    const { fixture } = await createWithTask()
+    fixture.disk.onWrite = () => {
+      fixture.disk.onWrite = () => {}
+      void fixture.service.switchAccount(null)
+    }
+    await fixture.advanceTo(nine)
+    await fixture.service.switchAccount(alice)
+    expect(fixture.conversations.opened).toHaveLength(0)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'stopped', requestCount: 0 }])
+  })
+
+  it('does not reconnect an opening trial after sign-in ends', async () => {
+    const fixture = await createSignedIn()
+    let release!: () => void
+    const opening = new Promise<void>((resolve) => { release = resolve })
+    fixture.conversations.behavior.open = async () => {
+      await opening
+      return { ok: true, conversationId: 'trial', folderName: null }
+    }
+    let reconnects = 0
+    fixture.conversations.behavior.reconnect = async () => {
+      reconnects += 1
+      return { ok: true }
+    }
+    await fixture.service.tryTask({ clientRequestId: requestId(1), taskId: null, draft })
+    expect(fixture.conversations.opened).toHaveLength(1)
+    await fixture.service.switchAccount(null)
+    release()
+    await fixture.settle()
+    expect(reconnects).toBe(0)
+    expect(fixture.conversations.sent).toHaveLength(0)
+  })
+
+  it('does not make up a missed slot after a temporary write failure at expiry', async () => {
+    const { fixture } = await createWithTask()
+    fixture.disk.failing = true
+    await fixture.service.expireAccount()
+    fixture.disk.failing = false
+    await fixture.advanceTo(new Date(2026, 11, 26, 10))
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 2 })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 26, 11))
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs).toEqual([])
+    await fixture.advanceTo(new Date(2026, 11, 27, 9))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('keeps the expiry mark until the first successful save after signing back in', async () => {
+    const { fixture } = await createWithTask()
+    fixture.disk.failing = true
+    await fixture.service.expireAccount()
+    await fixture.advanceTo(new Date(2026, 11, 26, 10))
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 2 })
+    await fixture.settle()
+    expect(fixture.errors).toHaveLength(2)
+    await fixture.service.switchAccount(null)
+    fixture.disk.failing = false
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 3 })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 26, 11))
+    expect(fixture.conversations.sent).toHaveLength(0)
+    expect((await fixture.overview()).runs).toEqual([])
+
+    // 写成以后再正常关掉一夜，第二天错过的那次仍应补跑。
+    await fixture.service.switchAccount(null)
+    await fixture.advanceTo(new Date(2026, 11, 27, 10))
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 4 })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 27, 11))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('does not report a failed publish or read providers for a session that expired while loading', async () => {
+    const fixture = createFixture()
+    let lookups = 0
+    fixture.conversations.port.listAiOptions = async () => {
+      lookups += 1
+      return []
+    }
+    fixture.service.subscribe(() => {})
+    await fixture.service.switchAccount(alice)
+    await fixture.service.expireAccount()
+    await fixture.settle()
+    expect(lookups).toBe(0)
+    expect(fixture.errors).toEqual([])
+  })
+
+  it('keeps a completion already received at expiry without notifying the next sign-in', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '已完成' })
+    await fixture.service.expireAccount()
+    await fixture.service.switchAccount({ ...alice, sessionRevision: 3 })
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'completed', summary: '已完成' }])
+    expect(fixture.notices).toEqual([])
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect(fixture.conversations.stopped).toHaveLength(0)
+  })
+
   it('stops running work when the account changes and ignores what arrives late', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)

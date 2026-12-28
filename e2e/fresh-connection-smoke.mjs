@@ -43,6 +43,7 @@ const path = require('node:path')
 const tcp = require('node:net')
 const { app, net, session } = require('electron')
 const { createChromiumSessionFetch } = require('./chromium-session-fetch.js')
+const { createDirectFirstFetch } = require('./direct-first-fetch.js')
 
 app.commandLine.appendSwitch('disable-quic')
 if (process.env.XM_SMOKE_HTTP2 === 'off') app.commandLine.appendSwitch('disable-http2')
@@ -187,6 +188,54 @@ async function main() {
     await (await call(plain + '/chat', post('paid'))).text()
     assert.equal(proxied, 4)
   })
+
+  // 只许经代理上网的公司网络：.invalid 这个名字哪儿都解析不出来，只有代理知道它在哪。首页对话先直接连
+  // （direct-first-fetch.ts），这时改走跟随系统代理的那条路；代理没了再改回来。
+  await check('a chat message on a network that only lets the proxy out arrives once, and keeps working when the proxy goes', async () => {
+    const seen = []
+    const proxy = http.createServer((request, response) => {
+      seen.push(request.method + ' ' + request.url + ' ' + request.headers.authorization)
+      const target = new URL(request.url)
+      const forwarded = http.request(plain + target.pathname, { method: request.method, headers: request.headers }, (answer) => {
+        response.writeHead(answer.statusCode, answer.headers)
+        answer.pipe(response)
+      })
+      forwarded.on('error', () => request.socket.destroy())
+      request.pipe(forwarded)
+    })
+    const proxyPort = await listen(proxy)
+    const target = freshSession()
+    await target.setProxy({ proxyRules: '127.0.0.1:' + proxyPort, proxyBypassRules: '<-loopback>' })
+    await target.closeAllConnections()
+    const message = (extra) => ({ method: 'POST', body: Buffer.from('paid'), redirect: 'error', headers: new Headers({ authorization: 'Bearer test', 'content-type': 'application/json' }), ...extra })
+    const outside = 'http://relay.invalid'
+    await assert.rejects(fetch(outside + '/chat', message()), 'the fetch of Node must not get out here, or this checks nothing')
+    const call = createDirectFirstFetch({ direct: fetch, session: chromiumSessionFetch(target) })
+    assert.equal(await (await call(outside + '/chat', message())).text(), 'ok')
+    assert.deepEqual([seen, received], [['POST http://relay.invalid/chat Bearer test'], ['POST /chat 4']])
+    const streaming = await call(outside + '/stream', message())
+    const reader = streaming.body.getReader()
+    assert.equal(Buffer.from((await reader.read()).value).toString(), 'first ')
+    streamGate()
+    assert.equal(Buffer.from((await reader.read()).value).toString(), 'last')
+    await assert.rejects(call(outside + '/drop', message()))
+    assert.equal(count('/drop'), 1)
+    await assert.rejects(call(outside + '/moved', message()))
+    assert.equal(count('/moved'), 1)
+    assert.equal(count('/models'), 0)
+    // 停在一半：回答断开，不会再发一次。
+    const following = createDirectFirstFetch({ direct: fetch, session: chromiumSessionFetch(target) })
+    const controller = new AbortController()
+    const stopped = await following(outside + '/stream', message({ signal: controller.signal }))
+    controller.abort()
+    await assert.rejects(stopped.text())
+    assert.equal(count('/stream'), 2)
+    proxy.closeAllConnections()
+    await new Promise((resolve) => proxy.close(resolve))
+    received.length = 0
+    assert.equal(await (await following(plain + '/chat', message())).text(), 'ok')
+    assert.deepEqual(received, ['POST /chat 4'])
+  })
 }
 
 // 上传很慢、这段时间服务器一个字没回：HTTP/2 上 Chromium 会先问一声对方还在不在（PING），没等到回应就换一条
@@ -238,6 +287,7 @@ app.whenReady().then(process.env.XM_SMOKE_HTTP2 ? slowUpload : main).then(() => 
 
 try {
   transpile('chromium-session-fetch')
+  transpile('direct-first-fetch')
   createCertificate()
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fresh-connection-smoke', main: 'main.js' }))
   fs.writeFileSync(path.join(root, 'main.js'), mainScript)

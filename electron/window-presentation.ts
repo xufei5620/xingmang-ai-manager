@@ -198,6 +198,11 @@ export function applyWindowTheme(
   })
 }
 
+export interface MacMenuUiSwitch {
+  readonly label: string
+  onSwitch(): void
+}
+
 // A role item without a label shows Electron's built-in English name ("Undo",
 // "Quit …", "Bring All to Front"). Labels keep the role, so accelerators and
 // system behaviour stay the native ones; togglefullscreen's label is fixed
@@ -206,6 +211,7 @@ export function buildMacApplicationMenuTemplate(
   appName: string,
   onNavigate: (target: RendererNavigationTarget) => void,
   onUiScale: (shortcut: UiScaleShortcut, focusedWindow: BaseWindow | undefined) => void,
+  uiSwitch?: MacMenuUiSwitch,
 ): MenuItemConstructorOptions[] {
   return [
     {
@@ -221,6 +227,7 @@ export function buildMacApplicationMenuTemplate(
           accelerator: 'CmdOrCtrl+,',
           click: () => onNavigate('settings'),
         },
+        ...(uiSwitch ? [{ id: 'switch-ui', label: uiSwitch.label, click: uiSwitch.onSwitch }] : []),
         { type: 'separator' },
         { role: 'services', label: '服务' },
         { type: 'separator' },

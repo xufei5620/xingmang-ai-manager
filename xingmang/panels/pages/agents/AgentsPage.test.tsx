@@ -74,6 +74,29 @@ describe('AgentsPage', () => {
     expect(card(html, 'Grok')).not.toContain('安装</button>')
   })
 
+  it('keeps a manual WorkBuddy setup out of bulk installation', () => {
+    const tools = withStatus(withStatus(agentTools, 'antigravity', { status: { kind: 'installed' } }), 'workbuddy', { status: { kind: 'not-installed' } })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, 'WorkBuddy')).toContain('安装</button>')
+    expect(card(html, 'WorkBuddy')).toContain('需自行安装')
+    expect(card(html, 'WorkBuddy')).not.toContain('重试')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
+  })
+
+  it('does not offer to resume a manual WorkBuddy setup after an interrupted install', () => {
+    const tools = withStatus(agentTools, 'workbuddy', { status: { kind: 'not-installed', interrupted: true } })
+    const shown = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), 'WorkBuddy')
+    expect(shown).toContain('需自行安装')
+    expect(shown).not.toMatch(/上次没装完|继续安装|打开<\/button>/)
+  })
+
+  it.each([['antigravity', 'Antigravity'], ['antigravity-desktop', 'Antigravity 桌面端']] as const)('explains why %s can no longer be cancelled', (id, name) => {
+    const tools = withStatus(agentTools, id, { status: { kind: 'running', step: 'install', percent: null, uncancellable: true } })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, name)).toContain('正在安装，请稍等')
+    expect(card(html, name)).not.toContain('取消安装')
+  })
+
   it('hides cancel once the system installer has taken over', () => {
     const running = { kind: 'running', percent: null, step: 'install' } as const
     const cancellable = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'grok', { status: running })} />)

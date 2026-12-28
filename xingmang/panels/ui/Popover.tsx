@@ -10,6 +10,8 @@ import { listFocusable, useTopLayerKeys } from './use-top-layer-keys'
  * 传元素本身，不传 ref：它挂上的那一刻，已经等着的弹窗要能跟着画出来。
  */
 export const OverlayRootContext = createContext<HTMLElement | null>(null)
+/** 菜单里改问客户时，「继续编辑」要连菜单一起收起，才能回到底下的输入框。 */
+export const ClosePopoverContext = createContext<(() => void) | null>(null)
 
 interface PopoverProps {
   anchor: RefObject<HTMLElement | null>
@@ -121,7 +123,7 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
         style={{ width, outline: 0, ...position, maxHeight: popoverMaxHeight(position) }}
         onKeyDown={moveFocus}
       >
-        {children}
+        <ClosePopoverContext value={onClose}>{children}</ClosePopoverContext>
       </div>
     </>,
     overlayRoot,

@@ -17,6 +17,8 @@ export interface StoredPayment {
   payable: { amount: number; currency: string } | null
   topupAmount: number | null
   creditedUsd: number | null
+  /** 其中送的。这一项出来以前存的记录没有它，照样读得出来，只是不提赠送。 */
+  bonusUsd?: number
   planId: number | null
   planTitle: string | null
   createdAt: string
@@ -69,9 +71,11 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
     || !nullable(value.planId, item => Number.isSafeInteger(item)) || !nullable(value.planTitle, item => text(item, storedPlanTitleLength))) return null
   const payable = readPrice(value.payable)
   if (value.payable !== null && !payable) return null
+  // 赠送只是到账数里的一部分，对不上的当作没记，不因为它丢掉整笔付款。
+  const bonus = amount(value.bonusUsd) && amount(value.creditedUsd) && value.bonusUsd > 0 && value.bonusUsd < value.creditedUsd ? { bonusUsd: value.bonusUsd } : {}
   const { tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt, latestSubscriptionId } = value as unknown as StoredPayment
   return {
-    tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt,
+    tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, ...bonus, planId, planTitle, createdAt, expiresAt,
     acknowledged: value.acknowledged === true,
     ...(isRecord(value.confirmation) && { confirmation: { quoted: readPrice(value.confirmation.quoted) } }),
     ...((value.receipt === 'success' || value.receipt === 'crediting' || value.receipt === 'review') && { receipt: value.receipt }),

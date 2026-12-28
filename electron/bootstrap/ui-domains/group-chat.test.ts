@@ -188,6 +188,55 @@ describe('the group chat domain', () => {
     expect(events).toEqual([])
   })
 
+  it('keeps work on renewal, cancels the page picture on expiry and continues only when asked', async () => {
+    const draw = vi.spyOn(pictures, 'draw').mockImplementationOnce(({ signal }) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason))
+    }))
+    try {
+      const { groupId } = await start()
+      const { turn, folder } = turnOf('codex')
+      fs.writeFileSync(path.join(folder, 'index.html'), 'new')
+      turn.complete('好了')
+      await until(async () => expect((await state()).members[1].state).toBe('ready'))
+      const picture = runtime.service.getPagePicture({ groupId, providerId: 'codex', version: 1, device: 'phone' })
+      await until(() => expect(draw).toHaveBeenCalledTimes(1))
+      const signal = draw.mock.calls[0][0].signal
+      const previous = lease!
+      runtime.accountChanged?.({ previous, lease, userChanged: false })
+      expect(signal?.aborted).toBe(false)
+      expect(runtime.activeWork?.()).toMatchObject([{ count: 2 }])
+
+      const partial = turnOf('claude').turn
+      partial.text('第一段')
+      events.length = 0
+      lease = null
+      chats.changeLease(null)
+      // 过期只停正在回复的对话，不会有整个对话服务的 account-reset，也没有切换收尾。
+      runtime.accountChanged?.({ previous, lease, userChanged: true })
+      chats.restart()
+      expect(partial.settled).toBe('stopped')
+      expect(turnOf('dsh').turn.settled).toBe('stopped')
+      expect(signal?.aborted).toBe(true)
+      expect(await picture).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
+      expect(runtime.activeWork?.()).toEqual([])
+      expect(events).toEqual([])
+
+      lease = { ...previous, sessionRevision: 2 }
+      chats.accountSwitched(lease)
+      runtime.transitionSettled?.()
+      expect((await state()).members[2]).toMatchObject({ state: 'stopped', answer: '第一段', failure: null })
+      expect(chats.turns).toHaveLength(3)
+      const resume = { groupId, providerId: 'claude', clientRequestId: 'request-2' }
+      data(await runtime.service.resume(resume))
+      data(await runtime.service.resume(resume))
+      await until(() => expect(chats.turns).toHaveLength(4))
+      expect(chats.turns[3].input).toMatchObject({ lease, conversationId: partial.input.conversationId, text: '继续' })
+      expect(chats.turns[3].input.images).toBeUndefined()
+    } finally {
+      draw.mockRestore()
+    }
+  })
+
   it('opens the picture picker on the main window, and takes a pasted picture without opening it', async () => {
     showOpenDialog.mockClear()
     expect(data(await runtime.service.chooseImages({ attached: 0 })).images).toMatchObject([{ attachmentId: 'asset-1' }])
@@ -289,7 +338,7 @@ describe('the group chat domain', () => {
 })
 
 describe('stopping before the pictures have been read', () => {
-  it('sends nothing, says that it stopped, and starts over when the customer goes on', async () => {
+  async function startReading() {
     runtime.dispose?.()
     let finish = (): void => undefined
     const reading = vi.fn(async () => {
@@ -302,6 +351,28 @@ describe('stopping before the pictures have been read', () => {
     const attachments = [{ attachmentId: 'asset-1', kind: 'image' as const, name: '图片 1', sizeBytes: 3 }]
     const { groupId } = data(await runtime.service.start({ clientRequestId: 'request-1', text: '写口号', providerIds: ['codex'], folder: { kind: 'new' }, attachments }))
     await vi.waitFor(() => expect(reading).toHaveBeenCalledTimes(1), { timeout: 3000 })
+    return { groupId, finish }
+  }
+
+  it('abandons the pending send on expiry even without quiesce or a hosted account reset', async () => {
+    const send = vi.spyOn(chats.port, 'send')
+    const { finish } = await startReading()
+    const previous = lease!
+    lease = null
+    chats.changeLease(null)
+    runtime.accountChanged?.({ previous, lease, userChanged: true })
+    finish()
+    await until(() => expect(runtime.activeWork?.()).toEqual([]))
+    expect(send).not.toHaveBeenCalled()
+    lease = { ...previous, sessionRevision: 2 }
+    chats.accountSwitched(lease)
+    runtime.transitionSettled?.()
+    expect((await state()).members[0]).toMatchObject({ state: 'stopped', failure: null, hasProgress: false })
+    expect(chats.turns).toEqual([])
+  })
+
+  it('sends nothing, says that it stopped, and starts over when the customer goes on', async () => {
+    const { groupId, finish } = await startReading()
     expect(data(await runtime.service.stop({ groupId }))).toMatchObject({ stopped: ['codex'], unconfirmed: [] })
     finish()
     await new Promise((resolve) => setTimeout(resolve, 100))

@@ -1,7 +1,9 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef } from 'react'
 import type { CloseWindowDomainService, PendingSupportDraft } from '../../core/close-window-contract'
+import { AccountLeaveContext } from '../app/account-leave'
 import { useSupportWarning } from '../pages/account/SupportDraftWarning'
 import type { ToastMessage } from '../ui/Toast'
+import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
@@ -22,6 +24,12 @@ export function describeUnsavedBoards(count: number): string {
 /** 关窗前要提醒的内容一变就告诉主进程。只有画布能在回到窗口时自动重存。 */
 export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast, onBackToCanvas }: UnsavedWorkOptions): UnsavedWork {
   const work = unsavedWorkOf(accountScope)
+  const accountLeave = useContext(AccountLeaveContext)
+  useLayoutEffect(() => {
+    if (!accountLeave) return
+    accountLeave.current = () => pendingBotSave(accountScope)
+    return () => { delete accountLeave.current }
+  }, [accountLeave, accountScope])
   const latest = useRef({ showToast, onBackToCanvas })
   useEffect(() => { latest.current = { showToast, onBackToCanvas } })
   const { report: reportSupport } = useSupportWarning()

@@ -63,6 +63,7 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
       replyWork={memory.replyWork}
       back={back}
       onView={controller.show}
+      onRetryCleanup={controller.reloadState}
       notify={showToast}
     />
   )

@@ -32,6 +32,8 @@ export interface MailHeader {
   /** 标题栏太长，没拿全。 */
   readonly truncated: boolean
   readonly parts: readonly MailTextPart[]
+  /** 有一段无法识别或超出尝试次数。备用正文也空时，不能当作整封信都是空的。 */
+  readonly incompleteStructure?: boolean
 }
 
 export type OpenMailSocket = (host: string) => Duplex
@@ -61,9 +63,14 @@ function parseInternalDate(value: string): Date | null {
   const match = /^\s*(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/.exec(value)
   if (!match) return null
   const month = monthNames.findIndex((name) => name.toLowerCase() === match[2].toLowerCase())
-  if (month < 0) return null
+  if (month < 0 || Number(match[8]) > 23 || Number(match[9]) > 59) return null
+  const [day, year, hour, minute, second] = [match[1], match[3], match[4], match[5], match[6]].map(Number)
+  // Date.UTC 会把不存在的日期和时间进位，不能凭它把范围外的信列成新信。
+  if (hour > 23 || minute > 59 || second > 59) return null
+  const local = new Date(Date.UTC(year, month, day, hour, minute, second))
+  if (local.getUTCFullYear() !== year || local.getUTCMonth() !== month || local.getUTCDate() !== day) return null
   const offset = (Number(match[8]) * 60 + Number(match[9])) * (match[7] === '-' ? -1 : 1)
-  return new Date(Date.UTC(Number(match[3]), month, Number(match[1]), Number(match[4]), Number(match[5]), Number(match[6])) - offset * 60_000)
+  return new Date(local.getTime() - offset * 60_000)
 }
 
 /**
@@ -140,7 +147,8 @@ export interface ReadOnlyMailSession {
   fetchDates(uids: readonly number[]): Promise<ReadonlyMap<number, Date>>
   fetchHeaders(uids: readonly number[]): Promise<readonly MailHeader[]>
   fetchSenders(uids: readonly number[]): Promise<readonly Pick<MailHeader, 'receivedAt' | 'header'>[]>
-  fetchText(uid: number, part: MailTextPart): Promise<{ readonly bytes: Buffer; readonly truncated: boolean }>
+  /** null 表示没拿到这一段。合法的空正文仍返回零字节。 */
+  fetchText(uid: number, part: MailTextPart): Promise<{ readonly bytes: Buffer; readonly truncated: boolean } | null>
   close(): void
 }
 
@@ -243,39 +251,64 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
   }
 
   /** 只收问过的那几封，别的当没看见。 */
-  async function fetchItems(uids: readonly number[], items: string): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
+  async function fetchItems(uids: readonly number[], items: string, part?: MailTextPart): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
     const wanted = new Set(uids)
     const found = new Map<number, ReadonlyMap<string, ImapValue>>()
-    for (const { segments } of await runOrFail('UID FETCH', `${uidSet(uids)} (${items})`)) {
+    const { ok, text, untagged } = await run('UID FETCH', `${uidSet(uids)} (${items})`)
+    if (!ok) {
+      // 只拒绝了这一段时还能试另一份。断开、协议错误和带状态码的拒绝仍按原来的连接失败处理。
+      if (part && /^NO\b(?!\s*\[)/i.test(text)) return found
+      throw new MailConnectionError('unreachable')
+    }
+    for (const { segments } of untagged) {
+      if (typeof segments[0] !== 'string' || !/^\* +[1-9]\d* +FETCH\b/i.test(segments[0])) continue
       const values = parseImapResponse(segments)
       const list = values[3]
       if (imapText(values[2]).toUpperCase() !== 'FETCH' || !isImapList(list)) continue
       const fields = new Map<string, ImapValue>()
       for (let index = 0; index + 1 < list.length; index += 2) {
         const name = imapText(list[index]).toUpperCase()
-        fields.set(name.startsWith('BODY[') ? 'BODY[]' : name, list[index + 1])
+        // 分段取正文时只认请求过的那一段。服务端可省略起点 <0>。
+        const key = name.startsWith('BODY[HEADER.FIELDS ') ? 'BODY[HEADER]' : name.replace(/^(BODY\[[\d.]+\])<0>$/, '$1')
+        if (fields.has(key)) {
+          fields.clear()
+          break
+        }
+        fields.set(key, list[index + 1])
       }
-      const uid = Number(imapText(fields.get('UID')))
-      if (wanted.has(uid) && !found.has(uid)) found.set(uid, fields)
+      const rawUid = imapText(fields.get('UID'))
+      const uid = Number(rawUid)
+      if (!/^[1-9]\d{0,9}$/.test(rawUid) || !wanted.has(uid) || found.has(uid)) continue
+      // 同一个 UID 的 FLAGS 通知可能先到。只在这一条响应里找齐请求的段、起点和字节，不拼别的响应。
+      if (part) {
+        const body = fields.get(`BODY[${part.section}]`)
+        if (typeof body !== 'string' && !Buffer.isBuffer(body)) continue
+        if (body.length < Math.min(part.size, MAX_TEXT_BYTES) || body.length > part.size) continue
+      } else if (items.includes('BODY.PEEK[HEADER')) {
+        if (fields.get('BODY[HEADER]') == null || (items.includes('BODYSTRUCTURE') && !isImapList(fields.get('BODYSTRUCTURE')))) continue
+      } else if (fields.get('INTERNALDATE') == null) continue
+      found.set(uid, fields)
     }
     return found
   }
 
-  async function fetchBatches<T>(uids: readonly number[], size: number, items: string, read: (uid: number, fields: ReadonlyMap<string, ImapValue>) => T): Promise<T[]> {
+  async function fetchBatches<T>(uids: readonly number[], size: number, items: string, read: (uid: number, fields: ReadonlyMap<string, ImapValue>) => T | null): Promise<T[]> {
     const results: T[] = []
     for (let start = 0; start < uids.length; start += size) {
       const batch = uids.slice(start, start + size)
       const found = await fetchItems(batch, items)
       for (const uid of batch) {
         const fields = found.get(uid)
-        if (fields) results.push(read(uid, fields))
+        if (!fields) continue
+        const value = read(uid, fields)
+        if (value !== null) results.push(value)
       }
     }
     return results
   }
 
-  function toBuffer(value: ImapValue | undefined): Buffer {
-    return Buffer.isBuffer(value) ? value : Buffer.from(typeof value === 'string' ? value : '', 'latin1')
+  function toBuffer(value: ImapValue | undefined): Buffer | null {
+    return Buffer.isBuffer(value) ? value : typeof value === 'string' ? Buffer.from(value, 'latin1') : null
   }
 
   try {
@@ -308,17 +341,25 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       },
       fetchHeaders(uids) {
         return fetchBatches(uids, FETCH_BATCH, `UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)]<0.${MAX_HEADER_BYTES}>`, (uid, fields) => {
-          const header = toBuffer(fields.get('BODY[]'))
-          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts: findMailTextParts(fields.get('BODYSTRUCTURE')) }
+          const header = toBuffer(fields.get('BODY[HEADER]'))
+          const structure = fields.get('BODYSTRUCTURE')
+          if (!header || !isImapList(structure)) return null
+          let incompleteStructure = false
+          const parts = findMailTextParts(structure, () => { incompleteStructure = true })
+          if (incompleteStructure && !parts.length) return null
+          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts, ...(incompleteStructure ? { incompleteStructure } : {}) }
         })
       },
       fetchSenders(uids) {
-        return fetchBatches(uids, 100, 'UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => ({ receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header: toBuffer(fields.get('BODY[]')) }))
+        return fetchBatches(uids, 100, 'UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => ({ receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header: toBuffer(fields.get('BODY[HEADER]')) ?? Buffer.alloc(0) }))
       },
       async fetchText(uid, part) {
         if (!/^\d{1,3}(\.\d{1,3}){0,40}$/.test(part.section)) throw new ImapProtocolError()
-        const [bytes = Buffer.alloc(0)] = await fetchBatches([uid], 1, `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, (_uid, fields) => toBuffer(fields.get('BODY[]')))
-        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES || bytes.length >= MAX_TEXT_BYTES }
+        const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, part)
+        const bytes = toBuffer(fields.get(uid)?.get(`BODY[${part.section}]`))
+        if (!bytes) return null
+        // fetchItems 已核对字节数。刚好取全时仍要严格检查末尾的编码。
+        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES }
       },
       close() {
         if (!closed) socket.write('X0 LOGOUT\r\n')

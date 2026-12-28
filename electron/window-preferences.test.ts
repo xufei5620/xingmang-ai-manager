@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   calculateUiZoom,
@@ -10,6 +11,7 @@ import {
   shouldDefaultToLargeText,
   shouldFollowSystemTextSize,
   type AppWindowState,
+  type WindowBounds,
   type WindowDisplay,
 } from './window-preferences'
 
@@ -134,6 +136,18 @@ describe('window placement', () => {
 describe('recovering a window after displays change', () => {
   const onSecondary = { x: -1820, y: -50, width: 1280, height: 820 }
 
+  it.each([
+    { reason: 'tray reopen', x: 790 },
+    { reason: 'scale change', x: 280 },
+  ])('brings the Windows buttons back after a $reason even with a grabbable title', ({ x }) => {
+    const display = { id: 7, workArea: { x: 0, y: 0, width: 1366, height: 728 } }
+    const bounds = { x, y: 48, width: 1152, height: 640 }
+    expect(isWindowTitleReachable(bounds, [display])).toBe(true)
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [display], display.id, {
+      platform: 'win32', customWindowButtons: true, zoom: 0.9,
+    })).toEqual({ ...bounds, x: 214 })
+  })
+
   it('leaves a window alone while its display is still connected', () => {
     expect(resolveRecoveredWindowBounds(onSecondary, onSecondary, [primary, secondary], primary.id)).toBeNull()
   })
@@ -183,6 +197,190 @@ describe('recovering a window after displays change', () => {
     const broken = { id: 0, workArea: { x: 0, y: 0, width: 0, height: 0 } }
     expect(resolveRecoveredWindowBounds(onSecondary, onSecondary, [broken], 0)).toBeNull()
     expect(resolveRecoveredWindowBounds(onSecondary, onSecondary, [], 0)).toBeNull()
+  })
+})
+
+describe('main window controls', () => {
+  const windows = { platform: 'win32', customWindowButtons: true, zoom: 1 }
+  const mac = { ...windows, platform: 'darwin' }
+  const small = { id: 3, workArea: { x: 0, y: 32, width: 1366, height: 696 } }
+
+  const rightScreen = { id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }
+  const leftScreen = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 1040 } }
+
+  it.each([
+    { bounds: { x: -650, y: -28, width: 1280, height: 680 }, displays: [leftScreen, rightScreen] },
+    { bounds: { x: 108, y: 20, width: 1280, height: 680 }, displays: [rightScreen] },
+    { bounds: { x: 108, y: 40, width: 1280, height: 640 }, displays: [rightScreen] },
+  ])('preserves clickable buttons with clipped padding at $bounds on restart and reveal', ({ bounds, displays }) => {
+    for (const platform of ['win32', 'linux']) {
+      const controls = { ...windows, platform }
+      expect(resolveRecoveredWindowBounds(bounds, bounds, displays, 1, controls)).toBeNull()
+      expect(resolveWindowPlacement(state({ bounds }), displays, 1, controls).bounds).toEqual(bounds)
+    }
+  })
+
+  it('allows a gap between buttons but recovers a button that falls in the gap', () => {
+    const bounds = { x: -1200, y: 30, width: 1280, height: 640 }
+    const left = { ...leftScreen, workArea: { ...leftScreen.workArea, x: -1940 } }
+    // 登录前后三键的横坐标分别为 -35、7、49 和 -43、-1、41。
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [left, rightScreen], 1, windows)).not.toBeNull()
+    const between = { ...bounds, x: -1188 }
+    expect(resolveRecoveredWindowBounds(between, between, [left, rightScreen], 1, windows)).toBeNull()
+    const seam = { ...leftScreen, workArea: { ...leftScreen.workArea, x: -1922 } }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [seam, rightScreen], 1, windows)).toBeNull()
+  })
+
+  it('keeps the Mac traffic lights when only their outer padding is clipped', () => {
+    const bounds = { x: -22, y: -18, width: 1152, height: 640 }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [rightScreen], 1, mac)).toBeNull()
+    expect(resolveWindowPlacement(state({ bounds }), [rightScreen], 1, mac).bounds).toEqual(bounds)
+    const hidden = { ...bounds, x: -30 }
+    expect(resolveRecoveredWindowBounds(hidden, hidden, [rightScreen], 1, mac)).not.toBeNull()
+  })
+
+  it('fits to the screen with the controls when the larger part of the window is on a higher screen', () => {
+    const left = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 800 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 540 } }
+    const bounds = { x: -800, y: 0, width: 1080, height: 900 }
+    const result = resolveWindowPlacement(state({ bounds }), [left, right], 1, windows)
+    expect(result.bounds).toEqual({ ...bounds, height: 540 })
+    expect(result.minimumSize.height).toBe(540)
+    expect(resolveRecoveredWindowBounds(result.bounds, result.bounds, [left, right], 1, windows)).toBeNull()
+  })
+
+  it.each([
+    { bounds: { x: 8, y: 10, width: 1080, height: 710 }, width: 1093, height: 582 },
+    { bounds: { x: 0, y: 0, width: 1280, height: 900 }, width: 1280, height: 672 },
+  ])('fits the bottom of the conversation on a $width x $height cold start with visible buttons', ({ bounds, width, height }) => {
+    const scaled = { id: 1, workArea: { x: 0, y: 0, width, height } }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    expect(resolveWindowPlacement(state({ bounds }), [scaled], 1, controls).bounds).toEqual({ ...bounds, y: 0, height })
+  })
+
+  it('uses the left controls on macOS and the right controls on Windows and Linux', () => {
+    const left = { x: -550, y: 40, width: 1152, height: 640 }
+    const right = { ...left, x: 800 }
+    for (const controls of [windows, { ...windows, platform: 'linux' }, { ...windows, customWindowButtons: false }]) {
+      expect(resolveRecoveredWindowBounds(left, left, [small], 3, controls)).toBeNull()
+      expect(resolveRecoveredWindowBounds(right, right, [small], 3, controls)).toEqual({ ...right, x: 214 })
+    }
+    expect(resolveRecoveredWindowBounds(left, left, [small], 3, mac)).toEqual({ ...left, x: 0 })
+    expect(resolveRecoveredWindowBounds(right, right, [small], 3, mac)).toBeNull()
+  })
+
+  it('fits the bottom on restart without changing the width or the horizontal placement', () => {
+    const area = { id: 1, workArea: { x: -1093, y: 40, width: 1093, height: 582 } }
+    const bounds = { x: -1059, y: 190, width: 1080, height: 570 }
+    for (const platform of ['win32', 'linux', 'darwin']) {
+      const controls = { ...windows, platform, zoom: calculateUiZoom(bounds.width) }
+      expect(resolveWindowPlacement(state({ bounds }), [area], 1, controls).bounds).toEqual({ ...bounds, y: 52 })
+    }
+  })
+
+  it('fits a window with controls on both sides of a seam on restart', () => {
+    const left = { id: 2, workArea: { x: -1093, y: 0, width: 1093, height: 582 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }
+    const bounds = { x: -1010, y: 10, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    expect(resolveWindowPlacement(state({ bounds }), [left, right], 1, controls).bounds).toEqual({
+      ...bounds, y: 0, height: 582,
+    })
+  })
+
+  it('uses only the row carrying the controls, even when the window is wider than either display', () => {
+    const top = { id: 1, workArea: { x: 0, y: 0, width: 1024, height: 565 } }
+    const left = { id: 2, workArea: { ...top.workArea, x: -1024 } }
+    const below = { id: 3, workArea: { ...top.workArea, y: 565 } }
+    const bounds = { x: -1010, y: 0, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    for (const displays of [[left, top], [below, top, left]]) {
+      expect(resolveWindowPlacement(state({ bounds }), displays, 1, controls).bounds).toEqual({ ...bounds, height: 565 })
+    }
+  })
+
+  it('never shrinks the window into a thin overlap between staggered displays', () => {
+    const left = { id: 2, workArea: { x: -1093, y: -550, width: 1093, height: 600 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 600 } }
+    const bounds = { x: -1010, y: 0, width: 1080, height: 710 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    const placement = resolveWindowPlacement(state({ bounds }), [left, right], 1, controls)
+    expect(placement.minimumSize.height).toBe(560)
+    expect(placement.bounds).toEqual({ ...bounds, x: -1080, y: -550, height: 600 })
+  })
+
+  it('respects the taskbar, UI zoom and button insets without pulling a visible edge back', () => {
+    const raised = { x: 120, y: -4, width: 1152, height: 640 }
+    expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, windows)).toEqual({ ...raised, y: 32 })
+    expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, { ...windows, zoom: 1.5 })).toBeNull()
+    const edge = { ...raised, x: 222, y: 40 }
+    expect(resolveRecoveredWindowBounds(edge, edge, [small], 3, windows)).toBeNull()
+    expect(resolveRecoveredWindowBounds(edge, edge, [small], 3, { ...windows, customWindowButtons: false })).toEqual({ ...edge, x: 214 })
+    const macEdge = { ...edge, x: -15 }
+    expect(resolveRecoveredWindowBounds(macEdge, macEdge, [small], 3, mac)).toBeNull()
+  })
+
+  it('preserves visible controls across a display seam and a cold restart, even if the body overflows', () => {
+    const spanning = { x: -1900, y: 120, width: 1970, height: 1200 }
+    const left = { ...secondary, workArea: { ...secondary.workArea, x: -1921 } }
+    const displays = [left, primary]
+    expect(resolveRecoveredWindowBounds(spanning, spanning, displays, 1, windows)).toBeNull()
+    expect(resolveWindowPlacement(state({ bounds: spanning }), displays, 1, windows).bounds).toEqual(spanning)
+    const gap = { ...left, workArea: { ...left.workArea, x: -1940 } }
+    expect(resolveRecoveredWindowBounds(spanning, spanning, [gap, primary], 1, windows)).toEqual({
+      x: -1940, y: -100, width: 1920, height: 1080,
+    })
+  })
+
+  it('uses the remaining work area after unplugging a monitor and waits through an invalid display snapshot', () => {
+    const vanished = { x: -1530, y: 0, width: 1220, height: 790 }
+    expect(resolveRecoveredWindowBounds(vanished, vanished, [small], 3, windows)).toEqual({
+      x: 73, y: 32, width: 1220, height: 696,
+    })
+    const invalid = { id: 4, workArea: { ...small.workArea, width: 0 } }
+    expect(resolveRecoveredWindowBounds(vanished, vanished, [invalid], 4, windows)).toBeNull()
+  })
+
+  it('keeps the same controls usable through a 100% to 125% to 100% system scale round trip', () => {
+    const full = { id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }
+    const scaled = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }
+    const before = { x: 202, y: 20, width: 1152, height: 640 }
+    const controls = { ...windows, zoom: calculateUiZoom(before.width) }
+    expect(resolveRecoveredWindowBounds(before, before, [full], 1, controls)).toBeNull()
+    expect(resolveRecoveredWindowBounds(before, before, [scaled], 1, controls)).toEqual(scaled.workArea)
+    expect(resolveRecoveredWindowBounds(scaled.workArea, scaled.workArea, [full], 1, controls)).toBeNull()
+  })
+
+  it('keeps accessible layouts and repairs hidden controls in one pass with random work areas and windows', () => {
+    const rect = fc.record({
+      x: fc.integer({ min: -3000, max: 3000 }), y: fc.integer({ min: -2000, max: 2000 }),
+      width: fc.integer({ min: 320, max: 4096 }), height: fc.integer({ min: 240, max: 2160 }),
+    })
+    function contains(area: WindowBounds, box: WindowBounds) {
+      return box.x >= area.x && box.y >= area.y &&
+        box.x + box.width <= area.x + area.width && box.y + box.height <= area.y + area.height
+    }
+    fc.assert(fc.property(fc.array(rect, { minLength: 1, maxLength: 4 }), rect, fc.boolean(), (areas, bounds, isMac) => {
+      const displays = areas.map((workArea, id) => ({ id, workArea }))
+      const controls = isMac ? mac : windows
+      const target = resolveRecoveredWindowBounds(bounds, bounds, displays, 0, controls)
+      const corner = { x: isMac ? bounds.x : bounds.x + bounds.width - 144, y: bounds.y, width: 144, height: 60 }
+      if (areas.some((area) => contains(area, corner))) expect(target).toBeNull()
+      if (target) {
+        expect(areas.some((area) => contains(area, target))).toBe(true)
+        expect(target.width).toBeLessThanOrEqual(bounds.width)
+        expect(target.height).toBeLessThanOrEqual(bounds.height)
+        expect(resolveRecoveredWindowBounds(target, target, displays, 0, controls)).toBeNull()
+      } else {
+        // 三个按钮都要点得到。屏幕之间换算出的 1–2 DIP 缝隙在上面的跨屏用例里单测。
+        const y = bounds.y + (isMac ? 22 : 42)
+        for (const offset of isMac ? [26, 46, 66] : [39, 81, 123]) {
+          const x = isMac ? bounds.x + offset : bounds.x + bounds.width - offset
+          expect(areas.some((area) => x >= area.x - 2 && x <= area.x + area.width + 2
+            && y >= area.y - 2 && y <= area.y + area.height + 2)).toBe(true)
+        }
+      }
+    }), { numRuns: 1000 })
   })
 })
 

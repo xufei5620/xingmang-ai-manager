@@ -84,8 +84,11 @@ function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAr
     replyWork.change(mailId, (work) => ({ ...work, chosen: key }))
     const known = replyWork.get(mailId).drafts[key]?.status
     if (known === 'writing' || known === 'ready') return
-    keepDraft(key, { status: 'writing' })
+    const writing: DraftState = { status: 'writing' }
+    keepDraft(key, writing)
     const result = await actions.draftReply(mailRef, source)
+    // 断开时连自定义的回信要求也删了。旧请求即便失败，也不能把含原话的 key 写回来。
+    if (replyWork.get(mailId).drafts[key] !== writing) return
     keepDraft(key, result.error === undefined ? { status: 'ready', pieces: toDraftPieces(result.data), chineseMeaning: result.data.chineseMeaning } : { status: 'failed', error: result.error })
   }
 

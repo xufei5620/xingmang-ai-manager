@@ -92,6 +92,18 @@ describe('login actions', () => {
     expect(onSignedIn).toHaveBeenCalledOnce()
   })
 
+  it('does not announce a completed password reset until the new password takes effect', async () => {
+    const { actions, onSignedIn } = open({
+      resetPassword: async () => uiOk({ status: 'needs-two-factor', expiresAt: '', customerMessage: '' }),
+    })
+    const result = await actions.onSubmit({ ...typed, step: 'lnk', resetToken: 'test-reset' })
+    expect(result).toMatchObject({ nextStep: 'code', codePurpose: '2fa', toast: '请完成两步验证，新密码才会生效' })
+    expect(onSignedIn).not.toHaveBeenCalled()
+    const signedIn = open({ resetPassword: async () => uiOk({ status: 'signed-in', session, customerMessage: '' }) })
+    await expect(signedIn.actions.onSubmit({ ...typed, step: 'lnk', resetToken: 'test-reset' }))
+      .resolves.toMatchObject({ ok: true, toast: '密码已重置' })
+  })
+
   it('sends a customer who already has an account to the password', async () => {
     const { actions } = open({ sendRegistrationCode: async () => uiErr('ACCOUNT_ALREADY_EXISTS', '') })
     await expect(actions.onSubmit({ ...typed, mode: 'reg' })).resolves.toMatchObject({ nextMode: 'pwd', hint: { kind: 'registered' } })

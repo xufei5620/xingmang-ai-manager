@@ -80,7 +80,7 @@ function PasswordRule({
   )
 }
 
-type LoginBusyAction = 'submit' | 'verify' | 'resend' | 'skip' | 'saved-account'
+type LoginBusyAction = 'submit' | 'verify' | 'resend' | 'skip' | 'saved-account' | 'classic'
 
 export function LoginPage(props: LoginPageProps) {
   const site = props.site ?? 'xingmang'
@@ -107,6 +107,8 @@ export function LoginPage(props: LoginPageProps) {
   const [error, setError] = useState<LoginErrorState | null>(initial?.error ?? null)
   const [code, setCode] = useState(initial?.code ?? '')
   const [codePurpose, setCodePurpose] = useState<'' | 'fp' | '2fa'>(initial?.codePurpose ?? '')
+  // 恢复的两步验证没有来源信息，先保护可能未完成的密码重置。普通登录新发起的验证不受影响。
+  const [protectReset, setProtectReset] = useState(initial?.codePurpose === '2fa')
   const [busyAction, setBusyAction] = useState<LoginBusyAction | null>(() => (initial?.verifyingCode ? 'verify' : null))
   const [resendDeadlineMs, setResendDeadlineMs] = useState<number | null>(() => {
     const initialSeconds = initial?.resendCooldownSeconds ?? 0
@@ -286,6 +288,7 @@ export function LoginPage(props: LoginPageProps) {
     }
     if (result.nextStep) {
       const resolvedNextStep = resolveEffectiveStep(site, result.nextStep)
+      if (resolvedNextStep === 'code') setProtectReset(step === 'lnk' || step === 'npw')
       setStep(resolvedNextStep)
       setCode('')
       if ((resolvedNextStep === 'npw' || resolvedNextStep === 'new') && resolvedNextStep !== step) {
@@ -516,7 +519,7 @@ export function LoginPage(props: LoginPageProps) {
     readonly clearCodeOnFailure?: boolean
     readonly clearCodeWhenNoError?: boolean
     readonly focusOnFailure?: LoginFieldId
-    readonly run?: () => LoginActionResult | Promise<LoginActionResult>
+    readonly run?: () => LoginActionResult | Promise<LoginActionResult | 'cancelled'>
   }) {
     if (inFlightGenerationRef.current !== null || busy) return
     if (!options.run) {
@@ -531,7 +534,7 @@ export function LoginPage(props: LoginPageProps) {
     if (options.clearErrorBefore) setError(null)
     try {
       const hostResult = await options.run()
-      if (generation !== requestGenerationRef.current) return
+      if (generation !== requestGenerationRef.current || hostResult === 'cancelled') return
       if (isEmptyActionResult(hostResult)) {
         if (hostResult?.clearSavedPassword) clearSavedPasswordState(true)
         if (options.clearCodeOnFailure) setCode('')
@@ -1392,6 +1395,23 @@ export function LoginPage(props: LoginPageProps) {
         </div>
         <div className="login-footer">
           <Button variant="quiet" onClick={props.onContactSupport}>联系客服</Button>
+          {props.onReturnToClassic && !(protectReset && (step === 'code' || step === 'bak')) && (
+            <Button
+              variant="quiet"
+              title="重新打开星芒，切回经典界面"
+              aria-disabled={busy || undefined}
+              aria-busy={busyAction === 'classic' || undefined}
+              onKeyDown={(event) => {
+                // 保留焦点时，长按回车会重复点击，忙时按下的空格还可能在取消后才松开。
+                if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || busy || inFlightGenerationRef.current !== null)) {
+                  event.preventDefault()
+                }
+              }}
+              onClick={() => void runHostAction({ action: 'classic', run: props.onReturnToClassic })}
+            >
+              切回经典界面
+            </Button>
+          )}
         </div>
       </section>
       {legalDialogId && legalDocuments && legalDocuments.some((doc) => doc.id === legalDialogId) && (
