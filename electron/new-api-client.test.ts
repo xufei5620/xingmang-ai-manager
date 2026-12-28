@@ -2275,7 +2275,12 @@ describe('billing and subscription requests', () => {
       ['a number seen before', () => ordersPage([wireOrder(8, { trade_no: refNo(7) })])],
       ['an old order under a new record', () => ordersPage([wireOrder(9), wireOrder(8, { trade_no: refNo(7) })])],
       ['an old record under a new number', () => ordersPage([wireOrder(9), wireOrder(7, { trade_no: refNo(8) })])],
-      ['a new row that names no channel', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: '' }), wireOrder(7)])],
+      // 另一笔处处对得上，单看它会认出来；拦下来的只能是分不清渠道的那一行。
+      ...['', ' ', '\t', '\u3000', 'unknown', ' Unknown ', undefined].map((name): [string, () => Response] => [
+        `a new row whose channel is ${JSON.stringify(name)}`,
+        () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: name, payment_provider: name }), wireOrder(7)]),
+      ]),
+      ['a new row whose channel is padded', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: ' ', payment_provider: ' Stripe ' }), wireOrder(7)])],
       ['another page', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page: 2 })],
       ['another page size', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page_size: 10 })],
       ['a number too long to look up', () => ordersPage([wireOrder(8, { trade_no: `ref_${'8'.repeat(125)}` }), wireOrder(7)])],

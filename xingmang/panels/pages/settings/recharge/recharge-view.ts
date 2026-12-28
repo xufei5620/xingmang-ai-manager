@@ -8,6 +8,8 @@ export interface TopupMethod {
   label: string
   mark: OrderPaymentMethod
   minimum: number
+  /** 收多少、什么币种、到账多少都要到付款页才说得准，页面上的报价不是它的。 */
+  pricedOnPage?: boolean
 }
 
 /** 实付只能等报价。到账和其中的赠送按充值规则算，不用等实付，也不能从实付倒推。 */

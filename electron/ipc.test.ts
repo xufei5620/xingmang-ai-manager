@@ -10757,7 +10757,8 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
 
     it.each([
       ['opens the order it can name', {}, {}, true],
-      ['stops at a new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another new row whose channel is blank', { payment_method: '\t', payment_provider: 'unknown' }, {}, false],
       ['stops at another page', {}, { page: 2 }, false],
       ['stops when a record changed its number', { id: 7 }, {}, false],
     ])('runs a Stripe top-up through the real client and %s', async (_name, rowChange, pageChange, opens) => {
@@ -10772,7 +10773,11 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       const answers = [
         reply({ access_token: 'token', access_expires_at: '2099-01-01T00:00:00.000Z', user: { id: 42, username: 'tester', group: 'default', role: 1 } }),
         orders([row(7)]), reply({ pay_link: 'https://checkout.stripe.com/c/pay/cs_test_1' }),
-        orders([{ ...row(8), ...rowChange }, ...('id' in rowChange ? [] : [row(7)])], pageChange),
+        // 分不清渠道的那一行旁边另有一笔对得上的，不能因为有它就打开付款页。
+        orders([
+          ...('payment_method' in rowChange ? [row(9)] : []), { ...row(8), ...rowChange },
+          ...('id' in rowChange ? [] : [row(7)]),
+        ], pageChange),
       ]
       const client = createNewApiClient({ baseUrl: 'https://account.example.test', fetchImpl: async () => answers.shift()! })
       await client.login({ username: 'tester', password: 'correct horse battery staple' })

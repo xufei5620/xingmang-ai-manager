@@ -9,7 +9,7 @@ import { resolveTopupAmount, type AmountChoice, type TopupQuote } from '../../..
 import { formatMoney } from '../../../pages/settings/records/money'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
-import { accountCurrency, resolveTopupCurrency, toTopupMethods, toTopupQuote } from './mapping'
+import { accountCurrency, pagePricedQuote, resolveTopupCurrency, toTopupMethods, toTopupQuote } from './mapping'
 import { readRecentOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
 import { useBalance } from './use-balance'
@@ -87,9 +87,9 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
   const latest = useLatestRequest()
   const queue = useMemo(() => createQuoteQueue(billing, initial), [billing, initial])
   const { info, prices } = useSyncExternalStore(queue.store.subscribe, queue.store.getState, queue.store.getState)
-  const methods = useMemo(() => info ? toTopupMethods(info) : [], [info])
-  // 报价不分渠道，但所有渠道都不收的金额（包括没有渠道时）不用问。
-  const minimum = Math.max(info?.minTopup ?? 0, Math.min(...methods.map((method) => method.minimum)))
+  const methods = useMemo(() => info ? toTopupMethods(info, siteId) : [], [info, siteId])
+  // 报价不分渠道，但按报价收的渠道都不收的金额（包括没有这种渠道时）不用问。
+  const minimum = Math.max(info?.minTopup ?? 0, Math.min(...methods.filter(({ pricedOnPage }) => !pricedOnPage).map((method) => method.minimum)))
   const amounts = useMemo(() => [...new Set(info?.amountOptions)], [info])
   useEffect(() => {
     const current = latest.begin()
@@ -126,9 +126,9 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
     queue.setPrice(amount, undefined)
     void queue.read(amount, latest.capture())
   }
-  function updateOffer(next: TopupInfo, value: number, price: number) {
+  function updateOffer(next: TopupInfo, value: number, price: number | null) {
     latest.invalidate()
-    queue.store.setState(() => ({ info: next, prices: new Map([[value, price]]) }))
+    queue.store.setState(() => ({ info: next, prices: new Map(price === null ? [] : [[value, price]]) }))
   }
   return { info, amounts, methods, tiers, quote, retryQuote, queue, latest, updateOffer }
 }
@@ -161,8 +161,12 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
 
   const { choice, customAmount } = picked ?? (prefill && initial ? pickAmount(prefill.amount, initial.amountOptions) : { choice: null, customAmount: '' })
   const amount = resolveTopupAmount(choice, customAmount)
-  const { info, amounts, methods, tiers, quote, retryQuote, queue, latest, updateOffer } = useQuotes(billing, initial, siteId, amount, choice === 'custom')
-  const methodId = methods.some(({ id }) => id === pickedMethodId) ? pickedMethodId : methods[0]?.id ?? null
+  const { info, amounts, methods, tiers: quotedTiers, quote: listedQuote, retryQuote, queue, latest, updateOffer } = useQuotes(billing, initial, siteId, amount, choice === 'custom')
+  const method = methods.find(({ id }) => id === pickedMethodId) ?? methods[0]
+  const methodId = method?.id ?? null
+  const pricedOnPage = method?.pricedOnPage === true
+  const quote = pricedOnPage ? pagePricedQuote : listedQuote
+  const tiers = pricedOnPage ? new Map(amounts.map((value) => [value, pagePricedQuote])) : quotedTiers
   const flow = usePaymentFlow(props, {
     balance,
     today,
@@ -197,17 +201,18 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       return queue.enqueue(async () => {
         if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
         // 报价可能排在其他档位后面，等这一档回来了再取规则。
-        const price = await queue.fetchPrice(value, current)
-        if (!current() || typeof price !== 'number') return stopPayment('暂时无法核对充值金额，请稍后重试。')
+        const price = pricedOnPage ? null : await queue.fetchPrice(value, current)
+        if (!current() || (price === null && !pricedOnPage)) return stopPayment('暂时无法核对充值金额，请稍后重试。')
         const fresh = await settle(() => billing.topup.getTopupInfo())
         if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
         const state = flow.controller.getState()
         if (state.open || state.payment !== previous) return stopPayment('订单状态已变化，请先核对上一笔付款。')
         if (!fresh.ok) return stopPayment('暂时无法核对充值金额，请稍后重试。')
-        const method = toTopupMethods(fresh.data).find((item) => item.id === paymentMethod)
-        const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === 'epay' && item.type === paymentMethod)?.currency
-        const next = toTopupQuote(value, fresh.data, price, siteId)
-        if (!method || value < Math.max(fresh.data.minTopup, method.minimum)
+        const freshMethod = toTopupMethods(fresh.data, siteId).find((item) => item.id === paymentMethod)
+        const provider = pricedOnPage ? 'stripe' : 'epay'
+        const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === provider && item.type === paymentMethod)?.currency
+        const next = price === null ? pagePricedQuote : toTopupQuote(value, fresh.data, price, siteId)
+        if (!freshMethod || value < Math.max(fresh.data.minTopup, freshMethod.minimum)
           || currency(info) !== currency(fresh.data)
           || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
           || next.credited !== quote.credited || next.bonus !== quote.bonus || next.payableUnknown !== quote.payableUnknown) {
@@ -215,7 +220,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
           updateOffer(fresh.data, value, price)
           return stopPayment('充值信息已变化，请核对后重新付款。')
         }
-        if (price !== quote.payable) {
+        if (price !== null && price !== quote.payable) {
           queue.setPrice(value, price)
           return stopPayment('应付金额已变，请核对后重新付款。')
         }

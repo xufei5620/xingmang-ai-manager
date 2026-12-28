@@ -418,6 +418,8 @@ describe('billing adapter in an account-scoped host', () => {
     const { service, client, window } = fixture()
     await service.topup.getTopupInfo()
     await service.topup.quoteTopupAmount({ amount: topup.amount })
+    // 最后问过的是别的档位，也不能拿来说这一单的价变了。
+    await service.topup.quoteTopupAmount({ amount: topup.amount + 10 })
     client.quoteTopupAmount.mockClear()
     expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' })).toMatchObject({ ok: true, data: { tradeNo: 'order-1' } })
     expect(client.quoteTopupAmount).not.toHaveBeenCalled()

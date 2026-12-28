@@ -14,7 +14,7 @@ export const accountCurrency: Currency = 'USD'
 const quotaPerUsd = 500_000
 
 const methodMarks: Readonly<Record<string, OrderPaymentMethod>> = { alipay: 'alipay', wxpay: 'wechat', wechat: 'wechat', wechatpay: 'wechat', balance: 'balance' }
-const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包' }
+const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包', stripe: '国际支付' }
 /** 仅星芒账号的这几种渠道确定收人民币。历史账号要看每一单。 */
 const yuanChannels: ReadonlySet<string> = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
 
@@ -37,12 +37,18 @@ export function toCurrency(code: string): Currency | null {
   return currency === 'CNY' || currency === 'USD' ? currency : null
 }
 
-/** 余额充值只走能先算出实付的那一类渠道，别的渠道只给支持它们的套餐用。 */
-export function toTopupMethods(info: TopupInfo): TopupMethod[] {
-  return info.paymentMethods
-    .filter(({ provider }) => provider === 'epay')
-    .map(({ type, displayName, minTopup }) => ({ id: type, label: resolveMethodLabel(type, displayName), mark: resolveMethodMark(type), minimum: minTopup }))
+/** 余额充值走能先算出实付的那一类渠道，星芒账号另有一种到付款页才定价的，排在最后。别的渠道只给支持它们的套餐用。 */
+export function toTopupMethods(info: TopupInfo, siteId: BillingCapabilities['siteId'] | null): TopupMethod[] {
+  const quoted = info.paymentMethods.filter(({ provider }) => provider === 'epay')
+  const onPage = siteId === 'xm' ? info.paymentMethods.filter(({ provider, type }) => provider === 'stripe' && type === 'stripe') : []
+  return [...quoted, ...onPage].map(({ type, displayName, minTopup, provider }) => ({
+    id: type, label: resolveMethodLabel(type, displayName), mark: resolveMethodMark(type), minimum: minTopup,
+    ...(provider === 'stripe' && { pricedOnPage: true }),
+  }))
 }
+
+/** 到付款页才定价的方式，档位和右边的小票都不写实付、到账。 */
+export const pagePricedQuote: TopupQuote = { status: 'ready', payable: 0, credited: null, payableUnknown: true }
 
 /** 带倍数的账号，档位是实付的人民币；其余账号，档位就是到账的美元。 */
 export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>): Currency {

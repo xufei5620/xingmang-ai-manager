@@ -10,7 +10,7 @@ import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
 import { createLatestRequest } from '../../latest-request'
 import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../define'
 import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
-import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, toTopupQuote, withholdRefundedOrders } from './mapping'
+import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, toTopupMethods, toTopupQuote, withholdRefundedOrders } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
 import { balancePurchasesFor, createPaymentController, type PaymentControllerOptions } from './payment-controller'
@@ -99,6 +99,23 @@ function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: P
   return { controller, payments, push, placed, notify, onKept, onSettled, stop, listeners }
 }
 const flush = () => new Promise((resolve) => { setTimeout(resolve, 0) })
+
+describe('recharge methods', () => {
+  const method = (type: string, displayName: string, provider: string, minTopup: number) => ({ type, displayName, provider, minTopup })
+  const info = {
+    paymentMethods: [method('stripe', 'Stripe', 'stripe', 10), method('alipay', '支付宝', 'epay', 1), method('creem', 'Creem', 'creem', 1), method('wxpay', 'wxpay', 'epay', 1)],
+  } as unknown as Parameters<typeof toTopupMethods>[0]
+
+  it('lists the method priced on its own page last, under a name customers can read', () => {
+    expect(toTopupMethods(info, 'xm').map(({ id, label, pricedOnPage }) => [id, label, pricedOnPage])).toEqual([
+      ['alipay', '支付宝', undefined], ['wxpay', '微信支付', undefined], ['stripe', '国际支付', true],
+    ])
+  })
+
+  it('leaves it out for the other account service and before the service is known', () => {
+    for (const siteId of ['api', null] as const) expect(toTopupMethods(info, siteId).map(({ id }) => id)).toEqual(['alipay', 'wxpay'])
+  })
+})
 
 describe('order mapping', () => {
   it('only continues pending orders listed for the signed-in session', () => {

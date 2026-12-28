@@ -393,6 +393,27 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'quote')).filter(([{ amount }]) => amount === 20).length, 3)
   })
 
+  check('recharge offers the method priced on its own page without borrowing the listed price', async (page) => {
+    const paymentMethods = [
+      { type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 },
+      { type: 'stripe', displayName: 'Stripe', provider: 'stripe', minTopup: 30 },
+    ]
+    await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods, discounts: { 60: 0.8 } } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await settings(page).getByRole('radio', { name: '国际支付' }).or(tier(page, '国际支付')).first().click()
+    const panel = settings(page).locator('.purchase-pay')
+    await panel.getByText('以付款页为准').first().waitFor()
+    assert.doesNotMatch(await settings(page).locator('.recharge-amounts').innerText(), /¥|到账|送/)
+    assert.doesNotMatch(await panel.innerText(), /¥|赠送/)
+    const quoted = (await called(page, 'quote')).length
+    await page.evaluate(() => { window.fakeHost.failQuote = 60 })
+    await tier(page, '去付款页确认').dblclick()
+    await payDialog(page).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'stripe' }]])
+    assert.equal((await called(page, 'quote')).length, quoted)
+  })
+
   check('recharge rechecks the gift even when the payable amount has not changed', async (page) => {
     await openRecharge(page)
     await option(page, '$20').click()
