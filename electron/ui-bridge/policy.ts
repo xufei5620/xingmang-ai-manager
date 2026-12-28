@@ -74,6 +74,8 @@ export const uiBridgeChannelPolicies: Readonly<Record<UiBridgeInvokeChannel, UiB
   'xingmang-ui:chat.listProjects': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getConversationStatus': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.markConversationRead': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.updateProject': { log: 'secret', account: 'scoped' },
+  'xingmang-ui:chat.reselectProjectFolder': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getConversation': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.getFileChangeDiff': { log: 'secret', account: 'scoped' },
   'xingmang-ui:chat.openFileChangeInSystemApp': { log: 'normal', account: 'scoped' },

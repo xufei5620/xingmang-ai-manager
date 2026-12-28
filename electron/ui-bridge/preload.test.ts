@@ -131,6 +131,21 @@ describe('1.0 UI bridge sandbox preload', () => {
     ])
   })
 
+  it('edits a sidebar project and reselects its folder by ID only', async () => {
+    const { api, invoke } = loadPreloadInSandbox()
+    const projectId = 'a'.repeat(64)
+    await api.chat.updateProject({ projectId, action: 'rename', displayName: '课程' })
+    await api.chat.updateProject({ projectId, action: 'pin', providerId: 'codex', pinned: true })
+    await api.chat.updateProject({ projectId, action: 'remove', providerId: 'claude' })
+    await api.chat.reselectProjectFolder({ projectId })
+    expect(invoke.mock.calls).toEqual([
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'rename', displayName: '课程' }],
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'pin', providerId: 'codex', pinned: true }],
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'remove', providerId: 'claude' }],
+      ['xingmang-ui:chat.reselectProjectFolder', { projectId }],
+    ])
+  })
+
   it('forwards invoke calls cleanly without appending empty undefined arguments', async () => {
     const { api, invoke } = loadPreloadInSandbox()
     await api.window.getState()

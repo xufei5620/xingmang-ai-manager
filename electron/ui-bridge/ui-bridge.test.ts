@@ -116,6 +116,8 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.listProjects': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.getConversationStatus': [{ providerId: 'claude', query: '文件' }],
   'xingmang-ui:chat.markConversationRead': [{ conversationId: 'conv-1', answeredAt: '2026-12-28T10:11:12.345Z', readSessionId: 'login-1' }],
+  'xingmang-ui:chat.updateProject': [{ projectId: 'a'.repeat(64), action: 'rename', displayName: '项目' }],
+  'xingmang-ui:chat.reselectProjectFolder': [{ projectId: 'a'.repeat(64) }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
   'xingmang-ui:chat.openFileChangeInSystemApp': [{ conversationId: 'conv-1', changeId: 'change-1' }],
@@ -280,6 +282,8 @@ function createBridgeFixture(overrides?: {
     listProjects: okAsync() as never,
     getConversationStatus: okAsync() as never,
     markConversationRead: okAsync() as never,
+    updateProject: okAsync() as never,
+    reselectProjectFolder: okAsync() as never,
     getConversation: okAsync() as never,
     getFileChangeDiff: okAsync() as never,
     openFileChangeInSystemApp: okAsync() as never,
@@ -565,6 +569,89 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       const input = { conversationId: 'conv-1', answeredAt: null, readSessionId: 'login-1', [field]: value }
       expect(() => uiBridgeValidators['xingmang-ui:chat.markConversationRead']([input])).toThrow('未知字段')
     }))
+  })
+
+  it('forwards only exact project actions and trims labels without accepting paths or a caller-selected folder', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const update = fixture.handlers.get('xingmang-ui:chat.updateProject')!
+    const reselect = fixture.handlers.get('xingmang-ui:chat.reselectProjectFolder')!
+    const projectId = '0123456789abcdef'.repeat(4)
+    const rename = { projectId, action: 'rename', displayName: '课程' }
+    const pin = { projectId, action: 'pin', providerId: 'codex', pinned: true }
+    const remove = { projectId, action: 'remove', providerId: 'claude' }
+    const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+    for (const id of [undefined, 7, 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), projectId.toUpperCase(), ' ' + projectId, '/tmp/project']) {
+      await expect(update(ev, { ...rename, projectId: id })).resolves.toMatchObject(invalid)
+      await expect(reselect(ev, { projectId: id })).resolves.toMatchObject(invalid)
+    }
+    for (const extra of [{ userId: 7 }, { siteId: 'xm' }, { owner: {} }, { path: '/tmp' }, { folderId: 'folder-1' }, { projectFolderId: 'folder-1' }]) {
+      await expect(update(ev, { ...pin, ...extra })).resolves.toMatchObject(invalid)
+      await expect(reselect(ev, { projectId, ...extra })).resolves.toMatchObject(invalid)
+    }
+    for (const displayName of [
+      undefined, 7, '', '  ', ' . ', '..', 'a/b', 'C:\\work', 'a\0b', 'a\nb',
+      'a\u061cb', 'a\u202eb', '\ud800', '\udfff', '📚'.repeat(40) + 'a',
+    ]) {
+      await expect(update(ev, { ...rename, displayName })).resolves.toMatchObject(invalid)
+    }
+    for (const wrong of [
+      null, [rename], { projectId }, { ...remove, action: 'delete' }, { ...rename, providerId: 'codex' },
+      { ...pin, displayName: null }, { ...pin, pinned: 1 }, { ...pin, pinned: undefined }, { ...pin, providerId: 'grok' },
+      { ...remove, providerId: undefined }, { ...remove, providerId: ' codex' }, { ...remove, pinned: false },
+    ]) await expect(update(ev, wrong)).resolves.toMatchObject(invalid)
+    await expect(reselect(ev, remove)).resolves.toMatchObject(invalid)
+    expect(fixture.chat.updateProject).not.toHaveBeenCalled()
+    expect(fixture.chat.reselectProjectFolder).not.toHaveBeenCalled()
+
+    await update(ev, { ...rename, displayName: '  课程  ' })
+    expect(fixture.chat.updateProject).toHaveBeenCalledExactlyOnceWith(rename)
+    for (const input of [{ ...rename, displayName: null }, { ...rename, displayName: '📚'.repeat(40) }, pin, { ...pin, providerId: 'dsh', pinned: false }, remove]) {
+      await update(ev, input)
+      expect(fixture.chat.updateProject).toHaveBeenLastCalledWith(input)
+    }
+    await reselect(ev, { projectId })
+    expect(fixture.chat.reselectProjectFolder).toHaveBeenCalledExactlyOnceWith({ projectId })
+    fixture.dispose()
+  })
+
+  it('rejects arbitrary extra fields on all project actions and folder reselection', () => {
+    const projectId = 'a'.repeat(64)
+    const update = uiBridgeValidators['xingmang-ui:chat.updateProject']
+    const reselect = uiBridgeValidators['xingmang-ui:chat.reselectProjectFolder']
+    fc.assert(fc.property(fc.string(), fc.anything(), (key, value) => {
+      const extra = { ['extra-' + key]: value }
+      expect(() => update([{ projectId, action: 'rename', displayName: null, ...extra }])).toThrow('未知字段')
+      expect(() => update([{ projectId, action: 'pin', providerId: 'dsh', pinned: false, ...extra }])).toThrow('未知字段')
+      expect(() => update([{ projectId, action: 'remove', providerId: 'codex', ...extra }])).toThrow('未知字段')
+      expect(() => reselect([{ projectId, ...extra }])).toThrow('未知字段')
+    }))
+  })
+
+  it('keeps project changes account scoped and their inputs and error text out of logs', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const projectId = 'd'.repeat(64)
+    const displayName = 'PRIVATE_PROJECT_227'
+    const update = 'xingmang-ui:chat.updateProject'
+    const reselect = 'xingmang-ui:chat.reselectProjectFolder'
+    for (const channel of [update, reselect] as const) {
+      expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
+    }
+    vi.mocked(fixture.chat.updateProject).mockRejectedValueOnce(new Error(displayName))
+    await expect(fixture.handlers.get(update)!(ev, { projectId, action: 'rename', displayName }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED' } })
+    vi.mocked(fixture.chat.reselectProjectFolder).mockImplementationOnce(async () => {
+      fixture.setRevision(2)
+      return uiOk({ canceled: true, folder: null })
+    })
+    await expect(fixture.handlers.get(reselect)!(ev, { projectId }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
+    expect(logged).not.toContain(projectId)
+    expect(logged).not.toContain(displayName)
+    expect(fixture.runtimeLog.exception).not.toHaveBeenCalled()
+    fixture.dispose()
   })
 
   it('rejects extra object fields, oversized strings, out-of-range numbers, and unknown IDs/enums', async () => {

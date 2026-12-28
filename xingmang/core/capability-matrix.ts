@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 141 项：对话 37、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
+ * M1-01 界面与后端统一接口方法全集（共 145 项：对话 41、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
  * 其余领域按领域记在 `UI_DOMAIN_CAPABILITY_MATRIX`。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
@@ -22,6 +22,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.listProjects',
   'chat.getConversationStatus',
   'chat.markConversationRead',
+  'chat.updateProject',
+  'chat.reselectProjectFolder',
   'chat.getConversation',
   'chat.getFileChangeDiff',
   'chat.openFileChangeInSystemApp',
@@ -226,7 +228,17 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'chat.listProjects': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '按当前账号和可选工具分页列出项目，未选择文件夹的对话归在一起。只返回显示名、编号、数量和最近更新时间。',
+    note: '按当前账号和可选工具分页列出项目。单个工具先列置顶项目，未选择文件夹的对话归在一起。',
+  },
+  'chat.updateProject': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '改名对各工具生效，置顶和移除只影响指定工具的项目列表。保留文件夹和对话。',
+  },
+  'chat.reselectProjectFolder': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '用系统选择框给项目重新选文件夹，保留旧对话原来的位置。',
   },
   'chat.getConversationStatus': {
     sites: { xm: 'supported', api: 'supported' },

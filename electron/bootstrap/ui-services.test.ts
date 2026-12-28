@@ -607,6 +607,8 @@ describe('ui-services bootstrap host', () => {
       chat.listProjects(),
       chat.getConversationStatus(),
       chat.markConversationRead({ conversationId: 'c1', answeredAt: null, readSessionId: 'login-1' }),
+      chat.updateProject({ action: 'rename', projectId: 'a'.repeat(64), displayName: '演示' }),
+      chat.reselectProjectFolder({ projectId: 'a'.repeat(64) }),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
       chat.updateConversationOptions({ conversationId: 'c1' }),

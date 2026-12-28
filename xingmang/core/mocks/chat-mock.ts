@@ -1,7 +1,9 @@
 import {
+  applyChatProjectUpdate,
   buildChatProjectPage,
   buildChatStatus,
   hasCompletedChatAnswer,
+  groupChatProjects,
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
@@ -54,6 +56,7 @@ import {
   type ChatPermissionSupport,
   type ChatPlanDecision,
   type ChatProjectFolderRef,
+  type ChatProjectPreference,
   type ChatProviderCatalogSnapshot,
   type ChatProviderOption,
   type ChatProviderOptionsSnapshot,
@@ -1450,6 +1453,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const acceptedSends = new WeakMap<MutableConversationState, Map<string, AcceptedSend>>()
   const removedAttachments = new Set<string>()
   const stagedFolders = new Map<string, StagedProjectFolderState>()
+  const projectSettings = new Map<string, Record<string, ChatProjectPreference>>()
   const drafts = new Map<string, Map<string | null, ChatDraft>>()
   const retiredFolders = new Map<string, number>()
   const activeTurns = new Map<string, ActiveTurnHandle>()
@@ -2227,6 +2231,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return { ok: false, error: uiErr('FILE_CHANGE_NOT_FOUND', '未找到对应的文件改动记录。') }
   }
 
+  function projectView(lease: UiAccountLease) {
+    const slot = accountSlot(lease)
+    const preferences = projectSettings.get(slot) ?? {}
+    projectSettings.set(slot, preferences)
+    const records = [...conversations.values()].map(entry => entry.detail)
+      .filter(item => item.owner.siteId === lease.siteId && item.owner.userId === lease.userId)
+    const identify = ({ projectFolder }: { projectFolder: ChatProjectFolderRef }) =>
+      `mock-${lease.siteId}-${lease.userId}-${projectFolder.isDefaultWorkspace ? 'default' : projectFolder.folderId}`
+    return { records, identify, preferences }
+  }
+
   const service: ChatBridgeService = {
     async listProviders(input) {
       const lease = requireAuthenticated()
@@ -2741,10 +2756,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       if (input.providerId !== undefined && !findProvider(input.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
-      const records = [...conversations.values()].map(entry => entry.detail)
-        .filter(item => item.owner.siteId === lease.siteId && item.owner.userId === lease.userId)
-      const page = buildChatProjectPage(records, input, ({ projectFolder }) =>
-        `mock-${lease.siteId}-${lease.userId}-${projectFolder.isDefaultWorkspace ? 'default' : projectFolder.folderId}`)
+      const { records, identify, preferences } = projectView(lease)
+      const page = buildChatProjectPage(records, input, identify, preferences)
       return page ? uiOk(page) : uiErr('INVALID_INPUT', '请检查项目列表的分页参数。')
     },
 
@@ -2806,6 +2819,34 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       entry.readAt = now > previous ? now : previous
       emit({ type: 'conversation-status-changed', sessionRevision: lease.sessionRevision, conversationId })
       return uiOk({ marked: true })
+    },
+
+    async updateProject(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const { records, identify, preferences } = projectView(lease)
+      const members = groupChatProjects(records, identify, preferences).get(input?.projectId)
+      if (!members || !applyChatProjectUpdate(preferences, members, input)) return uiErr('INVALID_INPUT', '请检查项目和操作。')
+      return uiOk({ updated: true as const })
+    },
+
+    async reselectProjectFolder(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const { records, identify, preferences } = projectView(lease)
+      const group = groupChatProjects(records, identify, preferences).get(input?.projectId)
+      if (!group) return uiErr('INVALID_INPUT', '请选择有效的项目。')
+      const selection = await service.selectProjectFolder()
+      const active = requireAuthenticated()
+      if (!active || active.sessionRevision !== lease.sessionRevision || accountSlot(active) !== accountSlot(lease)) {
+        return uiErr('ACCOUNT_SWITCHED', '账号已变化，请重新选择。')
+      }
+      if (!selection.ok || !selection.data.folder || group[0].projectFolder.isDefaultWorkspace) return selection
+      const { folder } = selection.data
+      const current = preferences[input.projectId] ?? {}
+      const ids = [...(current.linked?.ids ?? []), identify({ projectFolder: folder })]
+      preferences[input.projectId] = { ...current, linked: { ids, displayName: folder.displayName } }
+      return selection
     },
 
     async listConversations(input) {

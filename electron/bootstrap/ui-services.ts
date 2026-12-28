@@ -299,6 +299,8 @@ export function createUnsupportedChatService(): ChatBridgeService {
     listProjects: () => unsupportedResult(),
     getConversationStatus: () => unsupportedResult(),
     markConversationRead: () => unsupportedResult(),
+    updateProject: () => unsupportedResult(),
+    reselectProjectFolder: () => unsupportedResult(),
     getConversation: () => unsupportedResult(),
     getFileChangeDiff: () => unsupportedResult(),
     openFileChangeInSystemApp: () => unsupportedResult(),
@@ -572,7 +574,11 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   // Only the main window's public index belongs in the sidebar. Its store
   // shares the native chat read/write queue and never loads tool histories.
   const index = chat && options.domains ? createNativeChatIndexStore(options.userDataDirectory) : null
-  const projects = index && options.domains ? createChatProjects(index, options.domains.readAccountLease) : null
+  const projects = index && options.domains
+    ? createChatProjects(index, options.domains.readAccountLease, {
+        dataDirectory: options.userDataDirectory, nativeChat: options.domains.nativeChat,
+      })
+    : null
   const status = index && chat && options.domains
     ? createChatStatus({
         index, service: chat.service, currentLease: options.domains.readAccountLease,
@@ -599,6 +605,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         getConversationStatus: () => unsupportedResult(),
         markConversationRead: () => unsupportedResult(),
       }),
+      updateProject: projects?.updateProject ?? (() => unsupportedResult()),
+      reselectProjectFolder: projects?.reselectProjectFolder ?? (() => unsupportedResult()),
     } : createUnsupportedChatService(),
     windowService,
     recovery: options.recovery ?? createUnavailableRecoveryService(),
