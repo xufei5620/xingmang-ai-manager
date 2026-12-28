@@ -63,6 +63,8 @@ export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot, platform: NodeJS
     currentVersion: snapshot.currentVersion,
     releases,
     required: Boolean(snapshot.requiredVersion),
+    pausedAfterRollback: snapshot.pausedAfterRollback === true,
+    rollbackRecordUnreadable: snapshot.pausedAfterRollback === true && snapshot.rollbackRecordUnreadable === true,
     needsSystemInstaller: snapshot.installMethod === 'system-installer',
     installNote: platform === 'darwin' ? macKeychainUpdateHint : null,
   }
@@ -108,9 +110,12 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
   }
 
   /** 下载失败、取消以后，更新器要重新查到这一版才肯再下。 */
-  async function redownload(): Promise<void> {
+  async function redownload(previous: UpdateSnapshot): Promise<void> {
     const checked = await updater.check({ manual: true })
     if (disposed || checked.phase !== 'available' || isUpdateBelowRequiredVersion(checked)) return
+    // 点的是上一版的重试。退回后如果重查换了版本，留在更新页等客户重新确认。
+    if (checked.needsDownloadConfirmation) return
+    if ((previous.pausedAfterRollback || checked.pausedAfterRollback) && checked.availableVersion !== previous.availableVersion) return
     await updater.download({ ignoreDiskSpace: false })
   }
 
@@ -125,13 +130,14 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
       getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
       check: async () => start('ui.check.failed', () => updater.check({ manual: true })),
       download: async () => {
-        const { phase, availableVersion } = updater.getState()
+        const snapshot = updater.getState()
+        const { phase, availableVersion } = snapshot
         if (phase === 'downloading') return { ok: true, data: { started: true } }
         if (!availableVersion) return refuse('暂无可下载的更新')
         if (phase === 'downloaded') return refuse('更新已下载完成')
-        if (phase !== 'available') return start('ui.download.failed', redownload)
+        if (phase !== 'available') return start('ui.download.failed', () => redownload(snapshot))
         // 空间不够时客户看过提示又点了一次，就照他的意思下。
-        const ignoreDiskSpace = Boolean(updater.getState().diskShortfall)
+        const ignoreDiskSpace = Boolean(snapshot.diskShortfall)
         return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))
       },
       install: async () => (updater.getState().phase === 'downloaded'

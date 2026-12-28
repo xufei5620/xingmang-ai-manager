@@ -166,7 +166,7 @@ export function updateFailureLabel(step: UpdateFailedStep | null | undefined) {
  * 本机旧（退回上一个好版本）时，照常说「发现新版本」就是在骗人。这几句也只在这里
  * 定义一次，版本更新卡与首页气泡读同一份。
  */
-type UpdateOfferState = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'rollback' | 'currentVersionWithdrawn' | 'diskShortfall' | 'installMethod'>
+type UpdateOfferState = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'rollback' | 'currentVersionWithdrawn' | 'pausedAfterRollback' | 'diskShortfall' | 'installMethod'>
   & Partial<Pick<UpdateSnapshot, 'requiredVersion' | 'checkingMinimumVersion' | 'installHandoffLocked'>>
 
 /** 当持有的安装包或候选版本低于最低版本要求，且正在复查目录时为 true。 */
@@ -182,8 +182,16 @@ export function updateCardTitle(update: UpdateOfferState): string {
     return isCheckingRequiredUpdate(update) ? '正在检查更新' : '需要更新版本'
   }
   if (update.rollback && update.phase === 'available') return '建议回退至稳定版本'
-  if (update.currentVersionWithdrawn && (update.phase === 'not-available' || update.phase === 'idle')) return '当前版本存在已知问题'
+  if (update.phase === 'not-available' || update.phase === 'idle') {
+    if (update.currentVersionWithdrawn) return '当前版本存在已知问题'
+    if (update.pausedAfterRollback) return '已暂停自动更新'
+  }
   return updateLabels[update.phase]
+}
+// 装回旧版后，后台检查可能隐藏了新版。手动检查结束时的小提示也不能据此断言已经是最新版。
+export function updateCheckSuccessMessage(update: UpdateOfferState): string {
+  if (update.phase !== 'not-available' || update.currentVersionWithdrawn || update.pausedAfterRollback || !update.currentVersion) return ''
+  return `已经是最新版本 v${update.currentVersion}`
 }
 /** 「有新版本 v{y}」写哪一版。退回旧版本不是新版本，那时不这么写。 */
 export function updateNewVersion(update: Pick<UpdateSnapshot, 'currentVersion' | 'availableVersion' | 'rollback'> | null | undefined): string | null {
@@ -296,17 +304,18 @@ export function autoUpdateSettingDescription(installMethod?: UpdateOfferState['i
   if (installMethod === 'system-installer') return '下载完成后提醒您安装';
   return installNeedsAdminPassword ? '下载完成后需输入管理员密码安装' : '下载完成后在关闭星芒时安装';
 }
-/**
- * 版本卡右上角的小标签：「有新版本 v{y}」「已下载，重启后生效」，其余照旧用 updateCardTitle。
- * 「重启后生效」只对普通 Windows 和 Mac 成立：Linux 要点「安装新版本」，账号不是管理员的 Windows
- * 要输管理员密码，这两种照旧写「更新已下载」，下一步由卡里那条提示和按钮说。
- */
+// 版本卡标签和下载完成提示共用：装回旧版后只允许手动安装，和要点系统安装器或输管理员密码一样，重启不会自动生效。
+export function updateTakesEffectOnRestart(update: UpdateOfferState & Pick<UpdateSnapshot, 'installNeedsAdminPassword'>): boolean {
+  return update.phase === 'downloaded'
+    && !update.pausedAfterRollback
+    && update.installMethod !== 'system-installer'
+    && !update.installNeedsAdminPassword
+    && !isUpdateBelowRequiredVersion(update)
+}
 export function updateStatusLabel(update: UpdateOfferState & Pick<UpdateSnapshot, 'installNeedsAdminPassword'>): string {
-  if (isUpdateBelowRequiredVersion(update)) return updateCardTitle(update)
-  const next = update.phase === 'available' && !update.rollback ? updateNewVersion(update) : null
-  if (next) return `有新版本 v${next}`
-  if (update.phase === 'downloaded' && update.installMethod !== 'system-installer' && !update.installNeedsAdminPassword) return '已下载，重启后生效'
-  return updateCardTitle(update)
+  if (updateTakesEffectOnRestart(update)) return '已下载，重启后生效'
+  const next = update.phase === 'available' && !isUpdateBelowRequiredVersion(update) ? updateNewVersion(update) : null
+  return next ? `有新版本 v${next}` : updateCardTitle(update)
 }
 /** 版本卡上「装」那颗按钮。交给系统安装器（Linux）时软件只关掉、不会自己重开，不能叫「重启并安装」。*/
 export function updateInstallActionLabel(installMethod: UpdateOfferState['installMethod']): string {

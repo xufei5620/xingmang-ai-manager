@@ -65,6 +65,9 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
     <UpdatePage
       state={toUpdateState(update.value.state)}
       currentVersion={update.value.currentVersion}
+      pausedAfterRollback={update.value.pausedAfterRollback}
+      rollbackRecordUnreadable={update.value.rollbackRecordUnreadable}
+      needsSystemInstaller={update.value.needsSystemInstaller}
       dark={dark}
       releases={update.value.releases}
       checkOnStart={settings.value.settings.checkUpdatesOnStart}

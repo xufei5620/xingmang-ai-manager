@@ -51,7 +51,7 @@ function installFakeBridge() {
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
-  const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  const setUpdate = (state, change = {}) => { update = { ...update, ...change, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, remainingAmount: null, unlimited: true, status, expiresAt: null })
   let entries = setup.exhaustedKey
     ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
@@ -1044,6 +1044,31 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('尚未备份').count(), 0)
     await settings(page).getByRole('button', { name: '查看运行日志' }).click()
     assert.equal((await called(page, 'openLogs')).length, 1)
+  })
+
+  check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {
+    await openSettings(page, {}, '版本更新')
+    const panel = settings(page)
+    const automatic = panel.getByRole('switch', { name: '自动下载更新' })
+    await automatic.waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: true }))
+    await panel.getByText('已暂停自动更新', { exact: true }).waitFor()
+    assert.equal(await panel.getByText('已是最新版本').count(), 0)
+    assert.equal(await automatic.count(), 0)
+    await panel.getByRole('button', { name: '检查更新' }).click()
+    await panel.getByText('有新版本 v1.0.1').waitFor()
+    assert.equal((await called(page, 'download')).length, 0)
+    await panel.getByRole('button', { name: '下载更新' }).click()
+    await panel.getByText('25.0 MB / 100 MB · 2.0 MB/秒').waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await panel.getByText('重启后可能弹出系统密码框').waitFor()
+    assert.equal((await called(page, 'install')).length, 0)
+    await panel.getByRole('button', { name: '重启并安装' }).click()
+    assert.equal((await called(page, 'install')).length, 1)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: false }))
+    await automatic.waitFor()
+    assert.equal(await automatic.getAttribute('aria-checked'), 'true')
+    assert.equal((await called(page, 'updateSettings')).length, 0)
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {
