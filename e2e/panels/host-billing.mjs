@@ -661,6 +661,24 @@ export default function register({ check, open, visit }) {
     assert.equal('page' in exported, false)
   })
 
+  check('same-frame invoice submissions with an edited mailbox send only one request', async (page) => {
+    await openRecharge(page, { hold: 'submit' })
+    await tier(page, '订单发票').click()
+    await settings(page).getByText('支付宝').first().click()
+    await tier(page, '开发票').click()
+    const dialog = page.getByRole('dialog', { name: '开发票' })
+    await dialog.getByRole('textbox', { name: '接收邮箱' }).fill('changed@example.com')
+    await dialog.getByRole('button', { name: '提交申请' }).evaluate((button) => { button.click(); button.click() })
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    const sent = await called(page, 'submit')
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0][0].email, 'changed@example.com')
+    assert.equal(await dialog.getByRole('button', { name: '取消' }).isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('未收到结果，请先查看开票记录').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '提交申请' }).count(), 0)
+  })
+
   check('an invoice whose result is unknown sends the customer to the records instead of offering to submit again', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '订单发票' }).click()
