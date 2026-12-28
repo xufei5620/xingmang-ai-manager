@@ -1415,6 +1415,47 @@ describe('disconnecting and switching accounts', () => {
     expect(bench.model.calls).toHaveLength(3)
   })
 
+  it('does not fetch model options for a page whose session closed during the feature check', async () => {
+    const bench = await createConnected()
+    await bench.advance(HOUR)
+    const listed = bench.model.listCount
+    const reading = bench.service.getState()
+    await Promise.resolve()
+    await bench.service.pause()
+    const result = await reading
+    expect(bench.model.listCount).toBe(listed)
+    expect(codeOf(result)).toBe('ACCOUNT_SWITCHED')
+    expect(bench.errors).toEqual([])
+  })
+
+  it('does not reopen a queued session after a newer pause or lose its memory-only mailbox', async () => {
+    const bench = await createConnected(1, { disk: { ...createFakeDisk(), isEncrypted: false } })
+    await bench.service.pause()
+    const listed = bench.model.listCount
+    const opening = bench.service.switchAccount(leaseA)
+    await bench.service.pause()
+    await opening
+    expect(bench.model.listCount).toBe(listed)
+    expect(bench.timers.size).toBe(0)
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    expect(unwrap(await bench.service.getState()).mailboxes).toHaveLength(1)
+  })
+
+  it('does not hand a draft to the model when the session closes just before dispatch', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    bench.model.beforeHandOver = async () => { void bench.service.pause() }
+    const input = { ...ref, source: { instruction: '好的' } }
+    const reply = await bench.service.draftReply(input)
+    expect(codeOf(reply)).toBe('ACCOUNT_SWITCHED')
+    expect(bench.model.calls.map(({ kind }) => kind)).toEqual(['digest'])
+    bench.model.beforeHandOver = null
+    await bench.service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    expect(codeOf(await bench.service.draftReply(input))).toBe('ok')
+    expect(bench.errors).toEqual([])
+  })
+
   it('throws memory-only data away when the person changed or signed out', async () => {
     for (const next of [leaseB, null]) {
       const bench = await createConnected(1, { disk: { ...createFakeDisk(), isEncrypted: false } })

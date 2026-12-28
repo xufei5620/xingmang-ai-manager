@@ -43,13 +43,13 @@ export interface MailServiceOptions {
 }
 
 export interface MailService extends MailDomainService {
-  /** null 是退出：在做的立即中止，内存清空。同一个人续期只换登录代次，不停在做的。 */
-  switchAccount(lease: UiAccountLease | null): Promise<void>
+  /** null 是退出。同一人续期只换登录代次，登录过期后回来才跳过错过的定时汇报。 */
+  switchAccount(lease: UiAccountLease | null, skipMissed?: boolean): Promise<void>
   /**
    * 要换账号了，还不知道换不换得成：在做的立即中止。接着一定会再叫一次 `switchAccount`。
    * 不能加密的电脑上数据只在内存里，先留着；回来的还是同一个人就接着用，换了人、退出了就丢掉。
    */
-  pause(): Promise<void>
+  pause(reason?: 'expired', owner?: RealmAccountOwner): Promise<void>
   /** 网络恢复、电脑唤醒：马上核对一遍时间，没收成的再收一次。 */
   wake(): void
   /** 给消息中心：只有件数和状态，没有发件人、标题和正文。不联网。读不出来就抛错。 */
@@ -75,6 +75,7 @@ interface Session {
   readonly store: MailStore
   /** 没换成账号、又回来的同一个人：接着用留下的这份，不去硬盘读。 */
   readonly kept: StoredMailData | null
+  readonly resumeAfter: string | null
   /** 设置读不懂：重新连接、重新同意以前，不删任何东西。 */
   isProfileLost: boolean
   profile: StoredProfile
@@ -155,8 +156,10 @@ function toFailure({ kind, reason }: MailModelFailure): MailFailure {
 export function createMailService(options: MailServiceOptions): MailService {
   const { model, now, onError } = options
   const listeners = new Set<(event: MailEvent) => void>()
+  const expiredOwners = new Set<string>()
   let current: Session | null = null
   let switching: Promise<void> = Promise.resolve()
+  let pauseRevision = 0
   let kept: { readonly ownerKey: string; readonly data: StoredMailData } | null = null
   let isDisposed = false
   let cancelHeartbeat: (() => void) | null = null
@@ -259,6 +262,11 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (current !== session) throw new MailFailure('ACCOUNT_SWITCHED', '账号已切换，请重试')
   }
 
+  // 暂停要等已排队的写盘做完，这段时间 current 仍在，但不能再收信、问模型或把数据交给页面。
+  function requireActive(session: Session): void {
+    if (current !== session || session.isClosing) throw new MailFailure('ACCOUNT_SWITCHED', '账号已切换，请重试')
+  }
+
   /** 排队做，一次一件。`work` 里直接用 session.store，不能再调 change，会等自己。 */
   function change<T>(session: Session, work: () => Promise<T>): Promise<T> {
     const next = session.queue.then(() => {
@@ -342,6 +350,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   function load(session: Session): Promise<void> {
     session.loading ??= readStored(session).catch((error: unknown) => {
+      if (current !== session || session.isClosing) return
       // 这次没读出来，下一次调用再读，不能当成空的。
       session.loading = null
       throw error
@@ -351,9 +360,20 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   async function readStored(session: Session): Promise<void> {
     const { profile, isProfileLost, reports, reminders } = session.kept ?? await session.store.load()
-    requireCurrent(session)
+    if (current !== session || session.isClosing) return
     session.profile = profile ?? defaultMailProfile
     session.isProfileLost = isProfileLost
+    if ((session.resumeAfter || profile?.skipCatchUp) && profile?.enabled && profile.after !== null) {
+      // 过期期间错过的时间、上次领过但没收完的那一次都不追发。不能把已领过的时间点拨回去。
+      const resumeAt = session.resumeAfter ?? localSlot(now())
+      const after = profile.after > resumeAt ? profile.after : resumeAt
+      if (profile.skipCatchUp || profile.owed || after !== profile.after) {
+        const { skipCatchUp: _expired, ...saved } = profile
+        const resumed = { ...saved, after, owed: null }
+        if (session.store.sessionOnly) session.profile = resumed
+        else await writeProfile(session, resumed)
+      }
+    }
     if (isProfileLost) onError(new MailStoreError('邮箱设置读取失败'))
     const connected = new Set([...session.profile.mailboxes.map(({ mailboxId }) => mailboxId), ...session.profile.former ?? [], ...(isProfileLost ? listMailboxIds(reports, reminders) : [])])
     for (const stored of reports) {
@@ -365,9 +385,11 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
     // 上次发到一半就退出了的，别的几份里还写着没发过。
     for (const reportId of [...session.reports.keys()]) for (const other of adoptFrom(session, reportId)) await keepReport(session, other)
+    if (current !== session || session.isClosing) return
     session.reminders = reminders.filter(({ mailboxId }) => connected.has(mailboxId))
     for (const mailboxId of connected) session.mailboxControllers.set(mailboxId, new AbortController())
     session.isLoaded = true
+    expiredOwners.delete(session.ownerKey)
     armSchedule(session)
     if (needsOptions(session)) void refreshOptions(session)
     tick(session)
@@ -376,17 +398,19 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   function armSchedule(session: Session): void {
+    if (current !== session || session.isClosing) return
     const { enabled, after, before } = session.profile
     if (enabled && after !== null) scheduler.arm(session.taskId, { schedule: readSchedule(session.profile), after, ...(before === undefined ? {} : { before }) })
     else scheduler.cancel(session.taskId)
   }
 
-  function openSession(lease: UiAccountLease): void {
+  function openSession(lease: UiAccountLease, skipMissed: boolean): void {
     const owner = ownerOfLease(lease)
     const ownerKey = realmOwnerKey(owner)
     const restored = kept?.ownerKey === ownerKey ? kept.data : null
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
+      resumeAfter: skipMissed || expiredOwners.has(ownerKey) ? localSlot(now()) : null,
       profile: defaultMailProfile, reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       mailboxControllers: new Map(), connecting: new Set(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
     }
@@ -411,7 +435,10 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (current === session) current = null
   }
 
-  function changeAccount(lease: UiAccountLease | null, isPause: boolean): Promise<void> {
+  function changeAccount(lease: UiAccountLease | null, isPause: boolean, skipMissed = false): Promise<void> {
+    // 刚登录又过期时，打开还排在队里，下面同步 abort 的时候甚至还没有 session。
+    if (!lease) pauseRevision += 1
+    const revision = pauseRevision
     const session = current
     if (session && lease && !session.isClosing && isSameOwner(session, lease)) {
       session.lease = lease
@@ -427,7 +454,11 @@ export function createMailService(options: MailServiceOptions): MailService {
         await closeSession(current, isPause)
       }
       if (isPause) return
-      if (lease && !isDisposed) openSession(lease)
+      if (lease && revision !== pauseRevision) {
+        if (kept && kept.ownerKey !== realmOwnerKey(ownerOfLease(lease))) kept = null
+        return
+      }
+      if (lease && !isDisposed) openSession(lease, skipMissed)
       kept = null
     }).catch(onError)
     // 不等排队，马上停：正在发的、正在收的都不该再往下走。
@@ -442,11 +473,11 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session = current
     if (!session) return uiErr('UNAUTHENTICATED', '请先登录账号', { actionHint: 'sign-in' })
     try {
-      if (session.isClosing) throw new MailFailure('ACCOUNT_SWITCHED', '账号已切换，请重试')
+      requireActive(session)
       await load(session)
-      requireCurrent(session)
+      requireActive(session)
       const data = await work(session)
-      requireCurrent(session)
+      requireActive(session)
       return uiOk(data)
     } catch (error) {
       if (current !== session || session.isClosing) return uiErr('ACCOUNT_SWITCHED', '账号已切换，请重试')
@@ -475,14 +506,15 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session = current
     if (!session || session.isClosing) throw new MailStoreError('账号还没有准备好')
     await load(session)
+    requireActive(session)
     if (needsNotices(session)) await checkFeature(session)
-    requireCurrent(session)
+    requireActive(session)
     return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isSwitchedOff)
   }
 
   async function requireFeature(session: Session): Promise<void> {
     const off = await checkFeature(session)
-    requireCurrent(session)
+    requireActive(session)
     if (off !== null) throw new MailFailure('FEATURE_OFF', off)
   }
 
@@ -509,16 +541,17 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   function refreshOptions(session: Session): Promise<void> {
+    if (current !== session || session.isClosing) return Promise.resolve()
     session.readingOptions ??= (async () => {
       try {
         const listed = await model.listOptions()
-        if (current !== session) return
+        if (current !== session || session.isClosing) return
         const previous = JSON.stringify(session.aiOptions)
         session.aiOptions = listed.filter(({ family }) => mailAiFamilies.includes(family)).map(({ family, displayName, available, unavailableReason }) => ({ family, displayName, available, unavailableReason: available ? null : unavailableReason }))
         session.aiOptionsReadAt = now().getTime()
         if (JSON.stringify(session.aiOptions) !== previous) emitState(session)
       } catch (error) {
-        onError(error)
+        if (current === session && !session.isClosing) onError(error)
       } finally {
         session.readingOptions = null
       }
@@ -561,14 +594,14 @@ export function createMailService(options: MailServiceOptions): MailService {
       try {
         await work()
       } catch (error) {
-        if (current === session && !(error instanceof MailFailure && error.code === 'ACCOUNT_SWITCHED')) {
+        if (current === session && !session.isClosing && !(error instanceof MailFailure && error.code === 'ACCOUNT_SWITCHED')) {
           onError(error)
           await abandonRun(session, run)
         }
       } finally {
         session.run = null
         const report = session.reports.get(reportId)
-        if (report && current === session) {
+        if (report && current === session && !session.isClosing) {
           options.onRunFinished?.({ status: report.status, received: report.mails.length + report.filtered.length, filtered: report.filtered.length, failedMailboxes: report.failedMailboxIds.length })
           emitReport(session, reportId)
         }
@@ -647,7 +680,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const budget = createRunBudget()
     const connections = new Map(session.mailboxControllers)
     const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown, (mailId) => known.has(mailId))))
-    requireCurrent(session)
+    requireActive(session)
     setPhase(session, run, 'filtering')
     const hasMail = await change(session, () => {
       // 收信途中断开的邮箱，它的信不要了。断开又连上、换了授权码的也一样：那是另一次连接，不能拿旧的结果说它连不上。
@@ -659,6 +692,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   /** 返回还要不要接着整理。 */
   async function storeReceived(session: Session, run: Run, outcomes: readonly MailboxOutcome[], started: Date): Promise<boolean> {
+    requireActive(session)
     const report = session.reports.get(run.reportId)
     if (!report) return false
     const sameDay = findSameDay(session, report)
@@ -715,10 +749,12 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function analyze(session: Session, run: Run, isRerun = false): Promise<void> {
+    requireActive(session)
     setPhase(session, run, 'analyzing')
     if (run.isScheduled) await options.limiter.acquire({ signal: AbortSignal.any([session.controller.signal, run.controller.signal]) }).catch(ignore)
     for (let attempt = 0; ; attempt += 1) {
       const selected = await change(session, async () => {
+        requireActive(session)
         const report = session.reports.get(run.reportId)
         if (!report) return null
         const batch = selectBatch(report, buildRules(session), isRerun)
@@ -726,6 +762,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         return { mails: batch.mails, version: session.rulesVersion, family: report.aiFamily }
       })
       if (!selected || selected.mails.length === 0) return
+      requireActive(session)
       const { mails, version, family } = selected
       const mailboxIds = mails.map(({ mailboxId }) => mailboxId)
       let isHandedOver = false
@@ -735,6 +772,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         const reply = await model.complete({
           family, messages: buildDigestMessages(mails, randomUUID().replaceAll('-', '')), signal: combineSignals(session, mailboxIds, [run.controller.signal]),
           onHandedOver: () => change(session, async () => {
+            requireActive(session)
             if (session.rulesVersion !== version) {
               isStale = true
               throw new RulesChanged()
@@ -752,7 +790,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         })
         return
       } catch (error) {
-        requireCurrent(session)
+        requireActive(session)
         if (isStale && attempt < 3) continue
         const failure = readModelFailure(error, isHandedOver)
         await change(session, async () => {
@@ -770,8 +808,9 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session = current
     if (session?.taskId !== taskId || session.isClosing) return 'retry'
     // 关着的时候不领号：恢复以后当天的还能补上。
-    if (await options.readFeatureOff() !== null) return 'retry'
+    if (await options.readFeatureOff() !== null || current !== session || session.isClosing) return 'retry'
     const isClaimed = await change(session, async () => {
+      if (session.isClosing) return false
       const { before: _before, ...profile } = session.profile
       // 客户刚好改了时间或关掉了，以新的为准。
       if (!profile.enabled || schedule.frequency !== 'daily' || schedule.time !== profile.dailyTime) return false
@@ -784,7 +823,7 @@ export function createMailService(options: MailServiceOptions): MailService {
 
   /** 领了号还没收到信的那一次。只有收信会重来，跟模型没关系，不会重复扣费。 */
   async function retryOwed(session: Session): Promise<void> {
-    if (session.profile.owed === null || await options.readFeatureOff() !== null) return
+    if (current !== session || session.isClosing || session.profile.owed === null || await options.readFeatureOff() !== null) return
     const { owed, enabled, mailboxes } = session.profile
     if (owed === null || !enabled || mailboxes.length === 0 || session.run || session.isClosing || current !== session) return
     const waited = now().getTime() - Date.parse(owed)
@@ -888,6 +927,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function sendRequest<T>(session: Session, { mail, key, messages, read, store }: MailRequest<T>): Promise<T> {
     const { mailId, mailboxId } = mail
     await requireFeature(session)
+    requireActive(session)
     if (mail.pendingRequests.includes(key)) {
       // 上次发出去以后软件就退出了，客户还不知道可能扣过费。先说清楚，再点才发。
       await forgetRequest(session, mailId, key)
@@ -903,6 +943,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       answered = await model.complete({
         family, messages: messages(randomUUID().replaceAll('-', '')), signal: combineSignals(session, [mailboxId]),
         onHandedOver: () => change(session, async () => {
+          requireActive(session)
           try {
             requireAllowed(session, mail)
           } catch (error) {
@@ -914,7 +955,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         }),
       })
     } catch (error) {
-      requireCurrent(session)
+      requireActive(session)
       if (isHandedOver) await forgetRequest(session, mailId, key)
       throw refused ?? toFailure(readModelFailure(error, isHandedOver))
     }
@@ -1069,6 +1110,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   function startForCustomer(session: Session, clientRequestId: string): MailReport {
+    requireActive(session)
     const startedId = session.started.get(clientRequestId)
     const started = startedId === undefined ? undefined : session.reports.get(startedId)
     if (started) return viewReport(session, started)
@@ -1241,9 +1283,27 @@ export function createMailService(options: MailServiceOptions): MailService {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    switchAccount: (lease) => changeAccount(lease, false),
-    pause: () => changeAccount(null, true),
+    switchAccount: (lease, skipMissed) => changeAccount(lease, false, skipMissed),
+    pause(reason, owner) {
+      const session = current
+      if (reason === 'expired') {
+        // 开机恢复失败时邮箱还没打开。只记这个账号，不停别人的收信。
+        const key = owner ? realmOwnerKey(owner) : session?.ownerKey
+        if (key) expiredOwners.add(key)
+        if (owner && session?.ownerKey !== key) return switching
+      }
+      if (reason === 'expired' && session && !session.isClosing && !session.store.sessionOnly) {
+        // 排在已有的设置写入之后，收尾仍受原来的时限约束。没有读到设置不能拿默认值盖掉它。
+        void change(session, async () => {
+          if (session.isLoaded && session.profile.enabled && session.profile.after !== null) {
+            await writeProfile(session, { ...session.profile, skipCatchUp: true, owed: null })
+          }
+        }).catch(onError)
+      }
+      return changeAccount(null, true)
+    },
     wake() {
+      if (!current || current.isClosing) return
       scheduler.wake()
       if (current?.isLoaded) {
         retryOwed(current).catch(onError)

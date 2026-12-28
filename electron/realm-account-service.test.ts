@@ -478,6 +478,49 @@ describe('realm account service', () => {
     await f.service.logout()
     expect(observed).toEqual([true, true, true])
   })
+  it.each(['solov', 'solov-api'] as const)('notifies expiry before a failed sign-out write on %s', async (siteId) => {
+    const onChanged = vi.fn()
+    const f = fixture({ onChanged })
+    await f.service.login({ ...login, siteId })
+    onChanged.mockClear()
+    f.fail(true)
+    const active = f.clients.at(-1)!
+    active.emit(null)
+    expect(onChanged).toHaveBeenCalledWith(siteId, expect.objectContaining({ authenticated: false }))
+    await expect(f.service.client.getBalance()).rejects.toMatchObject({ code: 'STORAGE' })
+    expect(onChanged).toHaveBeenCalledOnce()
+    expect(await f.vault.active()).not.toBeNull()
+  })
+
+  it.each(['solov', 'solov-api'] as const)('reports only the rejected restore owner to early and late schedules on %s', async (siteId) => {
+    const f = fixture()
+    const record = saved(siteId)
+    await f.vault.activate(record)
+    const restarted = createRealmAccountService({ ...f.options, createClient: (site, callback) => {
+      const handle = f.options.createClient(site, callback)
+      f.clients.at(-1)!.restoreValid = false
+      return handle
+    } })
+    const early = vi.fn()
+    const late = vi.fn()
+    const unsubscribe = restarted.onSessionExpired?.(early)
+    await expect(restarted.restoreActive()).resolves.toBe(false)
+    expect(restarted.hasExpiredRestore()).toBe(true)
+    restarted.onSessionExpired?.(late)
+    const owner = { realmId: record.realmId, userId: record.userId }
+    expect(early.mock.calls).toEqual([[owner]])
+    expect(late.mock.calls).toEqual([[owner]])
+    unsubscribe?.()
+    await restarted.login({ ...login, siteId })
+    expect(restarted.hasExpiredRestore()).toBe(false)
+    const afterLogin = vi.fn()
+    restarted.onSessionExpired?.(afterLogin)
+    expect(afterLogin).not.toHaveBeenCalled()
+    f.clients.at(-1)!.emit(null)
+    expect(early).toHaveBeenCalledOnce()
+    expect(afterLogin.mock.calls).toEqual([[owner]])
+  })
+
   it('persists logout before clearing the active client and never restores it again', async () => {
     const f = fixture()
     await f.service.login(login)
@@ -559,7 +602,11 @@ describe('realm account service', () => {
         Object.assign(f.clients[f.clients.length - 1], { restoreError, restoreValid })
         return result
       } })
+      const expired = vi.fn()
+      restarted.onSessionExpired?.(expired)
       await expect(restarted.restoreActive()).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+      expect(restarted.hasExpiredRestore()).toBe(false)
+      expect(expired).not.toHaveBeenCalled()
       expect(restarted.stalledAccount()).toEqual({ siteId: 'solov-api', userId: 42 })
       expect(restarted.client.getSessionState()).toMatchObject({
         authenticated: false, restoring: { account: { siteId: 'solov-api', userId: 42 }, retrying: true },
@@ -576,7 +623,10 @@ describe('realm account service', () => {
       expect(restarted.client.getSessionState()).not.toHaveProperty('restoring')
       expect(onChanged).toHaveBeenCalledTimes(2)
       expect(onChanged.mock.lastCall?.[1]).toMatchObject({ authenticated: outcome === 'restored' })
+      expect(restarted.hasExpiredRestore()).toBe(outcome === 'expired')
+      expect(onChanged.mock.lastCall?.[1]).not.toHaveProperty('restoring')
       if (outcome === 'expired') expect(await f.vault.active()).toBeNull()
+      expect(expired.mock.calls).toEqual(outcome === 'expired' ? [[{ realmId: 'api-account', userId: '42' }]] : [])
     }
   })
   // A014：线路差时偶尔一次请求十秒没回，下一次又好了。开机先悄悄再试一次，不挂「暂时连不上」。

@@ -45,6 +45,8 @@ export interface StoredProfile {
   /** 定时用的两项，原样存、原样还给 electron/automations/scheduler.ts。 */
   readonly after: LocalSlot | null
   readonly before?: LocalSlot
+  /** 登录过期后即使先退出软件，也只从重新登录以后的时间点开始收。 */
+  readonly skipCatchUp?: boolean
   /** 领了号、信还没收到的那一次。没碰过 AI，重开软件、网络恢复以后可以再收。 */
   readonly owed: string | null
   readonly mailboxes: readonly StoredMailbox[]
@@ -268,6 +270,7 @@ export function parseMailProfile(value: unknown): StoredProfile | null {
       enabled: flag(profile.enabled),
       after: optional(profile.after, slot),
       ...(before === undefined ? {} : { before: slot(before) }),
+      ...(profile.skipCatchUp === undefined ? {} : { skipCatchUp: flag(profile.skipCatchUp) }),
       owed: optional(profile.owed, moment),
       mailboxes: list(profile.mailboxes, MAIL_LIMITS.maxMailboxes, readMailbox),
       ...(former === undefined ? {} : { former: list(former, 100, identifier) }),
