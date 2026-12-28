@@ -10,6 +10,7 @@ import QRCode from 'qrcode'
 import { createPaymentController } from '../xingmang/panels/host/settings/billing/payment-controller'
 import { createAccountWorkGate } from './account-work-gate'
 import { createBillingAdapter } from './adapters/billing'
+import type { BillingPaymentStore, StoredPayment } from './adapters/billing-payment-store'
 import { classifyNetworkFailure } from './network-failure'
 import type { NewApiPaymentForm, NewApiTopupInfo, NewApiTopupOrderStatus } from './new-api-client'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
@@ -801,8 +802,7 @@ function deferred<T>() {
 describe('authenticated payment order monitoring', () => {
   beforeEach(() => vi.useFakeTimers())
 
-  it.each(['before', 'after'])('shows the authenticated receipt once when the customer retries %s the reply that crossed QR expiry', async retry => {
-    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
+  function expiringQrCheckout(store: BillingPaymentStore) {
     const pending = deferred<NewApiTopupOrderStatus>()
     const qr = { ...qrPayment(), expiresAt: new Date(Date.now() + 3_350).toISOString() }
     const assertReady = () => undefined
@@ -832,7 +832,7 @@ describe('authenticated payment order monitoring', () => {
     const billing = createBillingAdapter({
       client, assertReady, accountWork: createAccountWorkGate({ assertReady, revision: client.getSessionRevision }),
       paymentWindow: harness.controller,
-      payments: { store: { read: async () => [], write: async () => undefined }, readStatus },
+      payments: { store, readStatus },
     })
     harness.onTerminalState.mockImplementation(event => billing.onPaymentTerminal(event))
     if (!billing.paymentService) throw new Error('payments are off')
@@ -843,6 +843,13 @@ describe('authenticated payment order monitoring', () => {
     })
     const disconnect = page.connect()
     const pay = () => page.place(() => billing.service.topup.createTopupPayment({ amount: 1, paymentMethod: 'alipay' }))
+    return { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending }
+  }
+
+  it.each(['before', 'after'])('shows the authenticated receipt once when the customer retries %s the reply that crossed QR expiry', async retry => {
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
+    const { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending } =
+      expiringQrCheckout({ read: async () => [], write: async () => undefined })
     try {
       await pay()
       await vi.advanceTimersByTimeAsync(3_349)
@@ -875,6 +882,55 @@ describe('authenticated payment order monitoring', () => {
       disconnect()
       billing.dispose()
       harness.controller.destroy()
+    }
+  })
+
+  it('restores a late QR success after leaving settings and restarting, until that success is dismissed', async () => {
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
+    let saved: StoredPayment[] = []
+    const store: BillingPaymentStore = {
+      read: async () => structuredClone(saved),
+      write: async (_, payments) => { saved = structuredClone([...payments]) },
+    }
+    const before = expiringQrCheckout(store)
+    const { tradeNo } = before.qr
+    try {
+      await before.pay()
+      await vi.advanceTimersByTimeAsync(3_350)
+      expect(before.page.getState()).toMatchObject({ open: true, payment: { tradeNo, stage: 'confirming' } })
+      before.page.close()
+      before.disconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(saved).toMatchObject([{ tradeNo, acknowledged: true }])
+      before.pending.resolve('success')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(before.harness.onTerminalState).toHaveBeenLastCalledWith({ tradeNo, status: 'success' }, afterClose)
+      expect(before.onSettled).not.toHaveBeenCalled()
+      expect(before.client.createTopupPayment).toHaveBeenCalledOnce()
+    } finally {
+      before.billing.dispose()
+      before.harness.controller.destroy()
+    }
+
+    // 付款窗口和页面都重建，离线时也只有上一次写下的那份结果可用。
+    const after = expiringQrCheckout(store)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(after.page.getState()).toMatchObject({ open: true, payment: { tradeNo, stage: 'success', acknowledged: false, canReopen: false } })
+      await after.pay()
+      expect(after.onSettled).toHaveBeenCalledOnce()
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(after.harness.createWindow).not.toHaveBeenCalled()
+      expect(after.readStatus).not.toHaveBeenCalled()
+      expect(saved).toMatchObject([{ tradeNo, receipt: 'success', acknowledged: false }])
+      after.page.close()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(saved).toEqual([])
+      expect(after.page.getState()).toMatchObject({ open: false, payment: null })
+    } finally {
+      after.disconnect()
+      after.billing.dispose()
+      after.harness.controller.destroy()
     }
   })
 
