@@ -10,7 +10,7 @@ import { parseBilling, rejectBilling, rejectChangedPayment, rejectReopen, reject
 const creditingFollowUpMs = 5 * 60 * 1_000
 
 /** 站点说钱已经收到，或者分不清收没收到。 */
-function mayBePaid(stage: Stage): boolean {
+function mayBePaid(stage: Stage): stage is 'crediting' | 'review' {
   return stage === 'crediting' || stage === 'review'
 }
 
@@ -20,7 +20,8 @@ function isBalancePurchase({ tradeNo }: Pick<StoredPayment, 'tradeNo'>): boolean
   return tradeNo.startsWith(balancePurchasePrefix)
 }
 
-export type PaymentDraft = Omit<StoredPayment, 'tradeNo' | 'createdAt' | 'expiresAt' | 'acknowledged'>
+type PaymentDetails = Omit<StoredPayment, 'confirmation' | 'receipt'>
+export type PaymentDraft = Omit<PaymentDetails, 'tradeNo' | 'createdAt' | 'expiresAt' | 'acknowledged'>
 type PaymentEvent = { type: 'payment-changed'; sessionRevision: number; payment: PaymentSnapshot | null }
 
 export interface PaymentAttempt {
@@ -30,7 +31,7 @@ export interface PaymentAttempt {
 
 interface Tracked {
   owner: string
-  payment: StoredPayment
+  payment: PaymentDetails
   stage: Stage
   statusRevision: number
   confirmation?: PaymentSnapshot['confirmation']
@@ -125,8 +126,22 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     })
     return storeTail
   }
+
+  /** 两笔放在一起写。上一笔已经到账时原跟单记录可能已删，仍要留住那条未读回执。 */
+  function saveConfirmation(lease: BillingLease, next: Tracked, previous: Tracked | null) {
+    const pending: StoredPayment[] = []
+    if (previous && (previous.stage === 'success' || mayBePaid(previous.stage))) {
+      pending.push({ ...previous.payment, receipt: previous.stage })
+    }
+    pending.push({ ...next.payment, confirmation: next.confirmation })
+    return updateStore(lease, payments => [
+      ...payments.filter(item => !pending.some(saved => saved.tradeNo === item.tradeNo)), ...pending,
+    ])
+  }
+
   function move(target: Tracked, stage: Stage, lease: BillingLease, refreshes = true) {
     if (!live(target) || target.stage === stage || settled(target.stage)) return
+    const hadConfirmation = !!target.confirmation
     if (mayBePaid(stage) || stage === 'success') {
       if (tracked?.previous === target) {
         // 核对差额时才收到上一单的新结果，先展示旧单。原来的确认不能接着打开新单。
@@ -137,7 +152,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         tracked = target
       }
       if (tracked === target) paidRevision += 1
-      // 之前的确认只算当时看到的状态。已到账的马上要从盘上移除，只更新给客户看的那份。
+      // 之前的确认只算当时看到的状态。到账记录在下面和待核对订单一起处理。
       if (stage === 'success') target.payment = { ...target.payment, acknowledged: false }
       else setAcknowledged(target, lease, false)
     } else if (mayBePaid(target.stage) && !settled(stage)) return // 说过钱可能已收到的，不往回改口。
@@ -147,11 +162,20 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       delete target.confirmation
       delete target.previous
     }
-    if (settled(stage) || stage === 'review') stopTimer(target)
+    if (settled(stage) || stage === 'review' || stage === 'waiting') stopTimer(target)
     if (settled(stage)) {
       target.reopen = null
       background.delete(target)
+    }
+    if (tracked === target && held && (stage === 'success' || mayBePaid(stage))) {
+      void saveConfirmation(lease, held, target)
+    } else if (settled(stage)) {
       void updateStore(lease, payments => payments.filter(({ tradeNo }) => tradeNo !== target.payment.tradeNo))
+    } else if (hadConfirmation && !target.confirmation) {
+      // 客户确认开窗或站点已有收款结果，重启时不能再说这笔尚未打开。
+      const record: StoredPayment = { ...target.payment }
+      if (mayBePaid(stage)) record.receipt = stage
+      void updateStore(lease, payments => payments.map(item => item.tradeNo === record.tradeNo ? record : item))
     }
     if (tracked === target) emit()
     if (stage === 'success' && refreshes) options.onPaid(lease)
@@ -188,8 +212,9 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     move(target, status, lease)
     return true
   }
-  function following({ stage }: Tracked): boolean {
-    return stage === 'confirming' || stage === 'crediting'
+  function following({ stage, confirmation, payment }: Tracked): boolean {
+    // 暂不支付的订单还没开过付款窗口，沿用关窗后的查询期限，原报价留给主动续付。
+    return stage === 'confirming' || stage === 'crediting' || (stage === 'unconfirmed' && !!confirmation && payment.acknowledged)
   }
   /** 问一次，没有结果就接着跟。 */
   function askThenFollow(target: Tracked, lease: BillingLease) {
@@ -220,13 +245,27 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     const fresh = payments.filter(({ createdAt }) => now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
     if (fresh.length !== payments.length) void updateStore(lease, current => current.filter(({ tradeNo }) => fresh.some(item => item.tradeNo === tradeNo)))
     loadedOwner = owner
-    const targets = fresh.map((payment): Tracked => ({ owner, payment, stage: isBalancePurchase(payment) ? 'review' : 'confirming', statusRevision: ++statusRevision, reopen: null, timer: null }))
+    const targets = fresh.map(({ receipt, confirmation, ...payment }): Tracked => ({
+      owner, payment, confirmation,
+      stage: receipt ?? (confirmation ? 'unconfirmed' : isBalancePurchase(payment) ? 'review' : 'confirming'),
+      statusRevision: ++statusRevision, reopen: null, timer: null,
+    }))
     const last = targets.pop()
     if (!last) return
     tracked = last
+    const previous = targets.at(-1)
+    if (last.confirmation && previous) {
+      if (!previous.payment.acknowledged && (previous.stage === 'success' || mayBePaid(previous.stage))) {
+        held = last
+        tracked = previous
+        targets.pop()
+      } else if (!settled(previous.stage)) last.previous = previous
+    }
     for (const target of targets) background.add(target)
     emit()
-    for (const target of [last, ...targets]) askThenFollow(target, lease)
+    for (const target of [tracked, ...targets]) {
+      if (!settled(target.stage)) askThenFollow(target, lease)
+    }
   }
   async function ensureLoaded(lease: BillingLease) {
     const owner = ownerKey(lease)
@@ -290,8 +329,9 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       function check() {
         scope.check(lease)
         if (changed()) rejectChangedPayment()
+        // 收起报价允许另下单。客户又点了确认时，查单到开窗之间仍须占住这次付款。
         if (held || (tracked?.owner === owner && !settled(tracked.stage)
-          && (!tracked.payment.acknowledged || (tracked.confirmation && snapshot(tracked).canReopen)))) rejectUnfinishedPayment()
+          && (!tracked.payment.acknowledged || (tracked.confirmation && tracked.reopening?.revision === lease.sessionRevision)))) rejectUnfinishedPayment()
       }
       check()
       return { check, changed }
@@ -317,8 +357,11 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
           if (tracked && !tracked.payment.acknowledged && (tracked.stage === 'success' || mayBePaid(tracked.stage))) {
             held = next
           } else replaceTracked(next)
-          if (changedOrder) rejectChangedPayment()
-          rejectUnconfirmedPrice(true)
+          return saveConfirmation(lease, next, held === next ? tracked : null).then(() => {
+            scope.check(lease)
+            if (changedOrder) rejectChangedPayment()
+            rejectUnconfirmedPrice(true)
+          })
         }
         replaceTracked(next)
       }
@@ -420,18 +463,22 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         if (target.confirmation && !input.confirm) return snapshot(target)
         // 在查单之前就合并连点，直到开窗结束。同一人重新登录后不能接上旧请求。
         if (target.reopening?.revision === lease.sessionRevision) return target.reopening.result
+        const confirmingQuote = !!target.confirmation
         const confirmedRevision = target.statusRevision
-        const result = Promise.resolve().then(async () => {
+        const result: Promise<PaymentSnapshot> = Promise.resolve().then(async () => {
           scope.check(lease)
           if (settled(target.stage) || await ask(target, lease) || !payable(target.stage)) return snapshot(target)
           if (tracked !== target || !target.reopen || !snapshot(target).canReopen) return rejectReopen()
           if (target.confirmation && confirmedRevision !== target.statusRevision) return rejectChangedPayment()
+          // 查单期间点过“暂不支付”，即使随后又确认了同一单，这次旧请求也不能再开窗。
+          if (confirmingQuote && target.reopening?.result !== result) return snapshot(target)
           delete target.previous
           await target.reopen(lease)
           scope.check(lease)
           // 又打开付款页了，客户看过的是上一次；这一次没有结果之前不能再下新的。
           setAcknowledged(target, lease, false)
           move(target, 'waiting', lease)
+          if (confirmingQuote) await storeTail
           return snapshot(target)
         })
         target.reopening = { revision: lease.sessionRevision, result }
@@ -442,8 +489,16 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       acknowledge: (input: unknown) => scope.run(async lease => {
         const target = requireTracked(lease, input, ['stage', 'statusRevision'])
         if (!isRecord(input) || target.stage !== input.stage || target.statusRevision !== input.statusRevision) rejectChangedPayment()
-        if (settled(target.stage)) tracked = null
-        else setAcknowledged(target, lease, true)
+        if (settled(target.stage)) {
+          tracked = null
+          if (held && target.stage === 'success') {
+            void updateStore(lease, payments => payments.filter(item => item.tradeNo !== target.payment.tradeNo))
+          }
+        } else {
+          if (target.confirmation) delete target.reopening
+          setAcknowledged(target, lease, true)
+          if (target.confirmation && !target.timer) follow(target)
+        }
         if (held) {
           const next = held
           held = null
@@ -451,6 +506,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
           next.statusRevision = ++statusRevision
           delete next.reopening
           replaceTracked(next)
+          if (!next.reopen) askThenFollow(next, lease)
+          await storeTail
         } else emit()
         return { acknowledged: true as const }
       }),

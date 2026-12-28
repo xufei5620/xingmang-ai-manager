@@ -112,6 +112,24 @@ async function repeatFixture() {
   return { ...f, store, paid, subscribe: () => f.adapter.service.subscription.createSubscriptionPayment(online) }
 }
 
+async function epayFixture() {
+  const f = await balanceFixture()
+  const tradeNo = 'SUBUSR-plan'
+  f.client.createSubscriptionPayment.mockResolvedValue({
+    kind: 'form', tradeNo, expiresAt: null,
+    form: {
+      action: 'https://pay.example.test/submit', allowedOrigin: 'https://pay.example.test', method: 'POST', tradeNo,
+      fields: [{ name: 'out_trade_no', value: tradeNo }, { name: 'money', value: '1.00' }],
+    },
+  })
+  expect(await f.adapter.service.subscription.createSubscriptionPayment(online)).toMatchObject(blocked)
+  expect(await f.payments.getCurrent()).toMatchObject({ data: {
+    tradeNo, stage: 'unconfirmed', acknowledged: false, canReopen: true, expiresAt: null,
+    confirmation: { quoted: { amount: 1, currency: 'USD' } }, payable: { amount: 1, currency: 'CNY' },
+  } })
+  return { ...f, tradeNo }
+}
+
 describe('payment confirmation across the final order boundary', () => {
   beforeEach(() => { vi.useFakeTimers({ now: startedAt }) })
   afterEach(() => { vi.useRealTimers() })
@@ -351,6 +369,160 @@ describe('payment confirmation across the final order boundary', () => {
     f.adapter.dispose()
   })
 
+  it.each(['topup', 'balance'] as const)('allows one %s after dismissing an unexpired epay quote and keeps tracking the original', async mode => {
+    const f = await epayFixture()
+    const start = mode === 'topup' ? f.pay : f.buy
+    expect(await start()).toMatchObject(blocked)
+    expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    expect(await f.payments.acknowledge(await receipt(f.payments))).toMatchObject({ ok: true })
+    expect(await start()).toMatchObject({ ok: true })
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(mode === 'topup' ? 1 : 0)
+    expect(f.client.purchaseSubscriptionWithBalance).toHaveBeenCalledTimes(mode === 'balance' ? 1 : 0)
+    expect(f.window.open).not.toHaveBeenCalled()
+    expect(f.client.createSubscriptionPayment).toHaveBeenCalledTimes(1)
+    const owner = { siteId: 'xm' as const, userId: 3 }
+    expect(await f.store.read(owner)).toContainEqual(expect.objectContaining({ tradeNo: f.tradeNo, acknowledged: true }))
+    f.readStatus.mockResolvedValue('success')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(f.readStatus).toHaveBeenCalledWith(f.tradeNo)
+    expect(await f.store.read(owner)).not.toContainEqual(expect.objectContaining({ tradeNo: f.tradeNo }))
+    if (mode === 'topup') expect(await currentStage(f.payments)).toBe('waiting')
+    else expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
+  it('reserves an explicitly resumed epay order while checking its status', async () => {
+    const f = await epayFixture()
+    await f.payments.acknowledge(await receipt(f.payments))
+    let finish!: (status: PaymentOrderProgress) => void
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const opening = f.payments.reopen({ tradeNo: f.tradeNo, confirm: true })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await f.buy()).toMatchObject(blocked)
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    finish('pending')
+    expect(await opening).toMatchObject({ data: { stage: 'waiting', acknowledged: false } })
+    expect(f.window.open).toHaveBeenCalledTimes(1)
+    expect(await f.buy()).toMatchObject(blocked)
+    f.adapter.dispose()
+  })
+
+  it('cancels a pending epay confirmation when the customer declines before the lookup returns', async () => {
+    const f = await epayFixture()
+    const confirm = { tradeNo: f.tradeNo, confirm: true as const }
+    let finish!: (status: PaymentOrderProgress) => void
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const opening = Array.from({ length: 12 }, () => f.payments.reopen(confirm))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.readStatus).toHaveBeenCalledTimes(1)
+    expect(await f.payments.acknowledge(await receipt(f.payments))).toMatchObject({ ok: true })
+    finish('pending')
+    await Promise.all(opening)
+    expect(f.window.open).not.toHaveBeenCalled()
+    expect(await f.payments.reopen({ tradeNo: f.tradeNo })).toMatchObject({ data: { stage: 'unconfirmed', acknowledged: true } })
+    expect(f.window.open).not.toHaveBeenCalled()
+    expect(await f.payments.reopen(confirm)).toMatchObject({ data: { stage: 'waiting' } })
+    expect(f.window.open).toHaveBeenCalledTimes(1)
+    expect(f.client.createSubscriptionPayment).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+    const restarted = fixture(f.store)
+    const current = await restarted.payments.getCurrent()
+    expect(current).toMatchObject({ data: { tradeNo: f.tradeNo, stage: 'confirming', acknowledged: false } })
+    expect(current.ok && current.data).not.toHaveProperty('confirmation')
+    restarted.adapter.dispose()
+  })
+
+  it('does not let an older cancelled lookup open a second window after a fresh approval', async () => {
+    const f = await epayFixture()
+    const confirm = { tradeNo: f.tradeNo, confirm: true as const }
+    let finish!: (status: PaymentOrderProgress) => void
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const cancelled = f.payments.reopen(confirm)
+    await vi.advanceTimersByTimeAsync(0)
+    await f.payments.acknowledge(await receipt(f.payments))
+    const approved = f.payments.reopen(confirm)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.window.open).toHaveBeenCalledTimes(1)
+    finish('pending')
+    expect(await approved).toMatchObject({ data: { stage: 'waiting' } })
+    await cancelled
+    expect(f.window.open).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it.each(['solov', 'solov-api'] as const)('restores a never-opened %s order with its quote but no checkout material', async site => {
+    const store = memoryStore()
+    const before = fixture(store, site)
+    if (site === 'solov-api') {
+      Object.assign(before.info, { rechargeFeeRate: 0, creditMultiplier: 1 })
+      Object.assign(before.info.paymentMethods[0], { currency: 'CNY' })
+      before.client.quoteTopupAmount.mockResolvedValue({ amount: 10, payableAmount: 10 })
+    }
+    await before.adapter.service.topup.getTopupInfo()
+    await before.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    expect(await before.pay()).toMatchObject(blocked)
+    const confirmation = { quoted: { amount: site === 'solov' ? 70 : 10, currency: 'CNY' } }
+    expect(await before.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, confirmation, canReopen: true } })
+    expect(before.window.openUrl).not.toHaveBeenCalled()
+    before.adapter.dispose()
+    expect(JSON.stringify([...store.files])).not.toMatch(/example\.test|secret-token|fields|action/)
+    const after = fixture(store, site)
+    expect(await after.payments.getCurrent()).toMatchObject({ data: {
+      ...firstOrder, stage: 'unconfirmed', confirmation, canReopen: false, acknowledged: false,
+    } })
+    expect(await after.pay()).toMatchObject(blocked)
+    expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+    expect((await after.payments.reopen({ ...firstOrder, confirm: true })).ok).toBe(false)
+    expect(after.window.openUrl).not.toHaveBeenCalled()
+    after.adapter.dispose()
+  })
+
+  it.each(['success', 'processing', 'review'] as const)('restores the previous %s notice ahead of the held checkout, even offline', async status => {
+    const before = await repeatFixture()
+    before.client.createSubscriptionPayment.mockImplementationOnce(async () => {
+      before.readStatus.mockResolvedValueOnce(status)
+      await before.payments.check(firstOrder)
+      return { kind: 'url', url: 'https://pay.example.test/second', tradeNo: 'order-2', expiresAt: null, payable: { amount: 2, currency: 'USD' } }
+    })
+    expect(await before.subscribe()).toMatchObject(blocked)
+    before.adapter.dispose()
+    const after = fixture(before.store)
+    after.readStatus.mockRejectedValue(new Error('offline'))
+    const stage = status === 'processing' ? 'crediting' : status
+    expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage, acknowledged: false, canReopen: false } })
+    expect(await after.pay()).toMatchObject(blocked)
+    await after.payments.acknowledge(await receipt(after.payments))
+    expect(await after.payments.getCurrent()).toMatchObject({ data: {
+      tradeNo: 'order-2', stage: 'unconfirmed', confirmation: { quoted: { amount: 1, currency: 'USD' } }, acknowledged: false, canReopen: false,
+    } })
+    expect(await after.pay()).toMatchObject(blocked)
+    expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+    expect(after.window.openUrl).not.toHaveBeenCalled()
+    after.adapter.dispose()
+    const again = fixture(before.store)
+    expect(await again.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'order-2', acknowledged: false } })
+    again.adapter.dispose()
+  })
+
+  it('blocks a new balance charge when a dismissed epay order settles before submission', async () => {
+    const f = await epayFixture()
+    const seen = await receipt(f.payments)
+    await f.payments.acknowledge(seen)
+    const balance = await f.client.getBalance()
+    f.client.getBalance.mockImplementationOnce(async () => {
+      f.readStatus.mockResolvedValueOnce('success')
+      await f.payments.check({ tradeNo: f.tradeNo })
+      return balance
+    })
+    expect(await f.buy()).toMatchObject(blocked)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: f.tradeNo, stage: 'success', acknowledged: false } })
+    expect(await f.payments.acknowledge(seen)).toMatchObject(blocked)
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    expect(f.window.open).not.toHaveBeenCalled()
+    f.adapter.dispose()
+  })
+
   it.each([[71, 'CNY'], [69, 'CNY'], [70, 'USD']] as const)('holds a changed checkout of %s %s without losing or recreating it', async (amount, currency) => {
     const f = fixture()
     await f.adapter.service.topup.getTopupInfo()
@@ -362,8 +534,8 @@ describe('payment confirmation across the final order boundary', () => {
       ...firstOrder, canReopen: true, confirmation: { quoted: { amount: 70, currency: 'CNY' } }, payable: { amount, currency },
     } })
     expect(JSON.stringify([current, f.events, await f.store.read({ siteId: 'xm', userId: 3 })])).not.toContain('private')
-    await f.payments.acknowledge(await receipt(f.payments))
     expect(await f.pay()).toMatchObject(blocked)
+    await f.payments.acknowledge(await receipt(f.payments))
     await f.payments.reopen(firstOrder)
     expect(f.window.openUrl).not.toHaveBeenCalled()
     await f.payments.reopen({ ...firstOrder, confirm: true })
@@ -1031,7 +1203,44 @@ describe('billing payment store', () => {
     await expect(store.read({ siteId: 'xm', userId: 0 })).rejects.toThrow()
   })
 
+  it('retains the unopened checkout and the earlier receipt in the account file without saving the form', async () => {
+    const store = createBillingPaymentStore(path.join(root, 'payments'))
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const before = await balanceFixture(store)
+    await before.pay()
+    before.closeWindow(firstOrder.tradeNo)
+    await before.payments.acknowledge(await receipt(before.payments))
+    const tradeNo = 'SUBUSR-held'
+    before.client.createSubscriptionPayment.mockImplementationOnce(async () => {
+      before.adapter.onPaymentTerminal({ ...firstOrder, status: 'success' })
+      return {
+        kind: 'form', tradeNo, expiresAt: null,
+        form: {
+          action: 'https://pay.example.test/submit', allowedOrigin: 'https://pay.example.test', method: 'POST', tradeNo,
+          fields: [{ name: 'out_trade_no', value: tradeNo }, { name: 'money', value: '1.00' }],
+        },
+      }
+    })
+    expect(await before.adapter.service.subscription.createSubscriptionPayment(online)).toMatchObject(blocked)
+    before.adapter.dispose()
+    expect(await store.read(mine)).toMatchObject([
+      { ...firstOrder, receipt: 'success' }, { tradeNo, confirmation: { quoted: { amount: 1, currency: 'USD' } } },
+    ])
+    expect(fs.readFileSync(path.join(root, 'payments', 'xm-3.json'), 'utf8')).not.toMatch(/example\.test|fields|action|out_trade_no/)
+    const after = fixture(store)
+    expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success' } })
+    await after.payments.acknowledge(await receipt(after.payments))
+    expect(await store.read(mine)).toMatchObject([{ tradeNo, acknowledged: false }])
+    expect(await after.payments.getCurrent()).toMatchObject({ data: { tradeNo, stage: 'unconfirmed', canReopen: false } })
+    after.adapter.dispose()
+  })
+
   it('reads back only known fields', () => {
+    const quoted = { amount: 9, currency: 'CNY' }
+    expect(parseStoredPayment({ ...payment, confirmation: { quoted: { ...quoted, url: 'ignored' }, form: 'ignored' } }))
+      .toEqual({ ...payment, confirmation: { quoted } })
+    expect(parseStoredPayment({ ...payment, receipt: 'review' })).toEqual({ ...payment, receipt: 'review' })
+    expect(parseStoredPayment({ ...payment, receipt: 'other' })).toEqual(payment)
     expect(parseStoredPayment({ ...payment, url: 'https://pay.example.test' })).toEqual(payment)
     const { acknowledged: _acknowledged, ...earlier } = payment
     expect(parseStoredPayment(earlier)).toEqual(payment)

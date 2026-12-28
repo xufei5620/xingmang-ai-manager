@@ -51,6 +51,10 @@ export function describeConfirmation({ confirmation, payable, payableCurrency }:
   if (!quoted.currency) return { title, description: '暂时无法核对原报价，请在付款页确认金额和币种。' }
   const original = `原报价 ${formatMoney(quoted.amount, quoted.currency)}`
   if (payable === null || !payableCurrency) return { title, description: `${original}，请在付款页确认金额和币种。` }
+  if (payableCurrency !== quoted.currency && payable === quoted.amount) {
+    const currency = payableCurrency === 'CNY' ? '人民币' : '美元'
+    return { title: `本单按${currency}收取 ${formatMoney(payable, payableCurrency)}`, description: `${original}，请核对后再支付。` }
+  }
   if (quoted.currency !== payableCurrency) return { title, description: `${original}，币种已变，请核对后再支付。` }
   // 两个金额先各自取到分，差额和客户眼前的两个数一致。
   const cents = Math.round(payable * 100) - Math.round(quoted.amount * 100)
@@ -63,14 +67,19 @@ export function canPayAgain(stage: PaymentStage): boolean {
   return stage === 'failed' || stage === 'expired'
 }
 
-export function describePayment({ stage, method, methodLabel, purpose }: PaymentRecord): PaymentText {
+export function describePayment({ stage, method, methodLabel, purpose, confirmation }: PaymentRecord): PaymentText {
   const arrival = purpose.kind === 'topup' ? '确认后余额将自动更新' : '确认后订阅将自动开通'
   switch (stage) {
     case 'waiting': return { title: `等待${methodLabel}付款`, description: '请在支付窗口中完成付款' }
     case 'confirming': return { title: '正在确认', description: `支付窗口已关闭。如已付款，${arrival}` }
     case 'crediting': return { title: '已收到付款', description: `正在入账，${purpose.kind === 'topup' ? '完成后余额将自动更新' : '完成后订阅将自动开通'}，请勿重复支付` }
     case 'review': return method === 'balance' ? { title: '暂未确认开通', description: '余额可能已经扣除，请核对订阅和余额，不要重复购买' } : { title: '暂未确认到账', description: '如已付款，请联系客服核对，不要重复支付' }
-    case 'unconfirmed': return { title: '暂未确认到账', description: `如已付款，${arrival}` }
+    case 'unconfirmed': {
+      if (!confirmation) return { title: '暂未确认到账', description: `如已付款，${arrival}` }
+      const { quoted } = confirmation
+      const original = quoted?.currency ? `原报价 ${formatMoney(quoted.amount, quoted.currency)}。` : ''
+      return { title: '尚未打开支付窗口', description: `${original}请先核对订单状态，再决定是否另行支付。` }
+    }
     case 'failed': return { title: '支付失败', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'expired': return { title: '支付已超时', description: '如已扣款，请先联系客服，不要重复支付' }
     case 'success': return purpose.kind === 'topup'

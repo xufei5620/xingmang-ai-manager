@@ -598,6 +598,38 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  const quotedPlan = {
+    ...priorOrder, tradeNo: 'SUBUSR-prior', kind: 'subscription', stage: 'unconfirmed', planId: 3, planTitle: '进阶套餐',
+    topupAmount: null, creditedUsd: null, payable: { amount: 10, currency: 'CNY' }, confirmation: { quoted: { amount: 10, currency: 'USD' } },
+  }
+
+  for (const mode of ['topup', 'balance']) {
+    check(`a declined plan quote allows a new ${mode} without opening the old checkout`, async (page) => {
+      await openRecharge(page, { payment: quotedPlan })
+      await page.setViewportSize({ width: 960, height: 560 })
+      const dialog = payDialog(page)
+      await dialog.getByText('本单按人民币收取 ¥10.00').waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /已变|多付|少付/)
+      if (mode === 'topup') {
+        await dialog.getByRole('button', { name: '暂不支付' }).click()
+        await tier(page, '$20').click()
+        await tier(page, '立即支付 ¥18').click()
+        await dialog.getByText('等待支付宝付款').waitFor()
+        assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+        assert.deepEqual(await called(page, 'buyWithBalance'), [])
+      } else {
+        await page.keyboard.press('Escape')
+        await (await selectBalance(page)).click()
+        await page.getByText('进阶套餐 已开通').waitFor()
+        assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }]])
+        assert.deepEqual(await called(page, 'createTopup'), [])
+      }
+      assert.deepEqual(await called(page, 'check'), [[{ tradeNo: quotedPlan.tradeNo }]])
+      assert.deepEqual(await called(page, 'reopen'), [])
+      assert.deepEqual(await called(page, 'createSubscription'), [])
+    })
+  }
+
   check('a changed checkout needs a deliberate confirmation even after resuming from the toast or orders', async (page) => {
     await openRecharge(page, { orderPrice: { amount: 19.35, currency: 'CNY' }, confirmation: { quoted: { amount: 18, currency: 'CNY' } } })
     await page.setViewportSize({ width: 960, height: 560 })
@@ -609,10 +641,8 @@ export default function register({ check, open, visit }) {
     assert.match(await dialog.innerText(), /应付金额已变化[\s\S]*¥19\.35[\s\S]*原报价 ¥18\.00，多付 ¥1\.35/)
     assert.equal(await dialog.evaluate((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1 || el.getBoundingClientRect().bottom > window.innerHeight), false)
     await dialog.getByRole('button', { name: '暂不支付' }).click()
-    await tier(page, '立即支付 ¥18').click()
-    await confirm.waitFor()
+    await dialog.waitFor({ state: 'hidden' })
     assert.deepEqual(await called(page, 'reopen'), [])
-    await page.keyboard.press('Escape')
     await page.locator('.xm-toast').getByRole('button', { name: '继续支付' }).click()
     await confirm.waitFor()
     const same = [{ tradeNo: 'USR1' }]

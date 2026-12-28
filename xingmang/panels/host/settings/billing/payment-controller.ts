@@ -202,11 +202,11 @@ export function createPaymentController(options: PaymentControllerOptions) {
       removing = null
       return
     }
-    if (payment && previous?.tradeNo === payment.tradeNo && awaitingPayment(previous) && !open
+    if (payment && previous?.tradeNo === payment.tradeNo && !open && (awaitingPayment(previous) || needsConfirmation(previous))
       && (previous.acknowledged || wasDismissed(previous))) {
       const ended = endedWithoutPayment(payment.stage)
-      if (ended || (awaitingPayment(payment) && ((sameStatus(previous, payment) && payment.acknowledged)
-        || (previous.stage === 'waiting' && payment.stage === 'confirming')
+      if (ended || (sameStatus(previous, payment) && payment.acknowledged)
+        || (awaitingPayment(payment) && ((previous.stage === 'waiting' && payment.stage === 'confirming')
         || (previous.stage !== 'unconfirmed' && payment.stage === 'unconfirmed')))) {
         if (ended) dismissed.set(payment.tradeNo, seenStatus(previous))
         // 充值最后一次核价会核对付款对象本身。只把同一笔未付单的关窗消息留到核价后再显示。
@@ -217,7 +217,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     }
     if (acknowledging) {
       // 确认回话和通知两种顺序都有。核价期间迟到的同一份回执也不能替换正在核对的那份。
-      if (payment?.acknowledged && !payment.confirmation && sameStatus(payment, acknowledging)) return
+      if (payment?.acknowledged && sameStatus(payment, acknowledging)) return
       if (!payment && isPaymentSettled(acknowledging.stage)) return show(null)
     }
     removing = null
@@ -291,7 +291,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (!unfinished) return true
     const closed = alreadyRemoved(unfinished)
     if (closed) return closed
-    if (unfinished.stage === 'success' || needsConfirmation(unfinished)) {
+    if (unfinished.stage === 'success') {
       show(unfinished, true)
       return false
     }
@@ -306,7 +306,9 @@ export function createPaymentController(options: PaymentControllerOptions) {
       // 主进程已推送新结果，查询的旧回话不能代替客户确认这一笔。
       if (disposed || before !== changes) return false
       if (latest.ok) latestRead = latest.data
-      if (latest.ok && (latest.data.tradeNo !== tradeNo || needsConfirmation(latest.data)
+      // 关掉报价只表示可以另下单。重新核对时出现另一份报价或收款结果，仍须先让客户看。
+      if (latest.ok && (latest.data.tradeNo !== tradeNo
+        || (needsConfirmation(latest.data) && (!needsConfirmation(unfinished) || !sameStatus(latest.data, unfinished)))
         || latest.data.stage === 'success' || (mayBePaid(latest.data.stage) && !sameStatus(latest.data, unfinished)))) {
         show(latest.data, true)
         return false

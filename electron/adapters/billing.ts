@@ -292,7 +292,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       // 只有真正尝试开窗后才可能记为「未确认」，被别的写操作拦下时保留原状态。
       try { await presentTracked(current, tradeNo, open) } finally { if (writing === token) writing = null }
     })
-    activate(attempt, quoted)
+    const pendingConfirmation = activate(attempt, quoted)
+    if (pendingConfirmation) return pendingConfirmation
     return presentTracked(lease, tradeNo, open)
   }
   async function presentTracked<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {

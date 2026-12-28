@@ -642,19 +642,75 @@ describe('payment controller', () => {
     f.stop()
   })
 
+  it.each(['topup', 'balance'])('rechecks a dismissed quote and allows a single new %s without reopening it', async mode => {
+    const previous = { ...held, tradeNo: 'SUBUSR-old' }
+    const f = controllerFixture(previous)
+    await flush()
+    f.controller.close()
+    const submit = vi.fn(async () => undefined)
+    const start = () => mode === 'topup' ? f.controller.place(f.placed) : f.controller.clearPrevious(submit)
+    await Promise.all([start(), start()])
+    expect(f.payments.check).toHaveBeenCalledExactlyOnceWith({ tradeNo: previous.tradeNo })
+    expect(f.payments.reopen).not.toHaveBeenCalled()
+    expect(f.placed).toHaveBeenCalledTimes(mode === 'topup' ? 1 : 0)
+    expect(submit).toHaveBeenCalledTimes(mode === 'balance' ? 1 : 0)
+    f.stop()
+  })
+
+  it('does not lose the first click when the dismissal of the same quote arrives during the order check', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push({ ...held, acknowledged: true })
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close()
+    expect(await f.controller.clearPrevious()).toBe(true)
+    expect(f.payments.acknowledge).toHaveBeenCalledTimes(1)
+    expect(f.payments.check).toHaveBeenCalledExactlyOnceWith({ tradeNo: held.tradeNo })
+    f.stop()
+  })
+
+  it('keeps an incoming receipt ahead of a new order after declining a price change', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    f.controller.close()
+    const paid = { ...held, stage: 'success' as const, canReopen: false, statusRevision: 7, confirmation: undefined }
+    f.payments.check.mockImplementationOnce(async () => {
+      f.push(paid)
+      return uiOk({ ...held, acknowledged: true })
+    })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: paid })
+    f.stop()
+  })
+
+  it('requires a new confirmation when the checked order has a different revision', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    f.controller.close()
+    const next = { ...held, statusRevision: 7 }
+    f.payments.check.mockResolvedValueOnce(uiOk(next))
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: next })
+    f.stop()
+  })
+
   it('returns to a held order after dismissal and sends consent only from its visible confirmation', async () => {
     const f = controllerFixture(held)
     await flush()
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState().open).toBe(true)
     f.controller.close()
     await flush()
     expect(f.onKept).toHaveBeenCalledExactlyOnceWith(held)
     expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR10', stage: 'unconfirmed', statusRevision: 6 })
-    await f.controller.place(f.placed)
-    expect(f.placed).not.toHaveBeenCalled()
     expect(f.payments.reopen).not.toHaveBeenCalled()
-    expect(f.controller.getState().open).toBe(true)
-    f.controller.close()
-    await flush()
+    expect(f.controller.getState().open).toBe(false)
     f.controller.resume()
     await flush()
     expect(f.payments.reopen).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR10' })

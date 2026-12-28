@@ -23,6 +23,10 @@ export interface StoredPayment {
   expiresAt: string | null
   /** 客户看过、自己关掉的。重启以后不再弹出来，也不再拦着下新的。 */
   acknowledged: boolean
+  /** 尚未打开过付款窗口。重启后只能展示原报价和查单，不能重放支付请求。 */
+  confirmation?: { quoted: StoredPayment['payable'] }
+  /** 上一笔的收款提示要在待核对的新单之前展示。 */
+  receipt?: 'success' | 'crediting' | 'review'
   /** 只有用余额买套餐的有：买之前最新那条订阅的编号，一条都没有是 0。之后出现的才算这次买的。没读到就不带。 */
   latestSubscriptionId?: number
 }
@@ -50,6 +54,11 @@ function date(value: unknown): boolean {
   return text(value, 64) && !Number.isNaN(Date.parse(value))
 }
 
+function readPrice(value: unknown): StoredPayment['payable'] {
+  return isRecord(value) && amount(value.amount) && text(value.currency, 16)
+    ? { amount: value.amount, currency: value.currency } : null
+}
+
 export const storedPlanTitleLength = 200
 export const storedMethodNameLength = 80
 
@@ -57,14 +66,17 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
   if (!isRecord(value) || !text(value.tradeNo, 255) || (value.kind !== 'topup' && value.kind !== 'subscription')
     || !text(value.methodType, 80) || !text(value.methodName, storedMethodNameLength) || !date(value.createdAt)
     || !nullable(value.expiresAt, date) || !nullable(value.topupAmount, amount) || !nullable(value.creditedUsd, amount)
-    || !nullable(value.planId, item => Number.isSafeInteger(item)) || !nullable(value.planTitle, item => text(item, storedPlanTitleLength))
-    || !nullable(value.payable, item => isRecord(item) && amount(item.amount) && text(item.currency, 16))) return null
-  const { tradeNo, kind, methodType, methodName, payable, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt, latestSubscriptionId } = value as unknown as StoredPayment
+    || !nullable(value.planId, item => Number.isSafeInteger(item)) || !nullable(value.planTitle, item => text(item, storedPlanTitleLength))) return null
+  const payable = readPrice(value.payable)
+  if (value.payable !== null && !payable) return null
+  const { tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt, latestSubscriptionId } = value as unknown as StoredPayment
   return {
     tradeNo, kind, methodType, methodName, topupAmount, creditedUsd, planId, planTitle, createdAt, expiresAt,
     acknowledged: value.acknowledged === true,
+    ...(isRecord(value.confirmation) && { confirmation: { quoted: readPrice(value.confirmation.quoted) } }),
+    ...((value.receipt === 'success' || value.receipt === 'crediting' || value.receipt === 'review') && { receipt: value.receipt }),
     ...(Number.isSafeInteger(latestSubscriptionId) ? { latestSubscriptionId } : {}),
-    payable: payable && { amount: payable.amount, currency: payable.currency },
+    payable,
   }
 }
 
