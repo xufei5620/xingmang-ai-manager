@@ -6,7 +6,7 @@ import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
 import type { StoredGroup } from './store'
-import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
+import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
 
 let root: string
 let port: FakeGroupChatPort
@@ -340,6 +340,30 @@ describe('sending to several AIs at once', () => {
     await until(() => expect(port.folders.size).toBe(1))
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(port.sends).toEqual([])
+  })
+
+  it('stops quietly when sign-in expires while the conversations are opening', async () => {
+    const log = vi.fn()
+    service.dispose()
+    service = createService({ log })
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const opening = vi.fn(async () => {
+      await pending
+      throw new GroupChatError('UNAUTHENTICATED')
+    })
+    port.beforeOpen = opening
+    const { groupId } = data(await service.start(startInput()))
+    await until(() => expect(opening).toHaveBeenCalledTimes(3))
+    lease = null
+    const stopped = service.handleAccountChange()
+    release()
+    await stopped
+    expect(service.runningCount()).toBe(0)
+    expect(port.sends).toEqual([])
+    expect(log).not.toHaveBeenCalled()
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect(states(await view(groupId))).toEqual({ dsh: 'stopped', codex: 'stopped', claude: 'stopped' })
   })
 
   it.each(['creating', 'preparing', 'recording'])('never sends when the login changes while %s', async (moment) => {
@@ -804,6 +828,34 @@ describe('writing a version into the project', () => {
       expect(await service.adopt({ previewId: preview.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
     }
     expect(fs.readFileSync(page, 'utf8')).toBe('mine')
+  })
+
+  it('requires a new preview after sign-in expires even if the same person comes back', async () => {
+    const { groupId, page } = await twoVersions()
+    const { previewId } = data(await service.previewAdoption({ groupId, providerId: 'codex', version: 1 }))
+    lease = null
+    await service.handleAccountChange()
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect(await service.adopt({ previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    expect(data(await adoptVersion(groupId, 'codex')).adoption).toEqual({ providerId: 'codex', version: 1 })
+  })
+
+  it('does not recreate an expired preview when the folder check finishes late', async () => {
+    const { groupId } = await twoVersions()
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    const lookup = vi.spyOn(folders, 'resolve').mockImplementationOnce(async (id) => {
+      await waiting
+      return folders.known.get(id) ?? null
+    })
+    const pending = service.previewAdoption({ groupId, providerId: 'codex', version: 1 })
+    await until(() => expect(lookup).toHaveBeenCalled())
+    lease = null
+    await service.handleAccountChange()
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    release()
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
   })
 
   it('creates the folder only when a version is written', async () => {

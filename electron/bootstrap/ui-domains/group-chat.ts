@@ -156,6 +156,10 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       },
     },
     quiesce: () => service.stopAll(),
+    accountChanged({ lease, userChanged }) {
+      // 登录过期只报这一次，没有切换前后的两步。尤其要拦住还在读附件、对话服务停不到的那一轮。
+      if (userChanged && !lease) void service.handleAccountChange()
+    },
     transitionSettled: catchUp,
     activeWork() {
       const count = service.runningCount()
