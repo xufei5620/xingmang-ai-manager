@@ -56,4 +56,20 @@ export default function register({ check, open }) {
       }
     }
   })
+
+  check('adopted group chat keeps the main model and both alternative cards in view', async (page) => {
+    await page.setViewportSize(compact)
+    await open('应用3_AI群聊_6已采用', '.group-chat-chosen')
+    await page.evaluate(() => { document.documentElement.dataset.largeText = 'true' })
+    const chosen = page.locator('.group-chat-chosen')
+    const cards = chosen.locator('.group-chat-card.aside')
+    assert.equal(await cards.count(), 2)
+    assert.ok(await chosen.evaluate((row) => row.scrollWidth <= row.clientWidth + 2))
+    const model = chosen.locator('.featured > header b')
+    assert.ok(await model.evaluate((name) => name.clientWidth > 0 && name.scrollWidth <= name.clientWidth + 1))
+    for (const card of await cards.all()) {
+      await card.getByRole('button', { name: '改用此版本' }).click({ trial: true })
+      assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1))
+    }
+  })
 }
