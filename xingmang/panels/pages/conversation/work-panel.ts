@@ -20,12 +20,15 @@ export function collectChanges(messages: ReadonlyArray<ChatMessageRecord>): Coll
   for (const { fileChanges } of [...messages].reverse()) {
     if (!fileChanges) continue
     if (!fileChanges.complete || fileChanges.totalCount > fileChanges.items.length) complete = false
-    // 从最后一次往前找，改名也要遮住旧位置。旧位置若后来又建了文件，已经收进来了。
+    // 每轮给的是最终位置，旧名可能已经被新文件或互换名字的另一份文件占用。
     const turn: ChatFileChangeItem[] = []
     for (const item of [...fileChanges.items].reverse()) {
       const key = fileKey(item)
       if (!seen.has(key)) turn.push(item)
       seen.add(key)
+    }
+    // 旧名只遮住更早的轮次，包括这一轮里后来又删掉的改名记录。
+    for (const item of fileChanges.items) {
       if (!item.outsideProjectFolder && item.previousRelativePath) seen.add(`inside:${item.previousRelativePath}`)
     }
     items.push(...turn.reverse())

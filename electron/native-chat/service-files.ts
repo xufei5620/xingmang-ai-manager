@@ -23,7 +23,7 @@ import type { NativeChatFolders } from './service-folders'
 import { patchChanges } from './service-interactive-approval'
 import type { IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { ChatRoom, ChatRooms } from './service-rooms'
-import { checkFields, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { checkFields, reject, ServiceFault, take, validId, type ChatScope } from './service-scope'
 import type { NativeChatActionCompletedEvent, NativeChatActionStartedEvent } from './types'
 
 function replacement(args: Record<string, unknown>): boolean {
@@ -239,8 +239,16 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
   }
 
   async function confirmProject(lease: UiAccountLease, room: ChatRoom): Promise<IndexedConversation> {
-    const record = await confirmRoom(lease, room)
+    let record = await confirmRoom(lease, room)
     const { conversationId } = record
+    if (record.projectFolder.isDefaultWorkspace && record.folderIdentity === null) {
+      const selection = take(await folders.selectProjectFolder({ conversationId }))
+      scope.check(lease)
+      if (selection.canceled) reject('PROJECT_FOLDER_NOT_FOUND', '已取消确认默认工作目录。')
+      if (selection.folder?.folderId !== record.projectFolder.folderId) reject('PROJECT_FOLDER_NOT_FOUND')
+      checkRoom(record, room)
+      record = await confirmRoom(lease, room)
+    }
     await folders.confirm(lease, record, { existingOnly: true })
     scope.check(lease)
     if (rooms.rooms.get(conversationId) !== room) reject('CONVERSATION_NOT_FOUND')

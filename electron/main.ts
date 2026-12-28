@@ -3468,12 +3468,6 @@ if (!hasSingleInstanceLock) {
         accounts.client.getSessionState(),
         accounts.client.getSessionRevision!(),
       ),
-      chooseFolder: async () => {
-        const options = { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'> }
-        const parent = managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null
-        const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
-        return result.canceled ? null : result.filePaths[0] ?? null
-      },
       ...createChatFileHost(() => managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null, {
         platform: process.platform, windowsExecution: windowsCliExecution,
       }),

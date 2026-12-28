@@ -58,10 +58,76 @@ async function reopened(legacy = false, historyTurnId = 'past') {
   const detail = take(await chat.getConversation({ conversationId }))
   const items = detail.messages.at(-1)!.fileChanges!.items
   const refs = items.map(({ changeId }) => ({ conversationId, changeId }))
-  return { host, chat, f, refs, items, detail, target, projectPath, folderId: projectFolder.folderId }
+  return { host, chat, f, refs, items, detail, history, target, projectPath, folderId: projectFolder.folderId }
 }
 
 describe('files changed by a home conversation', () => {
+  it.each(['xm', 'api'] as const)('confirms the original %s workspace on the first open after an upgrade', async siteId => {
+    const host = fileHost()
+    const f = fixture({ defaultScript: { turnId: 'new-turn', actions: [{
+      actionId: 'new-file', actionType: 'file_change', toolName: 'fileChange', title: 'write',
+      arguments: { changes: [{ path: '新文档.txt', kind: { type: 'add' }, diff: '内容' }] },
+    }] } })
+    const lease = { ...account, siteId }
+    await f.switchTo(lease)
+    const conversationId = await f.create()
+    const { projectPath, projectFolder } = await f.store.update(lease, draft => {
+      const item = draft.conversations[0]
+      item.nativeSessionId = 'original-session'
+      item.folderIdentity = null
+      return item
+    })
+    const chooseFolder = vi.fn(async (_?: string) => projectPath)
+    const chat = f.build({ ...host, chooseFolder })
+    const target = path.join(projectPath, '新文档.txt')
+    fs.writeFileSync(target, '内容')
+    const settled = new Promise<void>(resolve => {
+      const unsubscribe = chat.subscribe(event => {
+        if (event.type !== 'conversation-updated' || event.conversation.conversationId !== conversationId
+          || chat.getActiveTurnCount() !== 0) return
+        unsubscribe()
+        resolve()
+      })
+    })
+    take(await chat.sendMessage(f.input(conversationId)))
+    await settled
+    expect(f.resumedIds).toContain('original-session')
+    const detail = take(await chat.getConversation({ conversationId }))
+    const item = detail.messages.find(message => message.fileChanges)!.fileChanges!.items[0]
+    const ref = { conversationId, changeId: item.changeId }
+    expect(take(await chat.getFileChangeDiff(ref)).diffText).toBe('+内容')
+    expect(chooseFolder).not.toHaveBeenCalled()
+    expect(await chat.openFileChangeInSystemApp(ref)).toMatchObject({ ok: true, data: { action: 'opened-in-system-app' } })
+    expect(chooseFolder.mock.calls).toEqual([[projectPath]])
+    take(await chat.revealFileChangeInFolder(ref))
+    const restarted = f.build({ ...host, chooseFolder })
+    take(await restarted.getConversation({ conversationId }))
+    take(await restarted.openProjectFolder({ folderId: projectFolder.folderId }))
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+    expect(host.openFile.mock.calls).toEqual([[target]])
+    expect(host.revealFile.mock.calls).toEqual([[target]])
+    expect(host.openFolder.mock.calls).toEqual([[projectPath]])
+  })
+
+  it('lets a customer confirm a legacy workspace from the folder button without granting old changes', async () => {
+    const { f, host, history, projectPath, folderId, refs } = await reopened(true)
+    const { conversationId } = refs[0]
+    await f.store.update(account, draft => { draft.conversations[0].folderIdentity = null })
+    const chooseFolder = vi.fn<() => Promise<string | null>>().mockResolvedValueOnce(null).mockResolvedValueOnce(f.root).mockResolvedValue(projectPath)
+    const chat = f.build({ ...host, chooseFolder, history })
+    const detail = take(await chat.getConversation({ conversationId }))
+    expect(await chat.openProjectFolder({ folderId })).toMatchObject({ ok: false })
+    expect(await chat.openProjectFolder({ folderId })).toMatchObject({ ok: false })
+    expect(host.openFolder).not.toHaveBeenCalled()
+    expect((await f.store.read(account)).conversations[0].folderIdentity).toBeNull()
+    expect(await chat.openProjectFolder({ folderId })).toMatchObject({ ok: true })
+    expect(host.openFolder.mock.calls).toEqual([[projectPath]])
+    const changeId = detail.messages.at(-1)!.fileChanges!.items[0].changeId
+    expect(await chat.openFileChangeInSystemApp({ conversationId, changeId })).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(host.openFile).not.toHaveBeenCalled()
+    expect(chooseFolder).toHaveBeenCalledTimes(3)
+  })
+
   it('does not transfer a Codex file grant to a different turn with the same item id', async () => {
     const { chat, host, refs } = await reopened(false, 'different-turn')
     expect(await chat.revealFileChangeInFolder(refs[0])).toMatchObject({ ok: false })

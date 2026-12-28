@@ -64,8 +64,8 @@ describe('file change proofs in the private chat index', () => {
     return n.toString(16).padStart(64, '0')
   }
 
-  function file(version: number, index: NativeChatIndex): string {
-    const payload = { version, siteId: xm.siteId, userId: xm.userId, index }
+  function file(version: number, index: NativeChatIndex, owner = xm): string {
+    const payload = { version, siteId: owner.siteId, userId: owner.userId, index }
     return JSON.stringify({ ...payload, checksum: createHash('sha256').update(JSON.stringify(payload)).digest('hex') }) + '\n'
   }
 
@@ -109,12 +109,31 @@ describe('file change proofs in the private chat index', () => {
     expect(fs.readFileSync(current, 'utf8')).not.toMatch(/private\/path|模拟正文/)
   })
 
-  it('requires at least one canonical proof for version five and none for version four', () => {
+  it.each([xm, api])('reads every receipt when no conversation has proofs in a version five index on $siteId', async owner => {
+    const { save, file: location, open } = fixture()
+    await save(owner)
+    const first = conversation()
+    const second = conversation()
+    second.conversationId = 'other'
+    second.nativeSessionId = null
+    second.activeTurnId = null
+    second.receipts[0].requestId = 'request-2'
+    second.receipts[0].status = 'accepted'
+    const index = { ...empty, conversations: [first, second] }
+    const content = file(5, index, owner)
+    fs.writeFileSync(location(owner), content)
+    expect(await open().read(owner)).toStrictEqual(index)
+    expect(fs.readFileSync(location(owner), 'utf8')).toBe(content)
+    expect(() => decodeNativeChatIndex(owner, content.replace('request-2', 'request-3'))).toThrow()
+    expect(() => decodeNativeChatIndex(owner === xm ? api : xm, content)).toThrow()
+  })
+
+  it('writes version four without proofs and accepts only canonical proofs in version five', () => {
     const item = conversation()
     const index = { ...empty, conversations: [item, { ...item, conversationId: 'other', nativeSessionId: null }] }
     expect(encodeNativeChatIndex(xm, index)).toBe(file(4, index))
     expect(decodeNativeChatIndex(xm, file(4, index))).toStrictEqual(index)
-    expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    expect(decodeNativeChatIndex(xm, file(5, index))).toStrictEqual(index)
     item.fileChangeProofs = [proof(1), proof(2)]
     expect(encodeNativeChatIndex(xm, index)).toBe(file(5, index))
     expect(decodeNativeChatIndex(xm, file(5, index))).toStrictEqual(index)

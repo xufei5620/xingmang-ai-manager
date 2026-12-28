@@ -493,7 +493,8 @@ describe('keeping the index small', () => {
       ...index, conversations: index.conversations.map(item => ({ ...item, folderIdentity: null })),
     })
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
-    expect(() => decodeNativeChatIndex(account, file(5, index))).toThrow()
+    expect(decodeNativeChatIndex(account, file(5, index))).toStrictEqual(index)
+    expect(() => decodeNativeChatIndex(account, file(6, index))).toThrow()
   })
 })
 

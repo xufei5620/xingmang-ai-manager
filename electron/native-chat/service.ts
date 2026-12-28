@@ -101,7 +101,7 @@ export interface NativeChatService extends ChatDomainService {
 
 interface Host {
   currentLease(): UiAccountLease | null
-  chooseFolder(): Promise<string | null>
+  chooseFolder(confirmWorkspace?: string): Promise<string | null>
   /** Shows a folder in the file manager of the system. */
   openFolder?(directory: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
   openFile?(file: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>

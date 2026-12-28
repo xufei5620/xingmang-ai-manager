@@ -121,6 +121,54 @@ describe('DeepSeek recorded file changes', () => {
     expect(changes?.items[0]).not.toHaveProperty('linesAdded')
   })
 
+  it('withdraws a partial preview and its counts without hiding other confirmed changes', () => {
+    const first = { path: 'note.txt', oldText: 'before', newText: 'middle' }
+    const partial = { path: path.resolve('project', 'note.txt'), oldText: 'middle' }
+    const other = { path: 'other.txt', oldText: 'one', newText: 'two' }
+    for (const diffs of [[first, partial, other], [partial, first, other]]) {
+      const { changes } = replay('apply_patch', {}, { diffs })
+      expect(changes).toMatchObject({
+        complete: false, totalCount: 2,
+        items: [{ relativePath: 'note.txt', diffAvailable: false }, { relativePath: 'other.txt', diffAvailable: true }],
+      })
+      expect(changes!.items[0]).not.toHaveProperty('linesAdded')
+      expect(changes!.items[0]).not.toHaveProperty('linesRemoved')
+      expect(changes!.items.map(readChangePreview)).toEqual([undefined, { diffText: '-one\n+two', truncated: false }])
+    }
+    const { changes } = replay('apply_patch', {}, { diffs: [first, { ...partial, newText: 'after' }] })
+    expect(changes).toMatchObject({ complete: true, items: [{ relativePath: 'note.txt', diffAvailable: false }] })
+  })
+
+  it('tracks a broken edit across steps but never across turns', () => {
+    const parser = createDeepSeekTranscriptParser({ projectFolders: [path.resolve('project')], userHomes: [] })
+    function patch(callId: string, fragment: object) {
+      parser.row({ type: 'tool/call', data: { callId, name: 'apply_patch', arguments: '{}' } })
+      parser.row({ type: 'tool/result', data: { message: { toolCallId: callId }, meta: { diffs: [fragment] } } })
+    }
+    parser.row({ type: 'turn/start', data: { turn: 1 } })
+    patch('one', { path: 'note.txt', oldText: 'before', newText: 'middle' })
+    patch('two', { path: './note.txt', oldText: 'middle' })
+    parser.row({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    parser.row({ type: 'turn/start', data: { turn: 2 } })
+    patch('three', { path: 'note.txt', oldText: 'later', newText: 'final' })
+    parser.row({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    const files = parser.finish().messages.flatMap(message => message.fileChanges ?? [])
+    expect(files).toMatchObject([
+      { complete: false, items: [{ relativePath: 'note.txt', diffAvailable: false }] },
+      { complete: true, items: [{ relativePath: 'note.txt', diffAvailable: true }] },
+    ])
+    expect(files.map(turn => readChangePreview(turn.items[0])?.diffText)).toEqual([undefined, '-later\n+final'])
+  })
+
+  it('cannot vouch for a preview when a damaged fragment is missing its filename', () => {
+    const first = { path: 'note.txt', oldText: 'before', newText: 'middle' }
+    for (const damaged of [null, { oldText: 'middle' }]) {
+      const { changes } = replay('apply_patch', {}, { diffs: [first, damaged] })
+      expect(changes).toMatchObject({ complete: false, items: [{ relativePath: 'note.txt', diffAvailable: false }] })
+      expect(changes!.items.map(readChangePreview)).toEqual([undefined])
+    }
+  })
+
   it('counts a single legacy replacement but never copies its preview across files', () => {
     const args = { file_path: 'a.txt', old_string: 'old\nlines', new_string: 'new' }
     const { changes } = replay('edit', args, { diffs: [{ path: 'a.txt' }] })

@@ -3,6 +3,7 @@ import { app, clipboard, dialog, nativeImage, shell, type BrowserWindow } from '
 import { readBoundedOwnedFile } from '../ai-asset-store'
 import { readBoundedFilePrefix } from '../bounded-file'
 import { readClipboardFilePaths, readClipboardPng } from '../clipboard-image'
+import { isRunnableFileName } from '../first-run/artifacts'
 import type { NativeChatServiceOptions } from '../native-chat/service'
 import { writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { ChatAttachmentKind } from '../ui-bridge/core/chat-contract'
@@ -11,6 +12,12 @@ import { createDomainExternalShell } from './ui-domains/external-shell'
 
 const imageExtensions = ['png', 'jpg', 'jpeg', 'webp']
 const textExtensions = ['txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'html', 'css', 'js', 'ts', 'py', 'java', 'c', 'cpp', 'cs', 'go', 'rs', 'sql', 'ini', 'toml']
+
+// Finder can open these bundles in addition to the apps and installers
+// already covered by isRunnableFileName. A dot alone is not a package.
+const macPackageExtensions = new Set([
+  '.appex', '.bundle', '.framework', '.plugin', '.kext', '.xpc', '.prefpane', '.saver', '.qlgenerator',
+])
 
 /** 选文件框里能看见哪些。没列出来的文字文件，客户可以换成「所有文件」再选，合不合用由对话服务读过再说。 */
 export function buildAttachmentFilters(kinds: readonly ChatAttachmentKind[]): Array<{ name: string; extensions: string[] }> {
@@ -29,13 +36,24 @@ export function createChatFileHost(
   environment: Parameters<typeof createDomainExternalShell>[0] = {
     platform: process.platform, windowsExecution: { mode: 'trusted-only', highIntegrity: true },
   },
-): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport' | 'openFolder' | 'openFile' | 'revealFile'>> {
+): Required<Pick<NativeChatServiceOptions, 'attachments' | 'saveExport' | 'chooseFolder' | 'openFolder' | 'openFile' | 'revealFile'>> {
   // The CLI execution mode alone does not establish the integrity of this process.
   const externalShell = createDomainExternalShell(environment)
   return {
+    async chooseFolder(confirmWorkspace) {
+      const title = '请确认这段对话原来的默认工作目录'
+      const options: Electron.OpenDialogOptions = confirmWorkspace
+        ? { title, message: title, buttonLabel: '确认工作目录', defaultPath: confirmWorkspace, properties: ['openDirectory'] }
+        : { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] }
+      const parent = parentWindow()
+      const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
+      return result.canceled ? null : result.filePaths[0] ?? null
+    },
     async openFolder(directory) {
-      if (environment.platform === 'darwin' && path.extname(directory)) shell.showItemInFolder(directory)
-      else await externalShell.openPath(directory)
+      if (environment.platform === 'darwin' &&
+          (isRunnableFileName(directory) || macPackageExtensions.has(path.extname(directory).toLowerCase()))) {
+        shell.showItemInFolder(directory)
+      } else await externalShell.openPath(directory)
     },
     openFile: file => externalShell.openPath(file),
     revealFile: file => shell.showItemInFolder(file),

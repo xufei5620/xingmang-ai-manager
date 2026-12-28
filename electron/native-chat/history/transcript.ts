@@ -144,6 +144,8 @@ export interface HistoryStepResult {
   readonly fileActionId?: string
   /** 只有做成了的才算改动。 */
   readonly fileChanges?: readonly HistoryFileChangeInput[]
+  /** 片段不全，不能据此新增文件或展示这份文件的对比。null 表示连涉及哪份文件都无法确定。 */
+  readonly incompleteFilePaths?: readonly (string | null)[]
 }
 
 export type HistoryTurnEnd =
@@ -296,6 +298,7 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
   const usedIds = new Set<string>()
   const steps = new Map<string, Draft>()
   const changes = new Map<string, HistoryFileChangeItem>()
+  const incompleteFiles = new Set<string | null>()
   let sequence = 0
   let sawCommand = false
 
@@ -392,6 +395,9 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       if (result.status === 'failed') draft.status = 'failed'
       if (result.status === 'completed' && draft.activity.kind === 'edit-file') {
         const actionId = result.fileActionId ?? id
+        for (const file of result.incompleteFilePaths ?? []) {
+          incompleteFiles.add(file === null ? null : changeLocation(file, scope).key)
+        }
         for (const change of result.fileChanges ?? []) {
           const item = mergeFileChange(changes, change, scope)
           if (item && actionId) historyActions.set(item, actionId)
@@ -413,9 +419,17 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       }
       if (closing) {
         if (changes.size > 0) {
-          const items = [...changes.values()]
+          // 残缺的片段可能在另一条工具记录里，等整轮收齐再判断。新对象不带原来的预览。
+          const items = [...changes].map(([key, item]) => {
+            if (!incompleteFiles.has(null) && !incompleteFiles.has(key)) return item
+            const { linesAdded, linesRemoved, ...rest } = item
+            const file = { ...rest, diffAvailable: false }
+            const action = historyActions.get(item)
+            if (action) historyActions.set(file, action)
+            return file
+          })
           // 命令改了哪些文件，工具的记录里没有，不能说这就是全部。
-          closing.fileChanges = { turnId, items, totalCount: items.length, complete: !sawCommand }
+          closing.fileChanges = { turnId, items, totalCount: items.length, complete: !sawCommand && !incompleteFiles.size }
         }
         // 没看到进展不等于没有：没说完的字有的工具不落盘。只报看到的，缺省时界面按有进展处理。
         if (end.kind !== 'completed' && hasProgress) closing.hasProgress = true

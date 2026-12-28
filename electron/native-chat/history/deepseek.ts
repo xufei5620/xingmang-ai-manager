@@ -107,10 +107,14 @@ function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit
   }
 }
 
-function readFileChanges(meta: unknown, args: Record<string, unknown>, project: string): HistoryFileChangeInput[] {
-  if (!isRecord(meta)) return []
+function readFileChanges(meta: unknown, args: Record<string, unknown>, project: string): Pick<HistoryStepResult, 'fileChanges' | 'incompleteFilePaths'> {
+  if (!isRecord(meta)) return { incompleteFilePaths: [null] }
   const target = text(meta.path)
   const fragments = records(meta.diffs)
+  const incompleteFilePaths: (string | null)[] = []
+  if (meta.diffs !== undefined && (!Array.isArray(meta.diffs) || meta.diffs.length !== fragments.length)) {
+    incompleteFilePaths.push(null)
+  }
   // A single patch can name a primary path and still change several files.
   // Prefer the recorded fragment when both spellings name the same file.
   let primary: Record<string, unknown> | undefined
@@ -125,7 +129,10 @@ function readFileChanges(meta: unknown, args: Record<string, unknown>, project: 
   const changes: HistoryFileChangeInput[] = []
   for (const fragment of fragments) {
     const { path: file, oldText, newText } = fragment
-    if (typeof file !== 'string' || !file.trim() || /[\0\r\n]/.test(file)) continue
+    if (typeof file !== 'string' || !file.trim() || /[\0\r\n]/.test(file)) {
+      incompleteFilePaths.push(null)
+      continue
+    }
     const legacy = oldText === undefined && newText === undefined
     const operation = legacy && fragment === primary ? meta.operation : undefined
     if (operation === 'create' || (oldText === null && typeof newText === 'string')) {
@@ -140,13 +147,17 @@ function readFileChanges(meta: unknown, args: Record<string, unknown>, project: 
         ...(typeof oldText === 'string' ? { linesAdded: 0, linesRemoved: countLines(oldText) } : {}),
       })
     } else {
-      if (!legacy && (typeof oldText !== 'string' || typeof newText !== 'string' || oldText === newText)) continue
+      if (!legacy && (typeof oldText !== 'string' || typeof newText !== 'string')) {
+        incompleteFilePaths.push(file)
+        continue
+      }
+      if (!legacy && oldText === newText) continue
       const replacement = legacy ? args : { old_string: oldText, new_string: newText }
       const diff = legacy && fragments.length > 1 ? undefined : describeReplacement(replacement)
       changes.push({ path: file, kind: 'modified', ...(diff ? { diff, ...countDiffLines(diff) } : {}) })
     }
   }
-  return changes
+  return { fileChanges: changes, incompleteFilePaths }
 }
 
 function contentText(content: unknown): string {
@@ -283,7 +294,7 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
       status: 'completed',
       output,
       fileActionId: write?.fileActionId ?? '',
-      fileChanges: write ? readFileChanges(data.meta, write.args, scope.projectFolders[0]!) : undefined,
+      ...(write ? readFileChanges(data.meta, write.args, scope.projectFolders[0]!) : {}),
     }
     turn?.settleStep(callId, result)
   }

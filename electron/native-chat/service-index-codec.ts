@@ -304,6 +304,8 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
   const index = version === 4 || version === currentVersion ? value.index : upgrade(value.index, version)
   validateIndex(index)
-  if (version >= 4 && version !== indexVersion(index)) invalid()
+  // Version five permits proofs but does not require any. Only the writer
+  // prefers version four when every conversation omits them.
+  if (version === 4 && indexVersion(index) !== 4) invalid()
   return index
 }

@@ -38,6 +38,17 @@ describe('changed files of a conversation', () => {
     expect(items.map(({ changeId }) => changeId)).toEqual(['last', 'new'])
   })
 
+  it('keeps both final files after a name swap and hides their earlier versions', () => {
+    const swapped = [
+      { ...item('a', 'was-b'), kind: 'renamed' as const, previousRelativePath: 'b' },
+      { ...item('b', 'was-a'), kind: 'renamed' as const, previousRelativePath: 'a' },
+    ]
+    const earlier = turn('1', [item('a'), item('b'), item('other')])
+    for (const files of [swapped, [...swapped].reverse()]) {
+      expect(collectChanges([earlier, turn('2', files)]).items).toEqual([...files, item('other')])
+    }
+  })
+
   it('says so when any turn could not list everything', () => {
     expect(collectChanges([turn('1', [item('a')], { complete: false }), turn('2', [])]).complete).toBe(false)
     expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)

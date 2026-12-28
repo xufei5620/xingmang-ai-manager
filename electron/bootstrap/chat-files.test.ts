@@ -8,13 +8,27 @@ import { buildAttachmentFilters, createChatFileHost } from './chat-files'
 
 const openPath = vi.hoisted(() => vi.fn(async (_: string) => undefined))
 const showItemInFolder = vi.hoisted(() => vi.fn())
+const showOpenDialog = vi.hoisted(() => vi.fn())
 const createDomainExternalShell = vi.hoisted(() => vi.fn((_: unknown) => ({ openPath })))
-vi.mock('electron', () => ({ app: {}, clipboard: {}, dialog: {}, nativeImage: {}, shell: { showItemInFolder } }))
+vi.mock('electron', () => ({ app: {}, clipboard: {}, dialog: { showOpenDialog }, nativeImage: {}, shell: { showItemInFolder } }))
 vi.mock('./ai-services', () => ({ nativeChatImageCodec: {} }))
 vi.mock('./ui-domains/external-shell', () => ({ createDomainExternalShell }))
 
 describe('opening the chosen folder', () => {
   beforeEach(() => { vi.clearAllMocks() })
+
+  it('preselects the existing workspace only for confirmation and never creates a folder there', async () => {
+    const { chooseFolder } = createChatFileHost(() => null)
+    const original = path.resolve('workspace')
+    showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [original] })
+      .mockResolvedValueOnce({ canceled: false, filePaths: [original] })
+    expect(await chooseFolder(original)).toBeNull()
+    expect(showOpenDialog).toHaveBeenCalledWith(expect.objectContaining({
+      title: expect.stringContaining('确认'), buttonLabel: '确认工作目录', defaultPath: original, properties: ['openDirectory'],
+    }))
+    expect(await chooseFolder()).toBe(original)
+    expect(showOpenDialog).toHaveBeenLastCalledWith({ title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] })
+  })
 
   it('uses measured integrity even when the CLI mode is same-user', async () => {
     for (const highIntegrity of [true, undefined, false]) {
@@ -26,10 +40,20 @@ describe('opening the chosen folder', () => {
     }
   })
 
-  it('selects a Mac package in Finder instead of opening the application', async () => {
+  it.each(['/work/项目.v2', '/work/shop.1.2.3', '/work/example.dev'])('opens the ordinary Mac folder %s directly', async directory => {
     const { openFolder } = createChatFileHost(() => null, { platform: 'darwin', windowsExecution: { mode: 'same-user' } })
-    await openFolder('/work/demo.app')
-    expect(showItemInFolder).toHaveBeenCalledWith('/work/demo.app')
+    await openFolder(directory)
+    expect(openPath).toHaveBeenCalledWith(directory)
+    expect(showItemInFolder).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    '/work/demo.app', '/work/Demo.APP', '/work/job.workflow', '/work/tool.bundle',
+    '/work/installer.pkg', '/work/setup.command', '/work/link.webloc',
+  ])('selects the Mac package or runnable name %s in Finder without launching it', async directory => {
+    const { openFolder } = createChatFileHost(() => null, { platform: 'darwin', windowsExecution: { mode: 'same-user' } })
+    await openFolder(directory)
+    expect(showItemInFolder).toHaveBeenCalledWith(directory)
     expect(openPath).not.toHaveBeenCalled()
   })
 

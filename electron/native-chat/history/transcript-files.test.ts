@@ -1,6 +1,7 @@
 import path from 'node:path'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
+import { collectChanges } from '../../../xingmang/panels/pages/conversation/work-panel'
 import * as redaction from '../../redaction-patterns'
 import { CHAT_FILE_CHANGE_SCAN_LIMITS } from '../../ui-bridge/core/chat-contract'
 import {
@@ -90,6 +91,23 @@ describe('file history within one turn', () => {
     expect([...changes.values()]).toMatchObject([{ relativePath: 'ready.md', kind: 'added', diffAvailable: false }])
     expect(mergeFileChange(changes, { path: './ready.md', kind: 'deleted' }, scope)).toBeUndefined()
     expect(changes.size).toBe(0)
+  })
+
+  it('shows all final paths in the sidebar after replaying moves and a new file at the old name', () => {
+    const turn = createHistoryTurn('t', scope)
+    const added = { path: 'a.md', kind: 'added', diff: 'new' } as const
+    for (const [index, change] of [move('a.md', 'b.md'), added, move('b.md', 'c.md')].entries()) {
+      const id = 'edit-' + index
+      turn.step({ id, kind: 'edit-file', at: '', toolName: 'edit' })
+      turn.settleStep(id, { status: 'completed', fileChanges: [change] })
+    }
+    const messages = structuredClone(turn.finish({ kind: 'completed' }))
+    const files = messages.at(-1)?.fileChanges
+    expect(files?.items).toMatchObject([
+      { relativePath: 'a.md', kind: 'added' },
+      { relativePath: 'c.md', kind: 'renamed', previousRelativePath: 'a.md' },
+    ])
+    expect(collectChanges(messages)).toEqual({ items: files?.items, complete: true })
   })
 
   it('retains the initial local path across moves, edits and deletion', () => {
