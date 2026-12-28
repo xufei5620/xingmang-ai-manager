@@ -230,10 +230,11 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'chat',
     title: '提示 API Key 无效',
     keywords: '密钥 失效 401 认证 登录',
-    issueIds: ['key'],
+    issueIds: ['key', 'provider-claude', 'provider-grok', 'provider-environment-override', 'codex-dotenv', 'workspace-config-override'],
     steps: [
-      { text: '运行检测修复，查看出现问题的项目；能自动处理的，可点击“修复”。', action: { label: '检测修复', target: 'diagnosis' } },
-      { text: '使用官方账号的工具需要在该工具内重新登录。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '打开“检测修复”查看出问题的工具。只有部分项目提供修复按钮，请先看清会改动哪些设置。没有按钮时，按该项提示处理。', action: { label: '检测修复', target: 'diagnosis' } },
+      { text: '在“AI 智能体”点工具卡片上的三个点（管理），检查“账号来源”。使用自有 API Key 时，可重新选择该项，更换失效的密钥。不要把完整密钥发给别人。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '使用官方账号的工具需要在该工具内重新登录。管理窗口里有“在终端中打开”时，点它并按工具提示登录。' },
     ],
   },
   {
