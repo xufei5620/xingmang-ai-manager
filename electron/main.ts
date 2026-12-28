@@ -66,7 +66,7 @@ import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
 import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, describeNotKept, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
-import { createUpdateInstallPrompter } from './update-install-prompt'
+import { createUpdateInstallPrompter, selectQuitUpdate } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
 import { createRendererCrashRecovery, rendererRecoveryReason, type RendererCrashRecovery } from './renderer-crash-recovery'
@@ -1821,7 +1821,7 @@ if (!hasSingleInstanceLock) {
       const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
       quitInstallAttempt = null
       if (!undone) return quitInstallWrite
-      runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
+      runtimeLog.log('info', 'updater', 'install.quit-interrupted', '退出时没有开始安装，已撤回本次安装记录')
       return saveQuitInstallRecord(undone)
     }
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
@@ -3960,6 +3960,7 @@ if (!hasSingleInstanceLock) {
     // 顺序处理冷启动、再次启动和 macOS open-file 留下的事件。
     openPendingCanvasProjectFile()
     let trayHintShown = false
+    let confirmedQuitUpdate: ReturnType<typeof selectQuitUpdate> = null
     const lifecycle = createWindowLifecycle({
       readPreference: () => systemService.readStoredConfig().closeBehavior ?? 'ask',
       trayAvailable: () => applicationTray?.available ?? false,
@@ -4026,8 +4027,7 @@ if (!hasSingleInstanceLock) {
         })
         // 刚劝过一次的人不该紧接着再被问一句更新，这次退出就干净地退出。
         if (interruption !== 'none') return interruption
-        let update = resolveInstallableUpdateOnQuit(updaterService.getState())
-        if (!update) return 'quit'
+        if (!resolveInstallableUpdateOnQuit(updaterService.getState())) return 'quit'
         // 账号不是管理员时退出不装也不问（decideQuitInstall），下面的撤回名单也就不用等。账号是不是
         // 管理员一般早问出来了，刚打开就退出时最多再等几秒。
         const standardAccount = updaterService.autoUpdateEnabled() && (updateAccount ?? await updateAccountProbe) === 'standard'
@@ -4038,11 +4038,10 @@ if (!hasSingleInstanceLock) {
             serviceStatusMonitor?.refresh().catch(() => null),
             new Promise((resolve) => { setTimeout(resolve, 3_000).unref() }),
           ])
-          update = resolveInstallableUpdateOnQuit(updaterService.getState())
-          if (!update) return 'quit'
         }
-        const version = update.version
-        const installMethod = updaterService.getState().installMethod
+        const update = selectQuitUpdate(() => updaterService.getState())
+        if (!update) return 'quit'
+        const { version, installMethod } = update
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {
@@ -4065,8 +4064,10 @@ if (!hasSingleInstanceLock) {
           // 退出时同一个版本只自动装一次：授权窗被点了「否」时软件已经退了，下次打开要从
           // 这条记录认出「没装上」，不再每次退出都弹授权窗口。写不进去也照装，最多多问一次。
           // 记在等完通知之后：等的那一下系统开始关机的话，这条记录会让下次打开不再自动装。
+          if (!update.isCurrent()) return 'quit'
           quitInstallAttempt = { version, previous: pendingUpdateRecord.quitAttemptedVersion ?? null }
           await saveQuitInstallRecord({ ...pendingUpdateRecord, quitAttemptedVersion: version })
+          confirmedQuitUpdate = update
           return 'install-update'
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
@@ -4079,11 +4080,16 @@ if (!hasSingleInstanceLock) {
           buttons: prompt.buttons,
           defaultId: 0, cancelId: 1,
         })
-        return result.response === 0 ? 'install-update' : 'quit'
+        if (result.response !== 0 || !update.isCurrent()) return 'quit'
+        confirmedQuitUpdate = update
+        return 'install-update'
       },
       // 更新页那颗「重启并安装」走的是同一条 install()；这里只是把入口挪到了
       // 用户真正会用的那个动作上（关窗 / 托盘退出）。
       installDownloadedUpdate: () => {
+        // 保存记录和窗口收尾都会让出控制权。包换了就只退出，不能让新下载继承上一次确认。
+        if (!confirmedQuitUpdate?.isCurrent()) return undoInterruptedQuitInstall()
+        confirmedQuitUpdate = null
         // 安装器装完会自己打开新版本，再拉起一次旧进程会和安装器抢同一个目录。
         relaunchRequested = false
         updaterService.install()
@@ -4361,12 +4367,15 @@ if (!hasSingleInstanceLock) {
     // 更新页「重启并安装」和 Mac 下载完自动安装都会让安装器发起退出：先把退出前
     // 的清理跑完（断开加速、还原系统代理，安装器会结束安装目录下的所有进程），
     // 再放行，别被当成用户关窗又问一遍「顺手装上吗」。
+    // 出错后马上重试，沿用还没收完的那一次。旧清理不能在新安装失败、窗口恢复后再次放行退出。
+    let preparingUpdateQuit: Promise<void> | undefined
     updateQuitHandoff = {
       prepare: () => {
+        if (preparingUpdateQuit) return preparingUpdateQuit
         const preparation = lifecycle.prepareUpdateQuit()
         if (!preparation) return undefined
         runtimeLog.log('info', 'updater', 'install.quit-prepare', '安装更新前先完成退出清理')
-        return preparation.then(() => {
+        preparingUpdateQuit = preparation.then(() => {
           // 与 quit() 一样：画布窗口会拦自己的关闭，不先放掉它，安装器发起的
           // 退出（Mac 上是先关所有窗口）会被它挡住。只关窗口、不拆画布：安装器
           // 没起来时星芒照常开着，画布还要能再打开（下面 abort 里放回来）。
@@ -4376,9 +4385,11 @@ if (!hasSingleInstanceLock) {
           for (const window of BrowserWindow.getAllWindows()) {
             if (!window.isDestroyed()) window.webContents.on('will-prevent-unload', (event) => event.preventDefault())
           }
-        })
+        }).finally(() => { preparingUpdateQuit = undefined })
+        return preparingUpdateQuit
       },
       abort: () => {
+        if (preparingUpdateQuit) return
         // 关窗时选了「安装更新并退出」的，退出是客户自己选的：安装器没起来也照样退完，退出前跟手机说的「星芒关了」
         // 是对的，这里不放回什么，也不补「未退出」。只有更新页「重启并安装」这类由安装发起的退出才真撤回。
         if (!lifecycle.abortUpdateQuit()) return

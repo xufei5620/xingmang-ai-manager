@@ -523,6 +523,23 @@ describe('main process launch install', () => {
 })
 
 describe('main process update install handoff', () => {
+  it('pins the quit offer before the notice or dialog and verifies it again after cleanup', () => {
+    const { sourceText } = mainSource()
+    const quit = sourceText.slice(sourceText.indexOf('confirmQuit: async () => {'), sourceText.indexOf('onShutdownQuit: undoInterruptedQuitInstall'))
+    const selected = quit.indexOf('const update = selectQuitUpdate(')
+    const notice = quit.indexOf('desktopNotifications.announce(')
+    const record = quit.indexOf('await saveQuitInstallRecord(')
+    const dialog = quit.indexOf('await dialog.showMessageBox(')
+    const handoff = quit.indexOf('installDownloadedUpdate: () => {')
+    expect(selected).toBeGreaterThan(0)
+    expect(notice).toBeGreaterThan(selected)
+    expect(dialog).toBeGreaterThan(selected)
+    expect(quit.slice(notice, record)).toContain('if (!update.isCurrent())')
+    expect(quit.slice(record, dialog)).toContain('confirmedQuitUpdate = update')
+    expect(quit.slice(dialog, handoff)).toContain('confirmedQuitUpdate = update')
+    expect(quit.slice(handoff, quit.indexOf('updaterService.install()', handoff))).toContain('if (!confirmedQuitUpdate?.isCurrent()) return undoInterruptedQuitInstall()')
+  })
+
   it('routes both manual install actions through the same confirmation of the selected download', () => {
     const { source } = mainSource()
     const actions: string[] = []
@@ -556,6 +573,14 @@ describe('main process update install handoff', () => {
     expect(handoffs).toHaveLength(1)
     return handoffs[0]
   }
+
+  it('reuses unfinished host cleanup for an immediate retry', () => {
+    const { prepare } = updateQuitHandoff()
+    const reuse = prepare.indexOf('if (preparingUpdateQuit) return preparingUpdateQuit')
+    expect(reuse).toBeGreaterThan(0)
+    expect(prepare.indexOf('lifecycle.prepareUpdateQuit()')).toBeGreaterThan(reuse)
+    expect(prepare.indexOf('preparingUpdateQuit = undefined')).toBeGreaterThan(prepare.indexOf('canvasController.suspendForQuit()'))
+  })
 
   it('closes the canvas for the installer without tearing it down, and lets it open again when the installer never starts', () => {
     // 更新安装前把画布拆掉（dispose），安装程序没起来时星芒还开着，画布却再也打不开，只能重启星芒（11-18 复核 U02）。

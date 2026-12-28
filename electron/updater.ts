@@ -163,6 +163,8 @@ export interface UpdateSnapshot {
   downloadId?: number
   /** Linux 没有合适的新包时不拦住使用，已下载的旧包仍不能安装。 */
   downloadedBelowMinimum?: boolean
+  /** 候选版本仍然过低，即使 Linux 此时不强制更新，也不应下载它。 */
+  availableBelowMinimum?: boolean
   /** 正在复查目录，确认有没有达到最低版本的包。保留已下载状态，不让界面把旧包当成安装目标。 */
   checkingMinimumVersion?: boolean
   /**
@@ -1113,9 +1115,23 @@ function cloneInstalledRelease(release: InstalledRelease | null | undefined): In
   return release ? { ...release, notes: release.notes ? [...release.notes] : null } : null
 }
 
-export function isOutdatedDownload(snapshot: UpdateSnapshot): boolean {
+type UpdateCandidate = Pick<UpdateSnapshot, 'phase' | 'availableVersion' | 'error' | 'failedStep' | 'rollback'
+  | 'requiredVersion' | 'downloadedBelowMinimum' | 'availableBelowMinimum'>
+
+export function isOutdatedDownload(snapshot: UpdateCandidate): boolean {
   return snapshot.phase === 'downloaded'
     && (snapshot.downloadedBelowMinimum === true || isUpdateBelowRequiredVersion(snapshot) || snapshot.error?.code === 'UPDATE_BELOW_MINIMUM')
+}
+
+function hasDownloadOffer(snapshot: UpdateCandidate): boolean {
+  return snapshot.phase === 'available' || snapshot.phase === 'cancelled'
+    || (snapshot.phase === 'error' && snapshot.failedStep === 'download')
+}
+
+export function isOutdatedUpdate(snapshot: UpdateCandidate): boolean {
+  if (snapshot.phase === 'downloaded') return isOutdatedDownload(snapshot)
+  return hasDownloadOffer(snapshot) && !snapshot.rollback
+    && (snapshot.availableBelowMinimum === true || isUpdateBelowRequiredVersion(snapshot))
 }
 
 /** Keep the comparison and install synchronous after the prompt. A newer download, even for
@@ -1198,7 +1214,12 @@ export function createUpdaterService(
   let installWatchdogTimer: NodeJS.Timeout | null = null
   let startupPromise: Promise<UpdateSnapshot> | null = null
   // 重试的安装包可以是同一份。上次的退出准备、复核或授权结果只能处理上次的请求。
-  let installRequest: AbortController | null = null
+  interface InstallRequest {
+    controller: AbortController
+    preparing: boolean
+    failure?: ReturnType<typeof safeError>
+  }
+  let installRequest: InstallRequest | null = null
   let macInstallHandoffRegistered = false
   let disposed = false
   let lastProgressAt = 0
@@ -1397,6 +1418,11 @@ export function createUpdaterService(
     })
     snapshot = { ...merged, requiredVersion }
     if (phase !== 'downloaded') delete snapshot.downloadId
+    if (hasDownloadOffer(snapshot) && candidateBelowMinimum(snapshot, macBlocked ? null : minimumRequired)) {
+      snapshot.availableBelowMinimum = true
+    } else {
+      delete snapshot.availableBelowMinimum
+    }
     if (phase === 'downloaded' && downloadedBelowMinimum()) {
       snapshot.downloadedBelowMinimum = true
     } else {
@@ -1573,7 +1599,7 @@ export function createUpdaterService(
   const endInstallRequest = () => {
     const previous = installRequest
     installRequest = null
-    previous?.abort()
+    previous?.controller.abort()
   }
 
   const clearInstallWatchdog = () => {
@@ -1645,8 +1671,9 @@ export function createUpdaterService(
   const requestInstall = (): boolean => {
     if (development || disposed || installRequest) return false
     clearInstallWatchdog()
-    installRequest = new AbortController()
-    const { signal } = installRequest
+    const request: InstallRequest = { controller: new AbortController(), preparing: true }
+    installRequest = request
+    const { signal } = request.controller
     const download = latestDownload
     const selected = verifiedPackage
     // Approval belongs to the download selected before quit preparation. Recheck after each
@@ -1667,7 +1694,12 @@ export function createUpdaterService(
     // before dispatch, while this attempt still owns the window and its abort signal.
     const canLaunch = () => !stopIfSuperseded() && !abortBelowMinimumInstall()
     const launch = () => {
+      request.preparing = false
       if (!canLaunch()) return false
+      if (request.failure) {
+        failInstall(request.failure)
+        return false
+      }
       if (systemInstaller) return launchSystemInstaller(stopIfSuperseded, canLaunch)
       if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded, canLaunch)
       return launchNativeInstaller()
@@ -2102,6 +2134,13 @@ export function createUpdaterService(
       // 令牌时，electron-updater 才会把它当成下载出错发出来。掐断挂住的检查时它每次都发，报什么
       // 由 check() 定（开机那次「网络较慢」那句要留着）。
       if (error instanceof UpdateDownloadAborted || error instanceof UpdateCheckAborted) return
+      // The shared client also emits errors from a background feed check. During quit
+      // preparation the installer has not started yet. Let the probe reject on its own,
+      // and defer any other failure until the host can actually undo its cleanup.
+      if (snapshot.phase === 'downloaded' && installRequest?.preparing) {
+        if (!probingDownloaded()) installRequest.failure ??= safeError(error, platform)
+        return
+      }
       if (
         snapshot.phase === 'downloaded'
         && (
@@ -2558,6 +2597,16 @@ export function createUpdaterService(
     }
   }
 
+  // 重试前切换代理或重读目录，都可能等到最低版本或待下载版本变化。
+  async function retryDownload(fullPackage: boolean): Promise<boolean> {
+    if (candidateBelowMinimum()) {
+      emit({ phase: 'available', progress: null, error: null })
+      return false
+    }
+    await downloadWatched(fullPackage, updateDownloadRetryStallMs)
+    return true
+  }
+
   // 宿主已经换回默认更新地址：在那份上重查一次再下（D84）。electron-updater 下载用的是检查时那份地址
   // （AppUpdater 把它和清单一起记在 updateInfoAndProvider 里），光换地址不重查，再下还是去直连那份。
   // 这是最后一次自动重下，和换直连那次一样按 updateDownloadRetryStallMs 多等一会儿才算停住。
@@ -2572,8 +2621,7 @@ export function createUpdaterService(
       feedRecheck = null
     }
     if (disposed || currentPhase() !== 'downloading') return false
-    await downloadWatched(fullPackage, updateDownloadRetryStallMs)
-    return true
+    return retryDownload(fullPackage)
   }
 
   const download = async (options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
@@ -2588,6 +2636,7 @@ export function createUpdaterService(
     }
     if (snapshot.phase === 'downloading') return cloneSnapshot(snapshot)
     if (snapshot.phase !== 'available') throw new Error('当前没有可下载的新版本')
+    if (isOutdatedUpdate(snapshot)) return cloneSnapshot(snapshot)
     const targetVersion = snapshot.availableVersion
     const ignoreDiskSpace = options.ignoreDiskSpace === true
     let inFlightEntry: { version: string | null; ignoreDiskSpace: boolean; promise: Promise<UpdateSnapshot> } | null = null
@@ -2596,7 +2645,7 @@ export function createUpdaterService(
         const shortfall = await measureShortfall()
         if (disposed) return cloneSnapshot(snapshot)
         // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
-        if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion) return cloneSnapshot(snapshot)
+        if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion || isOutdatedUpdate(snapshot)) return cloneSnapshot(snapshot)
         if (shortfall) {
           emit({ diskShortfall: shortfall, progress: null, error: null })
           try {
@@ -2630,12 +2679,13 @@ export function createUpdaterService(
         let failure: unknown = error
         if (retry) {
           try {
+            let downloaded = false
             await retryOffProxy(async () => {
               progressSamples = []
               emit({ phase: 'downloading', error: null, progress: null })
-              await downloadWatched(stall !== null, updateDownloadRetryStallMs)
+              downloaded = await retryDownload(stall !== null)
             })
-            noteDownloadMeasured(startedAt, receivedAtStart, true)
+            if (downloaded) noteDownloadMeasured(startedAt, receivedAtStart, true)
             return cloneSnapshot(snapshot)
           } catch (retryError) {
             failure = retryError
@@ -2747,7 +2797,7 @@ export function createUpdaterService(
 
   async function autoDownloadCandidate(allowFollowUp: boolean, developmentDeferred = false): Promise<UpdateSnapshot> {
     if (currentPhase() !== 'available' || !autoDownload()) return cloneSnapshot(snapshot)
-    if (isUpdateBelowRequiredVersion(snapshot)) {
+    if (isOutdatedUpdate(snapshot)) {
       if (allowFollowUp && takeMinimumFollowUp(effectiveMinimum())) {
         return scheduledCheckInternal(false)
       }
@@ -2874,6 +2924,9 @@ export function createUpdaterService(
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
       if (shouldWithdrawOffer(snapshot.availableVersion, true)) throw new Error('该版本已被撤回，请重新检查更新')
       if (downloadedBelowMinimum()) throw new Error(belowMinimumMessage)
+      // A retry takes ownership of any cleanup still in flight. The previous
+      // attempt's continuation must not launch or undo the new attempt.
+      if (installRequest?.failure) abortInstallQuit()
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }

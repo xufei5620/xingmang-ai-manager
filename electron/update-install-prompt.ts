@@ -233,6 +233,28 @@ function installableVersion(snapshot: UpdateSnapshot | null): string | null {
   return snapshot ? resolveInstallableUpdateOnQuit(snapshot)?.version ?? null : null
 }
 
+function quitOffer(snapshot: UpdateSnapshot) {
+  if (snapshot.downloadId === undefined || snapshot.installHandoffLocked || snapshot.downloadedBelowMinimum) return null
+  return resolveInstallableUpdateOnQuit(snapshot)
+}
+
+/** The notice, attempt record and final dispatch must refer to one verified download.
+ * Comparing the version alone would also accept a second download of that version. */
+export function selectQuitUpdate(getState: () => UpdateSnapshot) {
+  const selected = getState()
+  const offer = quitOffer(selected)
+  if (!offer) return null
+  return {
+    ...offer,
+    installMethod: selected.installMethod,
+    isCurrent(): boolean {
+      const current = getState()
+      return current.downloadId === selected.downloadId && current.availableVersion === offer.version
+        && current.installMethod === selected.installMethod && quitOffer(current) !== null
+    },
+  }
+}
+
 function defaultTimer(callback: () => void, ms: number): () => void {
   const timer = setTimeout(callback, ms)
   timer.unref?.()
@@ -411,10 +433,10 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
     if (!(idleMs >= PROMPT_QUIET_INPUT_MS)) return
     waiting = null
     asked.add(version)
-    showPrompt(version)
+    showPrompt(version, snapshot.downloadId)
   }
 
-  function showPrompt(version: string): void {
+  function showPrompt(version: string, downloadId: number | undefined): void {
     const controller = new AbortController()
     open = { version, controller, windowShown: read(options.windowVisible, true) }
     const prompt = buildInstallPrompt(version, options.platform, {
@@ -434,9 +456,15 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
         if (disposed) return
         const abandoned = controller.signal.aborted
         if (answer === 'install' && !abandoned) {
+          const current = read<UpdateSnapshot | null>(options.getState, null)
+          if (installableVersion(current) !== version || current?.downloadId !== downloadId) {
+            // 换包时上一个框还开着，observe 没有排新的询问。同版本重新下载也要重新问。
+            asked.delete(version)
+            const next = current && promptVersion(current)
+            if (next && !asked.has(next)) waiting = next
+            return
+          }
           log('info', 'install.prompt.accepted', `客户点了现在安装 ${version}`)
-          // 框开着的时候可能已经装上、被撤回或者又下了更新的一版：只装框里问的那一版。
-          if (installableVersion(read<UpdateSnapshot | null>(options.getState, null)) !== version) return
           await options.installNow(version)
           return
         }

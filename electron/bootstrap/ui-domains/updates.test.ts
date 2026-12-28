@@ -172,6 +172,103 @@ describe('updates domain', () => {
     await f.service.download()
     expect(f.updater.download).toHaveBeenLastCalledWith({ ignoreDiskSpace: true })
   })
+
+  it.each([
+    { phase: 'available' },
+    { phase: 'available', diskShortfall: { neededBytes: 2, freeBytes: 1 } },
+    { phase: 'cancelled' },
+    { phase: 'error', failedStep: 'download', error: { code: 'x', message: '下载中断' } },
+    { phase: 'available', installMethod: 'system-installer', requiredVersion: null, availableBelowMinimum: true },
+  ] as const)('offers only a fresh check for a candidate below the minimum (%o)', async change => {
+    const outdated = { currentVersion: '1.1.0', availableVersion: '1.2.0', requiredVersion: '1.3.0', ...change }
+    const f = createFixture(outdated)
+    await expect(f.service.getState()).resolves.toMatchObject({
+      data: { state: { status: 'outdated', version: '1.2.0' }, required: Boolean(outdated.requiredVersion) },
+    })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    f.push({ phase: 'available', availableVersion: '1.3.0', requiredVersion: '1.3.0' })
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'available', version: '1.3.0' } }),
+    }))
+    await expect(f.service.download()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.download).toHaveBeenCalledExactlyOnceWith({ ignoreDiskSpace: false })
+  })
+
+  it('stops a retry if the check finds only an outdated system installer', async () => {
+    const f = createFixture({ phase: 'cancelled', availableVersion: '1.2.0' })
+    f.updater.check.mockResolvedValue(updateSnapshot({
+      phase: 'available', availableVersion: '1.2.0', requiredVersion: null, installMethod: 'system-installer', availableBelowMinimum: true,
+    }))
+    await f.service.download()
+    await settled()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    expect(f.updater.download).not.toHaveBeenCalled()
+  })
+
+  it('does not block a suggested rollback or replace a failed check with a stale offer', async () => {
+    const older = { availableVersion: '1.2.0', requiredVersion: '1.3.0' }
+    const f = createFixture({ ...older, phase: 'available', rollback: true })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { state: { status: 'available' } } })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenCalledOnce()
+    f.push({ ...older, phase: 'error', failedStep: 'check', error: { code: 'x', message: '检查失败' } })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { state: { status: 'check-failed' } } })
+  })
+
+  it('refuses a download when checking a saved update finds a newer but still insufficient version', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.1.0', requiredVersion: '1.3.0' })
+    await f.service.check()
+    f.push({ phase: 'available', availableVersion: '1.2.0', requiredVersion: '1.3.0' })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.updater.download).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0' } }),
+    }))
+  })
+
+  it('does not claim that a check started after the system failed to prepare an outdated update', async () => {
+    const f = createFixture({
+      phase: 'downloaded', availableVersion: '1.2.0', requiredVersion: '1.3.0', installHandoffLocked: true,
+      failedStep: 'install', error: { code: 'x', message: '准备失败，请重新安装' },
+    })
+    await expect(f.service.check()).resolves.toMatchObject({
+      ok: false, error: { code: 'NOT_READY', customerMessage: expect.stringMatching(/完全退出星芒.*重新打开/) },
+    })
+    expect(f.updater.check).not.toHaveBeenCalled()
+  })
+
+  it('waits during handoff and explains how to recover after a failed handoff blocks a fresh check', async () => {
+    const saved = { phase: 'downloaded' as const, availableVersion: '1.2.0', requiredVersion: '1.3.0', downloadId: 1 }
+    const f = createFixture({ ...saved, installHandoffLocked: true })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: {
+      state: { status: 'outdated', blockedMessage: expect.stringMatching(/等待/) },
+    } })
+    await expect(f.service.check()).resolves.toMatchObject({
+      ok: false, error: { code: 'NOT_READY', customerMessage: expect.not.stringMatching(/退出|重新打开/) },
+    })
+    f.push({ ...saved, installHandoffLocked: true, failedStep: 'install', error: { code: 'x', message: '准备失败，请重新安装' } })
+    const recovery = expect.stringMatching(/完全退出星芒.*重新打开/)
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0', blockedMessage: recovery } }),
+    }))
+    for (const run of [f.service.check, f.service.download, f.service.install]) {
+      await expect(run()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY', customerMessage: recovery } })
+    }
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    f.push(saved)
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0' } }),
+    }))
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+  })
 })
 
 describe('update snapshot', () => {
