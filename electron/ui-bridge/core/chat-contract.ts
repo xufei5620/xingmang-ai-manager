@@ -961,6 +961,11 @@ export function applyChatProjectUpdate(
       settings.removed = { ...settings.removed, [providerId]: ids }
       pins.delete(providerId)
     } else if (input.action === 'pin' && typeof input.pinned === 'boolean') {
+      // 旧版可能同时存了置顶和移除。置顶后即使再取消置顶，也不能恢复旧的移除记录。
+      if (settings.removed && (input.pinned || pins.has(providerId))) {
+        delete settings.removed[providerId]
+        if (!Object.keys(settings.removed).length) delete settings.removed
+      }
       if (input.pinned) pins.add(providerId)
       else pins.delete(providerId)
     } else return false
@@ -986,6 +991,7 @@ export function buildChatProjectPage<T extends ProjectMember>(
     const settings = preferences[projectId]
     const hidden = new Set<string>()
     for (const [tool, ids] of Object.entries(settings?.removed ?? {})) {
+      if (settings?.pinned?.includes(tool)) continue
       const removed = new Set(ids)
       if (!group.some(item => item.providerId === tool && !removed.has(item.conversationId))) hidden.add(tool)
     }
