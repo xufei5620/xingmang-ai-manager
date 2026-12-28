@@ -104,7 +104,7 @@ async function installFakeHost() {
       subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), launch: record('launch'), install: record('agents.install'),
       recheck: record('agents.recheck'),
       cancelInstall: record('agents.cancelInstall', async ({ toolId }) => {
-        world.showAgent(toolId, { kind: 'not-installed' })
+        await world.showAgent(toolId, { kind: 'not-installed' })
         return ok({ accepted: true })
       }),
     }),
@@ -167,6 +167,7 @@ export default function register({ check, open, visit }) {
     const dialog = page.getByRole('dialog', { name: 'WorkBuddy', exact: true })
     await install.click()
     await dialog.getByText('请自行安装 WorkBuddy').waitFor({ timeout: 3000 })
+    assert.deepEqual(await findCut(dialog.locator('.agents-dialog-foot')), [])
     await shoot(page, 'workbuddy-manual-install')
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
@@ -185,15 +186,28 @@ export default function register({ check, open, visit }) {
   }))
 
   check('desktop and Antigravity cards cancel downloads but not the system installer', (shared) => withHost(shared, async (page) => {
-    await resize(page, { width: 960, height: 560 })
+    const sizes = [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]
     const ids = ['codex-desktop', 'claude-desktop', 'antigravity-desktop', 'antigravity']
     await page.evaluate((tools) => {
-      for (const id of tools) {
-        window.world.addDesktop(id)
-        window.world.showAgent(id, { kind: 'running', task: 'install', step: 'download', percent: 25, cancellable: true })
-      }
+      for (const id of tools) window.world.addDesktop(id)
+      return Promise.all(tools.map((id) => window.world.showAgent(id, {
+        kind: 'running', task: 'install', step: id === 'claude-desktop' ? 'official-download' : 'download', percent: 25, cancellable: true,
+      })))
     }, ids)
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    // 最宽的窗口会排成四列，单张卡反而最窄。下载和交给系统后的两种文案都要放得下。
+    async function checkCards(installing) {
+      for (const size of sizes) {
+        await resize(page, size)
+        for (const id of ids) {
+          const card = page.locator(`article[data-tool="${id}"]`)
+          const download = id === 'claude-desktop' ? '正在从官网下载 25%' : '正在下载 25%'
+          await card.getByText(installing ? '正在安装，请稍等' : download, { exact: true }).waitFor()
+          assert.deepEqual(await findCut(card), [], `${size.width} 宽时 ${id} 放不下`)
+        }
+      }
+    }
+    await checkCards(false)
     for (const id of ids) {
       const card = page.locator(`article[data-tool="${id}"]`)
       const cancel = card.getByRole('button', { name: /^取消安装 / })
@@ -203,8 +217,8 @@ export default function register({ check, open, visit }) {
       await page.evaluate((tool) => window.world.showAgent(tool, { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: false }), id)
       await card.getByText('正在安装，请稍等').waitFor({ timeout: 3000 })
       assert.equal(await cancel.count(), 0)
-      assert.deepEqual(await findCut(card), [], id)
     }
+    await checkCards(true)
     assert.deepEqual((await calls(page)).filter(([name]) => name === 'agents.cancelInstall').map(([, args]) => args.toolId), ids)
     await shoot(page, 'desktop-install-handoff')
     await page.evaluate(() => window.world.showAgent('antigravity', { kind: 'not-installed' }))

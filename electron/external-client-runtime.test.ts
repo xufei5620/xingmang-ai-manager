@@ -1367,13 +1367,19 @@ describe('Windows Claude Desktop official package route', () => {
       .toEqual([[null, false], [0, true], [42, true]])
   })
 
-  it('marks real Claude Desktop fallback progress after switching away from the system installer', async () => {
-    const f = claudeFixture()
-    f.failWinget(wingetError({ exitCode: 1 }))
+  it('marks the website download before connecting and during transfer after winget fails', async () => {
     const progress: ExternalClientInstallProgress[] = []
+    let connecting: ExternalClientInstallProgress | undefined
+    const f = claudeFixture({ withDownloadRoute: async (run) => {
+      connecting = progress.at(-1)
+      return run()
+    } })
+    f.failWinget(wingetError({ exitCode: 1 }))
     await f.runtime.install('claudeDesktop', (event) => progress.push(event))
+    expect(connecting).toMatchObject({ phase: 'downloading', percent: 0, cancellable: true, switchedToOfficial: true })
     expect(progress.filter((event) => event.switchedToOfficial)).toEqual([
-      expect.objectContaining({ phase: 'downloading', percent: 42 }),
+      expect.objectContaining({ phase: 'downloading', percent: 0, cancellable: true }),
+      expect.objectContaining({ phase: 'downloading', percent: 42, cancellable: true }),
     ])
   })
 
@@ -1394,6 +1400,7 @@ describe('Windows Claude Desktop official package route', () => {
       '正在从 Claude 官网下载离线安装包（42%）', '正在验证安装结果', 'Claude Desktop 安装完成',
     ])
     expect(progress.find((event) => event.percent === 42)).toMatchObject({ tool: 'claudeDesktop', phase: 'downloading' })
+    expect(progress.some((event) => event.switchedToOfficial)).toBe(false)
   })
 
   it.each([
@@ -1876,6 +1883,32 @@ describe('Windows Claude Desktop bucket route', () => {
     expect(f.wingetRan()).toBe(true)
     expect(f.fallbacks).toEqual(['claude-windows-x64：管理员安装失败：Add-AppxPackage 0x80073CF9'])
     expect(progress.some((event) => /存储桶|0x80073CF9/.test(event.message))).toBe(false)
+  })
+
+  it('marks only the website download after bucket deployment fails without winget', async () => {
+    const f = bucketFixture(noWinget)
+    f.claudeBucket.mockImplementationOnce(async (options) => {
+      options.onProgress?.({ phase: 'downloading', message: '正在下载', percent: 30 })
+      options.onInstallStarting?.()
+      options.onProgress?.({ phase: 'installing', message: '正在安装', percent: null })
+      throw new Error('管理员安装失败：Add-AppxPackage 0x80073CF9')
+    })
+    f.claudeOfficial.mockImplementationOnce(async (options) => {
+      options.onProgress?.({ phase: 'downloading', message: '等待下载进度', percent: null })
+      options.onProgress?.({ phase: 'downloading', message: '正在下载', percent: 42 })
+      options.onInstallStarting?.()
+      options.onProgress?.({ phase: 'installing', message: '正在安装', percent: null })
+      f.setInventory([appx()])
+      return { version: '2.110.1.0' }
+    })
+    const progress: ExternalClientInstallProgress[] = []
+    await f.runtime.install('claudeDesktop', (event) => progress.push(event))
+    expect(f.wingetRan()).toBe(false)
+    expect(f.claudeOfficial).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ wingetTried: false }))
+    expect(progress.filter((event) => event.switchedToOfficial)).toEqual([
+      expect.objectContaining({ phase: 'downloading', percent: 0, cancellable: true }),
+      expect.objectContaining({ phase: 'downloading', percent: 42, cancellable: true }),
+    ])
   })
 
   it('accepts a cancel again on the website download after Windows refused the bucket package', async () => {

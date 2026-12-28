@@ -1232,7 +1232,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
    * originalError 上进运行日志。
    */
   async function installClaudeDesktopOnWindows(
-    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null, flags?: DownloadProgressFlags) => void,
+    wingetFailure: unknown, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent: number | null) => void,
     cancellation: InstallCancellationHandle, { signal, beforeDownload, assertCurrent }: ClaudeDesktopDownload,
     installPackage?: typeof addWindowsDesktopAppxPackage,
   ): Promise<void> {
@@ -1240,7 +1240,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     try {
       await options.assertDiskSpace?.(`${definitions.claudeDesktop.name} 安装失败`)
       // 接上加速线路要一会儿，先换上这一路的第一句，免得还停在上一路那句。
-      report('downloading', describeClaudeDesktopMsixDownload(wingetTried, { percent: 0 }), 0, { cancellable: true })
+      report('downloading', describeClaudeDesktopMsixDownload(wingetTried, { percent: 0 }), 0)
       const run = async () => {
         if (beforeDownload) await beforeDownload()
         assertCurrent?.()
@@ -1249,9 +1249,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           architecture, wingetTried, fetch: guardedWorkbenchFetch(options.fetch ?? fetch, signal, beforeDownload, assertCurrent),
           windowsExecutionMode: options.windowsExecutionMode ?? 'trusted-only', runCommand: execute, env: options.env,
           resolveMachinePaths, resolvePowerShellExecutable: options.resolvePowerShellExecutable,
-          onProgress: (event) => report(event.phase, event.message, event.percent, event.phase === 'downloading' ? {
-            cancellable: true, ...(wingetTried && event.percent !== null ? { switchedToOfficial: true } : {}),
-          } : undefined),
+          onProgress: (event) => report(event.phase, event.message, event.percent),
           // 下载、核对安装包时点取消就停；交给 Windows 装的那一步不停，见 onInstallStarting。
           signal,
           onInstallStarting: installPackage ? undefined : () => cancellation.seal(installSealReason('claudeDesktop')),
@@ -1409,7 +1407,13 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           // 桶失败时，客户可能已切号或自己装好。换到官网之前连本机状态一起现查。
           if (options.bucketDownloads && beforeNewInstall) await beforeNewInstall()
           assertCurrent?.()
-          await installClaudeDesktopOnWindows(sourceFailure, report, cancellation, download, installPackage)
+          // winget 和存储桶的安装都可能退回下载。首报 0% 就会覆盖上一条进度，换路前先记住。
+          const afterInstall = sourceFailure !== undefined || job.last?.phase === 'installing'
+          await installClaudeDesktopOnWindows(sourceFailure, (phase, message, percent) => {
+            const flags: DownloadProgressFlags = { cancellable: true }
+            if (afterInstall && percent !== null) flags.switchedToOfficial = true
+            report(phase, message, percent, phase === 'downloading' ? flags : undefined)
+          }, cancellation, download, installPackage)
         }
         report('checking', '正在验证安装结果')
         const after = status(tool, await inspect(scope), winget)

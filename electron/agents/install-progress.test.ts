@@ -14,6 +14,7 @@ describe('install progress', () => {
       tool: target.tool, phase: 'downloading', switchedToOfficial: percent !== null, percent, cancellable,
     })
     expect(change(false, null)).toEqual({ kind: 'running', step: 'install', percent: null, cancellable: false })
+    expect(keepForward('install', change(true, 0)!)).toMatchObject({ step: 'official-download', percent: 0, cancellable: true })
     expect(keepForward('install', change(true, 42)!)).toMatchObject({ step: 'official-download', percent: 42, cancellable: true })
   })
 
