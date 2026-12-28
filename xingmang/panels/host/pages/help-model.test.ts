@@ -50,6 +50,7 @@ describe('help host model', () => {
       .flatMap(({ steps }) => steps).flatMap(({ action }) => action ? [action.target] : [])
     expect(new Set(targets(new Set()))).toEqual(new Set(['diagnosis', 'support', 'new-conversation']))
     expect(targets(new Set(['orders']))).toContain('orders')
+    expect(targets(new Set(['canvas']))).toContain('canvas')
     expect(articlesForOpenFeatures(helpArticles, new Set()).map(({ steps }) => steps.length)).toEqual(helpArticles.map(({ steps }) => steps.length))
   })
 

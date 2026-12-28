@@ -282,8 +282,11 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'image-location',
     categoryId: 'image',
     title: '生成的图片保存位置',
-    keywords: '下载 文件夹 找不到',
-    steps: [{ text: '所有作品均保存在“我的素材”，下载的图片位于“图片”文件夹。', action: { label: '我的素材', target: 'assets' } }],
+    keywords: '下载 文件夹 找不到 我的素材 保存位置',
+    steps: [
+      { text: '在“应用中心”打开“无限画布”，进入“我的素材”，找到已保存的图片。', action: { label: '无限画布', target: 'canvas' } },
+      { text: '点开图片，点“下载”，在系统弹窗里选择保存位置。已经下载过的图片，请到当时选的文件夹里找。' },
+    ],
   },
   {
     id: 'offline',

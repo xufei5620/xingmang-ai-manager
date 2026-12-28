@@ -17,8 +17,7 @@ export type HelpTarget =
   | 'subscription'
   | 'history'
   | 'new-conversation'
-  | 'image-generation'
-  | 'assets'
+  | 'canvas'
   | 'support'
 
 export interface HelpCategory {

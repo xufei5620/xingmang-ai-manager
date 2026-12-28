@@ -17,6 +17,14 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('points to the canvas library and the location selected during export', () => {
+    const steps = article('image-location').steps
+    expect(steps[0]?.text).toMatch(/无限画布.*我的素材/)
+    expect(steps[0]?.action).toEqual({ label: '无限画布', target: 'canvas' })
+    expect(steps[1]?.text).toMatch(/下载.*选择.*位置/)
+    expect(steps.map(({ text }) => text).join(' ')).not.toContain('“图片”文件夹')
+  })
+
   it('directs usage questions to individual requests, not a conversation rollup', () => {
     const text = article('usage').steps.map(({ text }) => text).join(' ')
     expect(text).toMatch(/使用记录.*请求编号.*扣费方式/)
@@ -101,7 +109,7 @@ describe('help content', () => {
     expect(text).toMatch(/“图片没有存下来”.*“重新保存”/)
     expect(text).toMatch(/“重试”.*重新生成.*扣费/)
     expect(steps.some(({ action }) => action?.target === 'usage')).toBe(true)
-    expect(steps.some(({ action }) => action?.target === 'image-generation')).toBe(false)
+    expect(steps.flatMap(({ action }) => action ? [action.target] : [])).toEqual(['usage'])
   })
 
   it('gives every article a unique id, a known category and at least one step', () => {
