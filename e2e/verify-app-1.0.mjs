@@ -268,7 +268,8 @@ async function waitForFile(filePath) {
 async function verifySettings() {
   await mainWindow.getByRole('button', { name: /的账号$/ }).click({ timeout: stepBudgetMs })
   await capture('account-menu')
-  await mainWindow.getByText('设置', { exact: true }).first().click({ timeout: stepBudgetMs })
+  // 「尚未设置素材文件夹」那条提示的按钮也叫「设置」，会在菜单开着时出来，点它去的是「数据隐私」。
+  await mainWindow.getByRole('menu').getByText('设置', { exact: true }).click({ timeout: stepBudgetMs })
   const dialog = mainWindow.getByRole('dialog')
   await dialog.waitFor({ state: 'visible', timeout: stepBudgetMs })
   const pages = await dialog.locator('nav button').allInnerTexts()
