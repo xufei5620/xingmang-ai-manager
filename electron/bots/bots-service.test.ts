@@ -151,6 +151,91 @@ describe('requests to the model', () => {
 })
 
 describe('tidy', () => {
+  it.each(['downloads', 'desktop', 'other'] as const)('rechecks the selected %s folder before repeating an empty hint', async (place) => {
+    kit.chosen = path.join(kit.home, '资料')
+    fs.mkdirSync(kit.chosen)
+    const folder = { downloads: kit.downloads, desktop: kit.desktop!, other: kit.chosen }[place]
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    const get = read(companionId)
+    const hint = '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    expect((await until(get, ({ state }) => state === 'idle')).currentRun?.summary).toBe(hint)
+    await restart()
+    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+
+    const file = path.join(folder, '合同.pdf')
+    fs.writeFileSync(file, '合同')
+    const filled = unwrap(await get())
+    expect.soft(filled.currentRun?.summary).not.toBe(hint)
+    expect(filled.tidyPlaces).toEqual([
+      { place: 'downloads', fileCount: place === 'downloads' ? 1 : 0 },
+      { place: 'desktop', fileCount: place === 'desktop' ? 1 : 0 },
+    ])
+    fs.unlinkSync(file)
+    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+    fs.rmdirSync(folder)
+    const missing = unwrap(await get())
+    expect(missing.currentRun?.summary).not.toBe(hint)
+    expect(missing.tidyPlaces).toHaveLength(2)
+    if (place !== 'other') expect(missing.tidyPlaces.find((entry) => entry.place === place)?.fileCount).toBeNull()
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
+  it('keeps the empty result and both shortcuts when choosing another folder while paused', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    unwrap(await service.pause({ companionId }))
+    kit.chosen = path.join(kit.home, '空目录')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state === 'paused')
+    expect(detail.folder?.displayName).toBe('空目录')
+    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail.tidyPlaces.map(({ place }) => place)).toEqual(['downloads', 'desktop'])
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
+  it.each(['downloads', 'other'] as const)('updates the matching shortcut on completion when the last file disappears after %s preflight', async (place) => {
+    await service.dispose()
+    kit.write('合同.pdf')
+    fs.writeFileSync(path.join(kit.desktop!, '照片.jpg'), '照片')
+    // 系统给的路径可能带末尾分隔符，存下来的目录已规范化。
+    kit.chosen = kit.downloads + path.sep
+    let scans = 0
+    service = kit.createService({
+      findPlace: (shortcut) => shortcut === 'downloads' ? kit.chosen : kit.desktop,
+      folders: {
+        platform: process.platform, home: kit.home, ownFolders: [kit.userData],
+        async listHiddenFiles(folder) {
+          // 目录项已经列好，读取文件属性前移走最后一份文件。
+          if (folder === kit.downloads && ++scans === 2) fs.unlinkSync(path.join(folder, '合同.pdf'))
+          return new Set()
+        },
+      },
+    })
+    await service.start()
+    const { companionId, tidyPlaces } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    expect(tidyPlaces.map(({ fileCount }) => fileCount)).toEqual([1, 1])
+    scans = 0
+    const completed = new Promise<CompanionDetail>((resolve) => {
+      service.subscribe((event) => {
+        if (event.type === 'companion-changed' && event.detail.state === 'idle') resolve(event.detail)
+      })
+    })
+    unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    const detail = await completed
+    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail.tidyPlaces).toEqual([{ place: 'downloads', fileCount: 0 }, { place: 'desktop', fileCount: 1 }])
+    const beforeReopen = scans
+    expect(unwrap(await read(companionId)()).tidyPlaces).toEqual(detail.tidyPlaces)
+    expect(scans - beforeReopen).toBe(1)
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
   it('keeps both shortcuts after empty and nested-only choices, then plans the next folder', async () => {
     kit.write('示例合同.pdf')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
