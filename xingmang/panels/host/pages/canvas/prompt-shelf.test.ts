@@ -54,6 +54,36 @@ describe('prompt shelf', () => {
     expect(service.savePrompt).toHaveBeenCalledWith({ title: '橙香', text: '橙香，夏日', category: '我的' })
   })
 
+  it('keeps an own prompt unstarred and undoable when an earlier list arrives during deletion', async () => {
+    const { service, shelf, toasts, favorites } = setup()
+    await shelf.load()
+    let reply: () => void = () => { throw new Error('not reading') }
+    service.listPrompts.mockImplementationOnce(() => new Promise((resolve) => {
+      reply = () => resolve({ ok: true, data: [mine, cake] })
+    }))
+    const loading = shelf.load()
+    await vi.waitFor(() => expect(service.listPrompts).toHaveBeenCalledTimes(2))
+    const removing = shelf.setFavorite(mine.promptId, false)
+    expect(favorites()).toEqual([])
+    reply()
+    await Promise.all([loading, removing])
+    expect(service.deletePrompt).toHaveBeenCalledExactlyOnceWith({ promptId: mine.promptId })
+    expect(favorites()).toEqual([])
+    toasts[0].onAction?.()
+    await vi.waitFor(() => expect(favorites()).toEqual(['own-2']))
+    expect(service.savePrompt).toHaveBeenCalledExactlyOnceWith({ title: mine.title, text: mine.text, category: mine.category })
+  })
+
+  it('does not let a queued reload undo a star and still accepts the next reload', async () => {
+    const { service, shelf, favorites } = setup()
+    await shelf.load()
+    await Promise.all([shelf.load(), shelf.setFavorite(cake.promptId, true)])
+    expect(favorites()).toEqual([mine.promptId, cake.promptId])
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [mine] })
+    await shelf.load()
+    expect(favorites()).toEqual([mine.promptId])
+  })
+
   it('keeps words from the board under their first line, once, and refuses too many', async () => {
     const { service, shelf, toasts, read } = setup()
     await shelf.load()

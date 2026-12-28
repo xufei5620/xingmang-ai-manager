@@ -95,6 +95,8 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
   async function setFavorite(promptId: string, favorite: boolean): Promise<void> {
     const prompt = find(promptId)
     if (!prompt || prompt.favorite === favorite) return
+    // 爱心立即变，写盘却排在读盘后面。此前排队或还没读完的列表都不能再盖回来。
+    reads += 1
     replace(promptId, { ...prompt, favorite })
     if (prompt.origin === 'mine') return keepOwn(prompt, favorite)
     return enqueue(async () => {
