@@ -48,6 +48,7 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
   })
   const { tracker, question } = useUnsavedTextGuard()
   const waiting = useRef<PendingSave | null>(null)
+  const [waitingToSignOut, setWaitingToSignOut] = useState(false)
   const [failure, setFailure] = useState<FailedSave | null>(null)
   useLayoutEffect(() => () => { waiting.current = null }, [])
 
@@ -78,9 +79,11 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
     const pending = read?.()
     if (!read || !pending || pending.done === checked || (pageCheck === 'after-menu' && pending.inEditor)) return leave()
     waiting.current = pending
+    if (pageCheck === 'after-menu') setWaitingToSignOut(true)
     void pending.done.then((reply) => {
       if (waiting.current !== pending) return
       waiting.current = null
+      if (pageCheck === 'after-menu') setWaitingToSignOut(false)
       if (scope?.current !== read) return
       const latest = read()
       if (latest && latest.done !== pending.done) return guard(leave)
@@ -89,6 +92,13 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
     })
   }
 
+  function cancelSignOut() {
+    // 保存照常完成，只撤掉等它回话的这次退出。
+    waiting.current = null
+    setWaitingToSignOut(false)
+    closeMenu?.()
+  }
+
   const inMenu = failure && closeMenu && <ConfirmInMenu label={failure.pending.label} stay={closeMenu} leave={() => proceed(failure)} />
-  return { guard, question: inMenu || question }
+  return { guard, question: inMenu || question, cancelSignOut: waitingToSignOut ? cancelSignOut : undefined }
 }

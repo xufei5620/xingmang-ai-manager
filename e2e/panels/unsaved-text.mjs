@@ -85,7 +85,11 @@ function installFakeHost() {
       getServiceStatus: async () => ok({ maintenance: false }),
       getSupportDraft: async () => ok(null),
       saveSupportDraft: async () => ({ ok: false, error: { code: 'WRITE_FAILED' } }),
-      createSupportReport: async () => ok({ reportId: 'current', report: '本次诊断', screenshotAvailable: false }),
+      createSupportReport: async () => ok({ reportId: 'current', report: '本次诊断', screenshotAvailable: !!window.shotAvailable }),
+      captureWindow: async () => {
+        window.shotAvailable = true
+        return ok({ screenshotId: 'shot', dataUrl: document.createElement('canvas').toDataURL() })
+      },
     }),
   }
   window.calls = calls
@@ -263,16 +267,59 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /另一位/ }).click()
   }
   const draftText = '现在每周五汇总'
-  const editBothDrafts = async (page) => {
+  const editBothDrafts = async (page, withScreenshot = false) => {
     await page.keyboard.press('F1')
     await goTo(page, '提交问题')
     const support = page.getByRole('dialog', { name: '联系客服' })
     await support.getByRole('textbox', { name: '问题描述' }).fill('这句还没复制')
+    if (withScreenshot) {
+      await support.getByText('截取当前页面').click()
+      await support.getByRole('img', { name: '已附上的截图' }).waitFor()
+    }
     await page.keyboard.press('Escape')
     await support.waitFor({ state: 'detached' })
     await goTo(page, /^Bot/)
     await editableRequest(page).fill(draftText)
     assert.deepEqual(await page.evaluate(() => window.botWrites), [draftText])
+  }
+
+  for (const saved of [true, false]) {
+    checkHost(`cancelling sign-out while saving keeps both drafts after a late ${saved ? 'success' : 'failure'}`, async (page) => {
+      await editBothDrafts(page, true)
+      await leaveAccount(page, 'logout')
+      const warning = page.getByRole('alertdialog', { name: '退出登录' })
+      await warning.getByText(/客服截图和未保存的文字/).waitFor()
+      await confirmAfterPaint(page, warning.getByRole('button', { name: '退出登录' }))
+
+      const menu = page.getByRole('menu', { name: '账号' })
+      const signOut = menu.getByRole('menuitem', { name: '退出登录' })
+      // 如果菜单又露出入口，照客户的走法再点一次，验证取消后第一笔也不会退出。
+      const offeredAgain = await signOut.isVisible()
+      if (offeredAgain) await signOut.click()
+      await menu.getByRole('button', { name: /^取消/ }).click()
+      assert.deepEqual(await page.evaluate(() => window.calls), [])
+      await page.evaluate((ok) => { window.canKeepRequest = ok; window.finishSave() }, saved)
+      if (saved) await page.waitForFunction(() => sessionStorage.hasOwnProperty('test-bot-request-7'))
+      else await requestStatus(page).filter({ hasText: '没有保存' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.calls), [])
+      assert.equal(await question(page).count(), 0)
+      assert.equal(offeredAgain, false)
+      assert.equal(await menu.count(), 0)
+      assert.equal(await editableRequest(page).inputValue(), draftText)
+
+      if (!saved) {
+        await page.evaluate(() => { window.delaySave = false; window.canKeepRequest = true })
+        await goTo(page, '重试保存')
+        await requestStatus(page).waitFor({ state: 'detached' })
+      }
+      assert.equal(await storedRequest(page), draftText)
+      await page.keyboard.press('F1')
+      await goTo(page, '提交问题')
+      const support = page.getByRole('dialog', { name: '联系客服' })
+      assert.equal(await support.getByRole('textbox', { name: '问题描述' }).inputValue(), '这句还没复制')
+      await support.getByRole('img', { name: '已附上的截图' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.calls), [])
+    }, () => { window.noBots = true; window.delaySave = true })
   }
 
   for (const action of ['logout', 'switch']) {

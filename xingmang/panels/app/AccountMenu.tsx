@@ -45,11 +45,21 @@ interface AccountMenuEntry {
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
   const { pending } = useSupportWarning()
-  const { guard, question } = useAccountLeave('after-menu')
+  const { guard, question, cancelSignOut } = useAccountLeave('after-menu')
   const [asking, setAsking] = useState(false)
   const confirm = useDeliberateClick()
   if (asking && !pending) setAsking(false)
   if (question) return question
+  if (cancelSignOut) {
+    return (
+      <PopoverCard>
+        <div className="account-switcher-ask" role="dialog" aria-label="退出登录" aria-describedby="sign-out-progress">
+          <p id="sign-out-progress" role="status">正在保存 Bot 描述，请稍候。</p>
+          <div><Button autoFocus onClick={cancelSignOut}>取消退出</Button></div>
+        </div>
+      </PopoverCard>
+    )
+  }
 
   // 客服提醒在菜单里先问完。等 Bot 保存后直接交给页面，避免菜单和编辑框先后问同一笔失败。
   function signOut() {
