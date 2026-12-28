@@ -39,12 +39,12 @@ import { createChatHistoryFlush } from './chat-history-flush'
 import { createManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
-import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
+import { calculateUiZoom, mainWindowMinimumSize, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
-import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
+import { fitOversizedWindow, recoverOffscreenWindow, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
@@ -427,8 +427,8 @@ function windowForContents(contents: WebContents): BrowserWindow {
 
 function setWindowMode(contents: WebContents, _mode: AppWindowMode): void {
   const target = windowForContents(contents)
-  const workArea = screen.getDisplayMatching(target.getBounds()).workAreaSize
-  target.setMinimumSize(Math.min(960, workArea.width), Math.min(560, workArea.height))
+  const minimum = mainWindowMinimumSize(screen.getDisplayMatching(target.getBounds()).workAreaSize)
+  target.setMinimumSize(minimum.width, minimum.height)
   windowPreferenceAppliers.get(contents)?.()
 }
 
@@ -448,13 +448,20 @@ function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButt
   windowPreferenceAppliers.get(contents)?.()
 }
 
-function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogStore): void {
+function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogStore, mainUi?: UiShellSelection): void {
   try {
-    const moved = recoverOffscreenWindow(window, screen)
+    const controls = mainUi && {
+      platform: process.platform,
+      customWindowButtons: mainUi.customWindowButtons,
+      zoom: window.webContents.getZoomFactor(),
+    }
+    const moved = recoverOffscreenWindow(window, screen, controls)
     if (moved) {
-      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '窗口不在任何一块屏幕上，已挪回主屏', { bounds: moved })
+      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '窗口操作区在屏幕外，已挪回可用区域', { bounds: moved })
       return
     }
+    // 主窗口的按钮能用就保留客户的摆法；其他窗口照旧按整窗大小收回。
+    if (controls) return
     const fitted = fitOversizedWindow(window, screen)
     if (fitted) runtimeLog.log('info', 'window', 'window.fitted-to-display', '窗口比所在屏幕的可用区域大，已收进这块屏', { bounds: fitted })
   } catch (error) {
@@ -472,7 +479,11 @@ function createWindow(
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
   const initialAppearance = resolveInitialWindowAppearance(stored.theme)
-  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id)
+  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id, {
+    platform: process.platform,
+    customWindowButtons: uiShell.customWindowButtons,
+    zoom: calculateUiZoom(stored.windowState?.bounds?.width ?? 0, stored.uiScale),
+  })
   const palette = resolveWindowPalette(initialAppearance.theme, initialAppearance.highContrast)
   const windowIcon = path.join(app.getAppPath(), 'assets', 'brand', 'v3', windowIconFileName(process.platform))
   const window = new BrowserWindow({
@@ -515,12 +526,7 @@ function createWindow(
     if (placement.maximized) window.maximize()
     window.show()
   })
-  // 上面的 placement 只在创建时算一次，之后显示器还会变。托盘、第二个实例、
-  // 通知、任务栏还原，所有把窗口带出来的入口最后都走到 show 或 restore，挂在这里
-  // 一条都漏不掉。等这一轮事件走完再看，那时窗口的状态和位置才是最终的。
-  const recoverOnReveal = () => { setImmediate(() => recoverWindowPlacement(window, runtimeLog)) }
-  window.on('show', recoverOnReveal)
-  window.on('restore', recoverOnReveal)
+  watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, uiShell))
   const applyPreferences = () => {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return
     const current = systemService.readStoredConfig()
@@ -740,9 +746,7 @@ function focusExistingWindow(): boolean {
   // 群聊画预览图、画布、付款都有自己的窗口，画图的那扇还是藏着的。只有主窗口登记过界面释放。
   const window = BrowserWindow.getAllWindows().find((candidate) => rendererReleases.has(candidate.webContents))
   if (!window || window.isDestroyed()) return false
-  if (window.isMinimized()) window.restore()
-  if (!window.isVisible()) window.show()
-  window.focus()
+  revealMainWindow(window)
   reloadIfRendererGone(window)
   return true
 }
@@ -1966,10 +1970,7 @@ if (!hasSingleInstanceLock) {
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
       focusMainWindow: () => {
-        if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-        if (managedMainWindow.isMinimized()) managedMainWindow.restore()
-        managedMainWindow.show()
-        managedMainWindow.focus()
+        if (managedMainWindow) revealMainWindow(managedMainWindow)
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
@@ -3747,8 +3748,7 @@ if (!hasSingleInstanceLock) {
         if (!mainWindowShown && !mainWindow.isVisible()) app.hide()
       })
     }
-    // 拔掉外接显示器、改了系统缩放时正开着的窗口（主窗口、画布、付款窗口）也挪回来、
-    // 比屏幕大的收进屏幕；缩在托盘里的等下次显示时再看。
+    // 拔屏、改分辨率或缩放后，主窗口看按钮，其他窗口看标题栏和大小。藏在托盘里的等下次显示。
     // 稍等一下再看：Windows 自己也会挪一部分窗口，别跟系统抢。
     let displayChangeTimer: ReturnType<typeof setTimeout> | undefined
     const onDisplaysChanged = () => {
@@ -3756,7 +3756,7 @@ if (!hasSingleInstanceLock) {
       displayChangeTimer = setTimeout(() => {
         displayChangeTimer = undefined
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog)
+          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog, window === mainWindow ? uiShell : undefined)
         }
       }, 500)
     }
@@ -3769,9 +3769,7 @@ if (!hasSingleInstanceLock) {
     })
     const showMainWindow = () => {
       if (mainWindow.isDestroyed()) return
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
+      revealMainWindow(mainWindow)
       reloadIfRendererGone(mainWindow)
     }
     // 以前发给在前面的那个窗口：画布、付款窗口在前时发进了它们，没人接；主窗口缩在托盘里时发到了却不出来（#1210）。

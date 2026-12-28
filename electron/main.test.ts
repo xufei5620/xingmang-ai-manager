@@ -67,6 +67,19 @@ describe('main process window events', () => {
     expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
   })
 
+  it('recovers the main controls on desktop, tray, notification and display changes', () => {
+    const { source } = mainSource()
+    expect(moduleFunction(source, 'focusExistingWindow').getText(source)).toContain('revealMainWindow(window)')
+    const startup = startupCallback(source).getText(source)
+    expect(startup).toContain('onOpen: showMainWindow')
+    expect(startup).toMatch(/const showMainWindow = \(\) => \{[^}]*revealMainWindow\(mainWindow\)/)
+    expect(startup).toMatch(/focusMainWindow: \(\) => \{[^}]*revealMainWindow\(managedMainWindow\)/)
+    expect(startup).toContain("screen.on('display-removed', onDisplaysChanged)")
+    expect(startup).toContain("screen.on('display-metrics-changed', onDisplaysChanged)")
+    expect(startup).toContain('recoverWindowPlacement(window, runtimeLog, window === mainWindow ? uiShell : undefined)')
+    expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, uiShell))')
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [

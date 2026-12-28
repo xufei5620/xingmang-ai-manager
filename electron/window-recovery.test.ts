@@ -1,6 +1,8 @@
+import { EventEmitter } from 'node:events'
+import type { BrowserWindow } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 import type { WindowBounds } from './window-preferences'
-import { fitOversizedWindow, recoverOffscreenWindow, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
+import { fitOversizedWindow, recoverOffscreenWindow, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
 
 const laptop = { id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
 
@@ -29,6 +31,7 @@ function fakeWindow(options: {
     isMaximized: () => maximized,
     getBounds: () => bounds,
     getNormalBounds: () => options.normal ?? bounds,
+    setMinimumSize: vi.fn(() => { calls.push('setMinimumSize') }),
     setBounds: vi.fn((next: Partial<WindowBounds>) => {
       calls.push('setBounds')
       bounds = { ...bounds, ...next }
@@ -46,6 +49,16 @@ function fakeWindow(options: {
 }
 
 describe('recoverOffscreenWindow', () => {
+  it('lowers the main window minimum before fitting the remaining small work area', () => {
+    const display = { id: 5, workArea: { x: -800, y: 20, width: 800, height: 480 } }
+    const main = fakeWindow({ bounds: { x: -600, y: 40, width: 1152, height: 640 } })
+    expect(recoverOffscreenWindow(main.window, fakeScreen([display], 5), {
+      platform: 'win32', customWindowButtons: true, zoom: 1,
+    })).toEqual(display.workArea)
+    expect(main.window.setMinimumSize).toHaveBeenCalledWith(800, 480)
+    expect(main.calls).toEqual(['setMinimumSize', 'setBounds'])
+  })
+
   it('moves a window stranded on an unplugged monitor back to the primary display', () => {
     const stranded = fakeWindow({ bounds: { x: 2200, y: 100, width: 1280, height: 820 } })
     expect(recoverOffscreenWindow(stranded.window, fakeScreen())).toEqual({ x: 320, y: 110, width: 1280, height: 820 })
@@ -73,6 +86,55 @@ describe('recoverOffscreenWindow', () => {
     ]) {
       expect(recoverOffscreenWindow(candidate.window, fakeScreen())).toBeNull()
       expect(candidate.calls).toEqual([])
+    }
+  })
+})
+
+describe('main window reveal', () => {
+  function fixture() {
+    const main = fakeWindow({ bounds: { x: 1450, y: 60, width: 1200, height: 650 } })
+    const events = Object.assign(new EventEmitter(), main.window, {
+      show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isVisible: vi.fn(() => true),
+    })
+    const window = events as unknown as BrowserWindow
+    const recover = vi.fn(() => recoverOffscreenWindow(window, fakeScreen(), {
+      platform: 'win32', customWindowButtons: true, zoom: 1,
+    }))
+    watchMainWindowRecovery(window, recover)
+    return { events, recover, bounds: main.bounds, browser: window }
+  }
+
+  it('checks even an already visible window on explicit activation but not on ordinary focus or drag', async () => {
+    const { browser, events, recover, bounds } = fixture()
+    events.emit('focus')
+    events.emit('move')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(recover).not.toHaveBeenCalled()
+    revealMainWindow(browser)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(events.focus).toHaveBeenCalledOnce()
+    expect(recover).toHaveBeenCalledOnce()
+    expect(bounds()).toEqual({ x: 720, y: 60, width: 1200, height: 650 })
+  })
+
+  it.each(['show', 'restore', 'unmaximize', 'leave-full-screen'])('checks the final bounds after %s', async (event) => {
+    const { events, recover } = fixture()
+    events.emit(event)
+    events.emit(event)
+    expect(recover).not.toHaveBeenCalled()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(recover).toHaveBeenCalledOnce()
+  })
+
+  it('does not bring a hidden or closed window back during a pending check', async () => {
+    for (const closed of [false, true]) {
+      const { events, recover } = fixture()
+      events.emit('restore')
+      events.isDestroyed = () => closed
+      events.isVisible.mockReturnValue(false)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(recover).not.toHaveBeenCalled()
+      expect(events.show).not.toHaveBeenCalled()
     }
   })
 })
