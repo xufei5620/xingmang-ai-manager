@@ -192,6 +192,43 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  check('canvas connects across a narrow gap without snapping through the source', async (page) => {
+    await openBoard('应用2_新建画布')
+    await zoomBoard(page, '缩小')
+    const target = await addText(page, '目标')
+    const source = await addText(page, '起点')
+    const start = await middle(source.locator('[data-port]'))
+    const box = await target.boundingBox()
+    const end = { x: box.x - 11, y: box.y + box.height / 2 }
+    assert.ok(end.x > start.x && end.x - start.x < 11)
+    await drag(page, start, end)
+    assert.equal(await lineCount(page), 1)
+    await page.keyboard.press('Control+z')
+    await drag(page, start, { x: start.x - 3, y: end.y })
+    assert.equal(await lineCount(page), 0)
+    assert.match(await page.locator('.xm-toast').innerText(), /不能连接自己/)
+  })
+
+  for (const [width, count] of [[1024, 3], [1100, 5]]) {
+    check(`canvas keeps earlier rows visible when adding ${count} pictures at ${width}x700`, async (page) => {
+      await page.setViewportSize({ width, height: 700 })
+      await openBoard('应用2_新建画布')
+      const add = page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '图片' })
+      for (let index = 0; index < count; index += 1) {
+        await add.click()
+        await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+      }
+      const board = await page.locator('.canvas-board').boundingBox()
+      const prompt = await page.locator('.canvas-board-prompt').boundingBox()
+      const pictures = page.locator('.canvas-node.image')
+      assert.equal(await pictures.count(), count)
+      for (const picture of await pictures.all()) {
+        const box = await picture.boundingBox()
+        assert.ok(box.y >= board.y && box.y + box.height <= prompt.y, `picture at ${box.y}–${box.y + box.height}, visible area ${board.y}–${prompt.y}`)
+      }
+    })
+  }
+
   check('canvas keeps the port easy to grab at minimum zoom', async (page) => {
     await openBoard('应用2_新建画布')
     const smaller = page.getByRole('button', { name: '缩小', exact: true })

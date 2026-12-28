@@ -272,7 +272,7 @@ function reaches(edges: ReadonlyArray<BoardEdge>, start: string, target: string)
 }
 
 /** 容差按屏幕像素算。格子靠得近时先看距离，相同才取画在上面的那一格。 */
-export function connectionTarget(nodes: ReadonlyArray<BoardNode>, at: Point, scale: number): BoardNode | undefined {
+export function connectionTarget(nodes: ReadonlyArray<BoardNode>, at: Point, scale: number, fromId?: string): BoardNode | undefined {
   let nearest: BoardNode | undefined
   let group: BoardNode | undefined
   let distance = 12 / scale
@@ -284,6 +284,8 @@ export function connectionTarget(nodes: ReadonlyArray<BoardNode>, at: Point, sca
       continue
     }
     const gap = Math.hypot(dx, dy)
+    // 起点只认框内，避免它抢走窄缝里的连线。拖回框内仍走自连提示。
+    if (node.id === fromId && gap > 0) continue
     if (gap <= distance) {
       nearest = node
       distance = gap

@@ -254,7 +254,11 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const { x, y, width, height } = nodeRect(node)
     const left = x * at.scale + at.x
     const top = y * at.scale + at.y
-    return left >= area.left && top >= area.top && left + width * at.scale <= size.width - area.right && top + height * at.scale <= size.height - area.bottom
+    // fitView 刚好贴边时，缩放再平移会有浮点误差，不能因此只保留新格的视野。
+    const tolerance = .5
+    return left >= area.left - tolerance && top >= area.top - tolerance
+      && left + width * at.scale <= size.width - area.right + tolerance
+      && top + height * at.scale <= size.height - area.bottom + tolerance
   }
   function hasRoom(count: number): boolean {
     if (nodes.length + count <= maximumNodes) return true
@@ -370,7 +374,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
       case 'pan': return current
       case 'marquee': return { ...current, to: at }
       case 'connect': {
-        const target = connectionTarget(nodes, at, view.scale)
+        const target = connectionTarget(nodes, at, view.scale, current.id)
         const problem = target && connectionProblem(board, current.id, target.id)
         return { ...current, to: at, targetId: problem ? undefined : target?.id, problem }
       }

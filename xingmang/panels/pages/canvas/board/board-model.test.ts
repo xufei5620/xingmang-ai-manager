@@ -119,6 +119,22 @@ describe('board editing', () => {
     }
   })
 
+  it('snaps to the adjacent box even when the source is closer or wins a tie', () => {
+    const source = node('source', 0, 0)
+    const target = node('target', 124, 0)
+    for (const [scale, x] of [[1, 112], [.8, 110], [.25, 104]]) {
+      expect(connectionTarget([target, source], { x, y: 50 }, scale, source.id)).toBe(target)
+    }
+    expect(connectionTarget([source, target], { x: 105, y: 50 }, 1, source.id)).toBeUndefined()
+  })
+
+  it('still hits the source inside its box even beside a touching node', () => {
+    const source = node('source', 0, 0)
+    const below = node('below', 0, 100)
+    expect(connectionTarget([source, below], { x: 50, y: 99 }, .25, source.id)).toBe(source)
+    expect(connectionTarget([source, below], { x: 50, y: 101 }, .25, source.id)).toBe(below)
+  })
+
   it('prefers the nearest box, the topmost on ties and group backgrounds last', () => {
     const left = node('left', 0, 0)
     const right = node('right', 110, 0)
