@@ -228,8 +228,11 @@ export function HostApp(props: HostAppProps) {
   useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
-  /** 重启前还有一句要先告诉客户，正写在屏幕上。 */
-  const [readingRestartNote, setReadingRestartNote] = useState(false)
+  const readyUpdate = appUpdate.ready
+  /** 重启前还有一句要先告诉客户，正写在屏幕上的是哪一版的。 */
+  const [restartNoteFor, setRestartNoteFor] = useState<string | null>(null)
+  // 那一版撤回了、换成别的了，这一问就过时了，不能等下一版下好又自己冒出来。
+  if (restartNoteFor !== null && restartNoteFor !== readyUpdate?.version) setRestartNoteFor(null)
   const unsaved = useUnsavedWork({
     accountScope: place.scope,
     closeWindow: domains && readyDomains.includes('closeWindow') ? domains.closeWindow : null,
@@ -688,6 +691,7 @@ export function HostApp(props: HostAppProps) {
           // 换了人重新来，上一个人的公告不留在屏幕上。
           <BarAnnouncement
             key={`bar:${owner ?? 'signed-out'}`}
+            returnFocus={messagesRef}
             announcements={domains.announcements}
             canRecharge={canRecharge}
             onRecharge={() => openPage('recharge', 'page')}
@@ -710,7 +714,10 @@ export function HostApp(props: HostAppProps) {
         account,
         activeId: trail.current === 'teamwork' && conversationId === null ? 'apps' : trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
-        update: appUpdate.ready ? { version: appUpdate.ready.version, onRestart: () => appUpdate.ready?.note ? setReadingRestartNote(true) : leavingText.guard(appUpdate.install) } : undefined,
+        update: readyUpdate ? {
+          version: readyUpdate.version,
+          onRestart: () => readyUpdate.note ? setRestartNoteFor(readyUpdate.version) : leavingText.guard(() => appUpdate.install(readyUpdate.version)),
+        } : undefined,
         onNoticeAction: signInRetry.retry,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,
@@ -803,15 +810,15 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {settingsDialog}
-          {readingRestartNote && appUpdate.ready?.note && (
+          {readyUpdate?.note && restartNoteFor === readyUpdate.version && (
             <RestartNoteDialog
-              version={appUpdate.ready.version}
-              note={appUpdate.ready.note}
+              version={readyUpdate.version}
+              note={readyUpdate.note}
               onRestart={() => {
-                setReadingRestartNote(false)
-                leavingText.guard(appUpdate.install)
+                setRestartNoteFor(null)
+                leavingText.guard(() => appUpdate.install(readyUpdate.version))
               }}
-              onClose={() => setReadingRestartNote(false)}
+              onClose={() => setRestartNoteFor(null)}
             />
           )}
           {hostState.phase === 'expired' && activeBridge && (
@@ -854,6 +861,7 @@ export function HostApp(props: HostAppProps) {
               announcements={domains.announcements}
               canRecharge={canRecharge}
               onRecharge={() => openPage('recharge', 'page')}
+              onNotify={notify}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('storage') && findSettingsPage(settingsPages, 'privacy') && (

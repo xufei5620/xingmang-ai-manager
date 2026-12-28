@@ -49,7 +49,7 @@ function installFakeBridge() {
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
-  const setUpdate = (state) => { update = { ...update, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
+  const setUpdate = (state, installNote = update.installNote) => { update = { ...update, state, installNote }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, remainingAmount: null, unlimited: true, status, expiresAt: null })
   let entries = setup.exhaustedKey
     ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
@@ -1104,6 +1104,63 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', failedStep: 'install', message: '安装程序被系统拦下' }))
     await settings(page).getByText('安装程序被系统拦下').waitFor()
     assert.equal(await restart.count(), 0)
+  })
+
+  check('a restart that finds the downloaded package gone says so and offers the download again', async (page) => {
+    await openHost(page)
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }, null))
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    assert.deepEqual(await called(page, 'install'), [[]])
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '未找到已下载的安装包，可能已被清理软件删除。' }))
+    await settings(page).getByText('未找到已下载的安装包').waitFor()
+    await settings(page).getByRole('button', { name: '重新下载' }).click()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    // 重新下载又断了，是后台的事，不再弹一次。
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '网络中断' }))
+    assert.equal(await settings(page).count(), 0)
+  })
+
+  check('an update that was withdrawn takes its restart question with it, and never installs the next one unasked', async (page) => {
+    await openHost(page, { domains: ['avatars', 'bots', 'settings', 'updates'], failedDomains: ['access'] })
+    const ready = (version, installNote) => page.evaluate(([value, note]) => window.fakeHost.setUpdate({ status: 'ready', version: value }, note), [version, installNote])
+    const withdraw = () => page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }))
+    const restart = page.getByRole('button', { name: /^重启更新到/ })
+    const question = page.getByRole('dialog', { name: '重启更新' })
+    await ready('1.0.1', '重启后可能弹出系统密码框')
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    await question.waitFor()
+    await withdraw()
+    await question.waitFor({ state: 'detached' })
+    await ready('1.0.2', '重启后可能弹出系统密码框')
+    await restart.waitFor()
+    assert.equal(await question.count(), 0)
+
+    // 停在“不保存”那一问的时候换了一版：答应的是旧的那一版，左侧栏和设置里都要重新点。
+    await ready('1.0.2', null)
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await page.getByRole('textbox', { name: '描述 Bot 的任务' }).fill('每周五把三张销售表合成一份')
+    const leaving = page.getByRole('dialog', { name: '有没保存的内容' })
+    const swapWhileAsked = async (version) => {
+      await leaving.waitFor()
+      await withdraw()
+      await ready(version, null)
+      await readTheQuestion(page)
+      await leaving.getByRole('button', { name: '不保存' }).click()
+      await page.getByText(`更新已换成 ${version}，请重新点击“重启更新”`).waitFor()
+    }
+    await readTheQuestion(page)
+    await restart.click()
+    await swapWhileAsked('1.0.3')
+    await page.getByRole('button', { name: '版本 1.0.0' }).click()
+    await settings(page).getByRole('button', { name: '重启更新', exact: true }).click()
+    await swapWhileAsked('1.0.4')
+    assert.deepEqual(await called(page, 'install'), [])
   })
 
   check('the version in the corner opens the update page, and a failed download stays quiet', async (page) => {

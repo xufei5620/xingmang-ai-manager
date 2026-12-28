@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiUpdateSnapshot, UiUpdateState } from '../../../../core/updates-contract'
 import { UpdatePage, type UpdateState } from '../../../pages/settings/UpdatePage'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
+import { describeChangedUpdate } from '../../updates/use-app-update'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, type Loaded } from '../use-loaded'
 import { SettingsState } from './SettingsState'
@@ -26,6 +27,8 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
   const { updates } = domains
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  /** 最近一次听到的，离开前那几问答完时拿它核对还是不是客户点的那一版。 */
+  const heardLast = useRef<UiUpdateSnapshot | null>(null)
   const leave = useLeaveGuard()
   const { data: settings, retry: retrySettings, change } = useSettings(domains.settings, showToast)
 
@@ -34,10 +37,12 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
     let updated = false
     const unsubscribe = updates.subscribe(({ snapshot }) => {
       updated = true
+      heardLast.current = snapshot
       setUpdate({ status: 'ready', value: snapshot })
     })
     void settle<UiUpdateSnapshot, string>(() => updates.getState()).then((result) => {
       if (!current || updated) return
+      if (result.ok) heardLast.current = result.data
       setUpdate(result.ok ? { status: 'ready', value: result.data } : { status: 'failed', message: result.error.customerMessage })
     })
     return () => {
@@ -50,6 +55,13 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
     const result = await settle(call)
     if (!result.ok) showToast({ text: result.error.customerMessage })
   }, [showToast])
+
+  function restart(asked: UiUpdateState): void {
+    // “重新安装”的那一版不会再变成“已下载”，照旧交给主进程。
+    const changed = asked.status === 'ready' ? describeChangedUpdate(asked.version, heardLast.current) : null
+    if (changed) return showToast({ text: changed })
+    void start(() => updates.install())
+  }
 
   if (update.status !== 'ready' || settings.status !== 'ready') {
     const failed = update.status === 'failed' ? update : settings.status === 'failed' ? settings : null
@@ -73,7 +85,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
-      onRestart={() => leave(() => void start(() => updates.install()))}
+      onRestart={() => leave(() => restart(update.value.state))}
       onPreferencesChange={({ checkOnStart, downloadAutomatically }) => change({
         ...(checkOnStart !== undefined ? { checkUpdatesOnStart: checkOnStart } : {}),
         ...(downloadAutomatically !== undefined ? { downloadUpdatesAutomatically: downloadAutomatically } : {}),

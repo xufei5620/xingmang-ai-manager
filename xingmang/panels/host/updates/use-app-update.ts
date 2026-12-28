@@ -7,7 +7,8 @@ export interface AppUpdate {
   readonly currentVersion: string | null
   /** 下好了、等着重启的那一版。`note` 是重启前要先告诉客户的一句。 */
   readonly ready: { readonly version: string; readonly note: string | null } | null
-  install(): void
+  /** 只装客户点的那一版。中间还要问别的话，答完时可能已经换了一版。 */
+  install(version: string): void
 }
 
 interface AppUpdateOptions {
@@ -20,14 +21,30 @@ export function readReadyUpdate(snapshot: UiUpdateSnapshot | null): AppUpdate['r
   return snapshot?.state.status === 'ready' ? { version: snapshot.state.version, note: snapshot.installNote } : null
 }
 
-export function isInstallFailure({ state }: UiUpdateSnapshot): boolean {
-  return state.status === 'failed' && state.failedStep === 'install'
+/**
+ * 点了“重启更新”以后又来了一份状态，这次重启算怎么样了。
+ * 本地的安装包没了要重新下载，主进程报的是下载失败，对客户来说一样是没装上；
+ * 离开过“已下载”以后再失败的，是后台自己在下，不关这次点击的事。
+ */
+export function readInstallOutcome(version: string, { state }: UiUpdateSnapshot): 'waiting' | 'failed' | 'over' {
+  if (state.status === 'ready' && state.version === version) return 'waiting'
+  return state.status === 'failed' && state.version === version ? 'failed' : 'over'
+}
+
+/** 客户答应的是 `version`，这时下好的已经不是它了，就告诉客户，不替客户改装别的。还是它给 null。 */
+export function describeChangedUpdate(version: string, snapshot: UiUpdateSnapshot | null): string | null {
+  const ready = readReadyUpdate(snapshot)
+  if (ready?.version === version) return null
+  return ready ? `更新已换成 ${ready.version}，请重新点击“重启更新”` : `${version} 已不能安装，当前版本可继续使用`
 }
 
 /** 左侧栏的“重启更新”和右下角的版本号用同一份。没接通给 null。 */
 export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, options: AppUpdateOptions): AppUpdate {
   const [snapshot, setSnapshot] = useState<UiUpdateSnapshot | null>(null)
-  const asked = useRef(false)
+  /** 最近一次听到的。问话要等客户答，答完时画面上那一份可能已经旧了。 */
+  const heardLast = useRef<UiUpdateSnapshot | null>(null)
+  /** 从左侧栏点了“重启更新”、还没有结果的那一版。 */
+  const asked = useRef<string | null>(null)
   const latest = useRef(options)
   useEffect(() => { latest.current = options })
 
@@ -36,10 +53,13 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
     let current = true
     let heard = false
     function follow(next: UiUpdateSnapshot): void {
+      heardLast.current = next
       setSnapshot(next)
-      if (!asked.current || !isInstallFailure(next)) return
-      asked.current = false
-      latest.current.onInstallFailed()
+      if (asked.current === null) return
+      const outcome = readInstallOutcome(asked.current, next)
+      if (outcome === 'waiting') return
+      asked.current = null
+      if (outcome === 'failed') latest.current.onInstallFailed()
     }
     const unsubscribe = updates.subscribe((event) => {
       heard = true
@@ -53,12 +73,18 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
     }
   }, [updates])
 
-  function install(): void {
+  function install(version: string): void {
     if (!updates) return
-    asked.current = true
+    const changed = describeChangedUpdate(version, heardLast.current)
+    if (changed) return latest.current.notify(changed)
+    asked.current = version
+    function refuse(text: string): void {
+      asked.current = null
+      latest.current.notify(text)
+    }
     void updates.install()
-      .then((result) => { if (!result.ok) latest.current.notify(result.error.customerMessage) })
-      .catch(() => latest.current.notify('暂时无法重启更新，请稍后再试'))
+      .then((result) => { if (!result.ok) refuse(result.error.customerMessage) })
+      .catch(() => refuse('暂时无法重启更新，请稍后再试'))
   }
 
   const known = updates ? snapshot : null
