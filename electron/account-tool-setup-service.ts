@@ -8,6 +8,7 @@ import type { ToolTemplateFillResult } from './tool-config-ownership'
 import {
   blockedByNetwork,
   buildToolSetupPlan,
+  configReadFailure,
   describeToolSetupFailure,
   describeToolSetupSkip,
   toolConnectionConfigured,
@@ -413,6 +414,7 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
       const owner = bound.account()?.scope
       const config = await bound.readConfig()
       if (bound.account()?.scope !== owner) continue
+      if (config.providers[provider].configReadFailed) return { status: 'needs-attention', ...configReadFailure }
       if (options.officialProviders().includes(provider) || toolConnectionConfigured(config.providers[provider], provider)) return { status: 'ready' }
       return { status: 'needs-attention', reason: '工具尚未接好账号，请重试。', action: 'retry' }
     }

@@ -220,6 +220,7 @@ export function sourceFor(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): ToolSource {
+  if (config.configReadFailed) return 'unknown'
   // Codex 自己的「用 ChatGPT 登录」会把 auth.json 改成 ChatGPT 令牌，却不动仍指向
   // 当前账号服务的 config.toml：令牌被发给服务，每次请求都 401。这不是官方账号，
   // 是一份被改成半截的配置，按「被改过」提示，首页给出修复与切回官方两条路。
@@ -377,6 +378,7 @@ export function connectionReady(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): boolean {
+  if (config.configReadFailed) return false
   const source = sourceFor(config, provider, storage)
   if (source === 'official') return true
   if (codexNeedsRepair(config, provider)) return false

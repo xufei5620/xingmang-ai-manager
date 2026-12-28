@@ -56,6 +56,24 @@ describe('account tool setup service', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
 
+  it('leaves an unreadable Grok alone while configuring the other installed tools and can retry it', async () => {
+    const f = fixture()
+    f.installed.add('grok')
+    f.configs.grok = { ...summary('missing'), configReadFailed: true, configurationOwnership: 'unknown' }
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(f.written.sort()).toEqual(['a:claude', 'a:codex'])
+    expect(await f.setup.whenReady('grok')).toMatchObject({ status: 'needs-attention', reason: expect.stringContaining('读取'), action: 'retry' })
+    f.configs.grok = summary('missing')
+    await f.setup.retry('grok')
+    expect(f.written).toEqual(['a:claude', 'a:codex', 'a:grok'])
+    f.official.push('grok')
+    f.configs.grok = { ...summary('account'), configReadFailed: true }
+    expect(await f.setup.whenReady('grok')).toMatchObject({ status: 'needs-attention', action: 'retry' })
+    f.setup.dispose()
+  })
+
   it('stays silent until the new interface starts it', async () => {
     const f = fixture()
     f.setup.bind(f.ports)

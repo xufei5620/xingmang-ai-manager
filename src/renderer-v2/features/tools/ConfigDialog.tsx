@@ -84,6 +84,12 @@ export interface ConfigDialogProps {
  */
 export function ConfigDialog(props: ConfigDialogProps) {
   if (!isToolId(props.tool)) return null
+  if (props.config.providers[providerFor(props.tool)].configReadFailed) {
+    return <Dialog open title="工具配置" onClose={props.onClose} testId="config-dialog"
+      footer={<DialogExitButton>关闭</DialogExitButton>}>
+      <p className="v2-callout is-warn" role="alert">未能读取工具配置，请检查文件权限后在首页点击「重新检测」。</p>
+    </Dialog>
+  }
   if (props.initialModelFilter === 'non-gpt' && providerFor(props.tool) === 'codex') return <OtherModelsDialog {...props} />
   return <RegisteredToolConfigDialog {...props} />
 }

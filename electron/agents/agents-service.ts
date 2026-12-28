@@ -3,6 +3,7 @@
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
 import type { AccountSourceSwitchResult } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
+import { configReadFailure } from '../account-tool-setup-plan'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
@@ -679,6 +680,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
   async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
+    if (facts.config?.providers[provider]?.configReadFailed) throw new Error(configReadFailure.reason)
     const setup = deps.system.toolSetup
     if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
@@ -933,12 +935,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async setSource({ toolId, source }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
+      const provider = configProvider(toolId)
+      if (provider && facts.config?.providers[provider]?.configReadFailed) return refused('READ_FAILED', configReadFailure.reason, true)
       if (currentSource(toolId, facts) === source) return accepted
       return change(toolId, '账号未能切换。', () => changeSource(toolId, source))
     },
     async saveOwnKey({ toolId, ownApiKey }) {
       const provider = configProvider(toolId)
       if (!provider || !agentTools[toolId].sources.includes('customer-own-credential')) return refused('NOT_SUPPORTED', '该工具不支持自有 API Key。')
+      if (facts.config?.providers[provider]?.configReadFailed) return refused('READ_FAILED', configReadFailure.reason, true)
       if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
       if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
       // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。

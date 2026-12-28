@@ -524,6 +524,18 @@ describe('agents service', () => {
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.needsRestart).toBe(true)
   })
 
+  it('does not open, switch or probe a credential for an unreadable Grok', async () => {
+    const fixture = createFixture()
+    fixture.installed.add('grok')
+    Object.assign(fixture.config.providers.grok, { configReadFailed: true, hasApiKey: false, matchesRelay: false })
+    await fixture.ready()
+    expect(await fixture.service.setSource({ toolId: 'grok', source: 'official' })).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+    expect(await fixture.service.saveOwnKey({ toolId: 'grok', ownApiKey: 'test-only-input' })).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+    await fixture.service.launch({ toolId: 'grok' })
+    await vi.waitFor(() => expect(fixture.notices()[0]).toContain('读取'))
+    expect(fixture.run.mock.calls.map(([channel]) => channel).filter((name) => ['config:switch-account-source', 'config:save', 'models:list', 'workspace:choose', 'cli:launch'].includes(name))).toEqual([])
+  })
+
   it('leaves a customer-owned key alone when asked to change the model', async () => {
     const fixture = createFixture()
     fixture.config.providers.claude.configurationOwnership = 'manual'

@@ -182,6 +182,8 @@ export interface NativeConfigInspection {
    * 地址都不作数，首页据此说「配置文件坏了」并给「立即修复」。Grok 不判；缺省 = 没发现。
    */
   configBroken?: boolean
+  /** Grok 配置或登录记录无法安全读取。不能当作未配置、文件损坏或允许覆盖，恢复后重新检测。 */
+  configReadFailed?: boolean
   /**
    * Codex 读不了 auth.json（判定见 cli-config-health.ts）。它不报错，当成没登录：打开就要重新
    * 登录。只给 Codex；缺省 = 没发现。
@@ -436,8 +438,12 @@ const mainConfigBrokenChecks: Record<ProviderId, (content: Buffer) => boolean> =
 
 // 切换账号时从检测到真正落盘可能隔着一次取密钥、查型号。读不到就停，已经修好就照合并保留客户的设置。
 function grokWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
-  if (requested !== 'repair') return requested
+  const root = path.dirname(filePath)
+  const auth = path.join(root, 'auth.json')
+  assertSafeConfigPath(auth, root, 'file')
+  requireRawConfigBytes(auth, 'Grok 官方登录记录')
   const content = requireRawConfigBytes(filePath, '现有 Grok config.toml')
+  if (requested !== 'repair') return requested
   return content !== null && isGrokConfigFileBroken(content) ? 'repair' : 'merge'
 }
 
@@ -1234,6 +1240,11 @@ function readGrokInstallerOnly(file: NativeConfigFile): boolean {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
   }
   return isGrokInstallerOnlyConfig(readToml(file.path))
+}
+
+// readConfigBytes 也会在拒读时返回 null。只有第一次查文件就得到 ENOENT 才能当作没有。
+function grokFileReadFailed(filePath: string): boolean {
+  return readConfigBytes(filePath) === null && inspectionReads?.stamps.get(filePath) !== 'missing'
 }
 
 // auth.json 按「签发方::客户端」分区，例如 `https://auth.x.ai::<uuid>`，每个分区里是
@@ -2716,6 +2727,26 @@ export function inspectProviderConfig(
   return withSharedConfigReads(() => inspectProviderConfigFiles(provider, rootsInput, siteBaseUrlsInput))
 }
 
+// 读不到时不能声称配置不存在。即使调用方只认识旧字段，也不能把这一份当作新安装放行自动写入。
+export function unreadableGrokConfig(filePath: string, baseUrl: string, files: NativeConfigFile[] = []): NativeConfigInspection {
+  // 文件被占用、路径校验没过都可能不改变文件戳，下次 config:get 必须重读。
+  inspectionReads?.stamps.set(filePath, null)
+  return {
+    configReadFailed: true,
+    baseUrl,
+    actualBaseUrl: '',
+    exists: true,
+    hasApiKey: false,
+    matchesRelay: false,
+    apiKey: '',
+    model: '',
+    dataDirectory: path.dirname(filePath),
+    dataDirectoryExists: false,
+    files,
+    updatedAt: null,
+  }
+}
+
 function inspectProviderConfigFiles(
   provider: ProviderId,
   rootsInput: ProviderConfigRoots,
@@ -2726,6 +2757,8 @@ function inspectProviderConfigFiles(
   const paths = providerConfigPaths(provider, roots)
   // Validate before parsing any existing file so a junction cannot redirect the read.
   for (const filePath of paths) assertSafeConfigPath(filePath, providerRoot, 'file')
+  const grokAuth = provider === 'grok' ? path.join(providerRoot, 'auth.json') : null
+  if (grokAuth) assertSafeConfigPath(grokAuth, providerRoot, 'file')
   const dataDirectory = path.dirname(paths[0])
   const files = paths.map((filePath): NativeConfigFile => {
     const exists = (() => {
@@ -2741,6 +2774,10 @@ function inspectProviderConfigFiles(
   const modifiedTimes = files
     .filter((file) => file.exists)
     .map((file) => fs.lstatSync(file.path).mtimeMs)
+
+  if (grokAuth && (grokFileReadFailed(paths[0]) || grokFileReadFailed(grokAuth))) {
+    return unreadableGrokConfig(paths[0], siteBaseUrlsInput.grok, files)
+  }
 
   const apiKey = readProviderApiKey(provider, paths)
   const model = readProviderModel(provider, paths)
@@ -5479,6 +5516,7 @@ export function switchProviderToOfficialAccount(
   const codexAuthOnlyRepair = writeMode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
   const codexSalvaged = writeMode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const inspection = inspectProviderConfig(provider, roots, siteBaseUrlsInput)
+  if (inspection.configReadFailed) throw new Error('无法读取 Grok 的配置或登录记录，已保留原配置，请重新检测')
   // Codex 自己的 ChatGPT 登录会把 auth.json 换成令牌、Key 置空，却不动 config.toml；
   // 切账号站点也会让现有中转地址不同于当前站点。两种情况都必须按已知中转来源
   // 切回，才能同时恢复官方 config.toml 与 auth.json。
@@ -6121,7 +6159,7 @@ export function inspectOfficialLogin(
     case 'grok': {
       const credentials = path.join(providerRoot, 'auth.json')
       assertSafeConfigPath(credentials, providerRoot, 'file')
-      return readGrokLogin(providerRoot) !== null
+      return withSharedConfigReads(() => grokFileReadFailed(credentials) ? null : readGrokLogin(providerRoot) !== null)
     }
   }
 }

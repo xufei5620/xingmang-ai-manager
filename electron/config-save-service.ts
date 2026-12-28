@@ -85,6 +85,7 @@ import {
   type SeededToolDefaults,
   takeBackCodexModelCatalog,
   toNativeConfigSummary,
+  unreadableGrokConfig,
   withRecordedConfigReads,
 } from './config-files'
 import { type EditorId, ensureEditorClaudeLoginPromptDisabled } from './editor-claude-login-prompt'
@@ -477,6 +478,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       providers: Object.fromEntries(
         providerIds.map((id) => {
           const { current, hooks, ownership, officialLoginPresent } = providers[id]
+          if (current.configReadFailed) return [id, { ...toNativeConfigSummary(current), configurationOwnership: ownership }]
           return [id, {
             ...toNativeConfigSummary(current),
             ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
@@ -532,7 +534,15 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return configReads.read(key, watched, () => withRecordedConfigReads(() => ({
       routeRecords: toolRouteFollow.read().providers,
       providers: Object.fromEntries(providerIds.map((id) => {
-        const current = inspectNativeProviderConfig(id)
+        let current: NativeConfigInspection
+        try {
+          current = inspectNativeProviderConfig(id)
+        } catch (error) {
+          // 只在汇总时隔离 Grok 的拒读。单独查看密钥、保存时仍须重新校验并拒绝不安全的路径。
+          if (id !== 'grok') throw error
+          current = unreadableGrokConfig(providerConfigPaths(id, providerRoots)[0], activeRelaySite().providerBaseUrls.grok)
+        }
+        if (current.configReadFailed) return [id, { current, hooks: null, ownership: 'unknown' }]
         return [id, {
           current,
           // 填了密钥或地址的不会是官方来源，不去读那份可能很大的 ~/.claude.json（#2375 B09）。
@@ -1316,6 +1326,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       assertOwner()
       if (ownership?.source === 'account' && !owner) throw new Error('请先登录账号再配置账号密钥')
       const before = inspectNativeProviderConfig(payload.provider)
+      if (before.configReadFailed) throw new Error('无法读取 Grok 的配置或登录记录，已保留原配置，请重新检测')
       const previousOwnership = configOwnership.read(payload.provider, before, owner)
       if (lockedRoute && (previousOwnership !== 'account' || !sameNativeConfigSnapshot(lockedRoute.before, before) || !permitsToolRouteMerge(before))) {
         throw new Error('工具配置或来源在备份期间发生变化，已保留原配置')
@@ -1340,7 +1351,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const assertUnchanged = () => {
         assertOwner()
         const current = inspectNativeProviderConfig(payload.provider)
-        if (!sameNativeConfigSnapshot(before, current) || (lockedRoute && !permitsToolRouteMerge(current))) {
+        if (current.configReadFailed || !sameNativeConfigSnapshot(before, current) || (lockedRoute && !permitsToolRouteMerge(current))) {
           throw new Error('工具配置在模型检测期间发生变化，已保留现有配置，请重新检测')
         }
         if (activeRelaySite().id !== activeSite.id) throw new Error('账号已变化，请重新配置')

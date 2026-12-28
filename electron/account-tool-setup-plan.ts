@@ -15,6 +15,7 @@ export type ToolKeySource = 'account' | 'manual' | 'deepseek' | 'official' | 'un
  * 没有证据证明是星芒写的，一律当客户自己的，绝不自动改（M1-04e 第 1 条）。
  */
 export function resolveToolKeySource(config: NativeConfigSummary, provider: ProviderId): ToolKeySource {
+  if (config.configReadFailed) return 'unknown'
   // Codex 用 ChatGPT 登录只改 auth.json。地址还指着当前账号的服务时是一份被改到一半的配置，不是官方账号。
   if (provider === 'codex' && config.codexAuthMode === 'chatgpt') {
     return config.actualBaseUrl && relayProviderBaseUrlMatches(provider, config.actualBaseUrl, config.baseUrl) ? 'changed' : 'official'
@@ -37,7 +38,7 @@ function brokenConfig(config: NativeConfigSummary, provider: ProviderId): boolea
 
 /** 配置本身接得通：密钥、地址、型号都在，工具也读得了。不联网验证。 */
 export function toolConnectionConfigured(config: NativeConfigSummary, provider: ProviderId): boolean {
-  if (brokenConfig(config, provider)) return false
+  if (config.configReadFailed || brokenConfig(config, provider)) return false
   const source = resolveToolKeySource(config, provider)
   if (source === 'official') return true
   if (source === 'deepseek') return Boolean(config.model.trim())
@@ -74,8 +75,9 @@ function planTool(input: ToolSetupPlanInput, provider: ActiveProviderId): ToolSe
   const install = input.installs[provider]
   if (install.detectionFailed) return 'detection-failed'
   if (!install.installed) return 'not-installed'
-  if (input.officialProviders.includes(provider)) return 'official'
   const config = input.configs[provider]
+  if (config.configReadFailed) return 'unconfirmed'
+  if (input.officialProviders.includes(provider)) return 'official'
   const source = resolveToolKeySource(config, provider)
   switch (source) {
     case 'official': return 'official'
@@ -144,8 +146,11 @@ export function describeToolSetupFailure(message: string, provider: ActiveProvid
   return { reason: readableReason(safe) ? safe : genericFailure, action: 'retry' }
 }
 
+export const configReadFailure = { reason: '未能读取工具配置，请检查文件权限后重新检测。', action: 'retry' } as const
+
 /** 一轮做完以后，没接好的要给客户一句原因；接好的返回 null。 */
 export function describeToolSetupSkip(skip: ToolSetupSkip, config: NativeConfigSummary, provider: ActiveProviderId): ToolSetupAttention | null {
+  if (config.configReadFailed) return configReadFailure
   switch (skip) {
     case 'detection-failed': return { reason: '未能检测安装状态，请重新检测。', action: 'retry' }
     case 'not-installed': return { reason: '工具尚未安装。', action: 'none' }
@@ -162,6 +167,7 @@ export function describeToolSetupSkip(skip: ToolSetupSkip, config: NativeConfigS
 }
 
 export function verifyToolSetup(config: NativeConfigSummary, provider: ActiveProviderId): ToolSetupAttention | null {
+  if (config.configReadFailed) return configReadFailure
   return config.configurationOwnership === 'account' && toolConnectionConfigured(config, provider) ? null
     : { reason: '密钥写入后核对未通过，请重试。', action: 'retry' }
 }
