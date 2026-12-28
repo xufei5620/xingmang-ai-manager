@@ -48,6 +48,11 @@ describe('findArticles', () => {
     expect(search('clash', 'account')).toEqual(['proxy'])
   })
 
+  it('finds the Bot and group chat guides by the actions shown on screen', () => {
+    expect(search('打开表格')[0]).toBe('bots')
+    expect(search('采用此版本')[0]).toBe('group-chat')
+  })
+
   it('finds the new guides by everyday names, charges and ways to stop', () => {
     const guides = [
       ['首页对话', 'home-chat'], ['分工', 'teamwork'], ['群聊', 'group-chat'], ['bot', 'bots'],
