@@ -23,6 +23,7 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
   const listed = [...keys]
   const client = {
     getActiveSiteId: () => 'solov',
+    getSessionState: () => ({ authenticated: true, account: { userId: 7, username: 'demo' } }),
     listKeys: vi.fn(async ({ page = 1, pageSize = 100 }: { page?: number; pageSize?: number }) => ({ page, pageSize, total: listed.length, keys: listed.slice((page - 1) * pageSize, page * pageSize) })),
     getBalance: vi.fn(async () => ({ quotaPerUnit: 500_000 })),
     listUsableGroups: vi.fn(async () => [{ name: 'default', description: ' 全部模型 ', ratio: 1 }, { name: 'media', description: '', ratio: 1 }]),
@@ -32,9 +33,18 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
     revealKey: vi.fn(async () => content),
     ...backend,
   }
-  const managedCliKeys = { read: vi.fn(async () => cached), remove: vi.fn(async () => undefined) }
+  const managedCliKeys = { read: vi.fn(async () => cached), readSkillKeys: vi.fn<() => Promise<unknown>>(async () => undefined), remove: vi.fn(async () => undefined) }
   const keyReplacements = { set: vi.fn(async () => undefined), remove: vi.fn(async () => undefined) }
-  const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+  const chatKeyStore = { read: vi.fn(async (): Promise<unknown[]> => []), removeByKeyId: vi.fn(async () => undefined) }
+  const readStoredConfig = vi.fn(() => ({ officialProviders: [] as string[], antigravityOfficial: false }))
+  const updateStoredConfig = vi.fn(async (change: unknown) => change)
+  const revealApiKey = vi.fn((_provider: string) => '')
+  const inspectForWorkbench = vi.fn(async () => ({ cli: { configuration: 'xingmang' }, desktop: { configuration: 'unknown' } }))
+  const getConfig = vi.fn(() => ({ providers: {
+    codex: { baseUrl: 'https://relay.example/v1', configurationAccountMatched: true },
+    claude: { baseUrl: 'https://relay.example', configurationAccountMatched: true },
+    grok: { configurationAccountMatched: false },
+  } }))
   const sensitiveClipboard = { write: vi.fn(async () => undefined), dispose: vi.fn() }
   const fetchAvailableModels = vi.fn(async () => ['a', 'b'])
   const exception = vi.fn()
@@ -45,14 +55,18 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
     runtimeLog: { log: vi.fn(), exception },
     systemService: {
       fetchAvailableModels,
-      getConfig: () => ({ providers: { codex: { baseUrl: 'https://relay.example/v1' }, claude: { baseUrl: 'https://relay.example' } } }),
+      revealApiKey,
+      readStoredConfig,
+      updateStoredConfig,
+      getConfig,
+      antigravity: { inspectForWorkbench },
     },
     hostOptions: { accountService: client, managedCliKeys, keyReplacements, chatKeyStore, sensitiveClipboard, previewOnboarding: false },
   } as unknown as UiDomainEnvironment
   const runtime = createAccessRuntime(environment, { writeText, now: () => (clock += 400) })!
   const events = vi.fn()
   runtime.service.subscribe(events)
-  return { ...runtime, client, managedCliKeys, keyReplacements, chatKeyStore, sensitiveClipboard, fetchAvailableModels, exception, writeText, events, switchAway() { current = false } }
+  return { ...runtime, client, managedCliKeys, keyReplacements, chatKeyStore, readStoredConfig, updateStoredConfig, revealApiKey, inspectForWorkbench, getConfig, sensitiveClipboard, fetchAvailableModels, exception, writeText, events, switchAway() { current = false } }
 }
 
 describe('access domain', () => {
@@ -94,6 +108,149 @@ describe('access domain', () => {
     expect(changeKeyQuota).not.toHaveBeenCalled()
     await expect(historical.service.changeQuota(large)).resolves.toMatchObject({ ok: true })
     await expect(xm.service.changeQuota({ ...large, remainingAmount: 1_000_000_000 })).resolves.toMatchObject({ ok: true })
+  })
+
+  it('links only this account’s local consumers by id without network lookups or copying secrets', async () => {
+    const keys = [
+      accountKey({ id: 10, name: 'demo-GPT', group: 'GPT' }),
+      accountKey({ id: 11, name: 'demo-GPT-对话', group: 'GPT' }),
+      accountKey({ id: 12, name: 'demo-image-对话', group: 'image' }),
+      accountKey({ id: 13, name: '自己起的', group: 'GPT' }),
+      accountKey({ id: 14, name: 'xingmang-chat-personal', group: 'GPT' }),
+      accountKey({ id: 15, name: 'xingmang-desktop-claude', group: 'Claude-MAX' }),
+      accountKey({ id: 16, name: 'demo-Grok', group: 'Grok' }),
+      accountKey({ id: 17, name: 'xingmang-chat', status: 2 }),
+    ]
+    const f = createFixture({ keys, cached: [
+      { provider: 'codex', id: 10, group: 'GPT', key: content },
+      { provider: 'claude', id: 15, group: 'Claude-MAX', key: 'old' },
+      { provider: 'grok', id: 16, group: 'Grok', key: 'changed' },
+    ] })
+    f.readStoredConfig.mockReturnValue({ officialProviders: ['claude'], antigravityOfficial: false })
+    f.revealApiKey.mockImplementation((provider) => provider === 'codex' ? content : 'old')
+    f.chatKeyStore.read.mockResolvedValue([
+      { userId: 7, keyId: 11, key: 'chat-local-only', keyName: keys[1].name, group: 'GPT' },
+      { userId: 7, keyId: 12, key: 'media-local-only', keyName: keys[2].name, group: 'image' },
+      { userId: 8, keyId: 13, key: 'other-local-only', keyName: 'xingmang-chat', group: 'GPT' },
+    ])
+    f.managedCliKeys.readSkillKeys.mockResolvedValue({ codex: { id: 10, key: content }, image: { id: 12, key: 'media-local-only' } })
+    const result = await f.service.list()
+    if (!result.ok) throw new Error('expected entries')
+    const rows = result.data.entries
+    expect(rows[0]).toMatchObject({ createdAt: keys[0].createdAt, usage: { automatic: true, consumers: ['Codex', '画图技能'] } })
+    expect(rows[1].usage?.consumers).toEqual(['首页对话（GPT 模型）'])
+    expect(rows[2].usage?.consumers).toEqual(['画布（图片模型）', '画图技能'])
+    expect(rows[3].usage).toBeUndefined()
+    expect(rows[4].name).toBe('xingmang-chat-personal')
+    expect(rows[4].usage).toBeUndefined()
+    for (const row of rows.slice(5)) expect(row.usage).toEqual({ automatic: true, consumers: [] })
+    expect(f.chatKeyStore.read).toHaveBeenCalledExactlyOnceWith(7)
+    expect(f.managedCliKeys.read).toHaveBeenCalledExactlyOnceWith(7)
+    expect(f.managedCliKeys.readSkillKeys).toHaveBeenCalledExactlyOnceWith(7)
+    expect(f.client.listKeys).toHaveBeenCalledOnce()
+    expect(f.client.getBalance).toHaveBeenCalledOnce()
+    expect(f.client.listUsableGroups).not.toHaveBeenCalled()
+    expect(f.client.revealKey).not.toHaveBeenCalled()
+    expect(f.revealApiKey).not.toHaveBeenCalled()
+    expect(f.fetchAvailableModels).not.toHaveBeenCalled()
+    for (const value of [content, 'local-only', 'sk-exam']) expect(JSON.stringify(result)).not.toContain(value)
+  })
+
+  it('ignores obsolete chat records and distinguishes switched or unverified tool configurations', async () => {
+    const f = createFixture({
+      keys: [
+        accountKey({ name: 'xingmang-desktop-claude', group: 'Claude-MAX' }),
+        accountKey({ id: 12, name: 'xingmang-desktop-gemini', group: 'Gemini' }),
+        accountKey({ id: 13, name: 'xingmang-desktop-codex', group: 'GPT' }),
+        accountKey({ id: 14, name: 'xingmang-desktop-grok', group: 'Grok' }),
+        accountKey({ id: 15, name: 'demo-Claude-MAX-对话', group: 'Claude-MAX' }),
+        accountKey({ id: 16, name: 'demo-GPT-对话', group: 'GPT', remainQuota: 0, unlimitedQuota: false }),
+      ],
+      cached: ['claude', 'gemini', 'codex', 'grok'].map((provider, index) => ({ provider, id: index + 11, key: content })),
+    })
+    f.chatKeyStore.read.mockResolvedValue([
+      { userId: 7, keyId: 11, key: content, keyName: 'xingmang-desktop-claude', group: 'Claude-MAX' },
+      { userId: 7, keyId: 15, key: content, keyName: 'demo-Claude-MAX-对话', group: 'Claude-MAX' },
+    ])
+    f.revealApiKey.mockReturnValue(content)
+    const first = await f.service.list()
+    if (!first.ok) throw new Error('expected list')
+    expect(first.data.entries.map((row) => row.usage?.consumers)).toEqual([
+      ['Claude Code'], ['Antigravity'], ['Codex'], [], ['首页对话（Claude 模型）'], [],
+    ])
+    expect(first.data.entries[5].status).toBe('exhausted')
+    f.readStoredConfig.mockReturnValue({ officialProviders: ['claude'], antigravityOfficial: true })
+    f.getConfig.mockImplementation(() => { throw new Error('unavailable') })
+    const second = await f.service.list()
+    expect(second.ok && second.data.entries.slice(0, 4).every(({ usage }) => usage?.consumers.length === 0)).toBe(true)
+    expect(f.inspectForWorkbench).toHaveBeenCalledOnce()
+  })
+
+  it('keeps partial lists honest when a page is empty, overlapping, or a local cache is unavailable', async () => {
+    const listKeys = vi.fn().mockResolvedValueOnce({ keys: [accountKey()], total: 2 }).mockResolvedValueOnce({ keys: [], total: 2 })
+    const f = createFixture({ backend: { listKeys } })
+    f.chatKeyStore.read.mockRejectedValue(new Error(content))
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { incomplete: true, entries: [{ entryId: '11' }] } })
+    listKeys.mockResolvedValueOnce({ keys: [accountKey(), accountKey()], total: 2 })
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { incomplete: true } })
+    expect(f.client.revealKey).not.toHaveBeenCalled()
+  })
+
+  it('drops a stale list while reading the local cache and classifies active but expired rows as stopped', async () => {
+    const f = createFixture({ keys: [accountKey({ expiredAt: '1970-01-01T00:00:01.000Z' })] })
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { entries: [{ status: 'expired' }] } })
+    f.chatKeyStore.read.mockImplementation(async () => { f.switchAway(); return [] })
+    await expect(f.service.list()).resolves.toMatchObject({ ok: false })
+  })
+
+  it('requires a live list revision to disable and never removes, issues or enables a key', async () => {
+    const disableKey = vi.fn(async () => undefined)
+    const f = createFixture({ backend: { disableKey } })
+    const target = { entryId: '11', sessionRevision: 3 }
+    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { canDisable: true } })
+    await expect(f.service.disable({ ...target, sessionRevision: 2 })).resolves.toMatchObject({ ok: false })
+    expect(disableKey).not.toHaveBeenCalled()
+    await expect(f.service.disable(target)).resolves.toEqual({ ok: true, data: { disabled: true } })
+    expect(disableKey).toHaveBeenCalledExactlyOnceWith(11, expect.any(Function))
+    expect(f.events).toHaveBeenCalledOnce()
+    expect(f.client.revokeKey).not.toHaveBeenCalled()
+    expect(f.client.enableKey).not.toHaveBeenCalled()
+    expect(f.client.createKey).not.toHaveBeenCalled()
+    expect(f.managedCliKeys.remove).not.toHaveBeenCalled()
+    await expect(createFixture().service.disable(target)).resolves.toMatchObject({ ok: false })
+    const parse = accessDomain.methods.disable.input
+    expect(parse(target)).toEqual(target)
+    for (const bad of [{ entryId: '11' }, { ...target, status: 1 }, { ...target, sessionRevision: -1 }, { ...target, entryId: '1a' }]) {
+      expect(() => parse(bad)).toThrow()
+    }
+  })
+
+  it('persists just the three group flags without reloading the key list', async () => {
+    const f = createFixture()
+    const flags = { local: false, other: true, stopped: true }
+    const parse = accessDomain.methods.saveGroups.input
+    expect(parse(flags)).toEqual(flags)
+    for (const bad of [{ ...flags, other: 1 }, { ...flags, keys: [] }, { ...flags, stopped: null }, {}, null]) {
+      expect(() => parse(bad)).toThrow()
+    }
+    await expect(f.service.saveGroups(flags)).resolves.toMatchObject({ ok: true })
+    expect(f.updateStoredConfig).toHaveBeenCalledExactlyOnceWith({ version: 2, accessKeyGroups: flags })
+    expect(f.client.listKeys).not.toHaveBeenCalled()
+    expect(f.events).not.toHaveBeenCalled()
+  })
+
+  it('rejects a second disable while pending and drops late results after a login change', async () => {
+    let finish!: () => void
+    const disableKey = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const f = createFixture({ backend: { disableKey } })
+    const target = { entryId: '11', sessionRevision: 3 }
+    const pending = f.service.disable(target)
+    await expect(f.service.disable(target)).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
+    f.switchAway()
+    finish()
+    await expect(pending).resolves.toMatchObject({ ok: false })
+    expect(f.events).not.toHaveBeenCalled()
+    expect(disableKey).toHaveBeenCalledOnce()
   })
 
   it('lists remaining dollars separately from spending, unlimited and unknown amounts', async () => {
@@ -174,12 +331,13 @@ describe('access domain', () => {
     const result = await f.service.list()
     expect(result).toEqual({ ok: true, data: {
       entries: [
-        { entryId: '11', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'enabled', expiresAt: null },
-        { entryId: '12', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'expired', expiresAt: '2026-12-20T00:00:00.000Z' },
+        { entryId: '11', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'enabled', createdAt: '2026-12-01T00:00:00.000Z', expiresAt: null },
+        { entryId: '12', name: '编辑器', tail: '7f2a', usedAmount: 3.2, remainingAmount: null, unlimited: true, status: 'expired', createdAt: '2026-12-01T00:00:00.000Z', expiresAt: '2026-12-20T00:00:00.000Z' },
       ],
       incomplete: false,
       sessionRevision: 3,
       canEnable: true,
+      canDisable: false,
       quotaRules: { unit: 500_000, historical: false },
     } })
     expect(JSON.stringify(result)).not.toContain('sk-')

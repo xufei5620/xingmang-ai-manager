@@ -3659,6 +3659,36 @@ describe('updateKey', () => {
   })
 })
 
+describe('disableKey', () => {
+  it('sends one status-only request after checking the current login and never repeats a lost write', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const current = vi.fn()
+    fetchImpl.mockClear()
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, message: '' }))
+    await client.disableKey!(42, current)
+    expect(current).toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    const [url, init] = fetchImpl.mock.calls[0]
+    expect(String(url)).toBe(`${testBaseUrl}/api/token/?status_only=true`)
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ id: 42, status: 2 })
+    fetchImpl.mockClear()
+    fetchImpl.mockRejectedValueOnce(new Error('offline'))
+    await expect(client.disableKey!(42, current)).rejects.toThrow()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('does not send a disable request with a stale login or invalid id', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockClear()
+    await expect(client.disableKey!(42, () => { throw new Error('stale') })).rejects.toThrow('stale')
+    for (const invalid of [0, 1.1, Number.MAX_SAFE_INTEGER + 1]) await expect(client.disableKey!(invalid, vi.fn())).rejects.toThrow()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+})
+
 describe('enableKey', () => {
   // GET /api/token/:id's record (controller/token.go GetToken), trimmed to the
   // fields enableKey reads plus the masked key it must never resend.

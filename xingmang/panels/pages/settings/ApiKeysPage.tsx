@@ -1,12 +1,16 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
+import { useDeliberateClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { AccessKeyDialog, KeyQuotaDialog, NewKeyDialog, type AccessKeyHandlers, type KeyModelScope, type KeyQuota, type NewKeyRequest } from './ApiKeyDialogs'
+import { SearchBox } from './records/RecordParts'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 import { FailureLine, IconTile } from './SettingsParts'
+import { SettingsSubdialog } from './SettingsSubdialog'
 import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
+import './records/records.css'
 
 export interface AccessKeySummary {
   id: string
@@ -18,11 +22,22 @@ export interface AccessKeySummary {
   usedAmount?: number | null
   remainingLabel?: string
   enabled: boolean
+  createdAt?: string | null
+  usage?: { readonly consumers: readonly string[]; readonly automatic: boolean }
   /** 不能用的原因，不给写“已停用”。 */
   stoppedLabel?: string
   /** 一直有效的不给。 */
   expiryLabel?: string
 }
+
+const groups = [
+  { id: 'local', name: '这台电脑在用的' },
+  { id: 'other', name: '其他' },
+  { id: 'stopped', name: '停用和过期的' },
+] as const
+type GroupId = typeof groups[number]['id']
+export type AccessKeyExpandedGroups = Record<GroupId, boolean>
+const previewCount = 5
 
 interface ApiKeysPageProps extends AccessKeyHandlers {
   /** 还在读是 null。 */
@@ -30,6 +45,8 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   loadFailure?: string
   /** 没列全时在最下面写一句。 */
   note?: string
+  expandedGroups?: AccessKeyExpandedGroups
+  onExpandedGroupsChange?(next: AccessKeyExpandedGroups): void
   modelScopes: ReadonlyArray<KeyModelScope> | null
   /** 点了新建才去读可选的模型。 */
   onOpenNew?(): void
@@ -53,18 +70,168 @@ function describeKey({ tail, usedLabel, remainingLabel, expiryLabel }: AccessKey
   return [tail && `尾号 ${tail}`, usedLabel && `已使用 ${usedLabel}`, remainingLabel, expiryLabel].filter(Boolean).join('，')
 }
 
+function createdTime({ createdAt }: AccessKeySummary): number {
+  const time = createdAt ? Date.parse(createdAt) : NaN
+  return Number.isFinite(time) ? time : Number.MIN_SAFE_INTEGER
+}
+
+export function groupAccessKeys(keys: readonly AccessKeySummary[], search: string): Record<GroupId, AccessKeySummary[]> {
+  const query = search.trim().toLowerCase()
+  const result: Record<GroupId, AccessKeySummary[]> = { local: [], other: [], stopped: [] }
+  for (const key of keys) {
+    if (query && !key.name.toLowerCase().includes(query) && !key.tail.toLowerCase().includes(query)) continue
+    if (!key.enabled) result.stopped.push(key)
+    else if (key.usage?.consumers.length) result.local.push(key)
+    else result.other.push(key)
+  }
+  // 同一时刻或读不到时间的保持服务端顺序，不能拿名字或尾号猜新旧。
+  result.other.sort((a, b) => createdTime(b) - createdTime(a))
+  return result
+}
+
+function describeUsage({ enabled, usage }: AccessKeySummary): string | undefined {
+  if (usage?.consumers.length) return `用于 ${usage.consumers.join('、')}`
+  if (enabled && usage?.automatic) return '星芒自动创建，可能是另一台电脑在用'
+}
+
+interface GroupedKeysProps extends Pick<ApiKeysPageProps, 'expandedGroups' | 'onExpandedGroupsChange' | 'note'> {
+  keys: readonly AccessKeySummary[]
+  renderKey(key: AccessKeySummary): ReactNode
+}
+
+function GroupedKeys({ keys, renderKey, note, expandedGroups, onExpandedGroupsChange }: GroupedKeysProps) {
+  const [expanded, setExpanded] = useState({ local: true, other: true, stopped: false })
+  const [showAll, setShowAll] = useState(false)
+  const [search, setSearch] = useState('')
+  const [beforeComposition, setBeforeComposition] = useState<string>()
+  const [searchExpanded, setSearchExpanded] = useState<Partial<AccessKeyExpandedGroups>>({})
+  const canSearch = keys.length > 10
+  const query = canSearch ? (beforeComposition ?? search).trim() : ''
+  const matching = groupAccessKeys(keys, query)
+
+  function changeSearch(value: string) {
+    setSearch(value)
+    setSearchExpanded({})
+  }
+
+  function toggle(id: GroupId, open: boolean) {
+    // 搜索时临时展开所有命中项，清空后还原搜索前的分组和预览。
+    if (query) {
+      setSearchExpanded({ ...searchExpanded, [id]: open })
+      return
+    }
+    const next = { ...(expandedGroups ?? expanded), [id]: open }
+    setExpanded(next)
+    onExpandedGroupsChange?.(next)
+  }
+
+  return (
+    <>
+      {canSearch && (
+        <div
+          onCompositionStart={() => setBeforeComposition(search)}
+          onCompositionEnd={() => setBeforeComposition(undefined)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || event.nativeEvent.isComposing || !search) return
+            event.stopPropagation()
+            changeSearch('')
+          }}
+        >
+          <SearchBox placeholder="搜索名称或尾号" value={search} onChange={changeSearch} />
+        </div>
+      )}
+      {groups.map(({ id, name }) => {
+        const rows = matching[id]
+        if (!rows.length) return null
+        const open = query ? searchExpanded[id] ?? true : (expandedGroups ?? expanded)[id]
+        const limited = id === 'other' && !query && rows.length > previewCount
+        const visible = limited && !showAll ? rows.slice(0, previewCount) : rows
+        return (
+          <section className="settings-key-group" key={id}>
+            <SettingsHeading>
+              <button type="button" aria-expanded={open} onClick={() => toggle(id, !open)}>
+                <Icon name={open ? 'chevron-down' : 'chevron-right'} size={16} />
+                {name}
+                <span>{query ? '匹配 ' : note && '已读取 '}{rows.length} 把</span>
+              </button>
+            </SettingsHeading>
+            {open && (
+              <SettingsCard>
+                {visible.map(renderKey)}
+                {limited && (
+                  <button type="button" className="settings-key-more" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+                    {showAll ? `只显示前 ${previewCount} 把` : '显示全部'}
+                    <Icon name={showAll ? 'chevron-up' : 'chevron-down'} size={16} />
+                  </button>
+                )}
+              </SettingsCard>
+            )}
+          </section>
+        )
+      })}
+      {query && groups.every(({ id }) => !matching[id].length) && (
+        <p className="settings-empty-list" role="status">{note ? '已读取的密钥中没有匹配项' : '没有匹配的密钥'}</p>
+      )}
+    </>
+  )
+}
+
+interface DisableKeyDialogProps {
+  entry: AccessKeySummary
+  onDisable(id: string): Promise<SettingsActionResult>
+  onClose(): void
+}
+
+export function DisableKeyDialog({ entry, onDisable, onClose }: DisableKeyDialogProps) {
+  const accept = useDeliberateClick()
+  const { pending, run } = useSettingsAction()
+  const [failure, setFailure] = useState<string>()
+  const consumers = entry.usage?.consumers.join('、')
+
+  async function confirm() {
+    setFailure(undefined)
+    const result = await run(() => onDisable(entry.id))
+    if (result?.ok) onClose()
+    else if (result) setFailure(result.message)
+  }
+
+  return (
+    <SettingsSubdialog
+      label="停用密钥"
+      width={440}
+      top={240}
+      className="small settings-key-disable"
+      onClose={pending ? undefined : onClose}
+      footer={<>
+        <Button data-autofocus disabled={pending} onClick={onClose}>取消</Button>
+        <Button variant="danger" disabled={pending} onClick={(event) => accept(event, () => void confirm())}>{pending ? '正在停用' : '确认停用'}</Button>
+      </>}
+    >
+      <h2>停用密钥？</h2>
+      <p>{entry.name}{entry.tail && `（尾号 ${entry.tail}）`}</p>
+      <p>{consumers
+        ? `停用后，${consumers} 和其他使用这把密钥的软件都将无法通过它连接。`
+        : '停用后，所有使用这把密钥的软件都将无法通过它连接，包括其他电脑上的软件。'}</p>
+      <FailureLine message={failure} />
+    </SettingsSubdialog>
+  )
+}
+
 export function ApiKeysPage(props: ApiKeysPageProps) {
+  // 不同账号里可能有相同编号的密钥，换人时连同确认框和还没回来的操作一起作废。
+  return <SessionKeysPage key={props.quota?.sessionRevision} {...props} />
+}
+
+function SessionKeysPage(props: ApiKeysPageProps) {
   const { keys, ownDeepSeekKey, onEnable, onDisable, quota } = props
-  const [dialog, setDialog] = useState<{ kind: 'new' } | { kind: 'access'; key: AccessKeySummary } | { kind: 'quota'; id: string; sessionRevision: number }>()
-  const [menu, setMenu] = useState<{ id: string; sessionRevision?: number }>()
-  const menuId = menu?.sessionRevision === quota?.sessionRevision ? menu?.id : undefined
-  const editing = dialog?.kind === 'quota' && dialog.sessionRevision === quota?.sessionRevision ? keys?.find(({ id }) => id === dialog.id) : undefined
+  const [dialog, setDialog] = useState<{ kind: 'new' } | { kind: 'access'; key: AccessKeySummary } | { kind: 'quota' | 'disable'; id: string }>()
+  const [menuId, setMenu] = useState<string>()
+  const editing = dialog && 'id' in dialog ? keys?.find(({ id }) => id === dialog.id) : undefined
   const [deletingId, setDeletingId] = useState<string>()
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
   const menuAnchor = useRef<HTMLButtonElement | null>(null)
   const menuKey = keys?.find(({ id }) => id === menuId)
-  const changeEnabled = menuKey?.enabled ? onDisable : onEnable
 
   function openNew() {
     props.onOpenNew?.()
@@ -83,46 +250,54 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
     if (props.loadFailure) return <div className="settings-card settings-keys-empty"><b>加载失败</b><span role="alert">{props.loadFailure}</span><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button></div>
     if (!keys) return <div className="settings-card settings-keys-empty" role="status"><span>正在读取</span></div>
     if (keys.length === 0) return <div className="settings-card settings-keys-empty"><img src={emptyBird} height={96} alt="" /><b>暂无 API Key</b><span>用于在其他软件中使用当前账号</span></div>
+    return <GroupedKeys keys={keys} renderKey={renderKey} note={props.note} expandedGroups={props.expandedGroups} onExpandedGroupsChange={props.onExpandedGroupsChange} />
+  }
+
+  function renderKey(key: AccessKeySummary) {
+    const usage = describeUsage(key)
     return (
-      <SettingsCard>
-        {keys.map((key) => (
-          <div key={key.id} className="settings-row settings-key">
-            <IconTile icon="key-round" dimmed={!key.enabled} />
-            <div className="settings-row-text">
-              <span>{key.name}{!key.enabled && <em className="settings-tag">{key.stoppedLabel ?? '已停用'}</em>}</span>
-              <small>{describeKey(key)}</small>
-            </div>
-            {key.id === deletingId
-              ? <><span className="settings-value small">使用中的软件将无法连接</span><Button variant="quiet" autoFocus disabled={pending} onClick={() => setDeletingId(undefined)}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void submit(() => props.onDelete(key.id))}>删除</Button></>
-              : (
-                <>
-                  {key.enabled
-                    ? <Button aria-label={`${key.name} 的接入信息`} onClick={() => setDialog({ kind: 'access', key })}>接入信息</Button>
-                    : onEnable && <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => onEnable(key.id))}>启用</Button>}
-                  <IconButton
-                    icon="ellipsis"
-                    label={`更多 ${key.name}`}
-                    title="更多"
-                    aria-haspopup="menu"
-                    aria-expanded={menuId === key.id}
-                    onClick={(event) => {
-                      menuAnchor.current = event.currentTarget
-                      setMenu({ id: key.id, sessionRevision: quota?.sessionRevision })
-                    }}
-                  />
-                </>
-              )}
-          </div>
-        ))}
-      </SettingsCard>
+      <div key={key.id} className="settings-row settings-key">
+        <IconTile icon="key-round" dimmed={!key.enabled} />
+        <div className="settings-row-text">
+          <span>{key.name}{!key.enabled && <em className="settings-tag">{key.stoppedLabel ?? '已停用'}</em>}</span>
+          {usage && <small className="settings-key-usage">{usage}</small>}
+          <small>{describeKey(key)}</small>
+          {key.id === deletingId && <small className="settings-key-warning">使用中的软件将无法连接</small>}
+        </div>
+        {key.id === deletingId
+          ? (
+            <>
+              <Button variant="quiet" autoFocus disabled={pending} onClick={() => setDeletingId(undefined)}>取消</Button>
+              <Button variant="danger" disabled={pending} onClick={() => void submit(() => props.onDelete(key.id))}>删除</Button>
+            </>
+          )
+          : (
+            <>
+              {key.enabled
+                ? <Button aria-label={`${key.name} 的接入信息`} onClick={() => setDialog({ kind: 'access', key })}>接入信息</Button>
+                : onEnable && <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => onEnable(key.id))}>启用</Button>}
+              <IconButton
+                icon="ellipsis"
+                label={`更多 ${key.name}`}
+                title="更多"
+                disabled={pending}
+                aria-haspopup="menu"
+                aria-expanded={menuId === key.id}
+                onClick={(event) => {
+                  menuAnchor.current = event.currentTarget
+                  setMenu(key.id)
+                }}
+              />
+            </>
+          )}
+      </div>
     )
   }
 
   return (
     <SettingsPage section="api-keys" actions={<Button variant="primary" onClick={openNew}><Icon name="plus" size={16} />新建</Button>}>
-      <SettingsHeading>已创建</SettingsHeading>
       {renderKeys()}
-      {props.note && <p className="settings-faint">{props.note}</p>}
+      {props.note && <p className="settings-faint settings-keys-note">{props.note}</p>}
       <FailureLine message={failure} />
       {ownDeepSeekKey && (
         <>
@@ -143,11 +318,15 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
             }} />
             {quota && <MenuRow icon="wallet" label="改额度" onSelect={() => {
               setMenu(undefined)
-              setDialog({ kind: 'quota', id: menuKey.id, sessionRevision: quota.sessionRevision })
+              setDialog({ kind: 'quota', id: menuKey.id })
             }} />}
-            {changeEnabled && <MenuRow icon={menuKey.enabled ? 'circle-pause' : 'circle-play'} label={menuKey.enabled ? '停用' : '启用'} onSelect={() => {
+            {menuKey.enabled && onDisable && <MenuRow icon="circle-pause" label="停用" onSelect={() => {
               setMenu(undefined)
-              void submit(() => changeEnabled(menuKey.id))
+              setDialog({ kind: 'disable', id: menuKey.id })
+            }} />}
+            {!menuKey.enabled && onEnable && <MenuRow icon="circle-play" label="启用" onSelect={() => {
+              setMenu(undefined)
+              void submit(() => onEnable(menuKey.id))
             }} />}
             <div className="xm-menu-rule" />
             <div className="settings-menu-danger"><MenuRow icon="trash-2" label="删除" onSelect={() => {
@@ -158,13 +337,16 @@ export function ApiKeysPage(props: ApiKeysPageProps) {
         </Popover>
       )}
       {dialog?.kind === 'access' && <AccessKeyDialog accessKey={dialog.key} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
+      {dialog?.kind === 'disable' && editing?.enabled && onDisable && (
+        <DisableKeyDialog entry={editing} onDisable={onDisable} onClose={() => setDialog(undefined)} />
+      )}
       {dialog?.kind === 'quota' && editing && quota && (
         <KeyQuotaDialog
           name={editing.name}
           current={describeKey(editing)}
           rules={quota.rules}
           usedAmount={editing.usedAmount}
-          onSave={(value) => quota.save({ entryId: dialog.id, sessionRevision: dialog.sessionRevision, ...value })}
+          onSave={(value) => quota.save({ entryId: dialog.id, sessionRevision: quota.sessionRevision, ...value })}
           onClose={() => setDialog(undefined)}
         />
       )}

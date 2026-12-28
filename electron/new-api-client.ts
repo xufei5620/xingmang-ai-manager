@@ -4403,6 +4403,18 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   }
 
+  const disableKey = (id: number, assertCurrent: () => void): Promise<void> => (
+    withSession(async (current) => {
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('密钥 ID 格式错误')
+      assertCurrent()
+      // 与网页的停用相同，只写状态。回应丢失时让客户核对列表，不覆盖之后的手动启用。
+      const raw = await performRequestOnce(ctx, `${tokenCollectionPath}?status_only=true`,
+        { method: 'PUT', body: { id, status: 2 }, headers: authHeaders(current) }, '密钥停用')
+      assertCurrent()
+      if (!raw.ok || !isRecord(raw.payload) || raw.payload.success !== true) throw new Error('未能确认是否停用，请刷新列表后核对')
+    })
+  )
+
   // The server refuses an enable only while the key is still marked expired
   // (status 3) or used up (status 4) AND is still past its expiry / out of
   // quota. A key someone disabled (status 2) after its expiry or quota had
@@ -4839,6 +4851,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     updateKey,
     changeKeyQuota,
     enableKey,
+    disableKey,
     changePassword,
     listLoginSessions,
     revokeLoginSession,

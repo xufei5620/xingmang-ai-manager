@@ -311,6 +311,8 @@ export interface RelayBackendClient {
    * new-api only; the 历史账号 backend leaves it out, and the keys page hides 「启用」 there.
    */
   enableKey?(id: number): Promise<void>
+  /** 1.0 仅在客户确认后停用。只改状态，不触发删除或替换。 */
+  disableKey?(id: number, assertCurrent: () => void): Promise<void>
   /** ipc.ts: account:change-password. onOutcome: see NewApiPasswordChangeOutcome; a backend that cannot tell never reports. */
   changePassword(input: NewApiChangePasswordInput, onOutcome?: (outcome: NewApiPasswordChangeOutcome) => void): Promise<NewApiChangePasswordResult>
   /** ipc.ts: account:list-login-sessions */

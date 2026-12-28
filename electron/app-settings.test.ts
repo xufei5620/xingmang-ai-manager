@@ -40,6 +40,19 @@ afterEach(() => {
 })
 
 describe('application settings persistence', () => {
+  it('remembers only the API key group expansion flags across unrelated settings writes', async () => {
+    const filePath = temporarySettingsPath()
+    const accessKeyGroups = { local: false, other: true, stopped: true }
+    await updateAppSettings(filePath, { version: 2, accessKeyGroups })
+    await updateAppSettings(filePath, { version: 2, theme: 'dark' })
+    expect(readAppSettings(filePath).accessKeyGroups).toEqual(accessKeyGroups)
+    const bad = temporarySettingsPath()
+    fs.writeFileSync(bad, JSON.stringify({ ...settings(), accessKeyGroups: { ...accessKeyGroups, stopped: 'false' } }))
+    expect(readAppSettings(bad).accessKeyGroups).toBeUndefined()
+    const extra = { ...accessKeyGroups, id: 7 }
+    expect(mergeAppSettings(settings(), { version: 2, accessKeyGroups: extra }).accessKeyGroups).toEqual(accessKeyGroups)
+  })
+
   it('returns v2 defaults when neither primary nor backup exists', () => {
     const filePath = temporarySettingsPath()
     expect(readAppSettings(filePath, 'D:\\Workspace')).toEqual({

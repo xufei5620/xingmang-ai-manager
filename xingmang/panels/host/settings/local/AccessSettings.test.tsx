@@ -16,7 +16,7 @@ const key: UiAccessEntry = {
 function drawKey(changes: Partial<UiAccessEntry> = {}) {
   const summary = toAccessSummary({ ...key, ...changes })
   const unused = async () => ({ ok: false as const, message: '' })
-  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
+  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} expandedGroups={{ local: true, other: true, stopped: true }} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
 }
 
 describe('API Key remaining quota', () => {

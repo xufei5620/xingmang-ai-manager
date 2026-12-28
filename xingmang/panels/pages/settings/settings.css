@@ -273,8 +273,21 @@
 .settings-keys-empty b { margin-top: 6px; font-size: 16px; }
 .settings-keys-empty span { font-size: 14px; color: var(--ink-3); }
 .settings-keys-empty .xm-button { margin-top: 10px; }
+.settings-key-group .settings-heading { margin: 18px 0 8px; }
+.settings-key-group:first-child .settings-heading { margin-top: 0; }
+.settings-key-group h2 button { display: flex; align-items: center; gap: 6px; min-height: 30px; width: 100%; border-radius: 8px; font-weight: 600; }
+.settings-key-group h2 button:hover { background: var(--hover-soft); }
+.settings-key-group h2 span { color: var(--ink-3); font-size: 13px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.settings-key-more { display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%; min-height: 42px; border-top: 1px solid var(--line); border-radius: 0 0 18px 18px; font-size: 14px; color: var(--blue); }
+.settings-key-more:hover { background: var(--hover-soft); }
+.settings-keys-note { margin-top: 10px; }
 .settings-row.settings-key { min-height: 68px; }
-.settings-key .settings-tag { margin-left: 8px; }
+.settings-key .settings-row-text { overflow-wrap: anywhere; }
+.settings-key .settings-key-usage { color: var(--ink-2); }
+.settings-key .settings-key-warning { color: var(--danger); }
+.settings-key .settings-tag { margin-left: 8px; white-space: nowrap; }
+.settings-key-disable p { margin-top: 12px; overflow-wrap: anywhere; }
+.settings-key-disable p + p:not(.settings-failure) { color: var(--ink-2); }
 .settings-menu-danger .xm-menu-row, .settings-menu-danger .xm-menu-row svg { color: var(--danger); }
 .xm-dialog.settings-key-dialog { --side: 30px; --bottom: 26px; }
 /* 窗口矮时整块往上挪，最多挪到离顶 24px；窗口高 900 时一点不动。20.67 是弹窗那边的 186 / 9。 */
@@ -296,6 +309,7 @@
 .settings-key-scopes span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @container settings-page (max-width: 680px) {
+  .settings-row.settings-key { padding-inline: 14px; gap: 10px; }
   .settings-row.wraps { flex-wrap: wrap; row-gap: 8px; }
   .settings-row.wraps > .settings-row-text { flex-basis: 100%; }
   .settings-row.settings-defaults { grid-template-columns: minmax(0, 1fr) 150px 100px 132px; padding-left: 16px; }

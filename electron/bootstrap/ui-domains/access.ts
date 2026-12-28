@@ -1,9 +1,9 @@
 import { clipboard } from 'electron'
 import { accountKeyAmount, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
-import { accountKeyNameMaxBytes, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
+import { accountKeyNameMaxBytes, buildAccountKeyName, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
-import type { NewApiAccountKey } from '../../new-api-client'
+import { isChatKeyName, type NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError, type RelayBackendClient } from '../../relay-backend'
 import { createSensitiveClipboard } from '../../sensitive-clipboard'
 import type {
@@ -34,9 +34,11 @@ export function readMaskedTail(masked: string): string {
   return /[*•.…]([A-Za-z0-9_-]+)$/.exec(masked)?.[1].slice(-tailLength) ?? ''
 }
 
-/** 星芒自己签的那几把用的是固定的英文名，列表里换成说得清的；别的名字是客户起的，一个字不动。 */
+// 旧版签的是固定名或时间戳加 12 位随机串，不能把同前缀的自定义名称一起改掉。
+const legacyChatName = /^xingmang-chat(?:-[a-z0-9]+-[a-f0-9]{12})?$/
+
 function describeEntryName(name: string): string {
-  if (/^xingmang-chat(?:-|$)/.test(name)) return 'AI 对话（自动创建）'
+  if (legacyChatName.test(name)) return 'AI 对话（自动创建）'
   const provider = providerIds.find((id) => managedCliKeyProfiles[id].keyName === name)
   return provider ? `${toolNames[provider]}（自动创建）` : name
 }
@@ -79,7 +81,11 @@ export function describeModelScopes(groups: ReadonlyArray<{ name: string; descri
   })
 }
 
-export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | null): UiAccessEntry {
+export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | null, now = Date.now()): UiAccessEntry {
+  const expired = entry.expiredAt && Date.parse(entry.expiredAt) <= now
+  let status = statusByCode[entry.status] ?? 'disabled'
+  if (status === 'enabled' && expired) status = 'expired'
+  if (status === 'enabled' && !entry.unlimitedQuota && entry.remainQuota <= 0) status = 'exhausted'
   return {
     entryId: String(entry.id),
     name: describeEntryName(entry.name),
@@ -87,7 +93,8 @@ export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | nu
     usedAmount: quotaPerUnit === null ? null : accountKeyAmount(entry.usedQuota, quotaPerUnit),
     remainingAmount: entry.unlimitedQuota || quotaPerUnit === null ? null : accountKeyAmount(entry.remainQuota, quotaPerUnit),
     unlimited: entry.unlimitedQuota,
-    status: statusByCode[entry.status] ?? 'disabled',
+    status,
+    createdAt: entry.createdAt,
     expiresAt: entry.expiredAt,
   }
 }
@@ -98,6 +105,15 @@ const toolNames: Readonly<Record<ProviderId, string>> = {
   codex: 'Codex',
   gemini: 'Antigravity',
   grok: 'Grok',
+}
+
+/** 不把缓存中的任意字符串带到界面，尤其是分组和密钥原文。 */
+function chatConsumer(group: string): string {
+  if (/video|视频/i.test(group)) return '画布（视频模型）'
+  if (/image|图片|绘图|生图/i.test(group)) return '画布（图片模型）'
+  if (/deepseek/i.test(group)) return '首页对话（DeepSeek 模型）'
+  const label = describeKnownScope(group)
+  return label ? `首页对话（${label}）` : 'AI 对话与画布'
 }
 
 export interface AccessRuntimeParts {
@@ -114,6 +130,7 @@ export function createAccessRuntime(
   if (!client) return null
   const listeners = new Set<(event: UiAccessChangedEvent) => void>()
   const pendingQuotaChanges = new Set<string>()
+  const pendingDisables = new Set<string>()
   const sensitiveClipboard = hostOptions.sensitiveClipboard ?? createSensitiveClipboard({ clipboard })
   const keyReplacements = hostOptions.keyReplacements ?? createMemoryManagedKeyReplacementStore()
 
@@ -154,9 +171,80 @@ export function createAccessRuntime(
       const batch = await backend.listKeys({ page, pageSize })
       seen += batch.keys.length
       for (const entry of batch.keys) entries.set(entry.id, entry)
-      if (!batch.keys.length || seen >= batch.total) return { entries: [...entries.values()], incomplete: false }
+      if (!batch.keys.length || seen >= batch.total) return { entries: [...entries.values()], incomplete: entries.size < batch.total || entries.size < seen }
     }
     return { entries: [...entries.values()], incomplete: true }
+  }
+
+  async function localKeyUsage(account: Account, entries: NewApiAccountKey[]) {
+    const { userId } = account
+    const stored = systemService.readStoredConfig()
+    const { managedCliKeys, chatKeyStore, previewOnboarding } = hostOptions
+    // A missing local cache must not trigger a reveal or a new credential.
+    // Match only records from the active realm and recheck the lease after I/O.
+    const [tools, chat, skills] = await Promise.all([
+      managedCliKeys?.read(userId).catch(() => []),
+      chatKeyStore?.read?.(userId).catch(() => []),
+      managedCliKeys?.readSkillKeys?.(userId).catch(() => undefined),
+    ])
+    account.assertCurrent()
+    const consumers = new Map<number, Set<string>>()
+    const automatic = new Set<number>()
+    function mark(id: number, consumer: string) {
+      const uses = consumers.get(id) ?? new Set<string>()
+      uses.add(consumer)
+      consumers.set(id, uses)
+    }
+    const byId = new Map(entries.map((entry) => [entry.id, entry]))
+    // 配置摘要已经按当前账号、站点和本机配置逐一核过。不要再取一遍工具里的明文。
+    let configured: ReturnType<typeof systemService.getConfig>['providers'] | undefined
+    if (!previewOnboarding && tools?.some(({ provider }) => provider !== 'gemini')) {
+      try {
+        configured = systemService.getConfig(false, tools).providers
+      } catch {
+        // 配置读不出时仍列出账号里的密钥。
+      }
+    }
+    for (const entry of tools ?? []) {
+      if (!byId.has(entry.id)) continue
+      automatic.add(entry.id)
+      if (previewOnboarding || !entry.key) continue
+      if (entry.provider === 'gemini') {
+        // inspect() 还会迁移旧设置。这里仅使用工作台的只读检查。
+        if (stored.antigravityOfficial) continue
+        const current = await systemService.antigravity?.inspectForWorkbench().catch(() => undefined)
+        if (current?.cli.configuration === 'xingmang' || current?.desktop.configuration === 'xingmang') mark(entry.id, toolNames.gemini)
+      } else if (!stored.officialProviders?.includes(entry.provider) && configured?.[entry.provider]?.configurationAccountMatched) {
+        mark(entry.id, toolNames[entry.provider])
+      }
+    }
+    account.assertCurrent()
+    const username = client?.getSessionState().account?.username ?? ''
+    const seenGroups = new Set<string>()
+    for (const record of chat ?? []) {
+      // 和 chat-credential-coordinator 的首次匹配一致，排除早年借用过的命令行密钥。
+      if (record.userId !== userId || seenGroups.has(record.group) || !isChatKeyName(record.keyName, username, record.group)) continue
+      seenGroups.add(record.group)
+      const entry = byId.get(record.keyId)
+      if (!entry || record.group !== entry.group) continue
+      automatic.add(entry.id)
+      mark(entry.id, chatConsumer(entry.group))
+    }
+    for (const skill of [skills?.codex, skills?.image]) {
+      if (skill && byId.has(skill.id)) {
+        automatic.add(skill.id)
+        mark(skill.id, '画图技能')
+      }
+    }
+    // 名字只作自动创建的提示，不作为本机正在使用的依据。
+    const owner = client?.getActiveSiteId?.() === 'solov-api' ? '' : username
+    function usage({ id, name, group }: NewApiAccountKey): UiAccessEntry['usage'] {
+      if (!automatic.has(id) && describeEntryName(name) === name && name !== 'xingmang-ai'
+        && name !== buildAccountKeyName(owner, group)
+        && !(name.endsWith('-对话') && name === buildAccountKeyName(owner, group, '对话'))) return undefined
+      return { automatic: true, consumers: [...(consumers.get(id) ?? [])] }
+    }
+    return { usage, expandedGroups: stored.accessKeyGroups }
   }
 
   async function readContent(account: Account, id: number): Promise<string> {
@@ -199,11 +287,16 @@ export function createAccessRuntime(
         account.assertCurrent()
         const historical = client.getActiveSiteId?.() === 'solov-api'
         const unit = historical ? 1 : quotaPerUnit
+        const { usage, expandedGroups } = await localKeyUsage(account, entries)
+        account.assertCurrent()
+        const now = parts.now()
         return {
           sessionRevision: account.sessionRevision,
-          entries: entries.map((entry) => toAccessEntry(entry, unit)),
+          entries: entries.map((entry) => ({ ...toAccessEntry(entry, unit, now), usage: usage(entry) })),
           incomplete,
           canEnable: client.enableKey !== undefined,
+          canDisable: client.disableKey !== undefined,
+          expandedGroups,
           quotaRules: { unit, historical },
         }
       }),
@@ -288,6 +381,27 @@ export function createAccessRuntime(
         await client.enableKey(Number(entryId))
         account.announce()
         return { enabled: true as const }
+      }),
+      disable: ({ entryId, sessionRevision }) => settle('disable', new AccessError('UNCONFIRMED', '未能确认是否停用，请刷新列表后核对'), async () => {
+        const account = requireAccount()
+        if (sessionRevision !== account.sessionRevision) throw new AccessError('REFUSED', '账号已切换，请重新选择 API Key')
+        if (!client.disableKey) throw new AccessError('UNAVAILABLE', '当前账号暂不支持在此停用')
+        const pending = `${sessionRevision}:${entryId}`
+        if (pendingDisables.has(pending)) throw new AccessError('REFUSED', '正在停用，请稍候')
+        pendingDisables.add(pending)
+        try {
+          await client.disableKey(Number(entryId), account.assertCurrent)
+          account.assertCurrent()
+          return { disabled: true as const }
+        } finally {
+          pendingDisables.delete(pending)
+          account.announce()
+        }
+      }),
+      saveGroups: (accessKeyGroups) => settle('save-groups', new AccessError('UNAVAILABLE', '未能记住分组的展开状态', true), async () => {
+        requireAccount()
+        await systemService.updateStoredConfig({ version: 2, accessKeyGroups })
+        return { saved: true as const }
       }),
       remove: ({ entryId }) => settle('remove', new AccessError('UNCONFIRMED', '未能确认是否删除成功，请查看列表后再决定是否重试'), async () => {
         const account = requireAccount()

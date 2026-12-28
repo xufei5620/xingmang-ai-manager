@@ -15,6 +15,15 @@ export interface UiAccessEntry {
   readonly status: 'enabled' | 'disabled' | 'expired' | 'exhausted'
   /** 一直有效是 null。 */
   readonly expiresAt: string | null
+  readonly createdAt?: string
+  /** 仅返回本机已核实的用途和自动创建标记。没有本机记录不代表别处没在用。 */
+  readonly usage?: { readonly consumers: readonly string[]; readonly automatic: boolean }
+}
+
+export interface UiAccessGroups {
+  readonly local: boolean
+  readonly other: boolean
+  readonly stopped: boolean
 }
 
 /** 新建时能选的模型范围，由账号决定。 */
@@ -31,6 +40,8 @@ export interface UiAccessList {
   readonly incomplete: boolean
   /** 停用、到期的能不能在这里重新启用。 */
   readonly canEnable: boolean
+  readonly canDisable?: boolean
+  readonly expandedGroups?: UiAccessGroups
   /** 仅作输入提示，保存时主进程会按当前账号重新核对。 */
   readonly quotaRules?: { readonly unit: number | null; readonly historical: boolean }
 }
@@ -73,6 +84,8 @@ export interface AccessDomainService {
   create(input: UiCreateAccessInput): Promise<UiResult<{ readonly entry: UiAccessEntry | null }, UiAccessErrorCode>>
   changeQuota(input: UiChangeQuotaInput): Promise<UiResult<{ readonly outcome: 'saved' | 'enabled' | 'needs-enable' }, UiAccessErrorCode>>
   enable(input: { readonly entryId: string }): Promise<UiResult<{ readonly enabled: true }, UiAccessErrorCode>>
+  disable(input: { readonly entryId: string; readonly sessionRevision: number }): Promise<UiResult<{ readonly disabled: true }, UiAccessErrorCode>>
+  saveGroups(input: UiAccessGroups): Promise<UiResult<{ readonly saved: true }, UiAccessErrorCode>>
   /** 正被本机工具使用的不删，回 REFUSED 并说出是哪个工具。 */
   remove(input: { readonly entryId: string }): Promise<UiResult<{ readonly removed: true }, UiAccessErrorCode>>
   /** 主进程直接写剪贴板，60 秒后自动清掉，内容不经过界面。 */
