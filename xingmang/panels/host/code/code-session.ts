@@ -46,17 +46,22 @@ const mostSlots = 4
 
 export type CodeSession = ReturnType<typeof createCodeSession>
 
+/** 切到别的项目或任务清单时接口不变，等着打开、继续和填入任务的操作却不能跟过去。 */
+function createPendingWork() {
+  return {
+    opening: new Map<string, Promise<boolean>>(),
+    resuming: new Set<string>(),
+    drafts: new Map<string, string>(),
+  }
+}
+
 /** 智能编程这一页的状态。对话里的事都交给对话那一份，这里只管项目、窗口、改动和任务。 */
 export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOptions) {
   const store = createObservable<CodeSessionState>(emptyCodeState)
   const pendingSaves = new Map<string, () => void>()
-  const opening = new Map<string, Promise<boolean>>()
-  const resuming = new Set<string>()
-  /** 指派时要写进输入框的那句话，对话打开了才写得进去。 */
-  const drafts = new Map<string, string>()
   /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
   const changeReads = new Map<string, symbol>()
-  let api: CodingApi | null = null
+  let connection: { api: CodingApi; pending: ReturnType<typeof createPendingWork> } | null = null
   const folders = createOpenActions()
   let reads = 0
   let choosing = false
@@ -68,7 +73,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
   async function ask<T>(run: (coding: CodingApi) => Promise<UiResult<T, string>>, fallback: CodingApi | null = null): Promise<UiResult<T, string>> {
     const unfinished = { ok: false, error: { code: 'NO_ANSWER', customerMessage: unfinishedMessage, retryable: true } } as const
-    const coding = api ?? fallback
+    const coding = connection?.api ?? fallback
     if (!coding) return unfinished
     try {
       return await run(coding)
@@ -127,11 +132,15 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
   /** 读内容之前先请主程序把这段对话接回来。几处同时要，只接一次。 */
   function prepare(projectId: string, conversationId: string): Promise<boolean> {
+    const started = connection?.pending
+    if (!started) return Promise.resolve(false)
     if (store.getState().opened[conversationId]?.status === 'ready') return Promise.resolve(true)
+    const { opening, drafts } = started
     const known = opening.get(conversationId)
     if (known) return known
     noteOpened(conversationId, { status: 'opening' })
     const run = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
+      if (started !== connection?.pending) return false
       noteOpened(conversationId, result.ok ? { status: 'ready', resumed: result.data.resumed } : { status: 'failed', text: result.error.customerMessage })
       if (!result.ok) {
         // 对话已经删掉的，这一格跟着没了，得说一声。
@@ -172,11 +181,17 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     reload,
     loadChanges,
 
+    leaveView() {
+      if (connection) connection.pending = createPendingWork()
+    },
+
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
       folders.reset()
-      api = next
+      const started = { api: next, pending: createPendingWork() }
+      connection = started
       const unsubscribe = next.subscribe(({ snapshot }) => {
+        if (started !== connection) return
         // 比正在读的那一份新。
         reads += 1
         update({ status: 'ready', snapshot })
@@ -184,12 +199,11 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       void reload()
       return () => {
         unsubscribe()
+        if (started !== connection) return
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
-        if (api === next) {
-          api = null
-          folders.reset()
-        }
+        connection = null
+        folders.reset()
       }
     },
 
@@ -207,7 +221,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
     /** 移除成了就给一个撤销用的函数。客户离开这一页以后再点撤销也要管用，所以记着当时的接口。 */
     async removeProject(projectId: string): Promise<(() => Promise<void>) | undefined> {
-      const coding = api
+      const coding = connection?.api
       // 刚挪过的窗口先存下来，撤销以后还是那个摆法。
       if (pendingSaves.has(projectId)) await save(projectId)
       if (!take(await ask((current) => current.removeProject({ projectId })))) return undefined
@@ -226,12 +240,16 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
     /** 让断在半路的接着做：做过事的说「继续」，没做过事的把原话再发一次。点一次只发一句，正在接的时候再点不算。 */
     async resume(projectId: string, conversationId: string): Promise<void> {
-      if (resuming.has(conversationId)) return
+      const started = connection?.pending
+      if (!started || started.resuming.has(conversationId)) return
+      const { resuming } = started
       resuming.add(conversationId)
       try {
         show(projectId, conversationId)
-        if (!await prepare(projectId, conversationId)) return
+        if (!await prepare(projectId, conversationId) || started !== connection?.pending) return
         await chat.reload(conversationId)
+        // 对话服务切页以后还在。只拦住尚未发出的这一次，不停止已经在回答的对话。
+        if (started !== connection?.pending) return
         const view = chat.getState().conversations[conversationId]
         if (view?.status !== 'ready') return notify(unfinishedMessage)
         const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
@@ -272,14 +290,18 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
     /** 开一段新对话，把任务写进输入框。发不发由客户定。 */
     async assignTask(taskId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
+      const started = connection?.pending
+      if (!started) return undefined
       const title = store.getState().snapshot.tasks.find((task) => task.taskId === taskId)?.title
-      const assigned = take(await ask((coding) => coding.assignTask({ taskId, providerId })))
+      const result = await ask((coding) => coding.assignTask({ taskId, providerId }))
+      if (started !== connection?.pending) return undefined
+      const assigned = take(result)
       if (!assigned) return undefined
       const { projectId, conversationId } = assigned
-      if (title !== undefined) drafts.set(conversationId, title)
+      if (title !== undefined) started.drafts.set(conversationId, title)
       show(projectId, conversationId)
       await prepare(projectId, conversationId)
-      return projectId
+      return started === connection?.pending ? projectId : undefined
     },
   }
 }

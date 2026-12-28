@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
+import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
 import { createFakeConversation, createFakeMessage, settle } from '../fake-bridge'
 import { createCodeSession, type CodingApi } from './code-session'
 
@@ -19,6 +20,12 @@ function ok<T>(data: T) {
 
 function refused(code: string, customerMessage: string) {
   return { ok: false, error: { code, customerMessage, retryable: false } } as never
+}
+
+function holdReply() {
+  let release!: () => void
+  const waiting = new Promise<void>((resolve) => { release = resolve })
+  return { waiting, release }
 }
 
 function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('shop', [conversation('a'), conversation('b')])], tasks: [] }, change: Partial<CodingApi> = {}) {
@@ -41,10 +48,10 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     subscribe: vi.fn((listener: typeof emit) => { emit = listener; return unsubscribe }),
     ...change,
   } satisfies CodingApi
-  const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation> }> = {}
+  const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation>; outgoing?: OutgoingMessage }> = {}
   const chat = {
     open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
-    reload: vi.fn(async () => undefined),
+    reload: vi.fn(async (): Promise<void> => undefined),
     say: vi.fn(),
     retry: vi.fn(),
     resend: vi.fn(),
@@ -175,6 +182,109 @@ describe('coding page session', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith('原来的内容无法显示，请重新输入')
     expect(chat.say).not.toHaveBeenCalled()
     expect(chat.retry).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not open or resume a conversation after leaving while it is being restored', async () => {
+    const { session, api, chat, notify } = createFixture()
+    const leave = session.connect(api)
+    await settle()
+    const old = session.resume('shop', 'a')
+    expect(api.openConversation).toHaveBeenCalledOnce()
+    leave()
+    await old
+    expect(chat.open).not.toHaveBeenCalled()
+    expect(chat.reload).not.toHaveBeenCalled()
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it.each(['say', 'retry', 'resend'] as const)('drops a pending %s on leaving during reload and waits for another click', async (action) => {
+    const { session, api, chat, conversations, notify } = createFixture()
+    const leave = session.connect(api)
+    await session.prepare('shop', 'a')
+    if (action === 'retry') {
+      conversations.a.detail = createFakeConversation('a', {
+        messages: [createFakeMessage('m1', 't1', 'user', '改首页颜色')],
+        lastStopReason: 'network-disconnected', lastStopHasProgress: false,
+      })
+    }
+    if (action === 'resend') conversations.a.outgoing = { text: '改首页颜色', attachments: [], status: { kind: 'unsent' } }
+    const reply = holdReply()
+    chat.reload.mockReturnValueOnce(reply.waiting)
+    const old = session.resume('shop', 'a')
+    await settle()
+    expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')
+    leave()
+    const leaveAgain = session.connect(api)
+    reply.release()
+    await old
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+    await session.resume('shop', 'a')
+    leaveAgain()
+    expect(chat[action]).toHaveBeenCalledOnce()
+  })
+
+  it('lets a new visit resume the same conversation while an old opening is still pending', async () => {
+    const { session, api, chat, notify } = createFixture()
+    const oldReply = holdReply()
+    const newReply = holdReply()
+    vi.mocked(api.openConversation)
+      .mockImplementationOnce(async () => { await oldReply.waiting; return refused('CONVERSATION_NOT_FOUND', '之前的错误') })
+      .mockImplementationOnce(async () => { await newReply.waiting; return ok({ resumed: true }) })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.resume('shop', 'a')
+    leave()
+    session.connect(api)
+    const current = session.resume('shop', 'a')
+    expect(api.openConversation).toHaveBeenCalledTimes(2)
+    oldReply.release()
+    await old
+    expect(notify).not.toHaveBeenCalled()
+    expect(session.getState().opened.a.status).toBe('opening')
+    const duplicate = session.resume('shop', 'a')
+    const opening = session.prepare('shop', 'a')
+    newReply.release()
+    await Promise.all([current, duplicate, opening])
+    expect(api.openConversation).toHaveBeenCalledTimes(2)
+    expect(chat.say).toHaveBeenCalledExactlyOnceWith('a', '继续')
+  })
+
+  it('does not open a window or schedule a layout save for an assignment received after leaving', async () => {
+    const { session, api, chat, timers } = createFixture()
+    const leave = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    leave()
+    session.connect(api)
+    expect(await old).toBeUndefined()
+    expect(timers.size).toBe(0)
+    expect(api.openConversation).not.toHaveBeenCalled()
+    expect(chat.open).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite the composer if an assigned conversation opens after leaving', async () => {
+    const { session, api, chat, timers } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    const reply = holdReply()
+    vi.mocked(api.openConversation).mockImplementationOnce(async () => { await reply.waiting; return ok({ resumed: false }) })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    await settle()
+    expect(api.openConversation).toHaveBeenCalledOnce()
+    leave()
+    session.connect(api)
+    reply.release()
+    expect(await old).toBeUndefined()
+    expect(chat.open).not.toHaveBeenCalled()
+    expect(timers.size).toBe(0)
+    await session.prepare('shop', 'fresh')
+    expect(chat.setText).not.toHaveBeenCalled()
   })
 
   it('writes an assigned task into the composer without sending it', async () => {

@@ -113,9 +113,16 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     if (id !== undefined) setChosenProjectId(id)
   }
 
+  /** 主动切走才放弃等待。「继续」和指派自己打开项目时，仍要完成刚点的那一次。 */
+  function switchView(next: View) {
+    if ('section' in next && 'section' in view && next.section === view.section) return
+    code.leaveView()
+    setView(next)
+  }
+
   function openConversation(target: string, conversationId: string) {
+    switchView({ projectId: target })
     code.show(target, conversationId)
-    setView({ projectId: target })
   }
 
   /** 工具页、运行页、任务页都只认对话编号，在哪个项目里从清单上查。 */
@@ -148,8 +155,8 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     projects,
     defaultView: 'chat',
     onNewWindow: ({ projectId: target, toolId }) => void start(target, toolId),
-    onOpenSection: (section) => setView({ section }),
-    onOpenProject: (id) => setView({ projectId: id }),
+    onOpenSection: (section) => switchView({ section }),
+    onOpenProject: (id) => switchView({ projectId: id }),
     onOpenConversation: openConversation,
     onOpenProjectFolder: (id) => void code.openFolder(id),
     onRemoveProject: (id) => void removeProject(id),

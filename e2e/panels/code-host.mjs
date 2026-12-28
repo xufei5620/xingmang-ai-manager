@@ -191,6 +191,48 @@ export default function register({ check, open }) {
     await takeUp('继续', ['安装依赖', '安装依赖', '继续'])
   })
 
+  check('coding: leaving during a resume cancels the pending send but a fresh click can continue the work', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await say(page, 'chat-1', '安装依赖')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].layout)
+
+    // 重开软件把正在做的事变成「已中断」，点击「继续」要先重新读取这段对话。
+    await enter(page, { fresh: false })
+    await cell(page, 'chat-1').getByText('之前的内容暂时无法显示，可以继续对话').waitFor()
+    const running = page.locator('.code-app').getByRole('button', { name: '正在运行' })
+    const resume = page.locator('.code-running-card').getByRole('button', { name: '继续' })
+    const leave = async () => {
+      await page.locator('.code-app').getByRole('button', { name: /返回/ }).first().click()
+      await page.locator('.code-app').waitFor({ state: 'detached' })
+    }
+    const coding = page.getByRole('button', { name: '智能编程' }).first()
+    for (const destination of ['home', 'tasks']) {
+      await running.click()
+      await page.evaluate(() => { window.codeHost.holdNextRead = true })
+      await resume.click()
+      await page.waitForFunction(() => Boolean(window.codeHost.releaseRead))
+      if (destination === 'home') await leave()
+      else await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
+      // 让这次读取后面的 Promise 都跑完，再检查有没有偷偷发出去。
+      await page.evaluate(() => {
+        window.codeHost.releaseRead()
+        return new Promise((resolve) => requestAnimationFrame(resolve))
+      })
+      assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [], destination)
+      if (destination === 'home') await coding.click()
+    }
+
+    await running.click()
+    await resume.click()
+    await page.waitForFunction(() => window.codeHost.sent.length > 0)
+    await leave()
+    await coding.click()
+    await running.click()
+    await page.locator('.code-running-card').getByRole('button', { name: '停止' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [{ conversationId: 'chat-1', text: '继续' }])
+  })
+
   check('coding: a project leaves the list from its own menu, not while something runs in it, and comes back with undo', async (page) => {
     await enter(page, { query: '?slow' })
     await page.locator('.code-app').getByText('正在读取').waitFor()
