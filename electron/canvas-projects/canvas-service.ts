@@ -386,17 +386,28 @@ export function createCanvasService(options: CanvasServiceOptions) {
   async function openExport(account: Account, assetId: string): Promise<Export> {
     const known = await library.describe(account.folder, assetId)
     const { dialogs } = options
-    if (known?.kind === 'video') {
-      const name = buildPictureFileName(known.title, 'mp4')
+    async function openVideoExport(title: string): Promise<Export> {
+      const name = buildPictureFileName(title, 'mp4')
       const withFile = (use: (source: string) => Promise<void>) => library.openVideo(account.folder, assetId, (_handle, _bytes, filePath) => use(filePath))
       await withFile(async () => undefined)
       return {
         name, save: (filePath) => withFile((source) => dialogs.copyVideo(source, filePath)), add: (folder) => withFile((source) => dialogs.addVideo(folder, name, source)),
       }
     }
-    const { bytes, extension } = await library.read(account.folder, assetId)
-    const name = buildPictureFileName(known?.title ?? '图片', extension)
-    return { name, save: (filePath) => dialogs.writePicture(filePath, bytes), add: (folder) => dialogs.addPicture(folder, name, bytes) }
+
+    if (known?.kind === 'video') return openVideoExport(known.title)
+    try {
+      const { bytes, extension } = await library.read(account.folder, assetId)
+      const name = buildPictureFileName(known?.title ?? '图片', extension)
+      return { name, save: (filePath) => dialogs.writePicture(filePath, bytes), add: (folder) => dialogs.addPicture(folder, name, bytes) }
+    } catch (error) {
+      // 旧盘上的作品或太早的作品不在当前清单里，跟预览一样，只在找不到图片时再查视频。
+      if (known || !(error instanceof CanvasFailure) || error.code !== 'NOT_FOUND') throw error
+      return openVideoExport('视频').catch((problem: unknown) => {
+        if (problem instanceof CanvasFailure && problem.code === 'NOT_FOUND') throw error
+        throw problem
+      })
+    }
   }
 
   async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited'): Promise<CanvasAssetSummary> {
