@@ -612,11 +612,14 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
 
   it('enforces single-turn exclusion, stopTurn interrupt, stopTurn timeout force-kill, and accountSwitched gateway abort', async () => {
     const projectDir = trackTempDir('xm-codex-stop-')
-    const slowUpstream = await startMockResponsesUpstream(() => {
+    let arrive: (request: { closed: Promise<void> }) => void = () => undefined
+    const firstUpstreamRequest = new Promise<{ closed: Promise<void> }>((resolve) => { arrive = resolve })
+    const slowUpstream = await startMockResponsesUpstream((_req, _body, res) => {
       // Hold open intentionally until gateway aborts
+      arrive({ closed: new Promise<void>((resolve) => { res.once('close', () => resolve()) }) })
     })
 
-    const { adapter, logFile } = makeAdapterForScenario({
+    const { adapter } = makeAdapterForScenario({
       upstreamBaseUrl: slowUpstream,
       stopTimeoutMs: 120,
       closeGraceMs: 80,
@@ -647,12 +650,12 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     }
 
     // accountSwitched aborts gateway upstream immediately and force-terminates child ignoring SIGTERM
+    const upstreamRequest = await firstUpstreamRequest
     const switched = await guard.accountSwitched({ timeoutMs: 250 })
     expect(switched.closedSessionIds).toContain(sid)
     expect(switched.unclosedSessionIds).toEqual([])
-    await vi.waitFor(() =>
-      expect(readJsonLines(logFile).some((l) => l.type === 'gateway-fetch-error')).toBe(true),
-    )
+    // 看上游那头断没断，不看假 Codex 的日志：它不理会退出信号，80 毫秒后就被强行结束，机器慢时来不及写那一行。
+    await upstreamRequest.closed
 
     // New send on old sessionId blocked with ACCOUNT_SWITCHED
     const staleSend = await guard.sendMessage({ requestId: 'req-after-switch', nativeSessionId: sid, text: 'hi' })
