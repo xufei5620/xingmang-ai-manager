@@ -10,6 +10,7 @@ import {
   createBlankDraft,
   describeFrequency,
   describeMoment,
+  describeNextRun,
   describeRun,
   describeRunNote,
   describeSchedule,
@@ -43,6 +44,7 @@ function startEditor(task: AutomationTaskView | null, draft: AutomationTaskDraft
 
 interface TaskCardProps {
   task: AutomationTaskView
+  now: Date
   attention: AutomationRunView | undefined
   busy: boolean
   onEdit(): void
@@ -51,7 +53,7 @@ interface TaskCardProps {
 }
 
 /** 整张卡片点开是编辑。开关和「待回答」是另外的按钮，浮在上面，不套在同一个按钮里。 */
-function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: TaskCardProps) {
+function TaskCard({ task, now, attention, busy, onEdit, onToggle, onAttention }: TaskCardProps) {
   const template = findTemplate(task.templateId)
   const look = resolveTaskLook(task)
   const attentionLabel = attention && describeRun(attention)
@@ -70,6 +72,7 @@ function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: Task
         {attention && attentionLabel && <><span className="xm-spacer" /><button type="button" className="automations-attention" onClick={() => onAttention(attention)}>{attention.status === 'paused' ? '已暂停' : attentionLabel.label}</button></>}
       </div>
       <span className="automations-card-title" title={task.title}>{task.title}</span>
+      <span className="automations-card-next">{describeNextRun(task, now)}</span>
     </article>
   )
 }
@@ -324,8 +327,19 @@ export function AutomationsPage(props: AutomationsPageProps) {
         <ScrollArea>
           <div className="automations-body">
             {tasks.length > 0
-              ? <div className="automations-cards">{tasks.map((task) => <TaskCard key={task.taskId} task={task} attention={attentionOf(task.taskId)} busy={busy} onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)} onAttention={openConversation} />)}</div>
-              : <div className="automations-empty"><img src={emptyImage} height={128} alt="" /><div><b>暂无自动任务</b><span>{templates.length > 0 ? '从推荐任务开始，或新建任务' : '新建任务后将在这里显示'}</span></div></div>}
+              ? <div className="automations-cards">{tasks.map((task) => <TaskCard key={task.taskId} task={task} now={now} attention={attentionOf(task.taskId)} busy={busy} onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)} onAttention={openConversation} />)}</div>
+              : (
+                <div className="automations-empty">
+                  <img src={emptyImage} height={128} alt="" />
+                  <div>
+                    <b>暂无自动任务</b>
+                    <span>
+                      {templates.length > 0 && '从推荐任务开始，或'}
+                      <button type="button" className="xm-link" onClick={openNew}>新建任务</button>
+                    </span>
+                  </div>
+                </div>
+              )}
             {templates.length > 0 && (
               <>
                 <div className="automations-heading">
@@ -364,6 +378,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           })}
           onRemoveFolder={() => setEditor((current) => current && { ...current, folder: null, draft: { ...current.draft, folderId: null } })}
           onAddPlugin={props.onAddPlugin}
+          onOpenAgents={editor.task === null ? props.onOpenAgents : undefined}
           onLaunchAtLogin={(enabled) => void perform(() => actions.setLaunchAtLogin({ enabled }), () => onNotify({ text: enabled ? '已开启开机自动启动' : '已关闭开机自动启动' }))}
           onClear={() => { props.onUnfinishedChange(null); setEditor(startEditor(null, createBlankDraft(loaded))) }}
           onRemove={() => { if (editor.task) remove(editor.task) }}

@@ -24,16 +24,24 @@ function installFakeHost() {
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     domains: {
-      list: async () => ok({ ready: ['automations', 'settings', 'updates'], failed: [] }),
+      list: async () => ok({ ready: ['automations', 'settings', 'updates', 'agents'], failed: [] }),
       // 续上登录会换成新的一份，跟真的一样。
       forSession: (revision) => {
         if (!domainsOf.has(revision)) domainsOf.set(revision, {
           automations: service({
             subscribe: quiet,
-            getOverview: async () => window.newerFile
-              ? refuse('STORAGE_NEWER', '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。')
-              : ok((await import('/xingmang/panels/fixtures/automations.ts')).sampleOverview),
+            getOverview: async () => {
+              if (window.newerFile) return refuse('STORAGE_NEWER', '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。')
+              const { sampleOverview, emptyOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+              if (!window.missingTools) return ok(sampleOverview)
+              const aiOptions = sampleOverview.aiOptions.slice(0, 3).map((tool) => ({
+                ...tool, available: false, unavailableReason: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
+              }))
+              return ok({ ...emptyOverview, aiOptions })
+            },
+            createTask: async () => { window.triedToCreate = true; return refuse('UNSUPPORTED', '无法创建') },
           }),
+          agents: service({ subscribe: quiet }),
           settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
         })
         return domainsOf.get(revision)
@@ -257,6 +265,8 @@ export default function register({ check, open, visit }) {
     await openPage()
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
+      const origin = new URL(shared.url()).origin
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
       await page.addInitScript(installFakeHost)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       const entry = page.getByRole('button', { name: /^自动任务/ }).first()
@@ -266,6 +276,62 @@ export default function register({ check, open, visit }) {
       await page.close()
     }
   }
+
+  check('a restored task has one copy and accepts more typing only after the field is focused', (shared) => withHost(shared, async (page, entry) => {
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const sentence = '整理订单 📋'
+    await open.click()
+    await content.fill(sentence)
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await open.click()
+    await dialog.getByText('已恢复未完成的内容').waitFor()
+    assert.equal(await content.inputValue(), sentence)
+    // 刚点完新建就再次输入，不能悄悄拼到恢复的旧稿上。主动点进内容后允许写两遍。
+    await page.keyboard.insertText(sentence)
+    assert.equal(await content.inputValue(), sentence)
+    await content.focus()
+    await content.press('End')
+    await page.keyboard.insertText(sentence)
+    await page.keyboard.press('Escape')
+    await open.click()
+    assert.equal(await content.inputValue(), sentence.repeat(2))
+  }))
+
+  check('the empty state opens the editor and the install link keeps the draft without creating a task', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => { window.missingTools = true })
+    await entry.click()
+    const empty = page.locator('.automations-empty')
+    await empty.waitFor()
+    const start = empty.getByRole('button', { name: '新建任务' })
+    assert.equal(await start.count(), 1)
+    await start.click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const title = dialog.getByRole('textbox', { name: '任务名称' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    await title.fill('检查本周的清单 📝')
+    await content.fill('周一整理一次')
+    await dialog.getByRole('radio', { name: '每周', exact: true }).click()
+    await dialog.getByRole('button', { name: '推后 30 分钟' }).click()
+    await dialog.getByRole('button', { name: '创建' }).click()
+    assert.equal(await page.evaluate(() => !!window.triedToCreate), false)
+    await dialog.getByText('请先安装 DeepSeek、Codex 或 Claude Code 中的一个').waitFor()
+    await dialog.getByRole('button', { name: '去安装' }).click()
+    await page.locator('.agents-page').waitFor()
+    await page.evaluate(() => { window.missingTools = false })
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    await dialog.getByText('已恢复未完成的内容').waitFor()
+    assert.equal(await title.inputValue(), '检查本周的清单 📝')
+    assert.equal(await content.inputValue(), '周一整理一次')
+    assert.equal(await dialog.getByRole('radio', { name: '每周', exact: true }).getAttribute('aria-checked'), 'true')
+    await dialog.getByText('9:30', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '去安装' }).count(), 0)
+    assert.equal(await page.evaluate(() => !!window.triedToCreate), false)
+  }))
 
   check('the button beside a newer file opens the update page', (shared) => withHost(shared, async (page, entry) => {
     await page.evaluate(() => { window.newerFile = true })

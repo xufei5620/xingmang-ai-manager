@@ -14,6 +14,7 @@ type AutomationsApi = UiDomainApi<AutomationDomainService>
 /** 联网、出图、日历、店铺、收款还没有一样确认在自动任务里做得成，靠它们的推荐任务先不显示。 */
 const confirmedNeeds: ReadonlySet<AutomationNeed> = new Set()
 const clockMs = 30_000
+const slowReadMs = 5_000
 
 // 认人，不认哪一次登录：换一页、续上登录都还在，换了人就是另一份，不会看到上一个人写的。
 const drafts = new WeakMap<object, AutomationTaskDraft>()
@@ -24,26 +25,54 @@ export function watchAutomations(
   api: Pick<AutomationsApi, 'getOverview' | 'subscribe'>,
   onOverview: (overview: AutomationOverview) => void,
   onError: (error: AutomationLoadError) => void,
+  retrySlowRead = false,
 ): () => void {
   let current = true
-  let heard = false
+  let waiting = true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function finishRead() {
+    waiting = false
+    clearTimeout(timer)
+  }
   const unsubscribe = api.subscribe((event) => {
     if (!current) return
-    heard = true
+    finishRead()
     onOverview(event.overview)
   })
-  void api.getOverview()
-    .then((result) => {
-      if (!current || heard) return
+  // 登录后第一次读可能还在等工具检测。只在页面上重读一次，侧栏计数不跟着重试。
+  async function read(isRetry: boolean) {
+    let retryStarted = false
+    if (retrySlowRead) {
+      timer = setTimeout(() => {
+        if (isRetry) {
+          // 还可以等到这次的回话或主动推送。点了「重新读取」则由清理函数作废。
+          onError({ text: '读取自动任务用时较长，请重试', damaged: false })
+        } else {
+          retryStarted = true
+          void read(true)
+        }
+      }, slowReadMs)
+    }
+    try {
+      const result = await api.getOverview()
+      // 同一账号的两次只读，先拿到的有效结果就能显示。重读开始后，旧错误不能截断它。
+      if (!waiting || (retryStarted && !result.ok)) return
+      finishRead()
       if (result.ok) onOverview(result.data)
       else {
         const { code, customerMessage } = result.error
         onError({ text: customerMessage, damaged: code === 'STORAGE_DAMAGED', ...(code === 'STORAGE_NEWER' ? { newer: true } : {}) })
       }
-    })
-    .catch(() => { if (current && !heard) onError({ text: '自动任务读取失败', damaged: false }) })
+    } catch {
+      if (!waiting || retryStarted) return
+      finishRead()
+      onError({ text: '自动任务读取失败', damaged: false })
+    }
+  }
+  if (waiting) void read(false)
   return () => {
     current = false
+    finishRead()
     unsubscribe()
   }
 }
@@ -64,7 +93,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
       toldRestored.add(accountScope)
       showToast({ text: '任务文件损坏，已恢复上一次保存的内容，请核对' })
     }
-  }, setLoadError), [api, accountScope, attempt, showToast])
+  }, setLoadError, true), [api, accountScope, attempt, showToast])
 
   // 这一页正在被换掉时也会来，那时改状态没用了，所以先存好。
   function keepDraft(draft: AutomationTaskDraft | null): void {
@@ -95,6 +124,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
       }}
       onOpenConversation={(id) => (openConversation ? openConversation(id) : navigate('history'))}
       onOpenUpdates={openFeatures.has('updates') ? () => navigate('updates') : undefined}
+      onOpenAgents={openFeatures.has('agents') ? () => navigate('agents') : undefined}
       onNotify={showToast}
     />
   )

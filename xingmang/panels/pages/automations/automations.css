@@ -8,7 +8,7 @@
 .automations-loading small { display: block; font-size: 13px; color: var(--ink-3); }
 
 .automations-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 14px; }
-.automations-card { position: relative; height: 156px; padding: 16px 16px 14px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); display: flex; flex-direction: column; transition: .16s; }
+.automations-card { position: relative; min-height: 156px; padding: 16px 16px 14px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); display: flex; flex-direction: column; transition: .16s; }
 .automations-card:hover, .automations-template:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294d1c; }
 .automations-card-open { position: absolute; inset: 0; border-radius: inherit; }
 .automations-card > :not(.automations-card-open) { position: relative; pointer-events: none; }
@@ -19,6 +19,7 @@
 .automations-card-when > b { font-size: 24px; font-weight: 600; letter-spacing: .2px; }
 .automations-card-when > span { font-size: 14px; color: var(--ink-2); }
 .automations-card-title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.automations-card-next { font-size: 13px; color: var(--ink-2); margin-top: 3px; }
 .automations-card-off :is(.automations-card-when, .automations-card-title) { opacity: .72; }
 .automations-attention { height: 20px; line-height: 20px; padding: 0 7px; border-radius: 6px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); font-size: 12px; font-weight: 600; flex: none; }
 
@@ -98,7 +99,9 @@
 .automations-option > span { flex: 1; }
 .automations-option small { display: block; font-size: 13px; color: var(--ink-3); }
 /* 窗口矮、内容要滚时，保存一直看得见 */
-.automations-editor-actions { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; gap: 10px; padding: 26px 30px; background: linear-gradient(transparent, var(--card) 14px); }
+.automations-editor-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 26px 30px; background: linear-gradient(transparent, var(--card) 14px); }
+.automations-install { flex-basis: 100%; display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 14px; }
+.automations-install > button { flex: none; min-height: 32px; }
 .automations-editor-actions > .xm-button { height: 44px; }
 .automations-editor-actions > .automations-try { padding: 0 18px; }
 .automations-editor-actions > .automations-save { padding: 0 26px; font-size: 15px; }

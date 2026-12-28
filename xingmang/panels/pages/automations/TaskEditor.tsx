@@ -32,6 +32,7 @@ export interface TaskEditorProps {
   onChooseFolder(): void
   onRemoveFolder(): void
   onAddPlugin?(): void
+  onOpenAgents?(): void
   onLaunchAtLogin(enabled: boolean): void
   onClear(): void
   onRemove(): void
@@ -108,21 +109,26 @@ function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
 export function TaskEditor(props: TaskEditorProps) {
   const { mode, draft, folder, restored, busy, aiOptions, launchAtLogin, onChange } = props
   const content = useRef<HTMLTextAreaElement>(null)
+  const [submitted, setSubmitted] = useState(false)
+  const problem = findDraftProblem(draft, aiOptions)
   const { schedule } = draft
   const template = findTemplate(draft.templateId)
   const waiting = describeWaiting(props.platform, draft.providerId)
   const name = mode === 'create' ? '新建任务' : '编辑任务'
 
   useEffect(() => {
-    // 名字已经有了就不抢焦点，免得读屏软件跳过标题。
-    if (mode === 'create' && !draft.templateId) content.current?.focus({ preventScroll: true })
+    // 恢复草稿时先让客户看见恢复提示，刚打开就打的字不能悄悄接到旧稿上。
+    if (mode === 'create' && !draft.templateId && !restored) content.current?.focus({ preventScroll: true })
   // 只在刚打开时放一次焦点。
   }, [])
 
   function submit(run: () => void) {
-    const problem = findDraftProblem(draft, aiOptions)
     if (!problem) {
       run()
+      return
+    }
+    if (problem.field === 'install') {
+      setSubmitted(true)
       return
     }
     if (problem.field === 'content') content.current?.focus()
@@ -192,6 +198,12 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
+        {submitted && problem?.field === 'install' && (
+          <div className="automations-install" role="status">
+            <span>{problem.text}</span>
+            {props.onOpenAgents && <button type="button" className="xm-link" disabled={busy} onClick={props.onOpenAgents}>去安装</button>}
+          </div>
+        )}
         {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={props.onRemove}>删除</Button>}
         <span className="xm-spacer" />
         <Button className="automations-try" disabled={busy} onClick={() => submit(props.onTry)}><Icon name="play" size={16} />试运行</Button>
