@@ -94,7 +94,7 @@ export function UpdatePage(props: UpdatePageProps) {
       </SettingsCard>
       <SettingsHeading>更新</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="自动下载更新"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>
+        <SettingsRow title="自动下载更新" description="星芒启动时会检查更新。开启后会自动下载，并可能在启动、空闲或退出时自动安装。"><Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} /></SettingsRow>
       </SettingsCard>
       {uninstall && (
         <>

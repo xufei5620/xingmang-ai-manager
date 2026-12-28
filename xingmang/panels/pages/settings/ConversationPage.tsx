@@ -208,7 +208,7 @@ export function ConversationPage(props: ConversationPageProps) {
       <SettingsCard>
         <SettingsRow title="工作文件夹" description={<><span>{work.folderLabel}</span><br />用于命令行工具和插件，首页对话和智能编程需单独选择。</>}><Button onClick={props.onPickFolder}><Icon name="folder-open" size={16} />更改</Button></SettingsRow>
         <SettingsRow title="自定义指令" description={props.instructionsDraft !== undefined && props.instructionsDraft.trim() !== work.instructions.trim() ? '有未保存的修改' : work.instructions || '未设置'} className="settings-one-line"><Button onClick={() => setEditing(true)}>编辑</Button></SettingsRow>
-        {!unavailable.includes('omitAiSignature') && <SettingsRow title="提交代码时不添加 AI 署名"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>}
+        {!unavailable.includes('omitAiSignature') && <SettingsRow title="提交代码时不添加 AI 署名" description="仅对星芒配置的 Claude Code 和内置 Claude 对话生效"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>}
         <SettingsRow title="命令行工具始终安装最新版本"><Switch label="命令行工具始终安装最新版本" checked={work.autoUpdateTools} onChange={(autoUpdateTools) => props.onWorkChange({ autoUpdateTools })} /></SettingsRow>
       </SettingsCard>
       {menu && openProvider && (

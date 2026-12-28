@@ -8,11 +8,18 @@ import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
 import { describeUpdate, UpdatePage } from './UpdatePage'
 import { KeyboardPage } from './KeyboardPage'
+import { NetworkPage } from './NetworkPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
 
 describe('update actions', () => {
+  it('describes automatic installation as well as downloads', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('启动、空闲或退出时自动安装')
+  })
+
   it('keeps manual checks and automatic downloads without offering to disable startup checks', () => {
     const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically={false} runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
@@ -65,6 +72,24 @@ function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: str
 }
 
 describe('settings pages', () => {
+  it('limits the signature preference to the managed and built-in Claude tools', () => {
+    expect(drawWork()).toContain('仅对星芒配置的 Claude Code 和内置 Claude 对话生效')
+    expect(drawWork(['omitAiSignature'])).not.toContain('不添加 AI 署名')
+  })
+
+  it('separates a pending route choice from automatic failover and names the affected downloads', () => {
+    function network(pending: boolean) {
+      return renderToStaticMarkup(<NetworkPage preferences={{ route: 'route-2', remindRestart: true, downloadSource: 'domestic' }} routePending={pending} onChange={doNothing} />)
+    }
+    const html = network(true)
+    expect(html).toContain('仍用原线路')
+    expect(html).toContain('重启星芒后生效')
+    expect(html).toContain('自动切换线路')
+    expect(html).toMatch(/命令行工具.*DeepSeek.*Node.js.*Git/)
+    expect(html).toContain('不影响星芒更新、桌面应用和 Python')
+    expect(network(false)).not.toContain('仍用原线路')
+  })
+
   it('distinguishes the command line and plugin folder from home chat and coding projects', () => {
     const html = drawWork()
     expect(html).toContain('示例项目')
