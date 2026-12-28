@@ -90,7 +90,10 @@ function installFakeBridge() {
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
-      listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
+      listSavedAccounts: async () => {
+        if (setup.accountsFail) return fail('UNAVAILABLE', '已保存的账号暂时打不开')
+        return setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts)
+      },
       removeSavedAccount: record('removeAccount', async ({ savedAccountId }) => {
         savedAccounts = savedAccounts.filter((entry) => entry.savedAccountId !== savedAccountId)
         return ok({ removed: true })
@@ -140,7 +143,7 @@ function installFakeBridge() {
       list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         deviceData: {
-          getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
+          getStorageUsage: async () => setup.usageFails ? fail('UNAVAILABLE', '暂时无法计算占用空间') : ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
           cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
           listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
@@ -225,7 +228,15 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.stalledRead = undefined; setup.profileFails = false; setup.licensesFail = false } }
+  function reconnect() {
+    setup.stalledRead = undefined
+    setup.profileFails = false
+    setup.licensesFail = false
+    setup.usageFails = false
+    setup.backupsFail = false
+    setup.accountsFail = false
+  }
+  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect }
 }
 
 export default function register({ check, open, visit }) {
@@ -762,6 +773,37 @@ export default function register({ check, open, visit }) {
     await page.mouse.click(...point)
     await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
     assert.equal((await called(page, 'restoreBackup')).length, 0)
+  })
+
+  check('storage usage and backups can be retried independently without cleaning or restoring', async (page) => {
+    await openSettings(page, { usageFails: true, backupsFail: true }, '数据隐私')
+    const view = settings(page)
+    await view.getByText('暂时无法计算占用空间').waitFor()
+    await view.getByText('暂时无法读取备份').waitFor()
+    assert.equal(await view.getByRole('button', { name: '重试', exact: true }).count(), 2)
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await view.locator('.settings-storage').getByRole('button', { name: '重试' }).click()
+    await view.getByRole('button', { name: '清理 1.1 GB', exact: true }).waitFor()
+    assert.equal(await view.locator('.settings-storage-legend').getByText(/^可清理\s*1\.1 GB$/).count(), 1)
+    assert.equal(await view.getByText('暂时无法读取备份').count(), 1)
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByText('最近备份', { exact: false }).waitFor()
+    assert.equal(await view.getByRole('button', { name: '重试', exact: true }).count(), 0)
+    for (const action of ['cleanUp', 'createBackup', 'restoreBackup']) assert.deepEqual(await called(page, action), [])
+  })
+
+  check('a failed saved account list can be retried without switching accounts', async (page) => {
+    await openHost(page, { accountsFail: true })
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const failure = page.getByRole('alert').filter({ hasText: '已保存的账号暂时打不开' })
+    await failure.waitFor()
+    assert.equal(await failure.getByRole('button', { name: '重试' }).count(), 1)
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await failure.getByRole('button', { name: '重试' }).click()
+    await page.getByRole('button', { name: '移除账号 小林' }).waitFor()
+    assert.equal(await failure.count(), 0)
+    assert.deepEqual(await called(page, 'switchAccount'), [])
   })
 
   check('removing a saved account asks which one first, and a double click removes nothing', async (page) => {

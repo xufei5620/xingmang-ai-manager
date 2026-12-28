@@ -101,6 +101,7 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
     <DataPage
       storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
       storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
+      onRetryStorage={usage.retry}
       storageFolder={readyDomains.includes('storage') && (
         <StorageFolderSection
           service={domains.storage}
@@ -109,7 +110,9 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
         />
       )}
       backups={shown}
-      backupFailure={backups.data.status === 'failed' ? backups.data.message : backups.data.status === 'loading' ? '正在读取' : undefined}
+      backupFailure={backups.data.status === 'failed' ? backups.data.message : undefined}
+      readingBackups={backups.data.status === 'loading'}
+      onRetryBackups={backups.retry}
       lastBackupLabel={shown[0]?.timeLabel}
       backupLimit={listed?.limit ?? 0}
       sendErrorReports={sendErrorReports}
