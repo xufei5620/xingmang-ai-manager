@@ -129,6 +129,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   const now = options.now ?? (() => new Date())
   const listeners = new Set<(event: StorageDomainEvent) => void>()
   let current: Session | null = null
+  let closingMove: Promise<void> | undefined
   let disposed = false
 
   function emit(event: StorageDomainEvent): void {
@@ -252,13 +253,22 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
 
   async function onAccountChanged(): Promise<void> {
     const lease = options.getLease()
-    if (disposed) return
+    if (disposed || (!current && !lease)) return
     if (current && sameLease(lease, current.lease)) {
       if (current.stale) await refresh(current)
       return
     }
-    if (current) close(current)
-    current = null
+    if (current) {
+      closingMove = current.move?.done
+      close(current)
+      current = null
+    }
+    // 过期时立即清空旧作用域。重新登录要等旧搬家释放锁，再按盘上的记录接管。
+    if (lease && closingMove) {
+      await closingMove
+      closingMove = undefined
+      if (disposed || current || !sameLease(options.getLease(), lease)) return
+    }
     emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
     if (!lease) return
     const session: Session = {
@@ -467,7 +477,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     async quiesce() {
       const move = current?.move
       move?.controller.abort()
-      await move?.done
+      await (move?.done ?? closingMove)
     },
     resumeWaiting() {
       if (current && alive(current) && current.state === 'ready') options.onFolderReady(current.lease.userId)

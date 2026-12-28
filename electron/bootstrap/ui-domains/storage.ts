@@ -58,6 +58,12 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
   return {
     service: host.service,
     quiesce: () => host.quiesce(),
+    accountChanged({ lease, userChanged }) {
+      if (disposed || !userChanged) return
+      // 登录过期没有切换前后的通知。立即停掉旧会话，不能等到下次登录才发现它已失效。
+      if (!lease) void host.onAccountChanged()
+      else if (environment.captureAccount()) follow()
+    },
     transitionSettled: follow,
     online: () => host.resumeWaiting(),
     activeWork: () => [
