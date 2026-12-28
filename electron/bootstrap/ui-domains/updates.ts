@@ -1,5 +1,5 @@
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
-import type { UpdaterService, UpdateSnapshot } from '../../updater'
+import { installAfterConfirmation, isOutdatedDownload, type UpdaterService, type UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
 import { isUpdateBelowRequiredVersion } from '../../versions'
@@ -27,6 +27,9 @@ function readState(snapshot: UpdateSnapshot): UiUpdateState {
       }
     }
     case 'downloaded':
+      if (isOutdatedDownload(snapshot)) {
+        return snapshot.checkingMinimumVersion ? { status: 'checking' } : { status: 'outdated', version: version ?? '' }
+      }
       return message && snapshot.failedStep === 'install'
         ? { status: 'failed', version: version ?? '', message, failedStep: 'install', ...manual }
         : { status: 'ready', version: version ?? '' }
@@ -114,12 +117,6 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     await updater.download({ ignoreDiskSpace: false })
   }
 
-  async function install(): Promise<void> {
-    if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
-    if (disposed || updater.getState().phase !== 'downloaded') return
-    updater.install()
-  }
-
   return {
     service: {
       getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
@@ -134,9 +131,12 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         const ignoreDiskSpace = Boolean(updater.getState().diskShortfall)
         return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))
       },
-      install: async () => (updater.getState().phase === 'downloaded'
-        ? start('ui.install.failed', install)
-        : refuse('更新尚未下载完成')),
+      install: async () => {
+        const selected = updater.getState()
+        if (selected.phase !== 'downloaded') return refuse('更新尚未下载完成')
+        if (isOutdatedDownload(selected)) return refuse('已下载的版本过低，请重新检查更新。')
+        return start('ui.install.failed', () => installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed))
+      },
       subscribe(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)

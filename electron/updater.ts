@@ -1,6 +1,7 @@
 import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
 import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
+import type { LinuxUpdatePackage } from './linux-update-handoff'
 import { resolveMacosUpdateBlock } from './macos-update-compatibility'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
@@ -158,6 +159,10 @@ export interface UpdateSnapshot {
    * 盖一层「更新后才能继续用」（见 required-update.ts）。可选＝旧快照，不拦。
    */
   requiredVersion?: string | null
+  /** 只标识这次下载。同一版重新下载也要重新确认，界面不需要知道文件路径或摘要。 */
+  downloadId?: number
+  /** Linux 没有合适的新包时不拦住使用，已下载的旧包仍不能安装。 */
+  downloadedBelowMinimum?: boolean
   /** 正在复查目录，确认有没有达到最低版本的包。保留已下载状态，不让界面把旧包当成安装目标。 */
   checkingMinimumVersion?: boolean
   /**
@@ -539,7 +544,7 @@ export interface UpdaterRuntime {
    * 软件照常开着，报安装失败；带 code UPDATE_PACKAGE_PATH_MISSING / UPDATE_PACKAGE_CHANGED 的回到重新下载。
    * 退出确认里选「关闭并安装」的那次，宿主等这个结果落定再退（main.ts 的 installDownloadedUpdate）。
    */
-  openSystemInstaller?: (updatePackage: { path: string; sha512: string; version: string }) => Promise<void>
+  openSystemInstaller?: (updatePackage: LinuxUpdatePackage) => Promise<void>
   /** 安装窗口交出去之后把软件关掉：安装包要替换的正是这个软件自己的文件。 */
   quitAfterSystemInstaller?: () => void
 }
@@ -1108,6 +1113,31 @@ function cloneInstalledRelease(release: InstalledRelease | null | undefined): In
   return release ? { ...release, notes: release.notes ? [...release.notes] : null } : null
 }
 
+export function isOutdatedDownload(snapshot: UpdateSnapshot): boolean {
+  return snapshot.phase === 'downloaded'
+    && (snapshot.downloadedBelowMinimum === true || isUpdateBelowRequiredVersion(snapshot) || snapshot.error?.code === 'UPDATE_BELOW_MINIMUM')
+}
+
+/** Keep the comparison and install synchronous after the prompt. A newer download, even for
+ * the same version, must not inherit the user's approval of the previous one. */
+export async function installAfterConfirmation(
+  updater: UpdaterService,
+  confirm?: (() => Promise<boolean>) | null,
+  disposed?: () => boolean,
+): Promise<{ accepted: true; postponed?: true }> {
+  const selected = updater.getState()
+  if (selected.phase !== 'downloaded' || selected.downloadId === undefined || isOutdatedDownload(selected)) {
+    return { accepted: true, postponed: true }
+  }
+  if ((confirm && !await confirm()) || disposed?.()) return { accepted: true, postponed: true }
+  const current = updater.getState()
+  if (current.phase !== 'downloaded' || current.downloadId !== selected.downloadId
+    || current.availableVersion !== selected.availableVersion || isOutdatedDownload(current)) {
+    return { accepted: true, postponed: true }
+  }
+  return updater.install()
+}
+
 function cloneSnapshot(snapshot: UpdateSnapshot): UpdateSnapshot {
   return {
     ...snapshot,
@@ -1366,7 +1396,17 @@ export function createUpdaterService(
       rollback: merged.rollback === true,
     })
     snapshot = { ...merged, requiredVersion }
-    if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
+    if (phase !== 'downloaded') delete snapshot.downloadId
+    if (phase === 'downloaded' && downloadedBelowMinimum()) {
+      snapshot.downloadedBelowMinimum = true
+    } else {
+      delete snapshot.downloadedBelowMinimum
+      if (snapshot.error?.code === 'UPDATE_BELOW_MINIMUM') {
+        snapshot.error = null
+        snapshot.failedStep = null
+      }
+    }
+    if (refreshingDownloaded && snapshot.downloadedBelowMinimum) {
       snapshot.checkingMinimumVersion = true
     } else {
       delete snapshot.checkingMinimumVersion
@@ -1623,10 +1663,13 @@ export function createUpdaterService(
       withdrawOffer()
       return true
     }
+    // Both platform helpers may still await local I/O. Recheck inside the helper immediately
+    // before dispatch, while this attempt still owns the window and its abort signal.
+    const canLaunch = () => !stopIfSuperseded() && !abortBelowMinimumInstall()
     const launch = () => {
-      if (stopIfSuperseded() || abortBelowMinimumInstall()) return false
-      if (systemInstaller) return launchSystemInstaller(stopIfSuperseded)
-      if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded)
+      if (!canLaunch()) return false
+      if (systemInstaller) return launchSystemInstaller(stopIfSuperseded, canLaunch)
+      if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded, canLaunch)
       return launchNativeInstaller()
     }
     emit({ error: null })
@@ -1658,7 +1701,7 @@ export function createUpdaterService(
   // back to a root `apt-get install -f -y` (摸底明细 U4). The verified package is
   // handed to the desktop's own package installer instead, which owns the
   // password prompt and the privilege boundary; this process stays unprivileged.
-  const launchSystemInstaller = (stopIfSuperseded: () => boolean): boolean => {
+  const launchSystemInstaller = (stopIfSuperseded: () => boolean, canLaunch: () => boolean): boolean => {
     const updatePackage = verifiedPackage
     // 安装包没了要重来的是下载：停在「已下载」只会让「重新安装」一遍遍撞同一堵墙。
     const packageMissing = () => {
@@ -1691,13 +1734,13 @@ export function createUpdaterService(
     }
     let opening: Promise<void>
     try {
-      opening = runtime.openSystemInstaller({ path: updatePackage.path, sha512: updatePackage.sha512, version: updatePackage.version })
+      opening = runtime.openSystemInstaller({ path: updatePackage.path, sha512: updatePackage.sha512, version: updatePackage.version, canLaunch })
     } catch (error) {
       failed(error)
       return false
     }
     void opening.then(() => {
-      if (stopIfSuperseded() || abortBelowMinimumInstall()) return
+      if (!canLaunch()) return
       startInstallWatchdog(systemInstallerNotQuitMessage)
       runtime.quitAfterSystemInstaller?.()
     }, failed)
@@ -1712,7 +1755,7 @@ export function createUpdaterService(
 
   // 下载好到重启可能隔很久。交给 Squirrel.Mac 或 Windows 提权脚本之前，再核一次已验签的摘要。
   // Windows（S01）仍由脚本在只有管理员能改的位置复制、核对、执行。
-  const launchVerifiedHandoff = (signal: AbortSignal, stopIfSuperseded: () => boolean): boolean => {
+  const launchVerifiedHandoff = (signal: AbortSignal, stopIfSuperseded: () => boolean, canLaunch: () => boolean): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
       abortInstallQuit()
@@ -1746,7 +1789,7 @@ export function createUpdaterService(
       }
       let outcome: WindowsUpdateHandoffOutcome
       try {
-        outcome = await windowsInstallHandoff({ ...updatePackage }, signal)
+        outcome = await windowsInstallHandoff({ ...updatePackage, canLaunch }, signal)
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
       }
@@ -1827,9 +1870,13 @@ export function createUpdaterService(
     }
     let previousFailure: string | { code: string; message: string } | null = null
     try { previousFailure = runtime.previousAutoInstallFailure?.(info.version, isOlderVersion(info.version, runtime.currentVersion)) ?? null } catch { previousFailure = null }
-    applyInfo('downloaded', info, previousFailure
-      ? { error: typeof previousFailure === 'string' ? { code: 'UPDATE_PREVIOUS_AUTO_INSTALL_FAILED', message: previousFailure } : previousFailure, failedStep: 'install' }
-      : {})
+    applyInfo('downloaded', info, {
+      downloadId: latestDownload,
+      ...(previousFailure ? {
+        error: typeof previousFailure === 'string' ? { code: 'UPDATE_PREVIOUS_AUTO_INSTALL_FAILED', message: previousFailure } : previousFailure,
+        failedStep: 'install',
+      } : {}),
+    })
     const required = effectiveMinimum()
     if (candidateBelowMinimum(snapshot, required) && takeMinimumFollowUp(required)) {
       scheduleMinimumFollowUp()
@@ -2013,9 +2060,8 @@ export function createUpdaterService(
       // 取消下载的只有看门狗（autoDownload 关着，electron-updater 不会自己起一次带令牌的
       // 下载），接下来重下还是报错由它定。把它的回声落成「已取消」，会盖掉它要发的状态；
       // 放弃的那次过了很久才收尾的话，盖掉的就是界面上早已报出的失败。
-      if (abandonedDownloads.size > 0) return
-      clearInstallWatchdog()
-      endInstallRequest()
+      if (abandonedDownloads.size > 0 || disposed || (installRequest && installWatchdogTimer)) return
+      // 安装交接还在等退出准备时，让它回来后按已取消的状态恢复窗口，不能先丢掉这次请求。
       applyInfo('cancelled', info)
     },
     'download-progress': (progress) => {
@@ -2068,8 +2114,12 @@ export function createUpdaterService(
       }
       // 拿手里那一版对比时没查成：手里那份照样能装，不能报成「检查更新失败」把它丢了。错误由 refreshDownloaded 抛给调用方记日志。
       if (probingDownloaded()) return
-      clearInstallWatchdog()
-      endInstallRequest()
+      // A replacement can fail while the previous attempt is preparing to quit. As with
+      // cancellation, leave that attempt in charge of restoring the window after preparation.
+      if (installWatchdogTimer) {
+        clearInstallWatchdog()
+        endInstallRequest()
+      }
       lastOfferedInfo = null
       // electron-updater 的 error 事件不说自己来自哪一步，只能按当前阶段倒推。
       // 这里永远不标 'install'：这条分支会把阶段推到 error，安装包不再可用，界面
@@ -2656,7 +2706,7 @@ export function createUpdaterService(
       let checkedWithMinimum: string | null = effectiveMinimum()
       try {
         // 只复用这一次复查。期间不显示旧包的安装按钮，查完仍没有达标版本就收起提示。
-        if (isUpdateBelowRequiredVersion(snapshot)) emit({})
+        if (downloadedBelowMinimum()) emit({})
         try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
         await syncServiceStatus()
         if (disposed) return cloneSnapshot(snapshot)

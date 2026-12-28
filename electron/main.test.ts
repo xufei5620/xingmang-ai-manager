@@ -523,6 +523,20 @@ describe('main process launch install', () => {
 })
 
 describe('main process update install handoff', () => {
+  it('routes both manual install actions through the same confirmation of the selected download', () => {
+    const { source } = mainSource()
+    const actions: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ['installNow', 'onInstallUpdate'].includes(node.name.getText(source))) {
+        actions.push(node.initializer.getText(source))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    expect(actions).toEqual(['installSelectedUpdate', 'installSelectedUpdate'])
+    expect(source.getText()).toContain('await installAfterConfirmation(updaterService, confirmUpdateInstall)')
+  })
+
   // The object main.ts hands the updater as its quit handoff, keyed by property name.
   function updateQuitHandoff(): Record<string, string> {
     const { source } = mainSource()

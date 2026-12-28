@@ -12,6 +12,16 @@ import { settleAction } from './use-settings-action'
 function doNothing() {}
 
 describe('update actions', () => {
+  it('offers only a fresh check when the downloaded version is too old to install', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.0.1' }}
+      currentVersion="1.0.0" dark={false} releases={[]} installNote="重启提示" checkOnStart downloadAutomatically
+      runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('1.0.1')
+    expect(html).toContain('低于最低版本要求')
+    expect(html).toContain('重新检查')
+    expect(html).not.toMatch(/重启|重新安装|重新下载/)
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {

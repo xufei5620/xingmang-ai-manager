@@ -26,9 +26,10 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
     },
   }
   const broadcastUpdate = vi.fn()
+  const confirm = vi.fn(async () => confirmed)
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const environment = {
-    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: vi.fn(async () => confirmed) },
+    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -39,7 +40,7 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
     current = updateSnapshot(change)
     for (const listener of listeners) listener(current)
   }
-  return { ...runtime, updater, events, push, listeners, broadcastUpdate, runtimeLog }
+  return { ...runtime, updater, events, push, listeners, broadcastUpdate, runtimeLog, confirm }
 }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -78,14 +79,72 @@ describe('updates domain', () => {
   it('installs only a finished download, and only after the unfinished work was confirmed', async () => {
     const early = createFixture({ phase: 'available', availableVersion: '1.0.1' })
     await expect(early.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
-    const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' }, false)
+    const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 }, false)
     await refused.service.install()
     await settled()
+    expect(refused.confirm).toHaveBeenCalledOnce()
     expect(refused.updater.install).not.toHaveBeenCalled()
-    const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     await ready.service.install()
     await settled()
     expect(ready.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('never installs after the settings domain was disposed during confirmation', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
+    f.confirm.mockImplementationOnce(async () => {
+      f.dispose?.()
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.confirm).toHaveBeenCalledOnce()
+    expect(f.updater.install).not.toHaveBeenCalled()
+  })
+
+  it.each(['1.0.1', '1.0.2'])('does not transfer a pending confirmation to another download of %s', async (version) => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ phase: 'downloaded', availableVersion: version, downloadId: 2 })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    await f.service.install()
+    await settled()
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    expect(f.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a confirmation across an unrelated status change, but not a new minimum', async () => {
+    const selected = { phase: 'downloaded' as const, availableVersion: '1.0.1', downloadId: 1 }
+    const f = createFixture(selected)
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ ...selected, checkedAt: 'later' })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ ...selected, requiredVersion: '1.0.2' })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.0.1' } }),
+    }))
+    await expect(f.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    await f.service.check()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2, requiredVersion: '1.0.2' })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledTimes(2)
   })
 
   it('checks again before it downloads what has failed or was cancelled, and stops there when nothing newer is left', async () => {
@@ -116,6 +175,21 @@ describe('updates domain', () => {
 })
 
 describe('update snapshot', () => {
+  it.each(['win32', 'darwin', 'linux'] as const)('offers a recheck for a download below the minimum on %s', (platform) => {
+    const saved = updateSnapshot({
+      phase: 'downloaded', availableVersion: '1.1.0', downloadedBelowMinimum: true,
+      requiredVersion: platform === 'linux' ? null : '1.2.0',
+      installMethod: platform === 'linux' ? 'system-installer' : null,
+    })
+    const blocked = buildUiUpdateSnapshot(saved, platform)
+    expect(blocked.required).toBe(platform !== 'linux')
+    expect(blocked.state).toEqual({ status: 'outdated', version: '1.1.0' })
+    expect(buildUiUpdateSnapshot({ ...saved, checkingMinimumVersion: true }, platform).state.status).toBe('checking')
+    expect(buildUiUpdateSnapshot({
+      ...saved, failedStep: 'install', error: { code: 'UPDATE_BELOW_MINIMUM', message: '请重新检查更新。' },
+    }, platform).state).toEqual(blocked.state)
+  })
+
   it.each([
     ['downloaded', 'install', 'UPDATE_HANDOFF_BLOCKED'],
     ['downloaded', 'install', 'UPDATE_SIGNATURE_REJECTED'],

@@ -5121,7 +5121,7 @@ describe('system installer channel (Linux .deb)', () => {
     expect(prepareInstallQuit).toHaveBeenCalledOnce()
     // The host re-verifies whatever copy it hands over against the digest the
     // publisher signed, so it gets that digest along with the path (S1).
-    expect(openSystemInstaller).toHaveBeenCalledWith({ path: debFile, sha512: 'deb-digest', version: '1.1.0' })
+    expect(openSystemInstaller).toHaveBeenCalledWith({ path: debFile, sha512: 'deb-digest', version: '1.1.0', canLaunch: expect.any(Function) })
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(client.autoInstallOnAppQuit).toBe(false)
     service.dispose()
@@ -5613,8 +5613,88 @@ describe('update approval before system handoff', () => {
       expect(service.getState().installHandoffLocked).toBeUndefined()
     }
     const handoff = platform === 'darwin' ? client.quitAndInstall : platform === 'win32' ? windows : linux
-    return { prepare, digest, download, expectStopped, handoff, windows, linux, abort, quit }
+    return { client, prepare, digest, download, expectStopped, handoff, windows, linux, abort, quit }
   }
+
+  it.each(platforms)('identifies the selected download independently of its version and unrelated status on %s', async (platform) => {
+    const { download } = await setup(platform)
+    const selected = service.getState().downloadId
+    expect(selected).toBeDefined()
+    service.setServiceStatus({ maintenance: { message: '正在维护' } })
+    expect(service.getState().downloadId).toBe(selected)
+    download('1.1.0', 'second')
+    expect(service.getState().downloadId).toBeUndefined()
+    await flush()
+    expect(service.getState().downloadId).toBeDefined()
+    expect(service.getState().downloadId).not.toBe(selected)
+  })
+
+  it.each(platforms)('restores the window after preparation when the download is cancelled on %s', async (platform) => {
+    const { client, prepare, expectStopped, abort } = await setup(platform)
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    client.emit('update-cancelled', updateInfo('1.1.0'))
+    expect(abort).not.toHaveBeenCalled()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState().phase).toBe('cancelled')
+  })
+
+  it('restores the window once when a replacement download reports an error during preparation', async () => {
+    const { client, prepare, expectStopped, abort } = await setup('win32')
+    const { pending, resume } = pause()
+    prepare.mockReturnValueOnce(pending)
+    service.install()
+    client.emit('update-available', updateInfo('1.2.0'))
+    client.emit('error', new Error('download failed'))
+    expect(abort).not.toHaveBeenCalled()
+    resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'error', availableVersion: '1.2.0' })
+  })
+
+  it.each(['win32', 'linux'] as const)('checks the selection at actual dispatch and restores the window only once on %s', async (platform) => {
+    for (const change of ['minimum', 'withdrawal', 'replacement'] as const) {
+      const { windows, linux, download, abort, quit } = await setup(platform)
+      const ready = pause()
+      const dispatch = vi.fn()
+      async function launch(update: { canLaunch?: () => boolean }) {
+        await ready.pending
+        if (update.canLaunch && !update.canLaunch()) return false
+        dispatch()
+        return true
+      }
+      windows.mockImplementationOnce(async (update) => await launch(update) ? { kind: 'verified' } : { kind: 'cancelled' })
+      linux.mockImplementationOnce(async (update) => {
+        if (!await launch(update)) throw new Error('安装已取消')
+      })
+      service.install()
+      await flush()
+      expect(platform === 'win32' ? windows : linux).toHaveBeenCalledOnce()
+      if (change === 'minimum') service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+      if (change === 'withdrawal') service.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'] })
+      if (change === 'replacement') download('1.1.0', 'second')
+      await flush()
+      ready.resume()
+      await flush()
+      expect(dispatch).not.toHaveBeenCalled()
+      expect(abort).toHaveBeenCalledOnce()
+      expect(quit).not.toHaveBeenCalled()
+      expect(service.getState().installHandoffLocked).toBeUndefined()
+      if (change === 'minimum') {
+        expect(service.getState()).toMatchObject({ downloadedBelowMinimum: true, error: { code: 'UPDATE_BELOW_MINIMUM' } })
+        service.setServiceStatus({ maintenance: null })
+        expect(service.getState().downloadedBelowMinimum).toBeUndefined()
+        expect(service.getState().error).toBeNull()
+      }
+      if (change === 'withdrawal') expect(service.getState().phase).toBe('idle')
+      if (change === 'replacement') expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })
+      service.dispose()
+    }
+  })
 
   it.each(platforms)('keeps the latest minimum through quit preparation on %s', async (platform) => {
     const { prepare, expectStopped, handoff } = await setup(platform)
@@ -5702,6 +5782,20 @@ describe('update approval before system handoff', () => {
     await flush()
     expectStopped()
     expect(service.getState()).toMatchObject({ phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_DIGEST_MISMATCH' } })
+  })
+
+  it.each(['win32', 'darwin'] as const)('discards a failed integrity check even when the minimum also changed on %s', async (platform) => {
+    const { digest, expectStopped } = await setup(platform)
+    digest.mockImplementationOnce(async () => {
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+      return false
+    })
+    service.install()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_CHANGED' } })
+    service.setServiceStatus({ maintenance: null })
+    expect(() => service.install()).toThrow(/尚未下载/)
   })
 
   it.each(['win32', 'darwin'] as const)('keeps the latest minimum during the final check on %s', async (platform) => {
@@ -5960,6 +6054,31 @@ describe('a downloaded version the feed has moved past', () => {
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(service.getState()).toMatchObject({ phase: 'downloaded', failedStep: 'install', requiredVersion: '1.0.3' })
     service.dispose()
+  })
+
+  it('exposes a stale Linux download without locking the app and finds a replacement on manual recheck', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.2' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform: 'linux', installMethod: 'system-installer',
+      readAutoUpdate: () => false,
+    })
+    try {
+      client.emit('update-downloaded', updateInfo(feed.version))
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.3' })
+      expect(service.getState()).toMatchObject({ requiredVersion: null, checkingMinimumVersion: true })
+      await vi.waitFor(() => expect(service.getState().checkingMinimumVersion).not.toBe(true))
+      expect(service.getState()).toMatchObject({ downloadedBelowMinimum: true, requiredVersion: null })
+      expect(() => service.install()).toThrow(/最低版本/)
+      feed.version = '1.0.3'
+      await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.3' })
+      expect(service.getState().downloadedBelowMinimum).toBeUndefined()
+      expect(service.getState().downloadId).toBeUndefined()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+    }
   })
 
   it('checks once for a replacement before allowing use and reopens the gate when the feed catches up', async () => {
@@ -6518,7 +6637,7 @@ describe('Windows install handoff (S01)', () => {
     await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
     expect(runtime.verifyPackageDigest).toHaveBeenNthCalledWith(2, setupFile, digest)
     expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith(
-      { path: setupFile, sha512: digest, size: 4242, version: '1.1.0' },
+      { path: setupFile, sha512: digest, size: 4242, version: '1.1.0', canLaunch: expect.any(Function) },
       expect.any(AbortSignal),
     )
     expect(client.quitAndInstall).not.toHaveBeenCalled()

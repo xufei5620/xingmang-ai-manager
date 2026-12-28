@@ -357,6 +357,63 @@ describe('handing the package over', () => {
     await expect(handOffLinuxUpdatePackage({ path: source, sha512, version }, dependencies)).resolves.toBe('terminal')
   })
 
+  it.runIf(posixOnly).each(['digest', 'default handler', 'installer', 'terminal'])('stops after the %s revokes permission and removes only the staged copy', async (step) => {
+    let allowed = true
+    const { source, staged, dependencies, records } = fixture({
+      verifyDigest: vi.fn(async () => {
+        if (step === 'digest') allowed = false
+        return true
+      }),
+      queryDefaultHandler: vi.fn(async () => {
+        if (step === 'default handler') allowed = false
+        return 'snap-store_ubuntu-software-local-file.desktop'
+      }),
+      openWithInstaller: vi.fn(async () => {
+        if (step === 'installer') allowed = false
+        throw new Error('installer failed')
+      }),
+      launchTerminal: vi.fn(async () => {
+        if (step === 'terminal') allowed = false
+        throw new Error('terminal failed')
+      }),
+    })
+
+    await expect(handOffLinuxUpdatePackage({ path: source, sha512, version, canLaunch: () => allowed }, dependencies))
+      .rejects.toMatchObject({ code: 'UPDATE_HANDOFF_CANCELLED' })
+    expect(dependencies.queryDefaultHandler).toHaveBeenCalledTimes(step === 'digest' ? 0 : 1)
+    expect(dependencies.openWithInstaller).toHaveBeenCalledTimes(step === 'installer' || step === 'terminal' ? 1 : 0)
+    expect(dependencies.launchTerminal).toHaveBeenCalledTimes(step === 'terminal' ? 1 : 0)
+    expect(dependencies.revealInFolder).not.toHaveBeenCalled()
+    expect(records.current).toBeNull()
+    expect(fs.existsSync(staged)).toBe(false)
+    expect(fs.readFileSync(source, 'utf8')).toBe('package')
+  })
+
+  it.each(['digest', 'terminal'])('never opens another window for an unstaged package cancelled during the %s', async (step) => {
+    let allowed = true
+    const canLaunch = () => allowed
+    const { dependencies, records } = fixture({
+      stagingDirectory: null,
+      lstat: () => ({ isFile: () => true, nlink: 1 }) as fs.Stats,
+      verifyDigest: vi.fn(async () => {
+        if (step === 'digest') allowed = false
+        return true
+      }),
+      launchTerminal: vi.fn(async () => {
+        allowed = false
+        throw new Error('terminal failed')
+      }),
+    })
+    const update = { path: '/home/a/.cache/update.deb', sha512, version, canLaunch }
+
+    await expect(handOffLinuxUpdatePackage(update, dependencies)).rejects.toMatchObject({ code: 'UPDATE_HANDOFF_CANCELLED' })
+    expect(dependencies.openWithInstaller).not.toHaveBeenCalled()
+    expect(dependencies.launchTerminal).toHaveBeenCalledTimes(step === 'terminal' ? 1 : 0)
+    if (step === 'terminal') expect(dependencies.launchTerminal).toHaveBeenCalledWith(expect.objectContaining({ canLaunch }))
+    expect(dependencies.revealInFolder).not.toHaveBeenCalled()
+    expect(records.current).toBeNull()
+  })
+
   it('never hands the hidden cache copy to the installer when the copy could not be made', async () => {
     const source = '/home/a/.cache/xingmang-ai-manager-updater/pending/xingmang-ai-manager_1.1.0_amd64.deb'
     const records = memoryRecords()

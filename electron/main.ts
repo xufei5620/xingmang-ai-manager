@@ -217,7 +217,7 @@ import {
   type SystemService,
   type SystemSnapshot,
 } from './system-service'
-import type { UpdateSnapshot } from './updater'
+import { installAfterConfirmation, type UpdateSnapshot } from './updater'
 import { buildUpdateStateLogDetail, createUpdateStateLogFilter } from './update-state-log'
 import { createLastRunVersionStore, hasPriorRunRecord, readBundledReleaseNotes, resolveInstalledRelease } from './installed-release'
 import { appReleaseDownloadUrlFor } from './app-download-page'
@@ -3857,6 +3857,9 @@ if (!hasSingleInstanceLock) {
         log: (event, message) => runtimeLog.log('info', 'maintenance', event, message),
       })
     }
+    const installSelectedUpdate = async () => {
+      await installAfterConfirmation(updaterService, confirmUpdateInstall)
+    }
     // 新版本在后台下好以后先跳框问要不要现在装，没装的 Mac 等电脑闲着时自己装（update-install-prompt.ts，#1380）。
     const updateInstallPrompter = createUpdateInstallPrompter({
       platform: process.platform,
@@ -3912,9 +3915,7 @@ if (!hasSingleInstanceLock) {
         return 'later'
       },
       // 与托盘「重启并安装」同一条路：还有工具在装时先问那一句。
-      installNow: async () => {
-        if (await confirmUpdateInstall?.() ?? true) updaterService.install()
-      },
+      installNow: installSelectedUpdate,
       // 闲时装之前同退出时装一样现读一次撤回名单，最多等几秒由跳框器自己掐。
       refreshServiceStatus: async () => { await serviceStatusMonitor?.refresh() },
       // 照开机自启时的后台装办：先把「试过了」写稳，安装器把新版本拉起来时照旧待在后台（isRelaunchAfterBackgroundInstall）。
@@ -4449,7 +4450,7 @@ if (!hasSingleInstanceLock) {
         }
       },
       // 与更新页「确认重启安装」、IPC update:install 同一条路：先问有没有工具在装，退出交接与安装闸都在 install() 里。
-      onInstallUpdate: async () => { if (await confirmUpdateInstall?.() ?? true) updaterService.install() },
+      onInstallUpdate: installSelectedUpdate,
       // 主窗口缩到托盘之后渲染层那边的加速轮询是停的，菜单弹出来这一刻是唯一
       // 能把剩余时长读新的时机；读一次，不起定时器。
       onMenuOpen: () => { trayAcceleration?.refresh() },

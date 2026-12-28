@@ -15,6 +15,7 @@ export type UiUpdateState =
       readonly bytesPerSecond: number | null
     }
   | { readonly status: 'ready'; readonly version: string }
+  | { readonly status: 'outdated'; readonly version: string }
   /** 没写哪一步的是下载。只能手动安装时保留提示，不提供重试。 */
   | { readonly status: 'failed'; readonly version: string; readonly message: string; readonly failedStep?: 'install'; readonly manualInstallOnly?: boolean }
 
