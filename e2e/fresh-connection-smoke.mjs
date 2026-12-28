@@ -18,10 +18,14 @@ const electron = require(path.join(repo, 'node_modules/electron'))
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-fresh-connection-')))
 const totalBudgetMs = 90_000
 
+// 它引用的同目录模块跟着一起转。手写一张名单的话，那边多引用一个，这里要到 CI 真开 Electron 才报找不到。
 function transpile(name) {
+  const target = path.join(root, `${name}.js`)
+  if (fs.existsSync(target)) return
   const source = fs.readFileSync(path.join(repo, 'electron', `${name}.ts`), 'utf8')
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
-  fs.writeFileSync(path.join(root, `${name}.js`), outputText)
+  fs.writeFileSync(target, outputText)
+  for (const [, dependency] of outputText.matchAll(/require\("\.\/([\w-]+)"\)/g)) transpile(dependency)
 }
 
 function createCertificate() {
@@ -233,7 +237,7 @@ app.whenReady().then(process.env.XM_SMOKE_HTTP2 ? slowUpload : main).then(() => 
 `
 
 try {
-  for (const name of ['chromium-session-fetch', 'fresh-connection-fetch', 'manual-redirect-fetch', 'bounded-response']) transpile(name)
+  transpile('chromium-session-fetch')
   createCertificate()
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'fresh-connection-smoke', main: 'main.js' }))
   fs.writeFileSync(path.join(root, 'main.js'), mainScript)
