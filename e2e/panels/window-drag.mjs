@@ -34,10 +34,11 @@ const overlays = [
   ['首页4_账号菜单', '.xm-popover'], ['首页5_消息', '.xm-popover'], ['菜单_模型', '.xm-popover'], ['账号5_切换账号', '.xm-popover'],
   ['提示条', '.xm-toast'], ['首页3_公告', '.xm-announcement'], ['设置_外观设置', '.xm-settings'], ['设置_数据隐私_用户协议', '.login-legal-dialog'],
   ['状况4_登录过期', '.xm-dialog'], ['灵感广场_详情', '.xm-dialog'], ['返回8_付款中关闭', '.xm-toast'],
+  ['应用2_我的素材_查看大图', '.canvas-viewer'],
 ]
 
 export default function register({ check, open }) {
-  check('small windows keep menus below the drag strip and their last action reachable', async (page) => {
+  check('small windows keep menus below the top bar and their last action reachable', async (page) => {
     const failures = []
     // 960×560 的窗口调到 125% 后，主进程实际缩放 1.125，页面约 853×498。
     for (const [width, height, scenario] of [
@@ -52,7 +53,7 @@ export default function register({ check, open }) {
       const problems = await page.evaluate(() => {
         const menu = document.querySelector('.xm-popover')
         const box = menu.getBoundingClientRect()
-        const strip = document.querySelector('.xm-drag-strip').getBoundingClientRect()
+        const strip = document.querySelector('.xm-topbar').getBoundingClientRect()
         const actions = [...menu.querySelectorAll('button')]
         function reachable(button) {
           const rect = button.getBoundingClientRect()
@@ -67,7 +68,7 @@ export default function register({ check, open }) {
         if (innerHeight === 900 && menu.scrollTop) issues.push('unnecessary scrolling')
         return issues
       })
-      if (!top) problems.push('blocked drag strip')
+      if (!top) problems.push('blocked top bar')
       if (problems.length) failures.push({ width, height, scenario, problems })
     }
     assert.deepEqual(failures, [])
@@ -89,6 +90,11 @@ export default function register({ check, open }) {
   }
 
   check('the window can still be dragged by the sidebar, and by the top edge while a dialog is open', async (page) => {
+    for (const scenario of ['首页', '顶部栏1_公告']) {
+      await open(scenario)
+      assert.deepEqual((await page.evaluate(measure)).lost, [], scenario)
+    }
+    // 公告两边空的地方照样拖得动，公告自己点得开。
     await open('首页')
     assert.deepEqual(await page.evaluate(measure), { lost: [], top: true, sidebar: true })
     await open('状况4_登录过期', '.xm-dialog')

@@ -45,8 +45,9 @@ export default function register({ check, open }) {
         }, [attribute, `已导出 1,204 条，文件名 ${'quarterly-sales-report_'.repeat(9)}.csv`])
         const [toast, action, controls] = [await boxOf(page.locator('.xm-toast')), await boxOf(page.locator('.xm-toast > button')), await boxOf(page.locator('.xm-window-controls').first())]
         const measured = JSON.stringify({ toast, action, controls })
-        assert.ok(toast.left >= contentLeft && toast.right <= controls.left, measured)
-        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom <= 96, measured)
+        // 登录页的提示跟窗口按钮并排，让在它左边；别处在最上面那一条下面。
+        assert.ok(toast.left >= contentLeft && toast.right <= width && (toast.right <= controls.left || toast.top >= controls.bottom), measured)
+        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom - toast.top <= 84, measured)
       })
     }
   }

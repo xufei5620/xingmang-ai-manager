@@ -27,8 +27,12 @@
 .xm-link:hover { text-decoration: underline; text-underline-offset: 4px; }
 
 /* 弹窗开着时窗口按钮和拖动条照样能用：它们看上去是模糊的，移上去才显出来。画在卡片底下，窗口小、卡片盖到这里时让给卡片自己的关闭按钮 */
-.xm-dialog-window { position: absolute; right: 8px; top: 8px; left: 0; height: 44px; z-index: 0; pointer-events: none; -webkit-app-region: drag; }
-.xm-overlay-root[data-signed-out='true'] .xm-dialog-window { right: 0; top: 0; }
+.xm-dialog-window { position: absolute; right: 0; top: 0; left: 0; height: var(--bar); z-index: 0; pointer-events: none; -webkit-app-region: drag; }
+.xm-dialog-window .xm-window-controls { top: calc((var(--bar) - 34px) / 2); }
+/* 登录页没有最上面那一条，窗口按钮的位置低一些 */
+.xm-overlay-root[data-signed-out='true'] { --bar: 64px; }
+.xm-overlay-root[data-signed-out='true'] .xm-dialog-window { height: 44px; }
+.xm-overlay-root[data-signed-out='true'] .xm-window-controls { top: 17px; }
 .xm-dialog-window .xm-window-controls { opacity: 0; pointer-events: auto; transition: opacity .15s; }
 .xm-dialog-window .xm-window-controls:is(:hover, :focus-within) { opacity: 1; }
 
@@ -65,9 +69,9 @@
 .xm-field-error :is(.xm-link, button):hover { text-decoration: underline; text-underline-offset: 4px; }
 
 /* 居中的是左侧栏右边那一块。最宽到右上角的窗口按钮为止，再长就折行，最多三行 */
-.xm-toast { position: absolute; top: 12px; left: calc(50% + 114px); transform: translateX(-50%); z-index: 80; min-height: 44px; width: max-content; max-width: calc(100% - 532px); border-radius: 14px; background: #14284af2; color: #fff; padding: 6px 8px 6px 18px; display: flex; align-items: center; gap: 14px; font-size: 14px; box-shadow: var(--shadow-popover); animation: xm-drop .18s ease-out; font-family: var(--font-cjk); pointer-events: auto; }
+.xm-toast { position: absolute; top: calc(var(--bar) + 10px); left: calc(50% + 114px); transform: translateX(-50%); z-index: 80; min-height: 44px; width: max-content; max-width: calc(100% - 532px); border-radius: 14px; background: #14284af2; color: #fff; padding: 6px 8px 6px 18px; display: flex; align-items: center; gap: 14px; font-size: 14px; box-shadow: var(--shadow-popover); animation: xm-drop .18s ease-out; font-family: var(--font-cjk); pointer-events: auto; }
 .xm-overlay-root[data-collapsed='true'] > .xm-toast { left: calc(50% + 30px); max-width: calc(100% - 364px); }
-.xm-overlay-root[data-signed-out='true'] > .xm-toast { left: 50%; max-width: calc(100% - 304px); }
+.xm-overlay-root[data-signed-out='true'] > .xm-toast { top: 12px; left: 50%; max-width: calc(100% - 304px); }
 .xm-toast > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 21px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .xm-toast > i { width: 10px; }
 .xm-toast > button { height: 32px; padding: 0 12px; border-radius: 9px; background: #ffffff24; font-weight: 600; flex: none; }

@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
+import type { AnnouncementsDomainEvent, AnnouncementsSnapshot } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
 import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
@@ -17,6 +18,8 @@ declare global {
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
+      /** 来了一条新公告；`popup` 是主程序要它自己弹出来。 */
+      announce(title: string, popup?: boolean): void
       /** 点了一条桌面通知。 */
       clickNotice(target: MessageTarget): void
       failView(message: string): void
@@ -158,6 +161,28 @@ const teamwork = {
   getByConversation: () => new Promise(() => undefined),
   subscribe: () => () => undefined,
 }
+const announcementListeners = new Set<(event: AnnouncementsDomainEvent) => void>()
+let announced: AnnouncementsSnapshot | null = null
+
+function publishAnnouncements(next: AnnouncementsSnapshot) {
+  announced = next
+  for (const listener of announcementListeners) listener({ type: 'changed', sessionRevision: revision, snapshot: next })
+}
+
+const announcements = {
+  getSnapshot: () => new Promise(() => undefined),
+  async open({ id }: { id: string }) {
+    calls.push(['announcement', id])
+    const announcement = announced?.items.find((item) => item.id === id)
+    // 跟主程序一样：打开就记成看过。
+    if (announced) publishAnnouncements({ ...announced, items: announced.items.map((item) => item.id === id ? { ...item, unread: false } : item), popupId: null })
+    return ok({ announcement, sections: [{ title: null, text: '活动到 1 月 3 日截止。' }], image: null })
+  },
+  subscribe(listener: (event: AnnouncementsDomainEvent) => void) {
+    announcementListeners.add(listener)
+    return () => { announcementListeners.delete(listener) }
+  },
+}
 const taskRollback = { subscribe: () => () => undefined }
 
 const companion = { getOverview: () => new Promise(() => undefined), subscribe: () => () => undefined }
@@ -224,6 +249,10 @@ window.appsHost = {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
   },
+  announce(title, popup = false) {
+    const items = [{ id: title, kind: 'announcement' as const, title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false }, ...announced?.items ?? []]
+    publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? title : null })
+  },
   clickNotice(target) {
     requested = target
     for (const listener of messageListeners) listener({ type: 'open-requested', sessionRevision: 1 })
@@ -248,7 +277,7 @@ window.appsHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements: { subscribe: () => () => undefined, getPopup: () => new Promise(() => undefined), getSnapshot: () => new Promise(() => undefined) } }) },
+  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

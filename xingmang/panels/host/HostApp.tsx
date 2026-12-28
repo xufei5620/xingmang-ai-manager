@@ -26,6 +26,7 @@ import type { SettingsActionResult } from '../pages/settings/use-settings-action
 import { Popover } from '../ui/Popover'
 import { useToast, type ToastMessage } from '../ui/Toast'
 import { AnnouncementPopup } from './announcements/AnnouncementPopup'
+import { BarAnnouncement } from './announcements/BarAnnouncement'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
 import { HostLogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
@@ -554,7 +555,6 @@ export function HostApp(props: HostAppProps) {
     balance: hostState.balance,
     // 登录正在恢复，读不了余额，也不能写成读失败；已经知道连不上了就别一直转。
     balanceLoading: hostState.balanceLoading || (hostState.phase === 'restoring' && (hostState.restoringMessage === null || signInRetry.retrying)),
-    unreadCount: messages.snapshot?.unreadCount ?? 0,
   }
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
@@ -656,6 +656,9 @@ export function HostApp(props: HostAppProps) {
     )
   }
 
+  /** 公告里的“去充值”：充值页或者设置里的那一节接通了才写。 */
+  const canRecharge = isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined
+
   /** 先后照统一的那一份；页面自己写了名字和图标的用它的。 */
   function describeEntry<TEntry extends Pick<SidebarEntry, 'label' | 'icon'> & { readonly id: string }>(entry: TEntry): TEntry {
     return { ...entry, ...pages.find(({ id }) => id === entry.id)?.entry }
@@ -670,12 +673,29 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      overHero={atHome || (activePage?.overHero && !waitingForSignIn)}
       insideApp={insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
       messagesRef={messagesRef}
       onBack={trail.current === 'conversation' || trail.current === 'teamwork' || (insideApp && !webWorkOpen) ? goBack : undefined}
+      topBar={{
+        news: hostState.authenticated && domains && readyDomains.includes('announcements') && (
+          // 换了人重新来，上一个人的公告不留在屏幕上。
+          <BarAnnouncement
+            key={`bar:${owner ?? 'signed-out'}`}
+            announcements={domains.announcements}
+            canRecharge={canRecharge}
+            onRecharge={() => openPage('recharge', 'page')}
+            onNotify={notify}
+          />
+        ),
+        messages: openFeatures.has('messages') ? {
+          unreadCount: messages.snapshot?.unreadCount ?? 0,
+          open: panel === 'messages',
+          // 一条都没有时小面板是空的，直接去消息中心看“暂无消息”。
+          onOpen: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
+        } : undefined,
+      }}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
@@ -687,15 +707,13 @@ export function HostApp(props: HostAppProps) {
         onNoticeAction: signInRetry.retry,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,
-        openPanel: panel === 'account' || panel === 'switch-account' ? 'account' : panel === 'messages' ? 'messages' : undefined,
+        accountOpen: panel === 'account' || panel === 'switch-account',
         onNavigate: (id) => openPage(id, 'sidebar'),
         onBrand: () => openPage('home', 'sidebar'),
         onSearch: () => setPanel('search'),
         onRecharge: () => openPage('recharge', 'sidebar'),
         onReloadBalance: notice ? signInRetry.retry : reloadBalance,
         onOpenAccount: () => setPanel('account'),
-        // 一条都没有时小面板是空的，直接去消息中心看“暂无消息”。
-        onOpenMessages: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
       }}
       overlays={(
         <>
@@ -756,7 +774,6 @@ export function HostApp(props: HostAppProps) {
           {panel === 'messages' && domains && (
             <MessagesPopover
               anchor={messagesRef}
-              fromSidebar={insideApp || readNarrow() ? 'collapsed' : 'expanded'}
               domains={domains}
               snapshot={messages.snapshot}
               canRecharge={openFeatures.has('recharge')}
@@ -817,7 +834,7 @@ export function HostApp(props: HostAppProps) {
             <AnnouncementPopup
               key={`announcement:${owner ?? 'signed-out'}`}
               announcements={domains.announcements}
-              canRecharge={isReady('recharge') || findSettingsPage(settingsPages, 'recharge') !== undefined}
+              canRecharge={canRecharge}
               onRecharge={() => openPage('recharge', 'page')}
             />
           )}

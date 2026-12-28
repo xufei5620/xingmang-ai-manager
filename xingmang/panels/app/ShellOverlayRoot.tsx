@@ -43,7 +43,7 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
       <DialogWindowContext.Provider value={dialogWindow}>
-        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} onKeyDown={props.onKeyDown}>
+        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
           {props.children}
           <div
             className="xm-overlay-root"

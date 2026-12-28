@@ -1,11 +1,12 @@
-/* 左侧栏、主面板和窗口按钮 */
+/* 左侧栏、主面板和窗口按钮。--bar 是最上面那一条的高，主面板、弹出菜单和提示都从它下面开始 */
+.xm-app { --bar: 44px; }
 .xm-sidebar {
   position: absolute;
   left: 0;
   top: 0;
   bottom: 0;
   width: 236px;
-  padding: 14px 12px 12px;
+  padding: 0 12px 12px;
   display: flex;
   flex-direction: column;
   transition: width .28s var(--ease-slide);
@@ -55,7 +56,7 @@
 .collapsed .xm-nav-mark { position: absolute; right: 1px; top: 0; }
 .xm-nav-item.account { width: auto; flex: 1; height: 50px; padding: 0 6px; gap: 11px; }
 .xm-nav-item.account b { font-size: 15px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.xm-nav-item.account[aria-expanded='true'], .messages[aria-expanded='true'] { background: var(--card); }
+.xm-nav-item.account[aria-expanded='true'] { background: var(--card); }
 .xm-nav-label { white-space: nowrap; transition: opacity .2s .06s; }
 
 .xm-sidebar-heading { position: relative; font-size: 13px; color: var(--ink-3); padding: 17px 11px 6px; white-space: nowrap; overflow: hidden; }
@@ -72,9 +73,7 @@
 .xm-wallet .loading { padding: 0 6px; color: var(--ink-3); }
 .xm-wallet .loading svg { animation: xm-spin 1.1s linear infinite; }
 
-.xm-account-row { margin-top: 8px; gap: 2px; display: flex; align-items: center; flex: none; }
-.messages { height: 38px; }
-.xm-unread { position: absolute; right: 1px; top: 1px; min-width: 16px; height: 16px; padding: 0 3px; border-radius: 9px; background: #cf3f33; color: #fff; font-style: normal; font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+.xm-account-row { margin-top: 8px; display: flex; align-items: center; flex: none; }
 
 .xm-notice { display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 12px; border-radius: 14px; margin-bottom: 8px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); line-height: 1.35; animation: xm-rise .2s ease-out; flex: none; }
 .xm-notice b { display: block; font-size: 14px; color: var(--ink); white-space: nowrap; }
@@ -96,7 +95,6 @@
 .collapsed .xm-nav-item.app { padding: 0 7px; }
 .collapsed .xm-nav-item.account { flex: none; width: 44px; padding: 0 4px; }
 .collapsed .xm-sidebar-heading::after { opacity: 1; }
-.collapsed .xm-account-row { flex-direction: column-reverse; gap: 4px; }
 .xm-nav-item.low-balance > svg { color: var(--danger); }
 .collapsed .xm-notice { padding: 0; height: 41px; justify-content: center; border-radius: 11px; }
 
@@ -104,7 +102,7 @@
   position: absolute;
   left: 236px;
   right: 8px;
-  top: 8px;
+  top: var(--bar);
   bottom: 8px;
   border-radius: 18px;
   background: var(--panel);
@@ -125,10 +123,11 @@
 }
 
 .xm-drag-strip { position: absolute; left: 0; right: 0; top: 0; height: 56px; -webkit-app-region: drag; }
-/* 弹窗开着时后面这两块不再拖窗口，点变暗的地方才能关掉弹窗；窗口由弹窗顶上那一条拖。 */
+/* 弹窗开着时后面这几块不再拖窗口，点变暗的地方才能关掉弹窗；窗口由弹窗顶上那一条拖。 */
 .xm-sidebar[inert], [inert] > .xm-drag-strip { -webkit-app-region: no-drag; }
 .xm-main :is(button, input, textarea, label, a), .xm-signed-out :is(button, input, textarea, label, a), .xm-window-controls button { -webkit-app-region: no-drag; }
 
+/* 登录页和出错页没有最上面那一条，按钮浮在页面右上角 */
 .xm-window-controls { position: absolute; right: 10px; top: 17px; z-index: 9; display: flex; transition: .15s; border-radius: 12px; }
 .xm-window-controls button { width: 42px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--ink-2); }
 .xm-window-controls button:hover { background: var(--hover); }
@@ -138,7 +137,7 @@
 .xm-window-controls button.close:hover { background: #cf3f33; color: #fff; }
 
 /* Mac：系统的三个按钮在左上角，标志让到下面一行 */
-[data-platform='macos'] .xm-sidebar { padding-top: 40px; }
+[data-platform='macos'] .xm-sidebar { padding-top: var(--bar); }
 
 .xm-overlay-root { position: absolute; inset: 0; pointer-events: none; z-index: 40; }
 .xm-overlay-root > * { pointer-events: auto; }
@@ -154,6 +153,7 @@
   .xm-nav-item.minor { height: 34px; margin-bottom: 4px; }
 }
 @media (max-height: 699px) {
+  .xm-app { --bar: 40px; }
   .xm-nav-item { height: 35px; }
   .xm-nav-item.app { height: 39px; }
   .xm-sidebar-heading { padding-top: 7px; }
@@ -186,7 +186,6 @@
   .collapsed .xm-nav-item.app + .app { margin-top: 1px; }
   .collapsed .xm-sidebar-heading { height: 14px; padding: 0; }
   .collapsed .xm-sidebar-heading::after { top: 6px; }
-  .collapsed .xm-account-row .messages { height: 32px; }
   .collapsed .xm-app-tile { transform: scale(.87); }
-  .collapsed .xm-account-row { margin-top: 2px; gap: 0; }
+  .collapsed .xm-account-row { margin-top: 2px; }
 }

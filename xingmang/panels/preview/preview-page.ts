@@ -12,20 +12,22 @@ import type { ToastMessage, useToast } from '../ui/Toast'
 export interface ShellLook {
   theme?: 'light' | 'dark'
   account?: SidebarAccount
-  /** 刚注册的客户，铃铛上没有数字。首页也没有作品的，写在 `useHome` 里。 */
+  /** 刚注册的客户，铃铛上没有红点。首页也没有作品的，写在 `useHome` 里。 */
   newCustomer?: boolean
   /** 左侧栏各入口的待处理件数，界面稿里有数字的那几张才写，数字在 `fixtures/shell.ts` 的 `sampleCounts`。 */
   counts?: SidebarProps['counts']
-  /** 左下角的消息，不写就是平时那几条。 */
+  /** 铃铛里的消息，不写就是平时那几条。 */
   messages?: ReadonlyArray<MessageItem>
   notice?: SidebarNotice
+  /** 窗口顶上那一行公告，不写就空着。 */
+  news?: string
   /** 不写就是全部开放。 */
   openFeatures?: OpenFeatures
   /** 打开画面以后依次点哪些按钮，按它们的读屏名字或字找。 */
   open?: string | ReadonlyArray<string>
   /** 软件一打开就在的弹窗，不是点出来的。 */
   dialog?: 'announcement' | 'search' | 'new-conversation' | 'relogin'
-  /** 一打开就在的左下角面板。 */
+  /** 一打开就在的面板：账号在左下角，消息在右上角。 */
   panel?: 'account' | 'messages'
   pageFailed?: boolean
   toast?: ToastMessage
@@ -103,7 +105,6 @@ export interface PreviewPage {
   place?: PreviewPlace
   /** 停在这一页时左边亮哪一项，不写就是 `id`。例如一段对话亮的是历史对话，开发票亮的是设置里的订单发票。 */
   highlightId?: string
-  overHero?: boolean
   /** 左侧栏收成图标的页面，例如打开的作品。左侧栏里本来就有的应用不用写。 */
   insideApp?: boolean
   /** 从别处点进来时画什么。 */
@@ -116,8 +117,6 @@ interface PreviewPageParts<Data> {
   id: string
   place: PreviewPlace
   highlightId?: string
-  /** 页面顶上是一张大图时写上，窗口按钮换成垫在图上的样子。 */
-  overHero?: boolean
   insideApp?: boolean
   /** 从别处点进来时用的示例数据；画面没写自己的 `data` 时也用它。 */
   data: Data
@@ -127,11 +126,10 @@ interface PreviewPageParts<Data> {
   draw(data: Data, context: PreviewContext): ReactNode
 }
 
-export function definePreviewPage<Data>({ id, place, highlightId, overHero, insideApp, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
+export function definePreviewPage<Data>({ id, place, highlightId, insideApp, data: usual, scenarios, draw }: PreviewPageParts<Data>): PreviewPage {
   return {
     id,
     place,
-    overHero,
     insideApp,
     highlightId,
     enter: (context) => draw(usual, context),

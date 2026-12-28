@@ -19,6 +19,10 @@
     "page": "home",
     "script": "S.pop='bell'"
   },
+  "顶部栏1_公告": {
+    "page": "home",
+    "script": "S.news=NEWS"
+  },
   "首页6_搜索": {
     "page": "home",
     "script": "S.pop='search'"

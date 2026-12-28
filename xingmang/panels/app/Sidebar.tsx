@@ -16,7 +16,6 @@ import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps } from './ty
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
-  messagesRef?: RefObject<HTMLButtonElement | null>
   /** “AI 智能体”那一行，升级提示的箭头要指着它。 */
   agentsRef?: RefObject<HTMLButtonElement | null>
 }
@@ -43,7 +42,7 @@ function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collap
 }
 
 export function Sidebar(props: SidebarProps & SidebarRefs) {
-  const { openFeatures, account, activeId, collapsed, theme, notice, openPanel } = props
+  const { openFeatures, account, activeId, collapsed, theme, notice } = props
   const entries = props.entries.filter(({ id }) => isPageOpen(id, openFeatures))
   const apps = props.apps.filter(({ id }) => isPageOpen(id, openFeatures))
   const tooltip = useSidebarTooltip(collapsed)
@@ -58,7 +57,6 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const countOf = (id: SidebarAppId) => props.counts?.[id] ?? 0
   const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
   const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
-  const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
       <div className="xm-brand-row">
@@ -142,29 +140,13 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
           type="button"
           className="xm-nav-item account"
           aria-haspopup="menu"
-          aria-expanded={openPanel === 'account'}
+          aria-expanded={props.accountOpen ?? false}
           aria-label={`${account.name} 的账号`}
           data-tip={`${account.name} 的账号`}
           onClick={props.onOpenAccount}
         >
           <Avatar name={account.name} size={36} imageUrl={account.avatarUrl} /><b className="xm-nav-label">{account.name}</b>
         </button>
-        {openFeatures.has('messages') && (
-          <button
-            ref={props.messagesRef}
-            type="button"
-            className="xm-icon-button messages"
-            title={collapsed ? undefined : '消息'}
-            aria-haspopup="menu"
-            aria-expanded={openPanel === 'messages'}
-            aria-label={account.unreadCount ? `消息，${account.unreadCount} 条未读` : '消息'}
-            data-tip="消息"
-            onClick={props.onOpenMessages}
-          >
-            <Icon name="bell" />
-            {account.unreadCount > 0 && <i className="xm-unread">{unread}</i>}
-          </button>
-        )}
       </div>
       {tooltip.element}
     </aside>

@@ -23,7 +23,6 @@ function render(change: Partial<SidebarProps> = {}): string {
       onRecharge={doNothing}
       onReloadBalance={doNothing}
       onOpenAccount={doNothing}
-      onOpenMessages={doNothing}
       onNoticeAction={doNothing}
       {...change}
     />,
@@ -76,12 +75,6 @@ describe('sidebar', () => {
     expect(html).toContain('role="status" title="正在读取余额"')
     expect(html).not.toContain('读取失败')
     expect(render({ account: { ...sidebarAccount, balanceLoading: true } })).toBe(render())
-  })
-
-  it('announces unread messages and caps the badge', () => {
-    expect(render()).toContain('aria-label="消息，2 条未读"')
-    expect(render({ account: { ...sidebarAccount, unreadCount: 120 } })).toContain('99+')
-    expect(render({ account: { ...sidebarAccount, unreadCount: 0 } })).toContain('aria-label="消息"')
   })
 
   it('shows a service notice with its action in both widths', () => {

@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict'
+import { openFixturePage } from '../fixture-readiness.mjs'
+
+const windows = [[1440, 900], [1280, 800], [960, 560]]
+
+function boxOf(locator) {
+  return locator.evaluate((element) => {
+    const { left, right, top, bottom } = element.getBoundingClientRect()
+    return { left, right, top, bottom }
+  })
+}
+
+export default function register({ check, open, visit }) {
+  for (const [width, height] of windows) {
+    check(`the announcement, the bell and the window buttons share the top bar without touching at ${width}x${height}`, async (page) => {
+      await page.setViewportSize({ width, height })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      await open('顶部栏1_公告')
+      const news = page.locator('.xm-topbar-news')
+      const main = await boxOf(page.locator('main.xm-main'))
+      const short = await boxOf(news)
+      // 短的那种居中，对着主面板的中间。
+      if (width > 1000) assert.ok(Math.abs((short.left + short.right) / 2 - (main.left + main.right + 8) / 2) < 6, JSON.stringify({ short, main }))
+      await news.locator('.text > span').evaluate((element) => { element.textContent = '元旦期间充值满五十美元赠送十美元，活动到一月三日截止，'.repeat(6) })
+      const [bar, long, bell, controls] = await Promise.all(['.xm-topbar', '.xm-topbar-news', '.xm-topbar-bell', '.xm-topbar .xm-window-controls'].map((selector) => boxOf(page.locator(selector))))
+      const measured = JSON.stringify({ bar, long, bell, controls, main })
+      assert.ok(long.left >= bar.left && long.right <= bell.left && bell.right <= controls.left && controls.right <= width, measured)
+      assert.ok([long, bell, controls].every(({ top, bottom }) => top >= 0 && bottom <= bar.bottom) && bar.bottom <= main.top, measured)
+      await news.getByRole('button', { name: '关闭这条公告' }).click()
+      assert.equal(await news.count(), 0)
+      await page.getByRole('button', { name: /^消息/ }).click()
+      const panel = await boxOf(page.getByRole('menu', { name: '消息' }))
+      assert.ok(panel.top >= bar.bottom && panel.right <= width && panel.bottom <= height, JSON.stringify({ panel, bar }))
+    })
+  }
+
+  // 系统按固定的屏幕像素把三个按钮画在左上角：从 (16, 14) 起，三个 14 像素的圆，隔 6 像素。窗口放大时页面会跟着变大，不放大时最挤。
+  check('nothing on the page sits under the three window buttons macOS draws', async (page) => {
+    for (const [width, height] of windows) {
+      await page.setViewportSize({ width, height })
+      for (const scenario of ['首页1_首页', '应用2_无限画布', 'AI智能体']) {
+        await visit(page, `/xingmang/panels/preview/index.html?platform=macos&scenario=${encodeURIComponent(scenario)}`, '.xm-topbar')
+        await page.waitForTimeout(350)
+        const covered = await page.evaluate(() => {
+          const lights = { left: 12, top: 10, right: 74, bottom: 32 }
+          return [...document.querySelectorAll('main, button, img, input')].flatMap((element) => {
+            const box = element.getBoundingClientRect()
+            const apart = box.width === 0 || box.left >= lights.right || box.right <= lights.left || box.top >= lights.bottom || box.bottom <= lights.top
+            return apart ? [] : [element.getAttribute('aria-label') ?? element.className ?? element.tagName]
+          })
+        })
+        assert.deepEqual(covered, [], `${scenario} ${width}x${height}`)
+      }
+    }
+  })
+
+  async function openHost(page) {
+    await open('首页1_首页')
+    await openFixturePage(page, new URL('/xingmang/panels/preview/apps-host.html', page.url()).href,
+      (timeout) => page.locator('.xm-topbar').waitFor({ timeout }), { label: 'top bar host' })
+  }
+  const announce = (page, title, popup) => page.evaluate(([name, pops]) => window.appsHost.announce(name, pops), [title, popup])
+  const opened = (page) => page.evaluate(() => window.appsHost.calls.filter(([name]) => name === 'announcement').map(([, id]) => id))
+  const news = (page) => page.locator('.xm-topbar-news')
+
+  check('an announcement can be read from the top bar, and is gone from it afterwards', async (page) => {
+    await openHost(page)
+    await announce(page, '元旦充值满赠')
+    await news(page).getByRole('button', { name: '元旦充值满赠' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByText('活动到 1 月 3 日截止。').waitFor()
+    assert.deepEqual(await opened(page), ['元旦充值满赠'])
+    await dialog.getByRole('button', { name: '知道了' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await news(page).count(), 0)
+  })
+
+  check('closing an announcement counts as read and does not open it or bring up an older one', async (page) => {
+    await openHost(page)
+    await announce(page, '早一点的公告')
+    await announce(page, '新的公告')
+    await news(page).getByRole('button', { name: '新的公告' }).waitFor()
+    await news(page).getByRole('button', { name: '关闭这条公告' }).click()
+    await news(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await opened(page), ['新的公告'])
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    // 又来一条新的，照样摆出来。
+    await announce(page, '更新的公告')
+    await news(page).getByRole('button', { name: '更新的公告' }).waitFor()
+  })
+
+  check('an announcement that opens by itself is not repeated on the top bar', async (page) => {
+    await openHost(page)
+    await announce(page, '1.0 发布', true)
+    await page.getByRole('dialog').waitFor()
+    assert.equal(await news(page).count(), 0)
+    await page.getByRole('dialog').getByRole('button', { name: '知道了' }).click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+    assert.equal(await news(page).count(), 0)
+  })
+}

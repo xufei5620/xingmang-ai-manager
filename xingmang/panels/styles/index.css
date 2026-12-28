@@ -5,6 +5,7 @@
 @import './base.css';
 @import './ui.css';
 @import './shell.css';
+@import './topbar.css';
 @import './dialog.css';
 @import './page.css';
 @import './settings.css';

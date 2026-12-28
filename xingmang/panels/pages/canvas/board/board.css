@@ -53,10 +53,9 @@ textarea.canvas-node-text { resize: none; user-select: text; cursor: text; }
 .canvas-node-tools button:hover { background: var(--fill); }
 .canvas-board-prompt { position: absolute; border-radius: 18px; }
 
-/* 有内容挪到标题底下时垫一层底色，标题和窗口按钮还看得清。 */
+/* 有内容挪到标题底下时垫一层底色，标题和右上角的按钮还看得清。 */
 .canvas-header-fade { position: absolute; left: 0; right: 0; top: 0; height: 76px; background: linear-gradient(var(--panel) 62%, transparent); pointer-events: none; }
-.canvas-board-header { position: absolute; z-index: 1; left: 20px; right: 150px; top: 12px; height: 44px; display: flex; align-items: center; gap: 9px; }
-[data-platform='macos'] .canvas-board-header { right: 20px; }
+.canvas-board-header { position: absolute; z-index: 1; left: 20px; right: 20px; top: 12px; height: 44px; display: flex; align-items: center; gap: 9px; }
 .canvas-board-name { height: 42px; display: flex; align-items: center; gap: 6px; font-size: 20px; font-weight: 600; white-space: nowrap; border-radius: 8px; }
 .canvas-board-name > span { overflow: hidden; text-overflow: ellipsis; }
 .canvas-board-name svg { color: var(--ink-3); }

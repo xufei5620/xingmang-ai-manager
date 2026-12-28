@@ -27,7 +27,6 @@ export const agentCovers: Readonly<Record<AgentCover, string>> = {
 /** 收着时露三行。 */
 const moreToolsShown = 15
 /** 滚过多少以后，窗口按钮底下已经不是大图了。 */
-const heroLeftBehind = 20
 
 type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer'>
 
@@ -154,16 +153,7 @@ export function AgentsPage(props: AgentsPageProps) {
   const { tools, moreTools, openToolId, arrivedToolId, onOpenTool } = props
   const [query, setQuery] = useState('')
   const [showAll, setShowAll] = useState(false)
-  const [scrolled, setScrolled] = useState(false)
   const view = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    const element = view.current
-    if (!element) return undefined
-    const read = () => setScrolled(element.scrollTop > heroLeftBehind)
-    element.addEventListener('scroll', read, { passive: true })
-    return () => element.removeEventListener('scroll', read)
-  }, [])
 
   // 刚打开时还在检测，卡片上没有按钮，等它有了再停过去。只停一次，之后客户翻到哪算哪。
   const arrived = useRef(false)
@@ -189,9 +179,9 @@ export function AgentsPage(props: AgentsPageProps) {
   const openMoreTool = moreTools.find(({ id }) => id === openToolId)
 
   return (
-    <div className="agents-page" data-scrolled={scrolled}>
+    <div className="agents-page">
       <ScrollArea viewRef={view}>
-        <div className="agents-hero" style={{ backgroundImage: `radial-gradient(330px 120px at 100% 0, #0a2450b8, #0000), url(${heroImage})` }} />
+        <div className="agents-hero" style={{ backgroundImage: `url(${heroImage})` }} />
         <h1>AI 智能体</h1>
         <p className="xm-visually-hidden" role="status">{announceProgress(tools)}</p>
         <label className="agents-search">

@@ -11,11 +11,10 @@ const recentMessages = 5
 
 export interface MessagesPopoverProps extends MessageActionsOptions {
   readonly anchor: RefObject<HTMLElement | null>
-  readonly fromSidebar: 'collapsed' | 'expanded'
   onClose(): void
 }
 
-export function MessagesPopover({ anchor, fromSidebar, onClose, ...options }: MessagesPopoverProps) {
+export function MessagesPopover({ anchor, onClose, ...options }: MessagesPopoverProps) {
   const { snapshot, navigate, openConversation } = options
   const { reading, open, readAll } = useMessageActions({
     ...options,
@@ -32,7 +31,7 @@ export function MessagesPopover({ anchor, fromSidebar, onClose, ...options }: Me
   })
   if (reading) return reading
   return (
-    <Popover anchor={anchor} width={372} label="消息" fromSidebar={fromSidebar} onClose={onClose}>
+    <Popover anchor={anchor} width={372} label="消息" onClose={onClose}>
       <div className="host-messages">
         <MessagesPanel
           messages={toMessageItems((snapshot?.items ?? []).slice(0, recentMessages).map(toMessageEntry), new Date())}
