@@ -45,7 +45,7 @@ function installFakeBridge() {
       launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
       route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
     },
-    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
+    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: setup.instructions ?? '',
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
@@ -597,6 +597,27 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await settings(page).getByText('回答尽量简洁').waitFor()
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('existing long instructions can be edited and saved up to the host limit', async (page) => {
+    const instructions = '旧'.repeat(1800)
+    await openSettings(page, { instructions }, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    const input = dialog.getByRole('textbox', { name: '自定义指令' })
+    const save = dialog.getByRole('button', { name: '保存' })
+    assert.equal(await input.inputValue(), instructions)
+    const limit = instructions + '🌟'.repeat(200)
+    await input.fill(limit + '多')
+    assert.equal(await save.isDisabled(), true)
+    await input.fill(limit)
+    assert.equal(await save.isEnabled(), true)
+    assert.match(await dialog.innerText(), /2,000 \/ 2,000/)
+    assert.match(await dialog.innerText(), /Claude Code.*Codex.*Grok/)
+    assert.match(await dialog.innerText(), /不适用于内置 DeepSeek/)
+    await save.click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: limit }]])
   })
 
   check('instructions half written are asked about before the settings close', async (page) => {

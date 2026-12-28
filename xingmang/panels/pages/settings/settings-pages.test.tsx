@@ -106,10 +106,18 @@ describe('settings pages', () => {
 })
 
 describe('custom instructions', () => {
+  it('accepts suggestions up to two thousand Unicode characters including the separator', () => {
+    const previousLimit = '字'.repeat(1498)
+    expect(appendInstruction(previousLimit, '代码附带注释')).toBe(previousLimit + '；代码附带注释')
+    const draft = '字'.repeat(1998)
+    expect(appendInstruction(draft, '🌟')).toBe(draft + '；🌟')
+    expect(appendInstruction(draft, '🌟好')).toBe(draft)
+  })
+
   it('joins sentences with one separator and leaves the text alone when it would not fit', () => {
     expect(appendInstruction('', '使用中文回答')).toBe('使用中文回答')
     expect(appendInstruction('使用中文回答。', '代码附带注释')).toBe('使用中文回答；代码附带注释')
-    const full = '字'.repeat(1498)
+    const full = '字'.repeat(1998)
     expect(appendInstruction(full, '代码附带注释')).toBe(full)
   })
 })
