@@ -145,7 +145,7 @@ const uiDomainMethods = {
 
   // 机器人（bots）
   bots: [
-    'getOverview', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder',
+    'getOverview', 'getRequestDraft', 'saveRequestDraft', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder',
     'tryDraft', 'enableDraft', 'openDraftOutput', 'printDraft', 'stopDraft', 'discardDraft',
     'updateSettings', 'updateNewsSettings', 'chooseTidyFolder', 'runNow', 'continueRun', 'stopRun',
     'pause', 'resume', 'remove', 'undoRemove', 'answerQuestion', 'decideNewFiles',

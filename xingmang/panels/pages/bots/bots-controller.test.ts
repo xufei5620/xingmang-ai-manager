@@ -211,6 +211,12 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toEqual({ page: 'create', draft: null, request: writing.request })
   })
 
+  it('lets the editor read a newer request instead of restoring the discarded one', async () => {
+    const { controller, actions } = await openDraft(allowedDraft, { discardDraft: () => ok({ useSavedRequest: true }) })
+    await actions.onDiscardDraft()
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+  })
+
   it('does not jump back to a bot opened before another one', async () => {
     const waiting = new Map<string, (value: unknown) => void>()
     const { controller, actions } = setUp({ getCompanion: ({ companionId }: { companionId: string }) => new Promise((resolve) => { waiting.set(companionId, resolve) }) })

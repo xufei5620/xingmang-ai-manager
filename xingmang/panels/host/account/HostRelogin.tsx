@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
+import { useAccountLeave } from '../../app/account-leave'
 import { ReloginDialog } from '../../app/ReloginDialog'
 import { LeaveUnsavedDialog } from '../../pages/account/LeaveUnsavedDialog'
 import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/account/SupportDraftWarning'
@@ -21,13 +22,16 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ message: string; problemCode?: string; restartNeeded?: boolean }>()
   const { pending } = useSupportWarning()
+  const { guard, question } = useAccountLeave('none')
   const [leaving, setLeaving] = useState<{ proceed(): void; switching: boolean }>()
   if (leaving && !pending) setLeaving(undefined)
 
   // 原地续登不用问。去登录页后能改登别的账号，退出这一页前先提醒。
   function leave(proceed: () => void, switching = false) {
-    if (pending) setLeaving({ proceed, switching })
-    else proceed()
+    guard(() => {
+      if (pending) setLeaving({ proceed, switching })
+      else proceed()
+    })
   }
 
   async function submit(loginPassword: string) {
@@ -74,6 +78,7 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
           onClose={() => setLeaving(undefined)}
         />
       )}
+      {question}
     </>
   )
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { PendingSupportDraft } from '../../../core/close-window-contract'
+import { useAccountLeave } from '../../app/account-leave'
 import { describeSupportLoss } from './SupportDraftWarning'
 import { FailureLine } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
@@ -22,6 +23,7 @@ interface SignOutDialogProps {
 export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardCount = 0, supportDraft, onSignOut, onClose }: SignOutDialogProps) {
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
+  const { guard, question } = useAccountLeave('before-open')
   const lost = [
     ...(supportDraft ? [describeSupportLoss(supportDraft, '退出登录')] : []),
     ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
@@ -35,11 +37,12 @@ export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardC
   }
 
   return (
-    <SettingsSubdialog label="退出登录" width={380} top={270} className="account-sign-out" closeOnScrim={false} onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" disabled={pending} onClick={() => void signOut()}>退出登录</Button></>}>
+    <SettingsSubdialog label="退出登录" width={380} top={270} className="account-sign-out" closeOnScrim={false} onClose={onClose} footer={<><Button onClick={onClose}>取消</Button><Button variant="danger" disabled={pending} onClick={() => guard(signOut)}>退出登录</Button></>}>
       <Avatar name={name} imageUrl={avatarUrl} size={56} />
       <h2>退出登录？</h2>
       <p>{lost.join('') || '对话和文件会保留在本机。'}</p>
       <FailureLine message={failure} />
+      {question}
     </SettingsSubdialog>
   )
 }
