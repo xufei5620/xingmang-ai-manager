@@ -12,11 +12,11 @@ import { MailConnectionError, type OpenMailSocket } from './imap-session'
 import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
 import { collectFrequentSenders, collectMailbox, countSenders, createMailboxId, createRunBudget, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
 import { formatDay, localDay, parseDayText } from './mail-dates'
-import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
+import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, MAX_RETRY_IDS, type StoredFilteredMail, type StoredMail, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
 import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
-  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, isEmptyReport, isUncheckable, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type MailboxOutcome,
+  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, isEmptyReport, isUncheckable, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type KnownMail, type MailboxOutcome,
 } from './mail-run'
 import { buildNotices, type MailNotices } from './mail-notices'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
@@ -604,49 +604,64 @@ export function createMailService(options: MailServiceOptions): MailService {
     return sortReports(session.reports.values()).filter(({ reportId, date }) => date === report.date && reportId !== report.reportId)
   }
 
-  async function receiveMailbox(session: Session, run: Run, mailbox: StoredMailbox, started: Date, budget: { remainingBytes: number }, isKnown: (mailId: string) => boolean, hasMail: (mailId: string) => boolean): Promise<MailboxOutcome> {
+  async function receiveMailbox(session: Session, run: Run, mailbox: StoredMailbox, started: Date, budget: { remainingBytes: number }, known: ReadonlyMap<string, KnownMail>): Promise<MailboxOutcome> {
     const { mailboxId } = mailbox
     // 授权码失效的不再连：反复拿错的去试，客户的邮箱会被锁。
     if (mailbox.health === 'credential-invalid') return { mailboxId, failure: 'credential', received: [], knownIds: [], skipped: 0 }
     const received: (StoredMail | StoredFilteredMail)[] = []
     const rules = buildRules(session)
     const important = new Set(session.profile.importantSenders)
+    const retryQueue = new Set(mailbox.retryMailIds)
+    const recheckIds = new Set<string>()
     const limit = new AbortController()
     const usualStart = resolveWindowStart(started, { receivedUntil: mailbox.receivedUntil })
     const cancelLimit = options.setTimer(() => { limit.abort() }, CONNECT_TIMEOUT_MS)
     try {
       const collection = await collectMailbox({
-        mailbox, since: resolveWindowStart(started, mailbox), isKnown, isPast: (mailId, receivedAt) => receivedAt.getTime() <= usualStart.getTime() && hasMail(mailId), budget,
+        mailbox, since: resolveWindowStart(started, mailbox), budget, retryQueue,
+        isKnown(mailId) {
+          const mail = known.get(mailId)
+          if (!mail) return false
+          if ('state' in mail ? canReuseMail(mail, rules) : 'reason' in mail && canReuseFiltered(mail, rules)) return true
+          recheckIds.add(mailId)
+          return false
+        },
+        isPast(mailId, receivedAt) {
+          if (receivedAt > usualStart) return false
+          const mail = known.get(mailId)
+          // 往回补收时，旧汇报只记了编号、还没重读成功的也得补。
+          return mail !== undefined && ('state' in mail || 'reason' in mail)
+        },
         signal: combineSignals(session, [mailboxId], [run.controller.signal]), timeUp: limit.signal,
-        onMail: (mail) => { received.push(screenMail(mailbox, mail, rules, (address) => important.has(address))) },
+        onMail: (mail) => {
+          recheckIds.delete(mail.mailId)
+          received.push(screenMail(mailbox, mail, rules, (address) => important.has(address)))
+        },
         ...(options.openSocket ? { openSocket: options.openSocket } : {}),
       })
-      return { mailboxId, failure: null, received, ...collection }
+      return { mailboxId, failure: null, received, ...collection, recheckIds, retryMailIds: [...retryQueue].slice(-MAX_RETRY_IDS) }
     } catch (error) {
       if (!(error instanceof MailConnectionError)) onError(error)
-      return { mailboxId, failure: error instanceof MailConnectionError ? error.failure : 'unreachable', received: [], knownIds: [], skipped: 0 }
+      return { mailboxId, failure: error instanceof MailConnectionError ? error.failure : 'unreachable', received: [], knownIds: [], skipped: 0, retryMailIds: [...retryQueue].slice(-MAX_RETRY_IDS) }
     } finally {
       cancelLimit()
     }
   }
 
   /** 以前收过的每一封，几份里都有的以新的那份为准。 */
-  function listKnown(session: Session): ReadonlyMap<string, StoredMail | StoredFilteredMail> {
-    const known = new Map<string, StoredMail | StoredFilteredMail>()
-    for (const report of [...sortReports(session.reports.values())].reverse()) for (const mail of [...report.filtered, ...report.mails]) known.set(mail.mailId, mail)
+  function listKnown(session: Session): ReadonlyMap<string, KnownMail> {
+    const known = new Map<string, KnownMail>()
+    for (const report of [...sortReports(session.reports.values())].reverse()) {
+      for (const mail of [...report.rechecks ?? [], ...report.filtered, ...report.mails]) known.set(mail.mailId, mail)
+    }
     return known
   }
 
   async function receiveAndAnalyze(session: Session, run: Run, started: Date): Promise<void> {
     const known = listKnown(session)
-    const rules = buildRules(session)
-    function isKnown(mailId: string): boolean {
-      const mail = known.get(mailId)
-      return mail !== undefined && ('state' in mail ? canReuseMail(mail, rules) : canReuseFiltered(mail, rules))
-    }
     const budget = createRunBudget()
     const connections = new Map(session.mailboxControllers)
-    const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, isKnown, (mailId) => known.has(mailId))))
+    const all = await Promise.all(session.profile.mailboxes.map((mailbox) => receiveMailbox(session, run, mailbox, started, budget, known)))
     requireCurrent(session)
     setPhase(session, run, 'filtering')
     const hasMail = await change(session, () => {
@@ -688,14 +703,15 @@ export function createMailService(options: MailServiceOptions): MailService {
       mailboxes: session.profile.mailboxes.map((mailbox) => {
         const outcome = outcomes.find(({ mailboxId }) => mailboxId === mailbox.mailboxId)
         if (!outcome) return mailbox
-        if (outcome.failure !== null) return { ...mailbox, health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const, missedSince: resolveMissedSince(started, mailbox), failingSince: mailbox.failingSince ?? started.toISOString() }
+        if (outcome.failure !== null) return { ...mailbox, retryMailIds: outcome.retryMailIds ?? mailbox.retryMailIds, health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const, missedSince: resolveMissedSince(started, mailbox), failingSince: mailbox.failingSince ?? started.toISOString() }
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
-        const { missedSince: _missedSince, failingSince: _failingSince, ...rest } = mailbox
+        const { missedSince: _missedSince, failingSince: _failingSince, retryMailIds: _retryMailIds, ...rest } = mailbox
         return {
           ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
           // 延迟到达或暂时缺日期的邮件，收信时间可能早于上次成功收取。保留本次实际查过的起点。
           ...(outcome.skipped > 0 ? { missedSince: resolveWindowStart(started, mailbox).toISOString() } : {}),
+          ...(outcome.retryMailIds?.length ? { retryMailIds: outcome.retryMailIds } : {}),
           senders: countSenders(mailbox.senders, isCounted ? [] : outcome.received.flatMap((mail) => 'state' in mail ? [{ address: mail.senderAddress, name: mail.senderName, receivedAt: new Date(mail.receivedAt) }] : []), started),
         }
       }),

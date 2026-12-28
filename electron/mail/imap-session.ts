@@ -32,6 +32,8 @@ export interface MailHeader {
   /** 标题栏太长，没拿全。 */
   readonly truncated: boolean
   readonly parts: readonly MailTextPart[]
+  /** 有一段无法识别。备用正文也空时，不能当作整封信都是空的。 */
+  readonly incompleteStructure?: boolean
 }
 
 export type OpenMailSocket = (host: string) => Duplex
@@ -249,16 +251,17 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
   }
 
   /** 只收问过的那几封，别的当没看见。 */
-  async function fetchItems(uids: readonly number[], items: string, scope: 'batch' | 'part' = 'batch'): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
+  async function fetchItems(uids: readonly number[], items: string, part?: MailTextPart): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
     const wanted = new Set(uids)
     const found = new Map<number, ReadonlyMap<string, ImapValue>>()
     const { ok, text, untagged } = await run('UID FETCH', `${uidSet(uids)} (${items})`)
     if (!ok) {
       // 只拒绝了这一段时还能试另一份。断开、协议错误和带状态码的拒绝仍按原来的连接失败处理。
-      if (scope === 'part' && /^NO\b(?!\s*\[)/i.test(text)) return found
+      if (part && /^NO\b(?!\s*\[)/i.test(text)) return found
       throw new MailConnectionError('unreachable')
     }
     for (const { segments } of untagged) {
+      if (typeof segments[0] !== 'string' || !/^\* +[1-9]\d* +FETCH\b/i.test(segments[0])) continue
       const values = parseImapResponse(segments)
       const list = values[3]
       if (imapText(values[2]).toUpperCase() !== 'FETCH' || !isImapList(list)) continue
@@ -267,10 +270,24 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
         const name = imapText(list[index]).toUpperCase()
         // 分段取正文时只认请求过的那一段。服务端可省略起点 <0>。
         const key = name.startsWith('BODY[HEADER.FIELDS ') ? 'BODY[HEADER]' : name.replace(/^(BODY\[[\d.]+\])<0>$/, '$1')
+        if (fields.has(key)) {
+          fields.clear()
+          break
+        }
         fields.set(key, list[index + 1])
       }
-      const uid = Number(imapText(fields.get('UID')))
-      if (wanted.has(uid) && !found.has(uid)) found.set(uid, fields)
+      const rawUid = imapText(fields.get('UID'))
+      const uid = Number(rawUid)
+      if (!/^[1-9]\d{0,9}$/.test(rawUid) || !wanted.has(uid) || found.has(uid)) continue
+      // 同一个 UID 的 FLAGS 通知可能先到。只在这一条响应里找齐请求的段、起点和字节，不拼别的响应。
+      if (part) {
+        const body = fields.get(`BODY[${part.section}]`)
+        if (typeof body !== 'string' && !Buffer.isBuffer(body)) continue
+        if (body.length < Math.min(part.size, MAX_TEXT_BYTES) || body.length > part.size) continue
+      } else if (items.includes('BODY.PEEK[HEADER')) {
+        if (fields.get('BODY[HEADER]') == null || (items.includes('BODYSTRUCTURE') && !isImapList(fields.get('BODYSTRUCTURE')))) continue
+      } else if (fields.get('INTERNALDATE') == null) continue
+      found.set(uid, fields)
     }
     return found
   }
@@ -327,7 +344,10 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
           const header = toBuffer(fields.get('BODY[HEADER]'))
           const structure = fields.get('BODYSTRUCTURE')
           if (!header || !isImapList(structure)) return null
-          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts: findMailTextParts(structure) }
+          let incompleteStructure = false
+          const parts = findMailTextParts(structure, () => { incompleteStructure = true })
+          if (incompleteStructure && !parts.length) return null
+          return { uid, receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header, truncated: header.length >= MAX_HEADER_BYTES, parts, ...(incompleteStructure ? { incompleteStructure } : {}) }
         })
       },
       fetchSenders(uids) {
@@ -335,9 +355,9 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       },
       async fetchText(uid, part) {
         if (!/^\d{1,3}(\.\d{1,3}){0,40}$/.test(part.section)) throw new ImapProtocolError()
-        const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, 'part')
+        const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, part)
         const bytes = toBuffer(fields.get(uid)?.get(`BODY[${part.section}]`))
-        if (!bytes || (bytes.length === 0 && part.size > 0)) return null
+        if (!bytes) return null
         return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES || bytes.length >= MAX_TEXT_BYTES }
       },
       close() {

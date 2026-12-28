@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { collectFrequentSenders, collectMailbox, countSenders, createMailId, createRunBudget, MAX_NEW_MAILS, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail, type MailboxAccess, type ReceivedMail } from './mail-collect'
 import { localDay } from './mail-dates'
@@ -61,6 +62,39 @@ describe('collectMailbox', () => {
     expect(skipped).toBe(2_300 - MAX_NEW_MAILS)
   })
 
+  it('never lets failed reads crowd out untried messages or counts a mail twice', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 51, max: 100 }), fc.integer({ min: 1, max: 9 }), async (size, step) => {
+      const mails = Array.from({ length: size }, (_, i) => mail(i + 1, i))
+      const known = new Set<string>()
+      const retryQueue = new Set<string>()
+      let recovered = false
+      const server = createFakeMailbox({
+        mails, credential: mailbox.credential,
+        answer(command, parameters) {
+          if (!recovered && command === 'UID FETCH' && parameters.includes('BODY.PEEK[1]') && Number(parameters.split(' ')[0]) % step === 0) return 'OK done'
+        },
+      })
+      for (let round = 0; round < 5; round += 1) {
+        server.commands.length = 0
+        recovered = round >= 3
+        const result = await collectMailbox({
+          mailbox: round === 0 ? mailbox : { ...mailbox, missedSince: since.toISOString() }, retryQueue, since, signal: new AbortController().signal, openSocket: server.openSocket,
+          isKnown: (id) => known.has(id), onMail: ({ mailId }) => {
+            expect(known.has(mailId)).toBe(false)
+            known.add(mailId)
+          },
+        })
+        const requests = server.commands.filter((line) => line.includes('BODYSTRUCTURE')).flatMap((line) => line.split(' ')[2]!.split(','))
+        expect(requests.length).toBeLessThanOrEqual(MAX_NEW_MAILS)
+        expect(new Set(requests).size).toBe(requests.length)
+        expect(known.size + result.skipped).toBe(size)
+        if (round === 2) expect(known.size).toBe(size - Math.floor(size / step))
+      }
+      expect(known.size).toBe(size)
+      expect(retryQueue.size).toBe(0)
+    }), { numRuns: 10 })
+  })
+
   it('uses the page when the plain text is empty and masks every link', async () => {
     const { received } = await collect([mail(1, 5, '', { subject: '看 https://a.test/x', html: `<p>打开<a href="https://phish.test/login">这里</a>${'。'.repeat(40)}</p><img src="https://track.bad/1.gif">` })])
     expect(received[0]!.subject).toBe('看 [链接：a.test]')
@@ -82,6 +116,21 @@ describe('collectMailbox', () => {
     expect(received.map(({ fullText }) => fullText)).toEqual(['备选正文', ''])
     expect(received[1]!.mailId).toBe(createMailId(mailbox.mailboxId, '7', 3))
     expect(skipped).toBe(2)
+  })
+
+  it.each(['short', 'corrupt'])('prefers an intact alternative over a %s body and leaves unresolved mail for retry', async (mode) => {
+    const text = '完整的邮件正文内容'
+    const html = '<p>完整的网页正文内容</p>'
+    const result = await collect([mail(1, 1, text, { html }), mail(2, 2, text), mail(3, 3, ''), mail(4, 4, '正常')], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      const match = /^([12]) \(UID BODY\.PEEK\[(\d)\]/.exec(parameters)
+      if (!match || match[1] === '1' && match[2] !== '2') return
+      const encoded = Buffer.from(match[1] === '1' ? html : text).toString('base64')
+      const content = mode === 'short' ? encoded.slice(0, 8) : '!'.repeat(encoded.length)
+      return `* ${match[1]} FETCH (UID ${match[1]} BODY[${match[2]}]<0> {${content.length}}\r\n${content})\r\nOK done`
+    })
+    expect(result.received.map(({ fullText }) => fullText)).toEqual([text, '', '正常'])
+    expect(result.skipped).toBe(1)
   })
 
   it('counts only unknown messages when the date response is incomplete', async () => {

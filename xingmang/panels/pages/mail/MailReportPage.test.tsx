@@ -52,6 +52,25 @@ describe('MailReportPage counts', () => {
     expect(html).not.toMatch(/无需处理|最新|更旧/)
   })
 
+  it('reports yesterday’s outstanding count as a snapshot without asking to retry it', () => {
+    for (const report of [quietReport, { ...empty, date: quietReport.date }]) {
+      const html = draw({ ...report, skippedCount: 3, undatedCount: 2 })
+      expect(html).toContain('当时')
+      expect(html).toMatch(/3 封(邮件)?未处理/)
+      expect(html).toContain('2 封无法确认收件日期')
+      expect(html).not.toContain('重试')
+    }
+    expect(draw({ ...empty, skippedCount: 3, undatedCount: 2 })).toContain('可点“立即更新”重试')
+  })
+
+  it('does not ask for a retry in a historical report after the mailbox recovered', () => {
+    const failed = { ...empty, status: 'mailbox-failed' as const, failedMailboxIds: ['box-qq'] }
+    const html = draw({ ...failed, date: quietReport.date })
+    expect(html).toContain('当时')
+    expect(html).not.toMatch(/重试|重新连接后/)
+    expect(draw(failed)).toContain('请检查网络后重试')
+  })
+
   it('keeps the count when all received tasks have been marked done', () => {
     const html = draw({ ...todayReport, skippedCount: 4, items: todayReport.items.map((mail) => ({ ...mail, done: true })) })
     expect(html).toContain('23 封新邮件')

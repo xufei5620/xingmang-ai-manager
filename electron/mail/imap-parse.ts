@@ -151,38 +151,42 @@ function isAttachment(node: readonly ImapValue[], parameters: number, extensions
   return false
 }
 
-/** 只认正文里的文字，附件、图片、转发进来的整封信都不下载。 */
-export function findMailTextParts(structure: ImapValue | undefined): readonly MailTextPart[] {
+/** 只认正文里的文字，附件、图片、转发进来的整封信都不下载。残缺的子项不占用备用正文的位置。 */
+export function findMailTextParts(structure: ImapValue | undefined, onIncomplete?: () => void): readonly MailTextPart[] {
   const parts: MailTextPart[] = []
   let visited = 0
 
   function visit(node: ImapValue | undefined, section: string, depth: number): void {
-    if (!isBodyStructure(node) || depth > MAX_DEPTH || visited >= MAX_VALUES || parts.length >= 20) return
+    if (!isBodyStructure(node) || depth > MAX_DEPTH || visited >= MAX_VALUES || parts.length >= 20) return onIncomplete?.()
     visited += 1
     if (isImapList(node[0])) {
       // 先排除整个附件，再进入子项。fetchText 只接受每段最多三位的编号。
       let children = 0
       while (isImapList(node[children])) {
         children += 1
-        if (children > 999) return
+        if (children > 999) return onIncomplete?.()
       }
       if (isAttachment(node, children + 1, children + 2)) return
+      if (!imapText(node[children]).trim()) return onIncomplete?.()
       for (let index = 0; index < children && parts.length < 20 && visited < MAX_VALUES; index += 1) {
         visit(node[index], section ? `${section}.${index + 1}` : String(index + 1), depth + 1)
       }
       return
     }
-    const type = imapText(node[0]).toLowerCase()
-    const subtype = imapText(node[1]).toLowerCase()
-    if (type !== 'text' || (subtype !== 'plain' && subtype !== 'html')) return
     if (isAttachment(node, 2, 7)) return
-    const size = Number(imapText(node[6]))
+    const type = imapText(node[0]).trim().toLowerCase()
+    const subtype = imapText(node[1]).trim().toLowerCase()
+    if (!type || !subtype) return onIncomplete?.()
+    if (type !== 'text' || (subtype !== 'plain' && subtype !== 'html')) return
+    const encoding = imapText(node[5]).trim().toLowerCase()
+    const octets = imapText(node[6])
+    if (!encoding || !/^\d+$/.test(octets) || !Number.isSafeInteger(Number(octets))) return onIncomplete?.()
     parts.push({
       section: section || '1',
       kind: subtype,
       charset: readCharset(node[2]),
-      encoding: imapText(node[5]).toLowerCase(),
-      size: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+      encoding,
+      size: Number(octets),
     })
   }
 

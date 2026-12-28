@@ -1,7 +1,9 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { collectMailbox } from './mail-collect'
+import { createFakeMailbox } from './mailbox-server.test-support'
 import { cleanHtmlText, cleanPlainText, splitMailParagraphs } from './mail-text'
-import { decodeCharset, decodeHeaderText, decodeMailPart, decodeTransferEncoding, parseMailHeader, parseMailSender, trimToLength } from './mime-decode'
+import { decodeCharset, decodeHeaderText, decodeMailPart, decodeTransferEncoding, parseMailHeader, parseMailSender, trimToLength, tryDecodeMailPart } from './mime-decode'
 
 const gbk = { 你: [0xc4, 0xe3], 好: [0xba, 0xc3] }
 const nihaoGbk = Buffer.from([...gbk.你, ...gbk.好])
@@ -26,6 +28,56 @@ describe('decodeCharset', () => {
 
   it('still takes UTF-8 for UTF-8 when the last character was cut in half', () => {
     expect(decodeCharset(Buffer.from('你好').subarray(0, 5), null)).toBe('你')
+  })
+})
+
+describe('tryDecodeMailPart', () => {
+  it('allows folded encodings, unknown charset detection and a genuinely empty body', () => {
+    expect(tryDecodeMailPart(Buffer.from('5L2g\r\n5aW9'), { charset: 'utf-8', encoding: 'BASE64' }, false)).toBe('你好')
+    expect(tryDecodeMailPart(Buffer.from('=E4=BD=A0=\r\n=E5=A5=BD'), { charset: 'utf8', encoding: 'quoted-printable' }, false)).toBe('你好')
+    expect(tryDecodeMailPart(nihaoGbk, { charset: 'bogus', encoding: '8bit' }, false)).toBe('你好')
+    expect(tryDecodeMailPart(Buffer.alloc(0), { charset: null, encoding: '7bit' }, false)).toBe('')
+    expect(tryDecodeMailPart(Buffer.from('\ufffd'), { charset: 'utf8', encoding: '8bit' }, false)).toBeNull()
+  })
+
+  it('only tolerates a cut final character or encoding when the download was capped', () => {
+    for (const [encoding, bytes] of [
+      ['8bit', Buffer.from('a你').subarray(0, 3)],
+      ['base64', Buffer.from('YQ')],
+      ['quoted-printable', Buffer.from('a=E')],
+    ] as const) {
+      const part = { charset: 'utf8', encoding }
+      expect(tryDecodeMailPart(bytes, part, false), encoding).toBeNull()
+      expect(tryDecodeMailPart(bytes, part, true), encoding).toBe('a')
+    }
+    for (const [encoding, raw] of [['base64', 'Y!Q='], ['quoted-printable', 'a=ZZb'], ['unsupported', 'abc']]) {
+      expect(tryDecodeMailPart(Buffer.from(raw), { charset: 'utf8', encoding }, true), encoding).toBeNull()
+    }
+    expect(tryDecodeMailPart(Buffer.alloc(512 * 1024, 65), { charset: 'utf8', encoding: '8bit' }, false)?.length).toBe(256 * 1024)
+  })
+
+  it('does not collect same-length corrupt data as a readable or empty message', async () => {
+    const mails = ['one', 'two', 'bad', 'abc', ''].map((text, index) => ({
+      uid: index + 1, text, subject: 'Fixture', receivedAt: new Date('2026-12-26T12:00:00Z'), from: 'a@example.test',
+    }))
+    const server = createFakeMailbox({
+      mails, credential: 'fixture',
+      answer(command, parameters) {
+        if (command !== 'UID FETCH' || !parameters.includes('BODY.PEEK[1]')) return
+        const uid = Number(parameters.split(' ')[0])
+        const damaged = ['!!!!', 'YWJ!', 'Yf9i'][uid - 1]
+        if (damaged) return `* ${uid} FETCH (UID ${uid} BODY[1]<0> {4}\r\n${damaged})\r\nOK done`
+      },
+    })
+    const received: string[] = []
+    const collected = await collectMailbox({
+      mailbox: { mailboxId: 'local', providerId: 'qq', address: 'fixture@qq.com', credential: 'fixture' },
+      signal: new AbortController().signal, openSocket: server.openSocket, since: new Date('2026-12-26T00:00:00Z'),
+      isKnown: () => false, onMail: ({ fullText }) => received.push(fullText),
+    })
+    expect(received).toEqual(['', 'abc'])
+    expect(collected.skipped).toBe(3)
+    expect(server.forbidden).toEqual([])
   })
 })
 
@@ -161,6 +213,8 @@ describe('random input', () => {
   it('decodes any bytes with any encoding and charset', () => {
     fc.assert(fc.property(bytes, fc.oneof(fc.string({ maxLength: 12 }), fc.constantFrom('gbk', 'utf-8', 'big5', 'iso-2022-jp', 'utf-16')), fc.constantFrom('base64', 'quoted-printable', '7bit', '', 'x'), (value, charset, encoding) => {
       expect(typeof decodeMailPart(value, { charset, encoding })).toBe('string')
+      const strict = tryDecodeMailPart(value, { charset, encoding }, false)
+      expect(strict === null || typeof strict === 'string').toBe(true)
     }), { numRuns: 400 })
   })
 

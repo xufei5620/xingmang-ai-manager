@@ -8,6 +8,9 @@ import { parseDayText } from './mail-dates'
 import type { MailBlockReason, MailSensitivity } from './mail-rules'
 import { isMailProviderId, normalizeMailAddress } from './providers'
 
+/** 只存本机的邮件编号，限制连续手动更新时在设置文件里占用的空间。 */
+export const MAX_RETRY_IDS = 5_000
+
 export interface StoredMailbox {
   readonly mailboxId: string
   readonly providerId: MailProviderId
@@ -19,6 +22,8 @@ export interface StoredMailbox {
   readonly receivedUntil: string | null
   /** 上一次没连上，或者没收完：从什么时候起的信还没收到。下次从这里接着看，全收完了才去掉。 */
   readonly missedSince?: string
+  /** 信头或正文没收到的，先试过的排在前面。 */
+  readonly retryMailIds?: readonly string[]
   /** 从什么时候起要客户处理的。同一次连不上只算一次，连上了就去掉。 */
   readonly failingSince?: string
   /** 最近 30 天来信的人，只在本机数，不发给 AI。 */
@@ -118,6 +123,13 @@ export interface StoredFilteredMail {
   readonly wasSent?: true
 }
 
+/** 规则变化后需要重读，但还没读到。不能再当作已收，也不能忘掉可能已经扣过费。 */
+export interface StoredRecheck {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly wasSent: boolean
+}
+
 export interface StoredReport {
   readonly reportId: string
   readonly date: string
@@ -127,6 +139,7 @@ export interface StoredReport {
   readonly status: MailReportStatus
   readonly mails: readonly StoredMail[]
   readonly filtered: readonly StoredFilteredMail[]
+  readonly rechecks?: readonly StoredRecheck[]
   /** 每个邮箱还有几封没读，键是邮箱编号。 */
   readonly skipped: Readonly<Record<string, number>>
   /** 没读的里面，收信日期还不能确定的数量。旧汇报没有这一项。 */
@@ -229,7 +242,7 @@ function parse<T>(read: () => T): T | null {
 }
 
 function readMailbox(value: unknown): StoredMailbox {
-  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, failingSince, senders } = record(value)
+  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
   return {
     mailboxId: identifier(mailboxId),
     providerId: isMailProviderId(providerId) ? providerId : fail(),
@@ -238,6 +251,7 @@ function readMailbox(value: unknown): StoredMailbox {
     health: oneOf(health, healths),
     receivedUntil: optional(receivedUntil, moment),
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
+    ...(retryMailIds === undefined ? {} : { retryMailIds: list(retryMailIds, MAX_RETRY_IDS, identifier) }),
     ...(failingSince === undefined ? {} : { failingSince: moment(failingSince) }),
     senders: list(senders, 500, (item) => {
       const sender = record(item)
@@ -380,6 +394,10 @@ export function parseMailReport(value: unknown): StoredReport | null {
           ...(mail.wasSent === true ? { wasSent: true as const } : {}),
         }
       }),
+      ...(report.rechecks === undefined ? {} : { rechecks: list(report.rechecks, 25_000, (item) => {
+        const mail = record(item)
+        return { mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), wasSent: flag(mail.wasSent) }
+      }) }),
       skipped,
       ...(undated && { undated }),
       failedMailboxIds: list(report.failedMailboxIds, 100, identifier),

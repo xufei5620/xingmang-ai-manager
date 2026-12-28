@@ -12,27 +12,30 @@ const charsetAliases: Readonly<Record<string, string | null>> = {
   'us-ascii': null, ascii: null, 'unknown-8bit': null, 'x-unknown': null, default: null, binary: null,
 }
 
-function decodeStrictUtf8(bytes: Uint8Array): string | null {
-  try {
-    // stream：正文按上限截断时，最后一个字可能只剩一半，那不算错。
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true })
-  } catch {
-    return null
-  }
-}
+type DecodeMode = 'lenient' | 'complete' | 'truncated'
 
-export function decodeCharset(bytes: Uint8Array, charset: string | null): string {
+export function decodeCharset(bytes: Uint8Array, charset: string | null, mode: DecodeMode = 'lenient'): string {
   // 编码词里可能写成 utf-8*en，星号后面是语种。
   const name = (charset ?? '').trim().replace(/^["']|["']$/g, '').split('*')[0].toLowerCase()
   const label = Object.hasOwn(charsetAliases, name) ? charsetAliases[name] : name
+  const fatal = mode !== 'lenient'
+  let decoder: TextDecoder | undefined
   if (label) {
     try {
-      return new TextDecoder(label).decode(bytes)
+      decoder = new TextDecoder(label, { fatal })
     } catch {
       // 不认识的字符集，当成没写。
     }
   }
-  return decodeStrictUtf8(bytes) ?? new TextDecoder('gb18030').decode(bytes)
+  if (!decoder) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: mode !== 'complete' })
+    } catch {
+      decoder = new TextDecoder('gb18030', { fatal })
+    }
+  }
+  // 只有主动截断才允许尾字不完整。已知字符集解码失败时不能再猜一种把坏字节变成可读的字。
+  return decoder.decode(bytes, { stream: mode === 'truncated' })
 }
 
 function hexValue(code: number): number {
@@ -42,8 +45,8 @@ function hexValue(code: number): number {
   return -1
 }
 
-/** 不合规矩的 = 原样留着，不丢字。 */
-function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
+/** 标题里不合规矩的 = 原样留着。收正文时要能分清坏数据和合法的空信。 */
+function decodeQuotedPrintable(bytes: Uint8Array, mode: DecodeMode = 'lenient'): Buffer {
   const output = Buffer.allocUnsafe(bytes.length)
   let length = 0
   let index = 0
@@ -55,7 +58,10 @@ function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
     // 行尾的 = 是“这一行没完”，后面可能还跟着空格。
     let next = index + 1
     while (next < bytes.length && (bytes[next] === 32 || bytes[next] === 9)) next += 1
-    if (next >= bytes.length) break
+    if (next >= bytes.length) {
+      if (mode === 'complete') throw new Error('邮件正文编码不完整')
+      break
+    }
     if (bytes[next] === 10 || (bytes[next] === 13 && bytes[next + 1] === 10)) {
       index = next + (bytes[next] === 13 ? 2 : 1)
       continue
@@ -66,25 +72,49 @@ function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
       output[length++] = high * 16 + low
       index += 3
     } else {
+      if (mode === 'truncated' && next === bytes.length - 1 && (high >= 0 || bytes[next] === 13)) break
+      if (mode !== 'lenient') throw new Error('邮件正文编码无效')
       output[length++] = bytes[index++]
     }
   }
   return output.subarray(0, length)
 }
 
-export function decodeTransferEncoding(bytes: Buffer, encoding: string): Buffer {
+export function decodeTransferEncoding(bytes: Buffer, encoding: string, mode: DecodeMode = 'lenient'): Buffer {
   switch (encoding.trim().toLowerCase()) {
-    case 'base64':
-      return Buffer.from(bytes.toString('latin1'), 'base64')
+    case 'base64': {
+      const encoded = bytes.toString('latin1').replace(/[ \t\r\n]/g, '')
+      // Buffer.from 会静默跳过坏字节。主动截断时末组可能没收全，前面的字符仍要逐一合法。
+      if (mode !== 'lenient' && !/^[a-zA-Z0-9+/]*={0,2}$/.test(encoded)) throw new Error('邮件正文编码无效')
+      const decoded = Buffer.from(encoded, 'base64')
+      if (mode === 'complete' && decoded.toString('base64') !== encoded) throw new Error('邮件正文编码不完整')
+      return decoded
+    }
     case 'quoted-printable':
-      return decodeQuotedPrintable(bytes)
+      return decodeQuotedPrintable(bytes, mode)
+    case '7bit':
+    case '8bit':
+    case 'binary':
+      return bytes
     default:
+      if (mode !== 'lenient') throw new Error('邮件正文编码无法识别')
       return bytes
   }
 }
 
-export function decodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>): string {
-  return decodeCharset(decodeTransferEncoding(bytes.subarray(0, MAX_TEXT_BYTES), part.encoding), part.charset)
+export function decodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>, mode: DecodeMode = 'lenient'): string {
+  return decodeCharset(decodeTransferEncoding(bytes.subarray(0, MAX_TEXT_BYTES), part.encoding, mode), part.charset, mode)
+}
+
+/** 解不出正文就试另一份，不能拿坏数据过滤关键词或交给 AI。空字符串仍是成功。 */
+export function tryDecodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>, truncated: boolean): string | null {
+  const mode = truncated || bytes.length > MAX_TEXT_BYTES ? 'truncated' : 'complete'
+  try {
+    const text = decodeMailPart(bytes, part, mode)
+    return text.includes('\ufffd') && !/[^\s\ufffd]/.test(text) ? null : text
+  } catch {
+    return null
+  }
 }
 
 const encodedWord = /=\?([^?\s]{1,60})\?([bBqQ])\?([^?]*)\?=/g

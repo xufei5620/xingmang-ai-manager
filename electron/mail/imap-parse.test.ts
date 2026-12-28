@@ -32,9 +32,9 @@ describe('parseImapResponse', () => {
           return [...dates, 'OK dates'].join('\r\n')
         }
         if (!parameters.includes('BODYSTRUCTURE')) return
-        const lines = mails.map(({ uid, subject }) => {
+        const lines = mails.map(({ uid, subject, text }) => {
           const header = `From: Studio <desk@studio.test>\r\nSubject: ${subject}\r\n\r\n`
-          const part = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "BASE64" 40 1)'
+          const part = `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "BASE64" ${Buffer.from(text).toString('base64').length} 1)`
           const body = uid === 3 ? part.slice(0, -1) : uid === 4 ? '('.repeat(60) + part + ' "MIXED")'.repeat(60) : part
           return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ${body} BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {${header.length}}\r\n${header})`
         })
@@ -122,6 +122,14 @@ describe('findMailTextParts', () => {
 
   it('finds the text of a simple mail', () => {
     expect(findMailTextParts(structure(plain))).toEqual([{ section: '1', kind: 'plain', charset: 'gb2312', encoding: 'base64', size: 400 }])
+  })
+
+  it('distinguishes a zero size from an absent or invalid octet count in a child', () => {
+    for (const size of ['NIL', '-2', '4.5', '1e2', 'bad', '12345678901234567890']) {
+      const nested = structure(`(${plain.replace('400', size)}${html} "ALTERNATIVE")`)
+      expect(findMailTextParts(nested).map(({ section }) => section), size).toEqual(['2'])
+    }
+    expect(findMailTextParts(structure(plain.replace('400', '0')))[0]?.size).toBe(0)
   })
 
   it('numbers nested parts and leaves attachments alone', () => {

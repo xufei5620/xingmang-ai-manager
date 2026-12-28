@@ -124,7 +124,7 @@ function StoppedNotice({ data, report, actions }: { data: MailData; report: Mail
   )
 }
 
-function reportBanner(report: MailReport, hasPending: boolean) {
+function reportBanner(report: MailReport, hasPending: boolean, today: string) {
   const { status, receivedCount, skippedCount, undatedCount = 0 } = report
   if (status === 'running' || skippedCount === 0) return { headline: reportHeadline(report) }
 
@@ -138,6 +138,8 @@ function reportBanner(report: MailReport, hasPending: boolean) {
   } else if (undatedCount > 0) {
     note += `其中 ${undatedCount} 封无法确认收件日期。`
   }
+  // 历史汇报保留生成时的数量，后续的汇报可能已经补收。
+  if (report.date < today) return allSkipped ? { headline: `当时有 ${headline}`, note } : { headline, note: `当时${note}` }
   return { headline, note: `${note}可点“立即更新”重试。` }
 }
 
@@ -151,9 +153,13 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const { reply, due, other } = groupMails(report.items)
   const hasPending = report.items.some(({ done, bucket, needsLook, suspicious }) => !done && (bucket !== 'other' || needsLook || suspicious))
   const nothingLeft = reply.length + due.length === 0 && !hasPending
-  const { headline, note } = reportBanner(report, hasPending)
+  const { headline, note } = reportBanner(report, hasPending, today)
   const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
+  const recovered = report.date < today && failed.length > 0 && failed.every(({ health }) => health === 'ok')
+  const waitingText = running ? '正在分析邮件'
+    : report.status !== 'mailbox-failed' ? '分析完成后可查看原文'
+      : recovered ? '当时未能收取邮件' : '重新连接后可查看邮件'
   const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
   function markImportant(chosen: MailItem) {
@@ -186,7 +192,11 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
                 <h1 aria-live="polite">{headline}</h1>
                 {note && <p>{note}</p>}
               </div>
-              {failed.map(({ mailboxId, providerId, health }) => (
+              {failed.map(({ mailboxId, providerId, health }) => report.date < today && health === 'ok' ? (
+                <div key={mailboxId} className="mail-notice" role="status">
+                  <div><Icon name="check" size={21} /><div><b>{mailProviderNames[providerId]}当时连接失败</b><span>邮箱已重新连接。</span></div></div>
+                </div>
+              ) : (
                 <div key={mailboxId} className="mail-notice" role="status">
                   <div>
                     <Icon name="unplug" size={21} />
@@ -208,7 +218,7 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
           </ScrollArea>
         </div>
         <div className="mail-side">
-          {hidden ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{running ? '正在分析邮件' : report.status === 'mailbox-failed' ? '重新连接后可查看邮件' : '分析完成后可查看原文'}</span></div>
+          {hidden ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{waitingText}</span></div>
             : mail ? <MailReader key={mail.mailId} mail={mail} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
               : <OtherMails report={report} others={other} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
         </div>

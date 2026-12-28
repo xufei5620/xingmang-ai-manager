@@ -392,6 +392,105 @@ describe('a normal day', () => {
 })
 
 describe('retrying individual unreadable messages', () => {
+  function hideBodies(bench: MailBench, limit: number) {
+    const attempts: number[] = []
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.includes('BODY.PEEK[1]')) return
+      const uid = Number(parameters.split(' ')[0])
+      attempts.push(uid)
+      if (uid <= limit) return 'OK done'
+    }
+    return attempts
+  }
+
+  it('lets the 51st message through after a restart even if the first 50 still cannot be read', async () => {
+    const bench = await createConnected(51)
+    const attempts = hideBodies(bench, 50)
+    expect(await bench.accept()).toMatchObject({ receivedCount: 0, skippedCount: 51 })
+    expect(attempts.splice(0)).toHaveLength(50)
+    await bench.service.dispose()
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    const result = await next.runNow()
+    expect(result).toMatchObject({ receivedCount: 1, skippedCount: 50, items: [{ subject: '茶杯 51' }] })
+    expect(attempts).toHaveLength(50)
+    expect(new Set(attempts).size).toBe(50)
+    delete next.servers.qq.options.answer
+    await next.advance(DAY)
+    expect(await next.latest()).toMatchObject({ receivedCount: 50, skippedCount: 0 })
+    await next.runNow()
+    const sent = next.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))
+    expect(sent.sort()).toEqual(next.servers.qq.options.mails.map(({ subject }) => subject).sort())
+  })
+
+  it('does not let the first slow body block the rest of the same header batch on every run', async () => {
+    const bench = await createConnected(3)
+    let stalled = 0
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.startsWith('1 (UID BODY.PEEK[1]')) {
+        stalled += 1
+        return 'silent'
+      }
+    }
+    unwrap(await bench.service.acceptAndStart({ clientRequestId: nextRequestId(), aiFamily: 'deepseek' }))
+    await bench.until(() => stalled === 1)
+    await bench.advance(60_000)
+    expect(await bench.latest()).toMatchObject({ status: 'mailbox-failed', receivedCount: 0 })
+    unwrap(await bench.service.runNow({ clientRequestId: nextRequestId() }))
+    await bench.until(() => stalled === 2)
+    await bench.advance(60_000)
+    expect(await bench.latest()).toMatchObject({ status: 'ready', receivedCount: 2, skippedCount: 1 })
+    expect(bench.model.calls[0]!.mails.map(({ subject }) => subject)).toEqual(['茶杯 2', '茶杯 3'])
+  })
+
+  it('reserves half for untried mail, including older mail, and rotates failures behind earlier retries', async () => {
+    const bench = await createConnected(80)
+    const attempts = hideBodies(bench, 50)
+    await bench.accept()
+    attempts.length = 0
+    for (let uid = 81; uid <= 130; uid += 1) arrive(bench, uid)
+    const second = await bench.runNow()
+    expect(second).toMatchObject({ receivedCount: 25, skippedCount: 105 })
+    expect(attempts).toHaveLength(50)
+    expect(attempts).toContain(80)
+    const retried = attempts.splice(0).filter((uid) => uid <= 50)
+    expect(retried).toHaveLength(25)
+    await bench.runNow()
+    expect(new Set([...retried, ...attempts.filter((uid) => uid <= 50)]).size).toBe(50)
+  })
+
+  it('does not count a failed recheck twice and applies the current rules when it recovers tomorrow', async () => {
+    const bench = await createConnected(2)
+    await allow(bench, { blockedKeywords: ['茶杯'] })
+    expect(await bench.accept()).toMatchObject({ receivedCount: 2, filtered: { custom: 2 } })
+    await allow(bench, { blockedKeywords: [] })
+    hideBodies(bench, 2)
+    const failed = await bench.runNow()
+    expect(failed).toMatchObject({ receivedCount: 0, skippedCount: 2, items: [], filtered: { custom: 0 } })
+    await allow(bench, { blockedKeywords: ['茶杯 2'] })
+    delete bench.servers.qq.options.answer
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 2, skippedCount: 0, filtered: { custom: 1 } })
+    await bench.runNow()
+    expect(bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))).toEqual(['茶杯 1'])
+  })
+
+  it('preserves a prior handover through a failed recheck and never sends it again automatically', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    await allow(bench, { blockedKeywords: ['茶杯'] })
+    expect(await bench.runNow()).toMatchObject({ filtered: { custom: 1 } })
+    await allow(bench, { blockedKeywords: [] })
+    hideBodies(bench, 1)
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 0, skippedCount: 1, filtered: { custom: 0 } })
+    await bench.service.dispose()
+    delete bench.servers.qq.options.answer
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    await next.advance(DAY)
+    expect(await next.latest()).toMatchObject({ receivedCount: 1, skippedCount: 0, rerun: { mayHaveCharged: true } })
+    await next.runNow()
+    expect(next.model.calls).toHaveLength(0)
+  })
+
   function breakHeaders(bench: MailBench, broken: readonly number[]) {
     bench.servers.qq.options.answer = (command, parameters) => {
       if (command !== 'UID FETCH' || !parameters.includes('BODYSTRUCTURE')) return
@@ -399,7 +498,9 @@ describe('retrying individual unreadable messages', () => {
       const headers = uids.map((uid) => {
         if (broken.includes(uid)) return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ("TEXT" "PLAIN"))`
         const subject = `Subject: ${encodeWord(`茶杯 ${uid}`)}\r\n\r\n`
-        return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL NIL "BASE64" 80 1) BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {${subject.length}}\r\n${subject})`
+        const text = bench.servers.qq.options.mails.find((mail) => mail.uid === uid)!.text
+        const encoded = Buffer.from(text).toString('base64').replace(/(.{76})/g, '$1\r\n')
+        return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL NIL "BASE64" ${encoded.length} 1) BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {${subject.length}}\r\n${subject})`
       })
       return [...headers, 'OK done'].join('\r\n')
     }
@@ -420,6 +521,32 @@ describe('retrying individual unreadable messages', () => {
     expect(await bench.latest()).toMatchObject({ receivedCount: count - received, skippedCount: 0 })
     const subjects = bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))
     expect(subjects.sort()).toEqual(bench.servers.qq.options.mails.map(({ subject }) => subject).sort())
+  })
+
+  it('rotates missing headers as well as missing bodies', async () => {
+    const bench = await createConnected(51)
+    breakHeaders(bench, Array.from({ length: 50 }, (_, index) => index + 1))
+    expect(await bench.accept()).toMatchObject({ receivedCount: 0, skippedCount: 51 })
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 1, skippedCount: 50, items: [{ subject: '茶杯 51' }] })
+  })
+
+  it.each(['short', 'corrupt'])('sends only the recovered full text after a %s reply, even after a status-only update', async (damage) => {
+    const bench = await createConnected(3)
+    const body = Buffer.from(bench.servers.qq.options.mails[1]!.text).toString('base64').replace(/(.{76})/g, '$1\r\n')
+    let data = damage === 'short' ? body.slice(0, 8) : '!'.repeat(body.length)
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.startsWith('2 (UID BODY.PEEK[1]')) return
+      return `* 2 FETCH (UID 2 FLAGS ())\r\n* 2 FETCH (UID 2 BODY[1]<0> {${data.length}}\r\n${data})\r\nOK done`
+    }
+    expect(await bench.accept()).toMatchObject({ receivedCount: 2, skippedCount: 1 })
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 2, skippedCount: 1 })
+    data = body
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 1, skippedCount: 0 })
+    await bench.runNow()
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 1', '茶杯 3'], ['茶杯 2']])
+    expect(bench.model.calls[1]!.mails[0]).toMatchObject({ text: bench.servers.qq.options.mails[1]!.text, truncated: false })
   })
 
   it('does not send a missing body as empty or discard the other two messages', async () => {

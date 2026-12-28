@@ -70,6 +70,24 @@ describe('putting a day together', () => {
     const merged = mergeReceived(storedReport(), storedReport({ mails: [storedMail('1', { state: 'unsent' })] }), [outcome()], () => undefined, mailRules())
     expect(merged.mails[0]!.state).toBe('waiting')
   })
+
+  it('keeps only the identity and handover flag while a recheck is outstanding and drops them on disconnect', () => {
+    const mail = storedMail('1', { truncated: true })
+    const previous = storedReport({ mails: [mail] })
+    const recheck = { mailId: mail.mailId, mailboxId: mailboxA, wasSent: false }
+    const pending = mergeReceived(storedReport(), previous, [outcome({ skipped: 1, recheckIds: new Set([mail.mailId]) })], () => undefined, mailRules({ blockedKeywords: ['官司'] }))
+    expect(pending).toMatchObject({ mails: [], filtered: [], rechecks: [recheck], skipped: { [mailboxA]: 1 } })
+    expect(parseMailReport(JSON.parse(JSON.stringify(pending)))).toEqual(pending)
+    expect(parseMailReport({ ...pending, rechecks: [{ ...recheck, wasSent: 'no' }] })).toBeNull()
+    const sent = adoptOutcomes(pending, storedReport({ mails: [{ ...mail, state: 'sent' }] }))
+    expect(sent.rechecks).toEqual([{ ...recheck, wasSent: true }])
+    const restored = mergeReceived(storedReport(), sent, [outcome({ received: [storedMail('1')] })], () => undefined, mailRules())
+    expect(restored.mails[0]?.state).toBe('unknown')
+    expect(selectBatch(restored, mailRules()).mails).toEqual([])
+    const disconnected = removeMailbox(sent, mailboxA)
+    expect(listMailboxIds([disconnected], []).size).toBe(0)
+    expect(disconnected.rechecks).toEqual([])
+  })
 })
 
 describe('choosing what to send', () => {
