@@ -60,7 +60,7 @@ describe('hosted conversations for scheduled tasks', () => {
     expect(events.map(({ type }) => type)).toEqual([
       'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
     ])
-    expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了', stillOpen: false })
+    expect(events.at(-1)).toEqual({ conversationId, clientRequestId: number, type: 'completed', text: '做好了', stillOpen: false })
   })
 
   it('names the files that wait, never their folders, and knows what can only be declined', async () => {

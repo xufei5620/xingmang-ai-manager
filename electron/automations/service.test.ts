@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { connectHostedChats } from '../native-chat/internal/hosted-chats'
+import { account, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import type { AutomationNotice } from './conversation-port'
+import type { AutomationConversationPort, AutomationNotice } from './conversation-port'
 import { createFakeConversations } from './fake-conversations.test-support'
+import { createHostedConversations } from './hosted-conversations'
 import { AutomationStoreError } from './account-file'
 import { createAutomationService } from './service'
 import type { AutomationStore, LoadedAutomationState } from './store'
@@ -20,7 +23,7 @@ function requestId(index: number): string {
   return `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
 }
 
-function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
+function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationConversationPort) {
   let current = start.getTime()
   const timers = new Set<{ callback: () => void; at: number }>()
   const files = new Map<string, string>()
@@ -55,7 +58,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
   function open() {
     return createAutomationService({
       store,
-      conversations: conversations.port,
+      conversations: port ?? conversations.port,
       host: {
         notify: (notice) => notices.push(notice),
         chooseFolder: async () => ({ folderId: 'folder-1', displayName: '店里' }),
@@ -217,6 +220,7 @@ describe('automation service', () => {
     await fixture.advanceTo(nine)
     fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
     await fixture.settle()
+    await fixture.service.suspend()
     await fixture.crash()
     expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'awaiting-answer', pendingRequestId: null })
     fixture.conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: null })
@@ -231,6 +235,7 @@ describe('automation service', () => {
     await fixture.advanceTo(nine)
     fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
     await fixture.settle()
+    await fixture.service.suspend()
     await fixture.crash()
     await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
     expect(fixture.conversations.sent).toHaveLength(1)
@@ -248,6 +253,7 @@ describe('automation service', () => {
     await fixture.advanceTo(nine)
     fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
     await fixture.settle()
+    await fixture.service.suspend()
     await fixture.crash()
     fixture.conversations.behavior.readNewAnswer = () => new Promise(() => undefined)
     expect((await fixture.overview()).runs[0].status).toBe('awaiting-answer')
@@ -345,6 +351,7 @@ describe('automation service', () => {
     await fixture.settle()
     expect((await fixture.service.rememberAnswer({ runId, text })).ok).toBe(false)
     fixture.conversations.behavior.readNewAnswer = async () => '已用密码 hunter2 登录。'
+    await fixture.service.suspend()
     await fixture.crash()
     await fixture.overview()
     const overview = await fixture.overview()
@@ -379,6 +386,7 @@ describe('automation service', () => {
     expect(await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'other' })).toMatchObject({ ok: false, error: { code: 'REQUEST_EXPIRED' } })
     expect((await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'a1' })).ok).toBe(true)
     expect(fixture.conversations.declined).toEqual(['a1'])
+    await fixture.service.suspend()
     await fixture.crash()
     expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', pendingRequestId: null, pendingChange: null, declineOnly: false, resume: 'continue' })
   })
@@ -573,6 +581,178 @@ describe('automation service', () => {
     await fixture.service.switchAccount(alice)
     expect((await fixture.overview()).runs).toMatchObject([{ status: 'unconfirmed', resume: null, pendingRequestId: null }])
     expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it.each(['answer', 'confirmation'] as const)('never treats an interrupted %s as a confirmed stop after a crash', async (kind) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind, requestId: 'pending', canRemember: true })
+    const [waiting] = (await fixture.overview()).runs
+    if (kind === 'confirmation') {
+      expect(await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'pending' })).toMatchObject({ ok: true })
+    }
+    await fixture.crash()
+    expect((await fixture.overview()).runs).toMatchObject([
+      { status: 'unconfirmed', resume: null, pendingRequestId: null, pendingChange: null, declineOnly: false },
+    ])
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it.each(['answer', 'confirmation'] as const)('keeps an interrupted %s view-only if the last save was lost', async (kind) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind, requestId: 'pending', canRemember: false })
+    await fixture.settle()
+    fixture.disk.failing = true
+    const quitting = fixture.service.suspend({ chatStopped: Promise.resolve() })
+    fixture.conversations.emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: true })
+    await quitting
+    expect(fixture.errors).toHaveLength(1)
+    fixture.disk.failing = false
+    await fixture.crash()
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'unconfirmed', resume: null, pendingRequestId: null, requestCount: 1 })
+    expect(run).not.toHaveProperty('updateInterrupted')
+    expect(await fixture.service.continueRun({ runId: run.runId, clientRequestId: requestId(4) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    await fixture.settle()
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it.each(['before', 'during', 'after-drain'] as const)('saves the current answer %s quit cleanup without resending', async (when) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    const complete = () => fixture.conversations.emit(conversationId, {
+      type: 'completed', clientRequestId, text: '# 日报\n**共 41 单**。已整理。', costLabel: '一次', stillOpen: false,
+    })
+    if (when === 'before') complete()
+    let drain = (): void => undefined
+    const chatStopped = new Promise<void>((resolve) => { drain = resolve })
+    const quitting = fixture.service.suspend({ chatStopped, updateFrom: '1.0.0' })
+    if (when === 'after-drain') drain()
+    await fixture.settle()
+    if (when !== 'before') {
+      await fixture.advanceTo(new Date(nine.getTime() + 380))
+      complete()
+      await fixture.settle()
+    }
+    const saved = JSON.parse(fixture.files.get('1')!).runs[0]
+    drain()
+    await quitting
+    expect(saved).toMatchObject({ status: 'completed', summary: '共 41 单', costLabel: '一次' })
+    await fixture.service.switchAccount(alice)
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'completed', summary: '共 41 单', resume: null, requestCount: 1 })
+    expect(run).not.toHaveProperty('updateInterrupted')
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect(fixture.conversations.listenerCount()).toBe(1)
+  })
+
+  it('retains the real chat answer when quitting between the last token and tool closure', async () => {
+    let release = (): void => undefined
+    const closing = new Promise<void>((resolve) => { release = resolve })
+    let reportClosing = (): void => undefined
+    const startedClosing = new Promise<void>((resolve) => { reportClosing = resolve })
+    const home = createChatFixture({
+      onSendMessage() {
+        const adapter = home.operations[0]
+        const close = adapter.close
+        adapter.close = async (options) => {
+          reportClosing()
+          await closing
+          return close(options)
+        }
+        return { deltas: ['做好了'], completionText: '做好了。请查看。' }
+      },
+    })
+    const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: createChatFixture().chat })
+    const port = createHostedConversations(() => chats.port('automation'), { pathOf: async () => null })
+    const fixture = createFixture(nine, port)
+    try {
+      await fixture.service.switchAccount(account)
+      expect(await fixture.service.tryTask({ taskId: null, draft, clientRequestId: requestId(1) })).toMatchObject({ ok: true })
+      // 真对话索引需要写盘，等工具自己进入关闭流程再让退出与它交错。
+      await startedClosing
+      const chatStopped = home.chat.quiesce()
+      const quitting = fixture.service.suspend({ chatStopped, updateFrom: '1.0.0' })
+      await fixture.settle()
+      await fixture.advanceTo(new Date(nine.getTime() + 380))
+      release()
+      await chatStopped
+      await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+      await quitting
+      await fixture.service.switchAccount(account)
+      expect((await fixture.overview()).runs).toMatchObject([
+        { status: 'completed', summary: '做好了', requestCount: 1, resume: null },
+      ])
+      expect(home.beginTurn).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      await fixture.service.dispose()
+      await chats.dispose()
+      await cleanUpServices()
+    }
+  })
+
+  it('captures a completion reported by the direct stop and suppresses a private summary', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', canRemember: false, requestId: 'private' })
+    fixture.conversations.emit(conversationId, { type: 'resolved' })
+    await fixture.settle()
+    fixture.conversations.behavior.stop = async () => {
+      fixture.conversations.emit(conversationId, { type: 'completed', clientRequestId, text: '不要保留这句话', stillOpen: false })
+    }
+    await fixture.service.suspend()
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'completed', summary: '', resume: null }])
+    expect(JSON.stringify([...fixture.files, fixture.notices])).not.toContain('不要保留这句话')
+  })
+
+  it('does not let a different request settle a run before or during quit', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId, clientRequestId }] = fixture.conversations.sent
+    const other = { type: 'completed', clientRequestId: 'earlier', text: '旧的', stillOpen: false } as const
+    fixture.conversations.emit(conversationId, other)
+    await fixture.settle()
+    const quitting = fixture.service.suspend({ chatStopped: new Promise<void>(() => undefined) })
+    fixture.conversations.emit(conversationId, other)
+    fixture.conversations.emit('different', { ...other, clientRequestId })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+    await quitting
+    fixture.conversations.emit(conversationId, { ...other, clientRequestId })
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'unconfirmed', summary: '', resume: null }])
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('settles two folders together despite reversed receipts and a private question during exit', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.service.createTask({ draft: { ...draft, folderId: 'another' } })
+    await fixture.advanceTo(nine)
+    const [first, second] = fixture.conversations.sent
+    const quitting = fixture.service.suspend({ chatStopped: new Promise<void>(() => undefined) })
+    fixture.conversations.emit(second.conversationId, { type: 'waiting', kind: 'answer', requestId: 'private', canRemember: false })
+    fixture.conversations.emit(second.conversationId, {
+      type: 'completed', clientRequestId: second.clientRequestId, text: '仅在对话可见', stillOpen: false,
+    })
+    await fixture.settle()
+    expect(JSON.parse(fixture.files.get('1')!).runs).toMatchObject([{ status: 'running' }, { status: 'running' }])
+    fixture.conversations.emit(first.conversationId, { type: 'stopped', clientRequestId: first.clientRequestId, stillOpen: false })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+    await quitting
+    await fixture.service.switchAccount(alice)
+    const { runs } = await fixture.overview()
+    expect(runs.find((run) => run.conversationId === first.conversationId)).toMatchObject({ status: 'stopped', resume: 'continue' })
+    expect(runs.find((run) => run.conversationId === second.conversationId)).toMatchObject({ status: 'completed', summary: '', resume: null })
+    expect(JSON.stringify([...fixture.files, fixture.notices])).not.toContain('仅在对话可见')
+    expect(fixture.conversations.sent).toHaveLength(2)
   })
 
   it('does not offer to continue an early turn whose send receipt is still missing', async () => {

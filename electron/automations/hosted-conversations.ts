@@ -49,7 +49,7 @@ function isGone({ code }: HostedChatError): boolean {
 }
 
 function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): AutomationConversationEvent {
-  const end = { conversationId: event.conversationId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+  const end = { conversationId: event.conversationId, clientRequestId: event.clientRequestId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
   switch (event.reason) {
     case 'network-disconnected':
       return { ...end, type: 'failed', reason: 'network' }
@@ -62,7 +62,7 @@ function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): Auto
     case 'context-full':
       return { ...end, type: 'failed', reason: 'other' }
     default:
-      return { ...end, type: 'stopped', clientRequestId: event.clientRequestId }
+      return { ...end, type: 'stopped' }
   }
 }
 
@@ -110,11 +110,14 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'request-closed':
       return { conversationId, type: 'resolved' }
     case 'completed':
-      return { conversationId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
+      return { conversationId, clientRequestId: event.clientRequestId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
     case 'stopped':
       return toStopEvent(event)
     case 'failed':
-      return { conversationId, type: 'failed', reason: toFailureReason(event.error), hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+      return {
+        conversationId, clientRequestId: event.clientRequestId, type: 'failed', reason: toFailureReason(event.error),
+        hasProgress: event.hasProgress, stillOpen: !event.toolClosed,
+      }
   }
 }
 

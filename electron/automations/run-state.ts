@@ -64,6 +64,16 @@ export function markUnconfirmed(state: AutomationState, runId: string, endedAt: 
     : { ...run, status: 'unconfirmed', failureReason: null, hasProgress: true }))
 }
 
+/** 正常收到回答和退出过程中收到回答，用同一套摘要、保密和连续失败计数规则。 */
+export function completeRun(
+  state: AutomationState, run: StoredRun, text: string, costLabel: string | null, endedAt: string,
+): AutomationState {
+  return replaceTask(replaceRun(state, run.runId, (item) => ({
+    ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
+    costLabel: costLabel ?? item.costLabel, endedAt,
+  })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 }))
+}
+
 export function interruptRun(
   run: StoredRun, reason: 'app-restarted' | 'account-switched', endedAt: string,
   stop?: { confirmed: boolean; updateFrom?: string },
@@ -84,8 +94,9 @@ export function interruptRun(
     case 'awaiting-answer':
       // 上次重开后一直等客户另发答案的，没有正在等回应的工具。
       if (run.status === 'awaiting-answer' && run.pendingRequestId === null) return run
-      if (reason === 'app-restarted' && stop?.confirmed === false) {
-        return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt }
+      // 读回的是上一次写成的记录，不能把缺少收尾结果当成已经停下。
+      if (reason === 'app-restarted' && !stop?.confirmed) {
+        return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, canRemember: false, endedAt }
       }
       // 回答可以另发一条，批准只能交给当时的工具进程。
       if (run.status === 'awaiting-answer') return { ...run, pendingRequestId: null }
