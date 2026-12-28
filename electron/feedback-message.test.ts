@@ -3,6 +3,17 @@ import { describe, expect, it } from 'vitest'
 import { buildFeedbackMessage, feedbackMessageTypes, hasFeedbackDescription, isFeedbackMessageType } from './feedback-message'
 
 describe('hasFeedbackDescription', () => {
+  it.each(['忘记密码', '找回密码', '重置密码', '修改密码'])('distinguishes a request for %s from a masked assignment', (request) => {
+    for (const suffix of ['', '~', ' a***@example.invalid', '，邮箱：[REDACTED_EMAIL]', '，账号：[USER]']) {
+      expect(hasFeedbackDescription(request + suffix), suffix).toBe(true)
+    }
+    for (const assignment of ['：[REDACTED]', ': [REDACTED]', ' = ***', '：“[已隐去]”']) {
+      expect(hasFeedbackDescription(request + assignment), assignment).toBe(false)
+    }
+    expect(hasFeedbackDescription('邮箱：a***@example.invalid ' + request)).toBe(true)
+    expect(hasFeedbackDescription(request + '验证码：[REDACTED]')).toBe(false)
+  })
+
   it('does not count headings, field names or masked values as the problem', () => {
     for (const text of [
       '关于短信验证码：[REDACTED]', '授权码：[REDACTED]', 'token=[REDACTED]', 'Authorization: Bearer [REDACTED]',

@@ -68,6 +68,23 @@ describe('classic feedback privacy', () => {
     expect(JSON.stringify(snapshot)).toBe(before)
   })
 
+  it.each([
+    '忘记密码 abc@qq.com',
+    '忘记密码，邮箱 abc@qq.com',
+    '重置密码，账号：abc@qq.com',
+    '我的账号 abc@qq.com 忘记密码',
+    '修改密码 abc@qq.com',
+    '忘记密码~',
+  ])('copies a short password request in classic feedback: %s', async (description) => {
+    const { invoke } = fixture()
+    for (const attachReport of [false, true]) {
+      await invoke('copy-feedback', { type: 'bug', description, attachReport })
+      const copied = writes.clipboard.mock.calls.at(-1)?.[0]
+      expect(copied.split('\n')[1]).toBe(description.replace('abc@qq.com', 'a***@qq.com'))
+      expect(copied).not.toContain('abc@qq.com')
+    }
+  })
+
   it('asks for a new description when only the subject remains, even with a report', async () => {
     const { invoke } = fixture()
     for (const attachReport of [true, false]) {

@@ -594,6 +594,26 @@ describe('diagnostic and support output privacy', () => {
     }), { numRuns: 25 })
   })
 
+  it.each([
+    '忘记密码 abc@qq.com',
+    '忘记密码，邮箱 abc@qq.com',
+    '重置密码，账号：abc@qq.com',
+    '我的账号 abc@qq.com 忘记密码',
+    '修改密码 abc@qq.com',
+    '忘记密码~',
+  ])('copies a short password request in support messages: %s', async (text) => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [null, preview.data.reportId]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: true })
+      const copied = vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]
+      expect(copied?.split('\n')[1]).toBe(text.replace('abc@qq.com', 'a***@qq.com'))
+      expect(copied).not.toContain('abc@qq.com')
+    }
+  })
+
   it('asks for a new support message if only a label survives privacy filtering', async () => {
     const fixture = createFixture()
     const preview = await fixture.service.createSupportReport()
