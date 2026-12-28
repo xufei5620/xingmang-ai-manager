@@ -55,9 +55,9 @@ const guides: Record<string, Record<string, string[]>> = {
   },
   automations: {
     [navigation]: ['自动任务'],
-    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '查看', '正在试运行', '取消', '停止', '继续', '重试'],
+    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '回答', '查看', '正在试运行', '取消', '停止', '继续', '重试'],
     'automations/TaskEditor.tsx': ['执行时间', '创建', '试运行'],
-    'automations/automation-state.ts': ['待确认', '结果未确认，请查看对话'],
+    'automations/automation-state.ts': ['待回答', '待确认', '结果未确认，请查看对话'],
   },
   canvas: {
     [navigation]: ['应用中心'],

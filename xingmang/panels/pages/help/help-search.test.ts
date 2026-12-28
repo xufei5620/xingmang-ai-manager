@@ -17,6 +17,12 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('separates stopping a run, disabling a schedule and pending requests', () => {
+    const text = article('automations').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/开关.*排队.*尝试停止.*已发出.*仍可能扣费/)
+    expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
+  })
+
   it('distinguishes the group stop icon from stopping just one waiting member', () => {
     const text = article('group-chat').steps.map(({ text }) => text).join('\n')
     expect(text).toMatch(/方块.*全部停止/)
