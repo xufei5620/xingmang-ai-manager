@@ -238,10 +238,11 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'image-failed',
     categoryId: 'image',
     title: '图片生成失败',
-    keywords: '画图 没扣费 审核 违规',
+    keywords: '画图 未扣费 用量明细 查询结果 重新保存 重试 审核 违规',
     steps: [
-      { text: '生成失败不扣费，可以重试。如果提示“已扣费”，或可以重新下载，请勿重新生成，以免重复扣费。', action: { label: '生成图片', target: 'image-generation' } },
-      { text: '提示内容未通过审核时，请修改描述后重新生成。' },
+      { text: '先看失败卡片。显示“未扣费”时，这次没有扣费。显示“可能已扣费，以用量明细为准”时，先按生成时间核对记录。', action: { label: '用量明细', target: 'usage' } },
+      { text: '看到“结果待核对”，先点“查询结果”。看到“图片没有存下来”，点“重新保存”。这两步只尝试找回原图，不会再次扣费。' },
+      { text: '点“重试”会重新生成一张图，可能再次扣费。内容未通过审核时，先点“修改描述”，确认需要再生成。' },
     ],
   },
   {

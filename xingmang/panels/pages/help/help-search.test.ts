@@ -17,6 +17,18 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('separates possible image charges, recovery and a new paid attempt', () => {
+    const steps = article('image-failed').steps
+    const text = steps.map((step) => step.text).join('\n')
+    expect(text).not.toMatch(/失败不扣费|重新下载/)
+    expect(text).toMatch(/“未扣费”.*“可能已扣费，以用量明细为准”/)
+    expect(text).toMatch(/“结果待核对”.*“查询结果”/)
+    expect(text).toMatch(/“图片没有存下来”.*“重新保存”/)
+    expect(text).toMatch(/“重试”.*重新生成.*扣费/)
+    expect(steps.some(({ action }) => action?.target === 'usage')).toBe(true)
+    expect(steps.some(({ action }) => action?.target === 'image-generation')).toBe(false)
+  })
+
   it('gives every article a unique id, a known category and at least one step', () => {
     expect(new Set(helpArticles.map(({ id }) => id)).size).toBe(helpArticles.length)
     const known = helpCategories.map(({ id }) => id)
