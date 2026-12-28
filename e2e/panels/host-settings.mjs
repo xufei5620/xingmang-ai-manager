@@ -587,6 +587,18 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByRole('switch', { name: '开机自动启动' }).count(), 0)
   })
 
+  check('unavailable statistics do not hide available privacy controls or send changes', async (page) => {
+    await openSettings(page, { unavailable: ['shareUsageStatistics'] }, '数据隐私')
+    const errors = settings(page).getByRole('switch', { name: '自动发送错误报告' })
+    await errors.waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '匿名使用统计' }).count(), 0)
+    await errors.click()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: false }]])
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('switch', { name: '匿名使用统计' }).click()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ shareUsageStatistics: false }]])
+  })
+
   check('the working folder and the instructions are saved', async (page) => {
     await openSettings(page, {}, '对话偏好')
     await settings(page).getByRole('button', { name: '更改' }).click()

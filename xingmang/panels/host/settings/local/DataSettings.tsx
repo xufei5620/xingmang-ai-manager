@@ -112,6 +112,7 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       backupFailure={backups.data.status === 'failed' ? backups.data.message : backups.data.status === 'loading' ? '正在读取' : undefined}
       lastBackupLabel={shown[0]?.timeLabel}
       backupLimit={listed?.limit ?? 0}
+      unavailable={settings.value.unavailable}
       sendErrorReports={sendErrorReports}
       shareUsageStatistics={shareUsageStatistics}
       onCleanUp={cleanUp}
