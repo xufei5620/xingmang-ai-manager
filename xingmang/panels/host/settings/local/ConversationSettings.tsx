@@ -40,7 +40,7 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
           adopt(result.data)
           return { ok: true }
         }
-        return { ok: false, message: result.error.customerMessage }
+        return { ok: false, message: result.error.customerMessage, partlyApplied: result.error.code === 'PARTLY_APPLIED' }
       }}
     />
   )

@@ -180,7 +180,12 @@ describe('settings domain', () => {
 
   it('says which tools did not get the instructions', async () => {
     const f = createFixture({ service: { saveStandingInstructions: async (text: string) => ({ text, tools: [{ provider: 'claude', outcome: 'written' }, { provider: 'codex', outcome: 'skipped', reason: 'x' }] }) } })
-    await expect(f.service.saveInstructions({ text: '用中文' })).resolves.toEqual({ ok: false, error: { code: 'PARTLY_APPLIED', customerMessage: '已保存，但未能写入 Codex', retryable: false } })
+    await expect(f.service.saveInstructions({ text: '用中文' })).resolves.toEqual({ ok: false, error: { code: 'PARTLY_APPLIED', customerMessage: '已保存，但未能写入 Codex。请确认工具的配置文件可以修改，再点「重试写入」。', retryable: false } })
+  })
+
+  it('does not claim the instructions were saved when every tool refused them', async () => {
+    const f = createFixture({ service: { saveStandingInstructions: async () => ({ text: '原文', tools: [{ provider: 'codex', outcome: 'skipped', reason: 'x' }] }) } })
+    await expect(f.service.saveInstructions({ text: '用中文' })).resolves.toEqual({ ok: false, error: { code: 'SAVE_FAILED', customerMessage: '未能写入 Codex。请确认工具的配置文件可以修改，再试一次。', retryable: true } })
   })
 
   it.each(['/home/lin', '/home/lin/Desktop', '/home/lin/.codex', '/'])('does not take %s as the work folder', async (chosen) => {

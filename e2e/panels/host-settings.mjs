@@ -194,7 +194,12 @@ function installFakeBridge() {
             setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
             return ok(snapshot)
           }),
-          saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
+          saveInstructions: record('saveInstructions', async ({ text }) => {
+            setSnapshot({ ...snapshot, instructions: text })
+            if (!setup.partialInstructions) return ok(snapshot)
+            setup.partialInstructions = false
+            return fail('PARTLY_APPLIED', '已保存，但未能写入 Codex，请检查后重试')
+          }),
           chooseWorkFolder: record('chooseFolder', async () => { setSnapshot({ ...snapshot, workFolderName: '示例项目' }); return ok({ status: 'chosen', snapshot }) }),
           subscribe: listen('settings'),
         },
@@ -612,6 +617,25 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await settings(page).getByText('回答尽量简洁').waitFor()
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('partly applied instructions can be written again without editing or automatic resubmission', async (page) => {
+    await openSettings(page, { partialInstructions: true }, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    const text = dialog.getByRole('textbox', { name: '自定义指令' })
+    const draft = '保留我的写作习惯'
+    await text.fill(draft)
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByText('已保存，但未能写入 Codex', { exact: false }).waitFor()
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: draft }]])
+    assert.equal(await dialog.getByRole('button', { name: '重试写入' }).count(), 1)
+    assert.equal(await text.inputValue(), draft)
+    await dialog.getByRole('button', { name: '重试写入' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: draft }], [{ text: draft }]])
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    assert.equal(await dialog.getByRole('button', { name: '保存' }).isDisabled(), true)
   })
 
   check('instructions half written are asked about before the settings close', async (page) => {

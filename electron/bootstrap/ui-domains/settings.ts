@@ -291,7 +291,12 @@ export function createSettingsRuntime(
         if (!systemService.saveStandingInstructions) throw new SettingsError('SAVE_FAILED', '自定义指令暂不可用')
         const { tools } = await systemService.saveStandingInstructions(text)
         const missed = tools.filter(({ outcome }) => outcome === 'skipped' || outcome === 'failed')
-        if (missed.length > 0) throw new SettingsError('PARTLY_APPLIED', `已保存，但未能写入 ${missed.map(({ provider }) => toolNames[provider]).join('、')}`)
+        if (missed.length > 0) {
+          const detail = `未能写入 ${missed.map(({ provider }) => toolNames[provider]).join('、')}。请确认工具的配置文件可以修改，`
+          // 只有至少一家成功时，配置服务才会记下新指令。
+          if (missed.length === tools.length) throw new SettingsError('SAVE_FAILED', `${detail}再试一次。`)
+          throw new SettingsError('PARTLY_APPLIED', `已保存，但${detail}再点「重试写入」。`)
+        }
         return buildSnapshot()
       }, () => '自定义指令保存失败，请重试'),
       chooseWorkFolder: () => settle(async () => {

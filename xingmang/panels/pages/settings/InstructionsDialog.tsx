@@ -28,6 +28,9 @@ interface InstructionsDialogProps {
 export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, onSave, onClose }: InstructionsDialogProps) {
   const draft = savedDraft ?? value
   const [failure, setFailure] = useState<string>()
+  // 部分写入时，本机保存的值会先随事件回来。这一稿仍需客户主动再写一次。
+  const [partlyApplied, setPartlyApplied] = useState<string>()
+  const retryWrite = partlyApplied === draft.trim()
   const { pending, run } = useSettingsAction()
   const length = [...draft].length
 
@@ -40,7 +43,10 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
     const result = await run(() => onSave(draft.trim()))
     if (!result) return
     if (result.ok) discard()
-    else setFailure(result.message)
+    else {
+      if (result.partlyApplied) setPartlyApplied(draft.trim())
+      setFailure(result.message)
+    }
   }
 
   return (
@@ -49,7 +55,15 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       width={600}
       top={190}
       onClose={onClose}
-      footer={<><Button variant="quiet" onClick={discard}>取消</Button><span className="xm-spacer" /><Button variant="primary" disabled={pending || length > maximumLength || draft.trim() === value.trim()} onClick={() => void save()}>保存</Button></>}
+      footer={(
+        <>
+          <Button variant="quiet" onClick={discard}>取消</Button>
+          <span className="xm-spacer" />
+          <Button variant="primary" disabled={pending || length > maximumLength || (!retryWrite && draft.trim() === value.trim())} onClick={() => void save()}>
+            {retryWrite ? '重试写入' : '保存'}
+          </Button>
+        </>
+      )}
     >
       <h2>自定义指令</h2>
       <p className="settings-lead">对新对话生效</p>
@@ -71,7 +85,10 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       <div className="settings-suggestions">
         <span>添加</span>
         {suggestions.filter((sentence) => !draft.includes(sentence)).map((sentence) => (
-          <button key={sentence} type="button" disabled={pending} onClick={() => onDraftChange(appendInstruction(draft, sentence))}><Icon name="plus" size={14} />{sentence}</button>
+          <button key={sentence} type="button" disabled={pending} onClick={() => {
+            onDraftChange(appendInstruction(draft, sentence))
+            setFailure(undefined)
+          }}><Icon name="plus" size={14} />{sentence}</button>
         ))}
       </div>
       <FailureLine message={failure} />
