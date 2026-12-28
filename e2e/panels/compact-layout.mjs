@@ -25,4 +25,14 @@ export default function register({ check, open }) {
       }
     }
   })
+
+  check('the teamwork composer keeps the chosen model readable in a narrow column', async (page) => {
+    await page.setViewportSize(compact)
+    await open('多AI分工06_进行中', '.teamwork.working')
+    const model = page.locator('.teamwork-conversation .composer-model-bar .model > span')
+    assert.equal(await model.textContent(), 'DeepSeek Flash')
+    assert.ok(await model.evaluate((name) => name.clientWidth > 0 && name.scrollWidth <= name.clientWidth + 1))
+    const bar = page.locator('.teamwork-conversation .conversation-composer-toolbar')
+    assert.ok(await bar.evaluate((node) => node.scrollWidth <= node.clientWidth + 1))
+  })
 }
