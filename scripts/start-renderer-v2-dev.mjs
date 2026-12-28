@@ -36,7 +36,7 @@ if (review) {
   await fs.mkdir(path.join(reviewRoot, 'user-data'), { recursive: true })
   const preferences = path.join(reviewRoot, 'user-data', 'settings.json')
   try { await fs.access(preferences) } catch {
-    await fs.writeFile(preferences, JSON.stringify({ version: 2, workspace: '', theme: 'dark', checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false }), 'utf8')
+    await fs.writeFile(preferences, JSON.stringify({ version: 2, workspace: path.join(reviewRoot, 'home'), theme: 'dark', checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false }), 'utf8')
   }
 }
 const server = await createServer({ root, server: { host: '127.0.0.1', port: 5175, strictPort: false } })

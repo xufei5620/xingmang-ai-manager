@@ -98,7 +98,7 @@ async function prepareSandbox() {
   await fs.mkdir(userData)
   // A first start would otherwise open the crash-report and usage notices on
   // top of every screenshot, and go looking for updates and diagnostics. A
-  // settings file without a workspace is rejected and replaced by defaults, and
+  // settings file without a workspace is refused and never saved over, and
   // one without uiSkin is read as an old file whose theme was never chosen.
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, workspace, theme: plan.theme, uiSkin: 'mist',
     checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true }), 'utf8')
