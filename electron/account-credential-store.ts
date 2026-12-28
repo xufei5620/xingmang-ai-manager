@@ -101,8 +101,13 @@ export class AccountCredentialStore {
     })
   }
 
-  clear(): Promise<void> {
-    return this.enqueue(() => removeSafeDataFile(this.filePath, FILE_LABEL))
+  clear(assertCurrent?: (identifier: string | null) => void): Promise<void> {
+    return this.enqueue(async () => {
+      // A save already in the queue may replace the credential after the
+      // profile checked ownership. Recheck inside the same queue as removal.
+      if (assertCurrent) assertCurrent((await this.read())?.identifier ?? null)
+      await removeSafeDataFile(this.filePath, FILE_LABEL)
+    })
   }
 
   private enqueue(operation: () => Promise<void>): Promise<void> {

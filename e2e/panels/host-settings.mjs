@@ -66,7 +66,11 @@ function installFakeBridge() {
     account: {
       getSession: async () => ok(session()),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
-      getRememberedLogin: async () => setup.rememberedReadFails ? fail('SERVER_ERROR', '暂时读不到') : ok({ identifier: 'demo', hasStoredCredential: remembered }),
+      getRememberedLogin: async () => {
+        if (setup.rememberedReadFails) return fail('SERVER_ERROR', '暂时读不到')
+        if (!remembered) return record('readAfterClear', () => ok({ identifier: null, hasStoredCredential: false }))()
+        return ok({ identifier: 'demo', hasStoredCredential: true })
+      },
       clearRememberedLogin: record('clearRemembered', async () => {
         if (setup.clearFails) return fail('SERVER_ERROR', '密码未能清除，请重试')
         remembered = false
@@ -97,7 +101,7 @@ function installFakeBridge() {
         emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
         return ok({ status: 'authenticated', session: session() })
       }),
-      listLoginDevices: async () => ok(devices),
+      listLoginDevices: record('listLoginDevices', () => ok(devices)),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: { ...session(), authenticated: false, account: null, sessionRevision: 2 } })
@@ -269,6 +273,21 @@ export default function register({ check, open, visit }) {
     assert.equal(await clear.count(), 0)
     assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
     assert.deepEqual(await called(page, 'clearRemembered'), [[]])
+  })
+
+  check('clearing a remembered password keeps the profile mounted and the device list intact', async (page) => {
+    await openSettings(page, { held: 'readAfterClear' })
+    const device = settings(page).getByText('Mac · Chrome')
+    await device.waitFor()
+    await device.evaluate((row) => { window.fakeHost.shownDevice = row })
+    await settings(page).getByRole('button', { name: '清除已记住的密码' }).click()
+    // 本机回读还没完成或这一行已经就地更新，两种做法都不能让其余资料消失。
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'readAfterClear')
+      || document.body.innerText.includes('下次登录时勾选'))
+    await page.evaluate(() => window.fakeHost.release())
+    await settings(page).getByText(/下次登录时勾选/).waitFor()
+    assert.equal(await device.evaluate((row) => row === window.fakeHost.shownDevice), true)
+    assert.deepEqual(await called(page, 'listLoginDevices'), [[]])
   })
 
   check('a failed remembered password read or clear never claims the password is gone', async (page) => {

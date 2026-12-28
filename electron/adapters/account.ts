@@ -812,13 +812,17 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return { siteId: activeSiteId(), userId, username, group, revision: scope.revision() }
   }
 
+  function assertCurrentOwner(owner: ActiveOwner): void {
+    assertNotDisposed()
+    if (scope.revision() !== owner.revision || !isActiveOwner(owner.siteId, owner.userId)) rejectAccount('ACCOUNT_SWITCHED')
+  }
+
   /** 只对当前账号做的事：等回来时已经换了人、重新登录过，结果就不能算到现在这个账号头上。 */
   async function runForActiveOwner<T>(work: (owner: ActiveOwner) => Promise<T>): Promise<T> {
     assertNotDisposed()
     const owner = requireActiveOwner()
     const value = await work(owner)
-    assertNotDisposed()
-    if (scope.revision() !== owner.revision || !isActiveOwner(owner.siteId, owner.userId)) return rejectAccount('ACCOUNT_SWITCHED')
+    assertCurrentOwner(owner)
     return value
   }
 
@@ -832,6 +836,14 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     if (username !== null && normalizeRealmLoginIdentifier(username) === normalized) return true
     const owner = await realmAccounts.loginHintOwner?.(normalized)
     return Boolean(owner && owner.realmId === realmForExplicitSite(siteId) && Number(owner.userId) === userId)
+  }
+
+  async function readRememberedIdentifier(store: RememberedCredentialStore | undefined, owner: ActiveOwner | null): Promise<string | null> {
+    const identifier = (await store?.read().catch(() => null))?.identifier ?? null
+    // 只有未登录时才为登录页回填上一份；资料页和清除操作都必须认准归属。
+    if (!identifier || !owner) return identifier
+    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, owner.username).catch(() => false)
+    return matches ? identifier : null
   }
 
   // 密码已经改了（或可能改了）才走到这里，所以不抛错：记住密码没跟上，不能把改成了说成没改成。
@@ -1360,19 +1372,17 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         assertNotDisposed()
         const startRevision = scope.revision()
         const siteId = activeSiteId()
-        const sessionOnly = readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly
+        const { authenticated, sessionOnly } = readSessionFlags(realmAccounts.client.getSessionState())
         if (!rememberLoginSupported(sessionOnly)) {
           return accountErr('UNSUPPORTED', '当前环境不支持安全记住登录凭据。')
         }
-        const stored = await options.credentialsStore?.(siteId)?.read().catch(() => null)
+        const owner = authenticated ? requireActiveOwner() : null
+        const identifier = await readRememberedIdentifier(options.credentialsStore?.(siteId), owner)
         assertNotDisposed()
-        if (scope.revision() !== startRevision || activeSiteId() !== siteId) {
+        if (scope.revision() !== startRevision || activeSiteId() !== siteId || (owner && !isActiveOwner(siteId, owner.userId))) {
           return accountErr('ACCOUNT_SWITCHED')
         }
-        return accountOk({
-          identifier: stored ? stored.identifier : null,
-          hasStoredCredential: Boolean(stored),
-        })
+        return accountOk({ identifier, hasStoredCredential: identifier !== null })
       } catch (cause) {
         return toAccountFailure(cause, { readOnly: true })
       }
@@ -1381,21 +1391,25 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     async clearRememberedLogin(): Promise<AccountResult<{ readonly cleared: true }>> {
       try {
         assertNotDisposed()
-        const startRevision = scope.revision()
-        const siteId = activeSiteId()
         const sessionOnly = readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly
         if (!rememberLoginSupported(sessionOnly)) {
           return accountErr('UNSUPPORTED', '当前环境不支持安全记住登录凭据。')
         }
-        const store = options.credentialsStore?.(siteId)
+        const owner = requireActiveOwner()
+        const store = options.credentialsStore?.(owner.siteId)
         if (!store) {
           return accountErr('UNSUPPORTED', '当前环境不支持安全记住登录凭据。')
         }
-        await store.clear()
-        assertNotDisposed()
-        if (scope.revision() !== startRevision || activeSiteId() !== siteId) {
-          return accountErr('ACCOUNT_SWITCHED')
+        const identifier = await readRememberedIdentifier(store, owner)
+        assertCurrentOwner(owner)
+        if (!identifier) {
+          return accountErr('ACCOUNT_SWITCHED', '无法确认当前账号记住的密码，请重新打开账号资料。')
         }
+        await store.clear(current => {
+          assertCurrentOwner(owner)
+          if (current !== identifier) rejectAccount('ACCOUNT_SWITCHED')
+        })
+        assertCurrentOwner(owner)
         return accountOk({ cleared: true })
       } catch (cause) {
         return toAccountFailure(cause)

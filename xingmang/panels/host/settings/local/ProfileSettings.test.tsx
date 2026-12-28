@@ -104,6 +104,20 @@ function fixture() {
 }
 
 describe('account settings on reconnect', () => {
+  it('only offers to clear a remembered login while the current account has one', async () => {
+    const page = fixture()
+    page.getRememberedLogin.mockResolvedValueOnce(uiOk({ identifier: 'alice@example.test', hasStoredCredential: true }))
+    const own = await page.settled()
+    expect(own).toContain('清除已记住的密码')
+    expect(own).not.toContain('alice@example.test')
+    page.profileChanged()
+    const empty = await page.settled()
+    expect(empty).toContain('下次登录时勾选')
+    expect(empty).not.toContain('清除已记住的密码')
+    expect(empty).not.toContain('这台电脑已记住密码')
+    expect(page.listLoginDevices).toHaveBeenCalledOnce()
+  })
+
   it('retries only the failed profile read once and leaves successful reads alone', async () => {
     const page = fixture()
     page.getProfile.mockResolvedValueOnce(failure())

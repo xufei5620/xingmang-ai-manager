@@ -109,8 +109,8 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   async function clearRemembered() {
     const result = await clearing.run(() => toAction(() => account.clearRememberedLogin()))
     if (!result) return
-    // 清除后不再保留上次读到的「已记住」，也不用重新联网读资料。
-    if (result.ok) retryLocal()
+    // 只在后台重读本机状态，避免卸载资料页并重新请求登录设备。
+    if (result.ok) refreshLocal()
     else showToast({ text: result.message })
   }
 
