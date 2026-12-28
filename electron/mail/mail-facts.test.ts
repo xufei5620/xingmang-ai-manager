@@ -242,6 +242,56 @@ describe('buildDraftParts', () => {
     }), { numRuns: 600 })
   })
 
+  it('checks repeated schedule rows from a full-length message within one second', () => {
+    const text = '周一、周三、周五、'.repeat(440)
+    const started = performance.now()
+    const draft = buildDraftParts(text, [text])
+    expect(performance.now() - started).toBeLessThan(1_000)
+    expect(draft).toEqual([{ kind: 'text', text }])
+  })
+
+  it('checks repeated appointments once without mixing up the days', () => {
+    fc.assert(fc.property(fc.integer({ min: 40, max: 100 }), (count) => {
+      const source = '周一、周三、周五下午三点。'.repeat(count) + '周二下午四点。'
+      const draft = '周三下午三点。'.repeat(count) + '周二下午三点。'
+      const started = performance.now()
+      expect(show(draft, [source])).toBe('周三下午三点。'.repeat(count) + '周二[日期]。')
+      expect(performance.now() - started).toBeLessThan(1_000)
+    }), { numRuns: 6 })
+
+    // 128 场同一时刻的约会，前 127 场共核对 32,512 次，最后一场会超过 32,768 次。
+    // 信和草稿各写两遍，已核对的仍保留，没核对完的两处都要留空。
+    const checked = Array.from({ length: 127 }, (_, i) => `${1 + Math.floor(i / 28)}月${1 + i % 28}日下午三点。`).join('')
+    const schedule = checked + '12月31日下午三点。'
+    expect(show(schedule.repeat(2), [schedule.repeat(2)])).toBe((checked + '12月31日[日期]。').repeat(2))
+  })
+
+  it('leaves a time open when too many distinct days would have to be paired with it', () => {
+    const days = Array.from({ length: 90 }, (_, i) => `${1 + Math.floor(i / 28)}月${1 + i % 28}日`).join('、')
+    expect(show('1月1日下午三点见。', [days + '下午三点。'])).toBe('1月1日[日期]见。')
+    expect(show('周一下午三点见。', ['周一、'.repeat(200) + '周一下午三点。'])).toBe('周一下午三点见。')
+  })
+
+  it('does not use the middle of an oversized month or day as a matching appointment', () => {
+    expect(show('A100月121.', [])).toBe('A[日期].')
+    expect(show('1月12日下午三点', ['101月121日下午三点'])).toContain('[日期]')
+  })
+
+  it('keeps a dense draft within the saved part limit without leaving unverified amounts', () => {
+    const full = buildDraftParts('37元，'.repeat(250), [])
+    expect(full).toHaveLength(500)
+    expect(full.at(-1)).toEqual({ kind: 'text', text: '，' })
+    fc.assert(fc.property(fc.integer({ min: 251, max: 900 }), fc.constantFrom('元', '只', '箱'), (count, unit) => {
+      const started = performance.now()
+      const parts = buildDraftParts(`37${unit}，`.repeat(count), ['请把清单发给我'])
+      const elapsed = performance.now() - started
+      expect(parts.length).toBeLessThanOrEqual(500)
+      expect(parts.at(-1)).toMatchObject({ kind: 'blank', label: '剩余内容请手动填写' })
+      expect(parts.some((part) => part.kind === 'text' && part.text.includes('37'))).toBe(false)
+      expect(elapsed).toBeLessThan(1_000)
+    }), { numRuns: 10 })
+  })
+
   it('stays quick on input made to be slow', () => {
     const started = performance.now()
     for (const part of ['1', '1 ', '一', 'a.', 'a@', '1,', '路1', '{{', '___', '1 a ', '上午', '晚上 1', '一点', '下', '下下', '月', '周', '1:00 ', '1 点', 'half ', 'the day ', 'one ', '百', '半', '點']) buildDraftParts(part.repeat(Math.floor(6_000 / part.length)), [part.repeat(Math.floor(4_000 / part.length))])

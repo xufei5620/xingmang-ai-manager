@@ -89,6 +89,15 @@ describe('resolveDeadline', () => {
     expect(resolve('30 号', new Date(2027, 0, 31))).toBeNull()
   })
 
+  it('does not infer a deadline from a missing or unusable reception date', () => {
+    fc.assert(fc.property(fc.constantFrom('明天', '今天', '月底', '周五', 'today', 'in 2 days'), fc.string(), (when, tail) => {
+      const started = performance.now()
+      expect(resolveDeadline(when + tail, new Date(Number.NaN))).toBeNull()
+      expect(resolveDeadline(when, new Date(8_640_000_000_000_000))).toBeNull()
+      expect(performance.now() - started).toBeLessThan(1_000)
+    }))
+  })
+
   it('never throws and only ever gives a real calendar day', () => {
     const words = fc.array(fc.oneof(fc.constantFrom('月', '日', '号', '周', '下', '下个', '年', '一', '十', '五', '前', '内', ' ', '/', 'jan ', 'friday', '底'), fc.nat(40).map(String), fc.string({ maxLength: 4 })), { maxLength: 20 }).map((parts) => parts.join(''))
     fc.assert(fc.property(words, fc.date({ min: new Date(2000, 0, 1), max: new Date(2100, 0, 1), noInvalidDate: true }), (text, at) => {

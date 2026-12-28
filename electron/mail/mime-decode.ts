@@ -1,5 +1,9 @@
 import type { MailTextPart } from './imap-parse'
 
+// 和 imap-session 的两次分段请求一致。服务器可能没有按要求截断，先限字节再展开编码词。
+const MAX_HEADER_BYTES = 16 * 1024
+const MAX_TEXT_BYTES = 256 * 1024
+
 /** 邮件里写的字符集名字五花八门，这几个要换成解码器认得的。GB18030 包着 GBK 和 GB2312，一律用它。 */
 const charsetAliases: Readonly<Record<string, string | null>> = {
   gb2312: 'gb18030', gbk: 'gb18030', 'x-gbk': 'gb18030', cp936: 'gb18030', ms936: 'gb18030', gb_1980: 'gb18030', 'gb_2312-80': 'gb18030', 'euc-cn': 'gb18030',
@@ -8,27 +12,30 @@ const charsetAliases: Readonly<Record<string, string | null>> = {
   'us-ascii': null, ascii: null, 'unknown-8bit': null, 'x-unknown': null, default: null, binary: null,
 }
 
-function decodeStrictUtf8(bytes: Uint8Array): string | null {
-  try {
-    // stream：正文按上限截断时，最后一个字可能只剩一半，那不算错。
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true })
-  } catch {
-    return null
-  }
-}
+type DecodeMode = 'lenient' | 'complete' | 'truncated'
 
-export function decodeCharset(bytes: Uint8Array, charset: string | null): string {
+export function decodeCharset(bytes: Uint8Array, charset: string | null, mode: DecodeMode = 'lenient'): string {
   // 编码词里可能写成 utf-8*en，星号后面是语种。
   const name = (charset ?? '').trim().replace(/^["']|["']$/g, '').split('*')[0].toLowerCase()
   const label = Object.hasOwn(charsetAliases, name) ? charsetAliases[name] : name
+  const fatal = mode !== 'lenient'
+  let decoder: TextDecoder | undefined
   if (label) {
     try {
-      return new TextDecoder(label).decode(bytes)
+      decoder = new TextDecoder(label, { fatal })
     } catch {
       // 不认识的字符集，当成没写。
     }
   }
-  return decodeStrictUtf8(bytes) ?? new TextDecoder('gb18030').decode(bytes)
+  if (!decoder) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: mode !== 'complete' })
+    } catch {
+      decoder = new TextDecoder('gb18030', { fatal })
+    }
+  }
+  // 只有主动截断才允许尾字不完整。已知字符集解码失败时不能再猜一种把坏字节变成可读的字。
+  return decoder.decode(bytes, { stream: mode === 'truncated' })
 }
 
 function hexValue(code: number): number {
@@ -38,8 +45,8 @@ function hexValue(code: number): number {
   return -1
 }
 
-/** 不合规矩的 = 原样留着，不丢字。 */
-function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
+/** 标题里不合规矩的 = 原样留着。收正文时要能分清坏数据和合法的空信。 */
+function decodeQuotedPrintable(bytes: Uint8Array, mode: DecodeMode = 'lenient'): Buffer {
   const output = Buffer.allocUnsafe(bytes.length)
   let length = 0
   let index = 0
@@ -51,7 +58,10 @@ function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
     // 行尾的 = 是“这一行没完”，后面可能还跟着空格。
     let next = index + 1
     while (next < bytes.length && (bytes[next] === 32 || bytes[next] === 9)) next += 1
-    if (next >= bytes.length) break
+    if (next >= bytes.length) {
+      if (mode === 'complete') throw new Error('邮件正文编码不完整')
+      break
+    }
     if (bytes[next] === 10 || (bytes[next] === 13 && bytes[next + 1] === 10)) {
       index = next + (bytes[next] === 13 ? 2 : 1)
       continue
@@ -62,25 +72,49 @@ function decodeQuotedPrintable(bytes: Uint8Array): Buffer {
       output[length++] = high * 16 + low
       index += 3
     } else {
+      if (mode === 'truncated' && next === bytes.length - 1 && (high >= 0 || bytes[next] === 13)) break
+      if (mode !== 'lenient') throw new Error('邮件正文编码无效')
       output[length++] = bytes[index++]
     }
   }
   return output.subarray(0, length)
 }
 
-export function decodeTransferEncoding(bytes: Buffer, encoding: string): Buffer {
+export function decodeTransferEncoding(bytes: Buffer, encoding: string, mode: DecodeMode = 'lenient'): Buffer {
   switch (encoding.trim().toLowerCase()) {
-    case 'base64':
-      return Buffer.from(bytes.toString('latin1'), 'base64')
+    case 'base64': {
+      const encoded = bytes.toString('latin1').replace(/[ \t\r\n]/g, '')
+      // Buffer.from 会静默跳过坏字节。主动截断时末组可能没收全，前面的字符仍要逐一合法。
+      if (mode !== 'lenient' && !/^[a-zA-Z0-9+/]*={0,2}$/.test(encoded)) throw new Error('邮件正文编码无效')
+      const decoded = Buffer.from(encoded, 'base64')
+      if (mode === 'complete' && decoded.toString('base64') !== encoded) throw new Error('邮件正文编码不完整')
+      return decoded
+    }
     case 'quoted-printable':
-      return decodeQuotedPrintable(bytes)
+      return decodeQuotedPrintable(bytes, mode)
+    case '7bit':
+    case '8bit':
+    case 'binary':
+      return bytes
     default:
+      if (mode !== 'lenient') throw new Error('邮件正文编码无法识别')
       return bytes
   }
 }
 
-export function decodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>): string {
-  return decodeCharset(decodeTransferEncoding(bytes, part.encoding), part.charset)
+export function decodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>, mode: DecodeMode = 'lenient'): string {
+  return decodeCharset(decodeTransferEncoding(bytes.subarray(0, MAX_TEXT_BYTES), part.encoding, mode), part.charset, mode)
+}
+
+/** 解不出正文就试另一份，不能拿坏数据过滤关键词或交给 AI。空字符串仍是成功。 */
+export function tryDecodeMailPart(bytes: Buffer, part: Pick<MailTextPart, 'charset' | 'encoding'>, truncated: boolean): string | null {
+  const mode = truncated || bytes.length > MAX_TEXT_BYTES ? 'truncated' : 'complete'
+  try {
+    const text = decodeMailPart(bytes, part, mode)
+    return text.includes('\ufffd') && !/[^\s\ufffd]/.test(text) ? null : text
+  } catch {
+    return null
+  }
 }
 
 const encodedWord = /=\?([^?\s]{1,60})\?([bBqQ])\?([^?]*)\?=/g
@@ -186,18 +220,20 @@ export function parseMailSender(raw: string): MailSender {
   }
   const cleanAddress = cleanLine(address, 254).toLowerCase()
   const cleanName = cleanLine(decodeHeaderText(name), 100)
-  return { address: cleanAddress, name: cleanName || cleanAddress || '未知发件人' }
+  return { address: cleanAddress, name: cleanName || trimToLength(cleanAddress, 100) || '未知发件人' }
 }
 
-/** 标题栏只取这两项。折行的下一行以空白开头。标题不在这里裁：客户加的关键词可能在很后面，要先过滤再裁。 */
+/** 只取标题栏里的两项。保留接收范围内的整个标题，过滤客户关键词后才按显示长度裁。 */
 export function parseMailHeader(header: Buffer): { readonly sender: MailSender; readonly subject: string } {
   const fields = new Map<string, string>()
-  const lines = header.toString('latin1').replace(/\r?\n(?=[ \t])/g, '').split(/\r?\n/)
+  const [block] = header.toString('latin1', 0, MAX_HEADER_BYTES).split(/\r?\n\r?\n/, 1)
+  const lines = block.replace(/\r?\n(?=[ \t])/g, '').split(/\r?\n/)
   for (const line of lines) {
     const colon = line.indexOf(':')
     if (colon <= 0) continue
     const name = line.slice(0, colon).trim().toLowerCase()
-    if (!fields.has(name)) fields.set(name, line.slice(colon + 1).trim())
+    if ((name === 'from' || name === 'subject') && !fields.has(name)) fields.set(name, line.slice(colon + 1).trim())
+    if (fields.size === 2) break
   }
   return {
     sender: parseMailSender(fields.get('from') ?? ''),

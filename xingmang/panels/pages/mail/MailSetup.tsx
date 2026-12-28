@@ -327,6 +327,7 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
           <div><span>每日更新时间</span><TimeStepper time={dailyTime} onStep={(minutes) => changeDailyTime((time) => stepDailyTime(time, minutes))} /></div>
           <div><span>分析模型</span><ModelPicker data={data} actions={actions} /></div>
           <p>{model ? data.disclosure(model.displayName) : '请选择分析模型。'}</p>
+          {data.state.historyNotice && <p role="status">{data.state.historyNotice}</p>}
           {error && <p className="mail-start-error" role="alert">{error}</p>}
           <Button variant="primary" disabled={!model || starting} onClick={() => { if (model) void start(model.family) }}>同意并开始</Button>
           <Button variant="quiet" onClick={onLeave}>暂不使用</Button>
