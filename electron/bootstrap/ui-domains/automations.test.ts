@@ -7,6 +7,7 @@ import { createAccountWorkGate } from '../../account-work-gate'
 import type { CustomerNotification } from '../../desktop-notifications'
 import { createFakeHostedChatPort } from '../../native-chat/internal/fake.test-support'
 import type { HostedChats } from '../../native-chat/internal/types'
+import { failure } from '../../native-chat/service-scope'
 import type { AutomationDomainEvent, AutomationTaskDraft } from '../../ui-bridge/core/automation-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { automationsDomain } from '../../ui-bridge/domains/automations'
@@ -397,6 +398,78 @@ describe('automations after a quit that was called off', () => {
     }
   }
 
+  it('marks a pending approval when the customer chooses to install on exit before the installer locks', async () => {
+    const first = await createFixture(updateHost('1.0.0', 'ready'))
+    await first.runtime.service.tryTask({ taskId: null, draft, clientRequestId: number })
+    await until(() => expect(first.chats.turns).toHaveLength(1))
+    void first.chats.turns[0].askApproval()
+    await until(async () => expect((await first.tasks()).runs[0].status).toBe('awaiting-confirmation'))
+    await first.runtime.prepareToQuit?.({ reason: 'install-update' })
+    first.runtime.dispose?.()
+    const next = await createFixture(updateHost('1.0.0', 'ready'), first.userDataDirectory)
+    expect((await next.tasks()).runs).toMatchObject([
+      { status: 'stopped', updateInterrupted: true, resume: 'continue', pendingRequestId: null, requestCount: 1 },
+    ])
+    expect(next.chats.turns).toHaveLength(0)
+    await next.runtime.prepareToQuit?.()
+  })
+
+  it('includes a scheduled task that came due while the quit prompt was open', async () => {
+    const first = await openAt(8, 59, updateHost('1.0.0', 'ready'))
+    await first.runtime.service.createTask({ draft })
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    await until(async () => expect((await first.tasks()).runs[0]).toMatchObject({ trigger: 'schedule', status: 'running' }))
+    await first.runtime.prepareToQuit?.({ reason: 'install-update' })
+    first.runtime.dispose?.()
+    const next = await createFixture(updateHost('1.0.0', 'ready'), first.userDataDirectory)
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect((await next.tasks()).runs).toMatchObject([{ status: 'stopped', updateInterrupted: true, resume: 'continue' }])
+    expect(next.chats.turns).toHaveLength(0)
+    await next.runtime.prepareToQuit?.()
+  })
+
+  it('does not label a later ordinary quit while the Mac updater keeps its lock for a retry', async () => {
+    const first = await createFixture({ ...updateHost(), platform: 'darwin' })
+    const { service } = first.runtime
+    await service.tryTask({ taskId: null, draft, clientRequestId: number })
+    await until(async () => expect((await first.tasks()).runs[0].status).toBe('running'))
+    await first.runtime.prepareToQuit?.({ reason: 'install-update' })
+    await first.runtime.quitAborted?.()
+    await until(async () => expect((await first.tasks()).runs[0].updateInterrupted).toBe(true))
+    await service.tryTask({ taskId: null, draft, clientRequestId: 'second' })
+    await until(async () => expect((await first.tasks()).runs[0].status).toBe('running'))
+    await first.runtime.prepareToQuit?.({ reason: 'quit' })
+    first.runtime.dispose?.()
+    const next = await createFixture(updateHost('1.0.0', 'ready'), first.userDataDirectory)
+    const [ordinary, install] = (await next.tasks()).runs
+    expect(ordinary.status).toBe('stopped')
+    expect(ordinary).not.toHaveProperty('updateInterrupted')
+    expect(install.updateInterrupted).toBe(true)
+    expect(next.chats.turns).toHaveLength(0)
+    await next.runtime.prepareToQuit?.()
+  })
+
+  it.each(['ACCOUNT_SWITCHED', 'UNAUTHENTICATED', 'CONVERSATION_NOT_FOUND'] as const)(
+    'keeps an interrupted approval view-only when stop returns %s', async (code) => {
+      const { runtime, chats, tasks } = await createFixture(updateHost())
+      await runtime.service.tryTask({ taskId: null, draft, clientRequestId: number })
+      await until(() => expect(chats.turns).toHaveLength(1))
+      void chats.turns[0].askApproval()
+      await until(async () => expect((await tasks()).runs[0].status).toBe('awaiting-confirmation'))
+      vi.spyOn(chats.port, 'stop').mockResolvedValue({ ok: false, error: failure(code) })
+      await runtime.prepareToQuit?.({ reason: 'install-update' })
+      await runtime.quitAborted?.()
+      await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
+      const [run] = (await tasks()).runs
+      expect(run).toMatchObject({ status: 'unconfirmed', resume: null, pendingRequestId: null })
+      expect(run).not.toHaveProperty('updateInterrupted')
+      expect(await runtime.service.continueRun({ clientRequestId: 'resume', runId: run.runId }))
+        .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      expect(chats.turns).toHaveLength(1)
+      await runtime.prepareToQuit?.()
+    },
+  )
+
   it('marks only the runs actually stopped for a cancelled install, and continues once on request', async () => {
     const { runtime, tasks, chats } = await openAt(8, 0, updateHost())
     const { service } = runtime
@@ -406,7 +479,7 @@ describe('automations after a quit that was called off', () => {
     await until(() => expect(chats.turns).toHaveLength(1))
     // 同一文件夹里第二条还在排队。两条都要等客户点头，排队的不能算已经发过。
     await service.tryTask({ taskId: task.data.taskId, draft, clientRequestId: '00000000-0000-4000-8000-000000000002' })
-    await Promise.all([runtime.prepareToQuit?.(), runtime.prepareToQuit?.()])
+    await Promise.all([runtime.prepareToQuit?.({ reason: 'install-update' }), runtime.prepareToQuit?.({ reason: 'install-update' })])
     expect((await service.getOverview()).ok).toBe(false)
     expect(chats.turns).toHaveLength(1)
     await runtime.quitAborted?.()
@@ -444,7 +517,7 @@ describe('automations after a quit that was called off', () => {
     const first = await createFixture(updateHost('1.0.0', step))
     await first.runtime.service.tryTask({ taskId: null, draft, clientRequestId: number })
     await until(() => expect(first.chats.turns).toHaveLength(1))
-    await first.runtime.prepareToQuit?.()
+    await first.runtime.prepareToQuit?.({ reason: step === 'installing' ? 'install-update' : 'quit' })
     first.runtime.dispose?.()
     const next = await createFixture(updateHost(nextVersion, 'ready'), first.userDataDirectory)
     const [run] = (await next.tasks()).runs
@@ -462,7 +535,7 @@ describe('automations after a quit that was called off', () => {
     if (status === 'awaiting-confirmation') void chats.turns[0].askApproval()
     await until(async () => expect((await tasks()).runs[0].status).toBe(status))
     chats.loseTool()
-    await runtime.prepareToQuit?.()
+    await runtime.prepareToQuit?.({ reason: 'install-update' })
     await runtime.quitAborted?.()
     await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
     const [run] = (await tasks()).runs

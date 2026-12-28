@@ -1,6 +1,6 @@
 import { ownerOfLease } from './conversation-port'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
-import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
+import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationQuit, type AutomationSession } from './session'
 import { toRunView, toTaskView } from './run-state'
 import { AutomationStoreError } from './account-file'
 import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview } from '../ui-bridge/core/automation-contract'
@@ -18,7 +18,7 @@ export interface AutomationMainService extends AutomationDomainService {
    * 准备退出，还不一定退得成：在跑的停下、记好，定时器也停，听消息的先留着。
    * 没退成时叫 `switchAccount` 就接着干活；真的退出再叫 `dispose`。可以连着叫。
    */
-  suspend(): Promise<void>
+  suspend(quit?: AutomationQuit): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -103,13 +103,13 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     void publish().catch(environment.onError)
   }
 
-  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
+  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched', quit?: AutomationQuit): Promise<void> {
     switchCount += 1
     const own = switchCount
     target = lease
     const previous = session
     session = null
-    const closing = previous?.close(reason).catch(environment.onError)
+    const closing = previous?.close(reason, quit).catch(environment.onError)
     switching = switching.then(() => closing).then(() => {
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
@@ -163,7 +163,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
     resumed: () => session?.resumed(),
-    suspend: () => replaceSession(null, 'app-restarted'),
+    suspend: (quit) => replaceSession(null, 'app-restarted', quit),
     dispose() {
       disposed = true
       listeners.clear()

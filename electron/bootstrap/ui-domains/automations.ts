@@ -46,14 +46,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       writeLaunchAtLogin: (enabled) => environment.writeLaunchAtLogin(enabled),
     },
     limiter: resolveUnattendedParts(environment).limiter,
-    update: environment.hostOptions.updaterService && {
-      currentVersion: environment.launch.currentVersion,
-      installing() {
-        const update = environment.hostOptions.updaterService.getState()
-        // 开机倒数也会锁住更新按钮，这时普通退出还没有开始安装。
-        return update.installHandoffLocked === true && (!update.launchInstallNotice || update.launchInstallNotice.installAt <= Date.now())
-      },
-    },
+    currentVersion: environment.launch?.currentVersion,
     now: () => new Date(),
     setTimer: startTimer,
     // 只记出了什么类型的错：系统的报错里会带完整路径。
@@ -87,9 +80,12 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       subscribe: (listener) => service.subscribe(({ overview }) => listener(buildAutomationMessages(overview))),
     },
     activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
-    prepareToQuit() {
+    prepareToQuit(quit) {
       suspended = true
-      return service.suspend()
+      return service.suspend({
+        updateFrom: quit?.reason === 'install-update' ? environment.launch?.currentVersion : undefined,
+        chatStopped: quit?.chatStopped,
+      })
     },
     quitAborted() {
       suspended = false
