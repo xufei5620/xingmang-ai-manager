@@ -126,6 +126,8 @@ export interface BotsActions {
 export interface BotsPageProps {
   readonly view: BotsView
   readonly overview: CompanionOverview
+  /** 左栏只需要知道哪些 Bot 还有记忆没恢复。 */
+  readonly memoryRetryIds?: ReadonlySet<string>
   readonly mail: MailBot | null
   /** 邮件还没开放、停用了、不知道连没连时写 false，不请客户去连邮箱。 */
   readonly mailOpen?: boolean

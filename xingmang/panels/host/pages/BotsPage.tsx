@@ -1,13 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CompanionDomainService } from '../../../core/companion-contract'
 import { isPageOpen, type SidebarPageId } from '../../app/features'
 import { Button } from '../../ui/controls'
-import { createBotsController } from '../../pages/bots/bots-controller'
+import { createBotsController, type BotsApi } from '../../pages/bots/bots-controller'
+import { createMemoryUndo, type MemoryUndo } from '../../pages/bots/memory-undo'
 import { BotsPage } from '../../pages/bots/BotsPage'
 import { resolveMailEntry } from '../../pages/bots/mail-bot'
 import type { BotsActions, BotsPageProps } from '../../pages/bots/types'
 import { useLeaveGuard } from '../../pages/shared/unsaved-text'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
+import { followHostAccount } from '../host-state'
 import { defineHostPage, type HostPageProps } from './define'
 import { useMailReading } from './use-mail-reading'
 
@@ -17,6 +19,22 @@ declare module '../bridge' {
 
 /** 跨过半夜，“昨天”“今天”要跟着变。 */
 const clockMilliseconds = 60_000
+
+// 只留下撤销这件事。页面自己的选中项、草稿和事件订阅仍然随页面走。
+const undoByAccount = new WeakMap<object, MemoryUndo>()
+
+function memoryUndoFor({ accountScope, domains, showToast, chat }: HostPageProps<'bots'>): MemoryUndo {
+  const known = undoByAccount.get(accountScope)
+  if (known) return known
+  let service: BotsApi = domains.bots
+  const scope = chat ? followHostAccount(chat, (next) => {
+    service = next.bots
+    undo.recheck()
+  }) : AbortSignal.abort()
+  const undo = createMemoryUndo(scope, () => service, showToast)
+  undoByAccount.set(accountScope, undo)
+  return undo
+}
 
 /** 描述、记忆写了一半时去看别的，先问一句；还是这一页的不问。 */
 function askBeforeLeaving(actions: BotsActions, view: BotsPageProps['view'], leave: ReturnType<typeof useLeaveGuard>): BotsActions {
@@ -34,13 +52,6 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { domains, openFeatures, accountScope, signedIn } = props
   const latest = useRef(props)
   latest.current = props
-  // 续期只换接口，不能把刚删的记忆当成另一个人的。页面换人或卸载时连同旧提示一起收走。
-  const memoryScope = useRef<AbortSignal | null>(null)
-  useLayoutEffect(() => {
-    const owner = new AbortController()
-    memoryScope.current = owner.signal
-    return () => owner.abort()
-  }, [accountScope])
   const [controller] = useState(() => {
     function open(id: SidebarPageId, missing: string) {
       const { navigate, showToast, openFeatures: opened } = latest.current
@@ -49,7 +60,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
     }
     return createBotsController({
       service: () => latest.current.domains.bots,
-      memoryScope: () => memoryScope.current ?? AbortSignal.abort(),
+      memory: () => memoryUndoFor(latest.current),
       newId: () => crypto.randomUUID(),
       showToast: (message) => latest.current.showToast(message),
       onOpenMail: () => open('mail', '邮件汇报暂未开放'),
@@ -57,7 +68,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       onChangeStartAtLogin: () => open('settings', '请在设置中更改开机自动启动'),
     })
   })
-  const { view, overview, loadFailed, newCompanionId } = useSyncExternalStore(controller.subscribe, controller.getState)
+  const { view, overview, loadFailed, newCompanionId, memoryRetries } = useSyncExternalStore(controller.subscribe, controller.getState)
   const leave = useLeaveGuard()
   const [now, setNow] = useState(() => new Date())
   // 邮件是另一个应用，没接通时 Bot 照样能用，所以不写进 requires。
@@ -78,6 +89,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   return (
     <BotsPage
       view={view}
+      memoryRetryIds={new Set(memoryRetries.map(({ companionId }) => companionId))}
       overview={offersMail ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
       mail={mail}
       mailOpen={offersMail}

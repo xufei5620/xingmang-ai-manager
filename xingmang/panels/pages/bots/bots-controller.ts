@@ -8,6 +8,7 @@ import type {
 } from '../../../core/companion-contract'
 import type { UiResult } from '../../../core/common'
 import type { ToastMessage } from '../../ui/Toast'
+import type { MemoryUndo } from './memory-undo'
 import type { BotsActions, BotsView, DraftChange, MemoryRetry, NewsChange, SettingsChange } from './types'
 
 type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }>
@@ -31,7 +32,7 @@ export interface BotsState {
 export interface BotsControllerOptions {
   /** 同一个人续期后会换一份，所以每次现取。 */
   service(): BotsApi
-  memoryScope(): AbortSignal
+  memory(): MemoryUndo
   newId(): string
   showToast(message: ToastMessage): void
   onOpenMail(): void
@@ -59,18 +60,6 @@ type ShownBotChange = { readonly schedule?: CompanionSchedule; readonly ai?: Com
 const unsureCodes = new Set(['OPERATION_FAILED', 'UNAVAILABLE'])
 const failedToReach = '暂时无法完成，请重试'
 
-type RemovedMemory = Pick<MemoryRetry, 'companionId' | 'memoryId' | 'text'>
-
-interface MemoryUndo {
-  scope: AbortSignal
-  items: RemovedMemory[]
-  pending: number
-  timer?: ReturnType<typeof setTimeout>
-}
-
-// 跟 Toast 普通显示的时长一致。鼠标停在提示上时，过了合并期仍能点原来的撤销。
-const memoryUndoGroupMs = 4200
-
 /** Bot 页面的数据和动作。画面只管画，先后、重试、撤销都在这里。 */
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
@@ -84,7 +73,6 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const lanes = new Map<string, Promise<boolean>>()
   const running = new Map<string, Promise<boolean>>()
   const attempts = new Map<string, string>()
-  let memoryUndo: MemoryUndo | undefined
   let visit = 0
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
@@ -163,6 +151,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function showBot(bot: CompanionDetail): void {
+    options.memory().observe(bot)
     if (server.view.page === 'detail' && server.view.bot.companionId === bot.companionId) commit({ view: { page: 'detail', bot } })
   }
 
@@ -174,6 +163,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
+    options.memory().observe(bot)
     visit += 1
     commit({ view: { page: 'detail', bot }, ...(isNew && { newCompanionId: bot.companionId }) })
   }
@@ -260,60 +250,11 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     })
   }
 
-  async function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
-    const scope = options.memoryScope()
-    const text = currentBot(companionId)?.memories.find((memory) => memory.memoryId === memoryId)?.text
-    // 按点击时刻合并。第二条已经点了，哪怕写盘慢到第一条提示消失，仍然要能撤销两条。
-    clearTimeout(memoryUndo?.timer)
-    if (memoryUndo?.scope !== scope) memoryUndo = { scope, items: [], pending: 0 }
-    const group = memoryUndo
-    group.pending += 1
-    const ok = await editBot(companionId, {}, () => options.service().removeMemory({ companionId, memoryId }), scope)
-    group.pending -= 1
-    if (memoryUndo !== group || scope.aborted) return ok
-    if (group.pending === 0) group.timer = setTimeout(() => { memoryUndo = undefined }, memoryUndoGroupMs)
-    if (ok && text !== undefined) {
-      group.items.push({ companionId, memoryId, text })
-      offerMemoryUndo(group)
-    }
-    return ok
-  }
-
-  function offerMemoryUndo(group: MemoryUndo) {
-    // 带按钮的提示会替换前一条。把这一轮成功删除的记忆都交给最后一个按钮。
-    const { items, scope } = group
-    const botCount = new Set(items.map(({ companionId }) => companionId)).size
-    showToast({
-      text: items.length === 1 ? '已删除记忆' : botCount === 1 ? `已删除 ${items.length} 条记忆` : `已从 ${botCount} 个 Bot 删除 ${items.length} 条记忆`,
-      actionLabel: '撤销',
-      signal: scope,
-      onAction() {
-        if (group.items !== items || scope.aborted) return
-        // 先取走整批，重复点不会写两遍。还在等回话的删除会得到自己的撤销按钮。
-        group.items = []
-        for (const item of items) void restoreMemory(item, scope)
-      },
-    })
-  }
-
-  async function restoreMemory(item: RemovedMemory, scope: AbortSignal): Promise<boolean> {
-    const { companionId, memoryId, text } = item
-    const ok = await editBot(companionId, {}, () => options.service().saveMemory({ companionId, restoreId: memoryId, text }), scope)
-    if (scope.aborted) return false
-    // 仅失败项留在原 Bot 里，提示过期或另一条记忆恢复成功都不影响它。
-    const remaining = server.memoryRetries.filter((entry) => entry.companionId !== companionId || entry.memoryId !== memoryId)
-    if (!ok) {
-      const entry: MemoryRetry = {
-        ...item,
-        retry: () => once(`${companionId}:restore:${memoryId}`, () => {
-          if (scope.aborted || !server.memoryRetries.includes(entry)) return Promise.resolve(false)
-          return restoreMemory(item, scope)
-        }),
-      }
-      remaining.push(entry)
-    }
-    if (!ok || remaining.length !== server.memoryRetries.length) commit({ memoryRetries: remaining })
-    return ok
+  function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
+    const bot = currentBot(companionId)
+    const text = bot?.memories.find((memory) => memory.memoryId === memoryId)?.text
+    if (!bot || text === undefined) return Promise.resolve(false)
+    return options.memory().remove({ companionId, companionName: bot.name, memoryId, text }, enqueue)
   }
 
   function editPlan(companionId: string, change: Pick<Parameters<CompanionDomainService['updateTidyPlan']>[0], 'moveFile' | 'renameFolder'>): Promise<boolean> {
@@ -433,7 +374,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
-    onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) })),
+    onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) }), options.memory().scope),
     onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
     onDecideNewFiles: (companionId, decision) => onBot(companionId, 'files', async () => {
       const files = currentBot(companionId)?.newFiles ?? server.overview?.companions.find((bot) => bot.companionId === companionId)?.newFiles ?? []
@@ -469,10 +410,17 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     },
     reload: () => void loadOverview(),
     connect() {
+      const stopMemory = options.memory().subscribe((memoryRetries, bot) => {
+        const view = bot && currentBot(bot.companionId) ? { page: 'detail' as const, bot } : server.view
+        commit({ memoryRetries, view })
+      })
       const unsubscribe = options.service().subscribe(handle)
       void loadOverview()
       refreshView()
-      return unsubscribe
+      return () => {
+        stopMemory()
+        unsubscribe()
+      }
     },
   }
 }
