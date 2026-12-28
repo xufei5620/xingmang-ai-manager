@@ -21,6 +21,7 @@ interface Destination {
 interface Staging extends Destination {
   temporaryPath: string
   onPublicationRecordUnavailable?: AssetPublicationWarning
+  onPublished?: () => void
   onCleanupPending?: () => void
 }
 
@@ -279,6 +280,7 @@ export async function publishAssetStage(
     await finishOnce(p, async () => {
       await fs.promises.link(p.temporaryPath, p.filePath)
       linked = true
+      stage.onPublished?.()
     })
   } catch (error) {
     await handle.close().catch(() => undefined)

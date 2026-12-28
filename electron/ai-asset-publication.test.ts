@@ -4,7 +4,7 @@ import os from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AiAssetMetadataStore } from './ai-asset-metadata-store'
 import { AiAssetStore, readBoundedOwnedFile } from './ai-asset-store'
-import { aiImageKeptUnsavedMessage, createAiImageService } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, createAiImageService } from './ai-image-service'
 import { createAiMediaAssetService } from './ai-media-asset-service'
 import { AiUnsavedImageStash } from './ai-unsaved-image-stash'
 import { AiVideoAssetStore } from './ai-video-asset-store'
@@ -81,30 +81,41 @@ function interrupt(f: ReturnType<typeof fixture>, holdMs?: number) {
   })
 }
 
+function paidFixture(place: 'classic' | 'takeover' | 'memory' = 'classic') {
+  const f = fixture('image')
+  const root = path.join(f.options.outputRoot, 'stash')
+  function openLibrary() {
+    const images: AiAssetStore = new AiAssetStore({
+      ...f.options, readDiskSpace: async () => null,
+      keepUnsaved: (userId, bytes) => stash.keep(userId, bytes),
+    })
+    const stash = new AiUnsavedImageStash({
+      root, target: images, scheduleRetry: () => undefined, maximumDiskBytes: place === 'memory' ? 0 : undefined,
+      recovery: place === 'classic' ? undefined : {
+        currentUserId: () => 7, capture: () => () => undefined,
+        inspect: async () => 'complete', flush: async () => 'complete',
+      },
+    })
+    const library = createAiMediaAssetService({
+      images, videos: new AiVideoAssetStore(f.options), metadata: new AiAssetMetadataStore(f.options), trashItem: vi.fn(),
+    })
+    return { images, stash, library }
+  }
+  const initial = openLibrary()
+  const send = vi.fn(async () => Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] }))
+  const model = 'gpt-image-2'
+  const service = createAiImageService({
+    baseUrl: 'https://example.test', assets: initial.images, fetchImpl: send,
+    credentials: { resolveCredential: async group => ({
+      group, models: [model], userId: 7, keyCreated: false, apiKey: '', keyId: 1, keyName: 'fixture',
+    }) },
+  })
+  return { f, initial, openLibrary, service, send, model }
+}
+
 describe('paid image publication and stash recovery', () => {
   it.each(['EBUSY', 'EIO'])('restores only the original after cleanup fails with %s and the app restarts', async (code) => {
-    const f = fixture('image')
-    const root = path.join(f.options.outputRoot, 'stash')
-    function openLibrary() {
-      const images: AiAssetStore = new AiAssetStore({
-        ...f.options, readDiskSpace: async () => null,
-        keepUnsaved: (userId, bytes) => stash.keep(userId, bytes),
-      })
-      const stash = new AiUnsavedImageStash({ root, target: images, scheduleRetry: () => undefined })
-      const library = createAiMediaAssetService({
-        images, videos: new AiVideoAssetStore(f.options), metadata: new AiAssetMetadataStore(f.options), trashItem: vi.fn(),
-      })
-      return { images, stash, library }
-    }
-
-    const send = vi.fn(async () => Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] }))
-    const model = 'gpt-image-2'
-    const service = createAiImageService({
-      baseUrl: 'https://example.test', assets: openLibrary().images, fetchImpl: send,
-      credentials: { resolveCredential: async group => ({
-        group, models: [model], userId: 7, keyCreated: false, apiKey: '', keyId: 1, keyName: 'fixture',
-      }) },
-    })
+    const { f, openLibrary, service, send, model } = paidFixture()
     const remove = interrupt(f, code === 'EBUSY' ? Infinity : undefined)
     await expect(service.generate(4, { requestId: 'one', group: 'image', model, prompt: '一张图' }))
       .rejects.toThrow(aiImageKeptUnsavedMessage)
@@ -125,6 +136,62 @@ describe('paid image publication and stash recovery', () => {
     expect(fs.readdirSync(f.directory)).toEqual([path.basename(f.final)])
     expect(fs.lstatSync(f.final, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n })
     expect(fs.readdirSync(f.publicationDirectory)).toEqual([])
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['stash first', 'read first', 'concurrent'])('reuses the original after an exclusive lock clears (%s)', async (order) => {
+    const { f, openLibrary, service, send, model } = paidFixture()
+    const remove = interrupt(f)
+    const open = fs.promises.open
+    const locked = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      if (args[0] === f.final) throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      return open(...args)
+    })
+    await expect(service.generate(4, { requestId: 'once', group: 'image', model, prompt: '一张图' }))
+      .rejects.toThrow(aiImageKeptUnsavedMessage)
+    locked.mockRestore()
+    remove.mockRestore()
+    const original = fs.lstatSync(f.final, { bigint: true })
+    expect(original.nlink).toBe(2n)
+    const { images, stash, library } = openLibrary()
+    if (order === 'read first') await images.readOwned(7, f.id)
+    const flush = stash.flush(7)
+    if (order === 'concurrent') await images.readOwned(7, f.id)
+    await expect(flush).resolves.toBe(1)
+    await expect(stash.flush(7)).resolves.toBe(0)
+    await expect(library.listOwnedPage(7)).resolves.toMatchObject({ total: 1, items: [{ assetId: f.id }] })
+    await expect(library.listOwnedLibrary(7)).resolves.toMatchObject({ total: 1, counts: { image: 1 }, items: [{ assetId: f.id }] })
+    await expect(images.listOwnedIndex(7)).resolves.toMatchObject([{ assetId: f.id }])
+    await expect(images.readOwned(7, f.id)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(fs.readdirSync(f.directory)).toEqual([path.basename(f.final)])
+    expect(fs.lstatSync(f.final, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 1n })
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['classic', 'takeover', 'memory'] as const)('counts only the readable copy when the receipt is lost (%s)', async (place) => {
+    const { f, initial, openLibrary, service, send, model } = paidFixture(place)
+    const remove = fs.promises.rm
+    const interrupted = vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (file !== f.temporary) return remove(file, options)
+      fs.unlinkSync(path.join(f.publicationDirectory, fs.readdirSync(f.publicationDirectory)[0]))
+      throw Object.assign(new Error('interrupted'), { code: 'EIO' })
+    })
+    await expect(service.generate(4, { requestId: 'once', group: 'image', model, prompt: '一张图' }))
+      .rejects.toThrow(place === 'memory' ? aiImageKeptInMemoryMessage : aiImageKeptUnsavedMessage)
+    interrupted.mockRestore()
+    const { stash } = place === 'memory' ? initial : openLibrary()
+    await expect(stash.flush(7)).resolves.toBe(1)
+    await expect(stash.flush(7)).resolves.toBe(0)
+    const { images, library } = openLibrary()
+    const page = await library.listOwnedPage(7, { mediaType: 'image' })
+    expect(page.items).toHaveLength(1)
+    const assetId = page.items[0].assetId
+    await expect(images.readOwned(7, assetId)).resolves.toMatchObject({ bytes: f.bytes })
+    expect(page.total).toBe(1)
+    await expect(images.listOwnedIndex(7)).resolves.toMatchObject([{ assetId }])
+    await expect(library.listOwnedLibrary(7)).resolves.toMatchObject({ total: 1, counts: { image: 1 }, items: [{ assetId }] })
+    expect(fs.lstatSync(f.temporary).nlink).toBe(2)
+    expect(fs.lstatSync(f.final).nlink).toBe(2)
     expect(send).toHaveBeenCalledTimes(1)
   })
 
