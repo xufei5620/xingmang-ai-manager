@@ -35,4 +35,25 @@ export default function register({ check, open }) {
     const bar = page.locator('.teamwork-conversation .conversation-composer-toolbar')
     assert.ok(await bar.evaluate((node) => node.scrollWidth <= node.clientWidth + 1))
   })
+
+  check('coding window actions leave the pending badge uncovered on hover and keyboard focus', async (page) => {
+    for (const viewport of [{ width: 960, height: 560 }, { width: 1440, height: 900 }]) {
+      await page.setViewportSize(viewport)
+      await open('应用1_智能编程_左栏收起', '.code-window-title > .xm-pending-tag')
+      const header = page.locator('.code-window-title:has(> .xm-pending-tag)').first()
+      const close = header.getByRole('button', { name: '关闭窗口' })
+      for (const keyboard of [false, true]) {
+        if (keyboard) {
+          await page.mouse.move(0, 0)
+          await close.focus()
+        } else {
+          await header.hover()
+        }
+        const badge = await header.locator('.xm-pending-tag').boundingBox()
+        const actions = await header.locator('.code-window-actions').boundingBox()
+        assert.ok(badge.x + badge.width <= actions.x + 1)
+        await close.click({ trial: true })
+      }
+    }
+  })
 }
