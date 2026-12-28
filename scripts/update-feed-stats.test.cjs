@@ -776,6 +776,66 @@ test('a check-in path with anything outside the vocabulary is not counted at all
   for (const variant of variants) assert.equal(parseUsagePath(variant), null, String(variant))
 })
 
+test('install details are optional and never replace the original install rates', async () => {
+  const path = usagePath({ installs: 'cx~net~1' })
+  const queries = []
+  const cloudflare = createCloudflare({
+    limits: settings({ availableFields: [...settings().availableFields, 'dimensions_clientRequestQuery'] }),
+    usage: (filter, query) => {
+      queries.push(query)
+      if (filter.datetime_geq !== '2026-10-06T12:00:00Z') return []
+      return [
+        { count: 1, avg: { sampleInterval: 3 }, dimensions: { clientRequestPath: path, clientRequestQuery: '?j=cx~dl~cut~1' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: 'j=ds~ck~disk~1' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: 'j=private~dl~cut~9' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: 'j=cc~in~cancel~1' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: 'j=cc~in~perm~100' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: 'j=cc~in~perm~1&x=private' } },
+        { count: 1, dimensions: { clientRequestPath: path, clientRequestQuery: null } },
+        usageRow(path),
+      ]
+    },
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: cloudflare.fetchImpl })
+  assert.ok(queries.some((query) => query.includes('clientRequestQuery')))
+  assert.ok(queries.every((query) => !/clientIP|userAgent/.test(query)))
+  assert.match(report, /Codex · 下载 · 下载中断 75\.0%/)
+  assert.match(report, /DeepSeek · 检查电脑 · 磁盘空间不足 25\.0%/)
+  assert.match(report, /\| 装 Codex 失败 \| 100\.0 \| 100\.0 \| 网络 100\.0% \|/)
+  assert.doesNotMatch(report, /private|cc~in|客户取消|打卡地址认不出/)
+})
+
+test('the daily report falls back to paths if the advertised query field is rejected', async () => {
+  const cloudflare = createCloudflare({
+    limits: settings({ availableFields: [...settings().availableFields, 'dimensions_clientRequestQuery'] }),
+    usage: () => [usageRow(usagePath({ installs: 'cx~net~1' }))],
+  })
+  let rejected = 0
+  const fetchImpl = (url, init) => {
+    if (init.body && JSON.parse(init.body).query.includes('clientRequestQuery')) {
+      rejected++
+      return jsonResponse(200, { errors: [{ message: 'clientRequestQuery is not available' }] })
+    }
+    return cloudflare.fetchImpl(url, init)
+  }
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl })
+  assert.equal(rejected, 1)
+  assert.match(report, /\| 装 Codex 失败 \| 100\.0 \| 100\.0 \| 网络 100\.0% \|/)
+  assert.doesNotMatch(report, /安装失败明细/)
+})
+
+test('a zone without the optional query field keeps the path-only report', async () => {
+  const cloudflare = createCloudflare({
+    usage: (_filter, query) => {
+      assert.doesNotMatch(query, /clientRequestQuery/)
+      return [usageRow(usagePath({ installs: 'cx~net~1' }))]
+    },
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: cloudflare.fetchImpl })
+  assert.match(report, /\| 装 Codex 失败 \| 100\.0 \| 100\.0 \| 网络 100\.0% \|/)
+  assert.doesNotMatch(report, /安装失败明细/)
+})
+
 test('the check-in section reads one whole day for shares and every day for rates, which hold no counts', async () => {
   const cloudflare = createCloudflare({
     usage: (filter) => (filter.datetime_geq !== '2026-10-06T12:00:00Z' ? [] : [

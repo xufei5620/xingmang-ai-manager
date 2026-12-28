@@ -14,6 +14,7 @@ import type { ChatDraft } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
 import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
+import { createInstallFailureObserver } from '../../usage-stats'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
@@ -131,6 +132,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       whenToolReady: ports.whenToolReady,
     }),
     onInstallFinished: (finished) => { environment.notifyWhenAway(buildInstallNotice(finished)) },
+    onInstallFailure: createInstallFailureObserver(environment.hostOptions.observeOperation),
     upgradeNotice,
     unsent,
     artifacts: createFirstRunArtifacts({

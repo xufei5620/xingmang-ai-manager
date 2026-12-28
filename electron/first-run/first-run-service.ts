@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { InstallFinished } from '../agents/agents-service'
+import type { InstallFailureObserver } from '../usage-stats'
 import type { DiskSpaceReading } from '../disk-space'
 import type { FirstRunArtifacts } from './artifacts'
 import {
@@ -75,6 +76,7 @@ export interface FirstRunServiceOptions {
   readonly artifacts: FirstRunArtifacts
   /** 首页替客户装的有结果了。装好以后接着发他写好的那句话的不叫，等回答出来再说。 */
   readonly onInstallFinished?: (finished: InstallFinished) => void
+  readonly onInstallFailure?: InstallFailureObserver
   readonly metrics?: FirstRunMetrics
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, message: string, detail?: Record<string, unknown>) => void
   readonly now?: () => Date
@@ -517,6 +519,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       restartRequired = true
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
+      options.onInstallFailure?.(providerId, error, target.install.step)
       setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
         failureKind: failure.kind, retryable: failure.retryable ?? true, ...(diskSpace ? { diskSpace } : {}),
       }))
@@ -637,6 +640,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!owns()) return
       if (diskSpace) {
         target.run = null
+        options.onInstallFailure?.(providerId, { code: 'ENOSPC' }, 'check')
         setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], { failureKind: 'disk-space', diskSpace }))
         pausePending(target)
         return
