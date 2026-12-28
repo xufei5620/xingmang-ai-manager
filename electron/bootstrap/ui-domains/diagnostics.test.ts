@@ -448,6 +448,40 @@ describe('diagnostic and support output privacy', () => {
     expect(fixture.support.copy).not.toHaveBeenCalled()
   })
 
+  it.each(['xm', 'api'] as const)('requires a problem before copying support text or attachments on %s', async (siteId) => {
+    const fixture = createFixture({ packageSite: siteId }, { siteId, userId: 7, sessionRevision: 1 })
+    const preview = await fixture.service.createSupportReport()
+    const shot = await fixture.service.captureWindow()
+    if (!preview.ok || !shot.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      const copy = (text: string) => fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: shot.data.screenshotId })
+      const write = vi.mocked(fixture.support.copy)
+      write.mockClear()
+      for (const text of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2']) {
+        expect(await copy(text)).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('重新描述') } })
+      }
+      expect(write).not.toHaveBeenCalled()
+      expect(await copy('登录失败，验证码：示例内容')).toMatchObject({ ok: true, data: { screenshotIncluded: true } })
+      expect(write.mock.calls[0][0]).toBe('遇到问题\n登录失败，验证码：[REDACTED]' + (reportId ? '\n\n' + preview.data.report : ''))
+    }
+  })
+
+  it('does not let an attached report stand in for a problem lost while filtering the subject and body together', async () => {
+    const fixture = createFixture({ buildFeedbackReport: async () => '报告\n打不开' })
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    const create = bundleRedaction.createBundleRedactor
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementation((context) => {
+      const original = create(context)
+      return { ...original, text: (value, limit) => original.text(value, limit).replace('遇到问题\n打不开', '遇到问题\n[REDACTED]') }
+    })
+    for (const reportId of [preview.data.reportId, null]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '打不开', reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('重新描述') } })
+    }
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
   it.each(['install', 'main', 'window'])('preserves a permitted %s log body on every exit even for a matching identity', async (source) => {
     const entry = logEntry('1', { source, message: '空间不足 ' + source + ' ' + relayKey })
     const fixture = createFixture({ identityNames: [source], readLogs: async () => [entry, chatEntry] })

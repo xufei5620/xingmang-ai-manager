@@ -4,7 +4,28 @@ function focusIsInside(locator) {
   return locator.evaluate((element) => element.contains(document.activeElement))
 }
 
-export default function register({ check, open }) {
+function installSupportHost() {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const session = { authenticated: true, sessionRevision: 1, account: { userId: 7, username: 'demo' }, capabilities: { accountKind: 'xingmang' } }
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '尚未接入' } })) })
+  const diagnostics = {
+    subscribe: quiet,
+    getCheckState: async () => ok({ revision: 0, run: { status: 'idle' }, issues: [], fixed: [], optional: [], healthy: [] }),
+    getServiceStatus: async () => ok({ maintenance: false, checkedAt: new Date().toISOString() }),
+    getSupportContact: async () => ok({ accountLines: [] }),
+    createSupportReport: async () => ok({ reportId: 'sample', report: '诊断正常' }),
+    copySupportMessage: async () => ({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: '请去掉敏感信息后重新描述' } }),
+  }
+  window.xingmangUi = {
+    account: service({ subscribe: quiet, getSession: async () => ok(session) }),
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    billing: service({ subscribe: quiet }), recovery: service({}), chat: service({ subscribe: quiet }),
+    domains: { list: async () => ok({ ready: ['diagnostics'], failed: [] }), forSession: () => ({ diagnostics }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
   check('app center, help, diagnosis and logs fit 960x560, 1100x700 and 1920x1080 without sideways scrolling', async (page) => {
@@ -63,6 +84,32 @@ export default function register({ check, open }) {
     await dialog.getByRole('button', { name: '返回修改' }).click()
     assert.equal(await text.evaluate((element) => element === document.activeElement && element.selectionStart === element.value.length), true)
     await page.keyboard.press('Escape')
+  })
+
+  check('a restored support draft survives a rejected copy without being edited again', async (shared) => {
+    await openPage('帮助与客服1_首页')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage()
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installSupportHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.keyboard.press('F1')
+      const contact = page.getByRole('button', { name: '提交问题' })
+      await contact.click()
+      const dialog = page.getByRole('dialog', { name: '联系客服' })
+      const text = dialog.getByRole('textbox', { name: '问题描述' })
+      await text.fill('登录验证码：示例内容')
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: '继续编辑' }).click()
+      await dialog.getByRole('button', { name: '复制并联系客服' }).click()
+      await dialog.getByRole('alert').waitFor()
+      assert.equal(await dialog.getByRole('alert').textContent(), '请去掉敏感信息后重新描述')
+      assert.equal(await dialog.locator('.support-copied').count(), 0)
+      await page.keyboard.press('Escape')
+      await contact.click()
+      assert.equal(await text.inputValue(), '登录验证码：示例内容')
+    } finally { await page.close() }
   })
 
   check('leaving the diagnosis page stops the remaining repairs, and a repaired item can be undone', async (page) => {

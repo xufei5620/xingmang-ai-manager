@@ -1,6 +1,43 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { buildFeedbackMessage, feedbackMessageTypes, isFeedbackMessageType } from './feedback-message'
+import { buildFeedbackMessage, feedbackMessageTypes, hasFeedbackDescription, isFeedbackMessageType } from './feedback-message'
+
+describe('hasFeedbackDescription', () => {
+  it('does not count headings, field names or masked values as the problem', () => {
+    for (const text of [
+      '关于短信验证码：[REDACTED]', '授权码：[REDACTED]', 'token=[REDACTED]', 'Authorization: Bearer [REDACTED]',
+      '问题描述：\n[IP]、[USER] [MEDIA]！', '反馈内容：[ABSOLUTE_PATH]/[文件].txt', '邮箱：v***@example.invalid',
+      '登录验证码：[REDACTED]；密钥：[REDACTED]\n[TRUNCATED]', '{"access_token":"[REDACTED]"}',
+      '关于邮箱授权码：[REDACTED]', '图形验证码：[REDACTED]', '我的 API Key：[REDACTED]', '留言反馈 · 遇到问题\n[REDACTED]',
+    ]) expect(hasFeedbackDescription(text), text).toBe(false)
+  })
+
+  it('rejects masked account fields without discarding a problem stated alongside them', () => {
+    for (const field of ['用户密码', '当前密码', '重复密码', '我的新密码', '账号密码', '设备验证码', '客户的验证码', '电子邮箱']) {
+      const line = field + '：[REDACTED]'
+      expect(hasFeedbackDescription(line), field).toBe(false)
+      expect(hasFeedbackDescription('一直无法登录，' + line), field).toBe(true)
+    }
+    expect(hasFeedbackDescription('电子邮箱：a***@example.invalid')).toBe(false)
+  })
+
+  it('keeps a sentence that ends in a field name before a mask', () => {
+    for (const text of ['收不到验证码：[REDACTED]', '重置密码失败：[REDACTED]', 'Cannot refresh token: [REDACTED]', '验证码：[REDACTED]，点了没有反应']) {
+      expect(hasFeedbackDescription(text), text).toBe(true)
+    }
+  })
+
+  it('recognizes a surviving problem on either side of masked fields with random inputs', () => {
+    const field = fc.constantFrom('关于验证码：', '登录验证码：', '问题描述：', '令牌：', 'API Key: ', 'password=', '')
+    const mask = fc.constantFrom('[REDACTED]', '[REDACTED_URL]', '[REDACTED_EMAIL]', '[已隐去]', '[CODEX_HOME]', '[IP]', '[USER]', '[MEDIA]', '[TRUNCATED]')
+    fc.assert(fc.property(fc.array(fc.tuple(field, mask, fc.constantFrom('\n', '，', '；', ' ')), { minLength: 1 }), (entries) => {
+      const text = entries.flat().join('')
+      expect(hasFeedbackDescription(text)).toBe(false)
+      expect(hasFeedbackDescription('收不到验证码：' + text)).toBe(true)
+      expect(hasFeedbackDescription(text + '\n点击登录没反应')).toBe(true)
+    }))
+  })
+})
 
 describe('buildFeedbackMessage', () => {
   it('puts the type, what the customer wrote and who they are in one block, then the report', () => {

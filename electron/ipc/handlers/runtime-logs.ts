@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { redactReportFields, redactReportText, ReportPrivacyError } from '../../diagnostic-bundle/redactor'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import { resolveRevealableExportedFile } from '../../exported-file'
-import { buildFeedbackMessage, hasFeedbackDescription, missingFeedbackDescription } from '../../feedback-message'
+import { buildFeedbackMessage, hasFeedbackDescription, missingFeedbackDescription, retainsFeedbackDescription } from '../../feedback-message'
 import { createRuntimeFeedbackRedactor } from '../../runtime-log'
 import { isRecord } from '../../input-guards'
 import type { FeedbackMessageCopyRequest, FeedbackReportCopyResult } from '../../ipc-contract'
@@ -127,7 +127,9 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
       report: report?.text,
       reportMissing,
     })
-    await clipboard.writeText(redactReportText(prepared.redactor, message))
+    const checked = redactReportText(prepared.redactor, message)
+    if (!retainsFeedbackDescription(checked, description)) throw new Error(missingFeedbackDescription)
+    await clipboard.writeText(checked)
     return reportMissing ? { entries: 0, reportMissing: true } : { entries: report?.entries ?? 0 }
   }
   registerTrustedHandler('runtime-logs:preview-feedback', async (event) => {

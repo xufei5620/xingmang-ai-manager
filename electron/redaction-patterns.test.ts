@@ -551,6 +551,16 @@ describe('shared privacy checks', () => {
     }
   })
 
+  it('recognizes escaped JSON whitespace only after a closed masked field', () => {
+    for (const whitespace of ['\n', '\r\n', '\t']) {
+      const log = (value: string) => '详情 ' + JSON.stringify('{"password":"' + value + '"' + whitespace + '}')
+      expect(isSecretFree(log('[REDACTED]'))).toBe(true)
+      expect(isSecretFree(log('[REDACTED]suffix'))).toBe(false)
+      expect(isSecretFree(log('fixtureMarker'))).toBe(false)
+      expect(isSecretFree(log('[REDACTED]' + whitespace))).toBe(false)
+    }
+  })
+
   it('distinguishes a localized diagnostic about a variable from an assigned value', () => {
     const explanation = '终端设置中另行设置了 EXAMPLE_API_KEY：从工具打开时不受影响，请检查设置'
     expect(redactSecretPatterns(explanation)).toBe(explanation)

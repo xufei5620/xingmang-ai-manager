@@ -4,6 +4,8 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CommandRunnerError } from './command-runner'
+import { describeBundleLogEntry } from './diagnostic-bundle/bundle'
+import { buildLogExport, presentLogEntries } from './diagnostic-bundle/log-view'
 import * as redaction from './diagnostic-bundle/redactor'
 import {
   buildFeedbackAccountLine,
@@ -187,6 +189,72 @@ describe('RuntimeLogStore', () => {
     await expect(createStore().feedbackReport()).rejects.toThrow()
   })
 
+  it.each(['newline', 'tab', 'error'])('includes verified multiline details in preview and recovery reports (%s)', async (kind) => {
+    const store = createStore()
+    const json = '{\n  "attempt": 3,\n  "password": "fixtureMarker"' + (kind === 'tab' ? '\t' : '\n') + '}'
+    store.log('info', 'main', 'before', '读取完成')
+    store.log('error', 'install', 'failed', '安装失败', kind === 'error' ? { error: new Error(json) } : { stderr: json })
+    store.log('info', 'main', 'after', '检查完成')
+    const request = store.prepareFeedback()
+    for (const text of [(await request.capture(600, 2_000_000)).text, await store.feedbackReport()]) {
+      expect(text).toContain('读取完成')
+      expect(text).toContain('安装失败')
+      expect(text).toContain('attempt')
+      expect(text).not.toContain('fixtureMarker')
+      expect(text).toContain('检查完成')
+      expect(request.redactor.isClean(text)).toBe(true)
+    }
+  })
+
+  it('isolates unverifiable entries and still checks the complete assembled report', async () => {
+    const create = redaction.createBundleRedactor
+    const checked: string[] = []
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => {
+      const guard = create(context)
+      return {
+        ...guard,
+        isClean(value, fields) {
+          checked.push(value)
+          return !value.includes('无法核对') && guard.isClean(value, fields)
+        },
+      }
+    })
+    const store = createStore()
+    store.log('info', 'main', 'first', '记录一')
+    store.log('warn', 'main', 'bad', '无法核对', { detail: '不应单独留下' })
+    store.log('info', 'main', 'second', '记录二')
+    store.log('warn', 'main', 'bad', '旧记录', { detail: '无法核对' })
+    store.log('info', 'main', 'third', '记录三')
+    const report = await store.captureFeedbackReport()
+    expect(report.entries).toBe(5)
+    expect(report.text).toMatch(/记录一.*已隐去.*记录二.*已隐去.*记录三/s)
+    expect(report.text).not.toMatch(/无法核对|不应单独留下/)
+    expect(checked).toContain(report.text)
+  })
+
+  it('keeps neighboring records in reports with random mixed log details', async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({
+        note: fc.string({ maxLength: 80 }),
+        gap: fc.constantFrom('\r\n', '\n', '\t', ' ', ''),
+        kind: fc.constantFrom('stderr', 'error', 'reason'),
+      }), { minLength: 1, maxLength: 6 }),
+      async (mixed) => {
+        const store = createStore()
+        store.log('info', 'install', 'start', '开始检查')
+        for (const { note, gap, kind } of mixed) {
+          const detail = JSON.stringify({ note, password: 'fixtureMarker' }).slice(0, -1) + gap + '}'
+          store.log('warn', 'install', 'retry', '等待重试', { [kind]: detail })
+        }
+        store.log('info', 'install', 'end', '检查结束')
+        const report = await store.feedbackReport()
+        expect(report).toMatch(/开始检查.*检查结束/s)
+        expect(report).not.toContain('fixtureMarker')
+        expect(store.prepareFeedback().redactor.isClean(report)).toBe(true)
+      },
+    ), { numRuns: 24 })
+  })
+
   it('removes personal names and paths from recovery reports and custom descriptions without rewriting the log', async () => {
     vi.spyOn(os, 'hostname').mockReturnValue('deskMarker')
     const store = createStore()
@@ -296,6 +364,45 @@ describe('RuntimeLogStore', () => {
     expect(snapshot.entries.every((entry) => entry.message.length <= 8_192)).toBe(true)
     expect(report.includes('privateFixture')).toBe(false)
     expect(fs.readFileSync(store.filePath + '.1', 'utf8') === archive).toBe(true)
+  })
+
+  it.each([8192, 8193])('retains the specific code and cause from a %i-character installer response', async (length) => {
+    const store = createStore()
+    const response = { message: '安装失败', error: { code: 'ENOSPC', message: '磁盘空间不足' }, padding: '' }
+    response.padding = '字'.repeat(length - JSON.stringify(response).length)
+    const message = JSON.stringify(response)
+    const archive = JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'error', source: 'install', event: 'failed', message, detail: null,
+    })
+    fs.writeFileSync(store.filePath + '.1', archive)
+    store.log('error', 'install', 'failed', message)
+    const request = store.prepareFeedback()
+    const { entries } = await request.snapshot()
+    expect(entries).toHaveLength(2)
+    for (const row of entries) {
+      expect(row.message.length).toBeLessThanOrEqual(8192)
+      expect(row.message).toContain('ENOSPC')
+      expect(row.message).toContain('磁盘空间不足')
+    }
+    const { redactor } = request
+    for (const text of [
+      (await request.capture(600, 2_000_000)).text,
+      await store.feedbackReport(),
+      JSON.stringify(presentLogEntries(entries, redactor)),
+      buildLogExport(entries, redactor),
+      (await store.captureFeedbackReport(600, 200_000, (row) => describeBundleLogEntry(row, redactor))).text,
+    ]) {
+      expect(text.match(/ENOSPC/g)).toHaveLength(2)
+      expect(text.match(/磁盘空间不足/g)).toHaveLength(2)
+    }
+    expect(fs.readFileSync(store.filePath, 'utf8')).toMatch(/ENOSPC.*磁盘空间不足/)
+    expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(archive)
+  })
+
+  it('does not replace the rest of a diagnostic with a code when there is no message field', () => {
+    const message = JSON.stringify({ code: 'P010', reason: '文件夹不存在', padding: '字'.repeat(8500) })
+    const raw = JSON.stringify({ id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'warn', source: 'install', event: 'failed', message, detail: null })
+    expect(summarizeRuntimeLogFile(raw).entries[0].message).toMatch(/P010.*文件夹不存在/)
   })
 
   it('protects the entire field with a memory-only context before a long log reaches disk', async () => {

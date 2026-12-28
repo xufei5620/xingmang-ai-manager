@@ -77,6 +77,41 @@ describe('classic feedback privacy', () => {
     expect(writes.clipboard).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['xm', true], ['xm', false], ['api', true], ['api', false],
+  ] as const)('requires the problem itself before copying a classic message on %s (report: %s)', async (siteId, attachReport) => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    const marker = siteId + 'FixtureMarker'
+    store.attachFeedbackRedaction(() => ({ userHome: '/home/tester', codexHome: '/home/tester/.codex', secrets: [marker] }))
+    vi.spyOn(store, 'captureFeedbackReport').mockResolvedValue({ text: '自检正常 ' + marker, entries: 1 })
+    const { invoke } = fixture(store)
+    const request = { type: 'bug', attachReport, contact: 'wx-test', identity: '测试账号', lastFailure: '最近一次出错：网络超时' }
+    for (const description of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2', '问题描述：' + marker]) {
+      await expect(invoke('copy-feedback', { ...request, description })).rejects.toThrow(/隐私.*重新描述/)
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
+    await invoke('copy-feedback', { ...request, description: '登录失败，验证码：示例内容' })
+    const copied = writes.clipboard.mock.calls[0][0]
+    expect(copied).toContain('登录失败，验证码：[REDACTED]')
+    expect(copied.includes('自检正常')).toBe(attachReport)
+    expect(copied).not.toContain(marker)
+  })
+
+  it('rechecks the body after filtering the complete classic message, excluding other fields and the report', async () => {
+    const { invoke } = fixture()
+    const create = redaction.createBundleRedactor
+    vi.spyOn(redaction, 'createBundleRedactor').mockImplementation((context) => {
+      const original = create(context)
+      return { ...original, text: (value, limit) => original.text(value, limit).replace('遇到问题\n打不开', '遇到问题\n[REDACTED]') }
+    })
+    for (const attachReport of [true, false]) {
+      await expect(invoke('copy-feedback', { type: 'bug', description: '打不开', lastFailure: '打不开', attachReport }))
+        .rejects.toThrow(/隐私.*重新描述/)
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
+  })
+
   it('preserves fixed snapshot fields without keeping the same text inside messages', async () => {
     vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
     const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
