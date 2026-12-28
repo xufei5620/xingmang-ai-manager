@@ -133,6 +133,14 @@ export interface HistoryTurnBuilder {
 
 type Draft = { -readonly [K in keyof HistoryMessageRecord]: HistoryMessageRecord[K] }
 
+// Pages slice the original messages. Keep positive evidence on the tail
+// when the answer may be cut off, without adding a field to IPC or the index.
+const tailsAfterAnswer = new WeakSet<HistoryMessageRecord>()
+
+export function followsCompletedAnswer(message: HistoryMessageRecord): boolean {
+  return tailsAfterAnswer.has(message)
+}
+
 function capText(text: string, maximum: number): string {
   return text.length > maximum ? text.slice(0, maximum) : text
 }
@@ -297,6 +305,7 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
       // 分不出之前是否已给过答复。是否真的中断仍要由同一轮的拒绝记录确认。
       const tail = closing ?? last
       if (end.kind === 'completed' && hasProgress && tail && !closing?.content) tail.hasProgress = true
+      if (end.kind === 'completed' && closing?.content.trim() && last && last !== closing) tailsAfterAnswer.add(last)
       if (closing) {
         if (changes.size > 0) {
           const items = [...changes.values()]

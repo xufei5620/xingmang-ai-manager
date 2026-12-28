@@ -149,15 +149,17 @@ function validateQuota(value: unknown, provider: ServiceProviderId): void {
     || Date.parse(match.startedAt) > Date.parse(match.endedAt))) invalid()
 }
 
-function validateReceipts(receipts: unknown[], activeTurnId: string | null, provider: ServiceProviderId, allowQuota: boolean): void {
+function validateReceipts(receipts: unknown[], activeTurnId: string | null, provider: ServiceProviderId, versionFive: boolean): void {
   // All three identities are local to one conversation. The service can
   // reconcile a pending turn after a restart only if each lookup is unique.
   const requests = new Set<string>()
   const turns = new Set<string>()
   const userMessages = new Set<string>()
   for (const receipt of receipts) {
-    const hasQuota = allowQuota && isRecord(receipt) && Object.hasOwn(receipt, 'quota')
-    fields(receipt, ['requestId', 'digest', 'turnId', 'userMessageId', 'status', ...(hasQuota ? ['quota'] : [])])
+    const hasQuota = versionFive && isRecord(receipt) && Object.hasOwn(receipt, 'quota')
+    const hasTurn = versionFive && provider === 'codex' && isRecord(receipt) && Object.hasOwn(receipt, 'nativeTurnDigest')
+    fields(receipt, ['requestId', 'digest', 'turnId', 'userMessageId', 'status',
+      ...(hasQuota ? ['quota'] : []), ...(hasTurn ? ['nativeTurnDigest'] : [])])
     const { requestId, digest, turnId, userMessageId, status } = receipt
     if (!text(requestId, limits.requestId) || !/^[A-Za-z0-9-]+$/.test(requestId) || requests.has(requestId)
       || typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)
@@ -166,6 +168,8 @@ function validateReceipts(receipts: unknown[], activeTurnId: string | null, prov
     requests.add(requestId)
     turns.add(turnId)
     userMessages.add(userMessageId)
+    if (hasTurn && (status === 'pending' || hasQuota || typeof receipt.nativeTurnDigest !== 'string'
+      || !/^[0-9a-f]{64}$/.test(receipt.nativeTurnDigest))) invalid()
     if (hasQuota) {
       if (status === 'pending' || turnId === activeTurnId) invalid()
       validateQuota(receipt.quota, provider)
@@ -184,7 +188,7 @@ function validateSkillTurns(turns: unknown): void {
   }
 }
 
-function validateIndex(value: unknown, allowQuota = true): asserts value is NativeChatIndex {
+function validateIndex(value: unknown, versionFive = true): asserts value is NativeChatIndex {
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
   fields(value.defaults)
@@ -223,7 +227,7 @@ function validateIndex(value: unknown, allowQuota = true): asserts value is Nati
     // Losing a receipt to eviction could make an old request billable again.
     array(item.receipts, available)
     available -= item.receipts.length
-    validateReceipts(item.receipts, item.activeTurnId, item.providerId, allowQuota)
+    validateReceipts(item.receipts, item.activeTurnId, item.providerId, versionFive)
     if (typeof item.retiredRequests !== 'string' || !/^(?:[0-9a-f]{12})*$/.test(item.retiredRequests)) invalid()
     validateSkillTurns(item.skillTurns)
   }

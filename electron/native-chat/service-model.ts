@@ -27,6 +27,8 @@ export interface ChatSendReceipt {
   turnId: string
   userMessageId: string
   status: 'pending' | 'accepted' | 'interrupted'
+  /** Matches a running or interrupted Codex turn without storing the tool's own ID. */
+  nativeTurnDigest?: string
   /** Retired along with the receipt. The original tool error never belongs here. */
   quota?: ChatQuotaReceipt
 }

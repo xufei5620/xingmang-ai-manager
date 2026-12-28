@@ -2,7 +2,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ChatMessageRecord } from '../ui-bridge/core/chat-contract'
+import type { ChatConversationDetail, ChatMessageRecord } from '../ui-bridge/core/chat-contract'
 import { readCodexTurn } from './history/codex'
 import { createClaudeTranscriptParser } from './history/claude'
 import { createDeepSeekTranscriptParser } from './history/deepseek'
@@ -64,6 +64,157 @@ function completedWithStep(id: string, answer?: 'before' | 'after', lastStep?: '
     ],
   }, scope).messages
 }
+
+describe('interrupted turns after restarting the service', () => {
+  const network = mapErrorToNativeChatError({ code: 'NETWORK_ERROR' })
+  const start = 1_700_000_000_000
+
+  async function checkNotice(detail: ChatConversationDetail, title: string) {
+    const page = path.join(__dirname, '../../xingmang/panels/pages/conversation')
+    const { buildTurn, groupTurns } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'transcript.ts')).href)
+    const { describeStop } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'stop-notice.ts')).href)
+    const groups = groupTurns(detail.messages)
+    const latest = buildTurn(groups.at(-1), { active: false, lastStop: detail })
+    expect(latest.finishedAt).toBeUndefined()
+    expect(latest.stop).toMatchObject({ reason: detail.lastStopReason, hasProgress: true, requestSent: true })
+    expect(describeStop({ ...latest.stop, providerName: 'Codex' })).toMatchObject({
+      title, actions: [{ id: 'continue', label: '继续' }],
+    })
+    if (groups.length > 1) {
+      const first = buildTurn(groups[0], { active: false })
+      expect(first.stop).toBeUndefined()
+      expect(first.finishedAt).toBeDefined()
+      expect(first.answerText).toBe('已经做完')
+    }
+  }
+
+  it('stores only a validated Codex turn fingerprint and can still read an older receipt', async () => {
+    const f = fixture({ defaultScript: { turnId: 'private-native-turn', deltas: [], emitTurnFailed: network } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    const index = await f.store.read(account)
+    const encoded = encodeNativeChatIndex(account, index)
+    expect(encoded).not.toContain('private-native-turn')
+    const receipt = index.conversations[0].receipts[0]
+    expect(receipt).toMatchObject({ nativeTurnDigest: expect.stringMatching(/^[0-9a-f]{64}$/) })
+    for (const bad of ['private-native-turn', 'a'.repeat(65), 'a'.repeat(63), 'Z'.repeat(64), 1]) {
+      Object.assign(receipt, { nativeTurnDigest: bad })
+      expect(() => encodeNativeChatIndex(account, index)).toThrow('对话记录有误')
+    }
+    Reflect.deleteProperty(receipt, 'nativeTurnDigest')
+    expect(decodeNativeChatIndex(account, encodeNativeChatIndex(account, index))).toEqual(index)
+  })
+
+  it.each(['xm', 'api'] as const)('keeps a disconnect on %s after work alone but clears it for a real answer in the same turn', async siteId => {
+    const f = fixture({ defaultScript: {
+      turnId: 'alpha', deltas: [], emitTurnFailed: network,
+      actions: [{ actionId: 'step', actionType: 'commandExecution', title: '检查文件', status: 'completed' }],
+    } }, { now: () => new Date(start + 5_000).toISOString() })
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    const summary = { lastStopReason: 'network-disconnected', lastStopHasProgress: true, lastStopRequestSent: true }
+    expect(await f.read(conversationId)).toMatchObject(summary)
+    await f.chat.dispose()
+    for (const step of [undefined, 'failed', 'inProgress'] as const) {
+      for (const answer of [undefined, 'before', 'after'] as const) {
+        const messages = completedWithStep('alpha', answer, step)
+        for (const limit of [1, 100]) {
+          const again = f.build({ history: history(messages) })
+          const opened = take(await again.getConversation({ conversationId, limit }))
+          expect(opened.messages).toEqual(messages.slice(-limit))
+          if (answer) {
+            expect(opened.lastStopReason).toBeNull()
+            continue
+          }
+          expect(opened).toMatchObject(summary)
+          await checkNotice(opened, '网络连接已断开')
+          if (limit === 1) {
+            const prev = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+            expect(prev.messages).toEqual(messages.slice(0, -1))
+            expect(take(await again.listConversations()).items[0]).toMatchObject(summary)
+          }
+        }
+      }
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['xm', 'app-restarted', 70_000], ['api', 'network-disconnected', 70_000],
+    ['api', 'app-restarted', 300], ['xm', 'network-disconnected', 300],
+  ] as const)('keeps the missing second turn separate on %s after %s with a gap of %i ms', async (siteId, reason, gap) => {
+    let time = start
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'first-native', deltas: ['已经做完'] },
+      second: { turnId: 'second-native', deltas: [], ...(reason === 'network-disconnected' ? { emitTurnFailed: network } : {
+        requireApproval: { approvalId: 'ask', toolName: 'bash', summary: '查看状态', arguments: {}, allowedDecisions: ['deny'] },
+      }) },
+    } }, { now: () => new Date(time).toISOString() })
+    const lease = { ...account, siteId }
+    if (siteId !== account.siteId) await f.switchTo(lease)
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    time += gap
+    const sent = take(await f.send(conversationId, 'second'))
+    if (!sent.accepted) throw new Error('Expected the second question to be accepted')
+    if (reason === 'network-disconnected') await f.idle()
+    const snapshot = await f.store.read(lease)
+    expect(snapshot.conversations[0].receipts[0]).not.toHaveProperty('nativeTurnDigest')
+    if (reason === 'app-restarted') expect(snapshot.conversations[0].activeTurnId).toBe(sent.turnId)
+    await f.chat.dispose()
+    // Restore the durable snapshot as it was before a clean shutdown could stop the turn.
+    await f.store.update(lease, index => { index.conversations = snapshot.conversations })
+    const first = codex('first-native', 'completed')
+    const again = f.build({ history: history(first) })
+    expect(take(await again.listConversations()).items[0].lastStopReason).toBe(reason)
+    const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+    expect(opened.lastStopReason).toBe(reason)
+    expect(opened.messages).toMatchObject([{ turnId: sent.turnId, status: 'stopped', stopReason: reason }])
+    const prev = take(await again.getConversation({ conversationId, beforeMessageId: opened.messages[0].messageId }))
+    expect(prev.messages).toEqual(first)
+    const all = take(await again.getConversation({ conversationId }))
+    expect(all.messages).toEqual([...first, ...opened.messages])
+    await checkNotice(all, reason === 'app-restarted' ? '回答已中断' : '网络连接已断开')
+    expect(take(await again.sendMessage(f.input(conversationId, 'second')))).toEqual(sent)
+    const later = f.build({ history: history([...first, ...codex('second-native', 'completed')]) })
+    expect(take(await later.getConversation({ conversationId, limit: 1 })).lastStopReason).toBeNull()
+    if (gap === 70_000) {
+      await f.store.update(lease, index => { delete index.conversations[0].receipts[1].nativeTurnDigest })
+      const older = f.build({ history: history(first) })
+      expect(take(await older.getConversation({ conversationId })).messages).toEqual(all.messages)
+    }
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  it('distinguishes an empty file-change ending from an answer followed by a history notice', async () => {
+    const f = fixture({ defaultScript: { turnId: 'files', deltas: [], emitTurnFailed: network } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    expect((await f.read(conversationId)).lastStopHasProgress).toBe(false)
+    await f.chat.dispose()
+    for (const answered of [false, true]) {
+      const { messages } = readCodexTurn({
+        id: 'files', status: 'completed', startedAt: start / 1000, items: [
+          { type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] },
+          { type: 'fileChange', id: 'edit', status: 'completed', changes: [{ path: '/project/item', kind: { type: 'add' } }] },
+          ...(answered ? [{ type: 'agentMessage', id: 'reply', text: '已经做完' }, { type: 'contextCompaction', id: 'notice' }] : []),
+        ],
+      }, scope)
+      for (const limit of [1, 100]) {
+        const again = f.build({ history: history(messages) })
+        const opened = take(await again.getConversation({ conversationId, limit }))
+        expect(opened.messages).toEqual(messages.slice(-limit))
+        if (answered) expect(opened.lastStopReason).toBeNull()
+        else await checkNotice(opened, '网络连接已断开')
+      }
+    }
+  })
+})
 
 describe('verified chat failures after restarting the service', () => {
   it.each([

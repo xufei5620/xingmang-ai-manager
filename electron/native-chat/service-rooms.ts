@@ -152,6 +152,29 @@ function turnsBefore(messages: readonly ChatMessageRecord[], time: string): Chat
   return messages.filter(({ turnId }) => started.get(turnId)!.slice(0, 19) < second)
 }
 
+// Codex can acknowledge a question but exit before writing it to history.
+// A separate local ending keeps the previous answer intact. With no question
+// to retry from this turn, only offer to continue, never replay the old one.
+function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConversation): boolean {
+  const last = messages.at(-1)
+  const receipt = record.receipts.at(-1)
+  const reason = record.lastStopReason
+  if (!last || !receipt || record.activeTurnId || record.providerId !== 'codex' || last.turnId === receipt.turnId
+    || (reason !== 'network-disconnected' && reason !== 'app-restarted')) return false
+  const recorded = last.createdAt.slice(0, 19)
+  const interrupted = record.updatedAt.slice(0, 19)
+  // A later turn in the tool supersedes the interruption. Within one second
+  // only a native ID can distinguish two turns, even with identical prompts.
+  if (receipt.nativeTurnDigest) {
+    if (recorded > interrupted || quotaFingerprint(record.conversationId, last.turnId) === receipt.nativeTurnDigest) return false
+  } else if (recorded >= interrupted || record.receipts.length < 2) return false
+  messages.push({
+    messageId: receipt.turnId + '-end', turnId: receipt.turnId, role: 'system', content: '',
+    createdAt: record.updatedAt, status: 'stopped', stopReason: reason, hasProgress: true, requestSent: record.lastStopRequestSent,
+  })
+  return true
+}
+
 export function createRooms({ scope, store, history, questions, busy }: RoomDependencies) {
   const rooms = new Map<string, ChatRoom>()
   const reading = new Map<string, Promise<void>>()
@@ -256,7 +279,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
     const explained = withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)
     const combined = withNotes(explained, notes)
-    if (newest && !room.since) explain(combined, current)
+    if (newest && !room.since && !restoreMissingTurn(combined, current)) explain(combined, current)
     room.messages.splice(0, overlap, ...combined)
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'

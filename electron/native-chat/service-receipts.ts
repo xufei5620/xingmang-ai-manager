@@ -192,6 +192,12 @@ export function journal(
         }
         item.activeTurnId = null
       }
+      // Acceptance may be the last durable write before a crash. Keep only
+      // the fingerprint needed to recognise this turn in Codex history.
+      if (item.providerId === 'codex' && (status === 'accepted' || details.reason === 'network-disconnected'
+        || details.reason === 'app-restarted')) {
+        if (details.nativeTurnId) pending.nativeTurnDigest = quotaFingerprint(conversationId, details.nativeTurnId)
+      } else delete pending.nativeTurnDigest
       return structuredClone(item)
     })
     room.record = snapshot
