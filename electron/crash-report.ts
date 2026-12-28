@@ -369,16 +369,29 @@ function collectCrashStackFrames(stack: string, redact: ReturnType<typeof create
   return frames.reverse()
 }
 
+// About one random id in four thousand decodes to bytes that read like a web
+// address parameter or a path, and the check below would drop the whole report
+// over it. The number carries no meaning, so draw another one: every check
+// stays as strict as it is for any other field.
+function drawEventId(guard: ReturnType<typeof crashReportGuard>): string {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const eventId = randomUUID().replaceAll('-', '')
+    if (guard.text(eventId) === eventId && guard.isClean(eventId)) return eventId
+  }
+  refuseCrashReport()
+}
+
 export function buildCrashReportEvent(
   input: CrashReportInput,
   runtime: CrashReportEnvironment,
   now: Date,
-  eventId = randomUUID().replaceAll('-', ''),
+  presetEventId?: string,
 ): CrashReportEvent {
   const described = describeError(input.error)
   const { homeDirectory, readRedaction } = runtime
   const readGuard = () => crashReportGuard(homeDirectory, readRedaction)
   const guard = readGuard()
+  const eventId = presetEventId ?? drawEventId(guard)
   const fields: string[] = []
   const redact = createCrashFieldRedactor(runtime.homeDirectory, guard, fields)
   const { source, level = 'error' } = input

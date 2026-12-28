@@ -1,5 +1,6 @@
+import * as crypto from 'node:crypto'
 import fc from 'fast-check'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildCrashReportEnvelope,
   buildCrashReportEvent,
@@ -23,6 +24,10 @@ import * as identity from './diagnostic-bundle/identity'
 import * as privacy from './diagnostic-bundle/redactor'
 import { shouldSendUsageStats } from './usage-stats'
 
+vi.mock('node:crypto', async (importActual) => {
+  const actual = await importActual<typeof import('node:crypto')>()
+  return { ...actual, randomUUID: vi.fn(actual.randomUUID) }
+})
 vi.mock('./diagnostic-bundle/identity', () => ({ readReportIdentityNames: () => ['TestMachine'] }))
 
 const runtime: CrashReportEnvironment = {
@@ -294,6 +299,33 @@ describe('crashReportRelease and crashReportDist', () => {
 })
 
 describe('buildCrashReportEvent', () => {
+  afterEach(() => { vi.mocked(crypto.randomUUID).mockReset() })
+
+  // Real draws the privacy checks refuse: their bytes read like `?q=`, `#PA=` or a path.
+  const refusedIds = [
+    '43f713d2-440b-4182-a250-4ee3d9f11aed',
+    '2350413d-cb87-478d-bf19-a3c38b597c98',
+    'e7855476-2024-4647-a245-a8aca162aa32',
+  ] as const
+
+  it('draws another event id instead of dropping the report when a random one looks private', () => {
+    for (const id of refusedIds) vi.mocked(crypto.randomUUID).mockReturnValueOnce(id)
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    expect(event.event_id).toMatch(/^[a-f0-9]{32}$/)
+    expect(refusedIds.map((id) => id.replaceAll('-', ''))).not.toContain(event.event_id)
+    expect(buildCrashReportEnvelope(event, fixedNow)).toContain('页面异常')
+  })
+
+  it('still refuses such an id when the caller passes it, and gives up when every draw is refused', () => {
+    const input = { mechanism: 'renderer-error', source: 'renderer', error: '页面异常' } as const
+    for (const id of refusedIds) {
+      expect(() => buildCrashReportEvent(input, runtime, fixedNow, id.replaceAll('-', ''))).toThrow(/发送前检查/)
+    }
+    const draws = vi.mocked(crypto.randomUUID)
+    for (let attempt = 0; attempt < 8; attempt += 1) draws.mockReturnValueOnce(refusedIds[attempt % refusedIds.length])
+    expect(() => buildCrashReportEvent(input, runtime, fixedNow)).toThrow(/发送前检查/)
+  })
+
   it('still caps long numeric build metadata and exact source map identifiers', () => {
     const appVersion = '1.2.' + '0'.repeat(300)
     const event = buildCrashReportEvent({ mechanism: 'main-error', source: 'main', error: '读取失败' },
