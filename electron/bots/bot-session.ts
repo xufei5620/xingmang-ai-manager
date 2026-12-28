@@ -4,6 +4,7 @@ import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedu
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
 import { matchNetworkFailureMessage } from '../network-failure'
 import type { RealmAccountOwner } from '../realm-account'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
@@ -85,6 +86,10 @@ function isFinished(value: object): value is FinishedRun {
 function describeRequestFailure(error: UnattendedModelError): string {
   if (error.reason === 'signed-out') return '请求未发出，请重新登录后重试'
   if (error.reason === 'canceled') return '请求已取消，如需继续请重新运行'
+  if (error.message === relayQuotaFailureMessages.keyLimit) {
+    const stage = error.kind === 'rejected' ? 'AI 服务未接受请求' : '请求未发出'
+    return `${stage}。${relayQuotaFailureMessages.keyLimit}`
+  }
   const network = matchNetworkFailureMessage(error.message)
   if (network) return network
   if (error.kind === 'rejected') return 'AI 服务未接受请求，请稍后重试'

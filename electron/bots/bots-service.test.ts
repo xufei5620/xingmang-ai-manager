@@ -1,15 +1,24 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAiChatService } from '../ai-chat-service'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
+import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
 import { networkFailureMessages } from '../network-failure'
-import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
 
 const system = vi.hoisted(() => ({ folder: '' }))
+// 跟正式入口一样，在载入额度提示之前选好界面。
+vi.mock('../ui-page-names', async (importOriginal) => {
+  const names = await importOriginal<typeof import('../ui-page-names')>()
+  names.setPageNamesUi('1.0')
+  return names
+})
 vi.mock('electron', () => ({
   app: { getPath: () => system.folder }, dialog: {}, shell: {},
   safeStorage: {
@@ -510,6 +519,50 @@ describe('stopping', () => {
 
 describe('failures', () => {
   it.each([
+    ['new-api', null, '', '请求未发出'],
+    ['new-api', 403, 'token quota is not enough', 'AI 服务未接受请求'],
+    ['sub2api', 429, 'API key 额度已用完', 'AI 服务未接受请求'],
+  ] as const)('directs a bot to the key limit setting on %s (response status %s)', async (backend, status, message, stage) => {
+    kit.write('a.pdf')
+    const models = ['deepseek-flash']
+    const fetchImpl = vi.fn(async () => Response.json({ error: { message: `${message} /private/notes` } }, { status: status ?? 500 }))
+    const chat = createAiChatService({
+      backend, fetchImpl, emit: () => undefined,
+      credentialCoordinator: {
+        async resolveCredential(group) {
+          if (status === null) throw new ChatKeyQuotaExhaustedError()
+          return { userId: 7, group, models, keyCreated: false, apiKey: 'fake', keyId: 1, keyName: 'k' }
+        },
+      },
+    })
+    const model = createUnattendedModelClient({
+      chat, listGroups: async () => [{ name: 'other' }], listModels: async () => models,
+      currentAccount: () => ({ userId: 7, epoch: 1 }),
+    })
+    kit.answer = model.complete
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    const summary = `${stage}。${relayQuotaFailureMessages.keyLimit}`
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    expect(failed.stopDetail).toContain('设置 › API Key')
+    expect(failed.stopDetail).toContain('改额度')
+    expect(failed.stopDetail).not.toMatch(/充值|private/)
+    // 已失败的这一轮不能重发。文件整理默认每周一次，下周到点要重新看目录，不重放上周的材料。
+    await restart()
+    await kit.clock.advance(6 * day)
+    expect(kit.requests).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(status === null ? 0 : 1)
+    fs.renameSync(path.join(kit.downloads, 'a.pdf'), path.join(kit.home, 'a.pdf'))
+    await kit.clock.advance(2 * day)
+    const next = unwrap(await service.getCompanion({ companionId }))
+    expect(next.currentRun).toMatchObject({ scheduledFor: failed.nextRunAt, summary: '没有需要整理的文件' })
+    expect(next.currentRun?.runId).not.toBe(failed.currentRun?.runId)
+    expect(kit.requests).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(status === null ? 0 : 1)
+  })
+
+  it.each([
     [new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline), networkFailureMessages.offline],
     [new UnattendedModelError('not-sent', 'other', '暂时无法连接 AI 服务，请稍后重试'), '未能连接 AI 服务，请检查网络后重试'],
     [new UnattendedModelError('not-sent', 'signed-out', '请先登录'), '请求未发出，请重新登录后重试'],
@@ -519,6 +572,8 @@ describe('failures', () => {
     [new UnattendedModelError('not-sent', 'canceled', '已停止'), '请求已取消，如需继续请重新运行'],
     [new UnattendedModelError('not-sent', 'other', '内部详情 /private/notes'), '请求未发出，请稍后重试'],
     [new UnattendedModelError('rejected', 'other', '内部详情 /private/notes'), 'AI 服务未接受请求，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', '请求过于频繁，请稍后重试'), 'AI 服务未接受请求，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', `${relayQuotaFailureMessages.keyLimit} /private/notes`), 'AI 服务未接受请求，请稍后重试'],
   ] as const)('explains a failed request without exposing private details: %s', async (error, summary) => {
     kit.write('a.pdf')
     kit.answer = () => Promise.reject(error)
@@ -534,6 +589,7 @@ describe('failures', () => {
     [new UnattendedModelError('not-sent', 'unavailable', '没有型号'), 'ai-unavailable'],
     [new UnattendedModelError('unknown', 'other', 'AI 没有给出回答'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', '断了'), 'result-unknown'],
+    [new UnattendedModelError('unknown', 'other', relayQuotaFailureMessages.keyLimit), 'result-unknown'],
   ] as const)('stops at once and keeps the material: %s', async (error, stopReason) => {
     kit.write('a.pdf')
     kit.answer = () => Promise.reject(error)

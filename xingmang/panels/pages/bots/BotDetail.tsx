@@ -1,8 +1,8 @@
 import type { CompanionDetail, CompanionRunRecord } from '../../../core/companion-contract'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
-import { useDeliberateClick } from '../../ui/deliberate-click'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { PendingTag } from '../../ui/marks'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -24,13 +24,35 @@ interface BotDetailProps {
 
 /** 恢复按钮顶替了暂停。两下都报单击时也要挡住第二下，键盘和刚打开就已暂停的 Bot 照常响应。 */
 function ResumeButton({ replacedPause, onResume }: { replacedPause: boolean; onResume(): ActionResult }) {
-  const accept = useDeliberateClick()
   const [pending, run] = usePending()
+  const [readyAt, setReadyAt] = useState(replacedPause ? Infinity : -Infinity)
+  useEffect(() => {
+    if (!replacedPause) return
+    // 和 useDeliberateClick 一样，画出来再等半秒。外观和鼠标共用一个时间点，卡住时排队的点击也按点下的时间算。
+    let timer: number | undefined
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        timer = window.setTimeout(() => setReadyAt(performance.now()), 500)
+      })
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+    }
+  }, [replacedPause])
+  const settling = readyAt === Infinity
   return (
-    <Button variant="primary" disabled={pending} aria-busy={pending || undefined} onClick={(event) => {
-      if (replacedPause && event.detail !== 0) accept(event, () => run(onResume))
-      else run(onResume)
-    }}><Icon name="play" size={16} />恢复运行</Button>
+    <Button
+      variant="primary"
+      className={settling ? 'settling' : undefined}
+      title={settling ? '刚刚暂停，稍后可点击恢复' : undefined}
+      disabled={pending}
+      aria-busy={pending || undefined}
+      onClick={(event) => {
+        if (replacedPause && event.detail !== 0 && (isRepeatedClick(event) || event.timeStamp < readyAt)) return
+        run(onResume)
+      }}
+    ><Icon name="play" size={16} />恢复运行</Button>
   )
 }
 
