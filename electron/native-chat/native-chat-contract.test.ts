@@ -186,7 +186,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     }
     for (const bad of [null, 'INSUFFICIENT_BALANCE', [], { code: 'UNAUTHENTICATED' },
       { code: 'INSUFFICIENT_BALANCE', reason: 'inactive' }, { code: 'SUBSCRIPTION_LIMIT', keyTail: 'aB29' },
-      { code: 'CHAT_KEY_LIMIT', keyTail: 'private-detail' }, { code: 'CHAT_KEY_LIMIT', reason: 'arbitrary' },
+      { code: 'CHAT_ALLOWANCE_LIMIT', keyTail: 'private-detail' }, { code: 'CHAT_ALLOWANCE_LIMIT', reason: 'arbitrary' },
       { code: 'INSUFFICIENT_BALANCE', message: 'private-detail' }]) {
       expect(restoreQuotaFailure(bad)).toBeUndefined()
     }
@@ -234,7 +234,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
   it.each(['5小时', '每日', '每周', '每月'])('explains the %s reset without suggesting a change to the total cap', period => {
     const error = { type: 'billing_error', message: 'api key ' + period + '限额已用完' }
     const result = mapErrorToNativeChatError({ statusCode: 403, error }, { quotaContext: { siteId: 'api', keyTail: 'aB29' } })
-    expect(result.code).toBe('CHAT_KEY_LIMIT')
+    expect(result.code).toBe('CHAT_ALLOWANCE_LIMIT')
     expect(result.customerMessage).toContain(period)
     expect(result.customerMessage).toContain('恢复')
     expect(result.customerMessage).toContain('尾号 aB29')
@@ -246,7 +246,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
   it.each([
     ['订阅额度不足或未配置订阅: no active subscription', 'SUBSCRIPTION_LIMIT', '没有生效的订阅'],
     ['订阅额度不足或未配置订阅', 'SUBSCRIPTION_LIMIT', '检查订阅'],
-    ['token quota is not enough, token remain quota: ＄0.001000, need quota: ＄0.050000', 'CHAT_KEY_LIMIT', '剩余额度不足'],
+    ['token quota is not enough, token remain quota: ＄0.001000, need quota: ＄0.050000', 'CHAT_ALLOWANCE_LIMIT', '剩余额度不足'],
   ])('keeps a refusal distinct from exhausting a limit: %s', (message, code, label) => {
     const result = mapErrorToNativeChatError({ statusCode: 403, error: { message } }, { quotaContext: { siteId: 'xm' } })
     expect(result.code).toBe(code)
@@ -350,14 +350,14 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
   it.each([
     ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE'],
     ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, 'SUBSCRIPTION_LIMIT'],
-    ['xm', 403, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, 'CHAT_KEY_LIMIT'],
-    ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_KEY_LIMIT'],
+    ['xm', 403, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, 'CHAT_ALLOWANCE_LIMIT'],
+    ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_ALLOWANCE_LIMIT'],
     ['api', 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
     ['api', 200, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
     ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'INSUFFICIENT_BALANCE'],
     ['api', 403, { code: 'insufficient_balance', message: 'Not enough credits' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['api', 403, { type: 'billing_error', message: 'daily usage limit exceeded' }, 'SUBSCRIPTION_LIMIT'],
-    ['api', 403, { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['api', 403, { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_ALLOWANCE_LIMIT'],
     ['xm', 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['xm', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['api', 403, { code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
@@ -2536,7 +2536,7 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
       statusCode: 403,
       error: { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' },
     })
-    expect(xmKeyLimit403.code).toBe('CHAT_KEY_LIMIT')
+    expect(xmKeyLimit403.code).toBe('CHAT_ALLOWANCE_LIMIT')
     expect(xmKeyLimit403.customerMessage).toContain('上限')
 
     const sub2api403 = mapErrorToNativeChatError({
@@ -3607,7 +3607,7 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       ACCOUNT_SWITCHED: true,
       INVALID_INPUT: true,
       INSUFFICIENT_BALANCE: true,
-      CHAT_KEY_LIMIT: true,
+      CHAT_ALLOWANCE_LIMIT: true,
       SUBSCRIPTION_LIMIT: true,
       MODEL_TEMPORARILY_UNAVAILABLE: true,
       BACKEND_GUARD_BLOCKED: true,

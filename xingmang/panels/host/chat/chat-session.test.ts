@@ -1214,7 +1214,7 @@ describe('chat session in a conversation', () => {
     expect(notes).toEqual(['网络连接失败'])
   })
 
-  it.each(['CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
+  it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
     const { session, sendMessage, view } = await openTalk()
     session.noteBalance(0, '$0.00')
     sendMessage.mockResolvedValueOnce(uiErr(code, '请检查'))

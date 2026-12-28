@@ -23,7 +23,7 @@ describe('why an answer stopped', () => {
 
   it.each(['5小时', '每日', '每周', '每月'])('shows when a %s key cap recovers instead of raising the total', period => {
     const customerMessage = '对话密钥（尾号 X7a9）的' + period + '限额已用完，下一周期开始时自动恢复。'
-    const notice = describeStop({ code: 'CHAT_KEY_LIMIT', hasProgress: false, requestSent: true, providerName: 'Codex', customerMessage })
+    const notice = describeStop({ code: 'CHAT_ALLOWANCE_LIMIT', hasProgress: false, requestSent: true, providerName: 'Codex', customerMessage })
     expect(notice.title).toContain('尾号 X7a9')
     expect(notice.title).toContain(period)
     expect(notice.detail).toContain('恢复')
@@ -33,7 +33,7 @@ describe('why an answer stopped', () => {
 
   it('does not describe a small remaining allowance or a missing subscription as exhausted', () => {
     const cause = { providerName: 'Claude', hasProgress: false }
-    const remaining = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: '对话密钥的剩余额度不足以支付本次请求。' })
+    const remaining = describeStop({ ...cause, code: 'CHAT_ALLOWANCE_LIMIT', customerMessage: '对话密钥的剩余额度不足以支付本次请求。' })
     expect(remaining.title).toContain('剩余额度不足')
     expect(remaining.title).not.toContain('已用完')
     const missing = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: '没有生效的订阅，请检查订阅或调整扣费方式。' })
@@ -46,12 +46,12 @@ describe('why an answer stopped', () => {
   it('offers a top-up only for wallet failures and never replays completed work', () => {
     const cause = { providerName: 'Codex', hasProgress: false, requestSent: true }
     expect(buttons('INSUFFICIENT_BALANCE', false)).toEqual(['recharge'])
-    const key = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT' })
+    const key = describeStop({ ...cause, code: 'CHAT_ALLOWANCE_LIMIT' })
     expect(key.title).toContain('对话密钥')
     expect(key.detail).toContain('改额度')
-    const named = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: '对话密钥（尾号 X7a9）的额度上限已用完，请调高上限。' })
+    const named = describeStop({ ...cause, code: 'CHAT_ALLOWANCE_LIMIT', customerMessage: '对话密钥（尾号 X7a9）的额度上限已用完，请调高上限。' })
     expect(named.title).toContain('尾号 X7a9')
-    const untrusted = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: 'private account details' })
+    const untrusted = describeStop({ ...cause, code: 'CHAT_ALLOWANCE_LIMIT', customerMessage: 'private account details' })
     expect(JSON.stringify(untrusted)).not.toContain('private')
     const subscription = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT' })
     expect(subscription.title).toContain('订阅额度')
@@ -59,7 +59,7 @@ describe('why an answer stopped', () => {
     expect(model.title).toBe('这个模型暂时用不了，换一个模型试试')
     expect(model.actions.map(action => action.label)).toEqual(['更换模型', '重试'])
     expect(model.detail).toContain('重试可能再次扣费')
-    for (const code of ['CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const) {
+    for (const code of ['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const) {
       expect(JSON.stringify(describeStop({ ...cause, code }))).not.toMatch(/余额不足|充值|recharge/)
       expect(buttons(code, true)).not.toContain('retry')
     }

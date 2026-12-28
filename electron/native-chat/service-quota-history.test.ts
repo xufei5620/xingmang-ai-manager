@@ -26,7 +26,7 @@ const balance = mapErrorToNativeChatError({
 const apiBalance = mapErrorToNativeChatError({
   statusCode: 403, error: { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' },
 }, { quotaContext: { siteId: 'api' } })
-const key = mapErrorToNativeChatError({ code: 'CHAT_KEY_LIMIT' }, { quotaContext: { siteId: 'xm', keyTail: '9Ab2' } })
+const key = mapErrorToNativeChatError({ code: 'CHAT_ALLOWANCE_LIMIT' }, { quotaContext: { siteId: 'xm', keyTail: '9Ab2' } })
 const subscription = mapErrorToNativeChatError({ code: 'SUBSCRIPTION_LIMIT' })
 const unavailable = mapErrorToNativeChatError({ statusCode: 402, message: raw })
 
@@ -511,19 +511,19 @@ describe('verified chat failures after restarting the service', () => {
     const index = await f.store.read(account)
     const receipt = index.conversations[0].receipts[0]
     const encoded = encodeNativeChatIndex(account, index)
-    expect(encoded).toContain('CHAT_KEY_LIMIT')
+    expect(encoded).toContain('CHAT_ALLOWANCE_LIMIT')
     expect(encoded).not.toContain(raw)
     expect(encoded).not.toContain(key.customerMessage)
     expect(() => decodeNativeChatIndex({ ...account, siteId: 'api' }, encoded)).toThrow()
     expect((await f.store.read({ ...account, userId: account.userId + 1 })).conversations).toEqual([])
     const quota = receipt.quota!
-    expect(quota.failure).toEqual({ code: 'CHAT_KEY_LIMIT', keyTail: '9Ab2' })
+    expect(quota.failure).toEqual({ code: 'CHAT_ALLOWANCE_LIMIT', keyTail: '9Ab2' })
     expect(JSON.stringify(quota)).not.toContain(f.input(conversationId).text)
     fc.assert(fc.property(fc.string(), value => {
-      Object.assign(receipt, { quota: { ...quota, failure: { code: 'CHAT_KEY_LIMIT', customerMessage: value } } })
+      Object.assign(receipt, { quota: { ...quota, failure: { code: 'CHAT_ALLOWANCE_LIMIT', customerMessage: value } } })
       expect(() => encodeNativeChatIndex(account, index)).toThrow()
     }))
-    const unsafe = Object.defineProperty({ code: 'CHAT_KEY_LIMIT' }, 'reason', { enumerable: true, get() { throw new Error(raw) } })
+    const unsafe = Object.defineProperty({ code: 'CHAT_ALLOWANCE_LIMIT' }, 'reason', { enumerable: true, get() { throw new Error(raw) } })
     Object.assign(receipt, { quota: { ...quota, failure: unsafe } })
     expect(() => encodeNativeChatIndex(account, index)).toThrow('对话记录有误')
     Object.assign(receipt, { quota: { ...quota, match: { turn: raw } } })

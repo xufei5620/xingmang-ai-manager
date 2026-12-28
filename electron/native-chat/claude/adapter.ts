@@ -3240,7 +3240,7 @@ export function createClaudeNativeChatAdapter(
             quotaContext,
           )
           if (
-            quotaCode === 'INSUFFICIENT_BALANCE' || quotaCode === 'CHAT_KEY_LIMIT' ||
+            quotaCode === 'INSUFFICIENT_BALANCE' || quotaCode === 'CHAT_ALLOWANCE_LIMIT' ||
             quotaCode === 'SUBSCRIPTION_LIMIT' || quotaCode === 'MODEL_TEMPORARILY_UNAVAILABLE' ||
             quotaCode === 'TOOL_NOT_CONFIGURED'
           ) {

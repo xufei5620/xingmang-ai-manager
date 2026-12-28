@@ -114,7 +114,7 @@ describe('native chat runtime', () => {
     ['模型查询失败，服务返回 402', 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['模型查询失败，服务返回 403：订阅额度不足或未配置订阅', 'SUBSCRIPTION_LIMIT'],
     ['模型查询失败，服务返回 403：用户额度不足', 'MODEL_TEMPORARILY_UNAVAILABLE'],
-    [relayQuotaFailureMessages.keyLimit, 'CHAT_KEY_LIMIT'],
+    [relayQuotaFailureMessages.keyLimit, 'CHAT_ALLOWANCE_LIMIT'],
   ])('checks the existing balance before explaining a rejected credential lookup: %s', async (message, code) => {
     const f = fixture()
     f.latestBalance.mockReturnValue({ quota: 5000000, quotaPerUnit: 500000, readAt: Date.now() })
@@ -417,7 +417,7 @@ describe('native chat runtime', () => {
     [new Error('余额不足'), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
     [new Error(relayQuotaFailureMessages.balance), 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
     [{ statusCode: 403, error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, 'INSUFFICIENT_BALANCE', 'topup'],
-    [new Error(relayQuotaFailureMessages.keyLimit), 'CHAT_KEY_LIMIT', 'configure-tool'],
+    [new Error(relayQuotaFailureMessages.keyLimit), 'CHAT_ALLOWANCE_LIMIT', 'configure-tool'],
     [new Error('网络 network timeout'), 'NETWORK_ERROR', 'retry'],
     [{ code: 'ENOENT' }, 'TOOL_NOT_INSTALLED', 'install-tool'],
     [{ code: 'STALE' }, 'ACCOUNT_SWITCHED', undefined],

@@ -69,7 +69,7 @@ function describeCause(cause: StopCause): StopNotice {
         return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
       }
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
-    case 'CHAT_KEY_LIMIT': {
+    case 'CHAT_ALLOWANCE_LIMIT': {
       const message = cause.customerMessage ?? ''
       const key = /^对话密钥（尾号 [A-Za-z0-9_-]{4}）/.exec(message)?.[0] ?? '对话密钥'
       const period = quotaPeriod(message)

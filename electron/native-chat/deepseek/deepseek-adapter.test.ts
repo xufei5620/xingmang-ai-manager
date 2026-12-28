@@ -600,7 +600,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     { context: { siteId: 'xm' }, status: 200, error: { code: 'insufficient_user_quota', message: '用户额度不足' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'xm' }, status: 200, error: { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'xm' }, status: 200, error: { code: 'insufficient_user_quota', message: '订阅额度不足' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
-    { context: { siteId: 'api' }, status: 403, error: { type: 'billing_error', message: 'api key 每月限额已用完' }, expected: 'CHAT_KEY_LIMIT' },
+    { context: { siteId: 'api' }, status: 403, error: { type: 'billing_error', message: 'api key 每月限额已用完' }, expected: 'CHAT_ALLOWANCE_LIMIT' },
     { context: { siteId: 'api' }, status: 403, error: { code: 'insufficient_quota', message: 'Upstream provider error: insufficient account balance' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'api' }, status: 403, outerType: 'upstream_error', error: { message: 'Insufficient account balance' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'xm' }, status: 403, error: { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, expected: 'SUBSCRIPTION_LIMIT' },
@@ -608,7 +608,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     { context: { siteId: 'api' }, status: 403, error: { message: 'insufficient balance' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'xm' }, status: 429, error: { code: 'insufficient_quota' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'api' }, status: 402, error: {}, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
-    { context: { siteId: 'api' }, status: 429, error: { code: 'insufficient_quota', message: 'API key 额度已用完' }, expected: 'CHAT_KEY_LIMIT' },
+    { context: { siteId: 'api' }, status: 429, error: { code: 'insufficient_quota', message: 'API key 额度已用完' }, expected: 'CHAT_ALLOWANCE_LIMIT' },
     { context: { siteId: 'xm' }, status: 403, error: { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: test' }, expected: 'SUBSCRIPTION_LIMIT' },
     { context: { siteId: 'xm', hasBalance: true }, status: 403, error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
   ] as const)('maps $context HTTP $status to $expected without forwarding relay details', async sample => {

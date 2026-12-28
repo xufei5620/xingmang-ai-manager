@@ -185,7 +185,7 @@ describe('claude loopback-gateway', () => {
     [403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [403, { message: '用户额度不足, 剩余额度: 0' }, { siteId: 'xm', hasBalance: true }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, { siteId: 'xm' }, 'SUBSCRIPTION_LIMIT'],
-    [429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, { siteId: 'api' }, 'CHAT_KEY_LIMIT'],
+    [429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, { siteId: 'api' }, 'CHAT_ALLOWANCE_LIMIT'],
     [403, { type: 'billing_error', message: 'insufficient balance' }, undefined, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [403, { message: 'insufficient balance' }, { siteId: 'api' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     [429, { code: 'insufficient_quota' }, { siteId: 'xm' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],

@@ -1043,7 +1043,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   ): NativeChatNormalizedError {
     const quotaContext = options.getQuotaContext?.()
     const code = readGatewayStatusCode(upstreamErr, quotaContext)
-    const customerMessage = code === 'CHAT_KEY_LIMIT' || code === 'SUBSCRIPTION_LIMIT'
+    const customerMessage = code === 'CHAT_ALLOWANCE_LIMIT' || code === 'SUBSCRIPTION_LIMIT'
       ? describeChatQuota(code, upstreamErr.message, quotaContext).customerMessage
       : gatewayFailureMessage(code)
     return mapErrorToNativeChatError(

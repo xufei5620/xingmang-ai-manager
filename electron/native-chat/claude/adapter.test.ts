@@ -572,9 +572,9 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['xm', 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['xm', 403, billing, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
-      ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完 private-detail' }, 'CHAT_KEY_LIMIT', 'configure-tool'],
+      ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完 private-detail' }, 'CHAT_ALLOWANCE_LIMIT', 'configure-tool'],
       ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅 private-detail' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
-      ['api', 403, { type: 'billing_error', message: 'api key 每日限额已用完' }, 'CHAT_KEY_LIMIT', 'retry'],
+      ['api', 403, { type: 'billing_error', message: 'api key 每日限额已用完' }, 'CHAT_ALLOWANCE_LIMIT', 'retry'],
       ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
       ['api', 403, { code: 'insufficient_quota', message: 'Upstream provider error: insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['api', 403, { code: 'API_KEY_EXPIRED', message: 'private-detail' }, 'TOOL_NOT_CONFIGURED', 'retry'],
@@ -806,7 +806,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     })
     expect(JSON.stringify(errEvents)).not.toContain(realKey)
     expect(errEvents.find((event) => event.type === 'turn-failed')).toMatchObject({
-      error: { code: 'CHAT_KEY_LIMIT', actionHint: 'configure-tool' },
+      error: { code: 'CHAT_ALLOWANCE_LIMIT', actionHint: 'configure-tool' },
     })
     expect(errEvents.some((e) => e.type === 'text-delta')).toBe(false)
   })
@@ -2305,7 +2305,7 @@ rl.on('line', async (line) => {
       [403, 'INSUFFICIENT_BALANCE', 'topup', 'Insufficient account balance'],
       [408, 'NETWORK_ERROR', 'retry'],
       [402, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
-      [429, 'CHAT_KEY_LIMIT', 'configure-tool', 'API key 额度已用完'],
+      [429, 'CHAT_ALLOWANCE_LIMIT', 'configure-tool', 'API key 额度已用完'],
       [403, 'SUBSCRIPTION_LIMIT', 'choose-other-payment', '订阅额度不足'],
       [404, 'MODEL_UNAVAILABLE', undefined],
     ] as const) {
