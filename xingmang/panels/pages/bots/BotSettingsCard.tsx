@@ -2,8 +2,9 @@ import type { CompanionDetail } from '../../../core/companion-contract'
 import { useState, type FormEvent } from 'react'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
-import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
+import { isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { limits, resolvePose, resolveTone } from './bot-state'
 import type { BotsActions, SettingsChange } from './types'
@@ -84,6 +85,8 @@ export function ScheduleCard({ bot, startsAtLogin, onChange, onStartAtLoginChang
 
 /** 每个 Bot 右边那一栏：样子、时间、记住的、能碰的。 */
 export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: CompanionDetail; startsAtLogin: boolean; actions: BotsActions }) {
+  const [asking, setAsking] = useState(false)
+  const [removing, run] = usePending()
   const pose = resolvePose(resolveTone(bot))
   const { companionId, folder, kind } = bot
   const change = (next: SettingsChange) => actions.onChangeSettings(companionId, next)
@@ -110,7 +113,20 @@ export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: Companio
           </>
         )}
       </div>
-      <ActionButton variant="quiet" className="bots-remove" onAction={() => actions.onRemove(companionId)}>删除 Bot</ActionButton>
+      <Button variant="quiet" className="bots-remove" disabled={removing} aria-busy={removing || undefined} onClick={() => setAsking(true)}>删除 Bot</Button>
+      {asking && (
+        <SettingsSubdialog label="删除 Bot" width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" onClick={(event) => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            run(() => actions.onRemove(companionId))
+          }}>删除</Button>
+        </>}>
+          <h2>删除 Bot？</h2>
+          <p style={{ overflowWrap: 'anywhere' }}>“{bot.name}”将停止运行，设置、记忆和运行记录也会一起删除。</p>
+        </SettingsSubdialog>
+      )}
     </>
   )
 }

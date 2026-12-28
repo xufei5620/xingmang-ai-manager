@@ -1,7 +1,73 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+// 预览页的 Bot 不会变化。这里用正式入口，记录真正发到主程序的操作。
+function installBotsHost() {
+  const ok = (data) => ({ ok: true, data })
+  const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
+    get: (target, key) => target[key] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用', retryable: false } })),
+  })
+  const owner = { siteId: 'xm', userId: 7 }
+  const session = {
+    authenticated: true, sessionRevision: 1, lease: { ...owner, sessionRevision: 1 }, account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+  }
+  const sample = () => import('/xingmang/panels/fixtures/bots.ts')
+  window.botCalls = []
+  const bots = service({
+    getOverview: async () => ok((await sample()).overview),
+    getCompanion: async () => ok((await sample()).salesDoneBot),
+    remove: async ({ companionId }) => {
+      window.botCalls.push(['remove', companionId])
+      return ok({ undoToken: 'restore-sales' })
+    },
+    undoRemove: async ({ undoToken }) => {
+      window.botCalls.push(['undo', undoToken])
+      return ok((await sample()).salesDoneBot)
+    },
+  })
+  window.xingmangUi = {
+    window: service({ getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(session) }), billing: service({}), recovery: service({}),
+    chat: service({ listDrafts: async () => ok({ owner, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+    domains: { list: async () => ok({ ready: ['bots', 'settings'], failed: [] }), forSession: () => ({ bots, settings: service({}) }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openBots = (scenario) => open(scenario, '.bots-page')
+
+  async function withSalesBot(shared, run) {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installBotsHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.getByRole('button', { name: /^Bot/ }).first().click()
+      await page.locator('.bots-page').getByRole('button', { name: /对账/ }).first().click()
+      await page.getByRole('button', { name: '删除 Bot' }).waitFor()
+      await run(page)
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('deleting a bot asks first, defaults to cancel and still offers undo', (shared) => withSalesBot(shared, async (page) => {
+    const remove = page.getByRole('button', { name: '删除 Bot', exact: true })
+    const question = page.getByRole('dialog', { name: '删除 Bot' })
+    await remove.click()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [])
+    assert.match(await question.innerText(), /销售对账.*记忆.*运行记录/)
+    assert.equal(await question.getByRole('button', { name: '取消' }).evaluate((button) => button === document.activeElement), true)
+    await page.keyboard.press('Enter')
+    assert.equal(await question.count(), 0)
+    await remove.click()
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [])
+    await remove.click()
+    await question.getByRole('button', { name: '删除', exact: true }).click()
+    await page.getByRole('button', { name: '撤销' }).click()
+    await remove.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['remove', 'sales'], ['undo', 'restore-sales']])
+  }))
 
   // 一种窗口一条，分得开，不挤在同一份里。
   for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
