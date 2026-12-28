@@ -56,6 +56,26 @@
   min-height: 22px;
 }
 
+/* 没存上的红条挂在页头右边、不占行：插在页头下面会把整页往下推一格，鼠标底下就换成别的开关了。
+   往下翻了也贴着顶上看得到；不接鼠标，盖住的开关照样点得到。 */
+.v2-settings-failure {
+  position: sticky;
+  top: 8px;
+  z-index: 3;
+  height: 0;
+  pointer-events: none;
+}
+
+.v2-settings-failure > .v2-business-notice {
+  position: absolute;
+  top: 0;
+  right: 0;
+  max-width: calc(100% - 140px);
+  margin: 0;
+  background: var(--panel-solid);
+  box-shadow: var(--shadow-pop);
+}
+
 /* 即时设置切换后在分组标题右侧安静浮现 1.8s 的微胶囊，不推挤布局。 */
 .v2-settings-autosaved {
   display: inline-flex;

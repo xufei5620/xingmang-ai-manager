@@ -173,6 +173,37 @@ test('Dialog traps focus, protects dirty backdrop/escape, preserves draft and re
     assert.equal(await focused(trigger), true);
   } finally { await page.close(); }
 });
+// 0.2.28: the second click of the double click that opens a dialog lands wherever the pointer was. Outside
+// it closed the dialog again before anyone saw it; inside it could press a button nobody had read yet.
+test('A double click on the opener keeps the Dialog open and never reaches a button inside it', async () => {
+  const page = await gallery();
+  try {
+    const trigger = page.getByRole('button', { name: '打开配置', exact: true });
+    const dialog = page.getByRole('dialog', { name: '工具配置' });
+    await trigger.scrollIntoViewIfNeeded();
+    const from = await trigger.boundingBox();
+    const press = async (x, y, clickCount) => {
+      await page.mouse.move(x, y); await page.mouse.down({ clickCount }); await page.mouse.up({ clickCount });
+    };
+    const openerX = from.x + from.width / 2, openerY = from.y + from.height / 2;
+    await press(openerX, openerY, 1); await dialog.waitFor();
+    await press(8, 8, 2); await press(8, 8, 3);
+    assert.equal(await dialog.isVisible(), true);
+    assert.equal(await focused(page.getByLabel('配置草稿')), true);
+    // A click of its own outside closes at once, however soon it comes.
+    await press(8, 8, 1);
+    await dialog.waitFor({ state: 'detached' });
+    await press(openerX, openerY, 1); await dialog.waitFor();
+    const close = await dialog.getByRole('button', { name: '关闭', exact: true }).boundingBox();
+    await press(close.x + close.width / 2, close.y + close.height / 2, 2);
+    assert.equal(await dialog.isVisible(), true);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    await press(openerX, openerY, 1); await dialog.waitFor();
+    await dialog.getByRole('button', { name: '关闭', exact: true }).dblclick();
+    await dialog.waitFor({ state: 'detached' });
+  } finally { await page.close(); }
+});
 // 0.2.24 NT-0: a page the user leaves stays mounted under a hidden (business pages: also inert) wrapper.
 // A modal <dialog> left open under it drew nothing yet blocked every click in the window.
 test('Dialog stops blocking the window while its page is hidden and comes back with the draft and focus', async () => {

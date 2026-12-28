@@ -1,0 +1,42 @@
+# 语音输入用的两个模型文件（SenseVoiceSmall 约 253 MB、Silero VAD 约 1.2 MB）：从写死的来源原样搬进腾讯云存储桶
+# xingmang/offline/speech/1/，连同两份许可和署名。客户第一次用语音输入时，客户端从桶里下。
+# 模型不会自己变，所以只手动跑，跑成一次就行；再点一次只把桶里的两个文件重新核一遍，不下载、不上传。
+# 来源的修订号、大小、SHA-256 都写死在脚本里，对不上就停；桶里已有同名但内容不同的文件也停，不覆盖。
+name: sync-speech-models-cos
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cos-speech-models-publish
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: ${{ github.repository == 'xufei5620/xingmang-ai-manager' && github.ref == 'refs/heads/main' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: cos-sync
+    # 往 COS 上海分块传约 190~300 KB/s，253 MB 要二十来分钟；分块上传自己的期限是 75 分钟，另留下载、回读和重试。
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Copy the pinned speech models into Tencent COS
+        env:
+          COS_BUCKET: ${{ vars.COS_BUCKET || 'xingmang-downloads-1342302199' }}
+          COS_REGION: ${{ vars.COS_REGION || 'ap-shanghai' }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          XINGMANG_COS_MULTIPART_ENABLED: ${{ vars.XINGMANG_COS_MULTIPART_ENABLED || 'false' }}
+          XINGMANG_COS_MULTIPART_CONCURRENCY: ${{ vars.XINGMANG_COS_MULTIPART_CONCURRENCY || '8' }}
+          XINGMANG_COS_ACCELERATE: ${{ vars.XINGMANG_COS_ACCELERATE || 'false' }}
+        run: node scripts/sync-speech-models-cos.cjs

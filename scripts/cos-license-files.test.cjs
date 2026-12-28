@@ -16,6 +16,9 @@ const PINNED = Object.freeze({
   'grok-cli/LICENSE.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30',
   'grok-cli/THIRD_PARTY_NOTICES.md': 'e8785a6098a7ee780cd2db35745b8e53061cfb1b6da19147a308579466ea4e50',
   'opencode-desktop/LICENSE.txt': '625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b',
+  'speech-models/NOTICE.txt': '05ace0b3a6dad638b6a8b58141be5d4d8f2f7006ae789109c875a456cf3bff39',
+  'speech-models/SenseVoiceSmall-MODEL_LICENSE.txt': '31cd43b90a6deee4effd002a4f76f5d591e5b3903992472858b97836acc9d1e5',
+  'speech-models/silero-vad-LICENSE.txt': '2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b',
 })
 const PREFIX = 'xingmang/offline/grok'
 
@@ -53,7 +56,7 @@ async function stage(name, context, operation) {
 }
 
 test('the vendored license texts are the reviewed upstream bytes, in the order the pointer lists them', async () => {
-  assert.deepEqual(Object.keys(LICENSE_SETS).sort(), ['grok-cli', 'opencode-desktop'])
+  assert.deepEqual(Object.keys(LICENSE_SETS).sort(), ['grok-cli', 'opencode-desktop', 'speech-models'])
   assert.deepEqual(LICENSE_SETS['grok-cli'], { spdx: 'Apache-2.0', files: ['LICENSE.txt', 'THIRD_PARTY_NOTICES.md'] })
   assert.deepEqual(LICENSE_SETS['opencode-desktop'], { spdx: 'MIT', files: ['LICENSE.txt'] })
   for (const product of Object.keys(LICENSE_SETS)) {
@@ -77,6 +80,11 @@ test('the vendored license texts are the reviewed upstream bytes, in the order t
   for (const marker of ['Copyright 2025 OpenAI', 'Copyright (c) 2025 opencode', 'Copyright (c) 2015 Andrew Gallant']) assert.ok(notices.includes(marker), marker)
   const opencode = await fs.readFile(path.join(LICENSE_ROOT, 'opencode-desktop', 'LICENSE.txt'), 'utf8')
   assert.match(opencode, /^MIT License\n\nCopyright \(c\) 2025 opencode\n/)
+  // The FunASR model license asks for the source, the author and the model name wherever the weights are shared.
+  const speech = await fs.readFile(path.join(LICENSE_ROOT, 'speech-models', 'NOTICE.txt'), 'utf8')
+  const { MODELS } = require('./sync-speech-models-cos.cjs')
+  for (const marker of ['Model name: SenseVoiceSmall', 'Author: FunAudioLLM (Alibaba Group)', 'https://huggingface.co/FunAudioLLM/SenseVoiceSmall',
+    ...MODELS.flatMap((model) => [model.fileName, model.revision, model.repository])]) assert.ok(speech.includes(marker), marker)
 })
 
 test('a missing, empty or unregistered text stops the sync with its own code', async () => {

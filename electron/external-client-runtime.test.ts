@@ -942,7 +942,7 @@ describe('external desktop client lifecycle', () => {
     const f = fixture({ windowsExecutionMode: 'trusted-only' })
     f.setInventory([candidate('opencode')])
     await f.runtime.launch('opencode')
-    expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: [candidate('opencode').path], cwd: machinePaths.systemRoot }))
+    expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: [candidate('opencode').path], cwd: machinePaths.systemRoot, windowsHide: false }))
     expect(f.execute.mock.calls.some(([spec]) => spec.executable.endsWith('OpenCode.exe'))).toBe(false)
   })
 
@@ -954,7 +954,7 @@ describe('external desktop client lifecycle', () => {
     const f = fixture({ installationQueue: queue })
     f.setInventory([appx()])
     await f.runtime.launch('claudeDesktop')
-    expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: ['shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude'] }))
+    expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: ['shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude'], windowsHide: false }))
     expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     gate.resolve()
     await otherInstall

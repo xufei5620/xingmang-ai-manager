@@ -481,6 +481,7 @@ export function ResultNotice({
   onSupport,
   retry,
   target,
+  lead,
 }: {
   error?: string
   /**
@@ -497,12 +498,15 @@ export function ResultNotice({
   retry?: { label: string; onClick: () => void }
   /** 这次失败写的是工具的配置文件时为 'config'（已知29），是导出时为 'export'（D16）；缺省 = 只按原话认。 */
   target?: OperationTarget
+  /** 原因前面点名是哪一项（设置页「「减少动画」未保存：」）；缺省 = 只说原因。 */
+  lead?: string
 }) {
   const hint = error ? presentOperationFailure({ message: error, detail, target }) : null
   return error ? (
     <div className="v2-business-notice is-error" role="alert">
       <Pill tone="bad">未完成</Pill>
       <span>
+        {lead}
         <FailureReason error={error} detail={detail} target={target} />
       </span>
       {onSupport && hint?.actions.some((action) => action.id === 'support') && (

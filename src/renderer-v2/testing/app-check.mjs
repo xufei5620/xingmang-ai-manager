@@ -9,6 +9,7 @@ import { chromium, expect } from '@playwright/test'
 import { createFixtureServer } from '../../../e2e/harness.mjs'
 import { fixtureMountSliceMs, openFixturePage, waitForFixtureMount } from '../../../e2e/fixture-readiness.mjs'
 import { assertNoToast, recordToasts, waitForToast } from '../../../e2e/toast-recording.mjs'
+import { recordDraggingPopups } from '../../../e2e/dragging-popup-recording.mjs'
 import { enterWorkspaceWithoutAccount } from './guest-workspace.mjs'
 
 let server, browser, origin
@@ -50,6 +51,7 @@ async function pickOption(page, testId, value) {
 async function open(query = '', clock = false, initScript = null, timezoneId = null) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, ...(timezoneId ? { timezoneId } : {}) })
   await page.addInitScript(recordToasts)
+  await page.addInitScript(recordDraggingPopups)
   if (initScript) await page.addInitScript(initScript)
   // The host outlives a renderer reload and does not share the page's localStorage.
   const noticeReads = new Map()
@@ -75,6 +77,8 @@ async function open(query = '', clock = false, initScript = null, timezoneId = n
 async function clean(page) {
   assert.deepEqual(await page.evaluate(() => window.v2Test.errors), [])
   assert.deepEqual(await page.evaluate(() => window.v2Test.unexpected), [])
+  // 每条用例里弹出来过的提示、菜单、弹窗都算，写法见 dragging-popup-recording.mjs。
+  assert.deepEqual(await page.evaluate(() => window.__v2DraggingPopups ?? []), [])
 }
 // v4 侧栏账号卡上没有「切换账号」了，它在个人中心「账号概览」底下那条「当前登录」上。
 // 切换框里的东西都在框里找。
@@ -1034,6 +1038,39 @@ test('the Claude Code commit attribution switch starts off and goes through its 
 })
 
 // 总单 Q4 C5：「给 AI 的长期嘱咐」在工具管理里，走自己那条通道，不走 saveSettings。
+// 0.2.28：红字插在页头下面把整页往下推，鼠标底下就换成了别的开关。
+test('a setting that could not be saved is named without moving the page, and the notice goes with its group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '外观显示')
+    const row = settings.getByRole('switch', { name: '减少动画' })
+    await row.scrollIntoViewIfNeeded()
+    const was = await row.isChecked()
+    const failing = (method) => page.evaluate((name) => { window.v2Test.fail = name; window.v2Test.failMessage = '配置文件被其他程序占用，请稍后重试。' }, method)
+    await failing('saveSettings')
+    const top = (await row.boundingBox()).y
+    await row.click()
+    const failure = settings.getByRole('alert')
+    await expect(failure).toContainText('「减少动画」未保存：')
+    assert.equal((await row.boundingBox()).y, top)
+    assert.equal(await row.isChecked(), was)
+    // 窗口小、往下翻了也看得到。
+    await page.setViewportSize({ width: 960, height: 560 })
+    await row.scrollIntoViewIfNeeded()
+    await expect(failure).toBeInViewport({ ratio: 1 })
+    // 这一项后来存上了，红字收掉。
+    await failing('')
+    await row.click()
+    await failure.waitFor({ state: 'detached' })
+    await expect(row).toBeChecked({ checked: !was })
+    await failing('saveSettings')
+    await row.click()
+    await failure.waitFor()
+    await settings.getByRole('tab', { name: '启动关闭', exact: true }).click()
+    await failure.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions for the AI save through their own channel and clear again', async () => {
   const page = await open()
   try {
@@ -1060,6 +1097,30 @@ test('the standing instructions for the AI save through their own channel and cl
   } finally { await page.close() }
 })
 
+// 0.2.28：写了还没保存就切到别的分组，那一格卸下，字就没了。
+test('standing instructions typed but not saved survive a visit to another settings group', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '工具管理')
+    const text = settings.getByTestId('settings-standing-instructions-text')
+    const save = settings.getByTestId('settings-standing-instructions-save')
+    await text.fill('先说结论')
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('先说结论')
+    await expect(save).toBeEnabled()
+    // 存上以后框里跟着存着的那段走，不留旧字。
+    await save.click()
+    await waitForToast(page, '已保存，下次打开工具时生效。')
+    await text.fill('')
+    await save.click()
+    await expect(save).toBeDisabled()
+    await openSettingsGroup(page, '外观显示')
+    await openSettingsGroup(page, '工具管理')
+    await expect(text).toHaveValue('')
+    await clean(page)
+  } finally { await page.close() }
+})
 test('the standing instructions say which tool they could not go into, and why', async () => {
   const page = await open('standingMissed=grok')
   try {
@@ -4500,6 +4561,36 @@ test('a burst of clicks on install starts it once and does not hit the cancel bu
     assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok']])
     await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
     await cancel.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+// 0.2.28：装上一个，卡片重排，鼠标没动隔一两秒再点就装上了补位的那个。
+test('clicking the same spot again after an install does not install the card that slid under the pointer', async () => {
+  const page = await open()
+  try {
+    const installs = () => page.evaluate(() => window.v2Test.calls
+      .filter((entry) => /^install(Cli|ExternalClient)$/.test(entry.method)).map((entry) => entry.args[0]))
+    await page.evaluate(() => { window.xingmang.installExternalClient = () => new Promise(() => {}) })
+    const first = page.getByTestId('tool-claudeDesktop-primary')
+    await first.scrollIntoViewIfNeeded()
+    const box = await first.boundingBox()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    const press = async () => { await page.mouse.down(); await page.mouse.up() }
+    const under = () => page.evaluate(([left, top]) => document.elementFromPoint(left, top)?.closest('button')?.dataset.testid ?? null, [x, y])
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(under).toBe('tool-grok-primary')
+    await page.waitForTimeout(600)
+    await press()
+    await page.waitForTimeout(400)
+    await press()
+    await page.waitForTimeout(200)
+    assert.deepEqual(await installs(), ['claudeDesktop'])
+    // 真想再装一个：鼠标挪一下回来就行，用键盘也不拦。
+    await page.mouse.move(x - 60, y - 30)
+    await page.mouse.move(x, y)
+    await press()
+    await expect.poll(installs).toEqual(['claudeDesktop', 'grok'])
     await clean(page)
   } finally { await page.close() }
 })
@@ -12303,6 +12394,8 @@ test('a second install while Node.js is still being prepared waits for it instea
     await page.evaluate(() => window.v2Test.holdNextNodeInstall())
     await page.getByTestId('tool-codex-primary').click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installNodeRuntime'))
+    // 装上一个后 Grok 补到鼠标底下，原处接着点不算（0.2.28），真人也得先挪一下。
+    await page.mouse.move(0, 0)
     await page.getByTestId('tool-grok-primary').click()
     await page.getByTestId('tool-row-grok').getByText('正在准备 Node.js 运行环境（1/2）').waitFor()
     await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'installNodeRuntime').length === 2)
@@ -14341,6 +14434,55 @@ test('nothing laid over a sidebar or top bar control turns it back into a window
     await page.getByTestId('account-entry').getByText('更新失败', { exact: true }).waitFor()
     assert.deepEqual(await windowDragOverControls(page), [], 'the account card with its balance failure line')
     await clean(page)
+  } finally { await page.close() }
+})
+
+// W32：窄条图标的名字提示一开，整个窗口都只当是在拖窗口，停住鼠标点哪颗图标都不换页。提示画在侧栏里，侧栏是拖窗口的地方，
+// 提示和浏览器垫在它底下、铺满窗口的背板都跟着变。无头 Chromium 不认拖动区，这里钉的是样式：提示自己不拖，背板不画。
+test('a rail tip leaves its icons clickable and the window draggable by the top bar', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('page-home').waitFor()
+    const shell = page.locator('.v2-shell')
+    const tip = page.getByRole('tooltip')
+    // 窗口窄了自己收成窄条，宽窗口里手动收起也是窄条。
+    for (const width of [1092, 1280]) {
+      await page.setViewportSize({ width, height: 820 })
+      if (width === 1280) await page.getByTestId('sidebar-collapse').click()
+      await expect.poll(() => shell.getAttribute('class')).toBe('v2-shell sidebar-collapsed')
+      const icons = await page.locator('.v2-sidebar .xm-tooltip-anchor > button').evaluateAll((buttons) => buttons.map((button) => button.dataset.testid))
+      assert.ok(icons.includes('nav-extensions') && icons.includes('nav-settings') && icons.includes('nav-recharge'), `the rail names its icons: ${icons}`)
+      for (const icon of icons) {
+        await page.getByTestId(icon).hover()
+        await expect.poll(() => page.locator('.xm-tooltip-anchor', { has: page.getByTestId(icon) }).getByRole('tooltip').count(), `${width}: ${icon} names itself`).toBe(1)
+        await expect(tip).toBeVisible()
+        assert.deepEqual(await tip.evaluate((element) => ({
+          tip: getComputedStyle(element).getPropertyValue('-webkit-app-region'),
+          backdrop: getComputedStyle(element, '::backdrop').display,
+          topbar: getComputedStyle(document.querySelector('.v2-topbar')).getPropertyValue('-webkit-app-region'),
+          sidebar: getComputedStyle(document.querySelector('.v2-sidebar')).getPropertyValue('-webkit-app-region'),
+        })), { tip: 'no-drag', backdrop: 'none', topbar: 'drag', sidebar: 'drag' }, `${width}: ${icon}`)
+        // 先挪开，下一颗的提示才是它自己的。
+        await page.mouse.move(width / 2, 400)
+        await expect(tip).toHaveCount(0)
+      }
+    }
+    await clean(page)
+    // 以后有人在侧栏、顶栏里加弹出来的东西忘了写这两样，每条用例收尾的 clean 都会报出来。
+    assert.deepEqual(await page.evaluate(() => {
+      const names = ['forgotten', 'half-done', 'done']
+      for (const name of names) {
+        const popup = document.createElement('div')
+        popup.className = name
+        popup.setAttribute('popover', 'manual')
+        if (name !== 'forgotten') popup.style.setProperty('-webkit-app-region', 'no-drag')
+        document.querySelector('.v2-topbar').append(popup)
+        if (name === 'done') document.head.append(Object.assign(document.createElement('style'), { textContent: '.done::backdrop { display: none }' }))
+        popup.showPopover()
+        popup.remove()
+      }
+      return window.__v2DraggingPopups.splice(0).map((found) => found.split(':')[0])
+    }), ['forgotten', 'forgotten', 'half-done'])
   } finally { await page.close() }
 })
 

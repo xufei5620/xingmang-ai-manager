@@ -22,6 +22,7 @@ COS 的主要用途是下载星芒 AI 管理工具。Codex 桌面端和 Claude �
 | Antigravity 命令行 agy，Windows 和 Mac 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-antigravity-cli-cos` | `xingmang/offline/antigravity-cli/windows.json`、`xingmang/offline/antigravity-cli/macos.json` |
 | Antigravity 桌面端，Windows 和 Mac 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-antigravity-desktop-cos` | `xingmang/offline/antigravity-desktop/windows.json`、`xingmang/offline/antigravity-desktop/macos.json` |
 | Claude 桌面端的 Cowork 工作区、Mac 上的 Claude Code 程序包（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-claude-components-cos` | 没有索引：位置由客户端自己装的 Claude 里写的版本和校验值算出 |
+| 语音输入用的两个模型文件（只给星芒客户端用） | 只手动运行 `sync-speech-models-cos`，跑成一次就行 | 没有索引：位置、大小、SHA-256 写死在脚本和客户端里 |
 
 星芒用 `GITHUB_TOKEN` 创建 GitHub Release，不能依赖这个事件再触发一个 `release: published` 工作流，所以同步写在 `publish-release` 里，是排在 publish 后面的单独作业 `cos-sync`：publish 作业（`release` 环境批准、`update-feed` 串行）成功后才开始；它挂 `cos-sync` 环境，不多一次批准；和手动导入 `sync-published-manager-cos` 共用 `cos-manager-publish` 并发组，因为两边都会写 `xingmang/latest.json`。2026-10-04 以前同步接在 publish 作业末尾，为什么拆出来见下文「网络不稳时」。
 
@@ -61,7 +62,7 @@ Claude 备用文件保存在 `xingmang/offline/claude/<平台>/sha256-<摘要>/`
 ## 1. 准备 COS 上传身份
 
 1. 在腾讯云 CAM 创建专用于安装包同步的子账号，并为其准备 API 访问凭据。
-2. 创建自定义策略，使用 [cos-sync-policy.json](cos-sync-policy.json)。这份策略仅允许当前桶的 `xingmang/*` 和 `chatgpt/*` 两个前缀执行 GetObject、HeadObject、PutObject，Claude 备用包属于 `xingmang/offline/claude/`，Codex 插件目录属于 `xingmang/offline/codex-plugins/`，Grok 属于 `xingmang/offline/grok/`，OpenCode 属于 `xingmang/offline/opencode/`，Antigravity 命令行属于 `xingmang/offline/antigravity-cli/`。
+2. 创建自定义策略，使用 [cos-sync-policy.json](cos-sync-policy.json)。这份策略仅允许当前桶的 `xingmang/*` 和 `chatgpt/*` 两个前缀执行 GetObject、HeadObject、PutObject，Claude 备用包属于 `xingmang/offline/claude/`，Codex 插件目录属于 `xingmang/offline/codex-plugins/`，Grok 属于 `xingmang/offline/grok/`，OpenCode 属于 `xingmang/offline/opencode/`，Antigravity 命令行属于 `xingmang/offline/antigravity-cli/`，语音输入的模型属于 `xingmang/offline/speech/`。
 3. 把策略关联给该子账号。同步脚本不需要删除文件、修改 ACL、管理存储桶或操作其它云产品的权限。
 4. 存储桶使用标准存储、公有读私有写，版本控制保持关闭（2026-12-13 yoyo 定以后要上锁：改成私有读、只留各份清单公开，同步读回为此改成带凭证，见下文「读回带凭证」）。不可变版本目录和 `x-cos-forbid-overwrite` 用于防止包被覆盖；COS 的这项防覆盖头在开启桶版本控制后无效。
 
@@ -233,6 +234,19 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - Mac 程序什么时候放（2026-12-06 起）：除了从星芒点「打开」前那一次，开机、装好或更新好、点「打开」以后、首页检测到 Claude Desktop 时都在后台看一眼，缺就放，Claude 开着也放；后台失败了同一版 30 分钟内不再试。以前只在点「打开」时放、Claude 开着就跳过，客户从启动台直接开或者一直开着它，就一次都放不上，开对话时报「Couldn't download Claude Code」（12-06 客户截图）。12-06 拆 18.35363.2 核过：放的位置 `<userData>/claude-code/<版本>/<校验值前 12 位>/claude.app`、认法（程序能执行、`.verified` 对得上、Mach-O 是这台机器的芯片）都没变；它每次开对话、点「Try again」都先看盘上这份在不在，在就直接用，盘上一份能用的都没有才去官网下。它新加了 Claude Code 自己升级（按远程开关、分批放），下不动就留在它程序里写的那一版，所以桶里只备程序里写的那一版就够。开着时只往全新的 `<编号>/` 里放，它自己没装完的那份不动。
 
 打开 **Actions → sync-claude-components-cos → Run workflow**，分支选 `main` 即可手动跑一次（五部分都跑，已经在桶里的跳过）。日志里搜 `"event":"plan"` 看这次读到的工作区版本、Claude Code 版本和要搬的文件，搜 `stage-failed` 看卡在哪一步。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
+
+### 语音输入的两个模型
+
+语音输入在客户电脑上认字，要两个模型文件：`SenseVoiceSmall-Q8_0.gguf`（252,684,608 字节，把话认成字）和 `silero-vad-v6.2-F32.gguf`（1,241,056 字节，听出有没有人在说话）。它们不随安装包，客户第一次用时才下，所以先原样搬进桶里。`sync-speech-models-cos`（`scripts/sync-speech-models-cos.cjs`）负责搬：
+
+- **只手动跑，跑成一次就行。** 模型不会自己变，没有定时，也就没有下一节的报警作业；失败直接看那次运行。再点一次只把桶里的两个文件完整读一遍核对，不下载、不上传。
+- 来源是 Hugging Face 上的两个仓库（`handy-computer/SenseVoiceSmall-gguf`、`handy-computer/silero-vad-v6.2-gguf`），修订号写死完整的 40 位，不用会变的分支名。Hugging Face 回一跳转到它自己的存储，脚本只读那一跳的响应头、只认 `hf.co` 或 `huggingface.co` 下面的 https 地址，再照共用的下载函数下（不再跟跳转）。大小和 SHA-256 写死，差一个字节就停，不上传。
+- 传到 `xingmang/offline/speech/1/<文件名>`（`application/octet-stream`，不可覆盖），完整回读、HEAD 核过才算完。桶里已有同名文件时整份读回来核：一样就跳过，不一样就停下，不覆盖，由人去看是怎么来的。
+- 许可和署名先传、再传模型：`scripts/cos-licenses/speech-models/` 的三份放在 `xingmang/offline/speech/1/licenses/sha256-<摘要>/`，来历见该目录 README。
+- 换模型：改脚本里的修订号、大小、SHA-256，同时把目录号 `1` 换成下一个；旧目录不删不改，老版本客户端还在用。客户端 `electron/speech/model-files.ts` 是同一份数字，两边一起改。
+- 1 MiB 起就分块传，理由和 Claude 工作区那条一样，要 `XINGMANG_COS_MULTIPART_ENABLED` 是 `true`。按往上海 190~300 KB/s 算，253 MB 要一二十分钟，作业限 120 分钟。
+
+打开 **Actions → sync-speech-models-cos → Run workflow**，分支选 `main`。最后一行日志里两个文件都是 `uploaded`（第一次）或 `present`（以后）就是好了；红了搜 `stage-failed`，`failure.code` 是原因。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
 
 ### 同步失败报警
 

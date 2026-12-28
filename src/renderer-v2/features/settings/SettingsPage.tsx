@@ -48,7 +48,7 @@ import { shortcutTools } from '../../registry/tools'
 import { AppUninstallRow } from '../app/AppUninstall'
 import { BackupCard } from './BackupCard'
 import { StorageCard } from './StorageCard'
-import { StandingInstructionsField, standingInstructionsMissedLines } from './StandingInstructions'
+import { StandingInstructionsField, standingInstructionsMissedLines, type StandingInstructionsDraft } from './StandingInstructions'
 import { VersionCard } from './VersionCard'
 import { RelayRouteRestartNotice, RelayRouteRow } from '../app/RelayRouteSettings'
 import { ThemeCards, type ThemeCardValue } from '../app/ThemeCards'
@@ -328,7 +328,17 @@ export function SettingsPage({
   useEffect(() => api.onUpdateState((update) => {
     setResourceData((previous) => (previous ? { ...previous, update } : previous))
   }), [api, setResourceData])
-  const operation = useOperation()
+  const operations = useOperation()
+  // 没存上的是哪一项（settingsItems 的 id，导入时一次写好几项，不点名）、为什么。
+  const [saveFailure, setSaveFailure] = useState<{ item?: string; message: string } | null>(null)
+  // 红条只说最近这一次：再动别的一项，上一次的就收掉。
+  const operation = {
+    ...operations,
+    execute: ((...args: Parameters<typeof operations.execute>) => {
+      setSaveFailure(null)
+      return operations.execute(...args)
+    }) as typeof operations.execute,
+  }
   const showToast = useToast().show
   // 「星芒占用空间」清掉旧备份就加一，「工具配置备份」那张卡跟着重读。
   const [backupsRevision, setBackupsRevision] = useState(0)
@@ -515,7 +525,6 @@ export function SettingsPage({
       closeBehaviorRefresher.invalidate()
     }
   }, [active, closeBehaviorRefresher])
-  const [saveError, setSaveError] = useState('')
   const [shortcuts, setShortcuts] = useState(false)
   // 显示方式要重开软件才生效：改完就在这一行下面给「现在重开」「稍后」。
   const [displayRelaunch, setDisplayRelaunch] = useState(false)
@@ -546,12 +555,14 @@ export function SettingsPage({
       ),
     [api],
   )
+  // item：存的是哪一项，没存上时红条点它的名；导入一次写好几项，给 null。
   // quiet：导入时设置只是其中一半，存好了由导入那句一起说，不另弹「已保存」。
-  const update = async (patch: Omit<SettingsUpdate, 'version'>, options?: { quiet?: boolean }) => {
+  const update = async (patch: Omit<SettingsUpdate, 'version'>, item: string | null, options?: { quiet?: boolean }) => {
     closeBehaviorRefresher.invalidate()
     pendingRef.current += 1
     setPending((value) => value + 1)
-    setSaveError('')
+    setSaveFailure(null)
+    if (operation.error) operation.clearDisplayed()
     try {
       await writer({ version: 2, ...patch })
       if (!options?.quiet) {
@@ -560,7 +571,7 @@ export function SettingsPage({
       }
       return true
     } catch (error) {
-      setSaveError(errorMessage(error))
+      setSaveFailure({ item: item ?? undefined, message: errorMessage(error) })
       return false
     } finally {
       pendingRef.current = Math.max(0, pendingRef.current - 1)
@@ -579,6 +590,8 @@ export function SettingsPage({
   useBackgroundWork('data-transfer-works', worksBusy !== null)
   // 导入的长期嘱咐有工具没写上：「工具管理」那一格下面照样列出是哪家、为什么，保存按钮可以直接再点（第三轮复查第 7 条）。
   const [standingInstructionsMissed, setStandingInstructionsMissed] = useState<{ lines: string[] } | null>(null)
+  // 长期嘱咐写了还没存的字：那一格切走分组就卸下，放在这里才留得住。设置页随账号重挂，不会带到别的账号。
+  const [standingInstructionsDraft, setStandingInstructionsDraft] = useState<StandingInstructionsDraft | null>(null)
   // 对话先导入：它更可能出错，出错时设置还没动。作品最后导：最慢，也最可能缺空间，前面的不受它影响。
   const applyImport = async (
     preview: DataTransferImportPreview,
@@ -605,7 +618,7 @@ export function SettingsPage({
           ? `已导入 ${added} 个对话，但设置保存失败，请再次点击「导入」`
           : '设置保存失败，请再次点击「导入」',
       )
-    if (patch && !(await update(patch, { quiet: true }))) throw settingsFailed()
+    if (patch && !(await update(patch, null, { quiet: true }))) throw settingsFailed()
     if (!current()) return null
     // 主题：有系统界面设置时，开机用哪套颜色看的是那边的主题偏好（platform-api.ts 的 bindPlatformAppearance），
     // settings.json 里那一项只是跟着它；只写设置文件的话当下变了色，重开又变回原来的（D24）。再走一遍主题卡片那条路。
@@ -618,7 +631,7 @@ export function SettingsPage({
         if (!current()) return null
       } catch (error) {
         // 和上面 update 一样：页顶红条说哪儿坏了，导入那句说设置没存上。
-        setSaveError(errorMessage(error))
+        setSaveFailure({ message: errorMessage(error) })
         throw settingsFailed()
       }
     }
@@ -627,19 +640,20 @@ export function SettingsPage({
     let instructionsMissed = false
     if (instructions !== undefined) {
       const saved = await api.saveStandingInstructions(instructions).catch((error: unknown) => {
-        setSaveError(errorMessage(error))
+        setSaveFailure({ message: errorMessage(error) })
         throw settingsFailed()
       })
       if (!current()) return null
       const missed = standingInstructionsMissedLines(saved)
       // 三家都没写上时这段话没记下：跟设置没存上一样说，页顶红条说是哪家、为什么。
       if (!saved.tools.some((tool) => tool.outcome !== 'skipped' && tool.outcome !== 'failed')) {
-        setSaveError(missed.join(' '))
+        setSaveFailure({ message: missed.join(' ') })
         throw settingsFailed()
       }
       resource.setData((previous) =>
         previous ? { ...previous, settings: { ...previous.settings, standingInstructions: saved.text || undefined } } : previous,
       )
+      setStandingInstructionsDraft(null)
       instructionsMissed = missed.length > 0
       setStandingInstructionsMissed(instructionsMissed ? { lines: missed } : null)
     }
@@ -844,7 +858,7 @@ export function SettingsPage({
   // 主题和高对比度两项，同这一页的高对比度开关和主题「跟随系统」：没读到就点不了。
   const restoreAppearance = () =>
     void operation.execute(
-      'restore-appearance',
+      'save:restore-appearance',
       async () => {
         const saved = await update(
           {
@@ -853,6 +867,7 @@ export function SettingsPage({
             reducedMotion: false,
             ...(systemApi ? {} : { theme: 'light' as const }),
           },
+          'restore-appearance',
           { quiet: true },
         )
         if (systemApi && systemState) {
@@ -914,12 +929,12 @@ export function SettingsPage({
           onChange={(theme) => {
             if (systemApi)
               void operation.execute(
-                'platform-theme',
+                'save:theme',
                 async () =>
                   setSystemState(await systemApi.setThemePreference(theme)),
                 toasted('主题偏好已保存', true),
               )
-            else if (theme !== 'system') void update({ theme })
+            else if (theme !== 'system') void update({ theme }, 'theme')
           }}
         />,
         { wide: true },
@@ -942,7 +957,7 @@ export function SettingsPage({
               uiScale === '100' ||
               uiScale === '110'
             )
-              void update({ uiScale })
+              void update({ uiScale }, 'ui-scale')
           }}
         />,
       ),
@@ -951,7 +966,7 @@ export function SettingsPage({
         '把说明文字和小字放大一号',
         <Switch
           checked={Boolean(settings.largeText)}
-          onChange={(largeText) => void update({ largeText })}
+          onChange={(largeText) => void update({ largeText }, 'large-text')}
           aria-label="大字"
           testId="settings-large-text"
         />,
@@ -968,7 +983,7 @@ export function SettingsPage({
             disabled={Boolean(operation.busy)}
             onChange={(enabled) =>
               void operation.execute(
-                'contrast',
+                'save:high-contrast',
                 async () =>
                   setSystemState(await systemApi.setHighContrast(enabled)),
                 toasted('高对比度偏好已保存', true),
@@ -984,7 +999,7 @@ export function SettingsPage({
         null,
         <Switch
           checked={Boolean(settings.reducedMotion)}
-          onChange={(reducedMotion) => void update({ reducedMotion })}
+          onChange={(reducedMotion) => void update({ reducedMotion }, 'reduced-motion')}
           aria-label="减少动画"
         />,
       ),
@@ -998,7 +1013,7 @@ export function SettingsPage({
             <Switch
               checked={settings.hardwareAcceleration !== false}
               onChange={(hardwareAcceleration) =>
-                void update({ hardwareAcceleration }).then((saved) => {
+                void update({ hardwareAcceleration }, 'hardware-acceleration').then((saved) => {
                   if (saved) setDisplayRelaunch(true)
                 })
               }
@@ -1045,7 +1060,7 @@ export function SettingsPage({
           variant="ghost"
           icon={RotateCcw}
           disabled={Boolean(operation.busy)}
-          loading={operation.busy === 'restore-appearance'}
+          loading={operation.busy === 'save:restore-appearance'}
           onClick={restoreAppearance}
           testId="settings-restore-appearance"
         >
@@ -1062,7 +1077,7 @@ export function SettingsPage({
             disabled={Boolean(operation.busy)}
             onChange={(enabled) =>
               void operation.execute(
-                'startup',
+                'save:launch-at-login',
                 async () =>
                   setSystemState(await systemApi.setStartup(enabled)),
                 () => {
@@ -1102,7 +1117,7 @@ export function SettingsPage({
               closeBehavior === 'tray' ||
               closeBehavior === 'quit'
             )
-              void update({ closeBehavior })
+              void update({ closeBehavior }, 'close-behavior')
           }}
         />,
       ),
@@ -1113,7 +1128,7 @@ export function SettingsPage({
           checked={settings.runDiagnosticsOnStartup}
           aria-label="启动时检查环境"
           onChange={(runDiagnosticsOnStartup) =>
-            void update({ runDiagnosticsOnStartup })
+            void update({ runDiagnosticsOnStartup }, 'startup-diagnostics')
           }
         />,
       ),
@@ -1131,7 +1146,7 @@ export function SettingsPage({
                 async () => {
                   const workspace = await api.chooseWorkspace()
                   // 带上 workspaceChosen：首页「打开」据此先进这里换的文件夹（Q1）。
-                  if (workspace) await update({ workspace, workspaceChosen: true })
+                  if (workspace) await update({ workspace, workspaceChosen: true }, 'workspace')
                 },
                 '',
               )
@@ -1150,7 +1165,7 @@ export function SettingsPage({
           testId="settings-claude-write-boundary"
           disabled={Boolean(operation.busy)}
           onChange={(enabled) =>
-            switchClaudeToggle('claude-write-boundary', 'claudeWritesInsideProject', () => api.setClaudeWriteBoundary(enabled), claudeWriteBoundaryNotice)
+            switchClaudeToggle('save:claude-write-boundary', 'claudeWritesInsideProject', () => api.setClaudeWriteBoundary(enabled), claudeWriteBoundaryNotice)
           }
         />,
       ),
@@ -1163,7 +1178,7 @@ export function SettingsPage({
           testId="settings-claude-commit-attribution"
           disabled={Boolean(operation.busy)}
           onChange={(hidden) =>
-            switchClaudeToggle('claude-commit-attribution', 'claudeHidesCommitAttribution', () => api.setClaudeCommitAttribution(hidden), claudeCommitAttributionNotice)
+            switchClaudeToggle('save:claude-commit-attribution', 'claudeHidesCommitAttribution', () => api.setClaudeCommitAttribution(hidden), claudeCommitAttributionNotice)
           }
         />,
       ),
@@ -1173,11 +1188,13 @@ export function SettingsPage({
         <StandingInstructionsField
           api={api}
           saved={settings.standingInstructions ?? ''}
+          draft={standingInstructionsDraft}
+          onDraft={setStandingInstructionsDraft}
           busy={Boolean(operation.busy)}
           missedAfterImport={standingInstructionsMissed}
           save={(run, done) =>
             void operation.execute(
-              'standing-instructions',
+              'save:standing-instructions',
               async () => {
                 const result = await run()
                 setStandingInstructionsMissed(null)
@@ -1205,7 +1222,7 @@ export function SettingsPage({
           checked={settings.alwaysInstallLatestCli === true}
           aria-label="命令行工具始终安装最新版本"
           onChange={(alwaysInstallLatestCli) =>
-            void update({ alwaysInstallLatestCli })
+            void update({ alwaysInstallLatestCli }, 'latest-cli')
           }
         />,
       ),
@@ -1218,7 +1235,7 @@ export function SettingsPage({
             route={route}
             settings={settings}
             disabled={pending > 0 || Boolean(operation.busy)}
-            onChange={(patch) => void update(patch)}
+            onChange={(patch) => void update(patch, route.id)}
           />,
         ]),
       ),
@@ -1230,7 +1247,7 @@ export function SettingsPage({
           aria-label="切换线路后提醒重新打开工具"
           testId="settings-tool-route-restart-hints"
           onChange={(toolRouteRestartHints) =>
-            void update({ toolRouteRestartHints })
+            void update({ toolRouteRestartHints }, 'tool-route-restart-hints')
           }
         />,
       ),
@@ -1250,7 +1267,7 @@ export function SettingsPage({
               mirrorPolicy === 'mirror-first' ||
               mirrorPolicy === 'official-first'
             )
-              void update({ mirrorPolicy })
+              void update({ mirrorPolicy }, 'mirror')
           }}
         />,
       ),
@@ -1331,7 +1348,7 @@ export function SettingsPage({
             disabled={!resource.data?.capabilities.notifications}
             aria-label="桌面通知"
             onChange={(desktopNotifications) =>
-              void update({ desktopNotifications })
+              void update({ desktopNotifications }, 'desktop-notifications')
             }
           />
         </>,
@@ -1354,7 +1371,7 @@ export function SettingsPage({
                   disabled={notificationsOff || Boolean(operation.busy)}
                   onChange={(enabled) =>
                     void operation.execute(
-                      'notification-preference',
+                      `save:${notificationSettingsItemId(option.value)}`,
                       async () =>
                         setSystemState(
                           await systemApi.setNotificationPreference(
@@ -1411,7 +1428,7 @@ export function SettingsPage({
         <Switch
           aria-label="自动发送错误报告"
           checked={settings.crashReporting !== false}
-          onChange={(enabled) => void update({ crashReporting: enabled })}
+          onChange={(enabled) => void update({ crashReporting: enabled }, 'crash-reporting')}
         />,
       ),
       // 没碰过 = 开（主进程 usage-stats.ts）；本机只有客户亲手点过才存值。
@@ -1425,7 +1442,7 @@ export function SettingsPage({
             disabled={Boolean(operation.busy)}
             onChange={(enabled) =>
               void operation.execute(
-                'privacy',
+                'save:usage-stats',
                 async () =>
                   setSystemState(
                     await systemApi.setPrivacyPreference(
@@ -1488,7 +1505,7 @@ export function SettingsPage({
           checked={settings.checkUpdatesOnStartup}
           aria-label="启动时检查新版本"
           onChange={(checkUpdatesOnStartup) =>
-            void update({ checkUpdatesOnStartup })
+            void update({ checkUpdatesOnStartup }, 'update-check')
           }
         />,
         { testId: 'updates-check-on-startup' },
@@ -1501,7 +1518,7 @@ export function SettingsPage({
               testId="settings-auto-update"
               checked={settings.autoUpdate !== false}
               aria-label="自动下载更新"
-              onChange={(autoUpdate) => void update({ autoUpdate })}
+              onChange={(autoUpdate) => void update({ autoUpdate }, 'auto-update')}
             />,
             { testId: 'updates-auto-update' },
           )
@@ -1563,6 +1580,8 @@ export function SettingsPage({
     setSearch('')
     setGroup(value)
     clearAutoSaved()
+    setSaveFailure(null)
+    if (operation.error) operation.clearDisplayed()
   }
   let content: ReactNode = (
     <Card>
@@ -1647,8 +1666,8 @@ export function SettingsPage({
     ))
     content = settings ? groupContent : <>{content}{groupContent}</>
   }
-  // 读不到的是设置本身或系统状态时，红条右边给「重新读取」；保存失败不给，那是另一回事。
-  const readFailed = Boolean(resource.error) || (!saveError && Boolean(systemError))
+  // 某一项没存上（update，或名字带 save: 的动作）：红条点名是哪一项。别的动作没做成照原话说。
+  const failedItem = saveFailure ? saveFailure.item : operation.failed.startsWith('save:') ? operation.failed.slice(5) : undefined
   function reread() {
     if (resource.error) void resource.reload()
     if (systemError) {
@@ -1664,16 +1683,24 @@ export function SettingsPage({
       data-page-id="settings"
       data-testid="page-settings"
     >
+      <div className="v2-settings-failure">
+        <ResultNotice
+          lead={failedItem ? `「${settingsItemLabel(failedItem)}」未保存：` : undefined}
+          error={saveFailure?.message || operation.error}
+          detail={saveFailure ? undefined : operation.detail}
+          // 红条上是「导出聊天记录和设置」没存进去时，按换个位置再存说，不说安装目录（D16）。
+          target={!saveFailure && operation.failed === 'transfer-export' ? 'export' : undefined}
+        />
+      </div>
       <PageHead title="设置" lead={settingsPageLead} />
+      {/* 读不到的是设置本身或系统状态时，红条右边给「重新读取」。 */}
       <ResultNotice
-        error={resource.error || saveError || systemError || operation.error}
-        detail={resource.error ? resource.detail : saveError || systemError ? undefined : operation.detail}
+        error={resource.error || systemError}
+        detail={resource.error ? resource.detail : undefined}
         message={operation.revealPath ? operation.message : undefined}
         revealPath={operation.revealPath || undefined}
         onReveal={(path) => api.revealExportedFile(path)}
-        retry={readFailed ? { label: '重新读取', onClick: reread } : undefined}
-        // 红条上是「导出聊天记录和设置」没存进去时，按换个位置再存说，不说安装目录（D16）。
-        target={!resource.error && !saveError && !systemError && operation.failed === 'transfer-export' ? 'export' : undefined}
+        retry={{ label: '重新读取', onClick: reread }}
       />
       <div className="v2-business-settings-grid">
         <div className="v2-settings-side">

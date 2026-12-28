@@ -37,6 +37,7 @@ import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { toolRouteHijackShownMs, toolRouteHomeTexts, toolRouteLabel, type RelayToolRouteStatus } from './route-label'
 import { balanceRunwayEmpty, buildBalanceRunway, type BalanceRunway } from '../app/balance-runway'
 import { useRestartPending } from './restart-reminder'
+import { useStrayClickGuard } from './stray-click'
 import { RuntimeRestartDialog } from './RuntimeRestartDialog'
 import { OfficialQuotaDialog } from './OfficialQuotaDialog'
 import { ToolConversationsDialog } from './ToolConversationsDialog'
@@ -686,6 +687,7 @@ export function Home(props: HomeProps) {
   const balanceStore = useSharedBalanceStore()
   const { offline } = useOnlineStatus()
   const restartPending = useRestartPending()
+  const ignoreStrayClick = useStrayClickGuard()
   const toast = useToast()
   const [recent, setRecent] = useState<MultiProviderSessionPage | null>(null)
   const [recentError, setRecentError] = useState('')
@@ -1727,7 +1729,7 @@ export function Home(props: HomeProps) {
   const firstRunFreshFolder = firstRunState !== null
     && opensUntouchedStarterWorkspace({ createsFolder: firstRunState.startsFresh, workspace: firstRunState.workspaces[0]?.path }, snapshot?.config)
 
-  return <section className="v2-page v2-home" data-testid="page-home">
+  return <section className="v2-page v2-home" data-testid="page-home" onClickCapture={ignoreStrayClick}>
     <PageHead title={`${greeting(new Date().getHours())}${account ? `，${account.username}` : ''}`}
       lead={lead} actions={<>
         <Button onClick={props.onGuide} testId="home-guide">新手引导</Button>

@@ -8,7 +8,7 @@ import * as recoveryFiles from './recovery-files'
 import type { RecoveryMediaAsset, RecoveryOwner } from './recovery-inbox-v1'
 import {
   assertRecoveryPublishable, assertRecoveryRoot, registerRecoveryAsset, resolveRecoveryAsset, resolveRecoveryRoot,
-  windowsVolumesScript, type RecoveryRootOptions,
+  admitDataVolume, parseWindowsVolumes, windowsVolumesScript, type RecoveryRootOptions,
 } from './recovery-media-root'
 
 vi.mock('./command-runner', () => ({
@@ -97,16 +97,57 @@ describe('recovery media root', () => {
     expect(windowsVolumesScript).toContain('MSFT_PartitionToVolume')
     expect(windowsVolumesScript).toContain('GetDeviceProperties')
     expect(windowsVolumesScript).toContain('DEVPKEY_Device_RemovalPolicy')
-    expect(windowsVolumesScript).toContain('BusType -notin @(3,8,10,11,17,18)')
+    expect(windowsVolumesScript).toContain('BusType -in @(3,8,10,11,17,18)')
+    // USB, 1394, SD, iSCSI, Fibre Channel, mounted images and unknown buses stay out, whatever the disk is used for.
+    expect(windowsVolumesScript).toContain('BusType -in @(1,3,8,10,11,13,14,16,17,18,19)')
+    expect(windowsVolumesScript).toContain('$disk.IsBoot -eq $true')
+    expect(windowsVolumesScript).not.toContain('IsSystem')
     expect(windowsVolumesScript).toContain('DriveType -eq 3')
+  })
+
+  it('keeps proven drives apart from local drives that may still be removable', () => {
+    expect(parseWindowsVolumes('C system\r\nD internal\r\nE fixed\r\n')).toEqual({
+      mounts: ['C:\\', 'D:\\'], fixed: ['E:\\'], blocked: [],
+    })
+    expect(parseWindowsVolumes('')).toEqual({ mounts: [], fixed: [], blocked: [] })
+    for (const output of ['C', 'c system', 'C other', '\\\\server\\share system', 'C: system', 'C system extra']) {
+      expect(() => parseWindowsVolumes(output)).toThrow('无法核实')
+    }
+  })
+
+  it('uses a possibly removable local drive only where the app keeps its own data', () => {
+    const volumes = parseWindowsVolumes('C system\nD fixed\nE fixed')
+    expect(admitDataVolume(volumes, 'C:\\Users\\me\\data').mounts).toEqual(['C:\\'])
+    expect(admitDataVolume(volumes, 'd:\\data').mounts).toEqual(['C:\\', 'D:\\'])
+    // Neither a share nor a drive that the local storage stack did not list is ever added, so never opened.
+    expect(admitDataVolume(volumes, 'Z:\\data').mounts).toEqual(['C:\\'])
+    expect(admitDataVolume(volumes, '\\\\server\\d\\data').mounts).toEqual(['C:\\'])
+  })
+
+  // A customer who goes back from 1.0 must still see the works. 1.0 writes the
+  // table, marker, manifest and object rows of this fixture (media-root-setup.ts)
+  // and takes these two kinds of disk, so this version has to find them there.
+  it.runIf(process.platform === 'win32').each(['system', 'fixed'])('reads back works that 1.0 stored on a %s drive', async (kind) => {
+    const f = fixture()
+    save(f.item, f.entry)
+    const letter = path.parse(f.userData).root[0].toUpperCase()
+    const listed = (stdout: string) => vi.mocked(runCommand).mockResolvedValueOnce({
+      stdout, stderr: '', exitCode: 0, executable: '', argv: [], signal: null, outputBytes: stdout.length, durationMs: 0,
+    })
+    listed(letter + ' ' + kind + '\r\n')
+    const root = await resolveRecoveryRoot(f.userData, owner)
+    await assertRecoveryRoot(root)
+    expect(await resolveRecoveryAsset(root, deliveryId, asset)).toBe(f.file)
+    listed('')
+    await expect(resolveRecoveryRoot(f.userData, owner)).rejects.toThrow('无法核实')
   })
 
   it.runIf(process.platform === 'win32')('shares only a concurrent bounded local drive query, excluding untrusted paths from the command', async () => {
     const f = fixture()
-    const execute = vi.mocked(runCommand)
+    const execute = vi.mocked(runCommand).mockClear()
     execute.mockResolvedValueOnce({
-      stdout: path.parse(f.userData).root[0].toUpperCase() + '\r\n', stderr: '', exitCode: 0,
-      executable: '', argv: [], signal: null, outputBytes: 3, durationMs: 0,
+      stdout: path.parse(f.userData).root[0].toUpperCase() + ' system\r\n', stderr: '', exitCode: 0,
+      executable: '', argv: [], signal: null, outputBytes: 10, durationMs: 0,
     })
     const roots = await Promise.all([resolveRecoveryRoot(f.userData, owner), resolveRecoveryRoot(f.userData, owner)])
     expect(roots[0].directory).toBe(f.directory)
@@ -119,9 +160,13 @@ describe('recovery media root', () => {
     expect(script).toBe(windowsVolumesScript)
     expect(script).not.toContain(f.custom)
     expect(script).not.toContain(f.location.pathHint)
+    execute.mockResolvedValueOnce({
+      stdout: '', stderr: '', exitCode: 0, executable: '', argv: [], signal: null, outputBytes: 0, durationMs: 0,
+    })
+    await expect(resolveRecoveryRoot(f.userData, owner)).rejects.toThrow('无法核实')
     execute.mockRejectedValueOnce(new Error('private diagnostic'))
     await expect(resolveRecoveryRoot(f.userData, owner)).rejects.toThrow('无法核实')
-    expect(execute).toHaveBeenCalledTimes(2)
+    expect(execute).toHaveBeenCalledTimes(3)
   })
 
   it.each(['solov', 'solov-api'] as const)('repairs a same-root published asset exactly once for %s', async (siteId) => {
