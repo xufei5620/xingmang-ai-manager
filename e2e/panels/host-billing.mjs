@@ -15,6 +15,7 @@ function installFakeBridge() {
   const quiet = () => () => undefined
   let payment = setup.payment ?? null
   let balance = 12.5
+  let purchases = 0
   let orderNumber = 0
   const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
   const setPayment = (next) => { payment = next; emit('payments', { type: 'payment-changed', sessionRevision: 1, payment }) }
@@ -77,10 +78,25 @@ function installFakeBridge() {
         }),
       },
       subscription: {
-        listPlans: async () => ok([plan]),
-        getSelf: async () => ok({ state: 'unsubscribed', billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }),
+        listPlans: async () => ok(setup.twoPlans ? [plan, { ...plan, id: 4, title: '基础套餐', priceAmount: 5 }] : [plan]),
+        getSelf: async () => {
+          if (purchases && setup.balanceRefresh === 'hold') {
+            await new Promise((resolve) => { window.fakeHost.finishRefresh = resolve })
+          }
+          if (purchases && setup.balanceRefresh === 'fail') {
+            window.fakeHost.refreshFailed = true
+            return fail('NETWORK_ERROR', '暂时读不到订阅')
+          }
+          const records = Array.from({ length: setup.balanceRefresh === 'stale' ? 1 : purchases }, (_, index) => ({
+            id: index + 1, planId: plan.id, planTitle: plan.title, status: 'active', amountTotal: plan.totalAmount, amountUsed: 0, endsAt: '2030-01-01T00:00:00Z',
+          }))
+          return ok({ state: records.length ? 'subscribed' : 'unsubscribed', billingPreference: 'subscription_first', activeSubscriptions: records, allSubscriptions: records })
+        },
         purchaseWithBalance: record('buyWithBalance', async () => {
-          if (!setup.lostBalancePurchase) return ok({ purchased: true })
+          if (!setup.lostBalancePurchase) {
+            if (setup.balanceRefresh) purchases += 1
+            return ok({ purchased: true })
+          }
           setPayment(newPayment({ tradeNo: `balance-${calls.length}`, kind: 'subscription', stage: 'review', methodType: 'balance', methodName: '余额', planId: 3, planTitle: plan.title, payable: { amount: 10, currency: 'USD' }, canReopen: false }))
           return fail('NETWORK_ERROR', '暂时连不上服务')
         }),
@@ -91,7 +107,13 @@ function installFakeBridge() {
       list: async () => ok({ ready: setup.domains ?? ['payments', 'usage', 'invoice'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         payments: {
-          getCurrent: async () => ok(payment),
+          getCurrent: async () => {
+            if (window.fakeHost.holdPrevious) {
+              window.fakeHost.holdPrevious = false
+              await new Promise((resolve) => { window.fakeHost.finishPrevious = resolve })
+            }
+            return ok(payment)
+          },
           check: record('check', async () => ok(payment)),
           reopen: record('reopen', async () => { setPayment({ ...payment, stage: 'waiting', acknowledged: false }); return ok(payment) }),
           acknowledge: record('acknowledge', async () => { if (payment) setPayment(['success', 'failed', 'expired'].includes(payment.stage) ? null : { ...payment, acknowledged: true }); return ok({ acknowledged: true }) }),
@@ -626,6 +648,96 @@ export default function register({ check, open, visit }) {
     await tier(page, '立即支付 $10').dispatchEvent('click', { detail: 2 })
     assert.equal((await called(page, 'buyWithBalance')).length, 1)
     assert.equal(await page.getByText('上一笔操作还在处理').count(), 0)
+  })
+
+  async function selectBalance(page) {
+    await tier(page, '订阅套餐').click()
+    await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+    return settings(page).locator('.purchase-pay button')
+  }
+
+  check('balance purchase reserves the previous-order check and abandons it when the tab closes', async (page) => {
+    await openRecharge(page)
+    const buy = await selectBalance(page)
+    await page.evaluate(() => { window.fakeHost.holdPrevious = true })
+    await buy.click()
+    await page.waitForFunction(() => !!window.fakeHost.finishPrevious)
+    await tier(page, '订单发票').click()
+    const reopened = await selectBalance(page)
+    assert.equal(await reopened.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.finishPrevious())
+    await tier(page, '立即支付 $10').waitFor()
+    assert.equal((await called(page, 'buyWithBalance')).length, 0)
+    await reopened.click()
+    await page.getByText('进阶套餐 已开通').waitFor()
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+  })
+
+  check('balance purchase stays locked after success until the subscription list is refreshed', async (page) => {
+    await openRecharge(page, { balanceRefresh: 'hold' })
+    const buy = await selectBalance(page)
+    await buy.click()
+    await page.waitForFunction(() => !!window.fakeHost.finishRefresh)
+    await buy.evaluate((button) => button.click())
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+    assert.equal(await buy.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.finishRefresh())
+    await settings(page).locator('.plan-current').waitFor()
+    await tier(page, '立即支付 $10').waitFor()
+    assert.equal(await buy.isEnabled(), true)
+    assert.equal(await page.getByText(/订阅列表暂未更新/).count(), 0)
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+  })
+
+  check('balance purchase refresh reaches the current tab even when the original tab closed during purchase', async (page) => {
+    await openRecharge(page, { hold: 'buyWithBalance', balanceRefresh: 'hold' })
+    await (await selectBalance(page)).click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await tier(page, '订单发票').click()
+    const buy = await selectBalance(page)
+    assert.equal(await buy.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.waitForFunction(() => !!window.fakeHost.finishRefresh)
+    assert.equal(await buy.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.finishRefresh())
+    await settings(page).locator('.plan-current').waitFor()
+    await tier(page, '立即支付 $10').waitFor()
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+  })
+
+  check('balance purchase after a failed refresh needs a fresh consent and cancel never pays', async (page) => {
+    await openRecharge(page, { balanceRefresh: 'fail' })
+    const buy = await selectBalance(page)
+    await buy.click()
+    await page.waitForFunction(() => window.fakeHost.refreshFailed)
+    await buy.click()
+    const twice = page.getByRole('dialog', { name: '确认再次付款' })
+    await twice.getByText(/进阶套餐/).first().waitFor()
+    assert.match(await twice.innerText(), /余额.*\$10/)
+    await twice.getByRole('button', { name: '先不付款' }).click()
+    assert.equal((await called(page, 'buyWithBalance')).length, 1)
+    await buy.click()
+    await twice.getByRole('button', { name: '仍要付款' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'buyWithBalance').length === 2)
+    assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }], [{ planId: 3 }]])
+  })
+
+  check('balance purchase with only an older matching record prompts after switching tabs, for that plan only', async (page) => {
+    await openRecharge(page, { balanceRefresh: 'stale', twoPlans: true })
+    const buy = await selectBalance(page)
+    await buy.click()
+    await page.getByText('进阶套餐 已开通').waitFor()
+    await tier(page, '订单发票').click()
+    const reopened = await selectBalance(page)
+    await reopened.press('Enter')
+    const twice = page.getByRole('dialog', { name: '确认再次付款' })
+    await twice.waitFor()
+    await page.keyboard.press('Escape')
+    await twice.waitFor({ state: 'detached' })
+    await settings(page).getByRole('radio', { name: /基础套餐/ }).click()
+    await tier(page, '立即支付 $5').click()
+    await page.getByText('基础套餐 已开通').waitFor()
+    assert.deepEqual(await called(page, 'buyWithBalance'), [[{ planId: 3 }], [{ planId: 4 }]])
   })
 
   check('a plan shows its own currency and is bought once with the balance', async (page) => {

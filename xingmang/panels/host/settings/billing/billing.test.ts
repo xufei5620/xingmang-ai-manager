@@ -12,7 +12,7 @@ import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
 import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, toTopupQuote, withholdRefundedOrders } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
-import { createPaymentController } from './payment-controller'
+import { balancePurchasesFor, createPaymentController } from './payment-controller'
 import { buildUsageQuery } from './usage-query'
 
 describe('recharge offer', () => {
@@ -171,6 +171,44 @@ describe('order mapping', () => {
     expect(resolveCreditedUsd(49, { creditMultiplier: 2, creditUnknownFrom: 50 })).toBe(98)
     expect(resolveCreditedUsd(50, { creditMultiplier: 2, creditUnknownFrom: 50 })).toBeNull()
     expect(resolvePlanEndDay({ durationUnit: 'custom', durationValue: 0, customSeconds: 0 }, new Date())).toBeNull()
+  })
+})
+
+describe('balance purchases', () => {
+  it('shares the reservation across tabs of one session but never across sessions', async () => {
+    const first = controllerFixture()
+    const other = controllerFixture()
+    const purchase = balancePurchasesFor(first.payments)
+    const tab = balancePurchasesFor(first.payments)
+    const before = purchase.getState().receipts
+    let finish: (paid: boolean) => void = () => undefined
+    const paid = purchase.run(before, '3', 9, () => new Promise<boolean>((resolve) => { finish = resolve }))
+    const submit = vi.fn(async () => true)
+    expect(tab.getState().placing).toBe(true)
+    expect(balancePurchasesFor(other.payments).getState().placing).toBe(false)
+    await tab.run(before, '3', 9, submit)
+    finish(true)
+    await paid
+    await tab.run(before, '3', 9, submit)
+    expect(submit).not.toHaveBeenCalled()
+    expect(tab.getState().placing).toBe(false)
+    expect(tab.getState().receipts.get('3')).toBe(9)
+    expect(balancePurchasesFor(other.payments).getState().receipts.size).toBe(0)
+    first.stop()
+    other.stop()
+  })
+
+  it('releases an abandoned check without overwriting earlier successful purchases', async () => {
+    const f = controllerFixture()
+    const purchase = balancePurchasesFor(f.payments)
+    await purchase.run(purchase.getState().receipts, '3', 9, async () => true)
+    const receipts = purchase.getState().receipts
+    await purchase.run(receipts, '4', 10, async () => false)
+    expect(purchase.getState().receipts).toBe(receipts)
+    expect(purchase.getState().placing).toBe(false)
+    await purchase.run(receipts, '4', 10, async () => true)
+    expect([...purchase.getState().receipts]).toEqual([['3', 9], ['4', 10]])
+    f.stop()
   })
 })
 

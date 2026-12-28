@@ -47,6 +47,41 @@ function mayBePaid(stage: PaymentStage): boolean {
   return stage === 'crediting' || stage === 'review'
 }
 
+// 切走设置页会销毁付款弹窗，但已经交出去的余额购买不会随它取消。
+// 同一次登录共用一份占位。回执只记套餐和买之前的订阅编号，不保存账号或付款内容。
+interface BalancePurchases {
+  readonly placing: boolean
+  readonly receipts: ReadonlyMap<string, number>
+}
+
+function createBalancePurchases() {
+  const store = createObservable<BalancePurchases>({ placing: false, receipts: new Map() })
+  async function run(checked: BalancePurchases['receipts'], planId: string, previousId: number, submit: () => Promise<boolean>) {
+    const state = store.getState()
+    // 刚买成时即便旧页面还没来得及重画，也不能再用买之前的列表提交。
+    if (state.placing || state.receipts !== checked) return
+    store.setState(() => ({ ...state, placing: true }))
+    let receipts = checked
+    try {
+      if (await submit()) receipts = new Map(checked).set(planId, previousId)
+    } finally {
+      store.setState(() => ({ placing: false, receipts }))
+    }
+  }
+  return { getState: store.getState, subscribe: store.subscribe, run }
+}
+
+const balancePurchases = new WeakMap<UiDomainApis['payments'], ReturnType<typeof createBalancePurchases>>()
+
+export function balancePurchasesFor(payments: UiDomainApis['payments']) {
+  let purchases = balancePurchases.get(payments)
+  if (!purchases) {
+    purchases = createBalancePurchases()
+    balancePurchases.set(payments, purchases)
+  }
+  return purchases
+}
+
 /**
  * 充值和订阅共用的付款流程。规矩只有一条：客户点一次，最多下一单。
  * 上一单没有结果时先把它摆出来；客户看过、关掉，再点一次付款，才算同意另下一单。
