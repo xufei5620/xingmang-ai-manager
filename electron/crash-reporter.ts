@@ -42,26 +42,46 @@ const MAX_RESPONSE_BYTES = 16 * 1024
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
 type ReportOutcome = 'sent' | 'unsent' | 'unknown'
+type ReportAttempt = (canContinue: () => boolean) => Promise<ReportOutcome | 'stop'>
+interface QueuedReport {
+  prepare(): Promise<ReportAttempt | null>
+}
 
 export interface ReportBudget {
   available(): boolean
-  send(current: () => boolean, attempt: () => Promise<ReportOutcome | 'stop'>): Promise<ReportOutcome>
+  send(current: () => boolean, report: ReportAttempt | QueuedReport, priority?: 'fatal'): Promise<ReportOutcome>
 }
 
-// Both reporters use the same ingest project. Serialize attempts so a refusal
-// also covers work already queued by the other reporter. Charge only once,
-// immediately before dispatch, even if the proxy needs a direct fallback.
+// Both reporters use the same ingest project. Reserve a durable detail only
+// at the head of the queue and charge once, immediately before dispatch.
 export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget {
   let remaining = maxEvents
-  let queue = Promise.resolve()
+  let queue: Promise<void> | undefined
+  let fatal: Promise<void> | undefined
   function available() { return remaining > 0 }
   return {
     available,
-    send(current, attempt) {
-      const result = queue.then(async (): Promise<ReportOutcome> => {
-        if (!available() || !current()) return 'unsent'
+    send(current, report, priority) {
+      // Only the first fatal main-process exception has a three-second exit
+      // deadline. Let an already received refusal settle, but don't wait for
+      // an eight-second request. All ordinary work waits for this result too.
+      const urgent = priority === 'fatal' && !fatal
+      const ready = urgent && queue ? new Promise<void>(resolve => setImmediate(resolve)) : queue ?? Promise.resolve()
+      const result = ready.then(async (): Promise<ReportOutcome> => {
+        const previousFatal = fatal
+        if (!urgent && previousFatal) await previousFatal
+        // A fatal send that overtook disk I/O or a failed proxy may stop
+        // reporting. Defer this detail instead of racing it on another route.
+        const canContinue = () => previousFatal === fatal && current()
+        let attempt: ReportAttempt | null
+        if (typeof report === 'function') attempt = report
+        else {
+          if (!available() || !current()) return 'unsent'
+          attempt = await report.prepare()
+        }
+        if (!attempt || !available() || !canContinue()) return 'unsent'
         remaining -= 1
-        const outcome = await attempt()
+        const outcome = await attempt(canContinue)
         if (outcome !== 'stop') return outcome
         remaining = 0
         return 'unknown'
@@ -70,7 +90,9 @@ export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget
         if (classifyNetworkFailure(error) === 'intercepted') remaining = 0
         throw error
       })
-      queue = result.then(() => undefined, () => undefined)
+      const settled = result.then(() => undefined, () => undefined)
+      if (urgent) fatal = settled
+      else queue = settled
       return result
     },
   }
@@ -153,8 +175,10 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
         return
       }
       seen.add(signature)
-      lastCrash = budget.send(options.isEnabled, () => postEnvelope(endpoint, body, options))
+      const priority = input.source === 'main' && input.level === 'fatal' ? 'fatal' : undefined
+      const sent = budget.send(options.isEnabled, () => postEnvelope(endpoint, body, options), priority)
         .then(() => undefined, error => options.onSendFailure?.(error))
+      lastCrash = Promise.all([lastCrash, sent]).then(() => undefined)
     },
     flush(): Promise<void> {
       return lastCrash.then(() => undefined, () => undefined)

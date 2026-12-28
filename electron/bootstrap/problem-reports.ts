@@ -128,10 +128,17 @@ export function createProblemReports(options: ProblemOptions): ProblemReports | 
   // Network operations never hold the disk lock or delay the next save.
   async function drain(scope: NonNullable<ReturnType<typeof capture>>) {
     while (budget.available() && scope.current()) {
-      const slot = await store.reserveDetail()
-      if (!slot) return
-      const outcome = await postProblemReport(slot.report, { ...options, ...scope, budget })
-      await slot.settle(outcome)
+      let settle: ((outcome: DeliveryOutcome) => Promise<void>) | undefined
+      const outcome = await postProblemReport(async () => {
+        const slot = await store.reserveDetail().catch(() => {
+          options.onWarning?.('queue')
+          return null
+        })
+        settle = slot?.settle
+        return slot?.report ?? null
+      }, { ...options, ...scope, budget })
+      if (!settle) return
+      await settle(outcome)
       if (outcome !== 'sent') {
         if (scope.current()) options.onWarning?.('send')
         return

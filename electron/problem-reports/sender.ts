@@ -28,15 +28,23 @@ export function definitelyUnsent(error: unknown): boolean {
 }
 
 /** 普通崩溃报告只管发出去。这里需要真正的回执，不能把一个 5xx 当作送达。 */
-export async function postProblemReport(report: ProblemReport, options: ProblemTransport): Promise<DeliveryOutcome> {
-  const body = buildProblemReportEnvelope(report, options.now())
-  if (!body || options.signal.aborted) return 'unsent'
+export async function postProblemReport(
+  report: ProblemReport | (() => Promise<ProblemReport | null>),
+  options: ProblemTransport,
+): Promise<DeliveryOutcome> {
+  if (options.signal.aborted) return 'unsent'
   const endpoint = parseCrashReportDsn(options.dsn, 'xingmang-ai-manager')
   if (!endpoint) return 'unsent'
   const budget = options.budget ?? createReportBudget()
   return budget.send(
     () => !options.signal.aborted && options.current?.() !== false,
-    () => postDetail(endpoint, body, options),
+    {
+      async prepare() {
+        const detail = typeof report === 'function' ? await report() : report
+        const body = detail && buildProblemReportEnvelope(detail, options.now())
+        return body ? canContinue => postDetail(endpoint, body, options, canContinue) : null
+      },
+    },
   ).catch(error => definitelyUnsent(error) || isProxyConnectionFailure(error) ? 'unsent' : 'unknown')
 }
 
@@ -44,6 +52,7 @@ async function postDetail(
   endpoint: CrashReportEndpoint,
   body: string,
   options: ProblemTransport,
+  canContinue: () => boolean,
 ): Promise<DeliveryOutcome | 'stop'> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8_000)
@@ -62,7 +71,7 @@ async function postDetail(
     } catch (error) {
       if (!isProxyConnectionFailure(error)) throw error
       const direct = options.fetchDirect
-      if (!direct || signal.aborted || options.current?.() === false) return 'unsent'
+      if (!direct || signal.aborted || !canContinue()) return 'unsent'
       response = await requestWithAbort(signal, () => direct(endpoint.envelopeUrl, init))
     }
     return await readReportResponse(response, endpoint.origin, signal)
