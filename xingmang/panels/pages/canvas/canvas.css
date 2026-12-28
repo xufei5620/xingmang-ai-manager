@@ -75,6 +75,17 @@
 .canvas-prompt.multiline .canvas-prompt-tools { margin-left: -4px; }
 /* 视频那一条最长，窗口最小又放大了界面时放不下：换到下一行，不让「生成」顶到框外面、压在滚动条底下。 */
 .canvas-floating-prompt .canvas-prompt-tools { flex-wrap: wrap; justify-content: flex-end; }
+/* 画板按描述框的高度给下方缩放按钮留了位置。始终占一行，先收紧间距，再省略长型号。 */
+.canvas-board-prompt { container: board-prompt / inline-size; }
+.canvas-board-prompt .canvas-model-bar { flex-shrink: 1; min-width: 0; }
+.canvas-board-prompt .canvas-model-bar button:not(.canvas-model-choice) { flex: none; }
+.canvas-board-prompt .canvas-model-choice { min-width: 0; }
+.canvas-board-prompt .canvas-model-choice > span { overflow: hidden; text-overflow: ellipsis; }
+.canvas-board-prompt .canvas-model-choice > svg { flex: none; }
+@container board-prompt (max-width: 572px) {
+  .canvas-prompt-tools { gap: 3px; }
+  .canvas-prompt .canvas-chip, .canvas-model-bar button { padding-inline: 6px; gap: 4px; }
+}
 .canvas-prompt-tools > .xm-button { margin-left: 6px; padding: 0 18px; }
 .canvas-prompt.multiline .canvas-prompt-tools > .xm-button { margin-left: 2px; padding: 0 14px; }
 .canvas-prompt-tools > .canvas-add { width: 36px; height: 36px; border-radius: 50%; background: var(--fill); }

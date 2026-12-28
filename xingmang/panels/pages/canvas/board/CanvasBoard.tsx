@@ -113,7 +113,8 @@ const steps: Readonly<Record<string, Point>> = { arrowleft: { x: -1, y: 0 }, arr
 const promptHeight = 122
 const blockedPromptHeight = 166
 const assistantWidth = 340
-const narrowestPrompt = 560
+// 最小窗口放大到 125% 再开大字，扣掉两栏后画板还剩 551px。
+const narrowestPrompt = 540
 const nodeToolsWidth = 368
 const compactToolsWidth = 184
 const clipType = 'application/x-xingmang-board'

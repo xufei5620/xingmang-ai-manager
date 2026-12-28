@@ -68,7 +68,9 @@ export function ModelBar({ task, options }: GenerationControlProps) {
       <button ref={providerRef} type="button" className="provider" aria-haspopup="menu" aria-expanded={menu === 'provider'} title={`切换厂商，当前为 ${provider.name}`} onClick={() => setMenu('provider')}>
         <GenerationLogo name={provider.logo} /><Icon name="chevron-down" size={14} />
       </button>
-      <button ref={modelRef} type="button" aria-haspopup="menu" aria-expanded={menu === 'model'} title="模型" onClick={() => setMenu('model')}>{model.name}<Icon name="chevron-down" size={14} /></button>
+      <button ref={modelRef} type="button" className="canvas-model-choice" aria-haspopup="menu" aria-expanded={menu === 'model'} title="模型" onClick={() => setMenu('model')}>
+        <span title={model.name}>{model.name}</span><Icon name="chevron-down" size={14} />
+      </button>
       {selection.resolution && <button ref={resolutionRef} type="button" aria-haspopup="menu" aria-expanded={menu === 'resolution'} title="清晰度" onClick={() => setMenu('resolution')}>{selection.resolution}<Icon name="chevron-down" size={14} /></button>}
       {menu === 'provider' && (
         <Popover anchor={providerRef} width={264} label="厂商" compact onClose={() => setMenu(null)}>
