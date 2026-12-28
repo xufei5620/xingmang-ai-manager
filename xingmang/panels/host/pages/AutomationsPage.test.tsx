@@ -45,6 +45,94 @@ function createSource() {
 }
 
 describe('automations host page', () => {
+  it('retries a stuck first read once on the page without letting the first reply roll it back', async () => {
+    vi.useFakeTimers()
+    const first = createSource()
+    const read = vi.fn(first.api.getOverview).mockImplementationOnce(first.api.getOverview).mockResolvedValue(uiOk(sampleOverview))
+    const show = vi.fn()
+    const error = vi.fn()
+    const leave = watchAutomations({ ...first.api, getOverview: read }, show, error, true)
+    try {
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(show).toHaveBeenCalledWith(sampleOverview)
+      const late = first.reply(uiOk(emptyOverview))
+      await vi.advanceTimersByTimeAsync(20_000)
+      await late
+      expect(show).toHaveBeenCalledTimes(1)
+      expect(error).not.toHaveBeenCalled()
+      expect(read).toHaveBeenCalledTimes(2)
+    } finally {
+      leave()
+      vi.useRealTimers()
+    }
+  })
+
+  it('uses a slow success if the retry itself stalls, until a newer snapshot arrives', async () => {
+    vi.useFakeTimers()
+    const first = createSource()
+    const second = createSource()
+    const read = vi.fn(second.api.getOverview).mockImplementationOnce(first.api.getOverview)
+    const show = vi.fn()
+    const error = vi.fn()
+    const leave = watchAutomations({ ...first.api, getOverview: read }, show, error, true)
+    try {
+      await vi.advanceTimersByTimeAsync(5_001)
+      const late = first.reply(uiOk(emptyOverview))
+      await vi.advanceTimersByTimeAsync(10_000)
+      await late
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(show).toHaveBeenCalledExactlyOnceWith(emptyOverview)
+      expect(error).not.toHaveBeenCalled()
+      first.announce(sampleOverview)
+      expect(show).toHaveBeenLastCalledWith(sampleOverview)
+    } finally {
+      leave()
+      vi.useRealTimers()
+    }
+  })
+
+  it('offers a non-destructive reload when neither read completes and accepts a later push', async () => {
+    vi.useFakeTimers()
+    const source = createSource()
+    const read = vi.fn(source.api.getOverview)
+    const show = vi.fn()
+    const error = vi.fn()
+    const leave = watchAutomations({ ...source.api, getOverview: read }, show, error, true)
+    try {
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(error).toHaveBeenCalledExactlyOnceWith({ text: '读取自动任务用时较长，请重试', damaged: false })
+      expect(read).toHaveBeenCalledTimes(2)
+      source.announce(sampleOverview)
+      expect(show).toHaveBeenCalledWith(sampleOverview)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      leave()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the delayed read after a push or leaving, and never retries the sidebar counter', async () => {
+    vi.useFakeTimers()
+    try {
+      for (const mode of ['push', 'leave', 'sidebar']) {
+        const source = createSource()
+        const read = vi.fn(source.api.getOverview)
+        const error = vi.fn()
+        const leave = watchAutomations({ ...source.api, getOverview: read }, vi.fn(), error, mode !== 'sidebar')
+        if (mode === 'push') source.announce(sampleOverview)
+        if (mode === 'leave') leave()
+        expect(vi.getTimerCount()).toBe(0)
+        await vi.advanceTimersByTimeAsync(30_000)
+        expect(read).toHaveBeenCalledTimes(1)
+        expect(error).not.toHaveBeenCalled()
+        leave()
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('does not let a slow first read cover what was announced meanwhile', async () => {
     const source = createSource()
     const seen: AutomationOverview[] = []

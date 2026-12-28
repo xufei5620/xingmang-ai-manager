@@ -69,14 +69,30 @@ function startOfDay(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
 }
 
+function calendarDate(date: Date, now: Date): string {
+  const day = `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
+}
+
+function localTime(date: Date): string {
+  return `${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+/** 月末、夏令时和补执行由主进程安排，页面只显示这次计划，不承诺一定在这一分钟开始。 */
+export function describeNextRun(task: AutomationTaskView, now: Date): string {
+  if (!task.enabled) return '已停用'
+  const date = task.nextRunAt && new Date(task.nextRunAt)
+  if (!date || Number.isNaN(date.getTime())) return '下次时间待确认'
+  return `下次计划 ${calendarDate(date, now)} ${localTime(date)}`
+}
+
 /** 今天、昨天写到几点，再早只写日期。 */
 export function describeMoment(iso: string, now: Date): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000)
-  if (days === 0 || days === 1) return `${days === 0 ? '今天' : '昨天'} ${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`
-  const day = `${date.getMonth() + 1} 月 ${date.getDate()} 日`
-  return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
+  if (days === 0 || days === 1) return `${days === 0 ? '今天' : '昨天'} ${localTime(date)}`
+  return calendarDate(date, now)
 }
 
 export type RunTone = 'success' | 'running' | 'attention' | 'failed' | 'idle'
@@ -266,8 +282,15 @@ export function describeWaiting(platform: DesktopPlatform | undefined, providerI
 }
 
 /** 不能保存、不能试运行时，提示客户缺什么。 */
-export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai'; text: string } | null {
+export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai' | 'install'; text: string } | null {
   if (!draft.content.trim()) return { field: 'content', text: '请输入任务内容' }
+  if (!options.length) return { field: 'ai', text: '暂时没有可用的 AI，请稍后重试' }
+  // 自动任务只收到不可用原因。不能把网络故障、未配置或账号没有模型当成没装工具。
+  if (options.every(({ available, unavailableReason }) => !available && (unavailableReason === '未安装' || unavailableReason?.includes('尚未安装')))) {
+    const names = options.map(({ displayName }) => displayName)
+    const tools = names.length === 1 ? names[0] : `${names.slice(0, -1).join('、')} 或 ${names.at(-1)} 中的一个`
+    return { field: 'install', text: `请先安装 ${tools}` }
+  }
   const ai = findAi(options, draft.providerId)
   if (!ai) return { field: 'ai', text: '请选择 AI' }
   if (!ai.available) return { field: 'ai', text: ai.unavailableReason ?? `${ai.displayName} 暂不可用` }

@@ -158,6 +158,18 @@ describe('automation drafts', () => {
     expect(createBlankDraft({ aiOptions: [] }).providerId).toBe('')
   })
 
+  it('offers installation only for tools known to be missing, never for a failed lookup', () => {
+    const draft = { ...createBlankDraft({ aiOptions: [] }), content: '每周检查' }
+    const missing = ['DeepSeek', 'Codex', 'Claude Code'].map((displayName) => ({
+      displayName, providerId: displayName.toLowerCase(), available: false,
+      unavailableReason: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
+    }))
+    expect(findDraftProblem(draft, missing)).toEqual({ field: 'install', text: '请先安装 DeepSeek、Codex 或 Claude Code 中的一个' })
+    expect(findDraftProblem(draft, [])?.text).not.toContain('安装')
+    expect(findDraftProblem(draft, [{ ...missing[0], unavailableReason: '网络中断' }])?.text).not.toContain('安装')
+    expect(findDraftProblem(draft, sampleOverview.aiOptions)).toEqual({ field: 'ai', text: '请选择 AI' })
+  })
+
   it('names what is missing instead of swapping in another AI', () => {
     const draft = { ...createBlankDraft(sampleOverview), content: '整理订单' }
     expect(findDraftProblem(draft, sampleOverview.aiOptions)).toBeNull()
