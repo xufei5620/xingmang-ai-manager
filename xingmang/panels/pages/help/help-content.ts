@@ -250,9 +250,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
   {
     id: 'native-app',
     categoryId: 'chat',
-    title: '在原生应用中继续星芒的对话',
-    keywords: 'codex claude 桌面端 命令行 历史 记录',
-    steps: [{ text: '从星芒发起的对话会同步写入该工具自己的历史记录，可在对应的命令行或桌面应用中继续。', action: { label: '历史对话', target: 'history' } }],
+    title: '怎样接着上次的对话？',
+    keywords: 'codex claude 原生应用 桌面端 命令行 历史 记录 继续',
+    steps: [{ text: '打开“历史对话”，找到原来的记录，点开后在星芒里继续。不同工具保存记录的方式不同，命令行或桌面应用里不一定能接着聊。', action: { label: '历史对话', target: 'history' } }],
   },
   {
     id: 'context-full',

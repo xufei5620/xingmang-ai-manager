@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('takes the customer to history without promising cross-tool continuation', () => {
+    const guide = article('native-app')
+    expect(guide.steps[0]?.action?.target).toBe('history')
+    expect(guide.steps[0]?.text).toContain('历史对话')
+    expect(guide.steps[0]?.text).not.toContain('同步写入')
+  })
+
   it('explains how to make the sales Bot example ready for a trial', () => {
     const text = article('bots').steps.map(({ text }) => text).join(' ')
     expect(text).toMatch(/“权限”.*“选择”.*允许访问此文件夹.*发送给 AI 的文件.*勾选.*“试运行”/)
