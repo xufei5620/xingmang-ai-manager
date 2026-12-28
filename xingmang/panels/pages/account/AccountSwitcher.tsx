@@ -78,7 +78,7 @@ export function AccountSwitcher({ accounts, switchingId, failure, failureAction,
             <div key={account.id} className="account-switcher-row">
               <button type="button" role="menuitemradio" aria-checked={Boolean(account.current)} aria-busy={switchingId === account.id} disabled={switchingId !== undefined} className="xm-menu-row" onClick={() => account.current ? onBack() : onSwitch(account.id)}>
                 <Avatar name={account.name} imageUrl={account.avatarUrl} size={36} />
-                <span><b>{account.name}</b><small>{switchingId === account.id ? '正在切换' : account.expired ? '需要重新登录' : account.email}</small></span>
+                <span><b title={account.name}>{account.name}</b><small title={switchingId === account.id || account.expired ? undefined : account.email}>{switchingId === account.id ? '正在切换' : account.expired ? '需要重新登录' : account.email}</small></span>
                 {account.current && <Icon name="check" size={17} className="xm-menu-check" />}
               </button>
               {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => setRemovingId(account.id)} />}
