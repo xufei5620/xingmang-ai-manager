@@ -40,8 +40,8 @@ export interface HelpArticle {
   /** 客户可能会打的别的说法，用空格隔开，只用来搜索。 */
   readonly keywords: string
   readonly steps: ReadonlyArray<HelpStep>
-  /** 检测修复里对应的那一项。这台电脑上正好有这个毛病时，直接给“立即修复”。 */
-  readonly issueId?: string
+  /** 同一现象可能有几个原因，检测到的未处理项优先于已经修好的项。 */
+  readonly issueIds?: readonly string[]
   /** 从这一篇去找客服时归到哪一类，不写是“问题反馈”。 */
   readonly supportTopic?: SupportTopic
 }

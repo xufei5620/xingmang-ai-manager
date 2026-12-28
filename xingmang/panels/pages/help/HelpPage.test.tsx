@@ -97,6 +97,21 @@ describe('HelpPage', () => {
 })
 
 describe('HelpArticlePage', () => {
+  it('matches connection and proxy results without promising a system proxy reset', () => {
+    for (const [articleId, id] of [['offline', 'relay-dns'], ['offline', 'certificate-trust'], ['proxy', 'system-proxy-software'], ['proxy', 'claude-settings-proxy']]) {
+      const issue = { ...diagnosisIssues[0], id, title: '检测到连接问题', fixable: false }
+      const html = renderArticle({ articleId, diagnosis: { status: 'done', issues: [issue], fixed: diagnosisFixed } })
+      expect(html, id).toContain(issue.title)
+      expect(html).toContain('查看处理方法')
+      expect(html).not.toContain('已清除失效的代理设置')
+      expect(html).not.toContain('企业网络证书')
+    }
+    const proxy = renderArticle({ articleId: 'proxy' })
+    expect(proxy).toContain('系统设置')
+    expect(proxy).toContain('当前用户')
+    expect(proxy).toContain('不能撤销')
+  })
+
   it('lists the steps, marks the current article and offers the local fix', () => {
     const html = renderArticle()
     expect(html).toContain('aria-current="page"')

@@ -9,6 +9,9 @@ export const helpCategories: ReadonlyArray<HelpCategory> = [
   { id: 'network', icon: 'wifi', label: '网络与连接' },
 ]
 
+// 和主进程 checkItemId 给出的检测编号对应，不能把所有代理问题都当成可清除的设置。
+const proxyIssues = ['proxy', 'system-proxy-software', 'claude-settings-proxy', 'clash-verge-tun']
+
 /** 随软件带着的常见问题，断网时也看得到。编号会被别处引用，改字不改编号。 */
 export const helpArticles: ReadonlyArray<HelpArticle> = [
   {
@@ -128,7 +131,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'install',
     title: 'AI 工具安装失败',
     keywords: '装不上 卡住 报错 下载慢 空间不足 权限',
-    issueId: 'disk',
+    issueIds: ['disk'],
     steps: [
       { text: '确认系统盘剩余空间大于 2 GB。空间不足时，可将工具安装到其他磁盘。', action: { label: '选择安装位置', target: 'agents' } },
       { text: '下载速度较慢或中断时，将下载源切换为“国内”后重试。', action: { label: '网络设置', target: 'network-settings' } },
@@ -151,7 +154,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'install',
     title: 'AI 工具打开后闪退',
     keywords: '打不开 没反应 窗口 关闭',
-    issueId: 'node',
+    issueIds: ['node'],
     steps: [
       { text: '运行检测修复，检查运行环境与配置文件。', action: { label: '检测修复', target: 'diagnosis' } },
       { text: '在 AI 智能体中打开该工具的详情，选择“重新安装”。原有配置会保留。', action: { label: 'AI 智能体', target: 'agents' } },
@@ -212,7 +215,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'chat',
     title: '提示 API Key 无效',
     keywords: '密钥 失效 401 认证 登录',
-    issueId: 'key',
+    issueIds: ['key'],
     steps: [
       { text: '运行检测修复，查看出现问题的项目；能自动处理的，可点击“修复”。', action: { label: '检测修复', target: 'diagnosis' } },
       { text: '使用官方账号的工具需要在该工具内重新登录。', action: { label: 'AI 智能体', target: 'agents' } },
@@ -265,9 +268,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'network',
     title: '无法连接网络',
     keywords: '断网 连不上 代理 证书 vpn',
-    issueId: 'proxy',
+    issueIds: ['xingmang-network', 'relay-dns', 'certificate-trust', ...proxyIssues],
     steps: [
-      { text: '运行检测修复，检查网络、代理与证书。', action: { label: '检测修复', target: 'diagnosis' } },
+      { text: '先确认电脑能打开其他网页。进入“检测修复”，点“开始检测”或“重新检测”，查看网络、代理和证书的检查结果。', action: { label: '检测修复', target: 'diagnosis' } },
       { text: '在“网络设置”里把“线路”设为“自动”，或换一条线路再试。若提示重启后完全生效，先保存工作再重启星芒。', action: { label: '网络设置', target: 'network-settings' } },
     ],
   },
@@ -276,7 +279,10 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     categoryId: 'network',
     title: '使用代理软件后无法连接',
     keywords: 'vpn 梯子 加速器 clash',
-    issueId: 'proxy',
-    steps: [{ text: '关闭代理软件后，系统可能仍保留代理设置，检测修复可以清除。', action: { label: '检测修复', target: 'diagnosis' } }],
+    issueIds: proxyIssues,
+    steps: [
+      { text: '如果还要用代理，先打开代理软件并确认它能连接。如果已经停用，请在系统设置中检查网络代理，手动关闭不再使用的那一项。' },
+      { text: '打开“检测修复”查看原因。Windows 上，星芒只能清除当前用户指向已停用本机代理的环境变量。确认不再需要且出现修复按钮时再操作，清除后不能撤销。', action: { label: '检测修复', target: 'diagnosis' } },
+    ],
   },
 ]
