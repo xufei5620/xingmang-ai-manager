@@ -8,13 +8,15 @@ import path from 'node:path'
 const moduleRequire = createRequire(__filename)
 import type { ForkOptions } from 'electron'
 import { resolveCodexhostModelContext } from './codexhost-model-context'
-import { windowsSystemExecutable } from './command-runner'
 import { redactDiagnosticText } from './diagnostics-redaction'
 import { prepareHarnessDirectories } from './harness-directories'
+import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
+import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import type { RuntimeLogLevel } from './runtime-log'
 import { assertNoReparseComponents, ensureSafeDataDirectory } from './safe-local-data'
 import { resolveCliCommand } from './tool-installation'
-import { resolveWindowsCliExecutionModeDetailed, windowsPowerShellExecutable } from './windows-elevation'
+import { resolveWindowsCliExecutionModeDetailed } from './windows-elevation'
+import { resolveWindowsSystemRoot } from './windows-system-root'
 
 export type CodexhostEngine = 'claude' | 'deepseek'
 export type CodexhostProfile = 'default' | 'read-only'
@@ -223,6 +225,7 @@ export interface CodexhostTrackedChildProcess {
   readonly detached: boolean
   readonly command: string
   readonly startedAtMs: number
+  readonly recordedAtMs?: number
   readonly sessionId?: string
 }
 
@@ -500,8 +503,12 @@ export interface CodexhostHostOptions {
 
 const DEFAULT_READY_TIMEOUT_MS = 15_000
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 750
-// Leave time after the graceful wait for the worker handle and its children to close.
-const WINDOWS_WORKER_TREE_BUDGET_MS = 500
+// The graceful wait, tree command, surviving child checks and exit probes
+// share one deadline. Reserve the tail for the worker handle and the probes.
+const WINDOWS_WORKER_TREE_BUDGET_MS = 150
+const WINDOWS_FORCE_CLEANUP_MS = 600
+const WINDOWS_CLEANUP_TIMEOUT_MS = DEFAULT_SHUTDOWN_TIMEOUT_MS + WINDOWS_FORCE_CLEANUP_MS
+const WINDOWS_CLEANUP_INCOMPLETE = '仍有托管进程未确认退出，将在下次清理时重试'
 const DEFAULT_CONTROL_TIMEOUT_MS = 10_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LIMIT_BYTES = 8 * 1024
@@ -1310,6 +1317,44 @@ function defaultForkWorker(
   return electron.utilityProcess.fork(modulePath, args, options)
 }
 
+function windowsTimeLeft(deadline: number): number {
+  return Math.max(0, Math.floor(deadline - performance.now()))
+}
+
+// A late dependency result must never resume a timed-out cleanup. System
+// commands use execFile's own timeout and wait for the command to exit.
+async function withWindowsDeadline<T>(deadline: number, run: () => T | Promise<T>): Promise<T> {
+  const remaining = windowsTimeLeft(deadline)
+  const timeout = new CodexhostHostError('workerTimeout', '等待托管进程清理超时')
+  if (!remaining) throw timeout
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeout), remaining) }),
+      run(),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function windowsCleanupPaths() {
+  // Only System32 is needed here. Resolving all known folders would launch
+  // synchronous registry queries on the shutdown path.
+  const root = resolveWindowsSystemRoot()
+  const system32 = path.win32.join(root, 'System32')
+  return {
+    taskkill: path.win32.join(system32, 'taskkill.exe'),
+    powershell: path.win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    env: {
+      SystemRoot: root,
+      WINDIR: root,
+      PATH: system32,
+      PSModulePath: path.win32.join(system32, 'WindowsPowerShell', 'v1.0', 'Modules'),
+    },
+  }
+}
+
 function windowsProcessHasExited(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -1323,35 +1368,21 @@ function windowsProcessHasExited(pid: number): boolean {
 async function defaultKillProcessTree(
   pid: number,
   platform: NodeJS.Platform,
-  baseEnv: NodeJS.ProcessEnv,
   worker?: CodexhostWorkerProcess,
+  deadline = performance.now() + WINDOWS_WORKER_TREE_BUDGET_MS,
 ): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return
 
   if (platform === 'win32') {
-    const started = performance.now()
-    let taskkillPath: string
-    try {
-      taskkillPath = windowsSystemExecutable('taskkill.exe', baseEnv, platform)
-    } catch {
-      taskkillPath = windowsSystemExecutable('taskkill.exe', process.env, platform)
-    }
-    if (worker && (worker.pid !== pid || windowsProcessHasExited(pid))) return
-    // Include cold system path resolution in the worker budget. Wait for taskkill
-    // to stop before the handle fallback so it cannot act on a recycled PID later.
-    const timeout = worker
-      ? Math.max(1, Math.floor(WINDOWS_WORKER_TREE_BUDGET_MS - (performance.now() - started)))
-      : 1_500
-    const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
+    const { taskkill, env } = windowsCleanupPaths()
+    if (pid === process.pid || (worker && worker.pid !== pid) || windowsProcessHasExited(pid)) return
+    const timeout = windowsTimeLeft(deadline)
+    if (!timeout) return
     await new Promise<void>((resolve) => {
       execFile(
-        taskkillPath,
+        taskkill,
         ['/PID', String(pid), '/T', '/F'],
-        {
-          env: cleanEnv,
-          windowsHide: true,
-          timeout,
-        },
+        { env, windowsHide: true, timeout },
         () => resolve(),
       )
     })
@@ -1382,10 +1413,39 @@ function matchesCommandToken(normalizedActual: string, token: string): boolean {
   return pattern.test(normalizedActual)
 }
 
+type WindowsChildStatus = 'unknown' | 'gone' | 'mismatch' | 'match'
+
+function windowsChildStatus(
+  child: CodexhostTrackedChildProcess,
+  identity: CodexhostProcessIdentity | null | undefined,
+): WindowsChildStatus {
+  if (!identity || identity.pid !== child.pid || !Number.isSafeInteger(child.pid) || child.pid <= 0) return 'unknown'
+  if (identity.exists === false) return 'gone'
+  // Windows supplies the image path, not arbitrary command-line tokens.
+  // Neither the image nor an approximate creation time alone establishes ownership.
+  const started = Number(identity.startTimeId)
+  const expected = child.command.trim().replace(/\\/gu, '/').toLowerCase()
+  const actual = identity.commandLine?.trim().replace(/\\/gu, '/').toLowerCase()
+  if (
+    identity.exists !== true || !expected || !actual || child.pid === process.pid
+    || !Number.isSafeInteger(child.startedAtMs) || child.startedAtMs <= 0
+    || !/^\d+$/u.test(identity.startTimeId ?? '') || !Number.isSafeInteger(started) || started <= 0
+  ) return 'unknown'
+  // The reported spawn time is approximate, but an image created after
+  // the host already received the spawn event cannot be the same process.
+  if (child.recordedAtMs !== undefined && started > child.recordedAtMs) return 'mismatch'
+  if (Math.abs(started - child.startedAtMs) > PROCESS_IDENTITY_TIME_TOLERANCE_MS) return 'mismatch'
+  if (actual === expected) return 'match'
+  // Custom inspectors can report a bare launcher followed by its arguments.
+  return !expected.includes('/') && actual.startsWith(expected + ' ') ? 'match' : 'mismatch'
+}
+
 export function matchesTrackedChildIdentity(
   child: CodexhostTrackedChildProcess,
   identity: CodexhostProcessIdentity | null | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
+  if (platform === 'win32') return windowsChildStatus(child, identity) === 'match'
   if (!identity || !identity.exists) return false
 
   let verifiedFieldCount = 0
@@ -1521,100 +1581,123 @@ async function inspectDarwinProcessIdentity(pid: number): Promise<CodexhostProce
   })
 }
 
+function parseWindowsIdentities(output: string, pids: readonly number[]): Map<number, CodexhostProcessIdentity | null> {
+  const results = new Map<number, CodexhostProcessIdentity | null>()
+  const parsed: unknown = JSON.parse(output)
+  if (!Array.isArray(parsed)) return results
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue
+    const { pid, exists, startTimeId, commandLine } = item as Record<string, unknown>
+    if (typeof pid !== 'number' || !pids.includes(pid) || typeof exists !== 'boolean') continue
+    if (results.has(pid)) {
+      results.set(pid, null)
+      continue
+    }
+    results.set(pid, {
+      pid,
+      exists,
+      ...(typeof startTimeId === 'string' ? { startTimeId } : {}),
+      ...(typeof commandLine === 'string' ? { commandLine } : {}),
+    })
+  }
+  return results
+}
+
 async function inspectWindowsProcessIdentitiesBatch(
   pids: readonly number[],
-  platform: NodeJS.Platform,
-  baseEnv: NodeJS.ProcessEnv,
+  deadline: number,
+  shouldStop?: (identity: CodexhostProcessIdentity) => boolean,
 ): Promise<Map<number, CodexhostProcessIdentity | null>> {
-  const results = new Map<number, CodexhostProcessIdentity | null>()
-  const validPids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0)
-  if (validPids.length === 0) return results
+  const validPids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff)
+  if (!validPids.length || !windowsTimeLeft(deadline)) return new Map()
 
-  let psPath: string
-  try {
-    psPath = windowsPowerShellExecutable(baseEnv)
-  } catch {
-    return results
-  }
-  const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
-  const idList = validPids.join(',')
+  // Keep the OS handles open while the host checks the snapshot and tries
+  // taskkill /T. Only the verified subset may receive the handle fallback.
+  // No command line or path from a worker is ever evaluated by PowerShell.
   const script = [
-    "$epoch = [datetime]'1970-01-01'",
-    `$out = foreach ($id in @(${idList})) {`,
+    powerShellUtf8OutputStatement,
+    buildPowerShellModuleImportStatement(['Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management']),
+    "$ErrorActionPreference = 'Stop'",
+    '$handles = @{}',
+    `$out = foreach ($id in @(${validPids.join(',')})) {`,
     '  try {',
-    '    $p = [System.Diagnostics.Process]::GetProcessById($id)',
-    '    $exe = $null',
-    '    try { $exe = $p.MainModule.FileName } catch { $exe = $p.ProcessName }',
-    '    $ms = [long]($p.StartTime.ToUniversalTime() - $epoch).TotalMilliseconds',
-    '    [pscustomobject]@{ pid = $id; exists = $true; startTimeId = [string]$ms; commandLine = [string]$exe }',
+    '    $p = Get-Process -Id $id -ErrorAction Stop',
+    '    $null = $p.Handle',
+    '    $handles[$id] = $p',
+    '    $ticks = $p.StartTime.ToUniversalTime().Ticks - 621355968000000000L',
+    '    $ms = [long](($ticks - $ticks % 10000) / 10000)',
+    '    @{ pid = $id; exists = !$p.HasExited; startTimeId = [string]$ms; commandLine = $p.MainModule.FileName }',
     '  } catch {',
-    '    [pscustomobject]@{ pid = $id; exists = $false }',
+    "    if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { @{ pid = $id; exists = $false } }",
     '  }',
     '}',
-    'ConvertTo-Json -InputObject @($out) -Compress',
-  ].join('; ')
+    ...buildPowerShellJsonOutputStatements('ConvertTo-Json -InputObject @($out) -Compress'),
+    ...(shouldStop ? [
+      'foreach ($line in $input) {',
+      '  foreach ($id in ($line -split ",")) {',
+      '    if (!$id) { continue }',
+      '    $p = $handles[[int]$id]',
+      '    try { if ($p -and !$p.HasExited) { Stop-Process -InputObject $p -Force -ErrorAction Stop } } catch {}',
+      '  }',
+      '}',
+    ] : []),
+  ].join('\n')
 
-  await new Promise<void>((resolve) => {
-    execFile(
-      psPath,
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        env: cleanEnv,
-        windowsHide: true,
-        timeout: 1_500,
-      },
-      (error, stdout) => {
-        if (error && !String(stdout ?? '').trim()) {
-          resolve()
-          return
+  try {
+    const { powershell, env } = windowsCleanupPaths()
+    const timeout = windowsTimeLeft(deadline)
+    if (!timeout) return new Map()
+    const output = await new Promise<string>((resolve) => {
+      const probe = execFile(
+        powershell,
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+        { env, windowsHide: true, timeout, maxBuffer: 256 * 1024 },
+        (error, stdout, stderr) => resolve(error || stderr.trim() ? '' : stdout),
+      )
+      if (!shouldStop) return
+      probe.stdin?.on('error', () => undefined)
+      let line = ''
+      const reply = async () => {
+        const snapshot = parseWindowsIdentities(line, validPids)
+        const approved: CodexhostProcessIdentity[] = []
+        for (const identity of snapshot.values()) {
+          if (identity && shouldStop(identity)) approved.push(identity)
         }
-        try {
-          const parsed = JSON.parse(String(stdout ?? '').trim()) as unknown
-          const list = Array.isArray(parsed) ? parsed : [parsed]
-          for (const item of list) {
-            if (!item || typeof item !== 'object') continue
-            const rec = item as Record<string, unknown>
-            const pid = typeof rec.pid === 'number' && Number.isSafeInteger(rec.pid) ? rec.pid : null
-            if (pid === null) continue
-            const exists = rec.exists === true
-            if (!exists) {
-              results.set(pid, { pid, exists: false })
-              continue
-            }
-            const startTimeId = typeof rec.startTimeId === 'string' && rec.startTimeId.trim()
-              ? rec.startTimeId.trim()
-              : undefined
-            const commandLine = typeof rec.commandLine === 'string' && rec.commandLine.trim()
-              ? rec.commandLine.trim()
-              : undefined
-            results.set(pid, {
-              pid,
-              exists: true,
-              ...(startTimeId ? { startTimeId } : {}),
-              ...(commandLine ? { commandLine } : {}),
-            })
-          }
-        } catch {
-          // 解析失败时默认返回空映射，宁可不杀也不误杀无关进程。
+        // Preserve time to signal the already open handles and observe exit.
+        const treeDeadline = Math.min(deadline - 100, performance.now() + WINDOWS_WORKER_TREE_BUDGET_MS)
+        if (!probe.killed && windowsTimeLeft(treeDeadline)) {
+          await Promise.allSettled(approved.map(({ pid }) => defaultKillProcessTree(pid, 'win32', undefined, treeDeadline)))
         }
-        resolve()
-      },
-    )
-  })
-  return results
+        if (!probe.killed && windowsTimeLeft(deadline)) {
+          probe.stdin?.end(approved.filter(shouldStop).map(({ pid }) => pid).join(',') + '\n')
+        }
+      }
+      const onData = (chunk: string) => {
+        line += chunk
+        if (!line.includes('\n')) return
+        probe.stdout?.off('data', onData)
+        void reply().catch(() => probe.stdin?.end())
+      }
+      probe.stdout?.setEncoding('utf8').on('data', onData)
+    })
+    return output.trim() ? parseWindowsIdentities(output, validPids) : new Map()
+  } catch {
+    // A failed launch or lookup says nothing about whether the process exited.
+    return new Map()
+  }
 }
 
 async function defaultInspectProcessIdentitiesBatch(
   pids: readonly number[],
   platform: NodeJS.Platform,
-  baseEnv: NodeJS.ProcessEnv,
+  deadline: number,
 ): Promise<Map<number, CodexhostProcessIdentity | null>> {
   const results = new Map<number, CodexhostProcessIdentity | null>()
   const validPids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))]
   if (validPids.length === 0) return results
 
   if (platform === 'win32') {
-    return await inspectWindowsProcessIdentitiesBatch(validPids, platform, baseEnv)
+    return await inspectWindowsProcessIdentitiesBatch(validPids, deadline)
   }
   if (platform === 'linux') {
     for (const pid of validPids) {
@@ -1636,21 +1719,17 @@ async function defaultInspectProcessIdentitiesBatch(
 async function defaultKillTrackedChild(
   child: CodexhostTrackedChildProcess,
   platform: NodeJS.Platform,
-  baseEnv: NodeJS.ProcessEnv,
+  identity: CodexhostProcessIdentity,
+  deadline: number,
 ): Promise<void> {
   if (!Number.isSafeInteger(child.pid) || child.pid <= 0) return
 
   if (platform === 'win32') {
-    await defaultKillProcessTree(child.pid, platform, baseEnv)
-    if (windowsProcessHasExited(child.pid)) return
-    // taskkill may have taken long enough for the PID to change owners.
-    const identities = await inspectWindowsProcessIdentitiesBatch([child.pid], platform, baseEnv)
-    if (!matchesTrackedChildIdentity(child, identities.get(child.pid))) return
-    try {
-      process.kill(child.pid, 'SIGKILL')
-    } catch {
-      // 进程已退出时忽略 ESRCH。
-    }
+    await inspectWindowsProcessIdentitiesBatch([child.pid], deadline, (current) =>
+      windowsChildStatus(child, current) === 'match'
+      && current.startTimeId === identity.startTimeId
+      && current.commandLine === identity.commandLine,
+    )
     return
   }
 
@@ -1730,6 +1809,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   const sensitiveSecrets = new Set<string>()
   const trackedChildren = new Map<number, { readonly workerEpoch: number; readonly info: CodexhostTrackedChildProcess }>()
   const pendingCrashCleanups = new Set<Promise<void>>()
+  const pendingWindowsWorkers = new Set<CodexhostWorkerProcess>()
 
   let status: CodexhostHostStatus = 'idle'
   let lastError: string | null = null
@@ -1767,11 +1847,11 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     if (!phase) return true
     const startedAtMs = typeof msg.startedAtMs === 'number' && Number.isFinite(msg.startedAtMs)
       ? msg.startedAtMs
-      : Date.now()
+      : platform === 'win32' ? 0 : Date.now()
     if (phase === 'spawned') {
       const engine: CodexhostEngine = msg.engine === 'deepseek' ? 'deepseek' : 'claude'
       const detached = msg.detached === true
-      const command = typeof msg.command === 'string' ? msg.command : engine
+      const command = typeof msg.command === 'string' ? msg.command : platform === 'win32' ? '' : engine
       const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : undefined
       trackedChildren.set(pid, {
         workerEpoch: epoch,
@@ -1781,6 +1861,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           detached,
           command,
           startedAtMs,
+          ...(platform === 'win32' ? { recordedAtMs: Date.now() } : {}),
           ...(sessionId ? { sessionId } : {}),
         },
       })
@@ -1788,75 +1869,158 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
 
     const existing = trackedChildren.get(pid)
-    if (existing && existing.info.startedAtMs <= startedAtMs) {
+    if (existing && existing.workerEpoch === epoch && existing.info.startedAtMs <= startedAtMs) {
       trackedChildren.delete(pid)
     }
     return true
   }
 
-  async function cleanupTrackedChildren(filterEpoch?: number, afterWorkerKill = false): Promise<void> {
-    let entries: CodexhostTrackedChildProcess[] = []
-    for (const [pid, tracked] of [...trackedChildren.entries()]) {
-      if (filterEpoch !== undefined && tracked.workerEpoch !== filterEpoch) continue
-      trackedChildren.delete(pid)
-      entries.push(tracked.info)
-    }
-    if (platform === 'win32' && entries.length > 0) {
-      // Termination is asynchronous. Give the worker's children a short chance
-      // to disappear, then verify every remaining PID exactly as before.
-      const deadline = performance.now() + 100
-      for (;;) {
-        entries = entries.filter((entry) => !windowsProcessHasExited(entry.pid))
-        if (!afterWorkerKill || entries.length === 0 || performance.now() >= deadline) break
-        await new Promise((resolve) => setTimeout(resolve, 20))
+  async function inspectIdentitiesOnce(
+    pids: readonly number[],
+    deadline = performance.now() + 1_500,
+  ): Promise<Map<number, CodexhostProcessIdentity | null>> {
+    const inspect = options.inspectProcessIdentity
+    const identities = inspect
+      ? new Map(await Promise.all(pids.map(async (pid): Promise<[number, CodexhostProcessIdentity | null]> => {
+          try {
+            const identity = platform === 'win32'
+              ? await withWindowsDeadline(deadline, () => inspect(pid))
+              : await inspect(pid)
+            return [pid, identity]
+          } catch {
+            return [pid, null]
+          }
+        })))
+      : await defaultInspectProcessIdentitiesBatch(pids, platform, deadline)
+    if (platform === 'win32') {
+      for (const pid of pids) {
+        const entry = trackedChildren.get(pid)?.info
+        const identity = identities.get(pid)
+        if (!entry || windowsChildStatus(entry, identity) === 'unknown') {
+          identities.set(pid, null)
+        }
       }
     }
-    if (entries.length === 0) return
+    return identities
+  }
 
-    const identities = options.inspectProcessIdentity
-      ? new Map<number, CodexhostProcessIdentity | null>(
-          await Promise.all(
-            entries.map(async (entry): Promise<[number, CodexhostProcessIdentity | null]> => {
-              try {
-                return [entry.pid, await options.inspectProcessIdentity!(entry.pid)]
-              } catch {
-                return [entry.pid, null]
-              }
-            }),
-          ),
-        )
-      : await defaultInspectProcessIdentitiesBatch(
-          entries.map((entry) => entry.pid),
-          platform,
-          baseEnv,
-        )
+  function forgetChild(entry: CodexhostTrackedChildProcess): void {
+    if (trackedChildren.get(entry.pid)?.info === entry) trackedChildren.delete(entry.pid)
+  }
 
-    await Promise.allSettled(
-      entries.map(async (entry) => {
-        const identity = identities.get(entry.pid) ?? null
-        if (!matchesTrackedChildIdentity(entry, identity)) {
-          if (identity?.exists) {
-            options.log?.('warn', 'codexhost.child.cleanup.skipped-mismatch', '进程身份校验未通过（疑似 PID 复用），已跳过强杀', {
-              pid: entry.pid,
-              engine: entry.engine,
-            })
-          }
-          return
-        }
-        try {
-          if (options.killTrackedChild) {
-            await options.killTrackedChild(entry)
-          } else {
-            await defaultKillTrackedChild(entry, platform, baseEnv)
-          }
-        } catch (error) {
-          options.log?.('warn', 'codexhost.child.cleanup.failed', sanitize(error), {
+  async function finishWindowsWorker(child: CodexhostWorkerProcess, deadline: number): Promise<void> {
+    // Retrying the handle is safe even after a long delay. Never replay a
+    // tree command with a PID retained from an earlier shutdown.
+    try {
+      child.kill()
+    } catch {
+      // The handle may already be closed. Confirm exit below.
+    }
+    const until = Math.min(deadline, performance.now() + 100)
+    while (child.pid && !windowsProcessHasExited(child.pid)) {
+      const remaining = windowsTimeLeft(until)
+      if (!remaining) {
+        pendingWindowsWorkers.add(child)
+        lastError = WINDOWS_CLEANUP_INCOMPLETE
+        options.log?.('warn', 'codexhost.worker.cleanup.incomplete', lastError, { pid: child.pid })
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(20, remaining)))
+    }
+    pendingWindowsWorkers.delete(child)
+  }
+
+  async function waitForWindowsExits(
+    entries: CodexhostTrackedChildProcess[],
+    deadline: number,
+  ): Promise<CodexhostTrackedChildProcess[]> {
+    for (;;) {
+      entries = entries.filter((entry) => {
+        if (trackedChildren.get(entry.pid)?.info !== entry) return false
+        if (!windowsProcessHasExited(entry.pid)) return true
+        forgetChild(entry)
+        return false
+      })
+      const remaining = windowsTimeLeft(deadline)
+      if (!entries.length || !remaining) return entries
+      await new Promise((resolve) => setTimeout(resolve, Math.min(20, remaining)))
+    }
+  }
+
+  async function cleanupTrackedChildren(
+    filterEpoch?: number,
+    deadline = performance.now() + WINDOWS_CLEANUP_TIMEOUT_MS,
+    afterWorkerKill = false,
+  ): Promise<void> {
+    const windows = platform === 'win32'
+    let entries: CodexhostTrackedChildProcess[] = []
+    for (const [pid, tracked] of trackedChildren) {
+      if (filterEpoch !== undefined && tracked.workerEpoch !== filterEpoch) {
+        // A fresh worker can start between a failed cleanup and the next
+        // shutdown. Retry old Windows records, but never touch a newer epoch.
+        if (!windows || tracked.workerEpoch > filterEpoch || pendingCrashCleanups.size) continue
+      }
+      if (!windows) trackedChildren.delete(pid)
+      entries.push(tracked.info)
+    }
+    if (windows) {
+      // A worker can exit a little before its children. Avoid launching a
+      // process inspector at all if all the handles are already gone.
+      entries = await waitForWindowsExits(entries, Math.min(deadline, performance.now() + (afterWorkerKill ? 40 : 0)))
+    }
+    if (!entries.length) return
+
+    const pids = entries.map((entry) => entry.pid)
+    const useWindowsHandles = windows && !options.inspectProcessIdentity && !options.killTrackedChild
+    const identities = useWindowsHandles
+      ? await inspectWindowsProcessIdentitiesBatch(pids, deadline, (identity) => {
+          const child = trackedChildren.get(identity.pid)?.info
+          return !!child && entries.includes(child) && windowsChildStatus(child, identity) === 'match'
+        })
+      : await inspectIdentitiesOnce(pids, deadline)
+    await Promise.allSettled(entries.map(async (entry) => {
+      if (windows && trackedChildren.get(entry.pid)?.info !== entry) return
+      const identity = identities.get(entry.pid)
+      if (!identity || (windows && windowsChildStatus(entry, identity) === 'unknown')) return
+      if (!matchesTrackedChildIdentity(entry, identity, platform)) {
+        if (identity.exists) {
+          options.log?.('warn', 'codexhost.child.cleanup.skipped-mismatch', '进程身份校验未通过（疑似 PID 复用），已跳过强杀', {
             pid: entry.pid,
             engine: entry.engine,
           })
         }
-      }),
-    )
+        if (windows) forgetChild(entry)
+        return
+      }
+      if (useWindowsHandles) return
+      try {
+        const kill = options.killTrackedChild
+        if (!kill) {
+          await defaultKillTrackedChild(entry, platform, identity, deadline)
+        } else if (windows) {
+          await withWindowsDeadline(deadline, () => kill(entry))
+        } else {
+          await kill(entry)
+        }
+      } catch (error) {
+        options.log?.('warn', 'codexhost.child.cleanup.failed', sanitize(error), {
+          pid: entry.pid,
+          engine: entry.engine,
+        })
+      }
+    }))
+
+    if (windows) {
+      // Successful dispatch is not confirmation of exit. Unknown entries
+      // remain owned by their epoch for the next shutdown or session retry.
+      const remaining = await waitForWindowsExits(entries, Math.min(deadline, performance.now() + 100))
+      if (remaining.length) {
+        lastError = WINDOWS_CLEANUP_INCOMPLETE
+        options.log?.('warn', 'codexhost.child.cleanup.incomplete', lastError, { count: remaining.length })
+      } else if (!trackedChildren.size && !pendingWindowsWorkers.size && lastError === WINDOWS_CLEANUP_INCOMPLETE) {
+        lastError = null
+      }
+    }
   }
 
   async function awaitPendingCrashCleanups(): Promise<void> {
@@ -1938,22 +2102,23 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     }
   }
 
-  async function forceKillWorkerTree(child: CodexhostWorkerProcess, pid: number | null, epoch: number): Promise<void> {
-    function killWorker(): void {
-      try {
-        child.kill()
-      } catch {
-        // 忽略 kill 调用本身抛出的已退出错误。
-      }
-    }
-
+  async function forceKillWorkerTree(
+    child: CodexhostWorkerProcess,
+    pid: number | null,
+    epoch: number,
+    deadline = performance.now() + WINDOWS_FORCE_CLEANUP_MS,
+  ): Promise<void> {
     async function killTree(pid: number | null | undefined): Promise<void> {
       if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return
       try {
-        if (options.killProcessTree) {
-          await options.killProcessTree(pid)
+        const treeDeadline = Math.min(deadline, performance.now() + WINDOWS_WORKER_TREE_BUDGET_MS)
+        const kill = options.killProcessTree
+        if (!kill) {
+          await defaultKillProcessTree(pid, platform, child, treeDeadline)
+        } else if (platform === 'win32') {
+          await withWindowsDeadline(treeDeadline, () => kill(pid))
         } else {
-          await defaultKillProcessTree(pid, platform, baseEnv, child)
+          await kill(pid)
         }
       } catch (error) {
         options.log?.('warn', 'codexhost.kill-tree.failed', sanitize(error), { pid })
@@ -1964,11 +2129,17 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       // taskkill /T needs a live root. Only the process handle, never a ready
       // message, can supply that root. Fall back even if taskkill failed.
       await killTree(child.pid)
-      killWorker()
-      await cleanupTrackedChildren(epoch, true)
+      await Promise.all([
+        finishWindowsWorker(child, deadline),
+        cleanupTrackedChildren(epoch, deadline, true),
+      ])
       return
     }
-    killWorker()
+    try {
+      child.kill()
+    } catch {
+      // 忽略 kill 调用本身抛出的已退出错误。
+    }
     await Promise.allSettled([killTree(pid), cleanupTrackedChildren(epoch)])
   }
 
@@ -2405,28 +2576,26 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function shutdownWorker(reason: 'quiesce' | 'suspend' | 'dispose'): Promise<void> {
+    const deadline = performance.now() + (activeWorker ? shutdownTimeoutMs + WINDOWS_FORCE_CLEANUP_MS : WINDOWS_CLEANUP_TIMEOUT_MS)
     if (shutdownPromise) {
       await shutdownPromise
-      await cleanupTrackedChildren()
       await awaitPendingCrashCleanups()
-      return
-    }
-    if (!activeWorker && !startPromise) {
-      await releaseSessionResources()
-      await cleanupTrackedChildren()
-      await awaitPendingCrashCleanups()
+      await cleanupTrackedChildren(undefined, deadline)
       return
     }
 
     const run = (async () => {
+      if (pendingWindowsWorkers.size) {
+        await Promise.all([...pendingWindowsWorkers].map((child) => finishWindowsWorker(child, deadline)))
+      }
       if (startPromise) {
         await startPromise.catch(() => undefined)
       }
       const worker = activeWorker
       if (!worker) {
         await releaseSessionResources()
-        await cleanupTrackedChildren()
         await awaitPendingCrashCleanups()
+        await cleanupTrackedChildren(undefined, deadline)
         return
       }
 
@@ -2493,9 +2662,9 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           acked,
           reason,
         })
-        await forceKillWorkerTree(child, pid, shutdownEpoch)
+        await forceKillWorkerTree(child, pid, shutdownEpoch, deadline)
       } else {
-        await cleanupTrackedChildren(shutdownEpoch)
+        await cleanupTrackedChildren(shutdownEpoch, deadline)
       }
 
       if (reason === 'quiesce') {
@@ -3137,29 +3306,26 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       }
     }
 
-    const inspectIdentitiesOnce = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
-      if (pids.length === 0) return new Map()
-      if (options.inspectProcessIdentity) {
-        return new Map<number, CodexhostProcessIdentity | null>(
-          await Promise.all(
-            pids.map(async (pid): Promise<[number, CodexhostProcessIdentity | null]> => {
-              try {
-                return [pid, await options.inspectProcessIdentity!(pid)]
-              } catch {
-                return [pid, null]
-              }
-            }),
-          ),
-        )
+    const inspectSessionPids = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
+      if (platform !== 'win32') return await inspectIdentitiesOnce(pids)
+      // An exit event can retire this precise record while the inspector
+      // is running. Never wait on (or terminate) a replacement at that PID.
+      function current(pid: number): boolean {
+        const child = trackedChildren.get(pid)?.info
+        return !!child && entries.includes(child)
       }
-      return await defaultInspectProcessIdentitiesBatch(pids, platform, baseEnv)
+      const result = await inspectIdentitiesOnce(pids.filter(current))
+      for (const pid of pids) {
+        if (!current(pid)) result.set(pid, { pid, exists: false })
+      }
+      return result
     }
 
     const inspectIdentitiesWithRetry = async (pids: readonly number[]): Promise<Map<number, CodexhostProcessIdentity | null>> => {
-      const merged = await inspectIdentitiesOnce(pids)
+      const merged = await inspectSessionPids(pids)
       const missingPids = pids.filter((pid) => (merged.get(pid) ?? null) === null)
       if (missingPids.length === 0) return merged
-      const retryMap = await inspectIdentitiesOnce(missingPids)
+      const retryMap = await inspectSessionPids(missingPids)
       for (const pid of missingPids) {
         const retried = retryMap.get(pid) ?? null
         if (retried !== null) {
@@ -3179,7 +3345,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         const identity = initialIdentities.get(entry.pid) ?? null
         if (identity === null) {
           unconfirmedPids.push(entry.pid)
-        } else if (matchesTrackedChildIdentity(entry, identity)) {
+        } else if (matchesTrackedChildIdentity(entry, identity, platform)) {
           liveTargets.push(entry)
         } else {
           confirmedGonePids.add(entry.pid)
@@ -3195,11 +3361,16 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       const killedTargets: CodexhostTrackedChildProcess[] = []
       for (const entry of liveTargets) {
+        if (platform === 'win32' && trackedChildren.get(entry.pid)?.info !== entry) continue
         try {
-          if (options.killTrackedChild) {
-            await options.killTrackedChild(entry)
+          const kill = options.killTrackedChild
+          const deadline = performance.now() + 1_500
+          if (!kill) {
+            await defaultKillTrackedChild(entry, platform, initialIdentities.get(entry.pid)!, deadline)
+          } else if (platform === 'win32') {
+            await withWindowsDeadline(deadline, () => kill(entry))
           } else {
-            await defaultKillTrackedChild(entry, platform, baseEnv)
+            await kill(entry)
           }
           killedTargets.push(entry)
         } catch (error) {
@@ -3212,7 +3383,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         let unresolvedTargets: CodexhostTrackedChildProcess[] = []
         for (const entry of killedTargets) {
           const identity = recheckIdentities.get(entry.pid) ?? null
-          if (identity === null || matchesTrackedChildIdentity(entry, identity)) {
+          if (identity === null || matchesTrackedChildIdentity(entry, identity, platform)) {
             unresolvedTargets.push(entry)
           } else {
             confirmedGonePids.add(entry.pid)
@@ -3227,7 +3398,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
           const stillRemaining: CodexhostTrackedChildProcess[] = []
           for (const entry of unresolvedTargets) {
             const identity = recheckIdentities.get(entry.pid) ?? null
-            if (identity === null || matchesTrackedChildIdentity(entry, identity)) {
+            if (identity === null || matchesTrackedChildIdentity(entry, identity, platform)) {
               stillRemaining.push(entry)
             } else {
               confirmedGonePids.add(entry.pid)
@@ -3245,8 +3416,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       }
     }
 
-    for (const pid of confirmedGonePids) {
-      trackedChildren.delete(pid)
+    for (const entry of entries) {
+      if (confirmedGonePids.has(entry.pid)) forgetChild(entry)
     }
 
     if (firstFailure) {
@@ -3294,7 +3465,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     suspendedForQuit = false
     const run = shutdownWorker('dispose')
       .then(() => {
-        disposedCleanly = true
+        disposedCleanly = platform !== 'win32' || (!trackedChildren.size && !pendingWindowsWorkers.size)
+        if (disposedCleanly && lastError === WINDOWS_CLEANUP_INCOMPLETE) lastError = null
         status = 'disposed'
       })
       .catch((error) => {
