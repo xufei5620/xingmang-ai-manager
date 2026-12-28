@@ -45,13 +45,53 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(legalDocuments?: typeof previewLegalDocuments): string {
-  return renderToStaticMarkup(<DataPage legalDocuments={legalDocuments} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
+function drawData(change: Partial<Parameters<typeof DataPage>[0]> = {}): string {
+  return renderToStaticMarkup(<DataPage storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} {...change} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
+  it('explains which two existing switches control automatic problem reports', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
+    expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
+    expect(html).toContain('出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。')
+    expect(html.match(/role="switch"/g)).toHaveLength(2)
+    expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
+    expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')
+  })
+
+  it('does not treat an unavailable usage preference as a working on switch', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true, usageUnavailable: true })
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).not.toContain('aria-label="匿名使用统计"')
+    expect(html).toContain('aria-label="自动发送错误报告"')
+  })
+
+  it('never shows a fallback value as a readable error reporting preference', () => {
+    for (const usageUnavailable of [false, true]) {
+      const html = drawData({ reportsUnavailable: true, usageUnavailable, sendErrorReports: false, shareUsageStatistics: true })
+      expect(html).not.toContain('aria-label="自动发送错误报告"')
+      expect(html.includes('aria-label="匿名使用统计"')).toBe(!usageUnavailable)
+      expect(html).toContain('暂时读不到')
+      expect(html).toContain('设置恢复前不会自动发送问题报告。')
+      expect(html).not.toContain('问题自动上报已关闭')
+    }
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('waits for confirmation before saying reporting is off while saving %s', (key) => {
+    const html = drawData({ savingPrivacy: [key] })
+    expect(html).toContain('正在保存隐私设置')
+    expect(html).not.toContain('问题自动上报已关闭')
+  })
+
+  it('shows the progress of a readable switch even if the other one is unavailable', () => {
+    const html = drawData({ usageUnavailable: true, savingPrivacy: ['sendErrorReports'] })
+    expect(html).toContain('正在保存')
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).toContain('设置恢复前不会自动发送问题报告。')
+  })
+
   it('keeps logs and available legal documents on the privacy page without a license row', () => {
-    const html = drawData(previewLegalDocuments)
+    const html = drawData({ legalDocuments: previewLegalDocuments })
     expect(html).toContain('查看运行日志')
     expect(html).toContain('查看用户协议和隐私政策')
     expect(html).not.toContain('开源许可')

@@ -1,0 +1,26 @@
+.xm-problem-code {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+  vertical-align: middle;
+}
+/* 错误行里的普通按钮按文字链接排版，编号保留自己的字号和间距。 */
+.xm-problem-code > button[type='button'] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--blue);
+  font: 500 12px/1.6 var(--font-mono);
+  white-space: nowrap;
+}
+.xm-problem-code > button[type='button']:hover { background: var(--hover); text-decoration: none; }
+.xm-problem-code > button > span { user-select: all; }
+.xm-problem-code > [role='status'] { white-space: normal; }
+.account-switcher-failure:has(> .xm-problem-code) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }

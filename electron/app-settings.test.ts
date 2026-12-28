@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AppSettingsStore,
   defaultAppSettings,
   mergeAppSettings,
   normalizeAppSettings,
@@ -922,6 +924,52 @@ describe('UI and window preferences', () => {
     expect(readAppSettings(filePath)).not.toHaveProperty('usageStatsNoticeShown')
   })
 
+  it('keeps the problem reporting notice separate from earlier notices and privacy choices', async () => {
+    const filePath = temporarySettingsPath()
+    const previous = settings({ crashReporting: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true })
+    await writeAppSettings(filePath, previous)
+    expect(readAppSettings(filePath)).not.toHaveProperty('problemReportingNoticeShown')
+    await updateAppSettings(filePath, { version: 2, problemReportingNoticeShown: true })
+    expect(readAppSettings(filePath)).toEqual({ ...previous, problemReportingNoticeShown: true })
+    await updateAppSettings(filePath, { version: 2, problemReportingNoticeShown: false })
+    await normalizeAppSettings(filePath)
+    expect(readAppSettings(filePath)).toEqual({ ...previous, problemReportingNoticeShown: true })
+    for (const value of [false, 1, 'true', null, {}]) {
+      fs.writeFileSync(filePath, JSON.stringify({ ...previous, problemReportingNoticeShown: value }), 'utf8')
+      expect(readAppSettings(filePath)).toEqual(previous)
+    }
+  })
+
+  it('does not mark the problem reporting notice shown when the write fails', async () => {
+    const filePath = temporarySettingsPath()
+    await writeAppSettings(filePath, settings())
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    await expect(updateAppSettings(filePath, update, { beforeReplace: () => { throw new Error('disk') } })).rejects.toThrow('disk')
+    expect(readAppSettings(filePath)).toEqual(settings())
+    await updateAppSettings(filePath, update)
+    expect(readAppSettings(filePath)).toEqual(settings({ problemReportingNoticeShown: true }))
+  })
+
+  it('never replaces damaged preferences with defaults just to remember the problem notice', async () => {
+    const filePath = temporarySettingsPath()
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    fs.writeFileSync(filePath, '{"version":2,"crashReporting":f', 'utf8')
+    fs.writeFileSync(`${filePath}.bak`, '{', 'utf8')
+    await expect(updateAppSettings(filePath, update)).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{"version":2,"crashReporting":f')
+    expect(fs.readFileSync(`${filePath}.bak`, 'utf8')).toBe('{')
+  })
+
+  it('remembers the notice on a new installation and preserves legacy choices when concurrent updates are queued', async () => {
+    const filePath = temporarySettingsPath()
+    const update = { version: 2, problemReportingNoticeShown: true } as const
+    await updateAppSettings(filePath, update)
+    expect(readAppSettings(filePath).problemReportingNoticeShown).toBe(true)
+    fs.writeFileSync(filePath, JSON.stringify(settings({ uiScale: '110' })), 'utf8')
+    await Promise.all([updateAppSettings(filePath, { version: 2, crashReporting: false }), updateAppSettings(filePath, update)])
+    expect(readAppSettings(filePath)).toMatchObject({ uiScale: '110', crashReporting: false, problemReportingNoticeShown: true })
+  })
+
   it('migrates old v2 records to the first-run light and mist appearance', async () => {
     const filePath = temporarySettingsPath()
     await writeAppSettings(filePath, settings())
@@ -981,7 +1029,240 @@ describe('UI and window preferences', () => {
   })
 })
 
+describe('damaged settings recovery', () => {
+  function keptFiles(filePath: string): Buffer[] {
+    const directory = path.dirname(filePath)
+    return fs.readdirSync(directory)
+      .filter((name) => name.startsWith('settings.json.corrupt-') && name.endsWith('.bak'))
+      .map((name) => fs.readFileSync(path.join(directory, name)))
+  }
+
+  for (const hasBackup of [true, false]) {
+    it.each([
+      ['empty', Buffer.alloc(0)],
+      ['zero-filled', Buffer.alloc(96)],
+      ['truncated', Buffer.from('{"version":2,"workspace":"unfinished')],
+    ] as const)(`repairs the %s primary ${hasBackup ? 'with' : 'without'} a backup across restarts`, async (_name, broken) => {
+      const filePath = temporarySettingsPath()
+      const home = path.dirname(filePath)
+      const backup = JSON.stringify(settings({ largeText: true, uiScale: '125', problemReportingNoticeShown: true }))
+      fs.writeFileSync(filePath, broken)
+      if (hasBackup) fs.writeFileSync(filePath + '.bak', backup)
+      for (let start = 0; start < 3; start += 1) {
+        const store = new AppSettingsStore(filePath, home)
+        expect(store.read().crashReporting).toBe(false)
+        const result = await store.normalize()
+        expect(result.written).toBe(start === 0)
+        expect(result.settings.settingsUnavailable).toBeUndefined()
+        expect(result.settings.crashReporting).toBe(false)
+        expect(result.settings.problemReportingNoticeShown).toBeUndefined()
+        if (hasBackup) expect(result.settings).toMatchObject({ largeText: true, uiScale: '125' })
+        else expect(result.settings.workspace).toBe(home)
+        if (hasBackup && start === 0) expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+        await store.update({ version: 2, reducedMotion: true })
+        await store.setOfficialProvider('codex', true)
+        expect(store.read()).toMatchObject({ reducedMotion: true, officialProviders: ['codex'], crashReporting: false })
+        expect(store.read().problemReportingNoticeShown).toBeUndefined()
+        expect(keptFiles(filePath)).toEqual([broken])
+      }
+    })
+  }
+
+  it.each(['update', 'write', 'switch'] as const)('can recover on the first %s without a startup pass', async action => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const broken = Buffer.from([0xff, 0xef, 0, 0x7b])
+    fs.writeFileSync(filePath, broken)
+    fs.writeFileSync(filePath + '.bak', JSON.stringify(settings({ uiScale: '110', problemReportingNoticeShown: true })))
+    if (action === 'write') await store.write(settings({ largeText: true, problemReportingNoticeShown: true }))
+    else if (action === 'switch') await store.setOfficialProvider('claude', true)
+    else await store.update({ version: 2, largeText: true })
+    const saved = store.read()
+    expect(saved).toMatchObject({ uiScale: '110', crashReporting: false })
+    expect(saved.problemReportingNoticeShown).toBeUndefined()
+    expect(saved.settingsUnavailable).toBeUndefined()
+    if (action === 'switch') expect(saved.officialProviders).toEqual(['claude'])
+    else expect(saved.largeText).toBe(true)
+    expect(keptFiles(filePath)).toEqual([broken])
+  })
+
+  it('keeps both damaged files before a later save can rotate the backup', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    fs.writeFileSync(filePath, '{')
+    fs.writeFileSync(filePath + '.bak', '[bad')
+    await store.normalize()
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toMatchObject({ reducedMotion: true, crashReporting: false })
+    expect(keptFiles(filePath).map(bytes => bytes.toString()).sort()).toEqual(['[bad', '{'])
+  })
+
+  it('keeps the exact truncated preferences and does not inherit consent on concurrent saves', async () => {
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (tail) => {
+      const filePath = temporarySettingsPath()
+      const store = new AppSettingsStore(filePath)
+      const broken = '{"version":2,"workspace":' + JSON.stringify(tail)
+      fs.writeFileSync(filePath, broken)
+      await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(broken)
+      await Promise.all([store.update({ version: 2, largeText: true, crashReporting: true }), store.setOfficialProvider('codex', true)])
+      expect(keptFiles(filePath)).toEqual([Buffer.from(broken)])
+      expect(store.read()).toMatchObject({ largeText: true, officialProviders: ['codex'], crashReporting: false })
+      expect(store.read().problemReportingNoticeShown).toBeUndefined()
+    }), { numRuns: 12 })
+  })
+
+  it('does not replace a damaged primary if preserving it fails, and retries from the latest backup', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    fs.writeFileSync(filePath, '{')
+    const backup = JSON.stringify(settings({ largeText: true }))
+    fs.writeFileSync(filePath + '.bak', backup)
+    const open = fs.promises.open.bind(fs.promises)
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]).includes('settings.json.corrupt-')) throw new Error('disk full')
+      return open(...args)
+    })
+    await expect(store.normalize()).rejects.toThrow('disk full')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    spy.mockRestore()
+    fs.writeFileSync(filePath + '.bak', JSON.stringify({ version: 1, workspace: 'D:\\Restored', scanOnStartup: true }))
+    await Promise.all([store.update({ version: 2, uiScale: '110' }), store.setOfficialProvider('claude', true)])
+    expect(store.read()).toMatchObject({
+      version: 2, workspace: 'D:\\Restored', runDiagnosticsOnStartup: true, uiScale: '110', officialProviders: ['claude'], crashReporting: false,
+    })
+    expect(keptFiles(filePath)).toEqual([Buffer.from('{')])
+  })
+
+  it('keeps a recoverable backup when the first read is temporarily blocked', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    fs.writeFileSync(filePath, '')
+    const backup = JSON.stringify(settings({ largeText: true }))
+    fs.writeFileSync(filePath + '.bak', backup)
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+    expect((await store.normalize()).written).toBe(false)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('')
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    expect(keptFiles(filePath)).toHaveLength(0)
+    expect(await store.normalize()).toMatchObject({ written: true, settings: { largeText: true, crashReporting: false } })
+  })
+
+  it.each(['primary', 'backup'] as const)('aborts recovery when the %s changes before replacement', async changed => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const backup = JSON.stringify(settings({ largeText: true }))
+    fs.writeFileSync(filePath, '{')
+    fs.writeFileSync(filePath + '.bak', backup)
+    const newer = '{"version":3}'
+    const beforeReplace = vi.fn(() => fs.writeFileSync(changed === 'primary' ? filePath : filePath + '.bak', newer))
+    await expect(store.update({ version: 2, trayHintShown: true }, { beforeReplace })).rejects.toThrow()
+    expect(beforeReplace).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(changed === 'primary' ? newer : '{')
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(changed === 'backup' ? newer : backup)
+  })
+})
+
 describe('startup settings normalization', () => {
+  it.each([
+    ['incomplete JSON with a newer backup', '{"version":2,"crashReporting":f', '{"version":3}'],
+    ['empty primary with an unsupported backup', '', '{"version":0}'],
+    ['a newer primary', JSON.stringify({ ...settings({ largeText: true, uiScale: '110' }), version: 3 }), undefined],
+    ['a newer primary and an old backup', '{"version":3}', JSON.stringify(settings())],
+    ['an unknown format and an old backup', '{}', JSON.stringify(settings({ problemReportingNoticeShown: true }))],
+    ['an unreadable backup alone', undefined, '{'],
+    ['an old backup alone', undefined, JSON.stringify(settings())],
+  ])('keeps %s untouched at startup and when recording a notice', async (_name, primary, backup) => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    if (primary !== undefined) fs.writeFileSync(filePath, primary)
+    if (backup !== undefined) fs.writeFileSync(filePath + '.bak', backup)
+    const snapshot = () => fs.readdirSync(path.dirname(filePath)).map((name) => [name, fs.readFileSync(path.join(path.dirname(filePath), name), 'utf8')])
+    const before = snapshot()
+    expect((await store.normalize()).written).toBe(false)
+    expect(store.read().crashReporting).toBe(false)
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    await expect(store.update({ version: 2, windowState: null })).rejects.toThrow()
+    await expect(store.write(settings())).rejects.toThrow()
+    await expect(store.setOfficialProvider('codex', true)).rejects.toThrow()
+    expect(snapshot()).toEqual(before)
+  })
+
+  it('never overwrites a newer format and resumes after the primary is repaired', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (tail) => {
+      const broken = JSON.stringify({ version: 3, workspace: tail })
+      fs.writeFileSync(filePath, broken)
+      await expect(store.update({ version: 2, largeText: true })).rejects.toThrow()
+      await expect(store.write(settings())).rejects.toThrow()
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(broken)
+      expect(fs.existsSync(filePath + '.bak')).toBe(false)
+    }), { numRuns: 12 })
+    fs.writeFileSync(filePath, JSON.stringify(settings({ largeText: true })))
+    expect(store.read().crashReporting).toBeUndefined()
+    await store.update({ version: 2, problemReportingNoticeShown: true })
+    expect(store.read()).toEqual(settings({ largeText: true, problemReportingNoticeShown: true }))
+  })
+
+  it('refuses to restore a stale backup on a temporary primary read failure', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ crashReporting: false, largeText: true }))
+    const backup = JSON.stringify(settings())
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('does not let automatic text size or tray updates restore an old reporting choice', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const backup = JSON.stringify(settings({ problemReportingNoticeShown: true }))
+    fs.writeFileSync(filePath, '{')
+    fs.writeFileSync(filePath + '.bak', backup)
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    await store.update({ version: 2, largeText: true })
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    await store.update({ version: 2, trayHintShown: true })
+    expect(store.read()).toMatchObject({ largeText: true, trayHintShown: true, crashReporting: false })
+    expect(store.read().problemReportingNoticeShown).toBeUndefined()
+  })
+
+  it('keeps both files when the primary cannot be verified for backup during a notice write', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ crashReporting: false }))
+    const backup = JSON.stringify(settings())
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    const originalWrite = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await originalWrite(...args)
+      vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+      return handle
+    })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('does not acknowledge the notice over a changed privacy decision during replacement', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    await store.write(settings())
+    const changed = JSON.stringify(settings({ crashReporting: false }))
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true }, {
+      beforeReplace: () => { fs.writeFileSync(filePath, changed) },
+    })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(changed)
+  })
+
   it('writes once when the file is missing and leaves an already-normalized file untouched', async () => {
     const filePath = temporarySettingsPath()
     const first = await normalizeAppSettings(filePath, 'D:\\Workspace')

@@ -1,5 +1,5 @@
-import type { AccountDomainService, AccountErrorCode, AccountLoginOutcome, AccountSessionSnapshot, UiDomainError, UiResult } from '../../../core/index'
-import { buildPasswordMismatchError, deriveUsernameFromEmail, offlineFailureMessage } from '../../pages/login/login-state'
+import type { AccountDomainService, AccountLoginError, AccountLoginOutcome, AccountSessionSnapshot } from '../../../core/account-contract'
+import { buildPasswordMismatchError, deriveUsernameFromEmail, requestFailureMessage } from '../../pages/login/login-state'
 import type { LoginActionResult, LoginErrorState, LoginPageProps, LoginSite } from '../../pages/login/types'
 
 export interface LoginActionsOptions {
@@ -13,22 +13,21 @@ export interface LoginActionsOptions {
 /** 跟主进程那句话里写的按钮名一样。 */
 export const restartAppLabel = '重新打开星芒'
 
-type AccountFailure = UiDomainError<AccountErrorCode>
-
-export function describeFailure({ code, customerMessage, actionHint }: AccountFailure, field: LoginErrorState['field']): LoginActionResult {
-  if (actionHint === 'restart-app') return { error: { message: customerMessage, field, highlightBox: false, action: { label: restartAppLabel, kind: 'restart-app' } } }
+export function describeFailure({ code, customerMessage, actionHint, problemCode }: AccountLoginError, field: LoginErrorState['field']): LoginActionResult {
+  const error = { message: customerMessage, field, problemCode }
+  if (actionHint === 'restart-app') return { error: { ...error, highlightBox: false, action: { label: restartAppLabel, kind: 'restart-app' } } }
   switch (code) {
     // 连不上不是客户填错了，不标红，填好的和存好的密码都留着。
     case 'NETWORK_ERROR':
-      return { error: { message: offlineFailureMessage, field, highlightBox: false } }
+      return { error: { ...error, message: customerMessage || requestFailureMessage, highlightBox: false } }
     case 'SERVER_ERROR':
     case 'BUSY':
     case 'ACCOUNT_SWITCHED':
-      return { error: { message: customerMessage, field, highlightBox: false } }
+      return { error: { ...error, highlightBox: false } }
     case 'UNSUPPORTED':
-      return { error: { message: customerMessage, field, highlightBox: false, action: { label: '去官网', kind: 'open-website', external: true } } }
+      return { error: { ...error, highlightBox: false, action: { label: '去官网', kind: 'open-website', external: true } } }
     default:
-      return { error: { message: customerMessage, field }, focusField: field }
+      return { error, focusField: field }
   }
 }
 
@@ -50,7 +49,10 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
     const result = await account.submitTwoFactorCode({ twoFactorCode })
     if (result.ok) return finish(result.data, '欢迎回来')
     // 等太久了，验证码再对也没用，得从密码重新来。
-    if (result.error.code === 'TWO_FACTOR_EXPIRED') return { nextStep: 'in', nextMode: 'pwd', codePurpose: '', error: { message: result.error.customerMessage, field: 'pwd', highlightBox: false }, focusField: 'pwd' }
+    if (result.error.code === 'TWO_FACTOR_EXPIRED') return {
+      nextStep: 'in', nextMode: 'pwd', codePurpose: '', focusField: 'pwd',
+      error: { message: result.error.customerMessage, field: 'pwd', highlightBox: false, problemCode: result.error.problemCode },
+    }
     return describeFailure(result.error, field)
   }
 
@@ -63,16 +65,20 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
       const { step, mode, identifier, password } = payload
       if (step === 'in') rememberPassword = payload.rememberPassword
       if (step === 'in' && mode === 'pwd') {
-        const result: UiResult<AccountLoginOutcome, AccountErrorCode> = await account.login({
+        const result = await account.login({
           identifier,
           rememberLogin: rememberPassword,
           ...(payload.useSavedPassword ? { useStoredCredential: true as const } : { loginPassword: password }),
         })
         if (result.ok) return settleLogin(result.data)
         if (result.error.code !== 'INVALID_CREDENTIALS') return describeFailure(result.error, 'pwd')
+        if (result.error.storedCredentialUnavailable) {
+          return { error: { message: result.error.customerMessage, field: 'pwd', highlightBox: false }, clearSavedPassword: true, focusField: 'pwd' }
+        }
+        const { problemCode } = result.error
         return payload.useSavedPassword
-          ? { error: { message: '已保存的密码不正确，请重新输入', field: 'pwd' }, clearSavedPassword: true, focusField: 'pwd' }
-          : { error: buildPasswordMismatchError(site, codeLoginEnabled), focusField: 'pwd' }
+          ? { error: { message: '已保存的密码不正确，请重新输入', field: 'pwd', problemCode }, clearSavedPassword: true, focusField: 'pwd' }
+          : { error: { ...buildPasswordMismatchError(site, codeLoginEnabled), problemCode }, focusField: 'pwd' }
       }
       if (step === 'bak') return submitTwoFactor(payload.backupCode.trim(), 'bk')
       if (step === 'in') {

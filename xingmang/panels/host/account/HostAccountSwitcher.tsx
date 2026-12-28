@@ -64,7 +64,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   const entries = data.status === 'ready' ? data.value : []
   const urls = useSavedAvatars(avatars, entries)
   const [switchingId, setSwitchingId] = useState<string>()
-  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint }>()
+  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint; readonly problemCode?: string }>()
   const shownFailure = failure ?? (data.status === 'failed' ? data : undefined)
   /** 等客户点头以后再做的那一步。 */
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
@@ -89,19 +89,21 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
     setSwitchingId(entry.savedAccountId)
     let expired = false
     let actionHint: UiActionHint | undefined
+    let problemCode: string | undefined
     onSwitching(true)
     const result = await run(async () => {
       const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
       if (outcome.ok) return { ok: true }
       expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
       actionHint = outcome.error.actionHint
+      if ('problemCode' in outcome.error && typeof outcome.error.problemCode === 'string') problemCode = outcome.error.problemCode
       return { ok: false, message: outcome.error.customerMessage }
     }).finally(() => onSwitching(false))
     if (!result) return
     setSwitchingId(undefined)
     if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
     else if (expired) onSignIn({ kind: 'expired', username: entry.username })
-    else setFailure({ message: result.message, actionHint })
+    else setFailure({ message: result.message, actionHint, problemCode })
   }
 
   async function remove(savedAccountId: string) {
@@ -123,6 +125,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
       switchingId={switchingId}
       failure={shownFailure?.message}
+      problemCode={failure?.problemCode}
       failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,

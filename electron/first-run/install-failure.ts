@@ -1,6 +1,7 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
-import { classifyNetworkFailure, networkFailureMessages } from '../network-failure'
-import { npmFailureReasonFor } from '../npm-failure-reasons'
+import type { InstallFailureReason } from '../install-failure-codes'
+import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker } from '../network-failure'
+import { npmDownloadTimedOutReason, npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
 
 export type FirstRunInstallFailure = { readonly restart: true } | {
@@ -28,22 +29,23 @@ export const administratorRequiredMessage = '此 Windows 账号没有管理员�
 
 const maxCauseDepth = 5
 
-function failureText(error: unknown, maxDepth: number): string {
-  const parts: string[] = []
+/** 同一层的命令错误常把具体原因放在 stderr。不同层分开读，免得旧下载源的错误码盖过最后的结论。 */
+function* failureTexts(error: unknown): Iterable<string> {
   let current = error
-  for (let depth = 0; depth < maxDepth && current !== null && current !== undefined; depth += 1) {
+  for (let depth = 0; depth < maxCauseDepth && current !== null && current !== undefined; depth += 1) {
     if (typeof current === 'string') {
-      parts.push(current)
+      yield current.slice(0, 4_000)
       break
     }
     if (typeof current !== 'object') break
-    const record = current as { message?: unknown; code?: unknown; stderr?: unknown; cause?: unknown }
-    for (const value of [record.message, record.code, record.stderr]) {
+    const record = current as { message?: unknown; code?: unknown; errno?: unknown; stderr?: unknown; cause?: unknown }
+    const parts: string[] = []
+    for (const value of [record.code, record.errno, record.message, record.stderr]) {
       if (typeof value === 'string') parts.push(value.slice(0, 4_000))
     }
+    yield parts.join('\n')
     current = record.cause
   }
-  return parts.join('\n')
 }
 
 /**
@@ -52,15 +54,20 @@ function failureText(error: unknown, maxDepth: number): string {
  * （文件多半是被安全软件动了），下载下来就对不上的才算安装文件不完整。
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
-  // 最外面那句是安装服务最后的结论，里面夹着的可能是前一个下载源的错。
-  const text = failureText(error, 1)
-  // fetch 的这一层只有笼统的失败，具体的证书错误由 cause 带回来。
-  if (/^fetch failed$/i.test(text.trim())) return classifyFailureText(failureText(error, maxCauseDepth), error)
-  const outer = classifyFailureText(text, null)
-  return outer.restart || outer.kind !== 'unknown' || outer.message ? outer : classifyFailureText(failureText(error, maxCauseDepth), error)
+  let fetchFailed = false
+  for (const text of failureTexts(error)) {
+    // fetch 的这一层只有笼统的失败，具体的证书错误由 cause 带回来。
+    if (/^fetch failed$/i.test(text.trim())) {
+      fetchFailed = true
+      continue
+    }
+    const failure = classifyFailureText(text)
+    if (failure.restart || failure.kind !== 'unknown' || failure.message) return failure
+  }
+  return { restart: false, kind: fetchFailed || classifyNetworkFailure(error) ? 'network' : 'unknown' }
 }
 
-function classifyFailureText(text: string, error: unknown): FirstRunInstallFailure {
+function classifyFailureText(text: string): FirstRunInstallFailure {
   if (/请重启电脑后再(?:安装|次检查)/.test(text)) return { restart: true }
   if (/此 Windows 账号没有管理员权限/.test(text)) {
     return { restart: false, kind: 'elevation-declined', message: administratorRequiredMessage, retryable: false }
@@ -76,6 +83,8 @@ function classifyFailureText(text: string, error: unknown): FirstRunInstallFailu
   if (connection === 'tls' || text.includes('安全证书未通过校验')) {
     return { restart: false, kind: 'unknown', message: '下载时安全证书未通过校验，已停止安装。请更换网络后重试，或联系网络管理员。' }
   }
+  // 连不上官方源时还没核对安装清单，不能凭这句里的“安装清单”判定文件损坏。
+  if (text.includes(officialRegistryUnreachableMarker)) return { restart: false, kind: 'network' }
   if (/\bEINTEGRITY\b|校验失败|未通过校验|安装清单|安装信息不符|数字签名|SHA-256/.test(text)) {
     return { restart: false, kind: 'integrity-or-trust' }
   }
@@ -85,10 +94,35 @@ function classifyFailureText(text: string, error: unknown): FirstRunInstallFailu
   if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   const npm = npmFailureReasonFor(text)?.kind
   if (npm === 'network' || npm === 'source') return { restart: false, kind: 'network' }
-  if (classifyNetworkFailure(error) || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
+  if (connection || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
     return { restart: false, kind: 'network' }
   }
   return { restart: false, kind: 'unknown' }
+}
+
+/** 只在已确认的类别里细分。比如这一层说校验失败，前一个源即使超时也不能改判。 */
+export function resolveInstallFailureReason(kind: FirstRunInstallFailureKind, error: unknown): InstallFailureReason {
+  if (kind === 'disk-space') return 'disk-full'
+  if (kind === 'integrity-or-trust') return 'integrity'
+  if (kind !== 'network' && kind !== 'antivirus-or-permission') return 'unknown'
+  for (const text of failureTexts(error)) {
+    const npm = npmFailureReasonFor(text)
+    if (kind === 'antivirus-or-permission') {
+      if (npm?.code === 'EPERM' || npm?.code === 'EACCES' || text.includes('拒绝访问')) return 'permission'
+      if (npm?.code === 'EBUSY' || npm?.code === 'ETXTBSY' || text.includes('文件被占用')) return 'busy'
+      continue
+    }
+    const network = classifyNetworkFailure(text)
+    if (network === 'timeout' || npm?.reason === npmDownloadTimedOutReason || text.includes('请求超时')) return 'timeout'
+    if (network === 'dns' || network === 'offline' || /\b(?:ECONNREFUSED|ERR_CONNECTION_REFUSED)\b/.test(text)) return 'unreachable'
+    // refused 还包括握手失败，只有明确的中断才给 cut。
+    if (npm?.code === 'ECONNRESET' || /\b(?:ECONNABORTED|EPIPE|ERR_STREAM_PREMATURE_CLOSE|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_ABORTED)\b/.test(text)) {
+      return 'interrupted'
+    }
+    // 下载源已经回了错误、或已确认是另外一种网络故障，不能再拿前一次的超时凑编号。
+    if (network || npm?.kind === 'source' || text.includes('下载源出错')) return 'unknown'
+  }
+  return 'unknown'
 }
 
 /** 现在确实不够才给数字：装到一半没了空间、清掉临时文件又有了的，写「剩余」反而对不上。 */

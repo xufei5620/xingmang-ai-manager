@@ -6,6 +6,7 @@ import { Button } from '../../ui/controls'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Field, type FieldFeedback } from '../../ui/Field'
 import { Icon } from '../../ui/Icon'
+import { ProblemCode } from '../../ui/ProblemCode'
 import { LoginCodeInput } from './LoginCodeInput'
 import { LoginLegalDialog } from './LoginLegalDialog'
 import { LoginPals } from './LoginPals'
@@ -417,11 +418,12 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   function buildErrorContent(err: LoginErrorState): ReactNode {
-    if (!err.action) return err.message
+    if (!err.action && !err.problemCode) return err.message
     return (
       <>
         {err.message}
         {renderErrorAction(err.action)}
+        <ProblemCode code={err.problemCode} />
       </>
     )
   }

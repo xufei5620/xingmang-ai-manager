@@ -120,7 +120,7 @@ export function buildUiSettings(stored: AppSettings, platform: PlatformSystemSta
     omitAiSignature: stored.claudeHidesCommitAttribution === true,
     autoUpdateTools: stored.alwaysInstallLatestCli === true,
     sendErrorReports: stored.crashReporting !== false,
-    shareUsageStatistics: platform?.preferences.privacy?.anonymousUsage !== false,
+    shareUsageStatistics: platform !== null && platform.preferences.privacy?.anonymousUsage !== false,
     checkUpdatesOnStart: stored.checkUpdatesOnStartup,
     downloadUpdatesAutomatically: stored.autoUpdate !== false,
   }
@@ -175,11 +175,21 @@ export function createSettingsRuntime(
     return service
   }
 
+  function readPlatformState(): PlatformSystemState | null {
+    try {
+      return readPlatform()?.getState() ?? null
+    } catch {
+      // 系统偏好读坏时，软件自己保存的设置仍能读写。
+      return null
+    }
+  }
+
   function buildSnapshot(): UiSettingsSnapshot {
     const stored = systemService.readStoredConfig()
-    const platform = readPlatform()?.getState() ?? null
+    const platform = readPlatformState()
     const settings = buildUiSettings(stored, platform, site)
     const unavailable: UiSettingKey[] = []
+    if (stored.settingsUnavailable) unavailable.push('sendErrorReports')
     if (!platform?.startup.supported) unavailable.push('launchAtLogin')
     if (!platform) unavailable.push('theme', 'highContrast', 'shareUsageStatistics', ...notificationSettings)
     if (!systemService.setClaudeCommitAttribution) unavailable.push('omitAiSignature')
@@ -191,6 +201,7 @@ export function createSettingsRuntime(
     })
     return {
       settings,
+      problemReportingNoticeShown: !stored.settingsUnavailable && stored.problemReportingNoticeShown === true,
       unavailable,
       pendingRestart,
       launchAtLoginNote: platform && platform.startup.requested && !platform.startup.enabled ? platform.startup.note : null,
@@ -203,7 +214,7 @@ export function createSettingsRuntime(
     readStored: () => systemService.readStoredConfig(),
     updateStored: (update) => systemService.updateStoredConfig(update),
     readUsageSharing() {
-      const state = readPlatform()?.getState()
+      const state = readPlatformState()
       return state ? state.preferences.privacy?.anonymousUsage !== false : null
     },
   })
@@ -222,7 +233,7 @@ export function createSettingsRuntime(
     hostOptions.providerExtensionService.setRepositoryRoot(next.workspace)
     const window = environment.mainWindow()
     if (window && !window.isDestroyed()) {
-      hostOptions.setWindowTheme(window.webContents, readPlatform()?.getState().appearance.theme ?? next.theme)
+      hostOptions.setWindowTheme(window.webContents, readPlatformState()?.appearance.theme ?? next.theme)
     }
     hostOptions.onSettingsChanged?.(update)
   }
@@ -281,11 +292,24 @@ export function createSettingsRuntime(
     service: {
       getSettings: async () => ({ ok: true, data: buildSnapshot() }),
       updateSettings: (input) => settle(async () => {
+        if (input.problemReportingNoticeShown === true) {
+          // 和旧告知一样，只记这台电脑说过了，不触发改主题、检查更新等设置联动。
+          await systemService.updateStoredConfig({ version: 2, problemReportingNoticeShown: true })
+          const snapshot = buildSnapshot()
+          if (!snapshot.problemReportingNoticeShown) throw new SettingsError('SAVE_FAILED', '告知记录保存失败，请重试')
+          return snapshot
+        }
         const update = buildStoredUpdate(input, site)
         if (update) await save(update)
         await changePlatform(input)
         if (input.omitAiSignature !== undefined) await changeCommitAttribution(input.omitAiSignature)
-        return buildSnapshot()
+        const snapshot = buildSnapshot()
+        for (const key of ['sendErrorReports', 'shareUsageStatistics'] as const) {
+          if (input[key] !== undefined && (snapshot.unavailable.includes(key) || snapshot.settings[key] !== input[key])) {
+            throw new SettingsError('SAVE_FAILED', `${nameSettings([key])}未能确认保存，请重新检查`)
+          }
+        }
+        return snapshot
       }, () => describeUnsaved(input)),
       saveInstructions: ({ text }) => settle(async () => {
         if (!systemService.saveStandingInstructions) throw new SettingsError('SAVE_FAILED', '自定义指令暂不可用')

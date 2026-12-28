@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
-import type { UiSettings } from '../../../../core/settings-contract'
+import type { UiSettings, UiSettingsSnapshot } from '../../../../core/settings-contract'
+import { useOfferProblemNotice } from '../../../app/ProblemReportingNotice'
 import type { UiDomainApis } from '../../bridge'
 import { settle } from '../use-loaded'
 import type {} from './domains'
@@ -19,20 +20,31 @@ export function applyDisplayPreferences(root: Pick<HTMLElement, 'setAttribute' |
 }
 
 export function useDisplayPreferences(service: UiDomainApis['settings'] | null): void {
+  const offer = useOfferProblemNotice()
   useEffect(() => {
     if (!service) return undefined
     let current = true
     let updated = false
+    // 外观和首次说明都跟着这台电脑走。复用这一份快照，任何一项未知或关着时都不说会发送。
+    const notice = { markShown() { void settle(() => service.updateSettings({ problemReportingNoticeShown: true })) } }
+    function apply(snapshot: UiSettingsSnapshot) {
+      if (!current) return
+      applyDisplayPreferences(document.documentElement, snapshot.settings)
+      const enabled = snapshot.settings.sendErrorReports && snapshot.settings.shareUsageStatistics
+        && !snapshot.unavailable.includes('shareUsageStatistics') && !snapshot.unavailable.includes('sendErrorReports')
+      offer(enabled && snapshot.problemReportingNoticeShown === false ? notice : null)
+    }
     const unsubscribe = service.subscribe(({ snapshot }) => {
       updated = true
-      applyDisplayPreferences(document.documentElement, snapshot.settings)
+      apply(snapshot)
     })
     void settle(() => service.getSettings()).then((result) => {
-      if (current && !updated && result.ok) applyDisplayPreferences(document.documentElement, result.data.settings)
+      if (!updated && result.ok) apply(result.data)
     })
     return () => {
       current = false
       unsubscribe()
+      offer(null)
     }
-  }, [service])
+  }, [service, offer])
 }

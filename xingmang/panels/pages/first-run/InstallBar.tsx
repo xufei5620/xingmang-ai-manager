@@ -1,6 +1,7 @@
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
 import { Icon } from '../../ui/Icon'
+import { ProblemCode } from '../../ui/ProblemCode'
 import { ProviderLogo, type ProviderLogoName } from '../../ui/ProviderLogo'
 import { InstallButtons } from './InstallButtons'
 import { InstallProgress } from './InstallProgress'
@@ -26,6 +27,7 @@ export function InstallBar({ target, view, platform, actions }: InstallBarProps)
         {/* 在一条里，一句话后面不带句号。 */}
         {copy.detail && <span>{copy.detail.replace(/。$/, '')}</span>}
       </span>
+      {view.status === 'failed' && <ProblemCode code={view.problemCode} />}
       {view.status === 'installing' && (
         <>
           <span className="first-run-stage" role="status">{describeStage(view.stage)}</span>

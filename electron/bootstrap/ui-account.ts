@@ -1,6 +1,9 @@
 import type { AccountStartupGate } from '../account-startup-gate'
 import { createAccountAdapter, type AccountAdapterOptions, type AccountRealmPort } from '../adapters/account'
+import { accountNetworkReason, type AccountDomainError, type AccountResult } from '../adapters/account-scope'
+import { buildProblemCode } from '../problem-reports/codes'
 import type { AccountDomainService } from '../ui-bridge/contract'
+import type { AccountLoginResult } from '../ui-bridge/core/account-contract'
 
 export interface UiAccountHostOptions extends Omit<AccountAdapterOptions, 'realmAccounts'> {
   readonly realmAccounts: AccountRealmPort
@@ -15,6 +18,33 @@ export interface UiAccountHost {
   readonly service: AccountDomainService
   onSessionChanged(): void
   dispose(): void
+}
+
+function loginFailureReason(error: AccountDomainError) {
+  switch (error.code) {
+    case 'NETWORK_ERROR':
+      switch (accountNetworkReason(error)) {
+        case 'timeout': return 'timeout'
+        case 'proxy': return 'proxy'
+        case 'tls':
+        case 'certDate': return 'certificate'
+        default: return 'unreachable'
+      }
+    case 'INVALID_CREDENTIALS': return error.storedCredentialUnavailable ? null : 'authentication'
+    case 'TWO_FACTOR_INVALID_CODE':
+    case 'SAVED_ACCOUNT_EXPIRED':
+    case 'SESSION_EXPIRED': return 'authentication'
+    // 没有待验证的请求也会报超时，连点两下也会报忙。无法确认就不编号。
+    default: return null
+  }
+}
+
+function withLoginProblem<T>(result: AccountResult<T>): AccountLoginResult<T> {
+  if (result.ok) return result
+  const reason = loginFailureReason(result.error)
+  if (!reason) return result
+  const problemCode = buildProblemCode({ kind: 'login', target: 'app', reason })
+  return problemCode ? { ok: false, error: { ...result.error, problemCode } } : result
 }
 
 /**
@@ -52,12 +82,12 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
         if (startup?.gate.pending()) await startup.gate.released
         return service.getSession()
       },
-      login: clearsSkillSecrets((input) => service.login(input)),
-      submitTwoFactorCode: clearsSkillSecrets((input) => service.submitTwoFactorCode(input)),
-      reauthenticate: clearsSkillSecrets((input) => service.reauthenticate(input)),
+      login: clearsSkillSecrets(async (input) => withLoginProblem(await service.login(input))),
+      submitTwoFactorCode: clearsSkillSecrets(async (input) => withLoginProblem(await service.submitTwoFactorCode(input))),
+      reauthenticate: clearsSkillSecrets(async (input) => withLoginProblem(await service.reauthenticate(input))),
       register: clearsSkillSecrets((input) => service.register(input)),
       resetPassword: clearsSkillSecrets((input) => service.resetPassword(input)),
-      switchSavedAccount: clearsSkillSecrets((input) => service.switchSavedAccount(input)),
+      switchSavedAccount: clearsSkillSecrets(async (input) => withLoginProblem(await service.switchSavedAccount(input))),
       async logout() {
         stopAccountWork()
         const result = await service.logout()

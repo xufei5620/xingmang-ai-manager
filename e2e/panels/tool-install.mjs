@@ -38,8 +38,11 @@ async function installFakeHost() {
     })),
   })
   let reachable = true
+  // 一页只加载一次夹具。断网恢复时要连续重建两次名单，不能每次在 evaluate 里重新发起异步导入。
+  let catalogModule
   async function catalog() {
-    const { createFakeCatalog, createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
+    catalogModule ??= import('/xingmang/panels/host/fake-bridge.ts')
+    const { createFakeCatalog, createFakeProvider } = await catalogModule
     return createFakeCatalog(Object.entries(names).map(([id, displayName]) => createFakeProvider(id, {
       displayName, ...(installed[id] && reachable ? {} : { availability: reachable ? 'not-installed' : 'unavailable', models: [], permissionSupport: { supported: false } }),
     })), 'dsh')
@@ -323,6 +326,31 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor({ timeout: 3000 })
     await bar.waitFor({ state: 'detached' })
     assert.equal(await page.getByText('安装未完成').count(), 0)
+  }))
+
+  check('an installation problem keeps the short code separate from retry and discards old copy results', (shared) => withHost(shared, async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: (code) => new Promise((resolve) => {
+        window.copiedCode = code
+        window.finishCopy = resolve
+      }) } })
+      window.world.missing('dsh')
+      window.world.showInstall('dsh', 'failed', { failureKind: 'network', retryable: true, problemCode: 'P01-ds-dl-cut' })
+    })
+    const bar = page.locator('.first-run-bar')
+    const copy = bar.getByRole('button', { name: '复制问题编号' })
+    await copy.click()
+    assert.equal(await page.evaluate(() => window.copiedCode), 'P01-ds-dl-cut')
+    assert.deepEqual(await calls(page), [])
+    await page.evaluate(() => window.world.showInstall('dsh', 'failed', { failureKind: 'disk-space', problemCode: 'P01-ds-ck-disk' }))
+    await bar.getByText('P01-ds-ck-disk').waitFor()
+    await page.evaluate(() => window.finishCopy())
+    assert.equal(await bar.getByText('已复制').count(), 0)
+    assert.equal(await copy.evaluate((button) => button.scrollWidth <= button.clientWidth && button.getBoundingClientRect().right <= innerWidth), true)
+    await bar.getByRole('button', { name: '重试' }).click()
+    await copy.waitFor({ state: 'detached' })
+    assert.equal((await calls(page)).length, 1)
   }))
 
   check('both pages give the same reason and the same button when an install did not work', (shared) => withHost(shared, async (page) => {

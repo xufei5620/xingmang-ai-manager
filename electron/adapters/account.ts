@@ -1143,11 +1143,15 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           if (scope.revision() !== startRevision || activeSiteId() !== siteId) {
             return accountErr('ACCOUNT_SWITCHED')
           }
-          if (!stored) {
-            return accountErr('INVALID_CREDENTIALS', '本机暂无已保存的登录凭据，请重新输入密码登录。', { actionHint: 'sign-in' })
-          }
-          if (parsed.identifier !== undefined && normalizeRealmLoginIdentifier(parsed.identifier) !== normalizeRealmLoginIdentifier(stored.identifier)) {
-            return accountErr('INVALID_CREDENTIALS', '所填账号与本机保存的登录凭据不匹配，请重新输入密码登录。', { actionHint: 'sign-in' })
+          if (!stored || (parsed.identifier !== undefined && normalizeRealmLoginIdentifier(parsed.identifier) !== normalizeRealmLoginIdentifier(stored.identifier))) {
+            // 还没向账号服务发请求，不能把本机没有匹配的记录说成密码不对。
+            return {
+              ok: false,
+              error: {
+                code: 'INVALID_CREDENTIALS', storedCredentialUnavailable: true, retryable: false, actionHint: 'sign-in',
+                customerMessage: '未能读取本机为此账号保存的登录信息，请重新输入密码。',
+              },
+            }
           }
           identifier = stored.identifier
           password = stored.password

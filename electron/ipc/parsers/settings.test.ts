@@ -6,6 +6,11 @@ describe('parseSettingsUpdate', () => {
     expect(parseSettingsUpdate({ version: 2 })).toEqual({ version: 2 })
   })
 
+  it('does not let a classic settings save acknowledge the new problem reporting notice', () => {
+    expect(parseSettingsUpdate({ version: 2, crashReporting: false, problemReportingNoticeShown: true }))
+      .toEqual({ version: 2, crashReporting: false })
+  })
+
   it('rejects a typo in the setting that decides whether Codex starts with a debugging port', () => {
     expect(parseSettingsUpdate({ version: 2, codexDesktopChineseRuntimePatch: 'enabled' }))
       .toEqual({ version: 2, codexDesktopChineseRuntimePatch: 'enabled' })
