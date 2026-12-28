@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { redactChatContentText } from './events'
 import { checkRoom, indexEntry, optionFields } from './service-conversations'
 import { isRetired } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
@@ -182,7 +183,9 @@ export function journal(
             const match = item.providerId === 'codex'
               ? nativeTurnId && { turn: quotaFingerprint(conversationId, nativeTurnId) }
               : startedAt && startedAt <= item.updatedAt && {
-                  question: quotaFingerprint(conversationId, request.input.text), startedAt, endedAt: item.updatedAt,
+                  // History can only compare the question as displayed after redaction.
+                  question: quotaFingerprint(conversationId, redactChatContentText(request.input.text, [])),
+                  startedAt, endedAt: item.updatedAt,
                 }
             if (match) pending.quota = { failure, match, hasProgress: item.lastStopHasProgress, requestSent: item.lastStopRequestSent }
           }

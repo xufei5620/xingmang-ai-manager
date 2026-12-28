@@ -561,8 +561,10 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     const billing = { type: 'billing_error', message: 'insufficient balance' }
     for (const [site, status, error, code, actionHint, outerType] of [
       ['api', 403, billing, 'INSUFFICIENT_BALANCE', 'topup'],
-      ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 剩余额度: private-detail' }, 'INSUFFICIENT_BALANCE', 'topup', 'error'],
+      ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 剩余额度: ＄0.00 (request id: private-detail)' }, 'INSUFFICIENT_BALANCE', 'topup', 'error'],
       ['xm', 403, { type: 'new_api_error', message: '预扣费额度失败, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE', 'topup', 'error'],
+      ['xm', 403, { type: 'new_api_error', message: '用户额度不足, insufficient quota' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'error'],
+      ['xm', 403, { type: 'new_api_error', message: '预扣费额度失败, usageLimitExceeded' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'error'],
       ['xm', 403, { type: 'subscription_quota_exceeded', code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'error'],
       ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry', 'API_KEY_QUOTA_EXHAUSTED'],
       ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
@@ -588,7 +590,50 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       if (error.message.includes('no active subscription')) expect(last.error.customerMessage).toContain('没有生效的订阅')
     }
     expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
-    expect(fetchImpl).toHaveBeenCalledTimes(14)
+    expect(fetchImpl).toHaveBeenCalledTimes(16)
+  })
+
+  it('uses the current Claude message refusal even after a failed token count', async () => {
+    const sb = makeSandbox()
+    const gateways = vi.spyOn(loopback, 'startClaudeLoopbackGateway')
+    const clients = vi.spyOn(streamClient, 'spawnClaudeStreamClient')
+    cleanups.push(() => {
+      gateways.mockRestore()
+      clients.mockRestore()
+    })
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { type: 'billing_error', message: 'insufficient balance' } }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ error: { message: 'not found' } }, { status: 404 }))
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fixture-only' }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+      fetchImpl,
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe(event => events.push(event))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    const gateway: loopback.ClaudeLoopbackGateway | undefined = await gateways.mock.results.at(-1)?.value
+    const callbacks = clients.mock.calls.at(-1)?.[0].callbacks
+    const onFrame = callbacks?.onFrame
+    if (!gateway || !callbacks || !onFrame) throw new Error('missing Claude session')
+    const result = new Promise<Parameters<typeof onFrame>[0]>(resolve => {
+      callbacks.onFrame = frame => frame.type === 'result' ? resolve(frame) : onFrame(frame)
+    })
+    await adapter.sendMessage({ nativeSessionId, requestId: 'mixed', permissionMode: 'ask', text: 'hi' })
+    const frame = await result
+    const response = await fetch(gateway.baseUrl + '/v1/messages/count_tokens', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' }, body: '{}',
+    })
+    await response.text()
+    expect(response.status).toBe(404)
+    onFrame(frame)
+    expect(events.at(-1)).toMatchObject({ type: 'turn-failed', error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
   it('checks an empty Claude success against the refused message but keeps a real answer', async () => {

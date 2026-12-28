@@ -2177,7 +2177,7 @@ export function createClaudeNativeChatAdapter(
             session.gateway.token,
             ...session.observedCredentialsSecrets,
           ]
-          const gatewayFailure = session.gateway.getLastObservedFailure()
+          const gatewayFailure = session.gateway.getLastObservedFailure('message')
           const safeText = redactClaudeDiagnosticString(
             syntheticText || gatewayFailure?.detail || 'Provider synthetic error',
             secrets,
@@ -2380,7 +2380,7 @@ export function createClaudeNativeChatAdapter(
       const isError = frame.is_error === true || Boolean(turn.pendingSyntheticError && !frame.result)
       // A refused message can still end in a blank success frame. A failed
       // auxiliary request (e.g. count_tokens) cannot disprove a successful turn.
-      const gatewayFailure = session.gateway.getLastObservedFailure(isError ? undefined : 'message')
+      const gatewayFailure = session.gateway.getLastObservedFailure('message')
       const emptyAfterRejection = gatewayFailure && !turn.stopping && !turn.accumulatedText.trim()
         && !(typeof frame.result === 'string' && frame.result.trim())
 
@@ -2887,7 +2887,7 @@ export function createClaudeNativeChatAdapter(
             if (unexpected && !s.closed) {
               s.closed = true
               sessions.delete(s.nativeSessionId)
-              const failure = s.gateway.getLastObservedFailure()
+              const failure = s.gateway.getLastObservedFailure('message')
               if (s.activeTurn && !s.activeTurn.settled) {
                 if (failure) {
                   settleTurnFailed(

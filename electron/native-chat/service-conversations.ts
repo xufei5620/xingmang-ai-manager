@@ -74,9 +74,9 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
   const last = room.messages.at(-1)
-  // A completed step may carry progress across a page boundary. It is not
-  // itself a stop, and may belong to a different turn in the native tool.
-  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
+  // Even a failed or unfinished step may belong to another turn. Only
+  // the turn's own ending can supply progress missing from the index.
+  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true && !last.activity
     && (last.status === 'failed' || last.status === 'stopped'))
   const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
     ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
@@ -84,7 +84,13 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // unrelated failure may carry the same generic code after a partial answer.
   const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread'
     || (last?.requestSent !== undefined && last.failure?.code === expected))
-  const lastStopReason = r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE')
+  // A cancelled approval may never reach native history. Keep the explicit
+  // stop if it came after the last saved answer (tools can round to seconds).
+  const stoppedLater = r.lastStopReason === 'user-stopped' && last && last.createdAt.slice(0, 19) < r.updatedAt.slice(0, 19)
+  // The window uses this summary when the turn has no stop of its own.
+  const finished = !r.activeTurnId && !stoppedLater && last && !last.failure && !last.stopReason
+    && (last.activity || last.role === 'tool' || (last.role === 'assistant' && last.status === 'completed'))
+  const lastStopReason = finished || (r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE'))
     ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },

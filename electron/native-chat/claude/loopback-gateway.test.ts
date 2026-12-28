@@ -195,6 +195,17 @@ describe('claude loopback-gateway', () => {
     expect(failure).toMatchObject({ code, statusCode: status, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' })
   })
 
+  it.each([
+    '用户额度不足, insufficient quota',
+    '预扣费额度失败, You exceeded your current quota, please check your plan and billing details.',
+    '用户额度不足, usageLimitExceeded',
+  ])('keeps mixed Claude quota details retryable: %s', message => {
+    const body = { type: 'error', error: { type: 'new_api_error', message } }
+    const failure = classifyUpstreamError(403, body, '', [], { siteId: 'xm' })
+    expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', retryable: true })
+    expect(failure.message).not.toContain('充值')
+  })
+
   it.each(['用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0'])(
     'recognizes the code-free Claude error envelope without exposing the wallet detail: %s', message => {
       const body = { type: 'error', error: { type: 'new_api_error', message } }
@@ -229,6 +240,7 @@ describe('claude loopback-gateway', () => {
       expect(response.status).toBe(status)
       expect(gateway.getLastObservedFailure('message')?.code).toBe(failed ? 'INSUFFICIENT_BALANCE' : undefined)
     }
+    expect(gateway.getLastObservedFailure()).toBeUndefined()
     expect(fetchImpl).toHaveBeenCalledTimes(3)
   })
 

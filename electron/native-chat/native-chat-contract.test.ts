@@ -202,7 +202,37 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(subscription.customerMessage).toContain('订阅额度已用完')
   })
 
-  it.each(['用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0'])(
+  it.each([
+    'insufficient_quota', 'insufficient quota', 'insufficient balance', 'usageLimitExceeded',
+    'You exceeded your current quota, please check your plan and billing details.',
+    'INSUFFICIENT  QUOTA', 'usage_limit_exceeded', 'Insufficient account balance',
+    '单日请求数已达上限', '剩余额度: 0, 组织限额超出', 'model budget exhausted',
+  ])('does not suggest a top-up when the xm refusal also quotes %s', hint => {
+    for (const prefix of ['用户额度不足', '预扣费额度失败']) {
+      for (const code of [undefined, 'insufficient_user_quota']) {
+        const error = { type: 'new_api_error', code, message: prefix + ', ' + hint }
+        const failure = mapErrorToNativeChatError({ statusCode: 403, type: 'error', error }, { quotaContext: { siteId: 'xm' } })
+        expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry', retryable: true })
+        expect(failure.customerMessage).not.toContain('充值')
+      }
+    }
+  })
+
+  it.each([
+    [500, 'INVALID_API_KEY'], [502, 'invalid api key'], [503, 'API_KEY_EXPIRED'],
+    [200, 'API_KEY_DISABLED'], [403, '上游返回：无效的令牌'], [401, 'provider: invalid api key'],
+  ] as const)('does not send the customer to settings for an upstream credential error on HTTP %i (%s)', (statusCode, message) => {
+    for (const siteId of ['xm', 'api'] as const) {
+      const failure = mapErrorToNativeChatError({ statusCode, error: { message } }, { quotaContext: { siteId } })
+      expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    }
+  })
+
+  it.each([
+    '用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0',
+    '用户额度不足, 剩余额度: ＄0.000000 (request id: r1)',
+    '预扣费额度失败, 用户剩余额度: ＄0.010000, 需要预扣费额度: ＄0.050000',
+  ])(
     'recognizes the typed Claude wallet refusal without a code only on the matching site and status: %s', message => {
       const reply = { type: 'error', error: { type: 'new_api_error', message } }
       const quotaContext = { siteId: 'xm' } as const

@@ -768,6 +768,7 @@ export async function startClaudeLoopbackGateway(
     const isMessageRoute = sanitizedPath.pathname === '/v1/messages'
     if (isMessageRoute) {
       activeMessageSeq = reqSeq
+      lastObservedFailure = undefined
       lastMessageFailure = undefined
     } else {
       activeAuxSeq = reqSeq

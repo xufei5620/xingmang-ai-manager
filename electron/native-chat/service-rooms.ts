@@ -108,10 +108,11 @@ function withQuotaFailures(
     // The transcript marks the ending before pagination. Work seen there may
     // never have reached the live stream. A later refusal cannot undo it.
     const { requestSent } = receipt.quota
-    // A completed step is not a completed answer. If the question is on an
-    // earlier page, only the whole-turn marker can rule out an earlier answer.
+    // A step's own success, failure or interruption says nothing about the
+    // answer. On a split page only the whole-turn marker rules out an earlier answer.
     const wholeTurn = !from || messages[0].turnId !== message.turnId || messages[0].role === 'user'
-    const workOnly = record.providerId === 'codex' && message.status === 'completed' && !answered.has(message.turnId)
+    const workOnly = record.providerId === 'codex' && !answered.has(message.turnId)
+      && (message.status === 'completed' || !!message.activity)
       && (message.hasProgress === true || (wholeTurn && !!(message.activity || message.fileChanges)))
     const hasProgress = receipt.quota.hasProgress || message.hasProgress === true || workOnly
     const restored = hasProgress && stored.code === 'INSUFFICIENT_BALANCE'
@@ -189,16 +190,31 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
 
   // The tool knows that a turn was cut short, but not always why, and never
   // whether anything was charged for it. That is in our own record.
-  function explain(messages: readonly ChatMessageRecord[], record: IndexedConversation): ChatMessageRecord[] {
-    const turnId = messages.at(-1)?.turnId
+  function explain(messages: ChatMessageRecord[], record: IndexedConversation): void {
+    const last = messages.at(-1)
+    // Only a turn ending can take this information. Individual steps may
+    // fail inside a successful answer written later in the native tool.
+    if (!last || last.activity || (last.role !== 'assistant' && last.role !== 'system')
+      || (last.status !== 'stopped' && last.status !== 'failed') || last.requestSent !== undefined) return
+    const quota = record.receipts.at(-1)?.quota
+    if (quota) {
+      // Older question fingerprints may no longer match. Within the dispatch
+      // window keep the warning, never infer a wallet refusal or a safe retry.
+      const { match } = quota
+      if (!quota.requestSent || last.stopReason || !('question' in match)
+        || last.createdAt < match.startedAt || last.createdAt > match.endedAt) return
+      messages[messages.length - 1] = { ...last, requestSent: true, hasProgress: true }
+      return
+    }
     // Old indexes sometimes inferred the wrong reason but still recorded a
     // real dispatch. Discard the guess without losing the retry warning.
     const reason = record.lastStopReason === 'insufficient-balance' ? undefined : record.lastStopReason
-    if (!reason && (!record.lastStopRequestSent || record.receipts.at(-1)?.quota)) return [...messages]
-    return messages.map(message => message.turnId !== turnId || (message.status !== 'stopped' && message.status !== 'failed') ? message : {
-      ...message, ...(reason && !message.stopReason && { stopReason: reason }),
-      hasProgress: message.hasProgress || record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
-    })
+    if (!reason && !record.lastStopRequestSent) return
+    const unknownStop = last.status === 'stopped' && !reason && !last.stopReason
+    messages[messages.length - 1] = {
+      ...last, ...(reason && !last.stopReason && { stopReason: reason }),
+      hasProgress: unknownStop || last.hasProgress || record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
+    }
   }
 
   async function read(lease: UiAccountLease, room: ChatRoom, limit: number, signal: AbortSignal): Promise<void> {
@@ -227,7 +243,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     // than the tool tells it, and must not show up a second time. It may take
     // more than one page to get past it.
     if (newest) room.since = (room.messages[0] ?? room.live?.stream.messages()[0])?.createdAt
-    const older = room.since ? turnsBefore(page.messages, room.since) : newest ? explain(page.messages, current) : page.messages
+    const older = room.since ? turnsBefore(page.messages, room.since) : page.messages
     const from = page.hasEarlier ? page.messages[0]?.createdAt : undefined
     const until = room.messages[0]?.createdAt
     const notes = (await questions?.read(lease, record.conversationId) ?? []).filter(note => (!from || note.createdAt >= from)
@@ -239,7 +255,9 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
     const explained = withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)
-    room.messages.splice(0, overlap, ...withNotes(explained, notes))
+    const combined = withNotes(explained, notes)
+    if (newest && !room.since) explain(combined, current)
+    room.messages.splice(0, overlap, ...combined)
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'
   }

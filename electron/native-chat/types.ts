@@ -1097,6 +1097,18 @@ function nativeHttpStatus(payload: unknown): number | undefined {
   }
 }
 
+// A relay can append an unrelated upstream refusal to its own error. Accept
+// only the wallet sentence, its amount fields and the site's request ID.
+function isXmWalletMessage(message: string): boolean {
+  const [reason, remaining, required, extra] = message.split(/[,，]/, 4).map(part => part.trim())
+  if (reason !== '用户额度不足' && reason !== '预扣费额度失败') return false
+  if (remaining === undefined) return true
+  if (reason === '预扣费额度失败' && remaining === '用户额度不足' && required === undefined) return true
+  if (!/^(?:用户)?剩余额度[:：]\s*[$＄]?-?\d+(?:\.\d+)?$/.test(remaining)) return false
+  return required === undefined || (reason === '预扣费额度失败' && extra === undefined
+    && /^需要预扣费额度[:：]\s*[$＄]?\d+(?:\.\d+)?$/.test(required))
+}
+
 // A code in an outer wrapper, a quoted code in the message, or a translated
 // sentence alone is not evidence that the customer's wallet was refused.
 function confirmsWalletRefusal(
@@ -1129,13 +1141,12 @@ function confirmsWalletRefusal(
   }
   if (status !== 403) return false
   if (site === 'api') return code === 'INSUFFICIENT_BALANCE' && /^insufficient account balance$/i.test(message.trim())
-  if (/token[_ ]quota|TokenStatusExhausted|令牌|密钥|api[_ ]key|subscription|订阅|insufficient_quota/i.test(message)) return false
   // The Claude envelope drops the new-api code. Its type must be on the
   // refusal itself, and only the two original wallet messages qualify.
-  const original = /^(?:用户额度不足|预扣费额度失败)(?:$|[,，:：\s])/.test(message.trim())
+  const detail = message.trim().replace(/\(request id: [\w-]{1,128}\)$/i, '').trimEnd()
+  const original = isXmWalletMessage(detail)
   if (code == null) return type === 'new_api_error' && original
-  return code === 'insufficient_user_quota'
-    && (original || /^user quota is not enough(?:$|[,，:：\s])/i.test(message.trim()))
+  return code === 'insufficient_user_quota' && (original || /^user quota is not enough$/i.test(detail))
 }
 
 // A relay can forward the model provider's own billing error verbatim. Only the
@@ -1162,8 +1173,9 @@ export function classifyChatQuotaError(
   // Heartbeats are special: only the historical site's own billing recheck
   // can still reject a request after the HTTP stream opened.
   if (statusCode === 402) return unavailable
-  if (kind === 'balance' || kind === 'keyLimit' || subscription || billing || ambiguous) {
+  if (kind || subscription || billing || ambiguous) {
     if (pointsUpstream(text, payload)) return unavailable
+    if (kind === 'keyInvalid' && statusCode === 200) return unavailable
     if (statusCode === 200 && (context?.siteId !== 'api' || !billing)) return unavailable
     if (statusCode !== undefined && ![200, 401, 403, 429].includes(statusCode)) return unavailable
   }

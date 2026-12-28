@@ -51,14 +51,16 @@ function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
   }
 }
 
-function completedWithStep(id: string, answer?: 'before' | 'after') {
+function completedWithStep(id: string, answer?: 'before' | 'after', lastStep?: 'failed' | 'inProgress') {
   const step = { type: 'commandExecution', id: 'step', status: 'completed', aggregatedOutput: '已检查' }
   const reply = { type: 'agentMessage', id: 'a', text: '已经做完' }
   return readCodexTurn({
     id, status: 'completed', startedAt: 1_700_000_000,
     items: [
       { type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] },
-      ...(answer === 'before' ? [reply] : []), step, ...(answer === 'after' ? [reply] : []),
+      ...(answer === 'before' ? [reply] : []), step,
+      ...(lastStep ? [{ type: 'commandExecution', id: 'second', status: lastStep }] : []),
+      ...(answer === 'after' ? [reply] : []),
     ],
   }, scope).messages
 }
@@ -136,11 +138,16 @@ describe('verified chat failures after restarting the service', () => {
     expect(f.beginTurn).toHaveBeenCalledOnce()
   })
 
-  it('keeps the interruption after a completed Codex step without an answer, even across pages', async () => {
+  it.each([
+    ['xm', 'completed'], ['xm', 'failed'], ['xm', 'inProgress'],
+    ['api', 'completed'], ['api', 'failed'], ['api', 'inProgress'],
+  ] as const)('keeps the interruption on %s across pages after a %s Codex step without an answer', async (siteId, lastStep) => {
+    const error = siteId === 'xm' ? balance : apiBalance
     const f = fixture({ defaultScript: {
-      turnId: 'alpha', deltas: [], emitTurnFailed: balance,
+      turnId: 'alpha', deltas: [], emitTurnFailed: error,
       actions: [{ actionId: 'step', actionType: 'commandExecution', title: '检查文件', status: 'completed' }],
     } })
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
     const conversationId = await f.create()
     const input = { ...f.input(conversationId), text: words }
     const receipt = take(await f.chat.sendMessage(input))
@@ -151,9 +158,12 @@ describe('verified chat failures after restarting the service', () => {
     }
     expect(live.messages.at(-1)).toMatchObject(failure)
     await f.chat.dispose()
-    const messages = completedWithStep('alpha')
+    const second = lastStep === 'completed' ? undefined : lastStep
+    const messages = completedWithStep('alpha', undefined, second)
+    const status = second === 'inProgress' ? 'stopped' : second
     expect(messages).toMatchObject([
       { role: 'user', content: words }, { role: 'tool', status: 'completed', activity: { status: 'completed', output: '已检查' } },
+      ...(status ? [{ role: 'tool', status, activity: { status } }] : []),
     ])
     const again = f.build({ history: history(messages) })
     const opened = take(await again.getConversation({ conversationId, limit: 1 }))
@@ -165,6 +175,8 @@ describe('verified chat failures after restarting the service', () => {
     expect(earlier.messages).toEqual(messages)
     const all = take(await again.getConversation({ conversationId }))
     expect(all.messages).toEqual([...messages, ...opened.messages])
+    const full = f.build({ history: history(messages) })
+    expect(take(await full.getConversation({ conversationId }))).toMatchObject({ ...summary, messages: all.messages })
     // The window has its own JSX type check. Use its actual stop and action policy here.
     const page = path.join(__dirname, '../../xingmang/panels/pages/conversation')
     const { buildTurn } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'transcript.ts')).href)
@@ -192,6 +204,8 @@ describe('verified chat failures after restarting the service', () => {
     await f.chat.dispose()
     for (const messages of [
       completedWithStep('alpha', 'before'), completedWithStep('alpha', 'after'), completedWithStep('elsewhere'),
+      completedWithStep('alpha', 'before', 'failed'), completedWithStep('alpha', 'before', 'inProgress'),
+      completedWithStep('elsewhere', undefined, 'failed'), completedWithStep('elsewhere', undefined, 'inProgress'),
     ]) {
       const again = f.build({ history: history(messages) })
       const opened = take(await again.getConversation({ conversationId, limit: 1 }))
@@ -337,6 +351,94 @@ describe('verified chat failures after restarting the service', () => {
     expect(messages[0].failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
     expect(messages[0].failure?.customerMessage).not.toContain('充值')
     expect(messages[0].stopReason).toBeUndefined()
+  })
+
+  it.each(['claude', 'dsh'] as const)('matches a redacted question in %s history without storing its text', async provider => {
+    const now = '2026-12-28T07:38:00.000Z'
+    const f = fixture({ defaultScript: { turnId: 'local', deltas: [], emitTurnFailed: key } }, { now: () => now })
+    const conversationId = await f.create(provider)
+    const text = '解释这段示例 Bearer dummy-input'
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text }))
+    await f.idle()
+    await f.chat.dispose()
+    const claude = createClaudeTranscriptParser(() => scope)
+    const deepseek = createDeepSeekTranscriptParser(scope)
+    claude.row({ type: 'user', uuid: 'external', message: { role: 'user', content: text }, timestamp: now })
+    deepseek.row({ type: 'turn/start', data: { turn: 1 }, time: now })
+    deepseek.row({ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] }, time: now })
+    const { messages } = (provider === 'claude' ? claude : deepseek).finish()
+    expect(messages[0].content).not.toContain('dummy-input')
+    const again = f.build({ history: history(messages) })
+    const opened = take(await again.getConversation({ conversationId }))
+    expect(opened.messages.at(-1)).toMatchObject({ failure: toChatUiError(key), requestSent: true, hasProgress: false })
+    const [item] = (await f.store.read(account)).conversations
+    expect(JSON.stringify(item.receipts)).not.toContain('dummy-input')
+  })
+
+  it('keeps the dispatch warning without guessing the cause for an unmatched Claude refusal', async () => {
+    const now = '2026-12-28T07:38:00.000Z'
+    const f = fixture({ defaultScript: { turnId: 'local', deltas: [], emitTurnFailed: balance } }, { now: () => now })
+    const conversationId = await f.create('claude')
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    const claude = createClaudeTranscriptParser(() => scope)
+    claude.row({ type: 'user', uuid: 'external', message: { role: 'user', content: words }, timestamp: now })
+    claude.row({ type: 'assistant', uuid: 'lost', message: { role: 'assistant', content: [] },
+      isApiErrorMessage: true, apiError: 'connection_failed', timestamp: now })
+    const { messages } = claude.finish()
+    const again = f.build({ history: history(messages) })
+    const opened = take(await again.getConversation({ conversationId }))
+    expect(opened.messages.at(-1)).toMatchObject({ status: 'stopped', requestSent: true, hasProgress: true })
+    expect(opened.messages.at(-1)?.failure).toBeUndefined()
+    expect(opened.lastStopReason).toBeNull()
+  })
+
+  it.each(['network-disconnected', 'user-stopped'] as const)('does not assign %s to a step in a later answered turn', async reason => {
+    const error = mapErrorToNativeChatError({ code: 'NETWORK_ERROR' })
+    const f = fixture({ defaultScript: { turnId: 'old', deltas: [], emitTurnFailed: error } },
+      { now: () => new Date(1_699_999_900_000).toISOString() })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    if (reason === 'user-stopped') await f.store.update(account, index => {
+      index.conversations[0].lastStopReason = reason
+    })
+    expect((await f.store.read(account)).conversations[0].lastStopReason).toBe(reason)
+    const page = path.join(__dirname, '../../xingmang/panels/pages/conversation')
+    const { buildTurn } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'transcript.ts')).href)
+    for (const position of ['after', 'before'] as const) {
+      const messages = completedWithStep('external', position, 'failed')
+      const again = f.build({ history: history(messages) })
+      const opened = take(await again.getConversation({ conversationId }))
+      expect(opened.messages).toEqual(messages)
+      expect(opened.lastStopReason).toBeNull()
+      const turn = buildTurn({ turnId: 'external', messages: opened.messages }, { active: false, lastStop: opened })
+      expect(turn.stop).toBeUndefined()
+      expect(turn.finishedAt).toBeDefined()
+      const paged = f.build({ history: history(messages) })
+      const newest = take(await paged.getConversation({ conversationId, limit: 1 }))
+      expect(newest.lastStopReason).toBeNull()
+      expect(newest.messages).toEqual(messages.slice(-1))
+    }
+  })
+
+  it('does not offer an unguarded retry for an unconfirmed stop after dispatch', async () => {
+    const error = mapErrorToNativeChatError({ code: 'PROVIDER_RESPONSE_FAILED' })
+    const f = fixture({ defaultScript: { turnId: 'old', deltas: [], emitTurnFailed: error } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    const again = f.build({ history: history(codex('old', 'interrupted')) })
+    const opened = take(await again.getConversation({ conversationId, limit: 1 }))
+    const page = path.join(__dirname, '../../xingmang/panels/pages/conversation')
+    const { buildTurn } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'transcript.ts')).href)
+    const { resumeAction } = await import(/* @vite-ignore */ pathToFileURL(path.join(page, 'stop-notice.ts')).href)
+    const turn = buildTurn({ turnId: 'old', messages: opened.messages }, { active: false, lastStop: opened })
+    expect(turn.stop.requestSent).toBe(true)
+    expect(resumeAction(turn.stop.hasProgress)).toBe('continue')
   })
 
   it('retains the retry warning when an older index lost the evidence for a wallet notice', async () => {
