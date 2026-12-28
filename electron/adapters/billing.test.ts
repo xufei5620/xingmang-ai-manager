@@ -462,7 +462,7 @@ describe('billing adapter in an account-scoped host', () => {
     }
   })
 
-  it.each(['discount', 'multiplier', 'threshold', 'price'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {
+  it.each(['discount', 'multiplier', 'threshold', 'price', 'name'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {
     const { service, client, info, window } = fixture()
     if (change !== 'discount') info.creditMultiplier = 1.2
     await service.topup.getTopupInfo()
@@ -470,6 +470,7 @@ describe('billing adapter in an account-scoped host', () => {
     if (change === 'discount') info.discounts['10'] = 0.8
     if (change === 'multiplier') info.creditMultiplier = 1.5
     if (change === 'threshold') info.creditUnknownFrom = 10
+    if (change === 'name') info.paymentMethods[0].name = '微信支付'
     if (change === 'price') client.quoteTopupAmount.mockImplementation(async ({ amount }) => ({ amount, payableAmount: 8, extra: 'sensitive' }))
     expect(await service.topup.createTopupPayment(topup)).toMatchObject({
       ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: expect.stringContaining('核对') },

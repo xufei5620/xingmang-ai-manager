@@ -169,6 +169,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const tiers = pricedOnPage ? new Map(amounts.map((value) => [value, pagePricedQuote])) : quotedTiers
   const flow = usePaymentFlow(props, {
     siteId,
+    methods: info?.paymentMethods ?? [],
     balance,
     today,
     readBalance,
@@ -213,7 +214,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         const provider = pricedOnPage ? 'stripe' : 'epay'
         const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === provider && item.type === paymentMethod)?.currency
         const next = price === null ? pagePricedQuote : toTopupQuote(value, fresh.data, price, siteId)
-        if (!freshMethod || value < Math.max(fresh.data.minTopup, freshMethod.minimum)
+        if (!freshMethod || freshMethod.label !== method?.label || value < Math.max(fresh.data.minTopup, freshMethod.minimum)
           || currency(info) !== currency(fresh.data)
           || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
           || next.credited !== quote.credited || next.bonus !== quote.bonus || next.payableUnknown !== quote.payableUnknown) {

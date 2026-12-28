@@ -126,28 +126,48 @@ describe('payment method names', () => {
   it('keeps the Stripe name for the one code that orders through Stripe', () => {
     expect(list('xm', method('alipay', '支付宝'), method('Stripe', 'Stripe'), method('stripe', 'Stripe')).map(({ id, label, pricedOnPage }) => [id, label, pricedOnPage]))
       .toEqual([['alipay', '支付宝', undefined], ['Stripe', 'Stripe', undefined], ['stripe', '国际支付', true]])
-    expect(names('xm', method('Stripe', '国际支付'))).toEqual([['Stripe', 'Stripe']])
+    expect(names('xm', method('Stripe', '国际支付'))).toEqual([['Stripe', '其他付款方式']])
     expect(names('xm', method('alipay', '支付宝'), method('stripe', '支付宝'))).toEqual([['alipay', '支付宝'], ['stripe', '国际支付']])
   })
 
-  it('lists only one of the methods that would read the same', () => {
-    expect(names('xm', method('other', '支付宝'), method('alipay', 'alipay'), method('wxpay', '微信支付'))).toEqual([['alipay', '支付宝'], ['wxpay', '微信支付']])
-    expect(names('xm', method('one', '快捷支付'), method('two', '快捷 支付'))).toEqual([['one', '快捷支付']])
+  it('numbers the methods that read the same in the order they came and hides none', () => {
+    const [official, direct] = [method('alipay', 'alipay'), method('alipay_direct', '支付宝')]
+    expect(names('xm', official, direct)).toEqual([['alipay', '支付宝 1'], ['alipay_direct', '支付宝 2']])
+    expect(names('xm', direct, method('wxpay', '微信支付'), official)).toEqual([['alipay_direct', '支付宝 1'], ['wxpay', '微信支付'], ['alipay', '支付宝 2']])
+    // 不可见字符、空格、全角不算差别。
+    expect(names('xm', method('one', '快捷支付'), method('two', '快捷\u200b支付'), method('three', '\u3000快捷 支付')).map(([, label]) => label.replace(/\D/g, ''))).toEqual(['1', '2', '3'])
+    // 同一个代码下单只会找到前面那个。
     expect(names('xm', method('alipay', '支付宝'), method('alipay', '另一个'))).toEqual([['alipay', '支付宝']])
   })
 
+  it('never numbers a method into a name the site already uses', () => {
+    expect(names('xm', method('one', '支付宝'), method('two', '支付宝 1'), method('three', '支付宝'))).toEqual([['one', '支付宝 2'], ['two', '支付宝 1'], ['three', '支付宝 3']])
+  })
+
+  it.each(['国际支付', '国际\u200b支付', ' 国际 支付 ', '国际\u2063支付\u2800'])('keeps Stripe and an ordinary method that calls itself %j apart', (name) => {
+    const ordinary = method(name, name)
+    const stripe = method('stripe', 'Stripe')
+    for (const methods of [[ordinary, stripe], [stripe, ordinary]]) expect(names('xm', ...methods)).toEqual([[name, '其他付款方式'], ['stripe', '国际支付']])
+  })
+
   it('says the same name in the payment dialog as on the button', () => {
-    const methods = [method('Stripe', 'Stripe'), method('stripe', '支付宝'), method('alipay', '支付宝')]
-    for (const { id, label } of list('xm', ...methods)) {
+    const methods = [method('Stripe', 'Stripe'), method('stripe', '支付宝'), method('alipay_direct', '支付宝'), method('alipay', '支付宝'), method('card', '国际支付')]
+    const context = { siteId: 'xm', methods, newBalance: null, plan: null, today: '2026-12-20' } as unknown as Parameters<typeof toPaymentRecord>[1]
+    const shown = list('xm', ...methods)
+    expect(shown).toHaveLength(methods.length)
+    expect(new Set(shown.map(({ label }) => label)).size).toBe(methods.length)
+    for (const { id, label } of shown) {
       const { displayName } = methods.find(({ type }) => type === id)!
-      expect(toPaymentRecord({ ...payment, methodType: id, methodName: displayName }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' }).methodLabel).toBe(label)
+      expect(toPaymentRecord({ ...payment, methodType: id, methodName: displayName }, context).methodLabel).toBe(label)
     }
+    // 下单以后那条改了名，仍写客户当时点的。
+    expect(toPaymentRecord({ ...payment, methodType: 'alipay', methodName: '微信支付' }, context).methodLabel).toBe('微信支付')
   })
 
   it('leaves the names of the other account service alone', () => {
     const stripe = { ...method('stripe', 'stripe'), provider: 'epay' }
     expect(names('api', stripe, method('alipay', '支付宝'), method('alipay_direct', '支付宝'))).toEqual([['stripe', 'stripe'], ['alipay', '支付宝'], ['alipay_direct', '支付宝']])
-    expect(toPaymentRecord({ ...payment, methodType: 'stripe', methodName: 'stripe' }, { siteId: 'api', newBalance: null, plan: null, today: '2026-12-20' }).methodLabel).toBe('stripe')
+    expect(toPaymentRecord({ ...payment, methodType: 'stripe', methodName: 'stripe' }, { siteId: 'api', methods: [], newBalance: null, plan: null, today: '2026-12-20' }).methodLabel).toBe('stripe')
   })
 })
 
@@ -169,11 +189,11 @@ describe('order mapping', () => {
   it('leaves an amount blank when nobody said which currency it is', () => {
     expect(toOrderRecord(order, 'xm', [], null)).toMatchObject({ amount: 18, currency: 'CNY' })
     expect(toOrderRecord({ ...order, paymentMethod: 'stripe', paymentProvider: 'stripe' }, 'xm', [], null).amount).toBeNull()
-    const paid = { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' } as const
+    const paid = { siteId: 'xm', methods: [], newBalance: null, plan: null, today: '2026-12-20' } as const
     expect(toPaymentRecord({ ...payment, bonusUsd: 2 }, paid).purpose).toMatchObject({ credited: 20, bonus: 2 })
     expect(toPaymentRecord(payment, paid).purpose).not.toHaveProperty('bonus')
-    expect(toPaymentRecord({ ...payment, payable: { amount: 18, currency: 'EUR' } }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' }).payable).toBeNull()
-    expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
+    expect(toPaymentRecord({ ...payment, payable: { amount: 18, currency: 'EUR' } }, { siteId: 'xm', methods: [], newBalance: null, plan: null, today: '2026-12-20' }).payable).toBeNull()
+    expect(toPaymentRecord({ ...payment, payable: { amount: 10, currency: 'usd' } }, { siteId: 'xm', methods: [], newBalance: null, plan: null, today: '2026-12-20' })).toMatchObject({ payable: 10, payableCurrency: 'USD' })
   })
 
   it('uses the currency of each historical order even when its channel suggests another one', () => {
@@ -196,14 +216,14 @@ describe('order mapping', () => {
   })
 
   it('does not substitute a selected amount or a credited balance for an incomplete payment price', () => {
-    const context = { siteId: 'xm', newBalance: 32, plan: null, today: '2026-12-20' } as const
+    const context = { siteId: 'xm', methods: [], newBalance: 32, plan: null, today: '2026-12-20' } as const
     for (const payable of [null, { amount: 18, currency: 'EUR' }, { amount: 0, currency: 'CNY' }, { amount: Infinity, currency: 'USD' }]) {
       expect(toPaymentRecord({ ...payment, payable }, context)).toMatchObject({ payable: null, payableCurrency: null })
     }
   })
 
   it('maps the original quote independently from the actual checkout and never borrows its currency', () => {
-    const context = { siteId: 'xm', newBalance: null, plan: null, today: '2026-12-20' } as const
+    const context = { siteId: 'xm', methods: [], newBalance: null, plan: null, today: '2026-12-20' } as const
     for (const [code, currency] of [[' usd ', 'USD'], ['CNY', 'CNY'], ['EUR', null], ['', null]] as const) {
       const confirmation = { quoted: { amount: 3.15, currency: code } }
       expect(toPaymentRecord({ ...payment, confirmation }, context)).toMatchObject({

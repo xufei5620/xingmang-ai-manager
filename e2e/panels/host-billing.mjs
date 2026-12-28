@@ -428,6 +428,10 @@ export default function register({ check, open, visit }) {
   // 两种方式的名字撞在一起时，按钮、付款弹窗和交出去的渠道都得是同一种。
   for (const [title, methods, wanted] of [
     ['a code that only looks like Stripe', [['alipay', '支付宝', 'epay'], ['Stripe', 'Stripe', 'epay'], ['stripe', 'Stripe', 'stripe']], [['alipay', '支付宝'], ['Stripe', 'Stripe'], ['stripe', '国际支付']]],
+    ['two methods of one name', [['alipay_direct', '支付宝', 'epay'], ['alipay', 'alipay', 'epay']], [['alipay_direct', '支付宝 1'], ['alipay', '支付宝 2']]],
+    ['two methods of one name the other way round', [['alipay', 'alipay', 'epay'], ['alipay_direct', '支付宝', 'epay']], [['alipay', '支付宝 1'], ['alipay_direct', '支付宝 2']]],
+    ['an ordinary method named like Stripe', [['card', '国际\u200b支付', 'epay'], ['stripe', 'Stripe', 'stripe']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
+    ['an ordinary method named like Stripe after it', [['stripe', 'Stripe', 'stripe'], ['card', '国际支付', 'epay']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
     ['Stripe named like another method', [['alipay', '支付宝', 'epay'], ['stripe', '支付宝', 'stripe']], [['alipay', '支付宝'], ['stripe', '国际支付']]],
   ]) {
     check(`recharge orders through the method on the button with ${title}`, async (page) => {
@@ -446,6 +450,37 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  for (const reversed of [false, true]) {
+    check(`recharge can still pay through the one of two methods with a low enough minimum, ${reversed ? 'last' : 'first'}`, async (page) => {
+      const paymentMethods = [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 100 }, { type: 'alipay_direct', displayName: '支付宝', provider: 'epay', minTopup: 1 }]
+      if (!reversed) paymentMethods.reverse()
+      await openRecharge(page, { offer: { paymentMethods } })
+      await option(page, '$60').click()
+      const label = `支付宝 ${reversed ? 2 : 1}`
+      await settings(page).getByRole('radio', { name: `支付宝 ${reversed ? 1 : 2}`, exact: true }).click()
+      await tier(page, '最低充值 $100').waitFor()
+      await settings(page).getByRole('radio', { name: label, exact: true }).click()
+      await tier(page, '立即支付 ¥54').click()
+      await payDialog(page).getByRole('heading', { name: `等待${label}付款`, exact: true }).waitFor()
+      assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay_direct' }]])
+    })
+  }
+
+  check('recharge asks again when the chosen method was renamed before paying', async (page) => {
+    const methods = (name) => [{ type: 'alipay', displayName: name, provider: 'epay', minTopup: 1 }]
+    await openRecharge(page, { offer: { paymentMethods: methods('支付宝') } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await page.evaluate((paymentMethods) => { window.fakeHost.offer = { paymentMethods } }, methods('微信支付'))
+    await tier(page, '立即支付 ¥54').click()
+    await page.getByText('充值信息已变化，请核对后重新付款。').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await settings(page).getByRole('radio', { name: '微信支付', exact: true }).waitFor()
+    await tier(page, '立即支付 ¥54').click()
+    await payDialog(page).getByRole('heading', { name: '等待微信支付付款', exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay' }]])
+  })
 
   check('recharge rechecks the gift even when the payable amount has not changed', async (page) => {
     await openRecharge(page)

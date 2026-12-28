@@ -31,6 +31,7 @@ export function revealPayment(payments: Payments, tradeNo: string): void {
 
 interface PaymentFlowOptions {
   readonly siteId: PaymentContext['siteId']
+  readonly methods: PaymentContext['methods']
   readonly balance: number | null
   readonly today: Day
   readBalance(): Promise<number | null>
@@ -84,7 +85,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const dialog = payTwice
     ? (
         <PayTwiceDialog
-          payment={toPaymentRecord(payTwice, { siteId: options.siteId, newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
+          payment={toPaymentRecord(payTwice, { siteId: options.siteId, methods: options.methods, newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
           onCopy={(text) => copyText(text, showToast)}
           onPayAnyway={() => controller.answerPayTwice(true, payTwice)}
           onCancel={() => controller.answerPayTwice(false, payTwice)}
@@ -93,7 +94,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     : payment && state.open
     ? (
         <PaymentDialog
-          payment={toPaymentRecord(payment, { siteId: options.siteId, newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
+          payment={toPaymentRecord(payment, { siteId: options.siteId, methods: options.methods, newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
           previousBalance={state.previousBalance}
           canReopen={payment.canReopen}
           busy={state.busy || state.placing}
