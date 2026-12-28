@@ -1214,6 +1214,18 @@ describe('chat session in a conversation', () => {
     expect(notes).toEqual(['网络连接失败'])
   })
 
+  it.each(['CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
+    const { session, sendMessage, view } = await openTalk()
+    session.noteBalance(0, '$0.00')
+    sendMessage.mockResolvedValueOnce(uiErr(code, '请检查'))
+    session.say('talk-1', '继续')
+    await settle()
+    session.noteBalance(20, '$20.00')
+    expect(view('talk-1')?.outgoing?.status).toMatchObject({ kind: 'blocked', code })
+    expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
   it('offers to go on after a recharge only in the conversation that ran out of balance', async () => {
     const { session, stored, view } = await openTalk()
     stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
@@ -1489,6 +1501,24 @@ describe('attachments', () => {
     expect(view('talk-1')).toMatchObject({ text: '看图', attachments: [], outgoing: undefined })
     expect(notes).toEqual(['附件已失效，请重新添加。'])
     expect(sent).toHaveLength(1)
+  })
+
+  it('ignores a stale retry after recovering progress, without blocking the next empty turn', async () => {
+    const { session, sent, stored } = await open()
+    stored.set('talk-2', createFakeConversation('talk-2', { messages: [
+      createFakeMessage('q1', 'turn-1', 'user', '已经做过'),
+      { ...createFakeMessage('a1', 'turn-1', 'assistant', '做了一半'), status: 'failed', hasProgress: true },
+      createFakeMessage('q2', 'turn-2', 'user', '还没开始'),
+      { ...createFakeMessage('a2', 'turn-2', 'system', '回答失败'), status: 'failed', hasProgress: false },
+    ] }))
+    session.open('talk-2')
+    await settle()
+    session.retry('talk-2', 'turn-1')
+    await settle()
+    expect(sent).toEqual([])
+    session.retry('talk-2', 'turn-2')
+    await settle()
+    expect(sent.map(input => input.text)).toEqual(['还没开始'])
   })
 
   it('never repeats a question without the files it came with', async () => {

@@ -69,6 +69,10 @@ export interface CodexLoopbackUpstreamTarget {
 
 export interface CodexLoopbackUpstreamError {
   readonly statusCode: number
+  /** An error inside a successful HTTP response, not an HTTP rejection. */
+  readonly inStream?: true
+  /** Earlier data was not a confirmed heartbeat, including malformed or oversized lines. */
+  readonly answerStarted?: true
   readonly code?: string
   readonly kind?: string | null
   readonly message: string
@@ -452,6 +456,7 @@ export async function startCodexLoopbackGateway(
     apiKey: string | undefined,
     onUsage: (usage: NativeChatTokenUsage) => void,
     onError: (errRecord: CodexLoopbackUpstreamError) => void,
+    answerStarted = false,
   ): void {
     if (!isPlainObject(parsed)) return
     const responseObj = isPlainObject(parsed.response) ? parsed.response : undefined
@@ -474,6 +479,8 @@ export async function startCodexLoopbackGateway(
       const status = typeof errSub?.status === 'number' ? errSub.status : 502
       onError({
         statusCode: status,
+        inStream: true,
+        ...(answerStarted ? { answerStarted: true as const } : {}),
         ...(code ? { code } : {}),
         ...(kind ? { kind } : {}),
         message: msg || 'Upstream stream error',
@@ -688,6 +695,7 @@ export async function startCodexLoopbackGateway(
         }
 
         const sseDecoder = isSse ? new StringDecoder('utf8') : null
+        let answerStarted = false
         let sseBuffer = ''
         let sseLineOverflow = false
         const jsonChunks: Buffer[] = []
@@ -696,14 +704,25 @@ export async function startCodexLoopbackGateway(
 
         const processSseLine = (rawLine: string) => {
           const line = rawLine.trim()
-          if (!line || !line.startsWith('data:')) return
-          const payload = line.slice(5).trim()
-          if (!payload || payload === '[DONE]') return
-          try {
-            recordUsageFromParsed(JSON.parse(payload), targetApiKey, setUsageForRequest, setErrorForRequest)
-          } catch {
-            // Ignore malformed or partial JSON lines in stream metadata extraction.
+          const isData = line.startsWith('data:')
+          // 历史站排队保活后可能直接接普通 JSON，只认整行的错误对象，不从正文或工具参数里找。
+          if (!isData && !line.startsWith('{')) return
+          const payload = isData ? line.slice(5).trim() : line
+          if (!payload) return
+          if (payload === '[DONE]' || (!isData && Buffer.byteLength(rawLine) > maxErrorBodyBytes)) {
+            answerStarted = true
+            return
           }
+          try {
+            const parsed: unknown = JSON.parse(payload)
+            if (isPlainObject(parsed) && parsed.type === 'ping' && Object.keys(parsed).length === 1) return
+            if (isData || (isPlainObject(parsed) && isPlainObject(parsed.error))) {
+              recordUsageFromParsed(parsed, targetApiKey, setUsageForRequest, setErrorForRequest, answerStarted)
+            }
+          } catch {
+            // 无法确认前面只有保活时，后续报错不能用来提示客户充值。
+          }
+          answerStarted = true
         }
 
         await readBoundedResponseChunks(
@@ -731,12 +750,15 @@ export async function startCodexLoopbackGateway(
                   sseBuffer = sseBuffer.slice(newlineIndex + 1)
                   if (Buffer.byteLength(line, 'utf8') <= maxSseLineBytes) {
                     processSseLine(line)
+                  } else {
+                    answerStarted = true
                   }
                   newlineIndex = sseBuffer.indexOf('\n')
                 }
                 if (Buffer.byteLength(sseBuffer, 'utf8') > maxSseLineBytes) {
                   sseBuffer = ''
                   sseLineOverflow = true
+                  answerStarted = true
                 }
               }
             } else if (!jsonInspectOverflow) {

@@ -6,7 +6,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
-import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent } from '../types'
+import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
+import { take } from '../service-scope'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
   assessAppliedCodexPermission,
@@ -59,6 +61,7 @@ function makeAdapterForScenario(options: {
   closeGraceMs?: number
   resolveAttachment?: NativeChatAttachmentResolver
   getSensitiveValues?: () => readonly string[]
+  getQuotaContext?: () => NativeChatQuotaContext
   windowsExecutionMode?: 'trusted-only' | 'same-user'
   env?: NodeJS.ProcessEnv
 }) {
@@ -76,6 +79,7 @@ function makeAdapterForScenario(options: {
     closeGraceMs: options.closeGraceMs ?? 200,
     ...(options.resolveAttachment ? { resolveAttachment: options.resolveAttachment } : {}),
     ...(options.getSensitiveValues ? { getSensitiveValues: options.getSensitiveValues } : {}),
+    ...(options.getQuotaContext ? { getQuotaContext: options.getQuotaContext } : {}),
     ...(options.windowsExecutionMode ? { windowsExecutionMode: options.windowsExecutionMode } : {}),
     env: {
       ...options.env,
@@ -98,6 +102,7 @@ function makeAdapterForScenario(options: {
 }
 
 afterEach(async () => {
+  await cleanUpServices()
   await Promise.all(
     openServers.splice(0).map((s) => new Promise<void>((resolve) => s.close(() => resolve()))),
   )
@@ -1124,56 +1129,191 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     },
   )
 
-  it('prioritizes insufficient_quota and context_length_exceeded by upstream err.code/kind before status fallback', async () => {
-    const projectDir = trackTempDir('xm-codex-errcode-')
-
-    const quotaUpstream = await startMockResponsesUpstream((_req, _body, res) => {
-      res.writeHead(500, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { code: 'insufficient_quota', message: 'quota exhausted' } }))
+  it.each([
+    ['queued JSON', '', '', 'turn-failed'],
+    ['queued SSE', '', '', 'turn-failed'],
+    ['HTTP 403', '', '', 'turn-failed'],
+    ['queued SSE', ' \n', '  ', 'turn-failed'],
+    ['queued JSON', '已回答', '', 'turn-completed'],
+    ['HTTP 403', '', '最终回答', 'turn-completed'],
+    ['no error', '', '', 'turn-completed'],
+  ] as const)('handles a Codex success after %s with delta %j and final message %j as %s', async (format, delta, finalMessage, expected) => {
+    const projectFolder = trackTempDir('xm-codex-empty-')
+    let hits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      hits++
+      if (format === 'HTTP 403') {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"ping"}\r\n\r\n'.repeat(2))
+      const refusal = JSON.stringify({ error: { type: 'billing_error', message: 'insufficient balance' } })
+      if (format === 'no error') res.end('data: [DONE]\n\n')
+      else res.end(format === 'queued JSON' ? refusal : `event: error\ndata: ${refusal}\n\n`)
     })
-    const quotaObj = makeAdapterForScenario({
-      upstreamBaseUrl: quotaUpstream,
+    const { adapter } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      getQuotaContext: () => ({ siteId: format === 'HTTP 403' ? 'xm' : 'api' }),
       scenario: {
         hitGatewayOnTurn: true,
-        failTurnError: { message: 'upstream failed' },
+        streamDeltas: delta ? [{ channel: 'text', delta }] : [],
+        finalMessage,
       },
     })
-    const gQuota = createNativeChatGuard(quotaObj.adapter)
-    const quotaEvents: NativeChatGuardEvent[] = []
-    gQuota.subscribe((e) => quotaEvents.push(e))
-    const oq = await gQuota.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
-    expect(oq.ok).toBe(true)
-    if (oq.ok) {
-      await gQuota.sendMessage({ requestId: 'req-quota-500', nativeSessionId: oq.data.nativeSessionId, text: 'hi' })
-      await vi.waitFor(() => expect(quotaEvents.some((e) => e.type === 'turn-failed')).toBe(true))
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((event) => events.push(event))
+    try {
+      const opened = await guard.openOrResumeSession({ projectFolder, permissionMode: 'ask' })
+      if (!opened.ok) throw new Error(opened.error.code)
+      await guard.sendMessage({ requestId: 'req-empty', nativeSessionId: opened.data.nativeSessionId, text: 'hi' })
+      const terminal = () => events.filter((event) => event.type === 'turn-completed' || event.type === 'turn-failed')
+      await vi.waitFor(() => expect(terminal()).toHaveLength(1))
+      expect(hits).toBe(1)
+      expect(terminal()).toMatchObject([expected === 'turn-failed'
+        ? { type: expected, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } }
+        : { type: expected, ...(delta || finalMessage ? { text: finalMessage || delta } : {}) }])
+      expect(JSON.stringify(events)).not.toMatch(/insufficient balance|剩余额度: 0/)
+    } finally {
+      await guard.close()
     }
-    const quotaFail = quotaEvents.find((e) => e.type === 'turn-failed')
-    expect(quotaFail && quotaFail.type === 'turn-failed' ? quotaFail.error.code : null).toBe('INSUFFICIENT_BALANCE')
-    await gQuota.close()
+  })
 
-    const ctxUpstream = await startMockResponsesUpstream((_req, _body, res) => {
-      res.writeHead(400, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'too long' } }))
+  it.each([
+    ['xm', 'a newline', { streamDeltas: [{ channel: 'text', delta: '\n' }] }, false],
+    ['api', 'a space', { streamDeltas: [{ channel: 'text', delta: ' ' }] }, false],
+    ['xm', 'a blank final answer', { streamDeltas: [], finalMessage: ' \t\n' }, false],
+    ['api', 'blank reasoning', { streamDeltas: [{ channel: 'reasoning', delta: '　\n' }] }, false],
+    ['xm', 'a command then a blank answer', { streamDeltas: [], emitActionItem: true, finalMessage: ' ' }, true],
+    ['api', 'actual reasoning', { streamDeltas: [{ channel: 'reasoning', delta: '已分析' }] }, true],
+    ['xm', 'a partial reply', { streamDeltas: [{ channel: 'text', delta: '第一步' }], failTurnError: { message: 'failed' } }, true],
+  ] as const)('reports the %s wallet refusal to the chat service according to progress after %s', async (siteId, _name, scenario, hasProgress) => {
+    let hits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      hits++
+      res.writeHead(403, { 'content-type': 'application/json' })
+      const error = siteId === 'xm'
+        ? { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }
+        : { type: 'billing_error', message: 'insufficient balance' }
+      res.end(JSON.stringify({ error }))
     })
-    const ctxObj = makeAdapterForScenario({
-      upstreamBaseUrl: ctxUpstream,
-      scenario: {
-        hitGatewayOnTurn: true,
-        failTurnError: { message: 'upstream failed' },
+    const f = chatFixture({}, {
+      listAccountModels: async () => ['gpt-5'],
+      createRuntime: ({ lease }) => {
+        const { adapter } = makeAdapterForScenario({
+          upstreamBaseUrl, getQuotaContext: () => ({ siteId: lease.siteId }),
+          scenario: { ...scenario, hitGatewayOnTurn: true },
+        })
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => hits > 0, getSensitiveValues: () => [] }
       },
     })
-    const gCtx = createNativeChatGuard(ctxObj.adapter)
-    const ctxEvents: NativeChatGuardEvent[] = []
-    gCtx.subscribe((e) => ctxEvents.push(e))
-    const oc = await gCtx.openOrResumeSession({ projectFolder: projectDir, permissionMode: 'ask' })
-    expect(oc.ok).toBe(true)
-    if (oc.ok) {
-      await gCtx.sendMessage({ requestId: 'req-ctx-400', nativeSessionId: oc.data.nativeSessionId, text: 'hi' })
-      await vi.waitFor(() => expect(ctxEvents.some((e) => e.type === 'turn-failed')).toBe(true))
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
+    const id = await f.create()
+    const receipt = take(await f.send(id))
+    await f.idle()
+    const error = hasProgress
+      ? { code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' }
+      : { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' }
+    expect(f.events.filter(event => event.type === 'turn-failed' || event.type === 'turn-completed')).toMatchObject([
+      { type: 'turn-failed', error, hasProgress, requestSent: true },
+    ])
+    const detail = await f.read(id)
+    expect(detail).toMatchObject({
+      runState: 'failed', lastStopHasProgress: hasProgress, lastStopRequestSent: true,
+      lastStopReason: hasProgress ? null : 'insufficient-balance',
+    })
+    expect(detail.messages.at(-1)).toMatchObject({ status: 'failed', failure: error, hasProgress, requestSent: true })
+    expect(take(await f.send(id))).toEqual(receipt)
+    expect(hits).toBe(1)
+  })
+
+  it.each([
+    ['gateway', { siteId: 'xm' }, 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE'],
+    ['gateway', { siteId: 'api' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['gateway', { siteId: 'api' }, 200, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['gateway', { siteId: 'xm' }, 200, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 200, { code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 200, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 403, { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['native', { siteId: 'api' }, 403, { type: 'billing_error', message: 'api key 每周限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['disconnect', { siteId: 'xm' }, 403, { code: 'insufficient_quota', message: '上游返回：用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 403, { message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 500, { code: 'insufficient_quota', message: 'quota exhausted' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 402, { message: 'Payment Required' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_KEY_LIMIT'],
+    ['gateway', { siteId: 'api' }, 403, { code: 'API_KEY_EXPIRED', message: 'expired credential' }, 'TOOL_NOT_CONFIGURED'],
+    ['gateway', { siteId: 'xm' }, 429, { code: 'rate_limit_error', message: 'too many requests' }, 'PROVIDER_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, 'SUBSCRIPTION_LIMIT'],
+    ['gateway', { siteId: 'xm', hasBalance: true }, 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 400, { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'too long' }, 'CONTEXT_FULL'],
+    ['gateway', { siteId: 'xm' }, 413, { message: 'too large' }, 'ATTACHMENT_LIMIT_EXCEEDED'],
+    ['disconnect', { siteId: 'api' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['disconnect', { siteId: 'xm' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['native', { siteId: 'api' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['native', { siteId: 'xm' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+  ] as const)('classifies Codex quota failures via %s for %j with HTTP %i and %j as %s', async (route, context, status, error, expected) => {
+    const projectFolder = trackTempDir('xm-codex-errcode-')
+    let hits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      hits++
+      if (status === 200) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(`data: ${JSON.stringify({ error })}\n\n`)
+        return
+      }
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error }))
+    })
+    const { adapter } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      getQuotaContext: () => context,
+      scenario: {
+        hitGatewayOnTurn: route !== 'native',
+        exitAfterStream: route === 'disconnect',
+        failTurnError: route === 'native'
+          ? { statusCode: status, error, customerSafe: true, customerMessage: 'unsafe upstream message' }
+          : { message: 'upstream failed' },
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((event) => events.push(event))
+    try {
+      const opened = await guard.openOrResumeSession({ projectFolder, permissionMode: 'ask' })
+      if (!opened.ok) throw new Error(opened.error.code)
+      await guard.sendMessage({ requestId: 'req-quota', nativeSessionId: opened.data.nativeSessionId, text: 'hi' })
+      const terminal = route === 'disconnect' ? 'disconnected' : 'turn-failed'
+      await vi.waitFor(() => expect(events.some((event) => event.type === terminal)).toBe(true))
+      expect(hits).toBe(route === 'native' ? 0 : 1)
+      const failures = events.filter((event) => event.type === 'turn-failed' || event.type === 'disconnected')
+      expect(failures.map((event) => event.type)).toEqual(route === 'disconnect' ? ['turn-failed', 'disconnected'] : ['turn-failed'])
+      expect(JSON.stringify(events)).not.toContain(error.message)
+      expect(JSON.stringify(events)).not.toContain('unsafe upstream message')
+      for (const failure of failures) {
+        expect(failure.error).toMatchObject({ code: expected, chatErrorCode: expected })
+        if (error.message.includes('no active subscription')) expect(failure.error.customerMessage).toContain('没有生效的订阅')
+        if (error.message.includes('限额已用完')) {
+          expect(failure.error.customerMessage).toContain(route === 'native' ? '每周' : '5小时')
+          expect(failure.error.customerMessage).not.toContain('改额度')
+        }
+        if (expected === 'INSUFFICIENT_BALANCE') {
+          expect(failure.error.actionHint).toBe('topup')
+        } else {
+          expect(failure.error.actionHint).not.toBe('topup')
+          expect(failure.error.customerMessage).not.toContain('充值')
+        }
+        if (expected === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+          expect(failure.error).toMatchObject({ actionHint: 'retry', retryable: true })
+        }
+      }
+    } finally {
+      await guard.close()
     }
-    const ctxFail = ctxEvents.find((e) => e.type === 'turn-failed')
-    expect(ctxFail && ctxFail.type === 'turn-failed' ? ctxFail.error.code : null).toBe('CONTEXT_FULL')
-    await gCtx.close()
   })
 
   it('routes item/tool/requestUserInput to question-requested/respondQuestion without fabricating answers for skipped or idless questions', async () => {

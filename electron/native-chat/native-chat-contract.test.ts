@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { restoreQuotaFailure, toStoredQuotaFailure } from './types'
 import {
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
@@ -107,6 +108,271 @@ afterEach(() => {
 })
 
 describe('electron/native-chat shared contract, guard, and fake adapter', () => {
+  it('round-trips only quota choices and a safe display tail, never the relay reply', () => {
+    for (const [siteId, error] of [
+      ['api', { type: 'billing_error', message: 'api key 5小时限额已用完' }],
+      ['api', { type: 'billing_error', message: 'daily usage limit exceeded' }],
+      ['xm', { message: 'token quota is not enough, token remain quota: private-detail' }],
+      ['xm', { message: '订阅额度不足或未配置订阅: no active subscription' }],
+      ['xm', { message: '订阅额度已用完' }],
+      ['xm', { message: '用户额度不足' }],
+      ['api', { code: 'insufficient_quota' }],
+    ] as const) {
+      const failure = mapErrorToNativeChatError({ statusCode: 403, error }, { quotaContext: { siteId, keyTail: 'aB29' } })
+      const stored = toStoredQuotaFailure(failure)
+      expect(stored).toBeDefined()
+      expect(JSON.stringify(stored)).not.toMatch(/customerMessage|private|billing_error|充值/)
+      expect(restoreQuotaFailure(stored)).toEqual(failure)
+    }
+    for (const bad of [null, 'INSUFFICIENT_BALANCE', [], { code: 'UNAUTHENTICATED' },
+      { code: 'INSUFFICIENT_BALANCE', reason: 'inactive' }, { code: 'SUBSCRIPTION_LIMIT', keyTail: 'aB29' },
+      { code: 'CHAT_KEY_LIMIT', keyTail: 'private-detail' }, { code: 'CHAT_KEY_LIMIT', reason: 'arbitrary' },
+      { code: 'INSUFFICIENT_BALANCE', message: 'private-detail' }]) {
+      expect(restoreQuotaFailure(bad)).toBeUndefined()
+    }
+  })
+
+  it.each([
+    ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'API key 额度已用完' }],
+    ['xm', 403, { code: 'pre_consume_token_quota_failed', message: '用户额度不足, 剩余额度: 0' }],
+    ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'daily usage limit exceeded' }],
+    ['api', 403, { code: 'API_KEY_QUOTA_EXHAUSTED', message: 'Insufficient account balance' }],
+    ['api', 403, { type: 'billing_error', code: 'API_KEY_QUOTA_EXHAUSTED', message: 'insufficient balance' }],
+    ['api', 401, { type: 'billing_error', message: 'insufficient balance' }],
+    ['api', 429, { type: 'billing_error', message: 'insufficient balance' }],
+    ['api', 200, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance', type: 'new_api_error' }],
+    ['api', 403, { type: 'API_KEY_QUOTA_EXHAUSTED', code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }],
+    ['xm', 403, { type: 'pre_consume_token_quota_failed', code: 'insufficient_user_quota', message: '用户额度不足' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, token quota is not enough' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, API_KEY_QUOTA_EXHAUSTED' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '预扣费额度失败, pre_consume_token_quota_failed' }],
+    ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 来自上游' }],
+    ['xm', 403, { type: 'new_api_error', code: 'insufficient_quota', message: '用户额度不足' }],
+    ['xm', 403, { type: 'new_api_error', message: 'user quota is not enough' }],
+    ['xm', 403, { type: 'new_api_error', message: '用户额度不足, 订阅额度不足' }],
+    ['xm', 403, { type: 'new_api_error', message: '预扣费额度失败, API_KEY_QUOTA_EXHAUSTED' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, 订阅额度不足' }],
+    ['xm', 403, { message: '用户额度不足, 剩余额度: 0' }],
+    ['api', 403, { message: 'Insufficient account balance' }],
+    ['api', 403, { code: 'INSUFFICIENT_BALANCE' }],
+    ['api', 403, { message: 'INSUFFICIENT_BALANCE Insufficient account balance' }],
+    ['xm', 403, { message: 'insufficient_user_quota 用户额度不足' }],
+    ['xm', 403, { code: 'insufficient_quota', message: '上游服务返回：用户额度不足' }],
+    ['api', 403, { code: 'insufficient_quota', message: 'Upstream provider error: insufficient account balance' }],
+    ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Provider quota exceeded' }],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '渠道错误：预扣费额度失败' }],
+    ['xm', 200, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }],
+    ['xm', 200, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }],
+    ['xm', 200, { message: 'API key 额度已用完' }],
+    ['api', 200, { message: 'Insufficient account balance' }],
+  ] as const)('never attributes a conflicting or forwarded quota reply to the customer: %s %i %j', (siteId, statusCode, error) => {
+    const result = mapErrorToNativeChatError({ statusCode, error }, { quotaContext: { siteId } })
+    expect(result).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    expect(mapErrorToNativeChatError(result)).toEqual(result)
+  })
+
+  it.each(['5小时', '每日', '每周', '每月'])('explains the %s reset without suggesting a change to the total cap', period => {
+    const error = { type: 'billing_error', message: 'api key ' + period + '限额已用完' }
+    const result = mapErrorToNativeChatError({ statusCode: 403, error }, { quotaContext: { siteId: 'api', keyTail: 'aB29' } })
+    expect(result.code).toBe('CHAT_KEY_LIMIT')
+    expect(result.customerMessage).toContain(period)
+    expect(result.customerMessage).toContain('恢复')
+    expect(result.customerMessage).toContain('尾号 aB29')
+    expect(result.customerMessage).not.toMatch(/改额度|调高|充值/)
+    expect(result.actionHint).not.toBe('configure-tool')
+    expect(mapErrorToNativeChatError(result)).toEqual(result)
+  })
+
+  it.each([
+    ['订阅额度不足或未配置订阅: no active subscription', 'SUBSCRIPTION_LIMIT', '没有生效的订阅'],
+    ['订阅额度不足或未配置订阅', 'SUBSCRIPTION_LIMIT', '检查订阅'],
+    ['token quota is not enough, token remain quota: ＄0.001000, need quota: ＄0.050000', 'CHAT_KEY_LIMIT', '剩余额度不足'],
+  ])('keeps a refusal distinct from exhausting a limit: %s', (message, code, label) => {
+    const result = mapErrorToNativeChatError({ statusCode: 403, error: { message } }, { quotaContext: { siteId: 'xm' } })
+    expect(result.code).toBe(code)
+    expect(result.customerMessage).toContain(label)
+    expect(result.customerMessage).not.toMatch(/用完|充值|0\.001000/)
+    expect(mapErrorToNativeChatError(result)).toEqual(result)
+  })
+
+  it('keeps confirmed total key and subscription exhaustion actionable', () => {
+    const key = mapErrorToNativeChatError({ statusCode: 429, error: { message: 'API key 额度已用完' } }, { quotaContext: { siteId: 'api' } })
+    expect(key.customerMessage).toContain('改额度')
+    const subscription = mapErrorToNativeChatError({ statusCode: 403, error: { message: '订阅额度已用完' } }, { quotaContext: { siteId: 'xm' } })
+    expect(subscription.customerMessage).toContain('订阅额度已用完')
+  })
+
+  it.each([
+    'insufficient_quota', 'insufficient quota', 'insufficient balance', 'usageLimitExceeded',
+    'You exceeded your current quota, please check your plan and billing details.',
+    'INSUFFICIENT  QUOTA', 'usage_limit_exceeded', 'Insufficient account balance',
+    '单日请求数已达上限', '剩余额度: 0, 组织限额超出', 'model budget exhausted',
+  ])('does not suggest a top-up when the xm refusal also quotes %s', hint => {
+    for (const prefix of ['用户额度不足', '预扣费额度失败']) {
+      for (const code of [undefined, 'insufficient_user_quota']) {
+        const error = { type: 'new_api_error', code, message: prefix + ', ' + hint }
+        const failure = mapErrorToNativeChatError({ statusCode: 403, type: 'error', error }, { quotaContext: { siteId: 'xm' } })
+        expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry', retryable: true })
+        expect(failure.customerMessage).not.toContain('充值')
+      }
+    }
+  })
+
+  it.each([
+    [500, 'INVALID_API_KEY'], [502, 'invalid api key'], [503, 'API_KEY_EXPIRED'],
+    [200, 'API_KEY_DISABLED'], [403, '上游返回：无效的令牌'], [401, 'provider: invalid api key'],
+  ] as const)('does not send the customer to settings for an upstream credential error on HTTP %i (%s)', (statusCode, message) => {
+    for (const siteId of ['xm', 'api'] as const) {
+      const failure = mapErrorToNativeChatError({ statusCode, error: { message } }, { quotaContext: { siteId } })
+      expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    }
+  })
+
+  it.each([
+    '用户额度不足, 剩余额度: 0', '预扣费额度失败, 剩余额度: 0',
+    '用户额度不足, 剩余额度: ＄0.000000 (request id: r1)',
+    '预扣费额度失败, 用户剩余额度: ＄0.010000, 需要预扣费额度: ＄0.050000',
+  ])(
+    'recognizes the typed Claude wallet refusal without a code only on the matching site and status: %s', message => {
+      const reply = { type: 'error', error: { type: 'new_api_error', message } }
+      const quotaContext = { siteId: 'xm' } as const
+      const failure = mapErrorToNativeChatError({ statusCode: 403, ...reply }, { quotaContext })
+      expect(failure).toMatchObject({ code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' })
+      expect(mapErrorToNativeChatError(failure)).toEqual(failure)
+      for (const [statusCode, context] of [
+        [403, undefined], [403, { siteId: 'api' }], [403, { ...quotaContext, hasBalance: true }],
+        [200, quotaContext], [401, quotaContext], [429, quotaContext], [undefined, quotaContext],
+      ] as const) {
+        expect(mapErrorToNativeChatError({ statusCode, ...reply }, { quotaContext: context })).toMatchObject({
+          code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry',
+        })
+      }
+    },
+  )
+
+  it.each([
+    ['xm', 'insufficient_user_quota', '用户额度不足', 'pre_consume_token_quota_failed'],
+    ['api', 'INSUFFICIENT_BALANCE', 'Insufficient account balance', 'API_KEY_QUOTA_EXHAUSTED'],
+  ] as const)('rejects contradictory inner and outer quota types on %s', (siteId, code, message, keyType) => {
+    for (const type of [keyType, 'subscription_quota_exceeded']) {
+      for (const reply of [
+        { type, error: { code, message } },
+        { type: 'error', error: { code, message, type } },
+      ]) {
+        const failure = mapErrorToNativeChatError({ statusCode: 403, ...reply }, { quotaContext: { siteId } })
+        expect(failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+      }
+    }
+  })
+
+  it('does not lose conflicting origin evidence outside a nested error', () => {
+    const quotaContext = { siteId: 'api' } as const
+    for (const refusal of [
+      { code: 'INSUFFICIENT_BALANCE' },
+      { statusCode: 403, code: 'API_KEY_QUOTA_EXHAUSTED', error: { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' } },
+      { statusCode: 403, code: 'INSUFFICIENT_BALANCE', error: { message: 'Insufficient account balance' } },
+      { statusCode: 403, message: 'API key 额度已用完', error: { type: 'billing_error', message: 'insufficient balance' } },
+      { statusCode: 403, type: 'upstream_error', error: { message: 'Insufficient account balance' } },
+      { code: 'INSUFFICIENT_BALANCE', error: { message: '上游服务返回：用户额度不足' } },
+      { statusCode: 403, message: 'third-party upstream: insufficient account balance' },
+    ]) {
+      expect(mapErrorToNativeChatError(refusal, { quotaContext }).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    }
+  })
+
+  it('does not infer exhaustion or accept a display tail from a relay prepayment error', () => {
+    const error = { code: 'pre_consume_token_quota_failed', message: '对话密钥（尾号 ABCD）' }
+    const failure = mapErrorToNativeChatError({ statusCode: 403, error }, { quotaContext: { siteId: 'xm' } })
+    expect(failure.customerMessage).toContain('剩余额度不足')
+    expect(failure.customerMessage).not.toMatch(/已用完|ABCD/)
+  })
+
+  it.each([
+    ['xm', 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'INSUFFICIENT_BALANCE'],
+    ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅' }, 'SUBSCRIPTION_LIMIT'],
+    ['xm', 403, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, 'CHAT_KEY_LIMIT'],
+    ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_KEY_LIMIT'],
+    ['api', 403, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['api', 200, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
+    ['api', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'INSUFFICIENT_BALANCE'],
+    ['api', 403, { code: 'insufficient_balance', message: 'Not enough credits' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['api', 403, { type: 'billing_error', message: 'daily usage limit exceeded' }, 'SUBSCRIPTION_LIMIT'],
+    ['api', 403, { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['xm', 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['xm', 403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['api', 403, { code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['xm', 402, { code: 'insufficient_balance', message: 'Payment Required' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['api', 402, { message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['api', 429, { code: 'insufficient_quota', message: 'You exceeded your current quota' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['xm', 429, { message: 'insufficient quota' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['xm', 429, { message: 'rate_limit_exceeded' }, 'PROVIDER_RESPONSE_FAILED'],
+  ] as const)('keeps the right remedy across repeated normalization for %s %i %j', (siteId, statusCode, error, expected) => {
+    const result = mapErrorToNativeChatError({ statusCode, error }, { quotaContext: { siteId } })
+    expect(result.code).toBe(expected)
+    expect(result.actionHint === 'topup').toBe(expected === 'INSUFFICIENT_BALANCE')
+    expect(mapErrorToNativeChatError(result)).toEqual(result)
+    expect(result.customerMessage).not.toMatch(/insufficient|billing_error|Payment Required/i)
+  })
+
+  it.each(['third-party-upstream', 'model-provider', 'x-upstream-error', 'no available channels', 'all providers failed'])(
+    'does not offer a top-up for a matching pair wrapped by %s', type => {
+      const error = { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }
+      const result = mapErrorToNativeChatError({ statusCode: 403, type, error }, { quotaContext: { siteId: 'api' } })
+      expect(result).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    },
+  )
+
+  it('keeps raw statusless refusals distinct from an already verified decision', () => {
+    for (const [siteId, error] of [
+      ['api', { type: 'billing_error', message: 'insufficient balance' }],
+      ['api', { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }],
+      ['xm', { code: 'insufficient_user_quota', message: '用户额度不足' }],
+    ] as const) {
+      const options = { quotaContext: { siteId } }
+      const verified = mapErrorToNativeChatError({ statusCode: 403, error }, options)
+      expect(verified.actionHint).toBe('topup')
+      expect(mapErrorToNativeChatError(verified, options)).toEqual(verified)
+      expect(mapErrorToNativeChatError({ error }, options)).toMatchObject({
+        code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry',
+      })
+    }
+  })
+
+  it.each([403, 402, 500])('respects HTTP %i in the native tool frame when the gateway has no record', status => {
+    const error = { code: 'insufficient_user_quota', message: '用户额度不足' }
+    for (const frame of [
+      { error, apiErrorStatus: status },
+      { error, codexErrorInfo: { httpConnectionFailed: { httpStatusCode: status } } },
+    ]) {
+      const failure = mapErrorToNativeChatError(frame, { quotaContext: { siteId: 'xm' } })
+      expect(failure.code).toBe(status === 403 ? 'INSUFFICIENT_BALANCE' : 'MODEL_TEMPORARILY_UNAVAILABLE')
+    }
+  })
+
+  it('accepts matching code and wording in a plain site response', () => {
+    for (const [siteId, code, message] of [
+      ['xm', 'insufficient_user_quota', 'user quota is not enough'],
+      ['api', 'INSUFFICIENT_BALANCE', 'Insufficient account balance'],
+    ] as const) {
+      const result = mapErrorToNativeChatError({ statusCode: 403, code, message }, { quotaContext: { siteId } })
+      expect(result).toMatchObject({ code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' })
+      expect(mapErrorToNativeChatError(result)).toEqual(result)
+    }
+  })
+
+  it('never recommends a top-up for ambiguous upstream wording, an unknown billing site or a contradictory wallet', () => {
+    for (const hint of ['insufficient_quota', 'insufficient balance', 'insufficient quota', 'usageLimitExceeded', 402]) {
+      expect(mapToChatErrorCode(hint)).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    }
+    const error = { statusCode: 403, error: { type: 'billing_error', message: 'insufficient balance' } }
+    expect(mapErrorToNativeChatError(error).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    expect(mapErrorToNativeChatError({ code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' },
+      { quotaContext: { siteId: 'xm' } }).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    expect(mapErrorToNativeChatError(error, { quotaContext: { siteId: 'api', hasBalance: true } }).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    expect(mapErrorToNativeChatError({ statusCode: 403, error: { message: '用户额度不足' } },
+      { quotaContext: { siteId: 'xm', hasBalance: true } }).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+  })
+
   it('aligns permission modes, interaction modes, approval decisions, and event taxonomy with core contract', () => {
     expect(NATIVE_CHAT_PERMISSION_MODES).toEqual(CHAT_PERMISSION_MODES)
     expect(NATIVE_CHAT_INTERACTION_MODES).toEqual(CHAT_INTERACTION_MODES)
@@ -550,7 +816,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     })
     await guard.sendMessage({ nativeSessionId, requestId: 'req-turn-fail', text: 'fail event' })
     const failedEvent = events.find((e) => e.type === 'turn-failed')
-    expect(failedEvent?.type === 'turn-failed' && failedEvent.error.code).toBe('INSUFFICIENT_BALANCE')
+    expect(failedEvent?.type === 'turn-failed' && failedEvent.error.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
 
     events.length = 0
     adapter.setScriptForRequest('req-disconnect', {
@@ -848,7 +1114,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(mapToChatErrorCode('ENOENT')).toBe('TOOL_NOT_INSTALLED')
     expect(mapToChatErrorCode('ECONNREFUSED')).toBe('NETWORK_ERROR')
     expect(mapToChatErrorCode(401)).toBe('UNAUTHENTICATED')
-    expect(mapToChatErrorCode(402)).toBe('INSUFFICIENT_BALANCE')
+    expect(mapToChatErrorCode(402)).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
     expect(mapToChatErrorCode(403)).toBe('BACKEND_GUARD_BLOCKED')
     expect(mapToChatErrorCode(503)).toBe('NETWORK_ERROR')
 
@@ -1202,8 +1468,8 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       { message: 'Request rejected: insufficient balance on account' },
       { fallbackCode: 'PROVIDER_RESPONSE_FAILED' },
     )
-    expect(inferred.code).toBe('INSUFFICIENT_BALANCE')
-    expect(inferred.chatErrorCode).toBe('INSUFFICIENT_BALANCE')
+    expect(inferred.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    expect(inferred.chatErrorCode).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
 
     const fallbackOpaque = mapErrorToNativeChatError(
       { message: 'opaque upstream glitch without known keywords' },
@@ -1230,8 +1496,8 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       error: { message: 'insufficient balance' } as unknown as ReturnType<typeof mapErrorToNativeChatError>,
     })
     const failed = events.find((e) => e.type === 'turn-failed')
-    expect(failed?.type === 'turn-failed' && failed.error.code).toBe('INSUFFICIENT_BALANCE')
-    expect(failed?.type === 'turn-failed' && failed.error.chatErrorCode).toBe('INSUFFICIENT_BALANCE')
+    expect(failed?.type === 'turn-failed' && failed.error.code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    expect(failed?.type === 'turn-failed' && failed.error.chatErrorCode).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
   })
 
   it('hardens shared-reference & *_key redaction, duplicate respondApproval, post-close requestId cache, and async open cleanup timeout', async () => {
@@ -1517,7 +1783,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     r2({ requestId: 'req-p2', nativeSessionId: open2.data.nativeSessionId, turnId: 'turn-p2', accepted: true })
     await p2
 
-    expect(pendingEvents.some((e) => e.type === 'turn-failed' && e.error.code === 'INSUFFICIENT_BALANCE')).toBe(true)
+    expect(pendingEvents.some((e) => e.type === 'turn-failed' && e.error.code === 'MODEL_TEMPORARILY_UNAVAILABLE')).toBe(true)
     // 第 2 轮已在 turn-failed 收口，后续无 ID usage 绝不可穿透
     pendingAdapter.emitEvent({
       type: 'usage',
@@ -2202,7 +2468,7 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
     const xm403 = mapErrorToNativeChatError({
       statusCode: 403,
       error: { code: 'insufficient_user_quota', message: '预扣费额度失败, 用户额度不足' },
-    })
+    }, { quotaContext: { siteId: 'xm' } })
     expect(xm403.code).toBe('INSUFFICIENT_BALANCE')
     expect(xm403.customerMessage).toContain('余额不足')
 
@@ -2210,19 +2476,19 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
       statusCode: 403,
       error: { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' },
     })
-    expect(xmKeyLimit403.code).toBe('INSUFFICIENT_BALANCE')
+    expect(xmKeyLimit403.code).toBe('CHAT_KEY_LIMIT')
     expect(xmKeyLimit403.customerMessage).toContain('上限')
 
     const sub2api403 = mapErrorToNativeChatError({
       statusCode: 403,
       error: { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' },
-    })
+    }, { quotaContext: { siteId: 'api' } })
     expect(sub2api403.code).toBe('INSUFFICIENT_BALANCE')
 
     const sub2apiBilling = mapErrorToNativeChatError({
       statusCode: 403,
       error: { type: 'billing_error', message: 'insufficient balance' },
-    })
+    }, { quotaContext: { siteId: 'api' } })
     expect(sub2apiBilling.code).toBe('INSUFFICIENT_BALANCE')
 
     const rawEnglishErr = mapErrorToNativeChatError(new Error('ENOENT: no such file /secret/path/cli'))
@@ -3281,6 +3547,9 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       ACCOUNT_SWITCHED: true,
       INVALID_INPUT: true,
       INSUFFICIENT_BALANCE: true,
+      CHAT_KEY_LIMIT: true,
+      SUBSCRIPTION_LIMIT: true,
+      MODEL_TEMPORARILY_UNAVAILABLE: true,
       BACKEND_GUARD_BLOCKED: true,
       TOOL_NOT_INSTALLED: true,
       TOOL_NOT_CONFIGURED: true,

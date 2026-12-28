@@ -1,4 +1,5 @@
 import { redactSecretPatterns } from '../redaction-patterns'
+import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
   ChatConversationDetail,
@@ -67,10 +68,46 @@ export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
       current.interactionMode !== entry.interactionMode || current.fastMode !== entry.fastMode) reject('BACKEND_GUARD_BLOCKED')
 }
 
+function lastTurnAnswered(room: ChatRoom): boolean {
+  const last = room.messages.at(-1)
+  if (!last || last.failure || last.stopReason) return false
+  if (last.role === 'assistant') return last.status === 'completed' && !!last.content.trim()
+  // A trailing step or compaction notice can be on a page of its own.
+  // Neither its status nor the mere existence of earlier pages proves a reply.
+  if (followsCompletedAnswer(last)) return true
+  if (!last.activity && (last.role !== 'system' || last.status !== 'completed' || last.question)) return false
+  for (let i = room.messages.length - 2; i >= 0; i--) {
+    const message = room.messages[i]
+    if (message.turnId !== last.turnId || message.role === 'user') return false
+    if (message.role === 'assistant' && message.status === 'completed' && message.content.trim()) return true
+  }
+  return false
+}
+
 export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversationSummary {
   const r = room.record
   const live = room.live
   const pending = live?.pending()
+  // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
+  const quota = r.receipts.at(-1)?.quota
+  const last = room.messages.at(-1)
+  // An individual step cannot confirm a quota failure. A work-only turn
+  // interrupted outside billing can still have made progress before disconnect.
+  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
+    && ((!last.activity && (last.status === 'failed' || last.status === 'stopped'))
+      || r.lastStopReason === 'network-disconnected' || r.lastStopReason === 'app-restarted'))
+  const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
+    ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
+  // Only the live stream and a matched receipt supply requestSent. A tool's
+  // unrelated failure may carry the same generic code after a partial answer.
+  const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread'
+    || (last?.requestSent !== undefined && last.failure?.code === expected))
+  // A cancelled approval may never reach native history. Keep the explicit
+  // stop if it came after the last saved answer (tools can round to seconds).
+  const stoppedLater = r.lastStopReason === 'user-stopped' && last && last.createdAt.slice(0, 19) < r.updatedAt.slice(0, 19)
+  const finished = r.lastStopReason && !r.activeTurnId && !stoppedLater && lastTurnAnswered(room)
+  const lastStopReason = finished || (r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE'))
+    ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
@@ -80,8 +117,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed ? 'failed' : 'idle',
-    lastStopReason: r.lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
+    lastStopReason, lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',

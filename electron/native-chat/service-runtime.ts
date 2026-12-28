@@ -1,5 +1,6 @@
+import { lowBalanceDollars } from '../balance-alerts'
 import type { ProviderId } from '../catalog'
-import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
+import { chatKeyDisplayTail, ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { deepSeekCodexModels } from '../deepseek-platform'
@@ -16,12 +17,13 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
-import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatTiming } from './types'
+import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatQuotaContext, type NativeChatTiming } from './types'
 
 export { createNativeChatAccountModels } from './service-runtime-groups'
 
 export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
   currentLease(): UiAccountLease | null
+  latestBalance?(): { quota: number; quotaPerUnit: number; readAt: number } | null
   routes: Pick<RelayEndpointRoutingSnapshot, 'lines'>
   coordinator: Pick<ChatCredentialCoordinator, 'resolveCredential'>
   codexhostHost: CodexhostHost
@@ -137,6 +139,18 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       try { assertCurrent(); return true } catch { return false }
     }
 
+    function getQuotaContext(): NativeChatQuotaContext {
+      if (!current()) return { siteId: lease.siteId }
+      const site = { siteId: lease.siteId, keyTail: active?.apiKey && chatKeyDisplayTail(active.apiKey) }
+      const balance = deps.latestBalance?.()
+      if (!balance || !Number.isFinite(balance.quota) || !Number.isFinite(balance.quotaPerUnit) || balance.quotaPerUnit <= 0) return site
+      // A tiny remainder can genuinely fail prepayment. Only contradict a
+      // refusal with a recent reading outside the app's low-balance range.
+      const age = Date.now() - balance.readAt
+      if (!(age >= 0 && age < 60_000)) return site
+      return { ...site, hasBalance: balance.quota / balance.quotaPerUnit >= lowBalanceDollars }
+    }
+
     function assertTurn(turn: Turn): void {
       // An old lookup may resolve after a stop and a new turn, even with the
       // same request id. It must neither publish a key nor revoke the new turn.
@@ -167,7 +181,8 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       } catch (error) {
         try {
           assertTurn(turn)
-          throw safeAccountError(error)
+          const context = getQuotaContext()
+          throw safeAccountError(error, error instanceof ChatKeyQuotaExhaustedError ? { ...context, keyTail: error.keyTail } : context)
         } finally {
           revoke(turn)
         }
@@ -188,7 +203,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         return { turn, baseUrl, apiKey: turn.apiKey }
       } catch (error) {
         revoke(turn)
-        throw safeAccountError(error)
+        throw safeAccountError(error, getQuotaContext())
       }
     }
 
@@ -231,6 +246,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       switch (providerId) {
         case 'codex':
           return createCodexNativeChatAdapter({
+            getQuotaContext,
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
             ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
@@ -238,6 +254,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
           })
         case 'claude':
           return createClaudeNativeChatAdapter({
+            getQuotaContext,
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
             resolveCommand: resolveTool, toolMemory: deps.claudeTools, readPreferences: deps.readClaudePreferences,
             onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
@@ -248,6 +265,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
           })
         case 'dsh':
           return createDeepSeekNativeChatAdapter({
+            getQuotaContext,
             codexhostHost: deps.codexhostHost, resolveAttachment, getSensitiveValues,
             resolveRuntime: async ({ purpose }) => {
               assertCurrent()

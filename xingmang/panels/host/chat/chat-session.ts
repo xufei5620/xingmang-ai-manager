@@ -127,6 +127,7 @@ const maximumTitleLength = 40
 const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
   'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
+  'CHAT_KEY_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE',
 ])
 
 /** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
@@ -1005,7 +1006,10 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
     retry(id: string, turnId: string) {
-      const asked = conversation(id)?.detail?.messages.find((message) => message.turnId === turnId && message.role === 'user')
+      const messages = conversation(id)?.detail?.messages
+      // 历史记录补齐后，旧按钮的回调也不能把已经做过的事从头再发。
+      if (!messages || messages.some(message => message.turnId === turnId && message.hasProgress)) return
+      const asked = messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
       const skills = (asked.skillIds ?? []).map(toChosenSkill)
       if (!asked.attachments?.length) return void submit(id, asked.content, false, [], skills)

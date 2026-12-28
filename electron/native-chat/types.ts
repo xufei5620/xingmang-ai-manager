@@ -2,6 +2,7 @@ import {
   classifyRelayQuotaFailure,
   classifySub2apiBillingFailure,
   extractRelayErrorDetail,
+  matchRelayQuotaFailureMessage,
   relayQuotaFailureMessages,
 } from '../relay-quota-failure'
 
@@ -83,6 +84,9 @@ export type ChatErrorCode =
   | 'ACCOUNT_SWITCHED'
   | 'INVALID_INPUT'
   | 'INSUFFICIENT_BALANCE'
+  | 'CHAT_KEY_LIMIT'
+  | 'SUBSCRIPTION_LIMIT'
+  | 'MODEL_TEMPORARILY_UNAVAILABLE'
   | 'BACKEND_GUARD_BLOCKED'
   | 'TOOL_NOT_INSTALLED'
   | 'TOOL_NOT_CONFIGURED'
@@ -685,6 +689,9 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   ACCOUNT_SWITCHED: true,
   INVALID_INPUT: true,
   INSUFFICIENT_BALANCE: true,
+  CHAT_KEY_LIMIT: true,
+  SUBSCRIPTION_LIMIT: true,
+  MODEL_TEMPORARILY_UNAVAILABLE: true,
   BACKEND_GUARD_BLOCKED: true,
   TOOL_NOT_INSTALLED: true,
   TOOL_NOT_CONFIGURED: true,
@@ -747,11 +754,10 @@ const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
   modelProviderNotConfigured: 'TOOL_NOT_CONFIGURED',
   contextWindowExceeded: 'CONTEXT_FULL',
   context_length_exceeded: 'CONTEXT_FULL',
-  usageLimitExceeded: 'INSUFFICIENT_BALANCE',
-  insufficient_quota: 'INSUFFICIENT_BALANCE',
-  insufficient_user_quota: 'INSUFFICIENT_BALANCE',
-  insufficientBalance: 'INSUFFICIENT_BALANCE',
-  INSUFFICIENT_BALANCE: 'INSUFFICIENT_BALANCE',
+  usageLimitExceeded: 'MODEL_TEMPORARILY_UNAVAILABLE',
+  insufficient_quota: 'MODEL_TEMPORARILY_UNAVAILABLE',
+  insufficient_user_quota: 'MODEL_TEMPORARILY_UNAVAILABLE',
+  insufficientBalance: 'MODEL_TEMPORARILY_UNAVAILABLE',
   unauthorized: 'UNAUTHENTICATED',
   authentication_error: 'UNAUTHENTICATED',
   invalid_api_key: 'TOOL_NOT_CONFIGURED',
@@ -794,7 +800,10 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   UNAUTHENTICATED: '当前账号未登录或登录已过期，请重新登录后再试。',
   ACCOUNT_SWITCHED: '当前账号已切换，当前对话已失效，请重新打开。',
   INVALID_INPUT: '操作未完成，请重试。',
-  INSUFFICIENT_BALANCE: '当前账号可用余额或订阅额度不足，请先充值或调整扣费方式。',
+  INSUFFICIENT_BALANCE: relayQuotaFailureMessages.balance,
+  CHAT_KEY_LIMIT: '对话密钥的额度上限已用完，请在「设置 › API Key」中选择「改额度」调高上限。',
+  SUBSCRIPTION_LIMIT: '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  MODEL_TEMPORARILY_UNAVAILABLE: '这个模型暂时用不了，换一个模型试试',
   BACKEND_GUARD_BLOCKED: '当前操作未通过安全校验或策略拦截，无法继续执行。',
   TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
   TOOL_NOT_CONFIGURED: '当前对话工具尚未完成配置，请检查当前账号配置或自有凭据。',
@@ -903,6 +912,9 @@ export const NATIVE_CHAT_GUARD_MESSAGES = {
 const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, UiActionHint>>> = {
   UNAUTHENTICATED: 'sign-in',
   INSUFFICIENT_BALANCE: 'topup',
+  CHAT_KEY_LIMIT: 'configure-tool',
+  SUBSCRIPTION_LIMIT: 'choose-other-payment',
+  MODEL_TEMPORARILY_UNAVAILABLE: 'retry',
   TOOL_NOT_INSTALLED: 'install-tool',
   TOOL_NOT_CONFIGURED: 'configure-tool',
   PERMISSION_MODE_REQUIRED: 'configure-tool',
@@ -916,6 +928,7 @@ const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, 
 }
 
 const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
+  'MODEL_TEMPORARILY_UNAVAILABLE',
   'NETWORK_ERROR',
   'PROVIDER_RESPONSE_FAILED',
   'PROVIDER_UNAVAILABLE',
@@ -942,13 +955,247 @@ export function isNativeChatErrorCode(value: unknown): value is NativeChatErrorC
 
 function mapHttpStatusToChatErrorCode(statusCode: number): ChatErrorCode | null {
   if (statusCode === 401) return 'UNAUTHENTICATED'
-  if (statusCode === 402) return 'INSUFFICIENT_BALANCE'
+  if (statusCode === 402) return 'MODEL_TEMPORARILY_UNAVAILABLE'
   if (statusCode === 403) return 'BACKEND_GUARD_BLOCKED'
   if (statusCode === 404) return 'MODEL_UNAVAILABLE'
   if (statusCode === 408 || statusCode === 502 || statusCode === 503 || statusCode === 504) return 'NETWORK_ERROR'
   if (statusCode === 413) return 'CONTEXT_FULL'
   if (statusCode === 429 || statusCode >= 500) return 'PROVIDER_RESPONSE_FAILED'
   if (statusCode >= 400) return 'INVALID_INPUT'
+  return null
+}
+
+export interface NativeChatQuotaContext {
+  readonly siteId: 'xm' | 'api'
+  readonly keyTail?: string
+  /** Only a recent reading of this account can contradict a wallet refusal. */
+  readonly hasBalance?: boolean
+}
+
+type QuotaPeriod = '每日' | '每周' | '每月' | `${number}小时`
+
+// Only these choices may cross a restart. Never store a provider message,
+// account balance or credential in the conversation index.
+export type StoredQuotaFailure =
+  | { code: 'INSUFFICIENT_BALANCE' | 'MODEL_TEMPORARILY_UNAVAILABLE' }
+  | { code: 'CHAT_KEY_LIMIT'; reason?: 'remaining' | QuotaPeriod; keyTail?: string }
+  | { code: 'SUBSCRIPTION_LIMIT'; reason?: 'inactive' | 'exhausted' | QuotaPeriod }
+
+function isQuotaPeriod(value: unknown): value is QuotaPeriod {
+  return typeof value === 'string' && /^(?:[1-9]\d{0,2}小时|每日|每周|每月)$/.test(value)
+}
+
+function quotaPeriod(text: string): QuotaPeriod | undefined {
+  const period = /([1-9]\d{0,2}小时|每日|每周|每月)限额已用完/.exec(text)?.[1]
+  if (isQuotaPeriod(period)) return period
+  if (/daily usage limit exceeded/i.test(text)) return '每日'
+  if (/weekly usage limit exceeded/i.test(text)) return '每周'
+  if (/monthly usage limit exceeded/i.test(text)) return '每月'
+  return undefined
+}
+
+export function toStoredQuotaFailure(
+  { code, customerMessage }: Pick<NativeChatNormalizedError, 'code' | 'customerMessage'>,
+): StoredQuotaFailure | undefined {
+  if (code === 'INSUFFICIENT_BALANCE' || code === 'MODEL_TEMPORARILY_UNAVAILABLE') return { code }
+  if (code === 'CHAT_KEY_LIMIT') {
+    const keyTail = /^对话密钥（尾号 ([A-Za-z0-9_-]{4})）/.exec(customerMessage)?.[1]
+    const reason = customerMessage.includes('剩余额度不足') ? 'remaining' : quotaPeriod(customerMessage)
+    return { code, ...(keyTail && { keyTail }), ...(reason && { reason }) }
+  }
+  if (code === 'SUBSCRIPTION_LIMIT') {
+    const reason = customerMessage.includes('没有生效的订阅') ? 'inactive'
+      : customerMessage.includes('订阅额度已用完') ? 'exhausted' : quotaPeriod(customerMessage)
+    return { code, ...(reason && { reason }) }
+  }
+  return undefined
+}
+
+function quotaFailure(failure: StoredQuotaFailure): NativeChatNormalizedError {
+  const { code } = failure
+  let customerMessage = NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+  let actionHint = DEFAULT_ACTION_HINT_BY_CODE[code]
+  if (failure.code === 'CHAT_KEY_LIMIT') {
+    const key = failure.keyTail ? `对话密钥（尾号 ${failure.keyTail}）` : '对话密钥'
+    if (isQuotaPeriod(failure.reason)) {
+      customerMessage = `${key}的${failure.reason}限额已用完，下一周期开始时自动恢复。`
+      actionHint = 'retry'
+    } else if (failure.reason === 'remaining') {
+      customerMessage = `${key}的剩余额度不足以支付本次请求，请在「设置 › API Key」中选择「改额度」调高上限。`
+    } else {
+      customerMessage = customerMessage.replace('对话密钥', key)
+    }
+  } else if (failure.code === 'SUBSCRIPTION_LIMIT') {
+    if (failure.reason === 'inactive') customerMessage = '没有生效的订阅，请检查订阅或调整扣费方式。'
+    if (failure.reason === 'exhausted') customerMessage = '订阅额度已用完，请查看订阅或调整扣费方式。'
+    if (isQuotaPeriod(failure.reason)) customerMessage = `订阅的${failure.reason}限额已用完，下一周期开始时自动恢复。`
+  }
+  return { code, chatErrorCode: code, customerMessage, retryable: RETRYABLE_ERROR_CODES.has(code), actionHint }
+}
+
+export function restoreQuotaFailure(value: unknown): NativeChatNormalizedError | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'code')) return
+  const { code, reason, keyTail } = value as Record<string, unknown>
+  const keys = Object.keys(value)
+  if (code === 'INSUFFICIENT_BALANCE' || code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+    if (keys.length === 1) return quotaFailure({ code })
+  } else if (code === 'CHAT_KEY_LIMIT') {
+    if (keys.some(key => key !== 'code' && key !== 'reason' && key !== 'keyTail')) return
+    if (keyTail !== undefined && (typeof keyTail !== 'string' || !/^[A-Za-z0-9_-]{4}$/.test(keyTail))) return
+    if (reason === undefined || reason === 'remaining' || isQuotaPeriod(reason)) return quotaFailure({ code, reason, keyTail })
+  } else if (code === 'SUBSCRIPTION_LIMIT') {
+    if (keys.some(key => key !== 'code' && key !== 'reason')) return
+    if (reason === undefined || reason === 'inactive' || reason === 'exhausted' || isQuotaPeriod(reason)) return quotaFailure({ code, reason })
+  }
+  return undefined
+}
+
+// Recover the same safe choice across the gateway, adapter and guard, even
+// after the original payload was discarded. Only render our own sentences.
+export function describeChatQuota(
+  code: NativeChatErrorCode,
+  detail: string,
+  context?: NativeChatQuotaContext,
+  previous?: string,
+): NativeChatNormalizedError {
+  if (code === 'TOOL_NOT_CONFIGURED') {
+    return { code, chatErrorCode: code, customerMessage: relayQuotaFailureMessages.keyInvalid, retryable: false, actionHint: 'retry' }
+  }
+  if (code === 'INSUFFICIENT_BALANCE' && !context?.hasBalance) return quotaFailure({ code })
+  if (code === 'CHAT_KEY_LIMIT') {
+    const tail = context?.keyTail ?? /^对话密钥（尾号 ([A-Za-z0-9_-]{4})）/.exec(previous ?? '')?.[1]
+    const keyTail = tail && /^[A-Za-z0-9_-]{4}$/.test(tail) ? tail : undefined
+    const reason = quotaPeriod(detail) ?? (/pre_consume_token_quota_failed|token quota is not enough|剩余额度不足|令牌额度不足/i.test(detail) ? 'remaining' : undefined)
+    return quotaFailure({ code, reason, keyTail })
+  }
+  if (code === 'SUBSCRIPTION_LIMIT') {
+    const reason = /no active subscription|没有生效的订阅|订阅已失效/i.test(detail) ? 'inactive'
+      : quotaPeriod(detail) ?? (/订阅额度已用完|subscription[_ ](?:quota|limit)[_ ](?:exceeded|exhausted)/i.test(detail) ? 'exhausted' : undefined)
+    return quotaFailure({ code, reason })
+  }
+  return quotaFailure({ code: 'MODEL_TEMPORARILY_UNAVAILABLE' })
+}
+
+function pointsUpstream(text: string, payload: unknown): boolean {
+  const marker = /上游|渠道|供应商|服务商|(?:^|[^a-z0-9])(?:upstream|provider|channel)s?(?:[^a-z0-9]|$)/i
+  if (marker.test(text)) return true
+  // The outer error type can contradict an otherwise exact nested refusal.
+  if (!payload || typeof payload !== 'object' || !('error' in payload)) return false
+  const { type, code, message } = payload as Record<string, unknown>
+  return [type, code, message].some(value => typeof value === 'string' && marker.test(value))
+}
+
+// Native failure frames can be all we have if the gateway has no record.
+function nativeHttpStatus(payload: unknown): number | undefined {
+  if (!payload || typeof payload !== 'object') return
+  if ('apiErrorStatus' in payload && typeof payload.apiErrorStatus === 'number') return payload.apiErrorStatus
+  const info = 'codexErrorInfo' in payload && payload.codexErrorInfo
+  if (!info || typeof info !== 'object' || !('httpConnectionFailed' in info)) return
+  const failed = info.httpConnectionFailed
+  if (failed && typeof failed === 'object' && 'httpStatusCode' in failed && typeof failed.httpStatusCode === 'number') {
+    return failed.httpStatusCode
+  }
+}
+
+// A relay can append an unrelated upstream refusal to its own error. Accept
+// only the wallet sentence, its amount fields and the site's request ID.
+function isXmWalletMessage(message: string): boolean {
+  const [reason, remaining, required, extra] = message.split(/[,，]/, 4).map(part => part.trim())
+  if (reason !== '用户额度不足' && reason !== '预扣费额度失败') return false
+  if (remaining === undefined) return true
+  if (reason === '预扣费额度失败' && remaining === '用户额度不足' && required === undefined) return true
+  if (!/^(?:用户)?剩余额度[:：]\s*[$＄]?-?\d+(?:\.\d+)?$/.test(remaining)) return false
+  return required === undefined || (reason === '预扣费额度失败' && extra === undefined
+    && /^需要预扣费额度[:：]\s*[$＄]?\d+(?:\.\d+)?$/.test(required))
+}
+
+// A code in an outer wrapper, a quoted code in the message, or a translated
+// sentence alone is not evidence that the customer's wallet was refused.
+function confirmsWalletRefusal(
+  site: NativeChatQuotaContext['siteId'] | undefined,
+  status: number | undefined,
+  payload: unknown,
+): boolean {
+  if (!site || (status !== 403 && status !== 200) || !payload || typeof payload !== 'object' || Array.isArray(payload)) return false
+  const outer = payload as Record<string, unknown>
+  const source = outer.error ?? outer
+  if (typeof source !== 'object' || Array.isArray(source)) return false
+  const { code, message, type } = source as Record<string, unknown>
+  if (typeof message !== 'string') return false
+  // A second error type can refer to a key or subscription even when the
+  // nested code and message agree. Only accept the site's own envelope.
+  const siteType = site === 'xm' ? 'new_api_error' : 'billing_error'
+  for (const value of [type, outer.type]) {
+    if (value != null && value !== 'error' && value !== siteType && value !== code) return false
+  }
+  if (source !== outer) {
+    if (outer.code != null && outer.code !== code) return false
+    // A gateway record can repeat the exact detail it extracted from this same envelope.
+    if (typeof outer.message === 'string' && outer.message.trim()
+        && outer.message !== message && outer.message !== extractRelayErrorDetail(payload)) return false
+  }
+  if (site === 'api' && type === 'billing_error') {
+    // This check also runs after queue heartbeats. Its type is the only
+    // identifier on the historical site's normal two-field envelope.
+    return (code == null || code === 'INSUFFICIENT_BALANCE') && classifySub2apiBillingFailure(payload) === 'balance'
+  }
+  if (status !== 403) return false
+  if (site === 'api') return code === 'INSUFFICIENT_BALANCE' && /^insufficient account balance$/i.test(message.trim())
+  // The Claude envelope drops the new-api code. Its type must be on the
+  // refusal itself, and only the two original wallet messages qualify.
+  const detail = message.trim().replace(/\(request id: [\w-]{1,128}\)$/i, '').trimEnd()
+  const original = isXmWalletMessage(detail)
+  if (code == null) return type === 'new_api_error' && original
+  return code === 'insufficient_user_quota' && (original || /^user quota is not enough$/i.test(detail))
+}
+
+// A relay can forward the model provider's own billing error verbatim. Only the
+// billing dialect of the active site may direct the customer to top up. In
+// particular, new-api shares one code between wallets and subscriptions.
+export function classifyChatQuotaError(
+  statusCode: number | undefined,
+  payload: unknown,
+  detail: string,
+  context?: NativeChatQuotaContext,
+): NativeChatErrorCode | null {
+  statusCode ??= nativeHttpStatus(payload)
+  const text = [extractRelayErrorDetail(payload), detail].filter(Boolean).join(' ')
+  const unavailable = 'MODEL_TEMPORARILY_UNAVAILABLE'
+  const wallet = context?.hasBalance ? unavailable : 'INSUFFICIENT_BALANCE'
+  const known = matchRelayQuotaFailureMessage(text)
+  // The general classifier treats a bare 402 as a wallet refusal. For chat we
+  // need the actual evidence in the response, even when delivered inside SSE.
+  const kind = known ?? classifyRelayQuotaFailure(statusCode === 401 ? 401 : 403, text)
+  const subscription = /订阅额度不足|订阅额度已用完|未配置订阅|no active subscription|subscription[_ ](?:quota|limit)[_ ](?:exceeded|exhausted)/i.test(text)
+  const billing = /billing_error/i.test(text)
+  const ambiguous = /insufficient[_ ]?(?:balance|quota)|usageLimitExceeded|exceeded your current quota|余额不足|额度不足/i.test(text)
+  // A forwarded refusal can quote our own wording, even on HTTP 403.
+  // Heartbeats are special: only the historical site's own billing recheck
+  // can still reject a request after the HTTP stream opened.
+  if (statusCode === 402) return unavailable
+  if (kind || subscription || billing || ambiguous) {
+    if (pointsUpstream(text, payload)) return unavailable
+    if (kind === 'keyInvalid' && statusCode === 200) return unavailable
+    if (statusCode === 200 && (context?.siteId !== 'api' || !billing)) return unavailable
+    if (statusCode !== undefined && ![200, 401, 403, 429].includes(statusCode)) return unavailable
+  }
+  // new-api also uses insufficient_user_quota for a subscription. Its own
+  // subscription wording is actionable unless a wallet refusal contradicts it.
+  if (kind === 'balance' || classifySub2apiBillingFailure(payload) === 'balance') {
+    if (subscription) {
+      return /用户额度不足|预扣费额度失败|user quota is not enough|insufficient[_ ](?:account )?balance/i.test(text)
+        ? unavailable : 'SUBSCRIPTION_LIMIT'
+    }
+    return confirmsWalletRefusal(context?.siteId, statusCode, payload) ? wallet : unavailable
+  }
+  if (kind === 'keyLimit') return 'CHAT_KEY_LIMIT'
+  if (kind === 'keyInvalid') return 'TOOL_NOT_CONFIGURED'
+  if (subscription) return 'SUBSCRIPTION_LIMIT'
+  if (context?.siteId === 'api' && billing) {
+    if (/api key\s*(?:\d+小时|每日|每周|每月)?限额已用完/i.test(text)) return 'CHAT_KEY_LIMIT'
+    if (/(?:daily|weekly|monthly) usage limit exceeded/i.test(text)) return 'SUBSCRIPTION_LIMIT'
+  }
+  if (ambiguous || billing) return unavailable
   return null
 }
 
@@ -967,19 +1214,8 @@ function inferSpecificChatErrorCodeFromMessage(message: string): ChatErrorCode |
   ) {
     return 'CONTEXT_FULL'
   }
-  if (
-    lower.includes('insufficient_user_quota')
-    || lower.includes('用户额度不足')
-    || lower.includes('预扣费额度失败')
-    || lower.includes('订阅额度不足')
-    || lower.includes('insufficient account balance')
-    || lower.includes('insufficient balance')
-    || lower.includes('insufficient_quota')
-    || lower.includes('insufficient quota')
-    || lower.includes('余额不足')
-  ) {
-    return 'INSUFFICIENT_BALANCE'
-  }
+  const quota = classifyChatQuotaError(undefined, undefined, message)
+  if (quota) return quota
   if (
     lower.includes('unauthorized')
     || lower.includes('authentication')
@@ -1049,6 +1285,10 @@ export function mapToChatErrorCode(
 export interface MapErrorToNativeChatOptions {
   readonly fallbackCode?: NativeChatErrorCode
   readonly redact?: (text: string) => string
+  readonly quotaContext?: NativeChatQuotaContext
+  /** The redacted envelope is evidence only. It cannot set a UI message or action. */
+  readonly quotaPayload?: unknown
+  readonly inStream?: boolean
 }
 
 export function mapErrorToNativeChatError(
@@ -1096,35 +1336,26 @@ export function mapErrorToNativeChatError(
     rawMessage = error
   }
 
-  // 优先复用 electron/relay-quota-failure.ts 识别两站 401/402/403/429 配额与计费故障，避免误判为安全拦截。
-  const relayDetail = [
-    extractRelayErrorDetail(error),
-    rawMessage,
-    typeof rawCode === 'string' ? rawCode : '',
-    rawKind ?? '',
-  ].filter(Boolean).join(' ')
-  // Step 1 共享契约层尚未绑定账号站点域上下文，先兼容两站计费/额度格式；Step 2 接入站点上下文后按历史账号域收窄 classifySub2apiBillingFailure。
-  const sub2apiBilling = classifySub2apiBillingFailure(error)
-  const relayQuota = sub2apiBilling ?? (
-    statusCode !== undefined
-      ? classifyRelayQuotaFailure(statusCode, relayDetail)
-      : (/insufficient_user_quota|用户额度不足|预扣费额度失败|订阅额度不足|pre_consume_token_quota_failed|INSUFFICIENT_BALANCE|Insufficient account balance/i.test(relayDetail)
-          ? classifyRelayQuotaFailure(403, relayDetail)
-          : null)
-  )
-
-  if (relayQuota !== null) {
-    const code: ChatErrorCode =
-      relayQuota === 'keyInvalid' ? 'TOOL_NOT_CONFIGURED' : 'INSUFFICIENT_BALANCE'
-    const actionHint: UiActionHint =
-      explicitActionHint ?? (relayQuota === 'balance' ? 'topup' : relayQuota === 'keyLimit' ? 'configure-tool' : 'retry')
-    return {
-      code,
-      chatErrorCode: code,
-      customerMessage: explicitCustomerMessage ?? relayQuotaFailureMessages[relayQuota],
-      retryable: explicitRetryable ?? false,
-      actionHint,
-    }
+  // The adapter, guard and service can normalize the same failure in turn.
+  // Keep the adapter's decision after the original site and payload are gone.
+  const classified = rawCode === 'CHAT_KEY_LIMIT' || rawCode === 'SUBSCRIPTION_LIMIT'
+    || rawCode === 'MODEL_TEMPORARILY_UNAVAILABLE' || rawCode === 'INSUFFICIENT_BALANCE' ? rawCode : null
+  const payload = options.quotaPayload ?? error
+  const nested = payload && typeof payload === 'object' && 'error' in payload
+  const normalized = !nested && !options.inStream && statusCode === undefined && !rawMessage
+    && (classified !== 'INSUFFICIENT_BALANCE' || !options.quotaContext
+      || (error && typeof error === 'object' && 'chatErrorCode' in error && error.chatErrorCode === classified))
+  const quota = classified && (error instanceof NativeChatAdapterError || normalized)
+    ? classified
+    : classifyChatQuotaError(options.inStream ? 200 : statusCode, payload, [rawMessage, rawKind].filter(Boolean).join(' '), options.quotaContext)
+  if (quota) {
+    const previous = error && typeof error === 'object' && 'chatErrorCode' in error
+      && error.chatErrorCode === quota && 'customerMessage' in error && typeof error.customerMessage === 'string'
+      ? error.customerMessage : undefined
+    const trusted = previous ?? (error instanceof NativeChatAdapterError ? explicitCustomerMessage : undefined)
+    const detail = trusted ?? [rawMessage, extractRelayErrorDetail(payload)].join(' ')
+    const failure = describeChatQuota(quota, detail, options.quotaContext, trusted)
+    return { ...failure, customerMessage: redact(failure.customerMessage).trim() || failure.customerMessage }
   }
 
   let code: NativeChatErrorCode

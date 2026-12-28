@@ -298,6 +298,20 @@ describe('chat credential coordinator', () => {
     expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
   })
 
+  it.each(['服务返回 429：API key 额度已用完', '模型查询失败，服务返回 401'])('identifies the capped chat key by its display tail only for %s', async message => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-private-X7a9' }
+    const context = setup({ cached: [cached], keys: [{
+      id: 3, name: cached.keyName, maskedKey: '', group: cached.group, status: 4, remainQuota: 0,
+      unlimitedQuota: false, usedQuota: 500, createdAt: '', expiredAt: null, accessedAt: null,
+    }] })
+    vi.mocked(context.modelService.fetchAvailableModels).mockRejectedValueOnce(new Error(message))
+    const error = await context.coordinator.resolveCredential(cached.group).catch((cause: unknown) => cause)
+    expect(error).toMatchObject({ keyTail: 'X7a9', message: chatKeyQuotaExhaustedMessage })
+    expect(JSON.stringify(error)).not.toContain('fixture-only')
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+    expect(context.store.remove).not.toHaveBeenCalled()
+  })
+
   it('keeps a cached key when model loading fails for an ordinary network error', async () => {
     const cached: StoredChatKey = {
       userId: 7,

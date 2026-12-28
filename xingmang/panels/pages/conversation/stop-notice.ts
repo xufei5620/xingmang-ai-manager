@@ -63,7 +63,28 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_EXITED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
     case 'INSUFFICIENT_BALANCE':
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+      if (hasProgress) return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '已保留本轮进度', actions: actions('continue') }
+      if (cause.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+        return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
+      }
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
+    case 'CHAT_KEY_LIMIT': {
+      const message = cause.customerMessage ?? ''
+      const key = /^对话密钥（尾号 [A-Za-z0-9_-]{4}）/.exec(message)?.[0] ?? '对话密钥'
+      const period = quotaPeriod(message)
+      if (period) return { tone: 'warning', icon: 'settings', title: `${key}的${period}限额已用完`, detail: '下一周期开始时自动恢复', actions: actions(resume) }
+      const title = message.includes('剩余额度不足') ? `${key}的剩余额度不足以支付本次请求` : `${key}的额度上限已用完`
+      return { tone: 'warning', icon: 'settings', title, detail: '请在「设置 › API Key」中找到这把密钥，点「更多」里的「改额度」调高上限', actions: actions(resume) }
+    }
+    case 'SUBSCRIPTION_LIMIT': {
+      const message = cause.customerMessage ?? ''
+      const period = quotaPeriod(message)
+      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费方式', actions: actions(resume) }
+      const title = message.startsWith('没有生效的订阅') ? '没有生效的订阅'
+        : message.startsWith('订阅额度已用完') ? '订阅额度已用完' : '订阅额度暂不可用'
+      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费方式', actions: actions(resume) }
+    }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':
@@ -83,6 +104,10 @@ function describeCause(cause: StopCause): StopNotice {
     default:
       return { tone: 'danger', icon: 'circle-alert', title: hasProgress ? '回答已中断' : '回答失败', detail: '未返回具体原因', actions: actions(resume) }
   }
+}
+
+function quotaPeriod(message: string): string | undefined {
+  return /的([1-9]\d{0,2}小时|每日|每周|每月)限额已用完/.exec(message)?.[1]
 }
 
 /** 什么都没做、请求却已经发出去的，重试之前要说清可能再扣一次。 */

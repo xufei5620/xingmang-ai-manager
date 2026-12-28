@@ -3480,6 +3480,8 @@ if (!hasSingleInstanceLock) {
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
     const nativeChatOptions: NativeChatServiceOptions = {
+      latestBalance: () => latestTrayBalance && latestTrayBalanceAt !== null
+        ? { quota: latestTrayBalance.quota, quotaPerUnit: latestTrayBalance.quotaPerUnit, readAt: latestTrayBalanceAt } : null,
       currentLease: () => resolveOrcaAccountLeaseFromSession(
         accounts.getSiteId(),
         accounts.client.getSessionState(),
