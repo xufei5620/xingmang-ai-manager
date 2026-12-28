@@ -112,7 +112,7 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBorderRadius: vi.fn(), setBackgroundColor: vi.fn() }
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
-    webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1.25, focus: vi.fn() }),
+    webContents: Object.assign(new EventEmitter(), { getZoomFactor: (): number => 1.25, focus: vi.fn() }),
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
   })
   const created: WebContentsViewConstructorOptions[] = []
@@ -388,6 +388,24 @@ describe('isolated work view', () => {
     const late = work.capture()
     work.close()
     expect(await late).toBeNull()
+  })
+
+  it('keeps the work content and its bounds at the same scale when the host zoom changes', async () => {
+    const { window, view, contents, onOpen, open } = createFakes()
+    const work = open()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    expect(contents.setZoomFactor).toHaveBeenLastCalledWith(1.25)
+    const bounds = { x: 4, y: 6, width: 400, height: 200 }
+    window.webContents.getZoomFactor = () => 1.5
+    work.place({ bounds, visible: true })
+    expect(view.setBounds).toHaveBeenLastCalledWith({ x: 6, y: 9, width: 600, height: 300 })
+    expect(contents.setZoomFactor).toHaveBeenLastCalledWith(1.5)
+    work.place({ bounds, visible: false })
+    window.webContents.getZoomFactor = () => 1
+    work.place({ bounds, visible: true })
+    work.close()
+    work.place({ bounds, visible: true })
+    expect(contents.setZoomFactor.mock.calls).toEqual([[1.25], [1.5], [1]])
   })
 
   it('shows itself only once loaded, follows the zoomed page, and steps aside for dialogs', async () => {
