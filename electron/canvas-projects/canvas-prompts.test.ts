@@ -42,6 +42,26 @@ describe('kept prompts', () => {
     expect((await prompts.list(folder)).some(({ favorite }) => favorite)).toBe(false)
   })
 
+  it('restores an own favorite after its former neighbour even after reopening the library', async () => {
+    const { folder, prompts } = await opened()
+    const last = await prompts.save(folder, { ...wanted, text: '最早' })
+    const removed = await prompts.save(folder, wanted)
+    const first = await prompts.save(folder, { ...wanted, text: '刚存的' })
+    await prompts.remove(folder, removed.promptId)
+    const input = { ...wanted, afterPromptId: first.promptId }
+    const restored = await prompts.save(folder, input)
+    expect(await prompts.save(folder, input)).toEqual(restored)
+    const listed = await createCanvasPrompts().list(folder)
+    expect(listed.filter(({ origin }) => origin === 'mine')).toEqual([first, { ...removed, promptId: restored.promptId }, last])
+  })
+
+  it('keeps the restored prompt if its former neighbour has also gone', async () => {
+    const { folder, prompts } = await opened()
+    const other = await prompts.save(folder, { ...wanted, text: '先存的' })
+    const restored = await prompts.save(folder, { ...wanted, afterPromptId: randomUUID() })
+    expect((await prompts.list(folder)).slice(0, 2)).toEqual([restored, other])
+  })
+
   it('keeps the same words once however often they are saved', async () => {
     const { folder, prompts } = await opened()
     const [first, second] = await Promise.all([prompts.save(folder, wanted), prompts.save(folder, { ...wanted, title: '另一个名字' })])

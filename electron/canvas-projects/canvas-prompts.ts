@@ -102,14 +102,18 @@ export function createCanvasPrompts(options: { now?(): number } = {}) {
         ...officialPrompts.map((prompt) => ({ ...prompt, origin: 'official' as const, favorite: kept.has(prompt.promptId) })),
       ]
     },
-    save: (folder: CanvasFolder, input: Pick<OwnPrompt, 'title' | 'text' | 'category'>) => update(folder, (stored) => {
+    save: (folder: CanvasFolder, input: Pick<OwnPrompt, 'title' | 'text' | 'category'> & { readonly afterPromptId?: string }) => update(folder, (stored) => {
       // 同一段话再存一次，还是那一条。
       const known = stored.own.find(({ text }) => text === input.text)
       if (known) return { next: stored, answer: summarize(known) }
       if (stored.own.length >= maximumOwnPrompts) throw new CanvasFailure('LIMIT_REACHED', `自己的提示词最多存 ${maximumOwnPrompts} 条，请先删掉不用的。`)
       const { title, text, category } = input
       const prompt: OwnPrompt = { promptId: randomUUID(), title, text, category, createdAt: new Date(now()).toISOString() }
-      return { next: { ...stored, own: [prompt, ...stored.own] }, answer: summarize(prompt) }
+      // 只在自己的列表里找上一条。原来的位置不在了也先把内容存下来。
+      const own = [...stored.own]
+      const index = own.findIndex(({ promptId }) => promptId === input.afterPromptId) + 1
+      own.splice(index, 0, prompt)
+      return { next: { ...stored, own }, answer: summarize(prompt) }
     }),
     setFavorite: (folder: CanvasFolder, promptId: string, favorite: boolean) => update(folder, (stored) => {
       if (stored.favorites.includes(promptId) === favorite) return { next: stored, answer: null }

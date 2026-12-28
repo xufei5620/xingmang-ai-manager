@@ -58,7 +58,7 @@ const samples: Partial<Record<Method, { readonly input: Record<string, unknown>;
   useTemplate: { input: { templateId: 'xm.tpl.ecom-promo-dual-slot.v1' } },
   saveTemplate: { input: { projectId: id, name: '我的模板' } },
   deleteTemplate: { input: { templateId: id } },
-  savePrompt: { input: { title: '海报', text: '一张海报', category: '海报' } },
+  savePrompt: { input: { title: '海报', text: '一张海报', category: '海报', afterPromptId: id }, optional: ['afterPromptId'] },
   setPromptFavorite: { input: { promptId: 'poster-summer-orange', favorite: true } },
   deletePrompt: { input: { promptId: id } },
   planPictures: { input: { clientRequestId: id, question: '做三张图', referenceAssetIds: [] } },
@@ -94,6 +94,12 @@ describe('canvas domain input', () => {
       expect(() => parse('openProject', { projectId: value })).toThrow()
     }
     expect(() => parse('useTemplate', { templateId: '../x' })).toThrow()
+  })
+
+  it('only accepts an own prompt id as the neighbour for undo', () => {
+    for (const afterPromptId of ['poster-summer-orange', '', 0, null, {}]) {
+      expect(() => parse('savePrompt', { ...samples.savePrompt!.input, afterPromptId })).toThrow()
+    }
   })
 
   it('does not call an empty picture too large', () => {
