@@ -1028,12 +1028,19 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '查看备份' }).click()
     const dialog = page.getByRole('dialog', { name: '工具配置备份' })
     const box = await dialog.getByRole('button', { name: '还原 Codex 到', exact: false }).boundingBox()
-    const point = [box.x + box.width / 2, box.y + box.height / 2]
-    // 隔得久一点，系统不当成双击，两下都报「第一下」。
-    await page.mouse.click(...point)
-    await page.waitForTimeout(200)
+    // 问的那一行高一些，里面的「还原」往下挪了一点：点在下半截，两下才都落在按钮上。
+    const point = [box.x + box.width / 2, box.y + box.height - 6]
+    // 隔得久一点，系统不当成双击，两下都报「第一下」。隔多久由停住的时钟说了算：真等 200 毫秒，
+    // 检查机器卡一下就过了半秒，第二下算客户真点的，问的那句就关掉了。
+    await page.clock.install()
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000))
     await page.mouse.click(...point)
     await dialog.getByText('此备份使用账号 lin 的 API Key').waitFor()
+    await page.clock.runFor(200)
+    assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('button')?.textContent, point), '还原')
+    await page.mouse.click(...point)
+    await page.clock.runFor(1000)
+    assert.equal(await dialog.getByText('此备份使用账号 lin 的 API Key').count(), 1)
     assert.equal((await called(page, 'restoreBackup')).length, 0)
   })
 
