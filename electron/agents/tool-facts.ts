@@ -187,7 +187,7 @@ export function configProvider(id: AgentToolId): ActiveProviderId | null {
  * 密钥是星芒的、却说不准是不是当前账号的：多半是换账号以前写的那把，接着用花的是原来账号的钱。
  * 不替客户换，只在打开时告诉一声，换不换由客户在「账号来源」里选。
  */
-export function mayUseAnotherAccount(id: AgentToolId, facts: AgentToolFacts): boolean {
+export function mayUseAnotherAccount(id: AgentToolId, facts: Pick<AgentToolFacts, 'config'>): boolean {
   const provider = configProvider(id)
   const config = provider ? facts.config?.providers[provider] : undefined
   return config !== undefined && config.hasApiKey && config.matchesRelay

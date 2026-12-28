@@ -1,0 +1,237 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { inspectProviderConfig } from '../config-files'
+import { MAX_NATIVE_CONFIG_BYTES } from '../config-files-context'
+import * as safeLocalData from '../safe-local-data'
+import { createMacCodexSettings } from './codex-settings'
+
+const directories: string[] = []
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+})
+
+function fixture() {
+  const userHome = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mac-codex-settings-'))
+  directories.push(userHome)
+  const codexHome = path.join(userHome, '.codex')
+  const userData = path.join(userHome, 'data')
+  const roots = { userHome, codexHome }
+  const config = path.join(codexHome, 'config.toml')
+  const auth = path.join(codexHome, 'auth.json')
+  fs.mkdirSync(codexHome)
+  fs.mkdirSync(userData)
+  let time = 100
+  const create = () => createMacCodexSettings(userData, roots, () => time)
+  function save(model = 'model-a', address = 'https://one.invalid/v1', key = 'fixture-alpha-suffix') {
+    fs.writeFileSync(config, [
+      'model_provider = "Example"',
+      `model = "${model}"`,
+      '[model_providers.Example]',
+      `base_url = "${address}"`,
+    ].join('\n'))
+    fs.writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: key }))
+  }
+  return { create, observe: create(), save, roots, config, auth, userData, at: (value: number) => { time = value } }
+}
+
+describe('Mac Codex settings observations', () => {
+  it('only blocks a process known to predate a real change, even after recreating the service', async () => {
+    const app = fixture()
+    app.save()
+    expect(inspectProviderConfig('codex', app.roots).model).toBe('model-a')
+    await app.observe()
+    app.at(200)
+    await app.observe()
+    app.at(300)
+    app.save('model-b')
+    expect(await app.observe(199)).toBe('outdated')
+    const reopened = app.create()
+    app.at(400)
+    expect(await reopened(200)).toBe('unknown')
+    expect(await reopened(250)).toBe('unknown')
+    expect(await reopened(300)).toBe('current')
+    expect(await reopened(301)).toBe('current')
+    expect(await reopened(199)).toBe('outdated')
+  })
+
+  it('takes a first baseline without trusting a newly touched file, comments or unrelated settings', async () => {
+    const app = fixture()
+    app.save()
+    expect(await app.observe(1)).toBe('unknown')
+    app.at(200)
+    app.save()
+    fs.appendFileSync(app.config, '\n# note\n[unrelated]\nvalue = true\n')
+    fs.utimesSync(app.auth, 1000, 1000)
+    expect(await app.observe(1)).toBe('unknown')
+    expect(await app.observe(101)).toBe('current')
+    app.at(300)
+    app.save('model-b')
+    await app.observe()
+    app.at(400)
+    app.save('model-b')
+    expect(await app.observe(301)).toBe('current')
+  })
+
+  it('observes missing settings, first setup and removal without counting an empty file as setup', async () => {
+    const app = fixture()
+    expect(await app.observe(1)).toBe('unknown')
+    app.at(150)
+    fs.writeFileSync(app.config, '# a comment')
+    expect(await app.observe(101)).toBe('current')
+    app.at(200)
+    app.save()
+    expect(await app.observe(1)).toBe('outdated')
+    app.at(300)
+    await app.observe()
+    fs.unlinkSync(app.config)
+    fs.unlinkSync(app.auth)
+    app.at(400)
+    expect(await app.observe(250)).toBe('outdated')
+  })
+
+  it('distinguishes an unchanged empty auth file from a damaged or incomplete login', async () => {
+    const app = fixture()
+    app.save()
+    fs.writeFileSync(app.auth, '{}')
+    await app.observe()
+    app.at(200)
+    fs.writeFileSync(app.auth, '{}')
+    expect(await app.create()(101)).toBe('current')
+    fs.writeFileSync(app.auth, '{"auth_mode":"chatgpt","tokens":{}}')
+    expect(await app.observe(101)).toBe('unknown')
+    fs.writeFileSync(app.auth, '{}')
+    expect(await app.observe(101)).toBe('current')
+  })
+
+  it('detects a changed key with the same preview and a change to the active address', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    app.at(200)
+    app.save(undefined, undefined, 'fixture-bravo-suffix')
+    expect(await app.observe(90)).toBe('outdated')
+    app.at(300)
+    await app.observe()
+    app.at(400)
+    app.save(undefined, 'https://two.invalid/v1', 'fixture-bravo-suffix')
+    expect(await app.observe(250)).toBe('outdated')
+  })
+
+  it('persists only one digest and observation times with random inputs', async () => {
+    const app = fixture()
+    await fc.assert(fc.asyncProperty(fc.uuid(), async marker => {
+      app.save('model-' + marker, `https://${marker}.invalid/v1`, 'fixture-' + marker)
+      expect(await app.observe('stopped')).toBe('current')
+      const files = fs.readdirSync(app.userData)
+      expect(files).toHaveLength(1)
+      const saved = JSON.parse(fs.readFileSync(path.join(app.userData, files[0]), 'utf8'))
+      expect(Object.keys(saved).sort()).toEqual(['fingerprint', 'lastSeen', 'newAt', 'oldAt'])
+      expect(typeof saved.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(saved.fingerprint)).toBe(true)
+      expect([saved.lastSeen, saved.newAt, saved.oldAt].every(Number.isSafeInteger)).toBe(true)
+    }), { numRuns: 5 })
+  })
+
+  it('detects official login without tracking login refreshes or a key ignored in ChatGPT mode', async () => {
+    const app = fixture()
+    const login = (revision: number) => fs.writeFileSync(app.auth, JSON.stringify({
+      auth_mode: 'chatgpt', OPENAI_API_KEY: 'unused-' + revision,
+      tokens: { id_token: 'mock-' + revision, access_token: 'mock-' + revision },
+    }))
+    await app.observe()
+    app.at(200)
+    login(1)
+    expect(await app.observe(1)).toBe('outdated')
+    app.at(300)
+    login(2)
+    expect(await app.observe(201)).toBe('current')
+  })
+
+  it('ignores unreadable configurations without moving the last reliable observation', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    app.at(200)
+    fs.writeFileSync(app.auth, '{')
+    expect(await app.observe(1)).toBe('unknown')
+    app.save()
+    fs.writeFileSync(app.config, 'model = [')
+    expect(await app.observe(1)).toBe('unknown')
+    fs.writeFileSync(app.config, '#'.repeat(MAX_NATIVE_CONFIG_BYTES + 1))
+    expect(await app.observe(1)).toBe('unknown')
+    app.at(300)
+    app.save('model-b')
+    expect(await app.observe(150)).toBe('unknown')
+    expect(await app.observe(1)).toBe('outdated')
+  })
+
+  it('treats stopped separately from missing, invalid or future launch dates and clock rollback', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    app.at(200)
+    app.save('model-b')
+    expect(await app.observe('stopped')).toBe('current')
+    for (const start of [null, NaN, 0, -1, 5.5, 201]) expect(await app.observe(start)).toBe('unknown')
+    expect(await app.observe(1)).toBe('outdated')
+    app.at(50)
+    expect(await app.observe(1)).toBe('unknown')
+    app.at(300)
+    expect(await app.create()(1)).not.toBe('outdated')
+  })
+
+  it('records overlapping observations in invocation order across service instances', async () => {
+    const app = fixture()
+    app.save()
+    const first = app.observe()
+    app.at(200)
+    app.save('model-b')
+    const second = app.create()(1)
+    app.at(300)
+    const third = app.observe(201)
+    await first
+    expect(await second).toBe('outdated')
+    expect(await third).toBe('current')
+    expect(await app.create()(100)).toBe('unknown')
+  })
+
+  it('does not act on damaged or unsafe history or prevent later observations after a failure', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    const file = path.join(app.userData, fs.readdirSync(app.userData)[0])
+    fs.writeFileSync(file, '{')
+    app.save('model-b')
+    expect(await app.observe(1)).toBe('unknown')
+    fs.writeFileSync(file, ' '.repeat(64 * 1024))
+    expect(await app.observe(1)).toBe('unknown')
+    fs.unlinkSync(file)
+    fs.mkdirSync(file)
+    expect(await app.observe(1)).toBe('unknown')
+    expect(await app.observe('stopped')).toBe('current')
+    fs.rmdirSync(file)
+    expect(await app.observe(1)).toBe('unknown')
+    app.at(200)
+    expect(await app.observe(101)).toBe('current')
+  })
+
+  it('does not block when saving fails and retries from the last reliable observation', async () => {
+    const app = fixture()
+    app.save()
+    await app.observe()
+    app.at(200)
+    app.save('model-b')
+    const write = vi.spyOn(safeLocalData, 'writeAtomicSafeUtf8File').mockRejectedValueOnce(new Error('disk full'))
+    try {
+      expect(await app.observe(1)).toBe('unknown')
+    } finally {
+      write.mockRestore()
+    }
+    app.at(300)
+    expect(await app.observe(201)).toBe('unknown')
+    expect(await app.observe(1)).toBe('outdated')
+  })
+})

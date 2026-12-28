@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 export interface ToastMessage {
   text: string
   actionLabel?: string
   onAction?(): void
+  /** 有下一步要做的提示不能被普通成功消息盖掉。 */
+  important?: boolean
+  /** 从收到提示起就监听，排队时也能撤回。离开队列时停止监听。 */
+  until?(remove: () => void): () => void
 }
 
 const visibleMilliseconds = 4200
@@ -30,23 +34,63 @@ export const emptyToastLine: ToastLine = { waiting: [] }
  * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
-  if (message.actionLabel || (!line.shown?.actionLabel && line.waiting.length === 0)) return { ...line, shown: message }
-  return [line.shown, ...line.waiting].some((toast) => toast?.text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
+  const { shown, waiting } = line
+  if (message.actionLabel) return { shown: message, waiting: shown?.important && !shown.actionLabel ? [shown, ...waiting] : waiting }
+  if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
+  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.until === message.until && toast.important === message.important)) return line
+  const before = message.important ? waiting.findIndex((item) => !item.important) : -1
+  return { shown, waiting: before < 0 ? [...waiting, message] : [...waiting.slice(0, before), message, ...waiting.slice(before)] }
 }
 
 export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
   return { shown, waiting }
 }
 
+/** 提示和换人通知可能在同一次绘制之前一起到，不能等提示画出来才开始监听。 */
+export function createToastQueue(render: (toast: KeyedToast | undefined) => void) {
+  let line = emptyToastLine
+  let nextKey = 0
+  const subscriptions = new Map<KeyedToast, () => void>()
+
+  function update(next: ToastLine): void {
+    line = next
+    for (const [item, stop] of subscriptions) {
+      if (line.shown === item || line.waiting.includes(item)) continue
+      subscriptions.delete(item)
+      stop()
+    }
+    render(line.shown)
+  }
+
+  function dismiss(key: number): void {
+    if (line.shown?.key === key) update(dismissToast(line))
+  }
+
+  function show(message: ToastMessage): void {
+    const item = { ...message, key: ++nextKey }
+    const next = receiveToast(line, item)
+    if (next === line) return
+    if (item.until) subscriptions.set(item, item.until(() => {
+      if (line.shown === item) dismiss(item.key)
+      else if (line.waiting.includes(item)) update({ ...line, waiting: line.waiting.filter((other) => other !== item) })
+    }))
+    update(next)
+  }
+
+  function dispose(): void {
+    for (const stop of subscriptions.values()) stop()
+    subscriptions.clear()
+  }
+
+  return { show, dismiss, dispose }
+}
+
 export function useToast() {
-  const [line, setLine] = useState(emptyToastLine)
-  const nextKey = useRef(0)
-  const show = useCallback((message: ToastMessage) => {
-    const key = nextKey.current += 1
-    setLine((current) => receiveToast(current, { ...message, key }))
-  }, [])
-  const dismiss = useCallback(() => setLine(dismissToast), [])
-  return { toast: line.shown, show, dismiss }
+  const [toast, setToast] = useState<KeyedToast>()
+  const [queue] = useState(() => createToastQueue(setToast))
+  useEffect(() => queue.dispose, [queue])
+  const dismiss = useCallback(() => { if (toast) queue.dismiss(toast.key) }, [queue, toast])
+  return { toast, show: queue.show, dismiss }
 }
 
 /** 鼠标或键盘停在上面时不收走，来得及点“撤销”。 */
@@ -59,7 +103,8 @@ export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss
   }, [held, onDismiss])
   return (
     <div className="xm-toast" role="status" onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
-      <span>{shortenQuotedNames(message.text)}</span>
+      {/* 退出指引在自检结果之后，小窗口的第三行不一定放得下。 */}
+      <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>{shortenQuotedNames(message.text)}</span>
       {message.actionLabel
         ? <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>
         : <i />}

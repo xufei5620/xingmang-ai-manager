@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
+import { createMacCodexSettings } from '../../agents/codex-settings'
 import { createHostOperations } from '../../agents/host-operations'
 import { probeMacosCodexLaunchTime } from '../../macos-codex-app'
 import { createExternalShellLauncher } from '../../system-shell'
@@ -32,6 +33,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const agents = createAgentsService({
     platform: environment.platform,
     macCodexLaunchTime: probeMacosCodexLaunchTime,
+    macCodexSettings: createMacCodexSettings(environment.userDataDirectory, hostOptions.providerRoots),
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
     operations,
     system: {

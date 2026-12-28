@@ -120,6 +120,8 @@ export interface AgentSetModelInput extends AgentToolInput {
 
 export interface AgentsAccepted {
   readonly accepted: true
+  /** 保存后旧窗口可能仍在使用之前的设置，仅含固定的退出指引。 */
+  readonly restartHint?: string
 }
 
 export type AgentsDomainEvent =
@@ -139,8 +141,8 @@ export type AgentsDomainEvent =
       readonly type: 'notice'
       readonly sessionRevision: number
       readonly toolId: AgentToolId
-      /** 打开可能比页面停留得久，要与同一工具的安装、切换等通知分开。 */
-      readonly action?: 'launch'
+      /** 打开结果要能跟着切页；设置变更的自检结果和退出指引要完整显示。 */
+      readonly action?: 'launch' | 'change'
       readonly tone: 'success' | 'problem'
       readonly message: string
     }

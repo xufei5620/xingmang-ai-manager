@@ -17,6 +17,12 @@ function doNothing() {}
 
 type AgentsApi = UiDomainApi<AgentsDomainService>
 
+function untilLoginEnds(remove: () => void): () => void {
+  return readXingmangUiBridge()?.account.subscribe((event) => {
+    if (event.type === 'account-scope-reset' || event.type === 'session-expired') remove()
+  }) ?? doNothing
+}
+
 // 打开先回「已受理」，真正的结果可能在切页以后才到。同一次登录、同一工具只等一份。
 const opening = new WeakMap<AgentsApi, Set<AgentToolId>>()
 
@@ -29,21 +35,19 @@ function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageP
   const unsubscribe = agents.subscribe((event) => {
     if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
     if (event.type === 'launch-cancelled') finish()
-    // 打开成功也可能附带账号来源或只读文件夹提醒，切页不能把它丢掉。
+    // 打开成功也可能附带账号来源或只读文件夹提醒。按启动结果排队，不靠提示文字猜有没有提醒。
     else if (event.action === 'launch') finish(event.message)
   })
   // 旧登录收不到新登录的事件，不能一直等下去。
-  const unsubscribeAccount = readXingmangUiBridge()?.account.subscribe((event) => {
-    if (event.type === 'account-scope-reset' || event.type === 'session-expired') finish()
-  })
+  const unsubscribeAccount = untilLoginEnds(() => finish())
   let done = false
   function finish(message?: string): void {
     if (done) return
     done = true
     unsubscribe()
-    unsubscribeAccount?.()
+    unsubscribeAccount()
     pending.delete(toolId)
-    if (message) showToast({ text: message })
+    if (message) showToast({ text: message, important: true, until: untilLoginEnds })
   }
 
   void agents.launch({ toolId }).then(
@@ -75,7 +79,8 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
         if (event.action === 'launch') return
         // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
         const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
-        toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })
+        if (event.action === 'change') toast.current({ text: event.message, important: true, until: untilLoginEnds })
+        else toast.current({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message })
       } else if (event.type === 'snapshot-changed') {
         pushed = true
         setSnapshot(event.snapshot)
@@ -127,15 +132,25 @@ function AgentsHostPage({ domains, platform, openedId, chat, chatState, showToas
   })
 
   async function saveOwnKey(toolId: AgentToolId, ownApiKey: string): Promise<string | undefined> {
+    let current = true
+    const stop = untilLoginEnds(() => {
+      current = false
+      stop()
+      setOwnKeyToolId(undefined)
+    })
     try {
       const result = await agents.saveOwnKey({ toolId, ownApiKey })
+      if (!current) return undefined
       if (!result.ok) return result.error.customerMessage
+      const { restartHint } = result.data
+      setOwnKeyToolId(undefined)
+      toast.current({ text: restartHint ? `API Key 已保存。${restartHint}` : 'API Key 已保存', important: Boolean(restartHint), until: untilLoginEnds })
+      return undefined
     } catch {
-      return '操作未完成，请重试'
+      return current ? '操作未完成，请重试' : undefined
+    } finally {
+      if (current) stop()
     }
-    setOwnKeyToolId(undefined)
-    toast.current({ text: 'API Key 已保存' })
-    return undefined
   }
 
   return (
