@@ -84,7 +84,7 @@ export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
   read(text) {
     let value: unknown
     try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
-    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 2) {
+    if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 3, Number.MAX_SAFE_INTEGER)) {
       return { state: 'newer-version' }
     }
     return hasExactKeys(value, ['version', 'assets']) && (value.version === 1 || value.version === 2) && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)

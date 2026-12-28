@@ -134,7 +134,7 @@ function createFakeCanvas() {
     useTemplate: vi.fn<CanvasDomainService['useTemplate']>(async () => uiOk(snapshot(addProject('模板')))),
     saveTemplate: vi.fn<CanvasDomainService['saveTemplate']>(async ({ name }) => uiOk({ templateId: nextId('template'), origin: 'mine' as const, title: name })),
     deleteTemplate: vi.fn<CanvasDomainService['deleteTemplate']>(async () => uiOk(null)),
-    listPrompts: vi.fn<CanvasDomainService['listPrompts']>(async () => uiOk([])),
+    listPrompts: vi.fn<CanvasDomainService['listPrompts']>(async () => uiOk({ prompts: [] })),
     savePrompt: vi.fn<CanvasDomainService['savePrompt']>(async () => uiErr('READ_FAILED', '')),
     setPromptFavorite: vi.fn<CanvasDomainService['setPromptFavorite']>(async () => uiOk(null)),
     deletePrompt: vi.fn<CanvasDomainService['deletePrompt']>(async () => uiOk(null)),

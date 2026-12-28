@@ -12,7 +12,7 @@ const refused = { ok: false as const, error: { code: 'WRITE_FAILED', customerMes
 
 function setup() {
   const service = {
-    listPrompts: vi.fn(async (): Promise<unknown> => ({ ok: true, data: [mine, cake] })),
+    listPrompts: vi.fn(async (): Promise<unknown> => ({ ok: true, data: { prompts: [mine, cake] } })),
     savePrompt: vi.fn(async (input: object): Promise<unknown> => ({ ok: true, data: { ...input, promptId: 'own-2', origin: 'mine', favorite: true } })),
     setPromptFavorite: vi.fn(async (_input: object): Promise<unknown> => ({ ok: true, data: null })),
     deletePrompt: vi.fn(async (_input: object): Promise<unknown> => ({ ok: true, data: null })),
@@ -59,7 +59,7 @@ describe('prompt shelf', () => {
     await shelf.load()
     let reply: () => void = () => { throw new Error('not reading') }
     service.listPrompts.mockImplementationOnce(() => new Promise((resolve) => {
-      reply = () => resolve({ ok: true, data: [mine, cake] })
+      reply = () => resolve({ ok: true, data: { prompts: [mine, cake] } })
     }))
     const loading = shelf.load()
     await vi.waitFor(() => expect(service.listPrompts).toHaveBeenCalledTimes(2))
@@ -79,7 +79,7 @@ describe('prompt shelf', () => {
     await shelf.load()
     await Promise.all([shelf.load(), shelf.setFavorite(cake.promptId, true)])
     expect(favorites()).toEqual([mine.promptId, cake.promptId])
-    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [mine] })
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: { prompts: [mine] } })
     await shelf.load()
     expect(favorites()).toEqual([mine.promptId])
   })
@@ -108,5 +108,17 @@ describe('prompt shelf', () => {
   it('has a picture only for prompts that exist', () => {
     const known = new Set(officialPrompts.map(({ promptId }) => promptId))
     expect(Object.keys(promptCovers).filter((id) => !known.has(id))).toEqual([])
+  })
+
+  it.each([
+    ['backup', '已从备份读取提示词收藏，可能缺少最近的改动。'],
+    ['damaged', '提示词收藏已损坏，没有可用的备份。已保留损坏的文件。'],
+  ])('explains %s while showing the available prompts', async (recovery, text) => {
+    const { service, shelf, toasts, read } = setup()
+    const prompts = recovery === 'backup' ? [mine, cake] : [cake]
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: { prompts, recovery } })
+    await shelf.load()
+    expect(toasts).toEqual([{ text }])
+    expect(read()).toEqual({ prompts })
   })
 })

@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { hasExactKeys, isArrayOf, isBoundedText, isUnique, matches } from '../cloud-config/shape'
+import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isUnique, matches } from '../cloud-config/shape'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type { RecoveryRoot } from '../recovery-media-root'
-import type { CanvasPromptSummary } from '../ui-bridge/core/canvas-contract'
+import type { CanvasPromptList, CanvasPromptSummary } from '../ui-bridge/core/canvas-contract'
 import { isCanvasTimestamp } from './canvas-document'
 import { CanvasFailure } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
@@ -45,7 +45,7 @@ export const promptsFormat: KeptJsonFormat<StoredPrompts> = {
   read(text) {
     let value: unknown
     try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
-    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 1) {
+    if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 2, Number.MAX_SAFE_INTEGER)) {
       return { state: 'newer-version' }
     }
     return hasExactKeys(value, ['version', 'favorites', 'own']) && value.version === 1
@@ -75,17 +75,17 @@ export function createCanvasPrompts(options: { now?(): number } = {}) {
     return path.join(root.directory, 'projects', 'v1', 'prompts.json')
   }
 
-  async function load(root: RecoveryRoot): Promise<StoredPrompts> {
+  async function load(root: RecoveryRoot): Promise<{ stored: StoredPrompts; recovery?: CanvasPromptList['recovery'] }> {
     const kept = await readKeptJson(filePath(root), promptsFormat)
-    if (kept.state === 'ready') return kept.value
+    if (kept.state === 'ready') return { stored: kept.value, recovery: kept.fromBackup ? 'backup' : undefined }
     if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '提示词收藏是用更新的版本存的，请先更新星芒。')
     // 坏了的从空的重新记，下次存的时候坏的那份改名留着（kept-json-file.ts）。
-    return { version: 1, favorites: [], own: [] }
+    return { stored: { version: 1, favorites: [], own: [] }, recovery: kept.state === 'damaged' ? 'damaged' : undefined }
   }
 
   async function update<T>(folder: CanvasFolder, change: (stored: StoredPrompts) => { readonly next: StoredPrompts; readonly answer: T }): Promise<T> {
     return folder.change(async (root) => {
-      const stored = await load(root)
+      const { stored } = await load(root)
       const { next, answer } = change(stored)
       if (next !== stored) await writeKeptJson(filePath(root), next, promptsFormat, folder.assertCurrent)
       return answer
@@ -94,13 +94,14 @@ export function createCanvasPrompts(options: { now?(): number } = {}) {
 
   return {
     /** 自己存的排在最前面。 */
-    async list(folder: CanvasFolder): Promise<readonly CanvasPromptSummary[]> {
-      const { favorites, own } = await folder.read(load)
+    async list(folder: CanvasFolder): Promise<CanvasPromptList> {
+      const { stored: { favorites, own }, recovery } = await folder.read(load)
       const kept = new Set(favorites)
-      return [
+      const prompts: CanvasPromptSummary[] = [
         ...own.map(summarize),
         ...officialPrompts.map((prompt) => ({ ...prompt, origin: 'official' as const, favorite: kept.has(prompt.promptId) })),
       ]
+      return { prompts, recovery }
     },
     save: (folder: CanvasFolder, input: Pick<OwnPrompt, 'title' | 'text' | 'category'>) => update(folder, (stored) => {
       // 同一段话再存一次，还是那一条。

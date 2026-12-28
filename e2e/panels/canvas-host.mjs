@@ -179,7 +179,10 @@ function installFakeBridge() {
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
     getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
-    listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
+    listPrompts: async () => ok({
+      prompts: [{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }],
+      recovery: disk.promptRecovery,
+    }),
     listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
     getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
@@ -797,6 +800,18 @@ export default function register({ check, open, visit }) {
     }
     assert.equal((await called(page, 'generateImages')).length, 3)
     assert.equal(await paidFor(page), 0)
+  })
+
+  check('the prompt shelf explains recovery and keeps the available prompts usable', async (page) => {
+    for (const [promptRecovery, message] of [['backup', '已从备份读取提示词收藏'], ['damaged', '没有可用的备份']]) {
+      await openHost(page, { promptRecovery, paid: { turns: [], asks: 0 } })
+      await openCanvas(page)
+      await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+      await page.locator('.xm-toast').getByText(message).waitFor()
+      await page.getByRole('button', { name: '添加到画布，暖橙水果' }).click()
+      await words(page).getByText('暖橙背景，橙子切片').last().waitFor()
+      assert.equal((await called(page, 'generateImages')).length, 0)
+    }
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { publishGenerationResult, stashGenerationResult } from '../generation-results'
 import { brokenPng, canvasFixture, plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
-import { buildAssetTitle, createCanvasLibrary } from './canvas-library'
+import { buildAssetTitle, createCanvasLibrary, libraryFormat } from './canvas-library'
 
 afterEach(removeCanvasFixtures)
 
@@ -14,6 +14,18 @@ async function opened() {
 }
 
 describe('canvas library', () => {
+  it('recovers a previous list for a fractional version but protects a real newer version', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const saved = await library.add(folder, projectId, await solidPng(10, 10), { title: '杯子', origin: 'imported' })
+    const file = path.join(fixture.account(), 'projects', 'v1', 'library.json')
+    fs.copyFileSync(file, file + '.bak')
+    fs.writeFileSync(file, '{"version":2.5}')
+    expect((await library.list(folder, undefined, 9)).assets).toEqual([saved])
+    fs.writeFileSync(file, '{"version":3}')
+    await expect(library.list(folder, undefined, 9)).rejects.toMatchObject({ code: 'NEWER_VERSION' })
+    expect(libraryFormat.read('{"version":1.5}').state).toBe('damaged')
+  })
+
   it('stores an imported picture and reads back the same bytes by its number', async () => {
     const { fixture, folder, library, projectId } = await opened()
     const bytes = await solidPng(30, 20)

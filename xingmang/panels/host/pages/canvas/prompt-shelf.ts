@@ -66,7 +66,13 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
       if (!current || ticket !== reads) return
       const result = await ask(() => current.listPrompts())
       if (ticket !== reads || current !== api()) return
-      if (result.ok) return set({ prompts: result.data })
+      if (result.ok) {
+        const { prompts, recovery } = result.data
+        set({ prompts })
+        if (recovery === 'backup') notify({ text: '已从备份读取提示词收藏，可能缺少最近的改动。' })
+        if (recovery === 'damaged') notify({ text: '提示词收藏已损坏，没有可用的备份。已保留损坏的文件。' })
+        return
+      }
       // 手上已经有的照样能用，下次打开再读。
       if (state.prompts.length === 0) set({ prompts: [], status: 'failed' })
       notify({ text: result.error.customerMessage })
