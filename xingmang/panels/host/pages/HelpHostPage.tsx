@@ -198,7 +198,9 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
         onOpenLogs={openLogs}
         onExportBundle={async () => {
           const result = await diagnostics.exportBundle()
-          return result.ok ? { ok: true, folderLabel: result.data.folderLabel } : failureOf(result)
+          if (!result.ok) return failureOf(result)
+          const { exportId, folderLabel } = result.data
+          return { ok: true, folderLabel, openFolder: () => runHostAction(diagnostics.revealExport({ exportId })) }
         }}
         onContactSupport={() => openSupport({ topic: 'problem', text: check.run.status === 'done' && check.fixed.length > 0 ? '检测修复后仍有问题' : '' })}
         onNotify={showToast}

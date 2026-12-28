@@ -115,6 +115,25 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
 }
 
 describe('diagnostics domain', () => {
+  it('counts all completed probes even when a check has no applicable report row', async () => {
+    const fixture = createFixture({ runCheck: async (_options, progress) => {
+      progress?.({ completed: 0, total: 29, title: '磁盘空间' })
+      progress?.({ completed: 29, total: 29, title: '安全证书' })
+      return report(Array.from({ length: 28 }, (_, i) => item(`check-${i}`)))
+    } }, null, 'darwin')
+    await fixture.check()
+    expect(fixture.events).toContainEqual(expect.objectContaining({
+      type: 'check-changed', state: expect.objectContaining({ run: expect.objectContaining({ status: 'running', total: 29 }) }),
+    }))
+    expect((await fixture.state()).run).toMatchObject({ status: 'done', total: 29 })
+  })
+
+  it('uses the new report when the next check sends no progress', async () => {
+    const fixture = createFixture()
+    await fixture.check()
+    expect((await fixture.state()).run).toMatchObject({ status: 'done', total: 3 })
+  })
+
   it('sorts a finished check into problems, optional tools and healthy items', async () => {
     const fixture = createFixture({ runCheck: async () => report([
       item('RUNTIME_NPM', { state: 'fail', details: { installed: false } }),
@@ -325,6 +344,14 @@ describe('diagnostics domain', () => {
     for (const result of await Promise.all(pending)) expect(result).toMatchObject({ ok: false })
     await fixture.settled()
     expect(await fixture.state()).toMatchObject({ run: { status: 'idle' }, issues: [], fixed: [], healthy: [] })
+  })
+
+  it('distinguishes a failed download write from building the bundle without exposing a local path', async () => {
+    const fixture = createFixture({ downloadsDirectory: () => { throw new Error('/Users/FakePerson/Downloads') } }, null, 'darwin')
+    const result = await fixture.service.exportBundle()
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('下载') } })
+    expect(JSON.stringify(result)).not.toContain('FakePerson')
+    expect(fixture.support.revealFile).not.toHaveBeenCalled()
   })
 
   it('exports the bundle and opens only files it exported itself', async () => {

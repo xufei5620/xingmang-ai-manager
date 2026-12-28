@@ -1,6 +1,13 @@
 /* 检测修复：一列 760 宽，窄窗口里跟着面板收 */
-.diagnosis-body { position: absolute; left: 0; right: 0; top: 64px; bottom: 0; }
+.diagnosis-body { position: absolute; left: 0; right: 0; top: 64px; bottom: 0; display: flex; flex-direction: column; }
+.diagnosis-body > .xm-scroll { position: relative; flex: 1; min-height: 0; }
 .diagnosis-content { width: min(760px, 100% - 48px); margin: 0 auto; padding: 10px 0 40px; }
+
+/* 展开长列表或安装进度变化时，底部操作和导出结果不跟着滚走。 */
+.diagnosis-footer { flex: none; padding: 8px 20px 12px; border-top: 1px solid var(--line); text-align: center; }
+.diagnosis-footer .page-links { margin-top: 0; }
+.diagnosis-saved { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.diagnosis-saved, .diagnosis-footer .page-failure { margin: 4px 0 8px; overflow-wrap: anywhere; }
 
 /* 从左到右由蓝变浅的底，用卡片颜色调出来，深色跟着变 */
 .diagnosis-summary { position: relative; display: flex; align-items: center; gap: 20px; min-height: 128px; padding: 24px 26px; overflow: hidden; background: linear-gradient(100deg, color-mix(in srgb, #4a93e0 19%, var(--card)), color-mix(in srgb, #4a93e0 6%, var(--card)) 62%); }
