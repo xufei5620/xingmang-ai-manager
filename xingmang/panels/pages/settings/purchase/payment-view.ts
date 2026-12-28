@@ -19,6 +19,8 @@ export interface PaymentRecord {
   /** 实付和币种要一起读到，缺一就以付款页为准。 */
   payable: number | null
   payableCurrency: Currency | null
+  /** 有报价就核对差额，没有报价表示上一笔刚有了新结果。 */
+  confirmation?: { quoted: { amount: number; currency: Currency | null } | null }
   tradeNo: string | null
   purpose:
     | {
@@ -40,6 +42,20 @@ export interface PaymentText {
 export function describePayable({ method, payable, payableCurrency }: PaymentRecord): string {
   if (payable === null || payableCurrency === null) return method === 'balance' ? '—' : '以付款页为准'
   return formatMoney(payable, payableCurrency)
+}
+
+export function describeConfirmation({ confirmation, payable, payableCurrency }: PaymentRecord): PaymentText {
+  const quoted = confirmation?.quoted
+  if (!quoted) return { title: '请确认是否继续支付', description: '上一笔付款有了新结果。新订单已保留，请核对后再支付。' }
+  const title = '应付金额已变化'
+  if (!quoted.currency) return { title, description: '暂时无法核对原报价，请在付款页确认金额和币种。' }
+  const original = `原报价 ${formatMoney(quoted.amount, quoted.currency)}`
+  if (payable === null || !payableCurrency) return { title, description: `${original}，请在付款页确认金额和币种。` }
+  if (quoted.currency !== payableCurrency) return { title, description: `${original}，币种已变，请核对后再支付。` }
+  // 两个金额先各自取到分，差额和客户眼前的两个数一致。
+  const cents = Math.round(payable * 100) - Math.round(quoted.amount * 100)
+  const difference = cents === 0 ? '请核对后再支付' : `${cents > 0 ? '多付' : '少付'} ${formatMoney(Math.abs(cents) / 100, payableCurrency)}`
+  return { title, description: `${original}，${difference}。` }
 }
 
 /** 只有站点明确说没付成，才写失败、才给“重新支付”，不然客户会多付一次。 */

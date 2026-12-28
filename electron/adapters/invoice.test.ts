@@ -190,6 +190,48 @@ describe('invoice adapter', () => {
     expect(events).toEqual([{ type: 'invoices-changed', sessionRevision: 1 }])
   })
 
+  it.each(['submit-1', 'submit-2'])('handles a second click with id %s only once, including the mailbox change', async (clientRequestId) => {
+    const { service, adapter, calls, actions } = await setup()
+    const changed = vi.fn()
+    service.subscribe(changed)
+    const input = { ...submission, email: 'new@example.com' }
+    const first = service.submitRequest(input)
+    const second = service.submitRequest({ ...input, clientRequestId })
+    const count = adapter.submitting()
+    const [result, duplicate] = await Promise.all([first, second])
+    expect(valueOf(result).id).toBe('r-1')
+    expect(duplicate).toEqual(result)
+    expect(calls.filter(({ path }) => path.endsWith('/orders'))).toHaveLength(1)
+    expect(calls.filter(({ path }) => path.endsWith('/profiles'))).toHaveLength(1)
+    expect(actions().map(({ body }) => body?.action_id)).toEqual(['invoices.profile.save', 'invoices.request.submit'])
+    expect(actions()[1]?.body?.params).toMatchObject({ idempotency_key: 'submit-1', expected_profile_revision: 4 })
+    expect(changed).toHaveBeenCalledTimes(1)
+    expect(count).toBe(1)
+    expect(adapter.submitting()).toBe(0)
+  })
+
+  it('rejects a changed request id payload during preparation without disturbing the first submission', async () => {
+    const { service, actions } = await setup()
+    const [first, changed] = await Promise.all([
+      service.submitRequest(submission),
+      service.submitRequest({ ...submission, email: 'other@example.com' }),
+    ])
+    expect(first.ok).toBe(true)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+    expect(actions().map(({ body }) => body?.action_id)).toEqual(['invoices.request.submit'])
+  })
+
+  it('allows separate orders to be submitted concurrently', async () => {
+    const { service, server, adapter, actions } = await setup()
+    server.minimum = '10000'
+    const pending = submission.orderRefs.map((ref, index) => service.submitRequest({
+      ...submission, clientRequestId: `order-${index}`, orderRefs: [ref], expectedAmountMinor: 10_000,
+    }))
+    expect(adapter.submitting()).toBe(2)
+    expect((await Promise.all(pending)).every((result) => result.ok)).toBe(true)
+    expect(actions()).toHaveLength(2)
+  })
+
   it.each([
     ['another total', { expectedAmountMinor: 19_999 }, 'CONFLICT'],
     ['an order that is gone', { orderRefs: ['newapi:top_up:77'], expectedAmountMinor: 10_000 }, 'CONFLICT'],
@@ -234,6 +276,61 @@ describe('invoice adapter', () => {
     expect(await service.submitRequest({ ...submission, email: 'other@example.com' })).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     expect((await service.submitRequest(submission)).ok).toBe(true)
     expect(actions()[1]?.body).toEqual(actions()[0]?.body)
+  })
+
+  it('replays the original request after both callers lose the submission result', async () => {
+    const { service, server, actions } = await setup()
+    server.override = ({ body }) => body?.action_id === 'invoices.request.submit' ? new TypeError('fetch failed') : undefined
+    const input = { ...submission, email: 'new@example.com' }
+    const second = { ...input, clientRequestId: 'submit-2' }
+    const results = await Promise.all([service.submitRequest(input), service.submitRequest(second)])
+    for (const result of results) expect(result).toMatchObject({ ok: false, error: { code: 'RESULT_UNKNOWN' } })
+    expect(actions()).toHaveLength(2)
+    server.override = () => undefined
+    server.orders = []
+    expect((await service.submitRequest({ ...second, expectedProfileRevision: 4 })).ok).toBe(true)
+    expect(actions()).toHaveLength(3)
+    expect(actions()[2]?.body).toEqual(actions()[1]?.body)
+  })
+
+  it('uses the unresolved original when a new and the original request id are retried together', async () => {
+    const { service, server, actions } = await setup()
+    server.override = ({ body }) => body?.action_id === 'invoices.request.submit' ? new TypeError('fetch failed') : undefined
+    expect(await service.submitRequest(submission)).toMatchObject({ ok: false, error: { code: 'RESULT_UNKNOWN' } })
+    server.override = () => undefined
+    const results = await Promise.all([
+      service.submitRequest({ ...submission, clientRequestId: 'reopened' }),
+      service.submitRequest(submission),
+    ])
+    expect(results.every((result) => result.ok)).toBe(true)
+    expect(actions()).toHaveLength(2)
+    expect(actions()[1]?.body).toEqual(actions()[0]?.body)
+  })
+
+  it('keeps the original id bound to the submitted content after a burst of duplicate ids', async () => {
+    const { service, server, actions } = await setup()
+    server.override = ({ body }) => body?.action_id === 'invoices.request.submit' ? new TypeError('fetch failed') : undefined
+    const pending = service.submitRequest(submission)
+    const duplicates = Array.from({ length: 60 }, (_, index) => service.submitRequest({ ...submission, clientRequestId: `duplicate-${index}` }))
+    const results = await Promise.all([pending, ...duplicates])
+    for (const result of results) expect(result).toMatchObject({ ok: false, error: { code: 'RESULT_UNKNOWN' } })
+    // 另一份申请不能因为重复的编号占满了记录而挤掉原件。
+    expect(await service.submitRequest({ ...submission, clientRequestId: 'other', expectedAmountMinor: 1 })).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+    expect(await service.submitRequest({ ...submission, email: 'changed@example.com' })).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+    expect(actions()).toHaveLength(1)
+  })
+
+  it('never evicts an active submission to accept a different one at capacity', async () => {
+    const { service, adapter, actions } = await setup()
+    const pending = Array.from({ length: 50 }, (_, index) => service.submitRequest({
+      ...submission, clientRequestId: `order-${index}`, orderRefs: [`newapi:top_up:${index + 10}`],
+    }))
+    expect(adapter.submitting()).toBe(50)
+    expect(await service.submitRequest(submission)).toMatchObject({ ok: false, error: { code: 'RATE_LIMITED' } })
+    await Promise.all(pending)
+    expect(adapter.submitting()).toBe(0)
+    expect(actions()).toHaveLength(0)
+    expect((await service.submitRequest(submission)).ok).toBe(true)
   })
 
   it('checks afresh after a clear refusal', async () => {
@@ -299,6 +396,23 @@ describe('invoice adapter', () => {
     server.override = () => undefined
     await service.getOverview()
     expect(calls.filter(({ path: called, method }) => called === '/session' && method === 'POST').map(({ body }) => body?.user_id)).toEqual(['7', '8'])
+  })
+
+  it('never shares a pending submission with a new account', async () => {
+    const { service, state, server, adapter, actions } = await setup()
+    server.override = ({ path }) => path.endsWith('/actions') ? new Promise<Answer>(() => undefined) : undefined
+    const first = service.submitRequest(submission)
+    await vi.waitFor(() => expect(actions()).toHaveLength(1))
+    const duplicate = service.submitRequest(submission)
+    state.userId = 8
+    state.revision = 2
+    adapter.resetForAccountSwitch()
+    server.override = () => undefined
+    const next = service.submitRequest(submission)
+    for (const result of await Promise.all([first, duplicate])) expect(result).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect((await next).ok).toBe(true)
+    expect(actions()).toHaveLength(2)
+    expect(adapter.submitting()).toBe(0)
   })
 
   it('cuts a submission that is still waiting so that signing out does not wait for it, and can ask again afterwards', async () => {

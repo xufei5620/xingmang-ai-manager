@@ -9,13 +9,23 @@ import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { HostSettingsProps } from '../define'
 import { copyText } from './copy'
 import { toPaymentRecord } from './mapping'
-import { createPaymentController, isPaymentSettled, type PaymentController, type PaymentState, type PlaceOrder } from './payment-controller'
+import { createPaymentController, isPaymentSettled, type PaymentController, type PaymentControllerOptions, type PaymentState, type PlaceOrder } from './payment-controller'
 
-const dismissedPayments = new Set<string>()
+type Payments = PaymentControllerOptions['payments']
+const dismissedPayments = new WeakMap<Payments, PaymentControllerOptions['dismissed']>()
+
+function dismissedFor(payments: Payments) {
+  let dismissed = dismissedPayments.get(payments)
+  if (!dismissed) {
+    dismissed = new Map()
+    dismissedPayments.set(payments, dismissed)
+  }
+  return dismissed
+}
 
 /** 从别的页回到这一单：充值页、订阅页打开时要把它摆出来，没有结果之前也不能另下一单。 */
-export function revealPayment(tradeNo: string): void {
-  dismissedPayments.delete(tradeNo)
+export function revealPayment(payments: Payments, tradeNo: string): void {
+  dismissedFor(payments).set(tradeNo, 'reveal')
 }
 
 interface PaymentFlowOptions {
@@ -52,11 +62,11 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const controller = useMemo(() => {
     const created: PaymentController = createPaymentController({
       payments: domains.payments,
-      dismissed: dismissedPayments,
+      dismissed: dismissedFor(domains.payments),
       readBalance: () => latest.current.readBalance(),
       closePaymentWindow: () => billing.topup.closePaymentWindow(),
       notify: (text) => showToast({ text }),
-      onKept: (payment) => showToast({ text: describeKeptOrder(minutesUntil(payment.expiresAt, Date.now())), actionLabel: '继续支付', onAction: () => created.resume() }),
+      onKept: (payment) => showToast({ text: describeKeptOrder(minutesUntil(payment.expiresAt, Date.now())), actionLabel: '继续支付', onAction: () => created.resume(payment.tradeNo) }),
       onSettled: (payment) => latest.current.onSettled(payment),
     })
     return created
@@ -66,8 +76,10 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
 
   function pay(order: PlaceOrder) {
-    lastOrder.current = order
-    void controller.place(order)
+    void controller.place(() => {
+      lastOrder.current = order
+      return order()
+    })
   }
 
   const { payment } = state
@@ -77,8 +89,8 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
         <PayTwiceDialog
           payment={toPaymentRecord(payTwice, { newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
           onCopy={(text) => copyText(text, showToast)}
-          onPayAnyway={() => controller.answerPayTwice(true)}
-          onCancel={() => controller.answerPayTwice(false)}
+          onPayAnyway={() => controller.answerPayTwice(true, payTwice)}
+          onCancel={() => controller.answerPayTwice(false, payTwice)}
         />
       )
     : payment && state.open
@@ -88,17 +100,23 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
           previousBalance={state.previousBalance}
           canReopen={payment.canReopen}
           busy={state.busy || state.placing}
-          onOpenInvoice={payment.stage === 'success' && readyDomains.includes('invoice') ? () => { controller.close(); openSection('orders', { kind: 'invoice-order', tradeNo: payment.tradeNo }) } : undefined}
+          onOpenInvoice={payment.stage === 'success' && readyDomains.includes('invoice') ? () => { controller.close(payment); openSection('orders', { kind: 'invoice-order', tradeNo: payment.tradeNo }) } : undefined}
           onReopen={() => void controller.reopen()}
+          onConfirm={() => void controller.confirm(payment)}
           onCheckAgain={() => void controller.checkAgain()}
           onPayAgain={() => {
-            controller.close()
+            if (controller.getState().payment !== payment) return
+            controller.close(payment)
             if (lastOrder.current && isPaymentSettled(payment.stage)) pay(lastOrder.current)
             else options.onPayAgainFrom(payment)
           }}
-          onShowOrders={() => { controller.close(); openSection('orders', { kind: 'show-order', tradeNo: payment.tradeNo }) }}
+          onShowOrders={() => {
+            // 切到订单页后从订单行继续，不能留下指向已卸载弹窗的提示按钮。
+            controller.close(payment, { showReminder: false })
+            openSection('orders', { kind: 'show-order', tradeNo: payment.tradeNo })
+          }}
           onCopy={(text) => copyText(text, showToast)}
-          onClose={controller.close}
+          onClose={() => controller.close(payment)}
         />
       )
     : null
@@ -109,7 +127,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     openTradeNo: payment?.canReopen ? payment.tradeNo : null,
     pay,
     resume({ number }) {
-      if (controller.getState().payment?.tradeNo === number) controller.resume()
+      controller.resume(number)
     },
   }
 }

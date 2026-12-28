@@ -55,6 +55,11 @@ export function rejectChangedTopup(): never {
 export function rejectChangedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款状态已变化，请先查看那一单。')
 }
+export function rejectUnconfirmedPrice(saved: boolean): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', saved
+    ? '订单已保留，请先核对实付金额。'
+    : '未收到订单号，无法核对实付金额。请先查看订单，避免重复付款。')
+}
 export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }

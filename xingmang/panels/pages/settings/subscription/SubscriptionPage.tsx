@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { SubscriptionBillingPreference } from '../../../../core/billing-contract'
 import emptyBird from '../../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../../ui/class-names'
@@ -10,6 +11,7 @@ import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
 import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
+import { SettingsSubdialog } from '../SettingsSubdialog'
 import { SettingsHeading } from '../records/SettingsRows'
 import { billingPreferences, describeChargeSource, describeEndDay, describePlanQuota, describeSubscriptionEnd, resolveSubscriptionPhase, type CurrentSubscription, type PlanQuota } from './subscription-view'
 import '../records/records.css'
@@ -58,6 +60,9 @@ export interface SubscriptionPageProps {
   paymentMethodId: string | null
   /** 正在下单，按钮先不让再点。 */
   paying: boolean
+  refreshing?: boolean
+  /** 已确认买成，但列表里还没有这次购买。 */
+  missingPurchase?: boolean
   onSelectPlan(id: string): void
   onSelectPaymentMethod(id: string): void
   onPreferenceChange(preference: SubscriptionBillingPreference): void
@@ -99,7 +104,8 @@ function SubscriptionCard({ subscription, source, today, currency }: { subscript
   )
 }
 
-export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+  const [confirming, setConfirming] = useState<{ plan: PlanOption; method: PlanPaymentMethod } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
   const { plans, subscriptions, preference, recentOrders } = data
@@ -168,11 +174,28 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
           resultLabel="有效期至"
           result={plan?.validUntil ? describeEndDay(plan.validUntil, today) : '—'}
           disabled={!plan || !method || paying}
-          onPay={() => plan && method && onPay(plan, method.id)}
+          note={missingPurchase && !paying ? '已购买此套餐，订阅列表暂未更新。' : undefined}
+          onPay={() => {
+            if (!plan || !method || paying) return
+            if (missingPurchase) setConfirming({ plan, method })
+            else onPay(plan, method.id)
+          }}
         >
-          {paying ? <Working label="正在下单" /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan)}`}
+          {paying ? <Working label={refreshing ? '正在更新订阅' : '正在下单'} /> : !plan ? '请选择套餐' : !method ? '请选择支付方式' : `${purchaseLabels[plan.purchase]} ${formatPrice(plan)}`}
         </PayPanel>
       </div>
+      {missingPurchase && !paying && confirming && confirming.plan === plan && confirming.method === method && (
+        <SettingsSubdialog
+          label="确认再次付款" width={460} top={206} className="small" onClose={() => setConfirming(null)}
+          footer={<>
+            <Button onClick={() => { setConfirming(null); onPay(plan, method.id) }}>仍要付款</Button>
+            <Button variant="primary" onClick={() => setConfirming(null)}>先不付款</Button>
+          </>}
+        >
+          <h2>要再买一份吗？</h2>
+          <p className="settings-lead">上次已用余额购买「{plan.title}」，订阅列表暂未更新。继续将用{method.label}再付 {formatPrice(plan)}。</p>
+        </SettingsSubdialog>
+      )}
       {settings}
     </SettingsPage>
   )

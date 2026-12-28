@@ -94,6 +94,8 @@ function OrdersSettings(props: HostSettingsProps) {
     void refreshOverview()
   }, [refreshOrders, refreshOverview])
   const openTradeNo = useOpenTradeNo(payments, onSettled)
+  const reopening = useRef(false)
+  const latestReopen = useLatestRequest()
   // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
   useEffect(() => billing.subscribe((event) => { if (event.type === 'balance-changed') onSettled() }), [billing, onSettled])
   // 第一次没读到，后来付完款重读到了，也用读到的。
@@ -142,11 +144,15 @@ function OrdersSettings(props: HostSettingsProps) {
 
   /** 只回到原来那一单，绝不在这里另下一单。结果在付款那一页看。 */
   async function continuePayment(order: OrderRecord) {
-    if (!payments) return
-    revealPayment(order.number)
+    if (!payments || reopening.current) return
+    reopening.current = true
+    const current = latestReopen.begin()
     const reopened = await settle(() => payments.reopen({ tradeNo: order.number }))
+    reopening.current = false
+    if (!current()) return
     if (!reopened.ok) return showToast({ text: reopened.error.customerMessage })
-    openSection(order.kind === 'subscription' ? 'subscription' : 'recharge')
+    revealPayment(payments, reopened.data.tradeNo)
+    openSection(reopened.data.kind === 'subscription' ? 'subscription' : 'recharge')
   }
 
   if (tab === 'invoices' && invoice) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { BillingCapabilities, TopupInfo } from '../../../../core/billing-contract'
 import { useLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
@@ -157,6 +157,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const [picked, setPicked] = useState<PickedAmount | null>(null)
   const [pickedMethodId, setPickedMethodId] = useState(prefill?.methodId ?? null)
   const [code, setCode] = useState<CodeState | null>(null)
+  const redeeming = useRef(false)
 
   const { choice, customAmount } = picked ?? (prefill && initial ? pickAmount(prefill.amount, initial.amountOptions) : { choice: null, customAmount: '' })
   const amount = resolveTopupAmount(choice, customAmount)
@@ -222,15 +223,25 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   }
 
   async function redeem() {
-    if (!code || code.busy) return
+    if (!code || code.busy || redeeming.current) return
     if (code.code === '') return setCode({ ...code, error: '请输入充值码' })
-    setCode({ ...code, busy: true, error: null })
-    const result = await settle(() => billing.topup.redeemTopupCode({ code: code.code }))
-    if (!result.ok) return setCode({ ...code, busy: false, error: result.error.customerMessage })
-    const snapshot = await settle(() => billing.getBalance())
-    const latest = snapshot.ok ? snapshot.data : null
-    setCode({ ...emptyCode, done: describeRedemption(result.data.quotaAdded, result.data.type, latest?.quotaPerUnit ?? null, latest?.displayAmount ?? null) })
-    refreshOrders()
+    redeeming.current = true
+    const pending = { ...code, busy: true, error: null }
+    setCode(pending)
+    // 同一帧也可能关掉弹窗。回执只更新发起兑换的那一份，不能把旧弹窗再打开。
+    function finish(next: CodeState) {
+      setCode((shown) => shown === pending ? next : shown)
+    }
+    try {
+      const result = await settle(() => billing.topup.redeemTopupCode({ code: code.code }))
+      if (!result.ok) return finish({ ...code, error: result.error.customerMessage })
+      const snapshot = await settle(() => billing.getBalance())
+      const latest = snapshot.ok ? snapshot.data : null
+      finish({ ...emptyCode, done: describeRedemption(result.data.quotaAdded, result.data.type, latest?.quotaPerUnit ?? null, latest?.displayAmount ?? null) })
+      refreshOrders()
+    } finally {
+      redeeming.current = false
+    }
   }
 
   return (

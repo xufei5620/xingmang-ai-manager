@@ -85,6 +85,295 @@ async function currentStage(payments: PaymentDomainService) {
   return result.ok ? result.data?.stage ?? null : result.error.code
 }
 
+async function receipt(payments: PaymentDomainService) {
+  const current = await payments.getCurrent()
+  if (!current.ok || !current.data) throw new Error('missing order')
+  const { tradeNo, stage, statusRevision } = current.data
+  return { tradeNo, stage, statusRevision }
+}
+
+const online = { planId: 5, provider: 'epay', paymentMethod: 'alipay' }
+const blocked = { ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } }
+const firstOrder = { tradeNo: 'order-1' }
+
+async function repeatFixture() {
+  const store = memoryStore()
+  const f = await balanceFixture(store)
+  await f.pay()
+  f.closeWindow(firstOrder.tradeNo)
+  await f.payments.acknowledge(await receipt(f.payments))
+  await vi.advanceTimersByTimeAsync(0)
+  f.client.createSubscriptionPayment.mockResolvedValue({
+    kind: 'url', url: 'https://pay.example.test/second', tradeNo: 'order-2', expiresAt: null, payable: { currency: 'USD', amount: 1 },
+  })
+  function paid() {
+    f.adapter.onPaymentTerminal({ ...firstOrder, status: 'success' })
+  }
+  return { ...f, store, paid, subscribe: () => f.adapter.service.subscription.createSubscriptionPayment(online) }
+}
+
+describe('payment confirmation across the final order boundary', () => {
+  beforeEach(() => { vi.useFakeTimers({ now: startedAt }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('keeps the balance untouched while a checkout is still open even if the notice was dismissed', async () => {
+    const f = await balanceFixture()
+    await f.pay()
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.buy()).toMatchObject(blocked)
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    expect(await currentStage(f.payments)).toBe('waiting')
+    f.closeWindow(firstOrder.tradeNo)
+    expect(await f.buy()).toMatchObject({ ok: true })
+    f.adapter.dispose()
+  })
+
+  it('requires the customer to see a completed order before starting any more price or plan reads', async () => {
+    const f = await repeatFixture()
+    f.paid()
+    await vi.advanceTimersByTimeAsync(0)
+    f.client.listSubscriptionPlans.mockClear()
+    f.client.getTopupInfo.mockClear()
+    for (const start of [f.buy, f.subscribe, f.pay]) expect(await start()).toMatchObject(blocked)
+    expect(f.client.listSubscriptionPlans).not.toHaveBeenCalled()
+    expect(f.client.getTopupInfo).not.toHaveBeenCalled()
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
+  it.each(['processing', 'review'] as const)('stops either plan purchase when the earlier order changes to %s while checking the plan', async status => {
+    for (const type of ['balance', 'online'] as const) {
+      const f = await repeatFixture()
+      const plans = await f.client.listSubscriptionPlans()
+      f.client.listSubscriptionPlans.mockImplementationOnce(async () => {
+        f.readStatus.mockResolvedValueOnce(status)
+        await f.payments.check(firstOrder)
+        return plans
+      })
+      expect(await (type === 'balance' ? f.buy() : f.subscribe())).toMatchObject(blocked)
+      expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+      expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+      expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: status === 'processing' ? 'crediting' : 'review', acknowledged: false } })
+      f.adapter.dispose()
+    }
+  })
+
+  it.each(['balance', 'memberships', 'storage', 'session'] as const)('does not charge the balance after a receipt during %s', async (point) => {
+    const f = await repeatFixture()
+    const sent = vi.fn()
+    if (point === 'balance') {
+      const balance = await f.client.getBalance()
+      f.client.getBalance.mockImplementationOnce(async () => { f.paid(); return balance })
+    } else if (point === 'memberships') {
+      const subscriptions = await f.client.getSubscriptionSelf()
+      f.client.getSubscriptionSelf.mockImplementationOnce(async () => { f.paid(); return subscriptions })
+    } else if (point === 'storage') {
+      const write = f.store.write
+      f.store.write = async (owner, orders) => {
+        if (orders.some(order => order.methodType === 'balance')) f.paid()
+        await write(owner, orders)
+      }
+    }
+    f.client.purchaseSubscriptionWithBalance.mockImplementation(async (_id, beforeWrite) => {
+      if (point === 'session') f.paid()
+      beforeWrite?.()
+      sent()
+      return { purchased: true }
+    })
+    expect(await f.buy()).toMatchObject(blocked)
+    expect(sent).not.toHaveBeenCalled()
+    if (point !== 'session') expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', acknowledged: false } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.store.files.get('xm-3')).toEqual([])
+    f.adapter.dispose()
+  })
+
+  it.each(['plans', 'methods', 'session'] as const)('does not create a subscription order after a receipt during %s', async (point) => {
+    const f = await repeatFixture()
+    const sent = vi.fn()
+    if (point === 'plans') {
+      const plans = await f.client.listSubscriptionPlans()
+      f.client.listSubscriptionPlans.mockImplementationOnce(async () => { f.paid(); return plans })
+    }
+    if (point === 'methods') f.client.getTopupInfo.mockImplementationOnce(async () => { f.paid(); return f.info })
+    f.client.createSubscriptionPayment.mockImplementation(async (_input, beforeWrite) => {
+      if (point === 'session') f.paid()
+      beforeWrite?.()
+      sent()
+      throw new Error('unexpected order')
+    })
+    expect(await f.subscribe()).toMatchObject(blocked)
+    expect(sent).not.toHaveBeenCalled()
+    if (point !== 'session') expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+    expect(await currentStage(f.payments)).toBe('success')
+    f.adapter.dispose()
+  })
+
+  it.each(['processing', 'review', 'success'] as const)('rejects a stale acknowledgement after %s', async (status) => {
+    const f = await repeatFixture()
+    const seen = await receipt(f.payments)
+    f.readStatus.mockResolvedValueOnce(status)
+    await f.payments.check(firstOrder)
+    expect(await f.payments.acknowledge(seen)).toMatchObject(blocked)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: status === 'processing' ? 'crediting' : status, acknowledged: false } })
+    expect(await f.buy()).toMatchObject(blocked)
+    expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+    f.adapter.dispose()
+  })
+
+  it('rejects an earlier acknowledgement even if the same stage returns', async () => {
+    const f = await repeatFixture()
+    f.readStatus.mockResolvedValueOnce('review').mockResolvedValueOnce('processing').mockResolvedValueOnce('review')
+    await f.payments.check(firstOrder)
+    const seen = await receipt(f.payments)
+    await f.payments.check(firstOrder)
+    await f.payments.check(firstOrder)
+    expect(await f.payments.acknowledge(seen)).toMatchObject(blocked)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'review', acknowledged: false } })
+    f.adapter.dispose()
+  })
+
+  it('removes only the unsent balance attempt when the login changes during connection setup', async () => {
+    const store = memoryStore()
+    const f = await balanceFixture(store)
+    const sent = vi.fn()
+    f.client.purchaseSubscriptionWithBalance.mockImplementationOnce(async (_id, beforeWrite) => {
+      f.state.userId += 1
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      beforeWrite()
+      sent()
+    })
+    expect(await f.buy()).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(sent).not.toHaveBeenCalled()
+    expect(await store.read({ siteId: 'xm', userId: 3 })).toEqual([])
+    expect(await currentStage(f.payments)).toBeNull()
+    f.adapter.dispose()
+  })
+
+  it.each(['before', 'during'] as const)('keeps an earlier receipt arriving %s confirmation of a changed price', async (point) => {
+    const f = await repeatFixture()
+    await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    expect(await f.pay()).toMatchObject(blocked)
+    const second = { tradeNo: 'order-2', confirm: true as const }
+    if (point === 'before') f.paid()
+    else f.readStatus.mockImplementationOnce(async () => { f.paid(); return 'pending' })
+    expect((await f.payments.reopen(second)).ok).toBe(false)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', acknowledged: false } })
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: second.tradeNo, confirmation: { quoted: { amount: 70, currency: 'CNY' } } } })
+    await f.payments.reopen(second)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('does not promise that a checkout without an order number has been saved', async () => {
+    const f = fixture()
+    await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    f.client.createTopupPayment.mockResolvedValueOnce({ kind: 'url', url: 'https://pay.example.test/', tradeNo: null, expiresAt: null } as never)
+    expect(await f.pay()).toMatchObject({ ...blocked, error: { ...blocked.error, customerMessage: expect.stringContaining('订单号') } })
+    expect(f.window.openUrl).not.toHaveBeenCalled()
+    expect(await currentStage(f.payments)).toBeNull()
+    f.adapter.dispose()
+  })
+
+  it('does not reuse the original approval if the earlier receipt was seen while verifying the new order', async () => {
+    const f = await repeatFixture()
+    await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    expect(await f.pay()).toMatchObject(blocked)
+    const second = { tradeNo: 'order-2', confirm: true as const }
+    const old = await receipt(f.payments)
+    f.readStatus.mockImplementationOnce(async () => {
+      f.paid()
+      await f.payments.acknowledge(await receipt(f.payments))
+      return 'pending'
+    })
+    expect(await f.payments.reopen(second)).toMatchObject(blocked)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(await f.payments.acknowledge(old)).toMatchObject(blocked)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: second.tradeNo, stage: 'unconfirmed', acknowledged: false } })
+    await f.payments.reopen(second)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it.each(['processing', 'review', 'success'] as const)('keeps the first %s result through storage and restores the second checkout only on request', async (status) => {
+    const f = await repeatFixture()
+    const write = f.store.write
+    let delivered = false
+    f.store.write = async (owner, orders) => {
+      if (!delivered && orders.at(-1)?.tradeNo === 'order-2') {
+        delivered = true
+        f.readStatus.mockResolvedValueOnce(status)
+        await f.payments.check(firstOrder)
+      }
+      await write(owner, orders)
+    }
+    expect(await f.pay()).toMatchObject(blocked)
+    const second = { tradeNo: 'order-2' }
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: status === 'processing' ? 'crediting' : status, acknowledged: false } })
+    expect(f.store.files.get('xm-3')).toContainEqual(expect.objectContaining(second))
+    expect(await f.pay()).toMatchObject(blocked)
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.payments.getCurrent()).toMatchObject({ data: { ...second, stage: 'unconfirmed', confirmation: { quoted: null } } })
+    expect(await f.payments.reopen(second)).toMatchObject({ data: { ...second, confirmation: { quoted: null } } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(await f.payments.reopen({ ...second, confirm: true })).toMatchObject({ data: { ...second, stage: 'waiting' } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('holds a subscription order created while the previous order succeeds', async () => {
+    const f = await repeatFixture()
+    f.client.createSubscriptionPayment.mockImplementationOnce(async () => {
+      f.paid()
+      return { kind: 'url', url: 'https://pay.example.test/second', tradeNo: 'order-2', expiresAt: null, payable: { amount: 2, currency: 'USD' } }
+    })
+    expect(await f.subscribe()).toMatchObject(blocked)
+    expect(await currentStage(f.payments)).toBe('success')
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.payments.getCurrent()).toMatchObject({ data: {
+      tradeNo: 'order-2', confirmation: { quoted: { amount: 1, currency: 'USD' } }, payable: { amount: 2, currency: 'USD' },
+    } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    await f.payments.reopen({ tradeNo: 'order-2', confirm: true })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createSubscriptionPayment).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it.each([[71, 'CNY'], [69, 'CNY'], [70, 'USD']] as const)('holds a changed checkout of %s %s without losing or recreating it', async (amount, currency) => {
+    const f = fixture()
+    await f.adapter.service.topup.getTopupInfo()
+    await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
+    f.client.createTopupPayment.mockResolvedValueOnce({ kind: 'url', url: 'https://pay.example.test/?private', ...firstOrder, expiresAt: null, payable: { amount, currency } })
+    expect(await f.pay()).toMatchObject(blocked)
+    const current = await f.payments.getCurrent()
+    expect(current).toMatchObject({ data: {
+      ...firstOrder, canReopen: true, confirmation: { quoted: { amount: 70, currency: 'CNY' } }, payable: { amount, currency },
+    } })
+    expect(JSON.stringify([current, f.events, await f.store.read({ siteId: 'xm', userId: 3 })])).not.toContain('private')
+    await f.payments.acknowledge(await receipt(f.payments))
+    expect(await f.pay()).toMatchObject(blocked)
+    await f.payments.reopen(firstOrder)
+    expect(f.window.openUrl).not.toHaveBeenCalled()
+    await f.payments.reopen({ ...firstOrder, confirm: true })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    expect(await currentStage(f.payments)).toBe('waiting')
+    f.adapter.dispose()
+  })
+})
+
 describe('billing payments', () => {
   beforeEach(() => { vi.useFakeTimers({ now: startedAt }) })
   afterEach(() => { vi.useRealTimers() })
@@ -120,7 +409,7 @@ describe('billing payments', () => {
     expect(await currentStage(f.payments)).toBe('confirming')
     expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
     expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
-    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    await f.payments.acknowledge(await receipt(f.payments))
     expect(await currentStage(f.payments)).toBe('confirming')
     expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
     f.adapter.dispose()
@@ -146,6 +435,94 @@ describe('billing payments', () => {
     expect(await f.payments.reopen({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { stage: 'success', canReopen: false } })
     expect(f.window.openUrl).toHaveBeenCalledTimes(2)
     expect(await f.store.read({ siteId: 'xm', userId: 3 })).toEqual([])
+    f.adapter.dispose()
+  })
+
+  it('shares the status check and window open for concurrent reopens without reporting an unconfirmed payment', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let opened: () => void = () => undefined
+    f.window.openUrl.mockReturnValueOnce(new Promise<void>(resolve => { opened = resolve }))
+    const requests = [f.payments.reopen(input), f.payments.reopen(input)]
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    requests.push(f.payments.reopen(input))
+    opened()
+    const results = await Promise.all(requests)
+    expect(f.events.map(event => event.payment?.stage)).toEqual(['waiting', 'confirming', 'waiting'])
+    for (const result of results) expect(result).toMatchObject({ ok: true, data: { stage: 'waiting', tradeNo: input.tradeNo } })
+    expect(f.readStatus).toHaveBeenCalledTimes(1)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it('preserves the order when another write blocks reopening and lets the customer retry', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let finish: () => void = () => undefined
+    f.client.redeemTopupCode.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ quotaAdded: 1 }) }))
+    const redeeming = f.adapter.service.topup.redeemTopupCode({ code: 'example' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(await currentStage(f.payments)).toBe('confirming')
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    finish()
+    expect(await redeeming).toMatchObject({ ok: true })
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    f.adapter.dispose()
+  })
+
+  it('marks a real reopening failure as unconfirmed and allows another attempt', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    f.window.openUrl.mockRejectedValueOnce(new Error('load failed'))
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    expect(await currentStage(f.payments)).toBe('unconfirmed')
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    f.adapter.dispose()
+  })
+
+  it('does not share an in-flight reopen with a new login by the same customer', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let answer: (status: PaymentOrderProgress) => void = () => undefined
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    const first = f.payments.reopen(input)
+    await vi.advanceTimersByTimeAsync(0)
+    f.state.revision += 1
+    f.adapter.onSessionChanged()
+    const second = f.payments.reopen(input)
+    answer('success')
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await second).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('does not reopen a superseded order after a late status check', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    await f.payments.acknowledge(await receipt(f.payments))
+    let answer: (status: PaymentOrderProgress) => void = () => undefined
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    const first = f.payments.reopen(input)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    answer('pending')
+    expect(await first).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { tradeNo: 'order-2', stage: 'waiting' } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
     f.adapter.dispose()
   })
 
@@ -187,7 +564,7 @@ describe('billing payments', () => {
     expect(after.events.at(-1)).toMatchObject({ payment: { stage: 'success' } })
     expect(after.client.createTopupPayment).not.toHaveBeenCalled()
     expect(store.files.get('xm-3')).toEqual([])
-    await after.payments.acknowledge({ tradeNo: 'order-1' })
+    await after.payments.acknowledge(await receipt(after.payments))
     expect(await currentStage(after.payments)).toBeNull()
     after.adapter.dispose()
   })
@@ -296,13 +673,13 @@ describe('billing payments that are not simply unpaid', () => {
     const f = fixture(memoryStore(), 'solov-api')
     await f.pay()
     f.closeWindow('order-1')
-    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    await f.payments.acknowledge(await receipt(f.payments))
     f.readStatus.mockResolvedValue(status)
     expect(await f.payments.check({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { stage, acknowledged: false } })
     expect((await f.pay()).ok).toBe(false)
     expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
     // Only an explicit "pay anyway" gets here.
-    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    await f.payments.acknowledge(await receipt(f.payments))
     expect((await f.pay()).ok).toBe(true)
     f.adapter.dispose()
   })
@@ -312,13 +689,13 @@ describe('billing payments that are not simply unpaid', () => {
     const first = { tradeNo: 'order-1' }
     await f.pay()
     f.closeWindow(first.tradeNo)
-    await f.payments.acknowledge(first)
+    await f.payments.acknowledge(await receipt(f.payments))
     f.adapter.onPaymentTerminal({ status: 'success', ...first })
     expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
     expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { ...first, stage: 'success', acknowledged: false } })
     expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
     expect(f.window.openUrl).toHaveBeenCalledTimes(1)
-    await f.payments.acknowledge(first)
+    await f.payments.acknowledge(await receipt(f.payments))
     expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
     f.adapter.dispose()
   })
@@ -332,7 +709,7 @@ describe('billing payments that are not simply unpaid', () => {
       f.closeWindow(first.tradeNo)
       f.readStatus.mockResolvedValue(before)
       await f.payments.check(first)
-      await f.payments.acknowledge(first)
+      await f.payments.acknowledge(await receipt(f.payments))
       f.client.getTopupInfo.mockImplementationOnce(async () => {
         f.readStatus.mockResolvedValue(after)
         await f.payments.check(first)
@@ -342,7 +719,7 @@ describe('billing payments that are not simply unpaid', () => {
       expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { ...first, stage, acknowledged: false } })
       expect((await f.pay()).ok).toBe(false)
       expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
-      await f.payments.acknowledge(first)
+      await f.payments.acknowledge(await receipt(f.payments))
       expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
       f.adapter.dispose()
     },
@@ -366,10 +743,10 @@ describe('billing payments that are not simply unpaid', () => {
     const first = { tradeNo: 'order-1' }
     await f.pay()
     f.closeWindow(first.tradeNo)
-    await f.payments.acknowledge(first)
+    await f.payments.acknowledge(await receipt(f.payments))
     f.client.getTopupInfo.mockImplementationOnce(async () => {
       f.adapter.onPaymentTerminal({ status: 'success', ...first })
-      await f.payments.acknowledge(first)
+      await f.payments.acknowledge(await receipt(f.payments))
       return f.info
     })
     expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
@@ -425,7 +802,7 @@ describe('billing payments that are not simply unpaid', () => {
     const f = fixture()
     await f.pay()
     f.closeWindow('order-1')
-    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    await f.payments.acknowledge(await receipt(f.payments))
     expect(await f.payments.reopen({ tradeNo: 'order-1' })).toMatchObject({ ok: true, data: { acknowledged: false } })
     f.closeWindow('order-1')
     expect(await f.pay()).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
@@ -460,7 +837,7 @@ describe('billing payments that are not simply unpaid', () => {
     if (!current.ok || !current.data) throw new Error('missing purchase')
     // 查过、没看到开通，也不能说没扣钱。
     expect(await f.payments.check({ tradeNo: current.data.tradeNo })).toMatchObject({ ok: true, data: { stage: 'review' } })
-    await f.payments.acknowledge({ tradeNo: current.data.tradeNo })
+    await f.payments.acknowledge(await receipt(f.payments))
     expect((await f.buy()).ok).toBe(true)
     expect(f.client.purchaseSubscriptionWithBalance).toHaveBeenCalledTimes(2)
     expect(await currentStage(f.payments)).toBeNull()
@@ -569,7 +946,7 @@ describe('billing payments that are not simply unpaid', () => {
     const before = fixture(store)
     await before.pay()
     before.closeWindow('order-1')
-    await before.payments.acknowledge({ tradeNo: 'order-1' })
+    await before.payments.acknowledge(await receipt(before.payments))
     before.adapter.dispose()
     const after = fixture(store)
     after.state.orders = 1
@@ -582,7 +959,7 @@ describe('billing payments that are not simply unpaid', () => {
     const f = fixture()
     await f.pay()
     f.closeWindow('order-1')
-    await f.payments.acknowledge({ tradeNo: 'order-1' })
+    await f.payments.acknowledge(await receipt(f.payments))
     await f.pay()
     f.readStatus.mockImplementation(async tradeNo => tradeNo === 'order-1' ? 'success' : 'pending')
     await vi.advanceTimersByTimeAsync(60_000)

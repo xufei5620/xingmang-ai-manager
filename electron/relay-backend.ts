@@ -246,9 +246,9 @@ export interface RelayBackendClient {
   /** ipc.ts: account:update-subscription-preference */
   updateSubscriptionPreference(preference: NewApiBillingPreference): Promise<NewApiBillingPreference>
   /** ipc.ts: account:create-subscription-payment */
-  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput): Promise<NewApiSubscriptionCheckout>
+  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput, beforeOrder?: () => void): Promise<NewApiSubscriptionCheckout>
   /** ipc.ts: account:purchase-subscription-balance */
-  purchaseSubscriptionWithBalance(planId: number): Promise<NewApiSubscriptionPurchaseResult>
+  purchaseSubscriptionWithBalance(planId: number, beforeOrder?: () => void): Promise<NewApiSubscriptionPurchaseResult>
   /** ipc.ts: account:get-profile */
   getProfile(): Promise<NewApiAccountProfileDetail>
   /** ipc.ts: account:update-display-name */

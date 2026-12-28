@@ -446,7 +446,10 @@ describe('billing adapter in an account-scoped host', () => {
     try {
       expect(await service.topup.createTopupPayment(topup)).toMatchObject({ ok: true })
       adapter.onPaymentTerminal({ ...previous, status: 'closed' })
-      expect(await paymentService?.acknowledge(previous)).toMatchObject({ ok: true })
+      const observed = await paymentService?.getCurrent()
+      if (!observed?.ok || !observed.data) throw new Error('missing previous payment')
+      const { stage, statusRevision } = observed.data
+      expect(await paymentService?.acknowledge({ ...previous, stage, statusRevision })).toMatchObject({ ok: true })
       await service.topup.getTopupInfo()
       await service.topup.quoteTopupAmount({ amount: topup.amount })
       client.getTopupInfo.mockImplementationOnce(async () => {

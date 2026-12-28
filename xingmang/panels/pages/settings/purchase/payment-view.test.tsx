@@ -16,12 +16,45 @@ function noop() {}
 
 function renderDialogs(record: PaymentRecord) {
   return [
-    renderToStaticMarkup(<PaymentDialog payment={record} canReopen busy={false} onClose={noop} onCopy={noop} onReopen={noop} onPayAgain={noop} onCheckAgain={noop} onShowOrders={noop} />),
+    renderToStaticMarkup(<PaymentDialog payment={record} canReopen busy={false} onClose={noop} onCopy={noop} onReopen={noop} onConfirm={noop} onPayAgain={noop} onCheckAgain={noop} onShowOrders={noop} />),
     renderToStaticMarkup(<PayTwiceDialog payment={record} onCopy={noop} onCancel={noop} onPayAnyway={noop} />),
   ]
 }
 
 describe('online payment amounts', () => {
+  it.each([
+    [17.64, 'CNY', '原报价 ¥17.64', '多付 ¥0.36'],
+    [18.01, 'CNY', '原报价 ¥18.01', '少付 ¥0.01'],
+    [3.15, 'USD', '原报价 $3.15', '币种已变'],
+  ] as const)('shows the actual price and compares only like currencies with %s %s', (amount, currency, quote, difference) => {
+    const [html] = renderDialogs({ ...payment, stage: 'unconfirmed', payable: 18, payableCurrency: 'CNY', confirmation: { quoted: { amount, currency } } })
+    expect(html).toContain('应付金额已变化')
+    expect(html).toContain(quote)
+    expect(html).toContain('¥18.00')
+    expect(html).toContain(difference)
+    if (currency === 'USD') expect(html).not.toMatch(/多付|少付/)
+    expect(html).toContain('确认并打开支付窗口')
+    expect(html).toContain('暂不支付')
+    expect(html).not.toMatch(/重新查询|重新支付|暂未确认到账/)
+  })
+
+  it('explains why a new order is on hold and never invents a quote or a currency', () => {
+    const [html] = renderDialogs({ ...payment, stage: 'unconfirmed', confirmation: { quoted: null } })
+    expect(html).toContain('上一笔付款有了新结果')
+    expect(html).toContain('以付款页为准')
+    expect(html).toContain('确认并打开支付窗口')
+    expect(html).not.toMatch(/原报价|[¥$]|多付|少付/)
+  })
+
+  it('never offers a payment confirmation once the order is settled or cannot reopen', () => {
+    const record = { ...payment, stage: 'unconfirmed' as const, confirmation: { quoted: null } }
+    const [done] = renderDialogs({ ...record, stage: 'success' })
+    const stale = renderToStaticMarkup(<PaymentDialog payment={record} canReopen={false} busy={false} onClose={noop} onCopy={noop} onReopen={noop} onConfirm={noop} onPayAgain={noop} onCheckAgain={noop} onShowOrders={noop} />)
+    expect(done).toContain('充值成功')
+    expect(stale).toContain('重新查询')
+    for (const html of [done, stale]) expect(html).not.toContain('确认并打开支付窗口')
+  })
+
   it('refers to the checkout instead of falling back to the credit or a guessed price', () => {
     for (const html of renderDialogs(payment)) {
       expect(html).toContain('以付款页为准')

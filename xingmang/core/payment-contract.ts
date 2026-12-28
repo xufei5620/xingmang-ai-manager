@@ -21,6 +21,10 @@ export interface PaymentSnapshot {
   readonly tradeNo: string
   readonly kind: 'topup' | 'subscription'
   readonly stage: PaymentStage
+  /** 看到的这一次状态。即使同一单又变回同名状态，旧确认也不再生效。 */
+  readonly statusRevision: number
+  /** 已建单，等客户核对后才开付款页。报价为空表示需要先看上一单的新结果。 */
+  readonly confirmation?: { readonly quoted: PaymentPrice | null }
   /** 付款方式的编号，跟充值信息里的 type 是同一个；没有的话写渠道名。 */
   readonly methodType: string
   readonly methodName: string
@@ -51,13 +55,13 @@ export interface PaymentDomainService {
   getCurrent(): Promise<UiResult<PaymentSnapshot | null, BillingErrorCode>>
   /** 立刻去服务器查一次。 */
   check(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
-  /** 先查一次，确实没付才回到同一单的付款页。 */
-  reopen(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
+  /** 先查一次，确实没付才回到同一单的付款页。只有看过差异、点了确认才传 confirm。 */
+  reopen(input: { readonly tradeNo: string; readonly confirm?: true }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
   /**
    * 客户看过这一单了。有结果的就此收起；还没结果的仍在后台查，同时允许客户另下一单。
    * 没调用之前，上一单没有结果就不能再下单。钱可能已经收到的（crediting、review），关掉弹窗不要调，
    * 客户明确说要再付一次才调。
    */
-  acknowledge(input: { readonly tradeNo: string }): Promise<UiResult<{ readonly acknowledged: true }, BillingErrorCode>>
+  acknowledge(input: Pick<PaymentSnapshot, 'tradeNo' | 'stage' | 'statusRevision'>): Promise<UiResult<{ readonly acknowledged: true }, BillingErrorCode>>
   subscribe(listener: (event: PaymentDomainEvent) => void): UiUnsubscribe
 }

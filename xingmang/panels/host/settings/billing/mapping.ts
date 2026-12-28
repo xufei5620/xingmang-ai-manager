@@ -101,6 +101,7 @@ function resolvePaidCurrency(amount: number, currency: string | null | undefined
 
 export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, today }: PaymentContext): PaymentRecord {
   const currency = payment.payable && resolvePaidCurrency(payment.payable.amount, payment.payable.currency)
+  const quoted = payment.confirmation?.quoted
   return {
     stage: payment.stage,
     method: resolveMethodMark(payment.methodType),
@@ -108,6 +109,9 @@ export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, to
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
     payableCurrency: currency,
+    ...(payment.confirmation && {
+      confirmation: { quoted: quoted ? { amount: quoted.amount, currency: resolvePaidCurrency(quoted.amount, quoted.currency) } : null },
+    }),
     // 用余额买的没有订单号，手上那个只是主进程用来认的。
     tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
     purpose: payment.kind === 'topup'

@@ -1,5 +1,6 @@
 import type { RelayBackendCapabilities, RelayBackendClient } from './relay-backend'
 import { sub2ApiPayable } from './sub2api-billing-check'
+import { withPaymentSubmitCheck } from './payment-submit-check'
 import type {
   NewApiAccountKeyCreateInput, NewApiAccountProfile, NewApiAccountProfileDetail,
   NewApiCliKeyResult, NewApiProvisionCliKeyInput,
@@ -148,7 +149,7 @@ function parseTopupInfo(payload: unknown): NewApiTopupInfo {
   })
   const rawOptions = Array.isArray(p.amount_options) ? p.amount_options.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0) : []
   const amountOptions = rawOptions.length ? rawOptions.slice(0, 12) : [10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-  const unknownFrom = creditUnknownFrom(p)
+  const unknownFrom = creditUnknownFrom(p, paymentMethods)
   return {
     onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false,
     creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true,
@@ -160,17 +161,12 @@ function parseTopupInfo(payload: unknown): NewApiTopupInfo {
 }
 // 对照 Wei-Shaw/sub2api c14f577 的 payment_recharge_bonus.go：配了阶梯以后，够得上档位的金额会多送余额或少收钱，
 // 档位以下的不受影响。读不懂的档位当作从 0 起都说不准。
-function creditUnknownFrom(p: Record<string, unknown>): number | null {
+function creditUnknownFrom(p: Record<string, unknown>, methods: NewApiTopupInfo['paymentMethods']): number | null {
   const multiplier = num(p.balance_recharge_multiplier)
   const feeRate = p.recharge_fee_rate === undefined ? 0 : num(p.recharge_fee_rate, -1)
   if (multiplier <= 0 || multiplier > 100 || feeRate < 0 || feeRate > 100) return 0
-  // 报价没有渠道参数。只有全部可选渠道都按人民币收，才能把试算标成人民币。
-  for (const [type, method] of Object.entries(record(p.methods))) {
-    const { available, currency } = record(method)
-    if (available === false) continue
-    if (currency === undefined && /^(alipay|wxpay|wechat|wechatpay|qqpay)$/i.test(type)) continue
-    if (str(currency).toUpperCase() !== 'CNY') return 0
-  }
+  // 试算没有渠道参数，须有可用渠道且每个都明确按人民币收款。渠道名不能证明币种。
+  if (!methods.length || methods.some(method => method.currency !== 'CNY')) return 0
   const tiers = p.recharge_bonus_tiers
   if (tiers === undefined || tiers === null) return null
   if (!Array.isArray(tiers)) return 0
@@ -415,6 +411,15 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       }
       throw error
     }
+  }
+
+  function submitOrder(scope: Scope, order: Record<string, unknown>, beforeOrder?: () => void) {
+    return call(scope, (saved, abort) => {
+      // 等登录续期期间，上一笔也可能已经到账。
+      beforeOrder?.()
+      const send = () => native.createPaymentOrder(saved, order, abort)
+      return beforeOrder ? withPaymentSubmitCheck(new URL('/api/v1/payment/orders', saved.origin), beforeOrder, send) : send()
+    }, true)
   }
 
   async function groups(scope: Scope): Promise<Sub2ApiGroupSummary[]> {
@@ -693,11 +698,9 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       const paymentMethod = input.paymentMethod.trim()
       // Sub2API applies its balance multiplier and fee when creating the order.
       // Send the user's amount unchanged and keep this write in the captured account.
-      const payload = record(await call(scope, (saved, abort) => {
-        // 等登录续期期间，上一笔也可能已经到账。
-        beforeOrder?.()
-        return native.createPaymentOrder(saved, { amount, payment_type: paymentMethod, order_type: 'balance', is_mobile: false }, abort)
-      }, true))
+      const payload = record(await submitOrder(scope, {
+        amount, payment_type: paymentMethod, order_type: 'balance', is_mobile: false,
+      }, beforeOrder))
       return orderCheckout(payload)
     },
     listTopupOrders: async (input = {}) => parseOrders(await call(capture(), (saved, abort) => native.listPaymentOrders(saved, { page: input.page, page_size: input.pageSize, keyword: input.keyword }, abort))),
@@ -732,14 +735,16 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
     listSubscriptionPlans: async () => parsePlans(await call(capture(), (saved, abort) => native.listSubscriptionPlans(saved, abort))),
     getSubscriptionSelf: async () => parseSubscriptionSelf(await call(capture(), (saved, abort) => native.getSubscriptions(saved, 'all', abort))),
     updateSubscriptionPreference: unsupported,
-    createSubscriptionPayment: async (input) => {
+    createSubscriptionPayment: async (input, beforeOrder) => {
       // 历史账号只有一种在线支付（与充值同一张下单接口，按 order_type 区分），
       // 价格由服务端按套餐算，所以这里只带套餐和支付方式，不带金额。
       if (!Number.isSafeInteger(input.planId) || input.planId <= 0 || input.provider !== 'epay'
         || typeof input.paymentMethod !== 'string' || !input.paymentMethod.trim()) throw new RealmAccountError('INVALID')
       const planId = input.planId
       const paymentMethod = input.paymentMethod.trim()
-      const payload = record(await call(capture(), (saved, abort) => native.createPaymentOrder(saved, { plan_id: planId, payment_type: paymentMethod, order_type: 'subscription', is_mobile: false }, abort), true))
+      const payload = record(await submitOrder(capture(), {
+        plan_id: planId, payment_type: paymentMethod, order_type: 'subscription', is_mobile: false,
+      }, beforeOrder))
       return orderCheckout(payload)
     },
     purchaseSubscriptionWithBalance: unsupported,

@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { BillingCapabilities, SubscriptionBillingPreference, SubscriptionPaymentInput, SubscriptionPlan, SubscriptionSelfSnapshot, TopupPaymentMethod } from '../../../../core/billing-contract'
-import { uiOk } from '../result'
-import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
+import { useLatestRequest } from '../../latest-request'
 import { balancePaymentId, SubscriptionPage, type PlanOption, type SubscriptionData } from '../../../pages/settings/subscription/SubscriptionPage'
 import type { CurrentSubscription } from '../../../pages/settings/subscription/subscription-view'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
+import { uiOk } from '../result'
 import { settle, useLoaded } from '../use-loaded'
 import { accountCurrency, listShownSubscriptions, planMethodId, toCurrentSubscription, toPlanOption } from './mapping'
 import { readRecentOrders, toOrderRecords } from './orders-source'
+import { balancePurchasesFor } from './payment-controller'
 import { useToday } from './today'
 import { useBalance } from './use-balance'
 import { usePaymentFlow } from './use-payment'
@@ -39,9 +40,29 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
     if (!info.ok) return info
     return uiOk({ capabilities: capabilities.data, plans: plans.data, self: self.data, methods: info.data.paymentMethods })
   }, [billing])
-  const { data: loaded, refresh, retry } = useLoaded<SubscriptionSource, string>(load)
+  const purchases = balancePurchasesFor(props.domains.payments)
+  const { placing, receipts } = useSyncExternalStore(purchases.subscribe, purchases.getState, purchases.getState)
+  const [checked, setChecked] = useState(receipts)
+  const latest = useLatestRequest()
+  const read = useCallback(async () => {
+    const current = latest.begin()
+    const before = purchases.getState().receipts
+    try {
+      return await load()
+    } finally {
+      // 后台重读失败时 useLoaded 会保留旧列表。只有这次购买之后发出的读取才能结束等待。
+      if (current()) setChecked(before)
+    }
+  }, [latest, load, purchases])
+  const { data: loaded, refresh, retry } = useLoaded<SubscriptionSource, string>(read)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
+  const refreshing = checked !== receipts
+  useEffect(() => {
+    if (!refreshing) return
+    refresh()
+    refreshOrders()
+  }, [refreshing, refresh, refreshOrders])
 
   const value = loaded.status === 'ready' ? loaded.value : null
   const plans = useMemo(() => {
@@ -62,7 +83,6 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   )
   const [pickedPlanId, setPickedPlanId] = useState<string | null>(null)
   const [pickedMethodId, setPickedMethodId] = useState<string | null>(null)
-  const [buying, setBuying] = useState(false)
   const [preference, setPreference] = useState<SubscriptionBillingPreference | null>(null)
   useEffect(() => setPreference(null), [value])
 
@@ -83,23 +103,37 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       refreshOrders()
     },
   })
-  const paying = buying || flow.state.placing
+  const paying = flow.state.placing || placing || refreshing
+  const records = value?.self?.allSubscriptions ?? []
+  // 同主进程核对余额购买的规则。重读成功也可能还只有上次买的同名套餐。
+  const previousId = plan ? receipts.get(plan.id) : undefined
+  const missingPurchase = plan !== null && previousId !== undefined && !records.some((record) => record.planId === Number(plan.id) && record.id > previousId)
 
   async function buyWithBalance(option: PlanOption) {
-    setBuying(true)
-    // 在线付的那一单可能只是到账晚了，先弄清楚再扣余额，免得同一个套餐买两次。
-    if (!await flow.controller.clearPrevious()) return setBuying(false)
-    const result = await settle(() => billing.subscription.purchaseWithBalance({ planId: Number(option.id) }))
-    setBuying(false)
-    // 没收到结果的，主进程会把这一次摆成弹窗，不再另说一句。
-    if (result.ok || !flow.controller.getState().open) showToast({ text: result.ok ? `${option.title} 已开通` : result.error.customerMessage })
-    // 没成也重读：可能是价格刚改过，或者其实已经扣了。
-    refresh()
-    refreshOrders()
+    const current = latest.capture()
+    const lastId = records.reduce((max, record) => Math.max(max, record.id), 0)
+    await purchases.run(checked, option.id, lastId, async () => {
+      let purchased = false
+      await flow.controller.clearPrevious(async () => {
+        const result = await settle(() => billing.subscription.purchaseWithBalance({ planId: Number(option.id) }))
+        purchased = result.ok
+        // 已切页的由现在打开的订阅页读回执，不从旧页面发起查询或弹提示。
+        if (!current()) return
+        if (result.ok) showToast({ text: `${option.title} 已开通` })
+        else {
+          // 没收到结果的，主进程会把这一次摆成弹窗，不再另说一句。
+          if (!flow.controller.getState().open) showToast({ text: result.error.customerMessage })
+          refresh()
+          refreshOrders()
+        }
+      })
+      return purchased
+    })
   }
 
   function pay(option: PlanOption, chosenId: string) {
-    if (paying) return
+    const state = purchases.getState()
+    if (paying || state.placing || state.receipts !== checked) return
     if (chosenId === balancePaymentId) return void buyWithBalance(option)
     const method = value?.methods.find((item) => planMethodId(item) === chosenId)
     const input = method && buildSubscriptionPayment(Number(option.id), method)
@@ -132,6 +166,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         selectedPlanId={plan?.id ?? null}
         paymentMethodId={methodId}
         paying={paying}
+        refreshing={refreshing}
+        missingPurchase={missingPurchase}
         onSelectPlan={setPickedPlanId}
         onSelectPaymentMethod={setPickedMethodId}
         onPreferenceChange={(next) => void changePreference(next)}

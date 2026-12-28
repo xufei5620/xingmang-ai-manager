@@ -896,6 +896,9 @@ describe('Sub2API RelayBackend adapter', () => {
   it.each([
     [{ pay_amount: 7.15, currency: 'usd' }, { amount: 7.15, currency: 'USD' }],
     [{ pay_amount: 9.8, currency: 'CNY' }, { amount: 9.8, currency: 'CNY' }],
+    [{ pay_amount: 10, currency: 'CNY' }, { amount: 10, currency: 'CNY' }],
+    [{ pay_amount: 10, currency: 'USD' }, { amount: 10, currency: 'USD' }],
+    [{ pay_amount: 10.2, currency: 'CNY' }, { amount: 10.2, currency: 'CNY' }],
     [{ currency: 'USD' }, null], [{ pay_amount: 7.15 }, null], [{}, null],
   ] as const)('keeps the same real price through QR, payment tracking and order history: %j', async (price, expected) => {
     const f = fixture()
@@ -919,7 +922,18 @@ describe('Sub2API RelayBackend adapter', () => {
       const { topup } = adapter.service
       await topup.getTopupInfo()
       await topup.quoteTopupAmount({ amount: 10 })
-      expect(await topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' })).toMatchObject({ ok: true })
+      if (expected?.amount === 10 && expected.currency === 'CNY') {
+        expect(await topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' })).toMatchObject({ ok: true })
+      } else {
+        expect(await topup.createTopupPayment({ amount: 10, paymentMethod: 'alipay' }))
+          .toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+        expect(openQrCode).not.toHaveBeenCalled()
+        expect(await adapter.paymentService?.getCurrent()).toMatchObject({
+          data: { tradeNo: 'qr-order', payable: expected, confirmation: { quoted: { amount: 10, currency: 'CNY' } } },
+        })
+        expect(await adapter.paymentService?.reopen({ tradeNo: 'qr-order', confirm: true })).toMatchObject({ ok: true })
+      }
+      expect(f.calls.filter(({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST')).toHaveLength(1)
       expect(openQrCode).toHaveBeenCalledTimes(1)
       expect(openQrCode.mock.calls[0][0]).toMatchObject(expected ?? { priceUnknown: true })
       expect(await adapter.paymentService?.getCurrent()).toMatchObject({ data: { tradeNo: 'qr-order', payable: expected } })
@@ -937,6 +951,30 @@ describe('Sub2API RelayBackend adapter', () => {
     await f.client.login(loginInput)
     await expect(f.client.createTopupPayment({ amount: 10, paymentMethod: 'alipay' }, refused)).rejects.toBe(stop)
     expect(refused).toHaveBeenCalledOnce()
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/payment/orders'))).toBe(false)
+  })
+
+  it('rechecks a queued subscription after credential rotation and sends no stale order', async () => {
+    let release!: () => void
+    let publishStarted!: () => void
+    const started = new Promise<void>(resolve => { publishStarted = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const f = fixture({ onCredentialRotation: async () => { publishStarted(); await gate } })
+    await f.client.login(loginInput)
+    f.state.expired = true
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/orders')
+      ? json({ out_trade_no: 'stale', pay_url: 'https://pay.example.test/plan' }) : undefined
+    const profile = f.client.getProfile()
+    await started
+    const stop = new Error('previous order changed')
+    let changed = false
+    const beforeOrder = vi.fn(() => { if (changed) throw stop })
+    const order = f.client.createSubscriptionPayment({ planId: 5, provider: 'epay', paymentMethod: 'alipay' }, beforeOrder)
+    changed = true
+    release()
+    await expect(order).rejects.toBe(stop)
+    await expect(profile).resolves.toMatchObject({ userId: 7 })
+    expect(beforeOrder).toHaveBeenCalledOnce()
     expect(f.calls.some(({ url }) => url.pathname.endsWith('/payment/orders'))).toBe(false)
   })
 
@@ -964,6 +1002,16 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.calls.filter(({ url, init }) => url.pathname.endsWith('/payment/orders') && init.method === 'POST').map(({ body }) => body))
       .toEqual([{ plan_id: 5, payment_type: 'alipay', order_type: 'subscription', is_mobile: false }])
   })
+  it.each(['alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])('does not assume a currency from the %s payment channel', async type => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
+      ? json({ balance_recharge_multiplier: 2, methods: { [type]: {}, other: { currency: 'CNY' } } }) : undefined
+    await f.client.login(loginInput)
+    expect(await f.client.getTopupInfo()).toMatchObject({
+      creditUnknownFrom: 0,
+      paymentMethods: [{ type, currency: null }, { type: 'other', currency: 'CNY' }],
+    })
+  })
   it.each([
     [{}, undefined],
     [{ recharge_bonus_tiers: [] }, undefined],
@@ -974,6 +1022,10 @@ describe('Sub2API RelayBackend adapter', () => {
     [{ balance_recharge_multiplier: -1 }, 0],
     [{ recharge_fee_rate: 'invalid' }, 0],
     [{ recharge_fee_rate: 101 }, 0],
+    [{ methods: {} }, 0],
+    [{ methods: { alipay: {} } }, 0],
+    [{ methods: { alipay: { available: false, currency: 'CNY' } } }, 0],
+    [{ methods: { alipay: { currency: 'cny' }, wxpay: { available: false } } }, undefined],
     [{ methods: { alipay: { currency: 'CNY' }, other: { currency: 'USD', available: false } } }, undefined],
     [{ methods: { other: { currency: 'USD' }, alipay: { currency: 'CNY' } } }, 0],
     [{ methods: { other: {} } }, 0],
@@ -982,7 +1034,7 @@ describe('Sub2API RelayBackend adapter', () => {
   ])('says from which amount the credited balance cannot be worked out: %j', async (change, from) => {
     const f = fixture()
     f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
-      ? json({ balance_recharge_multiplier: 2, methods: { alipay: {} }, ...change }) : undefined
+      ? json({ balance_recharge_multiplier: 2, methods: { alipay: { currency: 'CNY' } }, ...change }) : undefined
     await f.client.login(loginInput)
     expect((await f.client.getTopupInfo()).creditUnknownFrom).toBe(from)
   })

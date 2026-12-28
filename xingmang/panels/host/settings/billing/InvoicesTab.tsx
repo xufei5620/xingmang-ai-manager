@@ -94,6 +94,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   const [step, setStep] = useState<InvoiceStep | null>(null)
   const [draft, setDraft] = useState<InvoiceDraft | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const submissionPending = useRef(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [outcomeUnknown, setOutcomeUnknown] = useState(false)
   const [savingProfile, setSavingProfile] = useState(false)
@@ -153,7 +154,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   }
 
   async function submit() {
-    if (!draft || !overview || submitting) return
+    if (!draft || !overview || submitting || submissionPending.current || outcomeUnknown) return
     const profile = findProfile(overview.profiles, draft.profileId)
     const check = checkInvoiceDraft(draft, overview)
     if (!profile || !check.canSubmit) return
@@ -168,9 +169,11 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     }
     // 抬头的版本会因为存邮箱变掉，它不算“内容改过”。
     const { expectedProfileRevision: _revision, ...identity } = content
+    submissionPending.current = true
     setSubmitting(true)
     setSubmitError(null)
     const result = await settle(() => invoice.submitRequest({ ...content, clientRequestId: operations.idFor(identity) }))
+    submissionPending.current = false
     setSubmitting(false)
     if (result.ok) {
       operations.settle(identity)
@@ -333,7 +336,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
           onAddProfile={() => editProfile('request', createProfileDraft(knownEmail))}
           onSubmit={() => void submit()}
           onShowRequests={() => { setStep(null); refreshRequests() }}
-          onClose={() => { if (!submitting) setStep(null) }}
+          onClose={() => { if (!submissionPending.current) setStep(null) }}
         />
       )}
       {overview && step?.kind === 'profiles' && (

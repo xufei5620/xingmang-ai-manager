@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
+import { isRepeatedClick } from '../../../ui/deliberate-click'
 import { Dialog } from '../../../ui/Dialog'
 import { Icon } from '../../../ui/Icon'
 import { PaymentMark } from '../orders/PaymentMethod'
 import { formatMoney } from '../records/money'
 import { CopyableText, Working } from '../records/RecordParts'
-import { canPayAgain, describePayable, describePayment, type PaymentRecord } from './payment-view'
+import { canPayAgain, describeConfirmation, describePayable, describePayment, type PaymentRecord } from './payment-view'
 import '../records/records.css'
 import './payment.css'
 
@@ -23,6 +24,7 @@ interface PaymentDialogProps {
   /** 这一单能开发票才给。 */
   onOpenInvoice?(): void
   onReopen(): void
+  onConfirm?(): void
   onCheckAgain(): void
   onPayAgain(): void
   onShowOrders(): void
@@ -67,12 +69,13 @@ function PaidAmount({ payment, previousBalance }: { payment: PaymentRecord; prev
   )
 }
 
-export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
+export function PaymentDialog({ payment, previousBalance = null, canReopen, busy, onReturnToConversation, onOpenInvoice, onReopen, onConfirm, onCheckAgain, onPayAgain, onShowOrders, onContactSupport, onCopy, onClose }: PaymentDialogProps) {
   const { stage, method, tradeNo } = payment
-  const { title, description } = describePayment(payment)
+  const confirm = stage === 'unconfirmed' && canReopen && payment.confirmation ? onConfirm : undefined
+  const { title, description } = confirm ? describeConfirmation(payment) : describePayment(payment)
   const done = stage === 'success'
   const inProgress = stage === 'waiting' || stage === 'confirming' || stage === 'crediting'
-  const needsCheck = stage === 'unconfirmed' || stage === 'review'
+  const needsCheck = !confirm && (stage === 'unconfirmed' || stage === 'review')
   return (
     <Dialog label="支付" width={460} topPercent={206 / 9} className="pay-dialog" onClose={onClose}>
       <div className={classNames('pay-body', done && 'done')} role="status">
@@ -80,18 +83,20 @@ export function PaymentDialog({ payment, previousBalance = null, canReopen, busy
           ? <span className="pay-done"><Icon name="check" size={30} /></span>
           : <span className="pay-logo"><PaymentMark method={method} size={34} /></span>}
         <h2>{title}</h2>
-        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{describePayable(payment)}</b>}
+        {done ? <PaidAmount payment={payment} previousBalance={previousBalance} /> : <b className="pay-amount">{describePayable(payment)}{confirm && <small>现在应付</small>}</b>}
         {description && <p>{description}</p>}
         {inProgress && <i className="pay-progress" />}
         {!done && tradeNo && <div className="pay-number"><span>订单号</span><CopyableText text={tradeNo} onCopy={onCopy} /></div>}
       </div>
       <div className="pay-actions">
-        {!done && <Button variant="quiet" onClick={onClose}>{stage === 'waiting' ? '取消' : '关闭'}</Button>}
+        {confirm && <Button disabled={busy} onClick={(event) => { if (!isRepeatedClick(event)) confirm() }}>{busy ? <Working label="正在处理" /> : '确认并打开支付窗口'}</Button>}
+        {!done && !confirm && <Button variant="quiet" onClick={onClose}>{stage === 'waiting' ? '取消' : '关闭'}</Button>}
         {onContactSupport && (needsCheck || canPayAgain(stage)) && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
         {done && onOpenInvoice && <Button variant="quiet" onClick={onOpenInvoice}>开发票</Button>}
         <span className="xm-spacer" />
         {inProgress && canReopen && <Button disabled={busy} onClick={onReopen}><Icon name="external-link" size={16} />重新打开支付窗口</Button>}
-        {(stage === 'confirming' || stage === 'crediting' || needsCheck) && <Button onClick={onShowOrders}>查看订单</Button>}
+        {(stage === 'confirming' || stage === 'crediting' || needsCheck || confirm) && <Button onClick={onShowOrders}>查看订单</Button>}
+        {confirm && <Button variant="primary" onClick={onClose}>暂不支付</Button>}
         {needsCheck && <Button variant="primary" disabled={busy} onClick={onCheckAgain}>{busy ? <Working label="正在查询" /> : '重新查询'}</Button>}
         {canPayAgain(stage) && <Button variant="primary" disabled={busy} onClick={onPayAgain}>{busy ? <Working label="正在下单" /> : '重新支付'}</Button>}
         {done && <Button variant={onReturnToConversation ? 'plain' : 'primary'} onClick={onClose}>完成</Button>}

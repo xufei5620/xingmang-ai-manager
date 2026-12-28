@@ -7,12 +7,13 @@ import { buildInvoiceOverview, sampleProfiles } from '../../../fixtures/billing'
 import { createInvoiceDraft } from '../../../pages/settings/invoices/invoice-draft'
 import { createProfileDraft } from '../../../pages/settings/invoices/profile-draft'
 import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
+import { createLatestRequest } from '../../latest-request'
 import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../define'
 import { buildProfileInput, rebaseInvoiceDraft } from './InvoicesTab'
 import { resolveCreditedUsd, resolveMethodLabel, resolvePlanEndDay, toOrderRecord, toPaymentRecord, toTopupQuote, withholdRefundedOrders } from './mapping'
 import { createOperationIds, isOutcomeUnknown } from './operation-ids'
 import { findOlderOrders, readAllOrders, toOrderRecords } from './orders-source'
-import { createPaymentController } from './payment-controller'
+import { balancePurchasesFor, createPaymentController, type PaymentControllerOptions } from './payment-controller'
 import { buildUsageQuery } from './usage-query'
 
 describe('recharge offer', () => {
@@ -59,16 +60,16 @@ describe('recharge offer', () => {
 
 const order: TopupOrder = { id: 9, amount: 20, paidAmount: 18, tradeNo: 'USR9', paymentMethod: 'alipay', paymentProvider: 'epay', createdAt: '2026-12-20T03:00:00Z', completedAt: null, status: 'pending' }
 const payment: PaymentSnapshot = {
-  tradeNo: 'USR9', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20,
+  tradeNo: 'USR9', kind: 'topup', stage: 'confirming', statusRevision: 1, methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20,
   planId: null, planTitle: null, createdAt: '2026-12-20T03:00:00Z', expiresAt: null, canReopen: true, acknowledged: false,
 }
 
-function controllerFixture(first: PaymentSnapshot | null = null) {
+function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: Promise<ReturnType<typeof uiOk<PaymentSnapshot | null>>>, dismissed: PaymentControllerOptions['dismissed'] = new Map()) {
   let current = first
   const listeners = new Set<(event: PaymentDomainEvent) => void>()
-  function push(next: PaymentSnapshot | null) {
+  function push(next: PaymentSnapshot | null, sessionRevision = 1) {
     current = next
-    for (const listener of listeners) listener({ type: 'payment-changed', sessionRevision: 1, payment: next })
+    for (const listener of listeners) listener({ type: 'payment-changed', sessionRevision, payment: next })
   }
   const payments = {
     getCurrent: vi.fn(async () => uiOk(current)),
@@ -85,13 +86,15 @@ function controllerFixture(first: PaymentSnapshot | null = null) {
   }
   const notify = vi.fn()
   const onSettled = vi.fn()
-  const controller = createPaymentController({ payments, readBalance: async () => 32.5, closePaymentWindow: async () => undefined, dismissed: new Set(), notify, onKept: vi.fn(), onSettled })
+  const onKept = vi.fn()
+  if (initialRead) payments.getCurrent.mockImplementationOnce(() => initialRead)
+  const controller = createPaymentController({ payments, readBalance: async () => 32.5, closePaymentWindow: async () => undefined, dismissed, notify, onKept, onSettled })
   const stop = controller.connect()
   const placed = vi.fn(async () => {
     push({ ...payment, tradeNo: 'USR10', stage: 'waiting' })
     return uiOk({ opened: true as const, tradeNo: 'USR10' })
   })
-  return { controller, payments, push, placed, notify, onSettled, stop, listeners }
+  return { controller, payments, push, placed, notify, onKept, onSettled, stop, listeners }
 }
 const flush = () => new Promise((resolve) => { setTimeout(resolve, 0) })
 
@@ -134,6 +137,17 @@ describe('order mapping', () => {
     for (const payable of [null, { amount: 18, currency: 'EUR' }, { amount: 0, currency: 'CNY' }, { amount: Infinity, currency: 'USD' }]) {
       expect(toPaymentRecord({ ...payment, payable }, context)).toMatchObject({ payable: null, payableCurrency: null })
     }
+  })
+
+  it('maps the original quote independently from the actual checkout and never borrows its currency', () => {
+    const context = { newBalance: null, plan: null, today: '2026-12-20' } as const
+    for (const [code, currency] of [[' usd ', 'USD'], ['CNY', 'CNY'], ['EUR', null], ['', null]] as const) {
+      const confirmation = { quoted: { amount: 3.15, currency: code } }
+      expect(toPaymentRecord({ ...payment, confirmation }, context)).toMatchObject({
+        payable: 18, payableCurrency: 'CNY', confirmation: { quoted: { amount: 3.15, currency } },
+      })
+    }
+    expect(toPaymentRecord({ ...payment, confirmation: { quoted: null } }, context).confirmation).toEqual({ quoted: null })
   })
 
   it('matches an invoice by trade number first', () => {
@@ -200,7 +214,519 @@ describe('order mapping', () => {
   })
 })
 
+describe('balance purchases', () => {
+  it('shares the reservation across tabs of one session but never across sessions', async () => {
+    const first = controllerFixture()
+    const other = controllerFixture()
+    const purchase = balancePurchasesFor(first.payments)
+    const tab = balancePurchasesFor(first.payments)
+    const before = purchase.getState().receipts
+    let finish: (paid: boolean) => void = () => undefined
+    const paid = purchase.run(before, '3', 9, () => new Promise<boolean>((resolve) => { finish = resolve }))
+    const submit = vi.fn(async () => true)
+    expect(tab.getState().placing).toBe(true)
+    expect(balancePurchasesFor(other.payments).getState().placing).toBe(false)
+    await tab.run(before, '3', 9, submit)
+    finish(true)
+    await paid
+    await tab.run(before, '3', 9, submit)
+    expect(submit).not.toHaveBeenCalled()
+    expect(tab.getState().placing).toBe(false)
+    expect(tab.getState().receipts.get('3')).toBe(9)
+    expect(balancePurchasesFor(other.payments).getState().receipts.size).toBe(0)
+    first.stop()
+    other.stop()
+  })
+
+  it('releases an abandoned check without overwriting earlier successful purchases', async () => {
+    const f = controllerFixture()
+    const purchase = balancePurchasesFor(f.payments)
+    await purchase.run(purchase.getState().receipts, '3', 9, async () => true)
+    const receipts = purchase.getState().receipts
+    await purchase.run(receipts, '4', 10, async () => false)
+    expect(purchase.getState().receipts).toBe(receipts)
+    expect(purchase.getState().placing).toBe(false)
+    await purchase.run(receipts, '4', 10, async () => true)
+    expect([...purchase.getState().receipts]).toEqual([['3', 9], ['4', 10]])
+    f.stop()
+  })
+})
+
 describe('payment controller', () => {
+  const reported: PaymentSnapshot = { ...payment, stage: 'review', statusRevision: 4, canReopen: false }
+  const accepted: PaymentSnapshot = { ...reported, acknowledged: true }
+  const arrived: PaymentSnapshot = { ...reported, stage: 'success', statusRevision: 5 }
+  const held: PaymentSnapshot = {
+    ...payment, tradeNo: 'USR10', stage: 'unconfirmed', statusRevision: 6,
+    confirmation: { quoted: { amount: 17.64, currency: 'CNY' } },
+  }
+
+  it.each(['waiting', 'confirming', 'unconfirmed'] as const)('allows the first click while an unpaid %s dismissal is being echoed', async (stage) => {
+    const prior = { ...payment, stage }
+    const f = controllerFixture(prior)
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push({ ...prior, acknowledged: true })
+      if (stage === 'waiting') f.push({ ...prior, stage: 'confirming', acknowledged: true, statusRevision: 2 })
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close()
+    await Promise.all([f.controller.place(f.placed), f.controller.place(f.placed)])
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    expect(f.payments.check).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9' })
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage, statusRevision: 1 })
+    expect(f.controller.getState()).toMatchObject({ payment: { tradeNo: 'USR10' }, open: true })
+    f.stop()
+  })
+
+  it.each(['none', 'success', 'crediting', 'review'] as const)('ignores late unpaid echoes during the quote but preserves a real change to %s', async (stage) => {
+    const prior: PaymentSnapshot = { ...payment, stage: 'waiting', acknowledged: true }
+    const f = controllerFixture(prior)
+    await flush()
+    const closed = { ...prior, stage: 'confirming' as const, statusRevision: 2 }
+    const quote = vi.fn(async () => {
+      const before = f.controller.getState().payment
+      f.push({ ...prior })
+      f.push(closed)
+      expect(f.controller.getState().payment).toBe(before)
+      if (stage !== 'none') {
+        f.push({ ...reported, stage })
+        expect(f.controller.getState().open).toBe(true)
+        f.controller.close()
+        expect(f.controller.getState().payment).not.toBe(before)
+      }
+    })
+    await f.controller.clearPrevious(quote)
+    expect(quote).toHaveBeenCalledTimes(1)
+    if (stage === 'none') expect(f.controller.getState().payment).toEqual(closed)
+    else expect(f.controller.getState().payment).not.toEqual(closed)
+    f.stop()
+  })
+
+  it('does not treat a different session as the failed order clearing itself', async () => {
+    const f = controllerFixture()
+    await flush()
+    f.push({ ...payment, stage: 'failed' }, 1)
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push(null, 2)
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close()
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it.each(['failed', 'expired'] as const)('lets retry follow a %s dismissal whose empty event precedes the preflight result', async (stage) => {
+    const prior = { ...payment, stage }
+    const f = controllerFixture(prior)
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push(null)
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close()
+    await f.controller.place(f.placed)
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage, statusRevision: 1 })
+    expect(f.controller.getState()).toMatchObject({ payment: { tradeNo: 'USR10' }, open: true })
+    f.stop()
+  })
+
+  it.each(['failed', 'expired'] as const)('continues once after check pushes %s before replying for a dismissed order', async (stage) => {
+    for (const mode of ['balance', 'online']) {
+      const f = controllerFixture({ ...payment, acknowledged: true })
+      const result = { ...payment, stage, acknowledged: true, statusRevision: 2 }
+      await flush()
+      f.payments.check.mockImplementationOnce(async () => {
+        await Promise.resolve()
+        f.push(result)
+        await Promise.resolve()
+        return uiOk(result)
+      })
+      f.payments.acknowledge.mockImplementationOnce(async () => {
+        await Promise.resolve()
+        f.push(null)
+        return uiOk({ acknowledged: true as const })
+      })
+      const spend = vi.fn(async () => undefined)
+      if (mode === 'online') await f.controller.place(f.placed)
+      else expect(await f.controller.clearPrevious(spend)).toBe(true)
+      expect(mode === 'online' ? f.placed : spend).toHaveBeenCalledTimes(1)
+      expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage, statusRevision: 2 })
+      expect(f.onSettled).toHaveBeenCalledExactlyOnceWith(result)
+      expect(f.controller.getState()).toMatchObject({ placing: false, payTwice: null })
+      f.stop()
+    }
+  })
+
+  it('keeps a synchronous removal echo inside a delayed check from consuming the first click', async () => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    const expired = { ...payment, stage: 'expired' as const, acknowledged: true, statusRevision: 2 }
+    f.payments.check.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push(expired)
+      return uiOk(expired)
+    })
+    await f.controller.place(f.placed)
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage: 'expired', statusRevision: 2 })
+    f.stop()
+  })
+
+  it.each(['failed', 'expired'] as const)('refreshes a quietly %s old order only after the balance purchase can report success', async (stage) => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    const previous = { ...payment, stage, acknowledged: true, statusRevision: 2 }
+    f.payments.check.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push(previous)
+      return uiOk(previous)
+    })
+    // SubscriptionSettings captures the page request before the purchase. Its refresh starts a new read.
+    const latest = createLatestRequest()
+    const current = latest.capture()
+    f.onSettled.mockImplementation(() => { latest.begin() })
+    const notify = vi.fn()
+    const spend = vi.fn(async () => {
+      await Promise.resolve()
+      if (current()) notify('进阶套餐 已开通')
+    })
+    expect(await f.controller.clearPrevious(spend)).toBe(true)
+    expect(spend).toHaveBeenCalledTimes(1)
+    expect(notify).toHaveBeenCalledExactlyOnceWith('进阶套餐 已开通')
+    expect(f.onSettled).toHaveBeenCalledExactlyOnceWith(previous)
+    expect(current()).toBe(false)
+    f.stop()
+  })
+
+  it('never refreshes the previous page for a quiet expiry after a tab switch during purchase', async () => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    f.payments.check.mockImplementationOnce(async () => {
+      const expired = { ...payment, stage: 'expired' as const, acknowledged: true, statusRevision: 2 }
+      f.push(expired)
+      return uiOk(expired)
+    })
+    expect(await f.controller.clearPrevious(async () => { f.stop() })).toBe(true)
+    expect(f.onSettled).not.toHaveBeenCalled()
+  })
+
+  it.each(['crediting', 'review'] as const)('shows a new %s receipt before asking about repeat payment after switching tabs', async (stage) => {
+    const dismissed: PaymentControllerOptions['dismissed'] = new Map()
+    const first = controllerFixture(payment, undefined, dismissed)
+    await flush()
+    first.controller.close()
+    first.stop()
+    const current = { ...payment, stage, statusRevision: 2, canReopen: false }
+    const next = controllerFixture(current, undefined, dismissed)
+    await flush()
+    expect(next.controller.getState()).toMatchObject({ open: true, payment: current, payTwice: null })
+    await next.controller.place(next.placed)
+    expect(next.placed).not.toHaveBeenCalled()
+    expect(next.payments.acknowledge).not.toHaveBeenCalled()
+    expect(next.controller.getState()).toMatchObject({ open: true, payment: current, payTwice: null })
+    next.stop()
+  })
+
+  it.each(['success', 'crediting', 'review', 'other', 'reset'] as const)('never treats %s as a harmless dismissal while checking an unpaid order', async (change) => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    const next: PaymentSnapshot | null = change === 'reset' ? null : change === 'other'
+      ? { ...payment, tradeNo: 'USR-new', acknowledged: true }
+      : { ...payment, stage: change, statusRevision: 3 }
+    f.payments.check.mockImplementationOnce(async () => {
+      f.push(next, change === 'reset' ? 2 : 1)
+      return uiOk({ ...payment, stage: 'failed', statusRevision: 2 })
+    })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    expect(f.controller.getState().payment).toEqual(next)
+    f.stop()
+  })
+
+  it.each(['before', 'after'] as const)('keeps a receipt arriving %s the acknowledgement event while the reply is still pending', async (timing) => {
+    const f = controllerFixture(reported)
+    await flush()
+    f.controller.close()
+    let finish: () => void = () => undefined
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      if (timing === 'after') f.push(accepted)
+      await new Promise<void>((resolve) => { finish = resolve })
+      if (timing === 'before') f.push(accepted)
+      return uiOk({ acknowledged: true as const })
+    })
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.controller.answerPayTwice(true)
+    await flush()
+    f.push(arrived)
+    finish()
+    await pending
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, placing: false, payTwice: null, payment: arrived })
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage: 'review', statusRevision: 4 })
+    f.stop()
+  })
+
+  it('does not acknowledge a new result between the click and the continuation of the question', async () => {
+    const f = controllerFixture(accepted)
+    await flush()
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.controller.answerPayTwice(true)
+    f.push(arrived)
+    await pending
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    f.stop()
+  })
+
+  it('stops a purchase if the receipt follows the acknowledgement reply before the next action', async () => {
+    const f = controllerFixture(accepted)
+    await flush()
+    let finish: (result: ReturnType<typeof uiOk<{ acknowledged: true }>>) => void = () => undefined
+    f.payments.acknowledge.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const submit = vi.fn(async () => undefined)
+    const pending = f.controller.clearPrevious(submit)
+    await flush()
+    f.controller.answerPayTwice(true)
+    await flush()
+    finish(uiOk({ acknowledged: true }))
+    await Promise.resolve()
+    f.push(arrived)
+    expect(await pending).toBe(false)
+    expect(submit).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    f.stop()
+  })
+
+  it('keeps a late matching acknowledgement from invalidating a final price check', async () => {
+    const f = controllerFixture(reported)
+    await flush()
+    f.controller.close()
+    f.payments.acknowledge.mockResolvedValueOnce(uiOk({ acknowledged: true as const }))
+    const submit = vi.fn(async () => {
+      const previous = f.controller.getState().payment
+      f.push(accepted)
+      expect(f.controller.getState().payment).toBe(previous)
+      expect(f.controller.getState().open).toBe(false)
+    })
+    const pending = f.controller.clearPrevious(submit)
+    await flush()
+    f.controller.answerPayTwice(true)
+    expect(await pending).toBe(true)
+    expect(submit).toHaveBeenCalledTimes(1)
+    f.stop()
+  })
+
+  it('does not let an old close button dismiss or acknowledge a new receipt', async () => {
+    const f = controllerFixture(payment)
+    await flush()
+    f.push(arrived)
+    f.controller.close(payment)
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    f.controller.close(arrived)
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage: 'success', statusRevision: 5 })
+    f.stop()
+  })
+
+  it('lets an initial read that found a newer receipt interrupt an older acknowledgement', async () => {
+    let show: (result: ReturnType<typeof uiOk<PaymentSnapshot | null>>) => void = () => undefined
+    const f = controllerFixture(accepted, new Promise((resolve) => { show = resolve }))
+    let finish: (result: ReturnType<typeof uiOk<{ acknowledged: true }>>) => void = () => undefined
+    f.payments.acknowledge.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.controller.answerPayTwice(true)
+    await flush()
+    show(uiOk(arrived))
+    await flush()
+    finish(uiOk({ acknowledged: true }))
+    await pending
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    f.stop()
+  })
+
+  it('cancels the question if the same stage belongs to a newer receipt', async () => {
+    const f = controllerFixture(reported)
+    await flush()
+    f.controller.close()
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.push({ ...reported, statusRevision: 6 })
+    const state = f.controller.getState()
+    f.controller.answerPayTwice(true)
+    await pending
+    expect(state).toMatchObject({ open: true, payTwice: null, payment: { stage: 'review', statusRevision: 6 } })
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('does not let a slow preflight overwrite a receipt from the initial read', async () => {
+    let show: (result: ReturnType<typeof uiOk<PaymentSnapshot | null>>) => void = () => undefined
+    const f = controllerFixture(null, new Promise((resolve) => { show = resolve }))
+    let reply: (result: ReturnType<typeof uiOk<PaymentSnapshot | null>>) => void = () => undefined
+    f.payments.getCurrent.mockImplementationOnce(() => new Promise((resolve) => { reply = resolve }))
+    const pending = f.controller.place(f.placed)
+    show(uiOk(arrived))
+    await flush()
+    reply(uiOk(null))
+    await pending
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    f.stop()
+  })
+
+  it('does not let a late initial read replace a receipt from preflight', async () => {
+    let show: (result: ReturnType<typeof uiOk<PaymentSnapshot | null>>) => void = () => undefined
+    const f = controllerFixture(arrived, new Promise((resolve) => { show = resolve }))
+    await f.controller.place(f.placed)
+    show(uiOk(accepted))
+    await flush()
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived })
+    f.stop()
+  })
+
+  it('stops the balance purchase if the latest check itself reveals a new receipt', async () => {
+    const f = controllerFixture({ ...payment, acknowledged: true })
+    await flush()
+    f.payments.check.mockResolvedValueOnce(uiOk(reported))
+    const spend = vi.fn(async () => undefined)
+    const pending = f.controller.clearPrevious(spend)
+    await flush()
+    f.controller.answerPayTwice(true)
+    expect(await pending).toBe(false)
+    expect(spend).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: reported })
+    f.stop()
+  })
+
+  it('accepts the matching acknowledgement without treating it as a second receipt', async () => {
+    const f = controllerFixture(reported)
+    await flush()
+    f.controller.close()
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.controller.answerPayTwice(true)
+    await pending
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage: 'review', statusRevision: 4 })
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    f.stop()
+  })
+
+  it('does not transfer approval to an order released by acknowledging the previous result', async () => {
+    const f = controllerFixture(accepted)
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      f.push(held)
+      return uiOk({ acknowledged: true as const })
+    })
+    const pending = f.controller.place(f.placed)
+    await flush()
+    f.controller.answerPayTwice(true)
+    await pending
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.payments.reopen).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: held })
+    f.stop()
+  })
+
+  it('returns to a held order after dismissal and sends consent only from its visible confirmation', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    f.controller.close()
+    await flush()
+    expect(f.onKept).toHaveBeenCalledExactlyOnceWith(held)
+    expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR10', stage: 'unconfirmed', statusRevision: 6 })
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.payments.reopen).not.toHaveBeenCalled()
+    expect(f.controller.getState().open).toBe(true)
+    f.controller.close()
+    await flush()
+    f.controller.resume()
+    await flush()
+    expect(f.payments.reopen).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR10' })
+    const visible = f.controller.getState().payment
+    if (!visible) throw new Error('Expected the original order')
+    f.push({ ...held, statusRevision: 7, confirmation: { quoted: null } })
+    await f.controller.confirm(visible)
+    expect(f.payments.reopen).toHaveBeenCalledTimes(1)
+    const fresh = f.controller.getState().payment
+    if (!fresh) throw new Error('Expected the new prompt')
+    await Promise.all([f.controller.confirm(fresh), f.controller.confirm(fresh)])
+    expect(f.payments.reopen).toHaveBeenCalledTimes(2)
+    expect(f.payments.reopen).toHaveBeenLastCalledWith({ tradeNo: 'USR10', confirm: true })
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('does not leave a continue button bound to the previous page when showing the held order in orders', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    f.controller.close(held, { showReminder: false })
+    await flush()
+    expect(f.onKept).not.toHaveBeenCalled()
+    expect(f.payments.reopen).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: false, payment: { tradeNo: held.tradeNo, confirmation: held.confirmation } })
+    f.stop()
+  })
+
+  it('lets only the first purchase ask about the previous payment and receive the answer', async () => {
+    const f = controllerFixture({ ...payment, stage: 'review', acknowledged: true })
+    await flush()
+    const first = f.controller.clearPrevious()
+    const second = f.controller.clearPrevious()
+    const online = f.controller.place(f.placed)
+    await flush()
+    expect(f.payments.check).toHaveBeenCalledTimes(1)
+    expect(f.controller.getState().payTwice?.tradeNo).toBe('USR9')
+    f.controller.answerPayTwice(true)
+    expect(await Promise.all([first, second])).toEqual([true, false])
+    await online
+    expect(f.payments.acknowledge).toHaveBeenCalledTimes(1)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ payTwice: null, placing: false })
+    f.stop()
+  })
+
+  it('does not approve two concurrent balance payments when there is no previous order', async () => {
+    const f = controllerFixture()
+    expect(await Promise.all([f.controller.clearPrevious(), f.controller.clearPrevious()])).toEqual([true, false])
+    expect(await f.controller.clearPrevious()).toBe(true)
+    f.stop()
+  })
+
+  it('keeps the purchase reserved after checking until the balance write returns', async () => {
+    const f = controllerFixture()
+    let finish: () => void = () => undefined
+    const write = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const first = f.controller.clearPrevious(write)
+    await flush()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(await f.controller.clearPrevious(write)).toBe(false)
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState().placing).toBe(true)
+    finish()
+    expect(await first).toBe(true)
+    expect(f.controller.getState().placing).toBe(false)
+    await f.controller.place(f.placed)
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    f.stop()
+  })
+
   it('shows the unfinished order instead of placing another', async () => {
     const f = controllerFixture()
     f.payments.getCurrent.mockResolvedValue(uiOk(payment))
@@ -268,7 +794,7 @@ describe('payment controller', () => {
     expect(f.placed).toHaveBeenCalledTimes(1)
     f.controller.close()
     await flush()
-    expect(f.payments.acknowledge).toHaveBeenCalledWith({ tradeNo: 'USR10' })
+    expect(f.payments.acknowledge).toHaveBeenCalledWith({ tradeNo: 'USR10', stage: 'waiting', statusRevision: 1 })
     expect(f.controller.getState().open).toBe(false)
     await f.controller.place(f.placed)
     expect(f.placed).toHaveBeenCalledTimes(2)
