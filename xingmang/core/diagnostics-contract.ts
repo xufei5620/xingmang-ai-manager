@@ -1,7 +1,7 @@
 import type { UiResult, UiUnsubscribe } from './common'
 
-// 帮助、检测修复、运行日志、联系客服共用的接口。都是这台电脑自己的事，没登录也能用。
-// 给界面的每一段文字，主进程都已经去掉密钥、个人目录和本机用户名。
+// 帮助、检测修复、运行日志、联系客服共用的接口。只有本机草稿要登录。
+// 诊断和日志由主进程去掉密钥、个人目录和本机用户名。草稿是当前客户自己写的原文。
 
 export type DiagnosticsCheckRun =
   /** 打开软件以后还没检测过。 */
@@ -101,6 +101,13 @@ export interface DiagnosticsScreenshot {
 
 export type DiagnosticsSupportTopic = 'problem' | 'billing' | 'suggestion'
 
+/** 不存截图和报告。空文字表示清掉原来的存档。 */
+export interface DiagnosticsSupportDraft {
+  readonly topic: DiagnosticsSupportTopic
+  readonly text: string
+  readonly includeReport: boolean
+}
+
 export interface DiagnosticsCopySupportInput {
   readonly topic: DiagnosticsSupportTopic
   readonly text: string
@@ -145,6 +152,8 @@ export interface DiagnosticsDomainService {
   revealExport(input: { readonly exportId: string }): Promise<UiResult<{ readonly opened: true }, DiagnosticsErrorCode>>
   getServiceStatus(): Promise<UiResult<DiagnosticsServiceStatus, DiagnosticsErrorCode>>
   getSupportContact(): Promise<UiResult<DiagnosticsSupportContact, DiagnosticsErrorCode>>
+  getSupportDraft(): Promise<UiResult<DiagnosticsSupportDraft | null, DiagnosticsErrorCode>>
+  saveSupportDraft(input: DiagnosticsSupportDraft): Promise<UiResult<{ readonly saved: true }, DiagnosticsErrorCode>>
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
   copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean }, DiagnosticsErrorCode>>

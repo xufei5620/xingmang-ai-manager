@@ -245,7 +245,8 @@ const uiDomainMethods = {
   diagnostics: [
     'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
     'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
-    'getServiceStatus', 'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+    'getServiceStatus', 'getSupportContact', 'getSupportDraft', 'saveSupportDraft',
+    'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
   ],
 
   // 这台电脑上的提示（deviceNotices）

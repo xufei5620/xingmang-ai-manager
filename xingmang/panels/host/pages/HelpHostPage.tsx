@@ -4,13 +4,13 @@ import { DiagnosisPage } from '../../pages/diagnosis/DiagnosisPage'
 import { helpArticles, helpCategories } from '../../pages/help/help-content'
 import { HelpArticlePage } from '../../pages/help/HelpArticlePage'
 import { HelpPage } from '../../pages/help/HelpPage'
-import { buildSupportDraft } from '../../pages/help/support-message'
 import { SupportDialog } from '../../pages/help/SupportDialog'
-import type { HelpServiceStatus, HelpView, SupportDraft, SupportRequest } from '../../pages/help/types'
+import type { HelpServiceStatus, HelpView } from '../../pages/help/types'
 import { LogsPage } from '../../pages/logs/LogsPage'
 import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
+import { Dialog } from '../../ui/Dialog'
 import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
 import { diagnosisRequest } from '../page-request'
@@ -19,6 +19,7 @@ import {
   articlesForOpenFeatures, createActionWaiter, failureOf, logSources, pageOfTarget, presentLogs, presentRun, presentServices,
   runHostAction, summarizeCheck,
 } from './help-model'
+import { useSupportDraft } from './support-draft'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly diagnostics: UiDomainApi<DiagnosticsDomainService> }
@@ -35,7 +36,8 @@ const loading = { status: 'loading' } as const
 const homeScreen: HelpScreen = { id: 'home' }
 
 /** 帮助、解决步骤、检测修复、运行日志是一页里的四屏：来回走时草稿和检测结果都还在。 */
-function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPageProps<'diagnostics'>) {
+function HelpHostPage(props: HostPageProps<'diagnostics'>) {
+  const { domains, openFeatures, showToast, navigate } = props
   const { diagnostics } = domains
   const openWebsite = useOpenActions(diagnostics)
   const [trail, setTrail] = useState<readonly HelpScreen[]>([homeScreen])
@@ -47,9 +49,9 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
   const [logsAttempt, setLogsAttempt] = useState(0)
   const [solved, setSolved] = useState<ReadonlyArray<string>>([])
   const [contact, setContact] = useState<{ readonly lines: ReadonlyArray<string>; readonly qrUrl?: string }>({ lines: [] })
-  const [draft, setDraft] = useState<SupportDraft>(() => buildSupportDraft({ topic: 'problem', text: '' }))
-  const [draftKept, setDraftKept] = useState(false)
-  const [supportOpen, setSupportOpen] = useState(false)
+  const support = useSupportDraft(props)
+  const supportOpen = support.draft !== null
+  const openSupport = support.open
   const [reportAttempt, setReportAttempt] = useState(0)
   const [report, setReport] = useState<LoadState<string>>(loading)
   const [waiter] = useState(createActionWaiter)
@@ -132,12 +134,6 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
     if (previous?.id === 'diagnosis') return '检测修复'
     if (previous?.id === 'article') return '解决步骤'
     return '帮助与客服'
-  }
-
-  function openSupport(request: SupportRequest) {
-    // 上次写到一半的还留着，这次又没带新内容，就接着上次的写。
-    if (!draftKept || request.text) setDraft(buildSupportDraft(request))
-    setSupportOpen(true)
   }
 
   function startCheck(): Promise<HostActionResult> {
@@ -257,14 +253,20 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
   return (
     <>
       {page}
-      {supportOpen && (
+      {support.opening && (
+        <Dialog label="正在读取草稿" width={360} onClose={support.close}>
+          <div className="support-main" role="status">正在读取草稿…</div>
+          <button type="button" className="support-close" aria-label="关闭" onClick={support.close}>×</button>
+        </Dialog>
+      )}
+      {support.draft && (
         <SupportDialog
           sessionRevision={0}
-          draft={draft}
+          draft={support.draft}
           report={report}
           accountLines={contact.lines}
           {...(contact.qrUrl ? { qrUrl: contact.qrUrl } : {})}
-          onDraftChange={(change) => setDraft((current) => ({ ...current, ...change }))}
+          onDraftChange={support.change}
           onReloadReport={() => setReportAttempt((attempt) => attempt + 1)}
           onCaptureScreenshot={async () => {
             const result = await diagnostics.captureWindow()
@@ -281,11 +283,8 @@ function HelpHostPage({ domains, openFeatures, showToast, navigate }: HostPagePr
           }}
           onCopyAccount={(text) => runHostAction(diagnostics.copyText({ text }))}
           onOpenConversation={() => runHostAction(diagnostics.openLink({ link: 'support' }))}
-          onClose={(unsent) => {
-            setSupportOpen(false)
-            setDraftKept(unsent)
-            if (unsent) showToast({ text: '内容已保留', actionLabel: '继续编辑', onAction: () => setSupportOpen(true) })
-          }}
+          onClose={support.close}
+          onSent={support.sent}
           onNotify={showToast}
         />
       )}

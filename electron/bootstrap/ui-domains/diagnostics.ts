@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { safeStorage } from 'electron'
 import { buildDiagnosticBundle, describeBundleLogEntry, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
 import {
   checkFixCopies, checkItemId, presentCheckItems, resolveCheckFix, resolveOptionalInstall,
@@ -20,6 +21,7 @@ import type {
   DiagnosticsActionStarted, DiagnosticsCheckRun, DiagnosticsCheckState, DiagnosticsDomainEvent, DiagnosticsDomainService,
   DiagnosticsErrorCode, DiagnosticsFixedItem, DiagnosticsOptionalItem, DiagnosticsSupportTopic,
 } from '../../ui-bridge/core/diagnostics-contract'
+import { createSupportDraftStore } from './support-draft-store'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 type Result<T> = UiResult<T, DiagnosticsErrorCode>
@@ -60,6 +62,7 @@ export function resolveExportPath(directory: string, fileName: string, exists: (
 
 export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<DiagnosticsDomainService> {
   const { support, runtimeLog, systemService } = environment
+  const drafts = createSupportDraftStore(environment.userDataDirectory, safeStorage)
   const listeners = new Set<(event: DiagnosticsDomainEvent) => void>()
   const machine = { platform: environment.platform, arch: support.arch }
   let disposed = false
@@ -448,6 +451,27 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         qrDataUrl,
       })
     }),
+    // 存档或解密异常可能带原文和路径，不交给记录原始异常的 guarded。
+    async getSupportDraft() {
+      const ticket = environment.captureAccount()
+      if (!ticket) return failed('READ_FAILED', '请先登录原账号')
+      try {
+        const draft = await drafts.read(ticket)
+        return ticket.isCurrent() ? ok(draft) : failed('READ_FAILED', '账号已变化，请重新打开')
+      } catch {
+        return failed('READ_FAILED', '上次的草稿暂时读不出来，这次编辑只在当前登录期间保留')
+      }
+    },
+    async saveSupportDraft(input) {
+      const ticket = environment.captureAccount()
+      if (!ticket) return failed('WRITE_FAILED', '请先登录原账号')
+      try {
+        await drafts.save(ticket, input)
+        return ok({ saved: true })
+      } catch {
+        return failed('WRITE_FAILED', '草稿未能保存到本机，重新打开时可能不是最新内容')
+      }
+    },
     createSupportReport: () => guarded('support.report-failed', 'READ_FAILED', '报告生成失败，可以不带报告继续', async () => {
       const startedBy = person
       const request = reportRequests += 1
@@ -512,6 +536,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     },
     // 打开时还没登录的，登录好了再查。
     transitionSettled: () => { void checkOnStartup() },
+    prepareToQuit: drafts.flush,
     accountChanged({ userChanged }) {
       if (!userChanged) return
       person += 1
@@ -531,6 +556,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     activeWork: () => [{ label: '安装', count: installs.size, mayCost: false }, { label: '修复', count: changing ? 1 : 0, mayCost: false }],
     dispose() {
       disposed = true
+      person += 1
+      screenshot = null
+      report = null
       if (currentRun) currentRun.cancelled = true
       currentRun = null
       listeners.clear()
