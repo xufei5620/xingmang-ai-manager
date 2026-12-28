@@ -101,6 +101,8 @@ export interface ChatSessionState {
   creating: boolean
   folders: ReadonlyArray<ComposerFolder>
   folderId: string | null
+  /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
+  folderMove: { readonly from?: string } | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
@@ -130,6 +132,7 @@ export const emptyChatState: ChatSessionState = {
   creating: false,
   folders: [],
   folderId: null,
+  folderMove: null,
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
   wordsAtRisk: false,
@@ -1005,15 +1008,19 @@ export function createChatSession(options: ChatSessionOptions) {
     return { text, attachments, skills, detail, missing }
   }
 
-  /** 已经放到别处了，这里不再留一份。 */
-  function clearUnsent(id: string) {
-    patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
+  /** 已经放到别处了，这里不再留一份。`keepsWriting`：输入框里是后来写的，没有一起带走。 */
+  function clearUnsent(id: string, keepsWriting = false) {
+    patch(id, (current) => ({
+      ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined,
+      ...(keepsWriting ? {} : { text: '', attachments: [], skills: [], missing: undefined }),
+    }))
   }
 
   /** 没发成的那一句带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
   function carryUnsentHome(id: string) {
     const unsent = readUnsent(id)
-    if (!unsent) return
+    // 正往新文件夹里搬的，由那一次搬走。
+    if (!unsent || inFlight.has(id)) return
     const { text, attachments, skills, detail, missing } = unsent
     const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
     store.setState((current) => ({
@@ -1038,11 +1045,13 @@ export function createChatSession(options: ChatSessionOptions) {
   /**
    * 在刚选好的文件夹里新建一条，`from` 没发成的那一句放进它的输入框，等客户自己发。
    * 不经过首页：首页写着的是另一件事，混在一起会一次发出去。没建成就都不动，返回 undefined。
+   * 建的时候又往输入框里写了、加了东西的，那是下一句，整个留在原处。
    */
   async function continueInFolder(from: string, folderId: string): Promise<string | undefined> {
+    const before = conversation(from)
     const unsent = readUnsent(from)
-    const providerId = conversation(from)?.detail?.providerId
-    if (!unsent || providerId === undefined) return undefined
+    if (!unsent || !before?.detail) return undefined
+    const { providerId } = before.detail
     const started = generation
     const choice = choiceFor(from)
     const result = await createNamed({ providerId, ...toExplicitOptions(choice), projectFolderId: folderId }, unsent.text)
@@ -1054,10 +1063,16 @@ export function createChatSession(options: ChatSessionOptions) {
     const { conversationId } = result.data
     show(conversationId, result.data)
     noteSummary(result.data)
-    // 建的时候又接着写了几个字的，以现在的为准。
-    const { text, attachments, skills, missing } = readUnsent(from) ?? unsent
-    patch(conversationId, (current) => ({ ...current, choice, text, attachments, skills, missing: missing.length > 0 ? missing : undefined }))
-    clearUnsent(from)
+    const after = conversation(from)
+    // 原来那一句已经不是这一笔了，搬过去就成了两份。
+    if (!after || after.outgoing !== before.outgoing) return undefined
+    const wrote = after.text !== before.text || after.attachments !== before.attachments || after.skills !== before.skills || after.missing !== before.missing
+    const { text, attachments, skills, missing } = wrote
+      ? { text: before.outgoing?.text ?? '', attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
+      : unsent
+    // 建好的那条先出现在左栏，回话到以前可能已经点开写了字。
+    patch(conversationId, (current) => ({ ...current, choice, text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments], skills: joinSkills(skills, current.skills), missing: missing.length > 0 ? missing : undefined }))
+    clearUnsent(from, wrote)
     return conversationId
   }
 
@@ -1356,16 +1371,33 @@ export function createChatSession(options: ChatSessionOptions) {
     /**
      * 项目原来的文件夹不在了，重新指一个；不知道是哪个项目时只是另选一个文件夹。取消了、没选成返回 undefined。
      * `from` 里没发出去的那一句放进新建好的对话，编号一起返回；没有要带的，选好的文件夹留给新建对话页。
+     * 从点下去到搬完，这一句跟重试、发送共用同一把锁：两条路都走就会搬两份，或者把后来写的清掉。
      */
     async chooseProjectFolder(projectId: string | undefined, from: string | undefined): Promise<{ readonly conversationId?: string } | undefined> {
-      const folder = await pickFolder(() => projectId === undefined ? chat.selectProjectFolder() : chat.reselectProjectFolder({ projectId }))
-      if (!folder) return undefined
-      if (from !== undefined && readUnsent(from)) {
-        const conversationId = await continueInFolder(from, folder.folderId)
-        return conversationId === undefined ? undefined : { conversationId }
+      if (store.getState().folderMove) {
+        notify('正在换到新文件夹，请稍候')
+        return undefined
       }
-      useFolder(folder)
-      return {}
+      // 正在重试，结果还没回来。
+      if (from !== undefined && inFlight.has(from)) return undefined
+      const started = generation
+      update({ folderMove: { from } })
+      if (from !== undefined) inFlight.add(from)
+      try {
+        const folder = await pickFolder(() => projectId === undefined ? chat.selectProjectFolder() : chat.reselectProjectFolder({ projectId }))
+        if (!folder) return undefined
+        if (from !== undefined && readUnsent(from)) {
+          const conversationId = await continueInFolder(from, folder.folderId)
+          return conversationId === undefined ? undefined : { conversationId }
+        }
+        useFolder(folder)
+        return {}
+      } finally {
+        if (started === generation) {
+          if (from !== undefined) inFlight.delete(from)
+          update({ folderMove: null })
+        }
+      }
     },
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),

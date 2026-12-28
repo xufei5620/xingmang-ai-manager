@@ -24,6 +24,8 @@ export interface StopCause {
   canChooseFolder?: boolean
   /** 这段对话没选过文件夹，不在的是星芒 AI 给的默认工作文件夹。 */
   inDefaultWorkspace?: boolean
+  /** 正在换到新文件夹，换好以前没有别的可点。 */
+  movingFolder?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -114,6 +116,7 @@ function describeCause(cause: StopCause): StopNotice {
       // 压缩也要把整段对话发一遍，一样发不出去，所以只给新建。
       return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'PROJECT_FOLDER_NOT_FOUND':
+      if (cause.movingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在换到新文件夹', actions: [] }
       if (cause.inDefaultWorkspace) {
         const notice = { tone: 'warning', icon: 'folder-search', title: '找不到默认工作文件夹' } as const
         return cause.canChooseFolder

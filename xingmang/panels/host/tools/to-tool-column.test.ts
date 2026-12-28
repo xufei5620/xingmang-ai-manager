@@ -83,6 +83,19 @@ describe('one AI tool as its own column', () => {
     expect(drawn.status === 'ready' && drawn.projects.map(({ missing }) => missing)).toEqual([false, true])
   })
 
+  it('does not call a project missing for an old conversation once a newer one uses another folder', () => {
+    const old = inFolder('old', '网店', { createdAt: '2026-01-01T00:00:00.000Z' })
+    const moved = inFolder('moved', '网店（新）', { createdAt: '2026-01-02T00:00:00.000Z' })
+    const missing = (conversations: ReadonlyArray<ChatConversationSummary>, ...strandedIds: string[]) => {
+      const drawn = toToolConversations(ready(conversations, [project('p1', '网店', conversations.map(({ conversationId }) => conversationId))]), 50, new Set(strandedIds))
+      return drawn.status === 'ready' && drawn.projects.map((each) => each.missing)
+    }
+    expect(missing([moved, old], 'old')).toEqual([false])
+    expect(missing([moved, old], 'old', 'moved')).toEqual([true])
+    // 同一个文件夹里晚建的，说明不了它还在。
+    expect(missing([inFolder('later', '网店', { createdAt: '2026-01-02T00:00:00.000Z' }), old], 'old')).toEqual([true])
+  })
+
   it('never calls the group without a folder missing, and knows which group a conversation is drawn in', () => {
     const list = ready([talk('a'), inFolder('b', '网店'), inFolder('c', '对账')], [project('p0', '未选择文件夹', ['a'], true), project('p1', '网店', ['b'])])
     const drawn = toToolConversations(list, 50, new Set(['a', 'c']))

@@ -753,6 +753,75 @@ describe('words that were not sent', () => {
       expect(session.getState().conversations['talk-2']).toMatchObject({ text: '', skills: [], outgoing: undefined })
     })
 
+    /** 一句因为文件夹不在了没发出去，重选的新对话还没建好。 */
+    async function openMoving() {
+      const gone = uiErr('PROJECT_FOLDER_NOT_FOUND' as const, '找不到这段对话的项目文件夹')
+      const reselectProjectFolder = vi.fn<ChatBridgeService['reselectProjectFolder']>().mockResolvedValue(uiOk({ canceled: false, folder: { folderId: 'f10', displayName: '网店（新）', isDefaultWorkspace: false } }))
+      let answerCreate: () => void = () => undefined
+      const createConversation = vi.fn<ChatBridgeService['createConversation']>().mockImplementation(async ({ title }) => {
+        await new Promise<void>((resolve) => { answerCreate = resolve })
+        return uiOk(createFakeConversation('talk-3', { title }))
+      })
+      const opened = await openWithChoices([], { reselectProjectFolder, createConversation })
+      const { session, sendMessage, stored } = opened
+      stored.set('talk-2', { ...createFakeConversation('talk-2'), projectFolder: { folderId: 'f9', displayName: '网店', isDefaultWorkspace: false } })
+      session.open('talk-2')
+      await settle()
+      session.toggleSkill('talk-2', '周报整理')
+      session.setText('talk-2', '第一句')
+      sendMessage.mockResolvedValue(gone)
+      session.send('talk-2')
+      await settle()
+      return { ...opened, gone, reselectProjectFolder, createConversation, view: (id: string) => session.getState().conversations[id], answerCreate: () => answerCreate() }
+    }
+
+    it('move once however many ways are tried meanwhile, and leave what was written later where it is', async () => {
+      const { session, sendMessage, reselectProjectFolder, createConversation, answerCreate, view } = await openMoving()
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      expect(session.getState().folderMove).toEqual({ from: 'talk-2' })
+      session.setText('talk-2', '第二句')
+      await session.addAttachments('talk-2', 'dialog')
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+      expect(await session.chooseProjectFolder('p1', undefined)).toBeUndefined()
+      session.resend('talk-2')
+      session.send('talk-2')
+      session.carryUnsentHome('talk-2')
+      await settle()
+      expect([reselectProjectFolder.mock.calls.length, createConversation.mock.calls.length, sendMessage.mock.calls.length]).toEqual([1, 1, 1])
+      answerCreate()
+      expect(await moving).toEqual({ conversationId: 'talk-3' })
+      expect(view('talk-3')).toMatchObject({ text: '第一句', attachments: [], skills: [{ id: '周报整理' }] })
+      expect(view('talk-2')).toMatchObject({ text: '第二句', attachments: [{ attachmentId: 'a1' }], skills: [], outgoing: undefined })
+      expect(session.getState()).toMatchObject({ folderMove: null, homeText: '' })
+      // 搬完就放开了，后来写的那一句照样能发。
+      session.send('talk-2')
+      await settle()
+      expect(sendMessage).toHaveBeenCalledTimes(2)
+    })
+
+    it('are not moved while a retry of them is on its way, whichever answer it gets', async () => {
+      for (const accepted of [false, true]) {
+        const { session, gone, sendMessage, reselectProjectFolder, view } = await openMoving()
+        session.setText('talk-2', '第二句')
+        let answerRetry: () => void = () => undefined
+        sendMessage.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => { answerRetry = resolve })
+          return accepted ? uiOk({ accepted: true as const, conversationId: 'talk-2', turnId: 'turn-9', userMessageId: 'message-9' }) : gone
+        })
+        session.resend('talk-2')
+        await settle()
+        expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+        expect(reselectProjectFolder).not.toHaveBeenCalled()
+        answerRetry()
+        await settle()
+        expect(view('talk-2')?.text).toBe('第二句')
+        expect(session.getState()).toMatchObject({ folderMove: null, homeText: '' })
+        if (!accepted) expect(view('talk-2')?.outgoing).toMatchObject({ text: '第一句', status: { kind: 'blocked' } })
+        expect(view('talk-3')).toBeUndefined()
+      }
+    })
+
     it('keep the folder for a new conversation when nothing was left unsent, and choose the ordinary way without a project', async () => {
       const reselectProjectFolder = vi.fn<ChatBridgeService['reselectProjectFolder']>()
       const createConversation = vi.fn<ChatBridgeService['createConversation']>()

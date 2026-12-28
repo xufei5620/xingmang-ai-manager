@@ -29,6 +29,8 @@ export interface ToolColumnProps {
   startingIn?: string
   /** 搜到的，还在找时给 `searching`。 */
   found?: 'searching' | ReadonlyArray<ToolConversation>
+  /** 正在给哪个项目换文件夹。一次只换一个，这时候菜单里那一行点不动。 */
+  choosingFolder?: boolean
   actions: ToolColumnActions
   /** 收起按钮在 `ToolLayout` 里接。 */
   collapseRef?: RefObject<HTMLButtonElement | null>
@@ -160,7 +162,7 @@ function ReadProblem({ title, reason, onReload }: { title: string; reason?: stri
 const skeletonRows = [128, 156, 104, 140, 92]
 
 export function ToolColumn(props: ToolColumnProps) {
-  const { tool, list, order, activeId, startingIn, found, actions, now = () => new Date() } = props
+  const { tool, list, order, activeId, startingIn, found, choosingFolder, actions, now = () => new Date() } = props
   const [searchText, setSearchText] = useState<string | null>(null)
   const [opened, setOpened] = useState<{ toolId: string; projects?: OpenedProjects }>({ toolId: tool.id })
   // 换了工具，展开过的、正在找的都跟着换掉。
@@ -207,7 +209,7 @@ export function ToolColumn(props: ToolColumnProps) {
       <>
         {list.pinned.length > 0 && <div className="tool-pinned">{list.pinned.map((conversation) => drawFlat(conversation, true))}</div>}
         {order === 'project'
-          ? list.projects.map((project) => <ProjectSection key={project.id} project={project} tool={tool} open={projects?.ids.includes(project.id) ?? false} activeId={activeId} onToggle={() => toggle(project.id)} actions={actions} />)
+          ? list.projects.map((project) => <ProjectSection key={project.id} project={project} tool={tool} open={projects?.ids.includes(project.id) ?? false} activeId={activeId} choosingFolder={choosingFolder} onToggle={() => toggle(project.id)} actions={actions} />)
           : groupByTime(list.recent.filter(({ id }) => !pinnedIds.has(id)), current).map(({ label, conversations }) => <section key={label} className="tool-day" aria-label={label}><h2>{label}</h2>{conversations.map((conversation) => drawFlat(conversation))}</section>)}
         {hasMoreRecent && <div ref={end} className="tool-reading" role="status"><Icon name="loader-circle" size={14} />正在读取</div>}
       </>

@@ -74,6 +74,8 @@ export interface ConversationPageProps extends StopProgress {
   retry?: RetryControls
   heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; retry?: RetryControls; onResend?(): void; onRemove?(): void }>
   forking?: boolean
+  /** 没发出去的那一句正往新文件夹里的对话搬，搬完以前不能再动它。 */
+  movingFolder?: boolean
   earlier: 'idle' | 'loading' | 'failed'
   compacting?: boolean
   /** 正在交上去的那一条批准。这时再点不算。 */
@@ -150,7 +152,7 @@ function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onRese
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
+function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
@@ -161,7 +163,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, inDefaultWorkspace, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -212,7 +214,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
   const canFork = props.header !== undefined && detail?.providerId === 'codex'
-  const retryDisabled = running || !!props.forking || !!request
+  const retryDisabled = running || !!props.forking || !!props.movingFolder || !!request
   function withModelMenu(retry: RetryControls): RetryControls {
     return retry.onChangeModel ? { ...retry, onChangeModel() { retry.onChangeModel?.(); setMenu('model') } } : retry
   }
@@ -326,7 +328,7 @@ export function ConversationPage(props: ConversationPageProps) {
                 </div>} />
           </div>
         ))}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} disabled={retryDisabled} retry={props.retry && withModelMenu(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && withModelMenu(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
     </ClockContext>
   )

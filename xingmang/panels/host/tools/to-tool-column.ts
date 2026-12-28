@@ -44,6 +44,14 @@ function spareGroupId(projects: ToolList['projects'], { projectFolder }: ChatCon
 }
 
 /**
+ * 这一条的文件夹不在了，项目现在的那个还在：比它晚建的已经用着另一个文件夹。
+ * 主程序不说项目现在用哪个文件夹，这里只能按名字认；换到同名文件夹的认不出来。
+ */
+function isLeftBehind(stranded: ChatConversationSummary, members: ReadonlyArray<ChatConversationSummary>): boolean {
+  return members.some(({ createdAt, projectFolder }) => createdAt > stranded.createdAt && projectFolder.displayName !== stranded.projectFolder.displayName)
+}
+
+/**
  * 给的已经是最近用过的在前，项目的先后就是第一次碰到它的先后，置顶的排在最前面。
  * `strandedIds` 是发送时才知道文件夹不在了的那几条。没选过文件夹的那一组不是哪个项目，不写它不存在。
  */
@@ -55,11 +63,12 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
   const conversations = list.conversations.filter((summary) => isListed(list, summary))
   const recent = conversations.filter(({ pinned }) => !pinned)
   const draw = (summary: ChatConversationSummary) => toToolConversation(summary, projectOf.get(summary.conversationId))
+  const groupIdOf = (summary: ChatConversationSummary) => projectOf.get(summary.conversationId)?.projectId ?? spareGroupId(projects, summary)
   const groups = new Map<string, { id: string; name: string; loose: boolean; pinned: boolean; conversations: ToolConversation[] }>()
   for (const summary of recent) {
     const { projectFolder } = summary
     const project = projectOf.get(summary.conversationId)
-    const id = project?.projectId ?? spareGroupId(projects, summary)
+    const id = groupIdOf(summary)
     const group = groups.get(id)
     if (group) group.conversations.push(draw(summary))
     else {
@@ -67,7 +76,11 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
       groups.set(id, { id, name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName, loose, pinned: project?.pinned ?? false, conversations: [draw(summary)] })
     }
   }
-  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length, missing: !group.loose && group.conversations.some(({ id }) => strandedIds.has(id)) }))
+  const missingIds = new Set(recent.filter(({ conversationId, projectFolder }) => strandedIds.has(conversationId) && !projectFolder.isDefaultWorkspace).flatMap((stranded) => {
+    const id = groupIdOf(stranded)
+    return isLeftBehind(stranded, conversations.filter((summary) => groupIdOf(summary) === id)) ? [] : [id]
+  }))
+  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length, missing: missingIds.has(group.id) }))
   return {
     status,
     problem,

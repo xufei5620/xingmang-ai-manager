@@ -26,11 +26,12 @@ interface ProjectSectionProps {
   tool: ColumnTool
   open: boolean
   activeId?: string
+  choosingFolder?: boolean
   onToggle(): void
   actions: ToolColumnActions
 }
 
-export function ProjectSection({ project, tool, open, activeId, onToggle, actions }: ProjectSectionProps) {
+export function ProjectSection({ project, tool, open, activeId, choosingFolder, onToggle, actions }: ProjectSectionProps) {
   const { id, name, loose = false, missing = false, pinned = false, conversations, total } = project
   const { onStartInProject, onOpenFolder, onChooseFolder, onRenameProject, onPinProject, onRemoveProject, onLoadProject } = actions
   const goesToFolder = missing ? onChooseFolder : onStartInProject ?? onOpenFolder
@@ -68,7 +69,7 @@ export function ProjectSection({ project, tool, open, activeId, onToggle, action
         {!renaming && (
           <RowMenu menu={menu} name={name}>
             {missing
-              ? onChooseFolder && <MenuRow icon="folder-search" label="重新选择文件夹" onSelect={menu.choose(() => onChooseFolder(id))} />
+              ? onChooseFolder && <MenuRow icon="folder-search" label={choosingFolder ? '正在换到新文件夹' : '重新选择文件夹'} disabled={choosingFolder} onSelect={menu.choose(() => onChooseFolder(id))} />
               : <>
                 {onStartInProject && <MenuRow icon="square-pen" label="在此项目中新建对话" onSelect={menu.choose(() => onStartInProject(id))} />}
                 {onOpenFolder && <MenuRow icon="folder-open" label="打开文件夹" onSelect={menu.choose(() => onOpenFolder(id))} />}

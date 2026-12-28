@@ -50,6 +50,7 @@ function ConversationVisit(props: HostConversationProps) {
   const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
   const detail = view?.detail
+  const movingFolder = state.folderMove?.from === id
 
   useEffect(() => {
     chat.open(id)
@@ -115,6 +116,7 @@ function ConversationVisit(props: HostConversationProps) {
         onResend: () => submitOnce(() => chat.retryHeld(id, item)),
       }))}
       forking={view?.forking}
+      movingFolder={movingFolder}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
@@ -124,7 +126,7 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint || (missing ? missingChoiceHint : skillBlock),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : retryHint || (missing ? missingChoiceHint : skillBlock),
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',

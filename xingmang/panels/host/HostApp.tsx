@@ -1004,6 +1004,7 @@ export function HostApp(props: HostAppProps) {
               providers={chatState.providers}
               activeId={talk?.conversationId}
               strandedIds={strandedIds}
+              choosingFolder={chatState.folderMove !== null}
               starting={startingTool !== undefined}
               back={back}
               view={toolColumn}

@@ -28,6 +28,7 @@ export interface ToolFrameProps {
   readonly activeId?: string
   /** 发送时才知道文件夹不在了的那几条。 */
   readonly strandedIds: ReadonlySet<string>
+  readonly choosingFolder: boolean
   readonly starting: boolean
   readonly back: BackTarget
   readonly view: ToolColumnView
@@ -50,7 +51,7 @@ export interface ToolFrameProps {
 const recentStep = 60
 
 /** 一个 AI 工具的对话：左边是它自己的一栏，在里面怎么切，这一栏都不重来。 */
-export function ToolFrame({ chat, lists, provider, providers, activeId, strandedIds, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
+export function ToolFrame({ chat, lists, provider, providers, activeId, strandedIds, choosingFolder, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
   const state = useSyncExternalStore(lists.subscribe, lists.getState, lists.getState)
   const toolId = provider.id
   const list = state[toolId]
@@ -94,6 +95,7 @@ export function ToolFrame({ chat, lists, provider, providers, activeId, stranded
       activeId={activeId}
       starting={starting}
       found={found}
+      choosingFolder={choosingFolder}
       collapsed={view.collapsed}
       onCollapsedChange={(collapsed) => onViewChange({ collapsed })}
       actions={{
