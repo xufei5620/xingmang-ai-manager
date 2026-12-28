@@ -71,6 +71,11 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   const r = room.record
   const live = room.live
   const pending = live?.pending()
+  // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
+  const quota = r.receipts.at(-1)?.quota
+  const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread' || room.messages.at(-1)?.failure?.code === quota.failure.code)
+  const lastStopReason = r.lastStopReason === 'insufficient-balance' && (!confirmed || quota.failure.code !== 'INSUFFICIENT_BALANCE')
+    ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
@@ -80,8 +85,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed ? 'failed' : 'idle',
-    lastStopReason: r.lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
+    lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',

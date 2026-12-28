@@ -489,7 +489,15 @@ describe('keeping the index small', () => {
     }) => item) }
     expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
-    expect(() => decodeNativeChatIndex(account, file(5, index))).toThrow()
+    expect(decodeNativeChatIndex(account, file(4, index))).toEqual(index)
+    expect(decodeNativeChatIndex(account, file(5, index))).toEqual(index)
+    expect(() => decodeNativeChatIndex(account, file(6, index))).toThrow()
+    for (const reason of ['insufficient-balance', 'tool-exited'] as const) {
+      const previous = structuredClone(index)
+      Object.assign(previous.conversations[0], { lastStopReason: reason, lastStopRequestSent: true })
+      expect(decodeNativeChatIndex(account, file(4, previous)).conversations[0])
+        .toMatchObject({ lastStopReason: null, lastStopRequestSent: true })
+    }
   })
 })
 

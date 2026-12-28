@@ -1,5 +1,5 @@
 import type { NativeChatAttachmentResolver } from './attachments'
-import type { NativeChatProviderAdapter } from './types'
+import type { NativeChatProviderAdapter, StoredQuotaFailure } from './types'
 import type {
   ChatBillingSourceKind,
   ChatInteractionMode,
@@ -27,6 +27,16 @@ export interface ChatSendReceipt {
   turnId: string
   userMessageId: string
   status: 'pending' | 'accepted' | 'interrupted'
+  /** Retired along with the receipt. The original tool error never belongs here. */
+  quota?: ChatQuotaReceipt
+}
+
+export interface ChatQuotaReceipt {
+  failure: StoredQuotaFailure
+  /** Codex keeps the turn ID. Other tools renumber turns, so also require the exact dispatch window. */
+  match: { turn: string } | { question: string; startedAt: string; endedAt: string }
+  hasProgress: boolean
+  requestSent: boolean
 }
 
 /** The tool keeps this nowhere, or as words the customer never wrote. `turnId` is the tool's own number. */

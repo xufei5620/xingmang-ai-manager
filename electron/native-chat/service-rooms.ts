@@ -3,13 +3,13 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
-import type { ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
+import type { ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
-import { settleStaleTurn } from './service-receipts'
+import { quotaFingerprint, settleStaleTurn } from './service-receipts'
 import { reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
 import { removeSkillLine } from './skill-names'
-import { toChatUiError, type NativeChatResult } from './types'
+import { restoreQuotaFailure, toChatUiError, type NativeChatResult } from './types'
 
 /** Reads the tool's own record of a conversation. Nothing it returns is ever stored. */
 export type NativeChatHistory = (
@@ -63,6 +63,55 @@ function withSkills(messages: readonly ChatMessageRecord[], turns: readonly Chat
     if (!skillIds) return message
     left.delete(message.turnId)
     return { ...message, content: removeSkillLine(message.content, skillIds), skillIds: [...skillIds] }
+  })
+}
+
+/** Codex records the real turn ID. Claude and DeepSeek generate another one for history. */
+function withQuotaFailures(messages: readonly ChatMessageRecord[], record: IndexedConversation): readonly ChatMessageRecord[] {
+  const receipts = record.receipts.flatMap(({ quota, turnId }) => quota ? [{ quota, turnId }] : [])
+  if (!receipts.length || !messages.length) return messages
+  const last = new Map<string, number>()
+  const targets = new Map<string, ChatMessageRecord[]>()
+  for (const [index, message] of messages.entries()) {
+    const { turnId, role, content } = message
+    const first = !last.has(turnId)
+    last.set(turnId, index)
+    if (record.providerId === 'codex' ? !first : role !== 'user') continue
+    const digest = quotaFingerprint(record.conversationId, record.providerId === 'codex' ? turnId : content)
+    const list = targets.get(digest) ?? []
+    list.push(message)
+    targets.set(digest, list)
+  }
+  // Repeating the same words is common. Neither the latest turn nor the words
+  // alone prove a match. Ambiguity in either direction leaves the tool's record alone.
+  const matched = new Map<string, { quota: ChatQuotaReceipt; turnId: string } | null>()
+  for (const receipt of receipts) {
+    const { match } = receipt.quota
+    const candidates = 'turn' in match ? targets.get(match.turn)
+      : targets.get(match.question)?.filter(({ createdAt }) => createdAt >= match.startedAt && createdAt <= match.endedAt)
+    if (candidates?.length !== 1) continue
+    const { turnId } = candidates[0]
+    matched.set(turnId, matched.has(turnId) ? null : receipt)
+  }
+  return messages.flatMap((message, index): ChatMessageRecord[] => {
+    const receipt = matched.get(message.turnId)
+    if (!receipt || index !== last.get(message.turnId)) return [message]
+    const restored = restoreQuotaFailure(receipt.quota.failure)
+    if (!restored) return [message]
+    const { hasProgress, requestSent } = receipt.quota
+    const end = {
+      status: 'failed' as const, failure: toChatUiError(restored), hasProgress, requestSent,
+      stopReason: restored.code === 'INSUFFICIENT_BALANCE' ? 'insufficient-balance' as const : undefined,
+    }
+    // A provider may have saved just the question. Give the notice its own
+    // local ID, never change the question, a completed answer or an individual step.
+    if (message.role === 'user') return [message, {
+      messageId: receipt.turnId + '-failure', turnId: message.turnId, role: 'system', createdAt: message.createdAt,
+      content: restored.customerMessage, ...end,
+    }]
+    if (message.activity || (message.role !== 'assistant' && message.role !== 'system')
+      || (message.status !== 'stopped' && message.status !== 'failed')) return [message]
+    return [{ ...message, ...end, ...(message.role === 'system' && { content: restored.customerMessage }) }]
   })
 }
 
@@ -125,9 +174,12 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
   // whether anything was charged for it. That is in our own record.
   function explain(messages: readonly ChatMessageRecord[], record: IndexedConversation): ChatMessageRecord[] {
     const turnId = messages.at(-1)?.turnId
-    if (!record.lastStopReason) return [...messages]
+    // Old indexes sometimes inferred the wrong reason but still recorded a
+    // real dispatch. Discard the guess without losing the retry warning.
+    const reason = record.lastStopReason === 'insufficient-balance' ? undefined : record.lastStopReason
+    if (!reason && (!record.lastStopRequestSent || record.receipts.at(-1)?.quota)) return [...messages]
     return messages.map(message => message.turnId !== turnId || (message.status !== 'stopped' && message.status !== 'failed') ? message : {
-      ...message, stopReason: message.stopReason ?? record.lastStopReason!,
+      ...message, ...(reason && !message.stopReason && { stopReason: reason }),
       hasProgress: record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
     })
   }
@@ -142,7 +194,9 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     scope.check(lease)
     const result = await history(lease, {
       providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
-      projectFolder: record.projectPath, limit, signal, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
+      projectFolder: record.projectPath, signal, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
+      // The other tools' transcript must include the question to identify a failure.
+      limit: record.providerId !== 'codex' && record.receipts.some(receipt => receipt.quota) ? 200 : limit,
     })
     scope.check(lease)
     // It may have been removed, or lost its session, while we were reading.
@@ -161,7 +215,13 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const until = room.messages[0]?.createdAt
     const notes = (await questions?.read(lease, record.conversationId) ?? []).filter(note => (!from || note.createdAt >= from)
       && (!until || note.createdAt < until) && !room.messages.some(message => message.messageId === note.messageId))
-    room.messages.unshift(...withNotes(older, notes))
+    // A page can split a turn in two. Join only the continuation already read,
+    // so the question at the page boundary cannot get a second ending.
+    let overlap = 0
+    const boundary = older.at(-1)?.turnId
+    while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
+    const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
+    room.messages.splice(0, overlap, ...withNotes(withQuotaFailures(joined, current), notes))
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'
   }

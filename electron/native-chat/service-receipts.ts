@@ -5,11 +5,17 @@ import { checkRoom, indexEntry, optionFields } from './service-conversations'
 import { isRetired } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import type { ChatRoom } from './service-rooms'
-import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { checkFields, failure, reject, ServiceFault, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { previewOf, titleOf } from './service-text'
 import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
+import { toStoredQuotaFailure } from './types'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
+
+/** A tool's arbitrary ID or a customer's question must never be copied into a failure receipt. */
+export function quotaFingerprint(conversationId: string, value: string): string {
+  return createHash('sha256').update(conversationId).update('\0').update(value).digest('hex')
+}
 
 export interface Submission {
   input: ChatSendMessageInput
@@ -127,7 +133,10 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
+    details: {
+      nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null
+      progress?: boolean; requestSent?: boolean; answer?: string; failure?: ChatFailure; startedAt?: string
+    } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -164,9 +173,19 @@ export function journal(
           if (status === 'unknown' && pending.status !== 'accepted') pending.status = 'interrupted'
           item.lastStopReason = details.reason ?? null
           item.lastStopHasProgress = !!details.progress
-          item.lastStopRequestSent = !!item.lastStopReason && !!details.requestSent
+          item.lastStopRequestSent = (!!item.lastStopReason || !!details.failure) && !!details.requestSent
           item.preview = previewOf(details.answer ?? '') ?? item.preview
           item.updatedAt = scope.now()
+          const failure = details.failure && toStoredQuotaFailure(details.failure)
+          if (failure) {
+            const { nativeTurnId, startedAt } = details
+            const match = item.providerId === 'codex'
+              ? nativeTurnId && { turn: quotaFingerprint(conversationId, nativeTurnId) }
+              : startedAt && startedAt <= item.updatedAt && {
+                  question: quotaFingerprint(conversationId, request.input.text), startedAt, endedAt: item.updatedAt,
+                }
+            if (match) pending.quota = { failure, match, hasProgress: item.lastStopHasProgress, requestSent: item.lastStopRequestSent }
+          }
         }
         item.activeTurnId = null
       }

@@ -2,7 +2,7 @@ import path from 'node:path'
 import { redactSecretPatterns } from '../../redaction-patterns'
 import { resolveRelocatedPath } from '../../relocated-folders'
 import { redactChatContentText } from '../events'
-import { mapErrorToNativeChatError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
+import { mapErrorToNativeChatError, toChatUiError, type ChatMessageAttachmentInput, type ChatErrorCode, type UiDomainError } from '../types'
 import { isPathInside } from './history-files'
 import type {
   HistoryActivityKind,
@@ -138,10 +138,12 @@ function capText(text: string, maximum: number): string {
 }
 
 function toFailure(error: unknown): UiDomainError<ChatErrorCode> {
-  const { chatErrorCode, customerMessage, retryable, actionHint } = mapErrorToNativeChatError(error, {
+  const mapped = mapErrorToNativeChatError(error, {
     fallbackCode: 'PROVIDER_RESPONSE_FAILED',
   })
-  return { code: chatErrorCode, customerMessage, retryable, ...(actionHint ? { actionHint } : {}) }
+  // The transcript has no account or gateway evidence. Only a matching receipt may suggest a top-up.
+  return toChatUiError(mapped.chatErrorCode === 'INSUFFICIENT_BALANCE'
+    ? mapErrorToNativeChatError({ code: 'MODEL_TEMPORARILY_UNAVAILABLE' }) : mapped)
 }
 
 function mergeFileChange(
@@ -306,7 +308,6 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope): Hist
         if (end.kind === 'failed') {
           closing.status = 'failed'
           closing.failure = toFailure(end.error)
-          if (closing.failure.code === 'INSUFFICIENT_BALANCE') closing.stopReason = 'insufficient-balance'
           if (closing.failure.code === 'CONTEXT_FULL') closing.stopReason = 'context-full'
         }
       }

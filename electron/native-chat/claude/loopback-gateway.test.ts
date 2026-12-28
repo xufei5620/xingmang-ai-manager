@@ -352,6 +352,77 @@ describe('claude loopback-gateway', () => {
     expect(gateway.getLastObservedFailure()?.code).toBe('CONTEXT_FULL')
   })
 
+  it.each([
+    ['bare JSON', 'queue heartbeats'],
+    ['SSE', 'queue heartbeats'],
+    ['quoted text and tool input', 'queue heartbeats'],
+    ['oversized bare JSON', 'queue heartbeats'],
+    ['SSE', 'output'],
+    ['bare JSON', 'output'],
+    ['SSE', 'malformed data'],
+    ['bare JSON', 'oversized data'],
+    ['SSE', 'split oversized data'],
+  ])('handles %s across chunks following %s', async (format, prefix) => {
+    const apiKey = 'opaque-gateway-fixture'
+    const error = { type: 'billing_error', message: 'insufficient balance' }
+    const sample = JSON.stringify({ error })
+    const frames = [
+      { type: 'content_block_delta', delta: { type: 'text_delta', text: sample } },
+      { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: sample } },
+    ]
+    const chunks = ['data: {"type": "ping"}\r\n\r\n'.repeat(2)]
+    const afterOutput = prefix !== 'queue heartbeats'
+    const ignored = format === 'quoted text and tool input' || format === 'oversized bare JSON'
+    if (format === 'quoted text and tool input' || prefix === 'output') {
+      chunks.push(...frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`))
+    } else if (prefix === 'malformed data') {
+      chunks.push('data: {incomplete\n\n')
+    } else if (prefix.endsWith('oversized data')) {
+      const large = 'data: ' + 'x'.repeat(2 * 1024 * 1024)
+      if (prefix === 'split oversized data') chunks.push(large, '\n\n')
+      else chunks.push(large + '\n\n')
+    }
+    if (format === 'quoted text and tool input') {
+      chunks.push(JSON.stringify({ result: { error }, usage: { input_tokens: 42 } }), '\n{"error":')
+    } else if (format === 'oversized bare JSON') {
+      chunks.push(JSON.stringify({ error, padding: '文'.repeat(40) }), '\n')
+    } else {
+      const json = JSON.stringify({ error: { ...error, trace: apiKey } })
+      if (format === 'SSE') chunks.push('event: error\ndata: ')
+      chunks.push(json.slice(0, 8), json.slice(8))
+    }
+    const turnGate = createLoopbackTurnGate()
+    turnGate.openTurn('queue-test')
+    const gateway = await startClaudeLoopbackGateway({
+      maxErrorBodyBytes: 128,
+      turnGate,
+      resolveCredentials: () => ({ baseUrl: 'https://relay.invalid', apiKey }),
+      getQuotaContext: () => ({ siteId: 'api' }),
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(Buffer.from(chunk))
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    cleanups.push(() => gateway.close())
+    const response = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{"stream":true}',
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+    const failure = gateway.getLastObservedFailure()
+    if (ignored) {
+      expect(failure).toBeUndefined()
+    } else {
+      expect(failure?.code).toBe(afterOutput ? 'MODEL_TEMPORARILY_UNAVAILABLE' : 'INSUFFICIENT_BALANCE')
+      expect(JSON.stringify(failure)).not.toContain(apiKey)
+    }
+  })
+
   it('validates resolveUpstreamUrl and merges Anthropic message_start + message_delta usage even after >2MB SSE line overflow', async () => {
     expect(() =>
       resolveUpstreamUrl('http://example.com', '/v1/messages', '', false),

@@ -1129,6 +1129,10 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     ['gateway', { siteId: 'api' }, 200, { type: 'billing_error', message: 'insufficient balance' }, 'INSUFFICIENT_BALANCE'],
     ['gateway', { siteId: 'xm' }, 200, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 200, { code: 'insufficient_user_quota', message: '用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 200, { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'api' }, 403, { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['native', { siteId: 'api' }, 403, { type: 'billing_error', message: 'api key 每周限额已用完' }, 'CHAT_KEY_LIMIT'],
+    ['disconnect', { siteId: 'xm' }, 403, { code: 'insufficient_quota', message: '上游返回：用户额度不足' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 403, { type: 'billing_error', message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'api' }, 403, { message: 'insufficient balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 500, { code: 'insufficient_quota', message: 'quota exhausted' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
@@ -1184,6 +1188,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       expect(JSON.stringify(events)).not.toContain('unsafe upstream message')
       for (const failure of failures) {
         expect(failure.error).toMatchObject({ code: expected, chatErrorCode: expected })
+        if (error.message.includes('no active subscription')) expect(failure.error.customerMessage).toContain('没有生效的订阅')
+        if (error.message.includes('限额已用完')) {
+          expect(failure.error.customerMessage).toContain(route === 'native' ? '每周' : '5小时')
+          expect(failure.error.customerMessage).not.toContain('改额度')
+        }
         if (expected === 'INSUFFICIENT_BALANCE') {
           expect(failure.error.actionHint).toBe('topup')
         } else {

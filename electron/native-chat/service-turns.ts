@@ -101,7 +101,7 @@ function createUnclosedTools() {
   }
 }
 
-function interruption(code: ChatErrorCode): ChatTurnStopReason {
+function interruption(code: ChatErrorCode): ChatTurnStopReason | undefined {
   switch (code) {
     case 'NETWORK_ERROR': return 'network-disconnected'
     case 'INSUFFICIENT_BALANCE': return 'insufficient-balance'
@@ -109,7 +109,9 @@ function interruption(code: ChatErrorCode): ChatTurnStopReason {
     case 'ATTACHMENT_LIMIT_EXCEEDED':
     case 'CONTEXT_FULL': return 'context-full'
     case 'APP_RESTARTED': return 'app-restarted'
-    default: return 'tool-exited'
+    case 'TOOL_EXITED': return 'tool-exited'
+    // A failed request is not evidence that the tool itself exited.
+    default: return undefined
   }
 }
 
@@ -168,6 +170,7 @@ function begin(
   let sessionId: string | undefined
   let openRefused = false
   let nativeTurnId: string | undefined
+  let startedAt: string | undefined
   let unsubscribe: (() => void) | undefined
   let reserved = false
   let dispatched = false
@@ -221,7 +224,11 @@ function begin(
   }
 
   function eventError(error: ChatFailure): NativeChatStreamResult {
-    return { status: 'failed', error, reason: interruption(error.code) }
+    // A later request in a turn that has already produced work cannot prove
+    // the customer's wallet prevented the answer from starting.
+    const detail = error.code === 'INSUFFICIENT_BALANCE' && stream?.hasProgress()
+      ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : error
+    return { status: 'failed', error: detail, reason: interruption(detail.code) }
   }
 
   function end(result: NativeChatStreamResult) {
@@ -291,6 +298,7 @@ function begin(
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
               nativeTurnId, reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
+              failure: result?.status === 'failed' ? result.error : undefined, startedAt,
             })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
@@ -435,13 +443,14 @@ function begin(
     check()
     const { turnId, userMessageId } = log.receipt
     const context = { lease, conversationId, turnId, now: scope.now, emit: scope.emit, isCurrent: current }
+    startedAt = scope.now()
     stream = createNativeChatStream({
       ...context, providerId,
       isCurrent: () => room.live?.turnId === turnId,
       emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
       userMessage: {
-        turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: scope.now(), status: 'completed',
+        turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: startedAt, status: 'completed',
         ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),
         ...(input.skillIds ? { skillIds: input.skillIds } : {}),
       },

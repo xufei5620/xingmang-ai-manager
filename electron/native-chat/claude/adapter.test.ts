@@ -564,18 +564,25 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       ['xm', 403, billing, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['api', 429, { code: 'insufficient_quota', message: 'API key 额度已用完 private-detail' }, 'CHAT_KEY_LIMIT', 'configure-tool'],
       ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅 private-detail' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
+      ['api', 403, { type: 'billing_error', message: 'api key 每日限额已用完' }, 'CHAT_KEY_LIMIT', 'retry'],
+      ['xm', 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, 'SUBSCRIPTION_LIMIT', 'choose-other-payment'],
+      ['api', 403, { code: 'insufficient_quota', message: 'Upstream provider error: insufficient account balance' }, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       ['api', 403, { code: 'API_KEY_EXPIRED', message: 'private-detail' }, 'TOOL_NOT_CONFIGURED', 'retry'],
     ] as const) {
       siteId = site
       fetchImpl.mockResolvedValueOnce(Response.json({ error }, { status }))
-      const requestId = `quota-${code}`
+      const requestId = `quota-${code}-${fetchImpl.mock.calls.length}`
       await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
       await vi.waitFor(() => expect(events.at(-1)).toMatchObject({
         type: 'turn-failed', requestId, error: { code, actionHint, retryable: code === 'MODEL_TEMPORARILY_UNAVAILABLE' },
       }))
+      const last = events.at(-1)
+      if (last?.type !== 'turn-failed') throw new Error('missing quota refusal')
+      if (error.message.includes('每日')) expect(last.error.customerMessage).toContain('每日限额')
+      if (error.message.includes('no active subscription')) expect(last.error.customerMessage).toContain('没有生效的订阅')
     }
     expect(JSON.stringify(events)).not.toMatch(/insufficient balance|private-detail/)
-    expect(fetchImpl).toHaveBeenCalledTimes(5)
+    expect(fetchImpl).toHaveBeenCalledTimes(8)
   })
 
   it('isolates subagent frames, filters quiet <synthetic>, maps <synthetic> errors safely without leaking secrets, and supports single-turn exclusivity', async () => {

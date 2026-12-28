@@ -415,8 +415,12 @@ export function createDeepSeekNativeChatAdapter(
       code: upstreamError.code,
       kind: upstreamError.kind,
       message: upstreamError.message,
-      error: upstreamError.errorObject?.error,
-    }, { ...options, inStream: upstreamError.inStream })
+    }, {
+      redact: sanitizeText,
+      quotaContext: upstreamError.answerStarted ? undefined : options.quotaContext,
+      quotaPayload: upstreamError.errorObject,
+      inStream: upstreamError.inStream,
+    })
   }
 
   function toAdapterError(error: unknown): NativeChatAdapterError {

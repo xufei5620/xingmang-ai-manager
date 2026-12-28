@@ -8,7 +8,7 @@ import {
 } from '../../bounded-response'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { redactSecretShapes } from '../../redaction-patterns'
-import { extractRelayErrorDetail, relayQuotaFailureMessages } from '../../relay-quota-failure'
+import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import {
   DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
@@ -23,8 +23,8 @@ import {
 } from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
 import {
-  NATIVE_CHAT_CUSTOMER_MESSAGES,
   classifyChatQuotaError,
+  describeChatQuota,
   nativeChatRequestLimitBytes,
   type NativeChatErrorCode,
   type NativeChatQuotaContext,
@@ -612,9 +612,7 @@ export function classifyUpstreamError(
 
   const quotaCode = classifyChatQuotaError(statusCode, redactedBody, detail, quotaContext)
   if (quotaCode) {
-    const message = quotaCode === 'TOOL_NOT_CONFIGURED'
-      ? relayQuotaFailureMessages.keyInvalid
-      : NATIVE_CHAT_CUSTOMER_MESSAGES[quotaCode]
+    const message = describeChatQuota(quotaCode, detail, quotaContext).customerMessage
     return {
       code: quotaCode,
       statusCode,
@@ -1111,33 +1109,39 @@ export async function startClaudeLoopbackGateway(
         })
 
         let usageAcc: RawAnthropicUsageAccumulator = {}
+        let answerStarted = false
         let sseBuffer = ''
         let sseLineBytes = 0
         let skippingOverflowLine = false
         const decoder = new StringDecoder('utf8')
 
         const processSseLine = (line: string) => {
-          const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line
-          if (!trimmed.startsWith('data:')) {
-            return
-          }
-          const jsonPart = trimmed.slice(5).trim()
-          if (!jsonPart || jsonPart === '[DONE]') {
+          const isData = line.startsWith('data:')
+          const jsonPart = (isData ? line.slice(5) : line).trim()
+          // 历史站排队保活后可能直接接普通 JSON，只认整行的错误对象，不从正文或工具参数里找。
+          if (!jsonPart || (!isData && !jsonPart.startsWith('{'))) return
+          if (jsonPart === '[DONE]' || (!isData && Buffer.byteLength(line) > maxErrorBodyBytes)) {
+            answerStarted = true
             return
           }
           try {
             const eventPayload = JSON.parse(jsonPart) as Record<string, unknown>
-            if (eventPayload.type === 'error' || eventPayload.error) {
+            if (eventPayload.type === 'ping' && Object.keys(eventPayload).length === 1) return
+            const isError = isData
+              ? eventPayload.type === 'error' || eventPayload.error
+              : eventPayload.error && typeof eventPayload.error === 'object' && !Array.isArray(eventPayload.error)
+            if (isError) {
+              // 历史站只在排队结束、模型还没开始回答时复查余额。之后同一句话不能归到客户账户。
               const failure = classifyUpstreamError(
                 upstreamResponse.status,
                 eventPayload,
                 'Upstream stream error',
                 secrets,
-                quotaContext,
+                answerStarted ? undefined : quotaContext,
               )
               recordFailureOnce(failure)
             }
-            if (sanitizedPath.pathname === '/v1/messages') {
+            if (isData && sanitizedPath.pathname === '/v1/messages') {
               const merged = mergeAnthropicTokenUsage(usageAcc, eventPayload)
               usageAcc = merged.raw
               if (merged.normalized && canRecordForTurn()) {
@@ -1145,8 +1149,9 @@ export async function startClaudeLoopbackGateway(
               }
             }
           } catch {
-            // ignore non-JSON SSE data lines
+            // 无法确认前面只有保活时，后续报错不能用来提示客户充值。
           }
+          answerStarted = true
         }
 
         const consumeSseChunk = (chunkText: string) => {
@@ -1163,6 +1168,7 @@ export async function startClaudeLoopbackGateway(
                 sseBuffer = ''
                 sseLineBytes = 0
                 skippingOverflowLine = true
+                answerStarted = true
                 options.onLog?.('warn', 'claude-loopback-sse-line-overflow', {
                   maxSseLineBytes,
                 })
@@ -1185,6 +1191,7 @@ export async function startClaudeLoopbackGateway(
             if (sseLineBytes + partBytes > maxSseLineBytes) {
               sseBuffer = ''
               sseLineBytes = 0
+              answerStarted = true
               options.onLog?.('warn', 'claude-loopback-sse-line-overflow', {
                 maxSseLineBytes,
               })

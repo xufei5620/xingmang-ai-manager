@@ -131,7 +131,12 @@ describe('native chat runtime', () => {
     await f.runtime.beginTurn(request)
     const refusal = { statusCode: 403, error: { code: 'pre_consume_token_quota_failed', message: 'private-body' } }
     const failed = mapErrorToNativeChatError(refusal, { quotaContext: f.codex?.getQuotaContext?.() })
-    expect(failed.customerMessage).toBe(before?.customerMessage)
+    // A prepayment refusal does not prove the very last unit was spent.
+    expect(before?.customerMessage).toContain('额度上限已用完')
+    expect(failed.customerMessage).toContain('尾号 tial')
+    expect(failed.customerMessage).toContain('剩余额度不足')
+    expect(failed.customerMessage).not.toContain('已用完')
+    expect(failed.customerMessage).toContain('改额度')
     expect(mapErrorToNativeChatError(failed)).toEqual(failed)
     expect(JSON.stringify([before, failed])).not.toMatch(/private|test-only/)
     f.runtime.endTurn(request.requestId)

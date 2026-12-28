@@ -27,7 +27,7 @@ export interface NativeChatStreamOptions {
 export type NativeChatStreamResult =
   | { status: 'completed' }
   | { status: 'stopped'; reason: ChatTurnStopReason }
-  | { status: 'failed'; reason: ChatTurnStopReason; error: UiDomainError<ChatErrorCode> }
+  | { status: 'failed'; reason?: ChatTurnStopReason; error: UiDomainError<ChatErrorCode> }
 
 export interface NativeChatStream {
   start(): void

@@ -40,7 +40,7 @@ export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaC
   const probe = start < 0 ? null : /^\s*(\d{3})(?!\d)/.exec(message.slice(start + modelProbeFailurePrefix.length))
   const normalized = mapErrorToNativeChatError(probe ? { statusCode: Number(probe[1]), message } : error,
     { fallbackCode: 'PROVIDER_UNAVAILABLE', quotaContext })
-  if (normalized.code === 'CHAT_KEY_LIMIT') {
+  if (normalized.code === 'CHAT_KEY_LIMIT' || normalized.code === 'SUBSCRIPTION_LIMIT') {
     return new NativeChatAdapterError(normalized.code, normalized.customerMessage, normalized)
   }
   return runtimeError(normalized.code)

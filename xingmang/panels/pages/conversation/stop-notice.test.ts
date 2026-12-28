@@ -7,6 +7,28 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it.each(['5小时', '每日', '每周', '每月'])('shows when a %s key cap recovers instead of raising the total', period => {
+    const customerMessage = '对话密钥（尾号 X7a9）的' + period + '限额已用完，下一周期开始时自动恢复。'
+    const notice = describeStop({ code: 'CHAT_KEY_LIMIT', hasProgress: false, requestSent: true, providerName: 'Codex', customerMessage })
+    expect(notice.title).toContain('尾号 X7a9')
+    expect(notice.title).toContain(period)
+    expect(notice.detail).toContain('恢复')
+    expect(notice.detail).toContain('重试可能再次扣费')
+    expect(JSON.stringify(notice)).not.toMatch(/改额度|调高|充值/)
+  })
+
+  it('does not describe a small remaining allowance or a missing subscription as exhausted', () => {
+    const cause = { providerName: 'Claude', hasProgress: false }
+    const remaining = describeStop({ ...cause, code: 'CHAT_KEY_LIMIT', customerMessage: '对话密钥的剩余额度不足以支付本次请求。' })
+    expect(remaining.title).toContain('剩余额度不足')
+    expect(remaining.title).not.toContain('已用完')
+    const missing = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: '没有生效的订阅，请检查订阅或调整扣费方式。' })
+    expect(missing.title).toContain('没有生效的订阅')
+    const unknown = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: 'private details' })
+    expect(JSON.stringify(unknown)).not.toMatch(/已用完|private/)
+    expect(unknown.detail).toContain('订阅')
+  })
+
   it('offers a top-up only for wallet failures and never replays completed work', () => {
     const cause = { providerName: 'Codex', hasProgress: false, requestSent: true }
     expect(buttons('INSUFFICIENT_BALANCE', false)).toEqual(['recharge'])

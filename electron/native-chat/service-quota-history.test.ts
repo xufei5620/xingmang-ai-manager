@@ -1,0 +1,208 @@
+import fc from 'fast-check'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { ChatMessageRecord } from '../ui-bridge/core/chat-contract'
+import { readCodexTurn } from './history/codex'
+import { createClaudeTranscriptParser } from './history/claude'
+import { createDeepSeekTranscriptParser } from './history/deepseek'
+import { buildHistoryPathScope } from './history/transcript'
+import type { HistoryMessageRecord } from './history/types'
+import { decodeNativeChatIndex, encodeNativeChatIndex } from './service-index-codec'
+import type { NativeChatHistory } from './service-rooms'
+import { take } from './service-scope'
+import { account, cleanUpServices, fixture } from './service.test-support'
+import { mapErrorToNativeChatError, toChatUiError } from './types'
+
+afterEach(cleanUpServices)
+
+const scope = buildHistoryPathScope(['/project'], '/home')
+const words = '帮我整理这段文字'
+const raw = 'private upstream detail'
+const balance = mapErrorToNativeChatError({ statusCode: 403, message: '用户额度不足, 剩余额度: 0' }, { quotaContext: { siteId: 'xm' } })
+const key = mapErrorToNativeChatError({ code: 'CHAT_KEY_LIMIT' }, { quotaContext: { siteId: 'xm', keyTail: '9Ab2' } })
+const subscription = mapErrorToNativeChatError({ code: 'SUBSCRIPTION_LIMIT' })
+const unavailable = mapErrorToNativeChatError({ statusCode: 402, message: raw })
+
+function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'question') {
+  const items = [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] }]
+  return readCodexTurn({
+    id, status: status === 'question' ? 'completed' : status, startedAt: 1_700_000_000,
+    error: { message: '用户额度不足, 剩余额度: 0', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 403 } } },
+    items: status === 'completed' ? [...items, { type: 'agentMessage', id: 'a', text: '已经做完' }] : items,
+  }, scope).messages
+}
+
+function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
+  return async (_lease, { limit = 100, beforeMessageId }) => {
+    const end = beforeMessageId ? messages.findIndex(message => message.messageId === beforeMessageId) : messages.length
+    const start = Math.max(0, end - limit)
+    return { ok: true, data: {
+      messages: messages.slice(start, end), hasEarlier: start > 0, nextBeforeMessageId: start ? messages[start].messageId : null,
+      incomplete: false, title: null, modelId: null, updatedAt: null,
+    } }
+  }
+}
+
+describe('verified chat failures after restarting the service', () => {
+  it.each([
+    ['xm', balance, 'failed', true],
+    ['api', mapErrorToNativeChatError({ statusCode: 403, message: 'Insufficient account balance' }, { quotaContext: { siteId: 'api' } }), 'failed', true],
+    ['xm', unavailable, 'interrupted', true],
+    ['xm', key, 'question', false],
+    ['api', subscription, 'interrupted', true],
+    ['api', mapErrorToNativeChatError({ statusCode: 403, error: { type: 'billing_error', message: 'api key 5小时限额已用完' } },
+      { quotaContext: { siteId: 'api', keyTail: 'aB29' } }), 'question', true],
+    ['xm', mapErrorToNativeChatError({ statusCode: 403, error: { message: '订阅额度不足或未配置订阅: no active subscription' } },
+      { quotaContext: { siteId: 'xm' } }), 'failed', true],
+  ] as const)('keeps the live decision on %s for %o when history says %s', async (siteId, error, status, forwarded) => {
+    const f = fixture({ defaultScript: { turnId: 'native-1', deltas: [], emitTurnFailed: error } })
+    if (siteId !== account.siteId) await f.switchTo({ ...account, siteId })
+    f.hasForwarded.mockReturnValue(forwarded)
+    const conversationId = await f.create()
+    const input = { ...f.input(conversationId), text: words }
+    const receipt = take(await f.chat.sendMessage(input))
+    await f.idle()
+    const before = (await f.read(conversationId)).messages.at(-1)
+    expect(before?.failure).toEqual(toChatUiError(error))
+    await f.chat.dispose()
+    const again = f.build({ history: history(codex('native-1', status)) })
+    const opened = take(await again.getConversation({ conversationId }))
+    expect(opened.messages.at(-1)).toMatchObject({
+      turnId: 'native-1', status: 'failed', failure: before!.failure, hasProgress: false, requestSent: forwarded,
+    })
+    expect(opened.lastStopReason).toBe(error.code === 'INSUFFICIENT_BALANCE' ? 'insufficient-balance' : null)
+    expect(opened.lastStopRequestSent).toBe(forwarded)
+    expect(take(await again.sendMessage(input))).toEqual(receipt)
+    expect(f.operations).toHaveLength(1)
+  })
+
+  it('keeps older failures on their own turns across pages and never marks a later success', async () => {
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'alpha', emitTurnFailed: balance, deltas: ['已经开始处理'] },
+      second: { turnId: 'beta', emitTurnFailed: subscription, deltas: [] },
+      third: { turnId: 'gamma', deltas: ['已经做完'] },
+    } })
+    const conversationId = await f.create()
+    for (const request of ['first', 'second', 'third']) {
+      take(await f.send(conversationId, request))
+      await f.idle()
+      if (request === 'first') {
+        const partial = await f.read(conversationId)
+        expect(partial.messages.at(-1)).toMatchObject({ failure: toChatUiError(unavailable), hasProgress: true, requestSent: true })
+        expect(partial.lastStopReason).toBeNull()
+        expect(f.events.find(event => event.type === 'turn-failed')).toMatchObject({
+          error: toChatUiError(unavailable), hasProgress: true, requestSent: true,
+        })
+      }
+    }
+    await f.chat.dispose()
+    const messages = [...codex('alpha', 'failed'), ...codex('beta', 'question'), ...codex('gamma', 'completed')]
+    const again = f.build({ history: history(messages) })
+    let beforeMessageId: string | undefined
+    const seen: ChatMessageRecord[] = []
+    do {
+      const page = take(await again.getConversation({ conversationId, limit: 1, beforeMessageId }))
+      expect(page.lastStopReason).toBeNull()
+      seen.unshift(...page.messages)
+      beforeMessageId = page.historyPagination?.nextBeforeMessageId ?? undefined
+    } while (beforeMessageId)
+    expect(seen.filter(message => message.failure).map(({ turnId, failure, hasProgress }) => [turnId, failure?.code, hasProgress]))
+      .toEqual([['alpha', 'MODEL_TEMPORARILY_UNAVAILABLE', true], ['beta', subscription.code, false]])
+    expect(seen.at(-1)).toMatchObject({ status: 'completed', content: '已经做完' })
+  })
+
+  it('does not apply a wallet notice to the wrong native turn or a completed answer', async () => {
+    const f = fixture({ defaultScript: { turnId: 'alpha', deltas: [], emitTurnFailed: balance } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    for (const messages of [codex('elsewhere', 'interrupted'), codex('alpha', 'completed')]) {
+      const again = f.build({ history: history(messages) })
+      const opened = take(await again.getConversation({ conversationId }))
+      expect(opened.lastStopReason).toBeNull()
+      expect(opened.messages).toEqual(messages)
+    }
+  })
+
+  it('stores only bounded metadata, rejects forged decisions and keeps accounts separate', async () => {
+    const f = fixture({ defaultScript: { turnId: 'alpha', deltas: [], emitTurnFailed: key } })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    const index = await f.store.read(account)
+    const receipt = index.conversations[0].receipts[0]
+    const encoded = encodeNativeChatIndex(account, index)
+    expect(encoded).toContain('CHAT_KEY_LIMIT')
+    expect(encoded).not.toContain(raw)
+    expect(encoded).not.toContain(key.customerMessage)
+    expect(() => decodeNativeChatIndex({ ...account, siteId: 'api' }, encoded)).toThrow()
+    expect((await f.store.read({ ...account, userId: account.userId + 1 })).conversations).toEqual([])
+    const quota = receipt.quota!
+    expect(quota.failure).toEqual({ code: 'CHAT_KEY_LIMIT', keyTail: '9Ab2' })
+    expect(JSON.stringify(quota)).not.toContain(f.input(conversationId).text)
+    fc.assert(fc.property(fc.string(), value => {
+      Object.assign(receipt, { quota: { ...quota, failure: { code: 'CHAT_KEY_LIMIT', customerMessage: value } } })
+      expect(() => encodeNativeChatIndex(account, index)).toThrow()
+    }))
+    const unsafe = Object.defineProperty({ code: 'CHAT_KEY_LIMIT' }, 'reason', { enumerable: true, get() { throw new Error(raw) } })
+    Object.assign(receipt, { quota: { ...quota, failure: unsafe } })
+    expect(() => encodeNativeChatIndex(account, index)).toThrow('对话记录有误')
+    Object.assign(receipt, { quota: { ...quota, match: { turn: raw } } })
+    expect(() => encodeNativeChatIndex(account, index)).toThrow()
+  })
+
+  it.each(['claude', 'dsh'] as const)('matches %s by the same question during dispatch when the tool renumbers turns', async provider => {
+    const now = '2026-12-28T07:38:00.000Z'
+    const f = fixture({ defaultScript: { turnId: 'adapter-only', deltas: [], emitTurnFailed: key } }, { now: () => now })
+    const conversationId = await f.create(provider)
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text: words }))
+    await f.idle()
+    await f.chat.dispose()
+    const claude = createClaudeTranscriptParser(() => scope)
+    const deepseek = createDeepSeekTranscriptParser(scope)
+    for (const [number, text, at] of [[1, words, '2026-12-28T07:37:59.000Z'], [2, words, now], [3, '其他问题', now]] as const) {
+      claude.row({ type: 'user', uuid: 'uuid-' + number, message: { role: 'user', content: text }, timestamp: at })
+      deepseek.row({ type: 'turn/start', data: { turn: number }, time: at })
+      deepseek.row({ type: 'user/message', seq: number, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] }, time: at })
+    }
+    const { messages } = (provider === 'claude' ? claude : deepseek).finish()
+    const again = f.build({ history: history(messages) })
+    const read = take(await again.getConversation({ conversationId }))
+    expect(read.messages.filter(message => message.failure).map(message => [message.turnId, message.failure]))
+      .toEqual([[provider === 'claude' ? 'uuid-2' : 'turn-2', toChatUiError(key)]])
+    expect(read.lastStopReason).toBeNull()
+    const duplicate = messages.filter(message => message.turnId === (provider === 'claude' ? 'uuid-2' : 'turn-2'))
+      .map(message => ({ ...message, messageId: 'again-' + message.messageId, turnId: 'ambiguous' }))
+    const ambiguous = f.build({ history: history([...messages, ...duplicate]) })
+    expect(take(await ambiguous.getConversation({ conversationId })).messages.some(message => message.failure)).toBe(false)
+  })
+
+  it('never uses a recharge action inferred from a pre-index tool error', () => {
+    const messages = readCodexTurn({
+      id: 'old', status: 'failed', items: [], error: { message: balance.customerMessage },
+    }, scope).messages
+    expect(messages[0].failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    expect(messages[0].failure?.customerMessage).not.toContain('充值')
+    expect(messages[0].stopReason).toBeUndefined()
+  })
+
+  it('retains the retry warning when an older index lost the evidence for a wallet notice', async () => {
+    const f = fixture({ defaultScript: { turnId: 'old', deltas: [], emitTurnFailed: balance } })
+    f.hasForwarded.mockReturnValue(true)
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    await f.store.update(account, index => {
+      const item = index.conversations[0]
+      delete item.receipts[0].quota
+      item.lastStopReason = null
+    })
+    const again = f.build({ history: history(codex('old', 'failed')) })
+    const opened = take(await again.getConversation({ conversationId }))
+    expect(opened.messages.at(-1)).toMatchObject({
+      failure: { code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' }, hasProgress: false, requestSent: true,
+    })
+    expect(opened.lastStopReason).toBeNull()
+  })
+})

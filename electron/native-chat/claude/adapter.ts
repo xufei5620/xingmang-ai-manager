@@ -26,6 +26,7 @@ import {
   NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
   classifyChatQuotaError,
+  describeChatQuota,
   mapErrorToNativeChatError,
   normalizePermissionBoundaryEntry,
   type ChatInteractionMode,
@@ -3213,7 +3214,8 @@ export function createClaudeNativeChatAdapter(
           session.currentModelId = targetModel
         } catch (modelErr) {
           // 全名确认失败时工具可能只回一句通用拒绝，重置前先保留本轮转发的错误码。
-          const gatewayCode = openedGateForTurn ? session.gateway.getLastObservedFailure()?.code : undefined
+          const gatewayFailure = openedGateForTurn ? session.gateway.getLastObservedFailure() : undefined
+          const gatewayCode = gatewayFailure?.code
           if (openedGateForTurn) {
             closeTurnGateAndStopBackgroundTasks(session, 'set-model-failed', input.requestId)
             session.gateway.resetObservedTurnState()
@@ -3239,7 +3241,8 @@ export function createClaudeNativeChatAdapter(
             quotaCode === 'SUBSCRIPTION_LIMIT' || quotaCode === 'MODEL_TEMPORARILY_UNAVAILABLE' ||
             quotaCode === 'TOOL_NOT_CONFIGURED'
           ) {
-            const quota = mapErrorToNativeChatError({ code: quotaCode }, { quotaContext })
+            const detail = gatewayFailure?.detail ?? (modelErr instanceof Error ? modelErr.message : '')
+            const quota = describeChatQuota(quotaCode, detail, quotaContext)
             throw new NativeChatAdapterError(quota.code, quota.customerMessage, quota)
           }
           const message = '这个型号现在用不了，请换一个'

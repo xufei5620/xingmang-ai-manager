@@ -42,6 +42,7 @@ import {
   NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
   classifyChatQuotaError,
+  describeChatQuota,
   mapErrorToNativeChatError,
   type ChatInteractionMode,
   type ChatInteractionModeSupport,
@@ -574,7 +575,7 @@ function readGatewayStatusCode(err: CodexLoopbackUpstreamError, context?: Native
     return 'CONTEXT_FULL'
   }
   // Only the original envelope distinguishes the historical site's billing_error from a forwarded message.
-  const quota = classifyChatQuotaError(err.inStream ? 200 : err.statusCode, err.errorObject, err.message, context)
+  const quota = classifyChatQuotaError(err.inStream ? 200 : err.statusCode, err.errorObject, err.message, err.answerStarted ? undefined : context)
   if (quota) return quota
   if (err.statusCode === 401) return 'UNAUTHENTICATED'
   if (err.statusCode === 429 || err.statusCode >= 500) return 'PROVIDER_UNAVAILABLE'
@@ -1042,7 +1043,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   ): NativeChatNormalizedError {
     const quotaContext = options.getQuotaContext?.()
     const code = readGatewayStatusCode(upstreamErr, quotaContext)
-    const customerMessage = gatewayFailureMessage(code)
+    const customerMessage = code === 'CHAT_KEY_LIMIT' || code === 'SUBSCRIPTION_LIMIT'
+      ? describeChatQuota(code, upstreamErr.message, quotaContext).customerMessage
+      : gatewayFailureMessage(code)
     return mapErrorToNativeChatError(
       new NativeChatAdapterError(code, customerMessage, {
         customerMessage,
@@ -1068,7 +1071,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       quotaContext,
     )
     return mapErrorToNativeChatError(
-      quota ? { code: quota } : new Error(redactStringForContext(detail, session) || 'Codex turn failed'),
+      quota ? describeChatQuota(quota, typeof raw === 'string' ? raw : detail, quotaContext)
+        : new Error(redactStringForContext(detail, session) || 'Codex turn failed'),
       {
         fallbackCode: 'PROVIDER_RESPONSE_FAILED',
         quotaContext,
