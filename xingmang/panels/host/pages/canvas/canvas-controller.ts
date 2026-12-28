@@ -614,7 +614,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       registeringTurn = undefined
     })
     if (!registration) {
-      const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成') : '画布没有存上，先不生成。请看看硬盘空间，再试一次。'
+      const customerMessage = current.read().saveProblem === 'changed-elsewhere' ? saveApartFirst('再生成')
+        : `${current.saveFailure() ?? '画布没有存上，请稍后再试。'}这次没有生成。`
       return { ok: false, error: { code: 'WRITE_FAILED', customerMessage, retryable: true } }
     }
     // 接口中断和主进程无法确认结果时，先查这张画布自己的记录。换账号时只能等原账号回来再查。
@@ -1265,6 +1266,14 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     switch (event.type) {
       case 'turn-changed': {
         const { turn } = event
+        // 格子可能已经被删掉，清单又没存成，仍能从这次结果直接另存原图。
+        const unlisted = turn.outputs.filter((output) => output.status === 'done' && output.assetId && output.customerMessage)
+        const text = unlisted[0]?.customerMessage
+        if (text) {
+          const ids = unlisted.map((output) => output.assetId!)
+          if (turn.place === 'video') notify({ text })
+          else notify({ text, actionLabel: '保存图片', onAction: () => void download(ids) })
+        }
         if (turn.place === 'board') {
           // 另存过的画布换了编号，还在出的图记的是原来那个：手上有这一轮的也要给。
           for (const board of openBoards()) {

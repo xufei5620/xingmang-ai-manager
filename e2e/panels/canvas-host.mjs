@@ -37,7 +37,10 @@ function installFakeBridge() {
     await new Promise((resolve) => { setTimeout(resolve, 20) })
     return answer
   }
-  const writing = (act) => onDisk(async (input) => disk.full ? fail('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。') : act(input))
+  const writing = (act) => onDisk(async (input) => {
+    if (disk.writeFailure) return fail('WRITE_FAILED', disk.writeFailure)
+    return disk.full ? fail('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。') : act(input)
+  })
   const summary = ({ projectId, name, updatedAt, document }) => ({ projectId, name, createdAt: updatedAt, updatedAt, nodeCount: document.nodes.length })
   /** 跟主进程一样按内容给，不是改过几次。 */
   const revisionOf = (document) => [...JSON.stringify(document)].reduce((sum, letter) => (sum * 31 + letter.codePointAt(0)) % 2_147_483_647, 0) + 1
@@ -197,7 +200,10 @@ function installFakeBridge() {
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
     getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
-    listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
+    listPrompts: async () => ok({
+      prompts: [{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }],
+      recovery: disk.promptRecovery,
+    }),
     listTurns: async ({ place, projectId }) => {
       if (disk.paid.missRead) {
         change({ paid: { ...disk.paid, missRead: false } })
@@ -220,7 +226,8 @@ function installFakeBridge() {
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
   const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels }
+  const turnChanged = (turn) => emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
+  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels, turnChanged }
 }
 
 export default function register({ check, open, visit }) {
@@ -940,6 +947,51 @@ export default function register({ check, open, visit }) {
     }
     assert.equal((await called(page, 'generateImages')).length, 3)
     assert.equal(await paidFor(page), 0)
+  })
+
+  check('a locked backup explains why the board did not generate and keeps the prompt', async (page) => {
+    const writeFailure = '画布没有存上，备份正被占用，请关闭使用它的程序后重试。'
+    await openHost(page, { writeFailure, paid: { turns: [], asks: 0 } })
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+    await page.getByRole('button', { name: '添加到画布，暖橙水果' }).click()
+    await saveFailed(page).waitFor()
+    await page.locator('.canvas-board-prompt').getByRole('button', { name: /^生成/ }).click()
+    await page.locator('.xm-toast').getByText(writeFailure + '这次没有生成。').waitFor()
+    assert.equal((await called(page, 'generateImages')).length, 0)
+    await setDisk(page, { writeFailure: null })
+    await saveFailed(page).click()
+    await saveFailed(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await savedWords(page), ['暖橙背景，橙子切片'])
+  })
+
+  check('a finished picture outside the asset list can be saved from the notice without generating again', async (page) => {
+    const { paid } = unclearWork()
+    await openHost(page, { paid })
+    await openCanvas(page)
+    await newBoard(page).waitFor()
+    const customerMessage = '图片已生成，暂时没有列入「我的素材」。图片清单没有存上，备份正被占用，请关闭使用它的程序后重试。'
+    await page.evaluate((turn) => window.fakeHost.turnChanged(turn), {
+      ...paid.turns[0], outputs: [{ outputId: 'o1', assetId: 'stored', status: 'done', customerMessage }],
+    })
+    const toast = page.locator('.xm-toast')
+    await toast.getByText(customerMessage).waitFor()
+    assert.equal((await called(page, 'exportPictures')).length, 0)
+    await toast.getByRole('button', { name: '保存图片' }).click()
+    assert.deepEqual(await called(page, 'exportPictures'), [[{ assetIds: ['stored'] }]])
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  check('the prompt shelf explains recovery and keeps the available prompts usable', async (page) => {
+    for (const [promptRecovery, message] of [['backup', '已从备份读取提示词收藏'], ['damaged', '没有可用的备份']]) {
+      await openHost(page, { promptRecovery, paid: { turns: [], asks: 0 } })
+      await openCanvas(page)
+      await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+      await page.locator('.xm-toast').getByText(message).waitFor()
+      await page.getByRole('button', { name: '添加到画布，暖橙水果' }).click()
+      await words(page).getByText('暖橙背景，橙子切片').last().waitFor()
+      assert.equal((await called(page, 'generateImages')).length, 0)
+    }
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {

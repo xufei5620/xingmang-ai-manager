@@ -333,6 +333,16 @@ export async function readSafeUtf8File(
   label: string,
   maximumBytes?: number,
 ): Promise<string | null> {
+  const bytes = await readSafeFileBytes(requestedPath, label, maximumBytes)
+  return bytes?.toString('utf8') ?? null
+}
+
+/** 需要核对编码的调用方必须在解码前拿到同一次安全读取的原始字节。 */
+export async function readSafeFileBytes(
+  requestedPath: string,
+  label: string,
+  maximumBytes: number | undefined,
+): Promise<Buffer | null> {
   validateReadLimit(maximumBytes, label)
   const filePath = resolveRelocatedPath(requestedPath)
   const handle = await openSafeDataFile(filePath, label)
@@ -354,7 +364,7 @@ export async function readSafeUtf8File(
       throw new Error(`${label}在读取过程中发生变化`)
     }
     validateOpenedSafeDataFile(filePath, after, label)
-    return buffer.toString('utf8')
+    return buffer
   } finally {
     await handle.close()
   }
