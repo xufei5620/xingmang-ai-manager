@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   compareReleaseVersions,
   createLastRunVersionStore,
@@ -20,6 +21,7 @@ function temporaryDirectory(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   while (directories.length) fs.rmSync(directories.pop() as string, { recursive: true, force: true })
 })
 
@@ -209,18 +211,111 @@ describe('installed release', () => {
     expect(store.readForLaunch('0.2.28')).toMatchObject({ recordedVersion: '0.2.28', rollbackFromVersion: '1.0.0' })
   })
 
-  it('validates both version records separately and never holds back an ordinary upgrade', async () => {
+  it.each(['last-run-version.json', 'rollback-from-version.json'])('preserves both records when %s is locked until after launch', async (locked) => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    const lastRun = JSON.stringify({ version: 1, lastRunVersion: '1.0.8' })
+    const rollback = JSON.stringify({ version: 1, rollbackFromVersion: '1.0.10' })
+    fs.writeFileSync(filePath, lastRun)
+    fs.writeFileSync(source, rollback)
+    const store = () => createLastRunVersionStore({ filePath })
+    const openSync = fs.openSync
+    const lock = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (target === path.join(directory, locked)) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return openSync(target, flags, mode)
+    })
+    const launch = store().readForLaunch('0.2.28')
+    lock.mockRestore()
+    // 读时占用，写时已解锁。不能把较低的来源盖上去，也不能只更新上次运行版本。
+    const failure = await launch.persist().catch((error: unknown) => error)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(lastRun)
+    expect(fs.readFileSync(source, 'utf8')).toBe(rollback)
+    expect(failure).toBeInstanceOf(Error)
+    expect(launch).toMatchObject({
+      rollbackRecordUnreadable: true,
+      rollbackFromVersion: locked === 'last-run-version.json' ? '1.0.10' : '1.0.8',
+    })
+    const retry = store().readForLaunch('0.2.28')
+    expect(retry).toMatchObject({ rollbackRecordUnreadable: false, rollbackFromVersion: '1.0.10' })
+    await retry.persist()
+    expect(store().read()).toBe('0.2.28')
+    expect(fs.readFileSync(source, 'utf8')).toBe(rollback)
+  })
+
+  it.each([
+    ['empty', ''],
+    ['truncated', '{"version":1,'],
+    ['oversized', ' '.repeat(4096) + '{"version":1,"lastRunVersion":"0.2.27"}'],
+    ['unknown schema', '{"version":2,"lastRunVersion":"0.2.27"}'],
+    ['missing field', '{"version":1}'],
+    ['invalid version', '{"version":1,"lastRunVersion":"1.0.0+bad"}'],
+  ])('never replaces a damaged last run or clears the rollback source on an apparent upgrade (%s)', async (_, content) => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    const rollback = JSON.stringify({ version: 1, rollbackFromVersion: '1.0.0' })
+    fs.writeFileSync(filePath, content)
+    fs.writeFileSync(source, rollback)
+    const store = createLastRunVersionStore({ filePath })
+    expect(store.read()).toBeNull()
+    await expect(store.write('1.0.1')).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(content)
+    expect(fs.readFileSync(source, 'utf8')).toBe(rollback)
+    expect(store.readForLaunch('1.0.1').rollbackRecordUnreadable).toBe(true)
+  })
+
+  it('refuses to overwrite a malformed rollback source even if the last run looks like a rollback', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    const lastRun = JSON.stringify({ version: 1, lastRunVersion: '1.0.8' })
+    const damaged = '{"version":1,"rollbackFromVersion":"1.0.10'
+    fs.writeFileSync(filePath, lastRun)
+    fs.writeFileSync(source, damaged)
+    const launch = createLastRunVersionStore({ filePath }).readForLaunch('0.2.28')
+    await expect(launch.persist()).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(lastRun)
+    expect(fs.readFileSync(source, 'utf8')).toBe(damaged)
+    expect(launch).toMatchObject({ rollbackRecordUnreadable: true, rollbackFromVersion: '1.0.8' })
+  })
+
+  it('keeps a lone rollback source truncated at any offset and does not create a last run', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'last-run-version.json')
+    const source = path.join(directory, 'rollback-from-version.json')
+    const record = JSON.stringify({ version: 1, rollbackFromVersion: '1.0.10' })
+    await fc.assert(fc.asyncProperty(fc.nat({ max: record.length - 1 }), async (offset) => {
+      const damaged = record.slice(0, offset)
+      fs.writeFileSync(source, damaged)
+      const launch = createLastRunVersionStore({ filePath }).readForLaunch('0.2.28')
+      await expect(launch.persist()).rejects.toThrow()
+      expect(launch.rollbackRecordUnreadable).toBe(true)
+      expect(fs.existsSync(filePath)).toBe(false)
+      expect(fs.readFileSync(source, 'utf8')).toBe(damaged)
+    }), { numRuns: 16 })
+  })
+
+  it('does not mistake a non-directory ancestor for two absent records', () => {
+    const directory = path.join(temporaryDirectory(), 'blocked')
+    fs.writeFileSync(directory, 'file')
+    const store = createLastRunVersionStore({ filePath: path.join(directory, 'last-run-version.json') })
+    expect(store.readForLaunch('0.2.28').rollbackRecordUnreadable).toBe(true)
+  })
+
+  it('validates both version records separately and distinguishes missing records from unreadable ones', () => {
     const directory = temporaryDirectory()
     const filePath = path.join(directory, 'last-run-version.json')
     const source = path.join(directory, 'rollback-from-version.json')
     const store = createLastRunVersionStore({ filePath })
     const launch = () => store.readForLaunch('0.2.28')
-    expect(launch()).toMatchObject({ recordedVersion: null, rollbackFromVersion: null })
+    expect(launch()).toMatchObject({ recordedVersion: null, rollbackFromVersion: null, rollbackRecordUnreadable: false })
     fs.writeFileSync(filePath, JSON.stringify({ version: 1, lastRunVersion: '0.2.27' }))
+    expect(launch()).toMatchObject({ recordedVersion: '0.2.27', rollbackFromVersion: null, rollbackRecordUnreadable: false })
     fs.writeFileSync(source, JSON.stringify({ version: 1, rollbackFromVersion: '99.9.9+bogus' }))
-    expect(launch()).toMatchObject({ recordedVersion: '0.2.27', rollbackFromVersion: null })
+    expect(launch()).toMatchObject({ recordedVersion: '0.2.27', rollbackFromVersion: null, rollbackRecordUnreadable: true })
     fs.writeFileSync(filePath, JSON.stringify({ version: 1, lastRunVersion: {} }))
     fs.writeFileSync(source, JSON.stringify({ version: 1, rollbackFromVersion: '1.0.0' }))
-    expect(launch()).toMatchObject({ recordedVersion: null, rollbackFromVersion: '1.0.0' })
+    expect(launch()).toMatchObject({ recordedVersion: null, rollbackFromVersion: '1.0.0', rollbackRecordUnreadable: true })
   })
 })

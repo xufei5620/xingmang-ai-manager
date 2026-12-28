@@ -5312,6 +5312,239 @@ describe('automatic updates after returning to the classic app', () => {
     platform: 'win32', unsignedChannel: true, unsignedAutoUpdate: true,
   } as const
 
+  it('holds automatic updates when the previous version cannot be established, but permits manual installation', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    const service = createUpdaterService(client, { ...classic, rollbackFromVersion: null, rollbackRecordUnreadable: true })
+    try {
+      await service.startup()
+      await service.scheduledCheck()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(service.getState()).toMatchObject({ pausedAfterRollback: true, autoUpdateSupported: false, availableVersion: null })
+      await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.0' })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded' })
+      expect(service.autoUpdateEnabled()).toBe(false)
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(service.install()).toEqual({ accepted: true })
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('keeps a manual offer until the customer checks again, but still refreshes withdrawals', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.0' }
+    serveFeed(client, feed)
+    const status: ServiceStatus = { maintenance: null }
+    const service = createUpdaterService(client, { ...classic, refreshServiceStatus: async () => status })
+    try {
+      await expect(service.startup()).resolves.toMatchObject({ phase: 'not-available', pausedAfterRollback: true })
+      const offer = await service.check({ manual: true })
+      const changes = vi.fn()
+      service.subscribe(changes)
+      feed.version = '1.0.1'
+      await expect(service.scheduledCheck()).resolves.toEqual(offer)
+      expect(changes).not.toHaveBeenCalled()
+      await expect(service.check({ manual: true })).resolves.toMatchObject({ availableVersion: '1.0.1' })
+      await service.download()
+      status.badVersions = ['1.0.1']
+      await expect(service.scheduledCheck()).resolves.toMatchObject({ phase: 'idle', availableVersion: null })
+      expect(() => service.install()).toThrow()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each(['resume', 'reject'])('ignores an obsolete startup proxy switch after a manual download (%s)', async (result) => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      const error = proxyConnectionError()
+      client.emit('error', error)
+      throw error
+    })
+    let release!: () => void
+    const switching = new Promise<void>((resolve) => { release = resolve })
+    const retryWithoutProxy = vi.fn(async () => {
+      await switching
+      if (result === 'reject') throw proxyConnectionError()
+    })
+    const restoreProxy = vi.fn(async () => undefined)
+    const service = createUpdaterService(client, { ...classic, retryWithoutProxy, restoreProxy })
+    try {
+      const startup = service.startup()
+      await vi.waitFor(() => expect(retryWithoutProxy).toHaveBeenCalledOnce())
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0' })
+      release()
+      await startup
+      expect(restoreProxy).toHaveBeenCalledOnce()
+      expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+      expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0', error: null })
+      expect(service.install()).toEqual({ accepted: true })
+    } finally {
+      release()
+      service.dispose()
+    }
+  })
+
+  it.each([{ minimumVersion: '1.0.1' }, { badVersions: ['0.2.28'] }])('still follows an emergency policy after a manual check (%j)', async (policy) => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.0' }
+    serveFeed(client, feed)
+    let status: ServiceStatus = { maintenance: null }
+    const service = createUpdaterService(client, { ...classic, refreshServiceStatus: async () => status })
+    try {
+      await service.check({ manual: true })
+      status = { maintenance: null, ...policy }
+      feed.version = '1.0.1'
+      await service.scheduledCheck()
+      expect(service.getState()).toMatchObject({ phase: 'downloaded', pausedAfterRollback: false, availableVersion: '1.0.1' })
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('leaves the manual offer usable when a temporary minimum is lifted before the follow-up check', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    const service = createUpdaterService(client, {
+      ...classic,
+      refreshServiceStatus: async () => ({ maintenance: null }),
+    })
+    try {
+      await service.check({ manual: true })
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.1' })
+      await service.scheduledCheck()
+      expect(service.getState()).toMatchObject({ phase: 'available', availableVersion: '1.0.0', requiredVersion: null })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded' })
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each(['update-not-available', 'update-available', 'error'])('discards a late %s from a timed-out startup check after a manual download', async (event) => {
+    vi.useFakeTimers()
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    let finish!: () => void
+    client.checkForUpdates.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve }))
+    const service = createUpdaterService(client, { ...classic, startupCheckTimeoutMs: 10 })
+    try {
+      const startup = service.startup()
+      await vi.advanceTimersByTimeAsync(10)
+      await expect(startup).resolves.toMatchObject({ error: { code: 'STARTUP_UPDATE_TIMEOUT' } })
+      await service.check({ manual: true })
+      const ready = await service.download()
+      client.emit(event, event === 'error' ? proxyConnectionError() : updateInfo('1.0.0'))
+      finish()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(service.getState()).toEqual(ready)
+      expect(service.install()).toEqual({ accepted: true })
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a failed manual transfer retryable after a scheduled check', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    client.downloadUpdate.mockRejectedValueOnce(proxyConnectionError()).mockRejectedValueOnce(new Error('offline'))
+    const service = createUpdaterService(client, { ...classic, retryWithoutProxy: async () => undefined })
+    try {
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'error', failedStep: 'download' })
+      await expect(service.scheduledCheck()).resolves.toMatchObject({ phase: 'error', failedStep: 'download' })
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0' })
+      expect(service.install()).toEqual({ accepted: true })
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('does not retry a withdrawn manual download after switching off a failed proxy', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    client.downloadUpdate.mockImplementationOnce(async () => {
+      const error = proxyConnectionError()
+      client.emit('error', error)
+      throw error
+    })
+    const service = createUpdaterService(client, {
+      ...classic,
+      retryWithoutProxy: async () => { service.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] }) },
+    })
+    try {
+      await service.check({ manual: true })
+      await service.download()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(service.getState().availableVersion).toBeNull()
+      expect(() => service.install()).toThrow()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('keeps a manual download selected from a background offer while measuring free disk space', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.1' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, {
+      ...classic,
+      readFreeDiskBytes: async () => {
+        feed.version = '1.0.0'
+        await service.scheduledCheck()
+        feed.version = '1.0.1'
+        return null
+      },
+    })
+    try {
+      await service.startup()
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.1' })
+      expect(client.checkForUpdates).toHaveBeenCalledOnce()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each(['1.0.0', '1.0.1'])('keeps the selected provider through a scheduled tick during a proxy retry (feed %s)', async (version) => {
+    const client = new FakeUpdater()
+    let current = '1.0.0'
+    let selected = ''
+    client.checkForUpdates.mockImplementation(async () => {
+      selected = current
+      client.emit('update-available', updateInfo(selected))
+    })
+    client.downloadUpdate.mockImplementationOnce(async () => {
+      const error = proxyConnectionError()
+      client.emit('error', error)
+      throw error
+    }).mockImplementation(async () => {
+      client.emit('download-progress', { percent: 100, transferred: 100, total: 100 })
+      client.emit('update-downloaded', updateInfo(selected))
+    })
+    const service = createUpdaterService(client, {
+      ...classic,
+      retryWithoutProxy: async () => {
+        current = version
+        await service.scheduledCheck()
+      },
+    })
+    try {
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0', error: null })
+      expect(client.checkForUpdates).toHaveBeenCalledOnce()
+      expect(client.downloadUpdate).toHaveBeenCalledTimes(2)
+      expect(service.install()).toEqual({ accepted: true })
+    } finally {
+      service.dispose()
+    }
+  })
+
   it.each([
     { currentVersion: '0.2.27', rollbackFromVersion: null, version: '1.0.0' },
     { currentVersion: '1.0.0', rollbackFromVersion: '1.0.0', version: '1.0.1' },

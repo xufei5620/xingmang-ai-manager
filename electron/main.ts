@@ -1643,7 +1643,7 @@ if (!hasSingleInstanceLock) {
     const installedRelease = resolveInstalledRelease({
       currentVersion: app.getVersion(),
       recordedVersion: launchVersions.recordedVersion,
-      hadPriorRun,
+      hadPriorRun: hadPriorRun && !launchVersions.rollbackRecordUnreadable,
       notes: readBundledReleaseNotes(app.getAppPath(), app.getVersion()),
     })
     if (installedRelease.justUpdated) {
@@ -1721,6 +1721,7 @@ if (!hasSingleInstanceLock) {
       chromiumSessionFetch,
       installedRelease,
       rollbackFromVersion: launchVersions.rollbackFromVersion,
+      rollbackRecordUnreadable: launchVersions.rollbackRecordUnreadable,
       unsignedChannel,
       pendingUpdateAtLaunch,
       releaseGuardStore,
@@ -3603,7 +3604,7 @@ if (!hasSingleInstanceLock) {
           if (!update) return 'quit'
         }
         const version = update.version
-        const installMethod = updaterService.getState().installMethod
+        const { installMethod, pausedAfterRollback } = updaterService.getState()
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {
@@ -3632,7 +3633,7 @@ if (!hasSingleInstanceLock) {
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
         if (!mainWindow.isVisible()) showMainWindow()
-        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback)
+        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback, pausedAfterRollback)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: '关闭星芒AI管理工具',
           message: prompt.message,

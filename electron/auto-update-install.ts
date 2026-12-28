@@ -438,23 +438,28 @@ export interface QuitInstallPrompt {
  * 换成「建议退回」，跟设置页的说法一致（D11）。没有版本号时说不出「X 版」，照旧。下面那行小字
  * 不提「新版本」，平时和退回都用同一句。
  */
-export function quitInstallPrompt(version: string | null, installMethod: UpdateInstallMethod | null | undefined, platform?: NodeJS.Platform, rollback = false): QuitInstallPrompt {
+export function quitInstallPrompt(version: string | null, installMethod: UpdateInstallMethod | null | undefined, platform?: NodeJS.Platform, rollback = false, pausedAfterRollback = false): QuitInstallPrompt {
   const rollbackVersion = rollback ? version : null
+  // 退回后重开不会自动取回手动选的那一版，下次退出时可能没有可安装的包。
+  const later = pausedAfterRollback ? '退出，暂不安装' : '退出，下次再安装'
+  const resume = pausedAfterRollback
+    ? '如暂不安装，之后请到「设置 › 版本更新」点击「检查更新」，再手动下载安装。'
+    : installMethod === 'system-installer' ? '如暂不安装，下次退出时将再次询问。' : '如暂不安装，更新将保留，下次退出时将再次询问。'
   if (installMethod === 'system-installer') {
     return {
       message: rollbackVersion
         ? `建议回退的 ${rollbackVersion} 版已下载，是否立即安装？`
         : version ? `新版本 ${version} 已下载，是否立即安装？` : '新版本已下载，是否立即安装？',
-      detail: '星芒将先关闭，再打开安装窗口：请按窗口中的提示操作并输入开机密码。安装完成后，请从应用菜单重新打开星芒。如暂不安装，下次退出时将再次询问。',
-      buttons: ['关闭并安装', '退出，下次再安装'],
+      detail: `星芒将先关闭，再打开安装窗口：请按窗口中的提示操作并输入开机密码。安装完成后，请从应用菜单重新打开星芒。${resume}`,
+      buttons: ['关闭并安装', later],
     }
   }
   return {
     message: rollbackVersion
       ? `建议回退的 ${rollbackVersion} 版已下载，是否一并安装？`
       : version ? `新版本 ${version} 已下载，是否一并安装？` : '新版本已下载，是否一并安装？',
-    detail: `安装耗时很短，完成后将自动打开。${platform === 'darwin' ? macKeychainUpdateHint : ''}如暂不安装，更新将保留，下次退出时将再次询问。`,
-    buttons: ['安装并退出', '退出，下次再安装'],
+    detail: `安装耗时很短，完成后将自动打开。${platform === 'darwin' ? macKeychainUpdateHint : ''}${resume}`,
+    buttons: ['安装并退出', later],
   }
 }
 

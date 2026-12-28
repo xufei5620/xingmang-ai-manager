@@ -46,6 +46,7 @@ export interface UpdaterWiringOptions {
   chromiumSessionFetch: (target: Electron.Session) => typeof fetch
   installedRelease: InstalledRelease
   rollbackFromVersion: string | null
+  rollbackRecordUnreadable: boolean
   unsignedChannel: boolean
   pendingUpdateAtLaunch: PendingUpdateRecord
   releaseGuardStore: ReleaseGuardStore
@@ -136,7 +137,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
   // 更新服务建在版本记录、待装记录读好之后（下载完成那一刻就要用它们），比上面晚，由 main.ts 在原来的位置建。
   function createUpdater(wiring: UpdaterWiringOptions) {
     const {
-      managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, rollbackFromVersion, unsignedChannel, pendingUpdateAtLaunch,
+      managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, rollbackFromVersion, rollbackRecordUnreadable, unsignedChannel, pendingUpdateAtLaunch,
       releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode, packageSite,
     } = wiring
     let previousAutoInstallFailureReported = false
@@ -222,6 +223,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       windowsHandoffQuitTimeoutMs: windowsUpdateHandoffParentWaitMs + 5_000,
       installedRelease,
       rollbackFromVersion,
+      rollbackRecordUnreadable,
       currentVersion: app.getVersion(),
       isPackaged: app.isPackaged,
       localBuild,

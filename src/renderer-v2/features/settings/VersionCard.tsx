@@ -6,12 +6,14 @@ import {
   isCheckingRequiredUpdate,
   standardAccountUpdateNotice,
   updateCardTitle,
+  updateCheckSuccessMessage,
   updateDiskShortfallText,
   updateDownloadDetail,
   updateFailureLabel,
   updateInstallActionLabel,
   updateNewVersion,
   updateStatusLabel,
+  updateTakesEffectOnRestart,
   withdrawnVersionAdvice,
 } from '../../registry/business'
 import { updateDiskCleanupDetailFor } from '../../registry/update-disk-cleanup'
@@ -48,8 +50,6 @@ export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
   useEffect(() => api.onUpdateState(resource.setData), [api, resource.setData])
   const update = resource.data
   const autoUpdateOn = Boolean(update?.autoUpdateSupported && autoUpdate)
-  // Linux 的 .deb：装这一步交给系统安装程序，软件只关掉、不会自己重开（updater.ts 的 UpdateInstallMethod）。
-  const systemInstaller = update?.installMethod === 'system-installer'
   const belowRequired = Boolean(update && isUpdateBelowRequiredVersion(update))
   useEffect(() => {
     if (belowRequired && confirm) setConfirm(false)
@@ -63,7 +63,7 @@ export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
         return next
       },
       // 查完没有新版本时说一句，按钮旁边那句「刚刚检查过」不够显眼。
-      (next) => next.phase === 'not-available' && !next.currentVersionWithdrawn && next.currentVersion ? `已经是最新版本 v${next.currentVersion}` : '',
+      updateCheckSuccessMessage,
     )
   }
   function download() {
@@ -80,16 +80,16 @@ export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
   const failure = updateFailureLabel(update?.failedStep)
   const manualReinstall = updateNeedsManualReinstall(update)
   const openDownloadPage = () => void operation.execute('download-page', async () => { await api.openExternal(appReleaseDownloadUrlFor(packageSite)) }, '')
-  // 下好了说一句「下载完成，重启后生效」。只说正在这张卡前看着下的那一次，打开设置时已经下好的不说；
-  // Linux 要点「安装新版本」、要管理员密码的 Windows 也不会重启后生效，这两种不说。低于最低版本要求时也不报可安装。
+  // 只提示正在这张卡前看着下的那一次，打开设置时已经下好的不说。
+  const takesEffectOnRestart = update && updateTakesEffectOnRestart(update)
   const [downloadSeen, setDownloadSeen] = useState(false)
   useEffect(() => {
     if (update?.phase === 'downloading') setDownloadSeen(true)
     else if (update?.phase === 'downloaded' && downloadSeen) {
       setDownloadSeen(false)
-      if (!systemInstaller && !update.installNeedsAdminPassword && !belowRequired) showToast('下载完成，重启后生效', 'ok')
+      if (takesEffectOnRestart) showToast('下载完成，重启后生效', 'ok')
     } else if (update?.phase !== undefined) setDownloadSeen(false)
-  }, [update?.phase, update?.installNeedsAdminPassword, systemInstaller, belowRequired, downloadSeen, showToast])
+  }, [update?.phase, takesEffectOnRestart, downloadSeen, showToast])
   return (
     <>
       <VersionCardView
@@ -240,7 +240,7 @@ export function VersionCardView({
     ? 'warn'
     : update?.phase === 'available' || update?.phase === 'downloading'
       ? 'accent'
-      : update?.phase === 'downloaded' || update?.phase === 'not-available'
+      : update?.phase === 'downloaded' || (update?.phase === 'not-available' && !update.pausedAfterRollback)
         ? (update.currentVersionWithdrawn ? 'warn' : 'ok')
         : update?.error
           ? 'warn'

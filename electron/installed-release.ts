@@ -20,7 +20,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from './input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 import type { InstalledRelease } from './updater'
 import { compareVersionsBy, parseInstalledReleaseVersion } from './versions'
 
@@ -111,6 +111,8 @@ export function resolveInstalledRelease(input: {
 interface LaunchVersions {
   recordedVersion: string | null
   rollbackFromVersion: string | null
+  /** 任一份记录读不准时，另一份只提供已知的退回依据，不能据此改写记录。 */
+  rollbackRecordUnreadable: boolean
   persist(): Promise<void>
 }
 
@@ -125,22 +127,25 @@ export function createLastRunVersionStore(options: { filePath: string }): LastRu
   if (!path.isAbsolute(options.filePath)) throw new Error('上次运行版本记录必须使用绝对路径。')
   const directory = path.dirname(options.filePath)
   const rollbackPath = path.join(directory, 'rollback-from-version.json')
-  function readVersion(filePath: string, label: string, field: 'lastRunVersion' | 'rollbackFromVersion'): string | null {
+  function readVersion(filePath: string, label: string, field: 'lastRunVersion' | 'rollbackFromVersion') {
+    const unreadable = { version: null, unreadable: true }
     try {
       const content = readSafeUtf8FileSync(filePath, label, MAX_STORE_BYTES)
-      if (content === null) return null
+      // Windows 在上级是文件时也会报找不到路径，只有确认不存在才能按首次运行处理。
+      if (content === null) return { version: null, unreadable: localPathPresentSync(filePath) }
       const value: unknown = JSON.parse(content)
-      if (!isRecord(value) || value.version !== 1) return null
+      if (!isRecord(value) || value.version !== 1) return unreadable
       const version = value[field]
-      return typeof version === 'string' && parseInstalledReleaseVersion(version) ? version : null
+      return typeof version === 'string' && parseInstalledReleaseVersion(version) ? { version, unreadable: false } : unreadable
     } catch {
-      return null
+      return unreadable
     }
   }
-  const read = () => readVersion(options.filePath, storeLabel, 'lastRunVersion')
+  const readLastRun = () => readVersion(options.filePath, storeLabel, 'lastRunVersion')
   function readForLaunch(currentVersion: string): LaunchVersions {
-    const recordedVersion = read()
-    const storedSource = readVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
+    const { version: recordedVersion, unreadable: lastRunUnreadable } = readLastRun()
+    const { version: storedSource, unreadable: sourceUnreadable } = readVersion(rollbackPath, rollbackLabel, 'rollbackFromVersion')
+    const rollbackRecordUnreadable = lastRunUnreadable || sourceUnreadable
     // 连退两次也保留较高的那一版；真正运行到它或更高版本时才恢复普通更新。
     let rollbackFromVersion: string | null = null
     for (const version of [recordedVersion, storedSource]) {
@@ -148,6 +153,7 @@ export function createLastRunVersionStore(options: { filePath: string }): LastRu
     }
     async function persist(): Promise<void> {
       if (!parseInstalledReleaseVersion(currentVersion)) throw new Error('版本号格式无效。')
+      if (rollbackRecordUnreadable) throw new Error(`${lastRunUnreadable ? storeLabel : rollbackLabel}无法读取，已保留原记录。`)
       if (recordedVersion === currentVersion && storedSource === rollbackFromVersion) return
       ensureSafeDataDirectory(directory, storeLabel)
       // 两份各自原子替换。退回时，先保存来源，失败就不覆盖唯一证据。
@@ -162,7 +168,7 @@ export function createLastRunVersionStore(options: { filePath: string }): LastRu
       }
       if (storedSource && !rollbackFromVersion) await removeSafeDataFile(rollbackPath, rollbackLabel)
     }
-    return { recordedVersion, rollbackFromVersion, persist }
+    return { recordedVersion, rollbackFromVersion, rollbackRecordUnreadable, persist }
   }
-  return { read, readForLaunch, write: (version) => readForLaunch(version).persist() }
+  return { read: () => readLastRun().version, readForLaunch, write: (version) => readForLaunch(version).persist() }
 }
