@@ -17,6 +17,10 @@ export interface FakeCodexScenario {
   readonly configContextWindow?: number
   readonly configServers?: Record<string, object>
   readonly resumeExpectedProvider?: string
+  readonly resumeError?: { readonly code: number; readonly message: string }
+  readonly forkError?: { readonly code: number; readonly message: string }
+  readonly forkThreadId?: string | null
+  readonly forkedFromId?: string | null
   readonly resumeCwd?: string | null
   readonly omitResumeModel?: boolean
   readonly openOverridePermission?: Record<string, unknown>
@@ -249,8 +253,16 @@ rl.on('line', async (line) => {
     return
   }
 
-  if (method === 'thread/resume') {
-    appendLog({ type: 'thread/resume', params, activeModelProvider })
+  if (method === 'thread/list') appendLog({ type: method, params })
+
+  if (method === 'thread/resume' || method === 'thread/fork') {
+    appendLog({ type: method, params, activeModelProvider })
+    const fork = method === 'thread/fork'
+    const error = fork ? scenario.forkError : scenario.resumeError
+    if (error) {
+      send({ id, error })
+      return
+    }
     if (scenario.resumeExpectedProvider && activeModelProvider !== scenario.resumeExpectedProvider) {
       send({
         id,
@@ -262,7 +274,9 @@ rl.on('line', async (line) => {
       })
       return
     }
-    activeThreadId = params?.threadId || activeThreadId
+    activeThreadId = fork
+      ? (scenario.forkThreadId === undefined ? 'thr_fork' : scenario.forkThreadId)
+      : params?.threadId || activeThreadId
     const resumeCwd = scenario.resumeCwd === undefined ? startedCwd : scenario.resumeCwd
     const resumeModel = scenario.omitResumeModel ? undefined : (params?.model ?? 'gpt-5')
     send({
@@ -270,6 +284,7 @@ rl.on('line', async (line) => {
       result: {
         thread: {
           id: activeThreadId,
+          ...(fork ? { forkedFromId: scenario.forkedFromId === undefined ? params.threadId : scenario.forkedFromId } : {}),
           ...(resumeCwd ? { cwd: resumeCwd } : {}),
           modelProvider: activeModelProvider,
           ...(resumeModel !== undefined ? { model: resumeModel } : {}),

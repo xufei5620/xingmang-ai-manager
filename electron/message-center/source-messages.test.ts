@@ -28,6 +28,13 @@ function record(change: Partial<CompanionRunRecord>): CompanionRunRecord {
 }
 
 describe('automation messages', () => {
+  it('explains how to free a Codex conversation in the task result', () => {
+    const blocked = run({ status: 'failed', failureReason: 'conversation-in-use' })
+    expect(buildAutomationMessages({ runs: [blocked] })).toMatchObject([{
+      category: 'task', detail: expect.stringContaining('完全退出 Codex'), target: { kind: 'conversation', conversationId: 'c1' },
+    }])
+  })
+
   it('reports results and what waits for the customer, and leaves out what is running, skipped or stopped by hand', () => {
     const categories = (status: AutomationRunView['status']) => buildAutomationMessages({ runs: [run({ status })] }).map(({ category }) => category)
     for (const status of ['awaiting-answer', 'awaiting-confirmation', 'paused'] as const) expect(categories(status)).toEqual(['waiting'])

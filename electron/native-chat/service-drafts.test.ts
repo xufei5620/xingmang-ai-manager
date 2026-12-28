@@ -279,6 +279,124 @@ describe('the files with unsent words', () => {
       expect(await restart()).toEqual([{ conversationId: null, text: newer }])
     })
 
+    it.each([false, true])('count the entire second file in the UTF-8 read budget and keep the last readable copy (another draft: %s)', async (another) => {
+      const drafts = createNativeChatDrafts(root)
+      const other = { conversationId: null, text: '首页' }
+      const name = 'talk-talk-1.json'
+      if (another) await drafts.save(owner, other)
+      await drafts.save(owner, { conversationId: 'talk-1', text: older })
+      const release = hold([name])
+      const item = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '字'.repeat(199_000) }
+      const last = { ...item, retryText: '' }
+      const draft = { conversationId: 'talk-1', text: '', heldQuestions: [...Array(14).fill(item), last] }
+      const room = 8 * 1024 * 1024 - (another ? statSync(path.join(folderOf(owner), 'home.json')).size : 0)
+      const left = room - Buffer.byteLength(JSON.stringify({ version: 1, draft, instead: '0'.repeat(64) })) - 1
+      last.retryText = 'x'.repeat(left)
+      expect(await drafts.save(owner, draft)).toEqual({ kept: true })
+      const aside = path.join(folderOf(owner), 'after-' + name)
+      expect(statSync(aside).size).toBe(room)
+      const recoveredLength = async () => (await restart()).find(row => row.conversationId === draft.conversationId)?.heldQuestions?.at(-1)?.retryText.length
+      expect(await recoveredLength()).toBe(left)
+
+      last.retryText += 'x'
+      expect(await drafts.save(owner, draft)).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
+      expect(statSync(aside).size).toBe(room)
+      expect(await recoveredLength()).toBe(left)
+      if (!another) expect(await drafts.save(owner, other)).toEqual({ kept: false, problem: 'no-room' })
+      release()
+      await drafts.flush()
+      if (!another) expect(await drafts.save(owner, other)).toEqual({ kept: true })
+      expect(await recoveredLength()).toBe(left + 1)
+    })
+
+    /** The first conversation needs a second file. The last of fifteen questions fills every remaining byte. */
+    async function fillWithTwoDrafts() {
+      const drafts = createNativeChatDrafts(root)
+      const first = { conversationId: 'talk-1', text: '甲' }
+      await drafts.save(owner, { ...first, text: '旧' })
+      const release = hold(['talk-talk-1.json'])
+      expect(await drafts.save(owner, first)).toEqual({ kept: true })
+      const aside = path.join(folderOf(owner), 'after-talk-talk-1.json')
+      expect(statSync(aside).size).toBe(140)
+
+      const item = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '字'.repeat(199_000) }
+      const last = { ...item, retryText: '' }
+      const second = { conversationId: 'talk-2', text: '', heldQuestions: [...Array.from({ length: 14 }, () => item), last] }
+      const bytes = 8 * 1024 * 1024 - 140
+      last.retryText = 'x'.repeat(bytes - Buffer.byteLength(JSON.stringify({ version: 1, draft: second })) - 1)
+      const more = { ...second, heldQuestions: [...second.heldQuestions.slice(0, -1), { ...last, retryText: last.retryText + 'x' }] }
+      const file = path.join(folderOf(owner), 'talk-talk-2.json')
+      return { drafts, first, second, more, file, aside, release }
+    }
+
+    /** Directory order is not guaranteed, including where the second file comes relative to the first. */
+    async function readInOrder(drafts: NativeChatDrafts, reverse: boolean) {
+      const readdir = fs.promises.readdir
+      const list = vi.spyOn(fs.promises, 'readdir').mockImplementationOnce(async (...args) => {
+        const names = (await readdir(...args)).sort()
+        return reverse ? names.reverse() : names
+      })
+      try {
+        return await drafts.read(owner)
+      } finally {
+        list.mockRestore()
+      }
+    }
+
+    it('keeps the last complete draft when one extra byte would exceed the combined limit', async () => {
+      const { drafts, first, second, more, file, release } = await fillWithTwoDrafts()
+      expect(await drafts.save(owner, second)).toEqual({ kept: true })
+      expect(statSync(file).size).toBe(8_388_468)
+      const again = createNativeChatDrafts(root)
+      expect(await readInOrder(again, false)).toEqual({ drafts: [first, second] })
+      expect(await again.save(owner, more)).toEqual({ kept: false, problem: 'no-room' })
+      await again.flush()
+      expect(existsSync(file)).toBe(true)
+      expect(await again.read(owner)).toEqual({ drafts: [first, second] })
+      release()
+      await again.flush()
+      for (const reverse of [true, false]) {
+        const reopened = createNativeChatDrafts(root)
+        expect(await readInOrder(reopened, reverse)).toEqual({ drafts: reverse ? [second, first] : [first, second] })
+        await reopened.flush()
+      }
+    })
+
+    it.each([false, true])('reports an older draft beyond the remaining budget and refuses to overwrite it (reverse: %s)', async reverse => {
+      const { drafts, first, more, file, aside, release } = await fillWithTwoDrafts()
+      // A previous version counted only the draft inside the second file, without its replacement marker.
+      const previous = JSON.stringify({ version: 1, draft: more }) + '\n'
+      writeFileSync(file, previous)
+      expect(statSync(file).size).toBe(8_388_469)
+      const again = createNativeChatDrafts(root)
+      const found = await readInOrder(again, reverse)
+      const unread = reverse ? first.conversationId : more.conversationId
+      expect(found.unread).toEqual([unread])
+      expect(found.drafts).toEqual([reverse ? more : first])
+      await expect(again.save(owner, { conversationId: unread, text: '新的一行' })).rejects.toThrow('unread')
+      await again.flush()
+      expect(readFileSync(file, 'utf8') === previous).toBe(true)
+      expect(statSync(aside).size).toBe(140)
+      release()
+      await drafts.flush()
+      // Once the first file can replace its fallback, both fit again in either order.
+      expect(await readInOrder(createNativeChatDrafts(root), reverse)).toEqual({ drafts: reverse ? [more, first] : [first, more] })
+    })
+
+    it('keeps only the chosen names alongside a held question across a restart while its file is in use', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const held = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '原问题' }
+      const talk = { conversationId: 'talk-1', text: '', heldQuestions: [held] }
+      await drafts.save(owner, talk)
+      const release = hold(['talk-talk-1.json'])
+      const extras = [{ kind: 'attachment', name: '合同.pdf' }, { kind: 'skill', name: '整理合同' }] as const
+      expect(await drafts.save(owner, { ...talk, extras: [{ ...extras[0], name: 'D:\\临时\\合同.pdf' }, extras[1]] })).toEqual({ kept: true })
+      expect(await restart()).toEqual([{ ...talk, extras }])
+      release()
+      await drafts.flush()
+      expect(await restart()).toEqual([{ ...talk, extras }])
+    })
+
     it('are said not to be kept without a reason when nothing at all may be put into the folder', async () => {
       const drafts = createNativeChatDrafts(root)
       await drafts.save(owner, { conversationId: null, text: older })
@@ -665,6 +783,19 @@ describe('the files with unsent words', () => {
     })
   })
 
+  it('never reports a held question draft as kept when its file would exceed the read limit', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const item = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: 'x'.repeat(200_000) }
+    const last = { ...item, retryText: '' }
+    const draft = { conversationId: 'talk-1', text: '', heldQuestions: [...Array(41).fill(item), last] }
+    const bytesLeft = 8 * 1024 * 1024 - Buffer.byteLength(JSON.stringify({ version: 1, draft })) - 1
+    last.retryText = 'x'.repeat(bytesLeft + 1)
+    expect(await drafts.save(owner, draft)).toEqual({ kept: false, problem: 'no-room' })
+    last.retryText = 'x'.repeat(bytesLeft)
+    expect(await drafts.save(owner, draft)).toEqual({ kept: true })
+    expect((await restart())[0]?.heldQuestions?.at(-1)?.retryText.length).toBe(bytesLeft)
+  })
+
   it('are said not to be kept when there is no room, and never keep half of a text', async () => {
     const drafts = createNativeChatDrafts(root)
     const long = '长'.repeat(200_000)
@@ -990,6 +1121,69 @@ describe('unsent words in the chat service', () => {
     }, { conversationId: 'talk-1', text: '', extras: names }]
     expect(readSaved(owner, base)).toEqual(kept)
     expect(await restart(owner, base)).toEqual(kept)
+  })
+
+  it('keeps a blocked question separate from new words and remembers a pending model selection on disk', async () => {
+    const { chat, root: base } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'default', fastMode: false } as const
+    const retryExtras = [{ kind: 'attachment', name: 'D:\\folder\\订单.pdf' }] as const
+    const original = { conversationId: 'talk-1', text: '下一句', continuation: { ...choice, retryText: '接着写', retryExtras } }
+    const copy = { conversationId: 'talk-2', text: '改写', continuation: choice }
+    for (const draft of [original, copy]) expect(await chat.saveDraft({ owner, ...draft })).toMatchObject({ ok: true, data: { kept: true } })
+    await chat.quiesce()
+    expect(await restart(owner, base)).toEqual(expect.arrayContaining([
+      { ...original, continuation: { ...original.continuation, retryExtras: [{ kind: 'attachment', name: '订单.pdf' }] } }, copy,
+    ]))
+    expect(await restart(colleague, base)).toEqual([])
+  })
+
+  it('keeps every held question with its own choices and names even when nothing else is left', async () => {
+    const { chat, root: base } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false } as const
+    const first = { ...choice, retryText: '  接着写\n', retryExtras: [{ kind: 'attachment', name: 'D:\\客户\\订单.pdf' }] } as const
+    const second = { ...choice, modelId: 'codex-large', fastMode: true, retryText: first.retryText, retryExtras: [{ kind: 'skill', name: '周报整理' }] } as const
+    const held = { conversationId: 'talk-1', text: '', heldQuestions: [first, second] }
+    const clean = { ...first, retryExtras: [{ kind: 'attachment', name: '订单.pdf' }] }
+    expect(take(await chat.saveDraft({ owner, ...held }))).toEqual({ kept: true })
+    expect(readSaved(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
+    expect(await restart(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
+
+    const another = { ...held, text: '新草稿', continuation: { ...choice, retryText: '正在处理' }, heldQuestions: [{ ...first, dismissed: true }, second] }
+    expect(take(await chat.saveDraft({ owner, ...another }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([{ ...another, heldQuestions: [{ ...clean, dismissed: true }, second] }])
+    const sent = { ...held, continuation: choice, unconfirmedText: '请确认', unconfirmedRepeats: 2, heldQuestions: [{ ...second, dismissed: true }] }
+    expect(take(await chat.saveDraft({ owner, ...sent }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([sent])
+    expect(await restart(colleague, base)).toEqual([])
+    expect(take(await chat.saveDraft({ owner, ...held, heldQuestions: [] }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([])
+  })
+
+  it('rejects malformed or excessive held questions without replacing the last good draft', async () => {
+    const { chat, root: base } = fixture()
+    const item = { modelId: null, reasoningEffort: null, permissionMode: 'ask', interactionMode: 'default', fastMode: false, retryText: '原话' } as const
+    const held = { conversationId: 'talk-1', text: '', heldQuestions: [item] }
+    expect(take(await chat.saveDraft({ owner, ...held }))).toEqual({ kept: true })
+    for (const change of [
+      { conversationId: null }, { heldQuestions: {} }, { heldQuestions: new Array(1) }, { heldQuestions: Array(201).fill(item) },
+      { heldQuestions: Array(15).fill({ ...item, retryText: '长'.repeat(200_000) }) },
+      ...[{ retryText: undefined }, { retryText: ' ' }, { retryText: '长'.repeat(200_001) }, { dismissed: 1 }, { path: 'x' },
+        { retryExtras: [{ kind: 'skill', name: '周报', path: 'x' }] }, { retryExtras: new Array(1) }, { permissionMode: 'admin' },
+      ].map(invalid => ({ heldQuestions: [item, { ...item, ...invalid }] })),
+    ]) {
+      const input = { owner, ...held, ...change }
+      expect(await chat.saveDraft(input as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(await restart(owner, base)).toEqual([held])
+  })
+
+  it('rejects invalid continuation options before saving them', async () => {
+    const { chat } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'ask', interactionMode: 'default', fastMode: false }
+    for (const invalid of [{ modelId: '../other' }, { reasoningEffort: 3 }, { permissionMode: 'admin' }, { fastMode: 'yes' }, { path: 'x' }, { retryExtras: [] }]) {
+      const input = { owner, conversationId: 'talk-1', text: '草稿', continuation: { ...choice, ...invalid } }
+      expect(await chat.saveDraft(input as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
   })
 
   it('takes nothing but words, a conversation and a person', async () => {

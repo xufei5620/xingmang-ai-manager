@@ -1,8 +1,11 @@
 import { useEffect } from 'react'
+import type { ChatHeldQuestion } from '../../../core/chat-contract'
 import type { OpenFeatures } from '../../app/features'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
-import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { useSubmitOnce } from '../../ui/use-submit-once'
+import { useLatestRequest } from '../latest-request'
+import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -32,7 +35,13 @@ export interface HostConversationProps {
 const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
 
 export function HostConversation(props: HostConversationProps) {
-  const { chat, state, conversationId: id, onNotify } = props
+  return <ConversationVisit key={props.conversationId} {...props} />
+}
+
+function ConversationVisit(props: HostConversationProps) {
+  const { chat, state, onNotify, conversationId: id } = props
+  const visit = useLatestRequest()
+  const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
   const detail = view?.detail
 
@@ -45,12 +54,35 @@ export function HostConversation(props: HostConversationProps) {
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
 
   const missing = describeMissing(view?.missing ?? [])
+  const retry = view?.outgoing && view.selectingRetry
+  const imageConflict = view && retryImageConflict(view, provider)
+  const retryHint = retry && (imageConflict
+    ? '请换一个能看图片的模型，或点「不重试了」'
+    : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
+
+  function retryControls(item?: ChatHeldQuestion) {
+    const missing = (item ? chat.heldMissing(item) : view?.outgoingMissing) ?? []
+    const needsImage = missing.some(isMissingImage)
+    return {
+      missing: describeMissing(missing),
+      onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
+      onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
+      onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
+      onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
+      onDismiss: () => chat.dismissRetry(id, item),
+    }
+  }
 
   const { onUseProvider } = props
   const { block: skillBlock, ...skillProps } = buildSkillProps({
     chat, state, provider, conversationId: id, onOpenAgents: props.onOpenAgents, onOpenSkills: props.onOpenSkills,
     switchTo: onUseProvider && { label: (name) => `用 ${name} 新建对话`, onSelect: onUseProvider },
   })
+
+  function fork() {
+    if (!props.back) return
+    void chat.forkAndResend(id, visit.capture())
+  }
 
   async function copy(text: string, done: string) {
     try {
@@ -63,9 +95,19 @@ export function HostConversation(props: HostConversationProps) {
 
   return (
     <ConversationPage
+      key={id}
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
+      retry={view && canHoldQuestion(view) ? retryControls() : undefined}
+      heldQuestions={view?.heldQuestions?.map(item => ({
+        text: item.retryText,
+        attachments: chat.heldAttachments(item),
+        retry: item.dismissed ? undefined : retryControls(item),
+        onRemove: item.dismissed ? () => chat.removeDismissed(id, item) : undefined,
+        onResend: () => submitOnce(() => chat.retryHeld(id, item)),
+      }))}
+      forking={view?.forking}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
@@ -75,7 +117,7 @@ export function HostConversation(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: missing ? missingChoiceHint : skillBlock,
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint || (missing ? missingChoiceHint : skillBlock),
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
@@ -96,8 +138,12 @@ export function HostConversation(props: HostConversationProps) {
         onNoticeAction(action, turnId) {
           switch (action) {
             case 'continue': return chat.say(id, '继续')
+            case 'fork': return submitOnce(fork)
             // 没发成的那一句还用原来的编号；已经开始过又什么都没做的，按客户的原话重来一轮。
-            case 'retry': return turnId === undefined ? chat.resend(id) : chat.retry(id, turnId)
+            case 'retry':
+              if (turnId !== undefined) return chat.retry(id, turnId)
+              if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
+              return chat.resend(id)
             case 'recharge': return props.onRecharge()
             case 'install':
             case 'configure': return props.onOpenAgents()
@@ -106,7 +152,7 @@ export function HostConversation(props: HostConversationProps) {
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
-        onResend: () => chat.resend(id),
+        onResend: () => view?.retryChoice ? submitOnce(() => chat.resend(id)) : chat.resend(id),
         onReload: () => void chat.reload(id),
         onLoadEarlier: () => void chat.loadEarlier(id),
         onApproval: (requestId, decision) => void chat.respondToApproval(id, requestId, decision),

@@ -23,6 +23,7 @@ export type AgentFailureKind =
   | 'local-network-offline'
   | 'service-unreachable'
   | 'service-busy'
+  | 'conversation-in-use'
   | 'insufficient-balance'
   | 'no-available-account'
   | 'tool-exited'

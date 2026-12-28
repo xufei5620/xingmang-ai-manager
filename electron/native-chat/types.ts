@@ -5,6 +5,7 @@ import {
   matchRelayQuotaFailureMessage,
   relayQuotaFailureMessages,
 } from '../relay-quota-failure'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
 
 /**
  * 与 xingmang/core/common.ts 及 xingmang/core/chat-contract.ts 保持同构一致：
@@ -112,6 +113,7 @@ export type ChatErrorCode =
   | 'SKILL_UNSUPPORTED'
   | 'SKILL_UNAVAILABLE'
   | 'CONVERSATION_NOT_FOUND'
+  | 'CONVERSATION_IN_USE'
   | 'CONVERSATION_READ_FAILED'
   | 'CONVERSATION_RECORDS_UNREADABLE'
   | 'PROJECT_FOLDER_NOT_FOUND'
@@ -278,6 +280,8 @@ export interface NativeChatOpenOrResumeSessionInput {
   readonly interactionMode?: ChatInteractionMode | null
   /** 可选已有会话编号，用于续接工具自身既有对话。 */
   readonly nativeSessionId?: string | null
+  /** Only for an explicit Codex fork. Resuming the source instead would write to the wrong conversation. */
+  readonly forkFromNativeSessionId?: string
   readonly sessionRevision?: number
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
@@ -290,6 +294,7 @@ export interface NativeChatAdapterOpenOrResumeSessionInput {
   readonly permissionMode: ChatPermissionMode
   readonly interactionMode?: ChatInteractionMode | null
   readonly nativeSessionId?: string | null
+  readonly forkFromNativeSessionId?: string
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
 }
@@ -717,6 +722,7 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   SKILL_UNSUPPORTED: true,
   SKILL_UNAVAILABLE: true,
   CONVERSATION_NOT_FOUND: true,
+  CONVERSATION_IN_USE: true,
   CONVERSATION_READ_FAILED: true,
   CONVERSATION_RECORDS_UNREADABLE: true,
   PROJECT_FOLDER_NOT_FOUND: true,
@@ -829,6 +835,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
   SKILL_UNAVAILABLE: '没有找到所选的技能，可能已被移除、停用或改名。这条消息没有发出去，请重新选择技能。',
   CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
+  CONVERSATION_IN_USE: CHAT_CONVERSATION_IN_USE_MESSAGE,
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
   CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
   PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
@@ -923,12 +930,14 @@ const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, 
   NETWORK_ERROR: 'retry',
   PROVIDER_RESPONSE_FAILED: 'retry',
   CONVERSATION_READ_FAILED: 'retry',
+  CONVERSATION_IN_USE: 'retry',
   TOOL_EXITED: 'continue',
   APP_RESTARTED: 'continue',
 }
 
 const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
   'MODEL_TEMPORARILY_UNAVAILABLE',
+  'CONVERSATION_IN_USE',
   'NETWORK_ERROR',
   'PROVIDER_RESPONSE_FAILED',
   'PROVIDER_UNAVAILABLE',

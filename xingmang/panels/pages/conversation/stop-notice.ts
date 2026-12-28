@@ -1,7 +1,7 @@
 import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'change-model'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'change-model'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -18,6 +18,8 @@ export interface StopCause {
   customerMessage?: string
   /** 主程序退回来的那一句：没有交出去过。 */
   unsent?: boolean
+  /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
+  canFork?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -35,6 +37,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  fork: '新开一条接着聊',
   retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'change-model': '更换模型',
 }
 
@@ -51,6 +54,13 @@ function describeCause(cause: StopCause): StopNotice {
   const { hasProgress, providerName } = cause
   const resume = resumeAction(hasProgress)
   switch (cause.code ?? (cause.reason && codesByReason[cause.reason])) {
+    case 'CONVERSATION_IN_USE': {
+      const notice = { tone: 'warning', icon: 'circle-pause', title: '这段对话正在 Codex 里打开着' } as const
+      if (!cause.unsent || hasProgress || cause.requestSent || cause.canFork === undefined) return { ...notice, actions: [] }
+      return cause.canFork
+        ? { ...notice, detail: '完全退出 Codex 后可以重试，也可以接着这些内容新开一条', actions: actions('fork', 'retry') }
+        : { ...notice, detail: '完全退出 Codex 后可以重试', actions: actions('retry') }
+    }
     case 'PROVIDER_RESPONSE_FAILED':
     case 'PROVIDER_UNAVAILABLE':
       return hasProgress

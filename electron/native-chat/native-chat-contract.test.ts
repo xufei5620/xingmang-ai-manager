@@ -3575,6 +3575,7 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       SKILL_UNSUPPORTED: true,
       SKILL_UNAVAILABLE: true,
       CONVERSATION_NOT_FOUND: true,
+      CONVERSATION_IN_USE: true,
       CONVERSATION_READ_FAILED: true,
       CONVERSATION_RECORDS_UNREADABLE: true,
       PROJECT_FOLDER_NOT_FOUND: true,
