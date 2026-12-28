@@ -47,15 +47,15 @@ const guides: Record<string, Record<string, string[]>> = {
     [apps]: ['邮件汇报'],
     'mail/MailSetup.tsx': ['选择邮箱', '连接', '隐私过滤', '每日更新时间', '分析模型', '同意并开始'],
     'mail/MailApp.tsx': ['立即更新'],
-    'mail/MailColumn.tsx': ['每日汇报', '汇报设置'],
+    'mail/MailColumn.tsx': ['每日汇报', '汇报设置', '分析中'],
     'mail/MailReportPage.tsx': ['重新分析'],
     'mail/MailSettings.tsx': ['断开'],
   },
   automations: {
     [navigation]: ['自动任务'],
-    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '查看', '正在试运行', '取消', '停止', '继续', '重试'],
+    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '回答', '查看', '正在试运行', '取消', '停止', '继续', '重试'],
     'automations/TaskEditor.tsx': ['执行时间', '创建', '试运行'],
-    'automations/automation-state.ts': ['待确认', '结果未确认，请查看对话'],
+    'automations/automation-state.ts': ['待回答', '待确认', '结果未确认，请查看对话'],
   },
   canvas: {
     [navigation]: ['应用中心'],
@@ -63,6 +63,7 @@ const guides: Record<string, Record<string, string[]>> = {
     'storage/StorageFolderSection.tsx': ['选择位置'],
     'storage/ChooseFolderDialog.tsx': ['使用此位置'],
     'canvas/LibraryPages.tsx': ['全部画布', '新建画布'],
+    'canvas/board/BoardHeader.tsx': ['重命名', '创建副本'],
     'canvas/GenerationPages.tsx': ['生成图片', '停止', '添加到画布'],
     'canvas/GenerationControls.tsx': ['生成'],
     'canvas/OutputTile.tsx': ['结果待核对', '查询结果', '图片没有存下来', '重新保存'],
@@ -82,6 +83,38 @@ function guide(id: string) {
 }
 
 describe('help guides', () => {
+  it('explains the default paid review and how to opt out before starting the plan', () => {
+    const steps = guide('teamwork').steps.map(({ text }) => text)
+    const review = steps.findIndex((text) => text.includes('“由另一个 AI 检查”'))
+    const starts = steps.flatMap((text, index) => text.includes('“开始”') ? [index] : [])
+    expect(starts).toHaveLength(2)
+    expect(review).toBeGreaterThan(starts[0])
+    expect(review).toBeLessThan(starts[1])
+    expect(steps[review]).toMatch(/多个 AI.*默认开启.*按实际用量计费.*关闭/)
+    expect(steps[review]).toMatch(/只有一个 AI.*不显示.*开关/)
+  })
+
+  it('distinguishes first mail analysis from an idle inbox and reading past reports', () => {
+    const text = guide('mail-report').steps.map((step) => step.text).join('\n')
+    expect(text).toMatch(/“同意并开始”.*立即整理首份汇报.*通过过滤.*可能.*扣费/)
+    expect(text).toMatch(/“分析中”.*等待.*列表为空.*没有.*整理.*“立即更新”/)
+    expect(text).toMatch(/查看已有汇报.*不会.*重新分析.*扣费/)
+  })
+
+  it('keeps pending questions and approvals actionable after disabling a schedule', () => {
+    const text = guide('automations').steps.map((step) => step.text).join('\n')
+    expect(text).toMatch(/关掉.*开关.*尝试停止/)
+    expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
+  })
+
+  it('covers leaving, renaming and duplicating a new empty canvas', () => {
+    const text = guide('canvas').steps.map((step) => step.text).join('\n')
+    expect(text).toMatch(/新建画布.*直接离开.*不会保存/)
+    expect(text).toMatch(/“重命名”.*空画布也会保存/)
+    expect(text).toMatch(/“创建副本”.*保存.*原画布和副本/)
+    expect(text).not.toContain('添加内容后才会保存')
+  })
+
   it('explains when a Bot result becomes a file before the user enables it', () => {
     const steps = guide('bots').steps.map(({ text }) => text)
     const preview = steps.findIndex((text) => text.includes('“打开表格”'))
