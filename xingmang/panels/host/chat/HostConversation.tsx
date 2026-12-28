@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
@@ -34,14 +34,11 @@ export interface HostConversationProps {
 const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
 
 export function HostConversation(props: HostConversationProps) {
-  // 新开的对话只接管这一次打开的页面。回到历史再点原记录，仍然打开原记录。
   return <ConversationVisit key={props.conversationId} {...props} />
 }
 
 function ConversationVisit(props: HostConversationProps) {
-  const { chat, state, onNotify } = props
-  const [forkedId, setForkedId] = useState<string>()
-  const id = props.back && forkedId ? forkedId : props.conversationId
+  const { chat, state, onNotify, conversationId: id } = props
   const visit = useLatestRequest()
   const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
@@ -56,6 +53,8 @@ function ConversationVisit(props: HostConversationProps) {
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
 
   const missing = describeMissing(view?.missing ?? [])
+  const retry = view?.outgoing && view.selectingRetry
+  const retryHint = retry && (view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试')
 
   const { onUseProvider } = props
   const { block: skillBlock, ...skillProps } = buildSkillProps({
@@ -63,16 +62,9 @@ function ConversationVisit(props: HostConversationProps) {
     switchTo: onUseProvider && { label: (name) => `用 ${name} 新建对话`, onSelect: onUseProvider },
   })
 
-  async function fork() {
+  function fork() {
     if (!props.back) return
-    const current = visit.capture()
-    const next = await chat.forkAndResend(id, current)
-    if (next && current()) setForkedId(next)
-  }
-
-  function newConversation() {
-    if (id !== props.conversationId) chat.carryUnsentHome(id)
-    props.onNewConversation()
+    void chat.forkAndResend(id, visit.capture())
   }
 
   async function copy(text: string, done: string) {
@@ -100,7 +92,8 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : skillBlock,
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint
+          ? `请选好模型和权限，再点原消息上的「${retryHint}」` : skillBlock ?? (view?.forkDraft ? missing : undefined),
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
@@ -121,7 +114,7 @@ function ConversationVisit(props: HostConversationProps) {
         onNoticeAction(action, turnId) {
           switch (action) {
             case 'continue': return chat.say(id, '继续')
-            case 'fork': return submitOnce(() => void fork())
+            case 'fork': return submitOnce(fork)
             // 没发成的那一句还用原来的编号；已经开始过又什么都没做的，按客户的原话重来一轮。
             case 'retry':
               if (turnId !== undefined) return chat.retry(id, turnId)
@@ -131,7 +124,7 @@ function ConversationVisit(props: HostConversationProps) {
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()
-            case 'new-conversation': return newConversation()
+            case 'new-conversation': return props.onNewConversation()
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
@@ -142,7 +135,7 @@ function ConversationVisit(props: HostConversationProps) {
         onPlanDecision: (requestId, decision) => void chat.decidePlan(id, requestId, decision),
         onQuestion: (requestId, response) => void chat.answerQuestion(id, requestId, response),
         onLateAnswer: (text, requestId) => chat.answerLate(id, text, requestId),
-        onNewConversation: newConversation,
+        onNewConversation: props.onNewConversation,
         onOpenFolder: props.onOpenFolder,
         // AI 写的网址不在允许打开的名单里，先给客户复制。
         onOpenLink: (url) => void copy(url, '链接已复制，请在浏览器中打开'),

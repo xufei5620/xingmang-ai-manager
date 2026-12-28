@@ -568,6 +568,26 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('only passes bounded continuation choices on a conversation draft', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const continuation = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false }
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '下一句', continuation }
+    await expect(run(draft)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(draft)
+    const retry = { ...draft, continuation: { ...continuation, modelId: 'codex-large', retryText: '  原文', retryExtras: [{ kind: 'attachment', name: '表' }] } }
+    await expect(run(retry)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(retry)
+    for (const invalid of [
+      { ...draft, conversationId: null }, { ...draft, continuation: {} },
+      ...[{ modelId: '..' }, { permissionMode: 'unknown' }, { fastMode: 1 }, { file: 'x' }, { interactionMode: true },
+        { retryText: '长'.repeat(200_001) }, { retryExtras: [] }, { retryText: 'x', retryExtras: [{ kind: 'path', name: 'a' }] },
+      ].map(change => ({ ...draft, continuation: { ...continuation, ...change } })),
+    ]) await expect(run(invalid)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(2)
+    fixture.dispose()
+  })
+
   it('takes unsent words exactly as they were written and nothing that is not one of the fields', async () => {
     const fixture = createBridgeFixture()
     const good = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '  第一行\n\t第二行  ' }

@@ -963,6 +963,29 @@ describe('unsent words in the chat service', () => {
     expect(await restart(owner, base)).toEqual(kept)
   })
 
+  it('keeps a blocked question separate from new words and remembers a pending model selection on disk', async () => {
+    const { chat, root: base } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'default', fastMode: false } as const
+    const retryExtras = [{ kind: 'attachment', name: 'D:\\folder\\订单.pdf' }] as const
+    const original = { conversationId: 'talk-1', text: '下一句', continuation: { ...choice, retryText: '接着写', retryExtras } }
+    const copy = { conversationId: 'talk-2', text: '改写', continuation: choice }
+    for (const draft of [original, copy]) expect(await chat.saveDraft({ owner, ...draft })).toMatchObject({ ok: true, data: { kept: true } })
+    await chat.quiesce()
+    expect(await restart(owner, base)).toEqual(expect.arrayContaining([
+      { ...original, continuation: { ...original.continuation, retryExtras: [{ kind: 'attachment', name: '订单.pdf' }] } }, copy,
+    ]))
+    expect(await restart(colleague, base)).toEqual([])
+  })
+
+  it('rejects invalid continuation options before saving them', async () => {
+    const { chat } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'ask', interactionMode: 'default', fastMode: false }
+    for (const invalid of [{ modelId: '../other' }, { reasoningEffort: 3 }, { permissionMode: 'admin' }, { fastMode: 'yes' }, { path: 'x' }, { retryExtras: [] }]) {
+      const input = { owner, conversationId: 'talk-1', text: '草稿', continuation: { ...choice, ...invalid } }
+      expect(await chat.saveDraft(input as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+  })
+
   it('takes nothing but words, a conversation and a person', async () => {
     const { chat } = fixture()
     const good = { owner, conversationId: null, text: '好' }

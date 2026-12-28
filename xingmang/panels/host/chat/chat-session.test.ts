@@ -1006,6 +1006,93 @@ describe('chat session in a conversation', () => {
     expect(session.choiceFor('talk-1')).toMatchObject({ modelId: 'codex-small', permissionMode: 'auto' })
   })
 
+  it.each([false, true])('retries the occupied question with its own options and request number (sign in again: %s)', async signInAgain => {
+    const { session, sent, view } = await occupied()
+    session.changeSelection('talk-1', { permissionId: 'full-access', modelId: 'codex-small', planMode: true })
+    if (signInAgain) session.signIn('xm:7')
+    await settle()
+    session.resend('talk-1')
+    session.resend('talk-1')
+    expect(sent).toEqual([sent[0], sent[0]])
+    expect(view('talk-1')?.text).toBe('刚刚打的字')
+    expect(session.choiceFor('talk-1')).toMatchObject({ modelId: 'codex-small', permissionMode: 'full-access' })
+  })
+
+  it('keeps the retry button when the original model is refused during a manual retry', async () => {
+    const { session, view, sendMessage, sent } = await occupied()
+    sendMessage.mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '模型不可用'))
+    session.resend('talk-1')
+    await settle()
+    expect(view('talk-1')).toMatchObject({ outgoing: { text: '接着写', status: { kind: 'unsent' } }, text: '刚刚打的字' })
+    session.send('talk-1')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(2)
+    session.changeSelection('talk-1', { modelId: 'codex-small' })
+    session.resend('talk-1')
+    expect(sent[2]).toMatchObject({ text: '接着写', modelId: 'codex-small' })
+  })
+
+  it('does not silently change the model on a failed first send in the copy', async () => {
+    const { session, emit, stored, sendMessage, sent } = await occupied()
+    stored.set('talk-2', createFakeConversation('talk-2'))
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '网络中断'))
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    await settle()
+    const provider = createFakeProvider('codex')
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [{ ...provider.models[0], id: 'other' }] }]) })
+    session.resend('talk-2')
+    expect(sent).toHaveLength(2)
+    expect(session.choiceFor('talk-2').modelId).toBeNull()
+    session.changeSelection('talk-2', { modelId: 'other' })
+    session.resend('talk-2')
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toMatchObject({ text: '接着写', modelId: 'other', conversationId: 'talk-2' })
+  })
+
+  it('still requires an explicit model when a saved copy is opened before or after drafts load', async () => {
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const provider = createFakeProvider('codex')
+    const snapshot = createFakeCatalog([{ ...provider, models: [{ ...provider.models[0], id: 'replacement' }] }])
+    const drafts = new Map<string | null, ChatDraft>()
+    const { session, sent, stored, emit } = await occupied({
+      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: [] }),
+      saveDraft: async ({ owner: _owner, ...draft }) => {
+        drafts.set(draft.conversationId, draft)
+        return uiOk({ kept: true })
+      },
+    })
+    stored.set('talk-2', createFakeConversation('talk-2', { permissionMode: 'full-access' }))
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot })
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    expect(sent).toHaveLength(1)
+    expect(drafts.get('talk-2')?.text).toBe('接着写')
+    expect(drafts.get('talk-1')?.text).toBe('刚刚打的字')
+    for (const late of [false, true]) {
+      let finish!: () => void
+      const reopened = await open({
+        listProviders: async () => uiOk(snapshot),
+        listDrafts: () => new Promise(resolve => {
+          finish = () => resolve(uiOk({ owner, maxTextLength: 200, drafts: [...drafts.values()] }))
+          if (!late) finish()
+        }),
+      })
+      reopened.stored.set('talk-2', stored.get('talk-2')!)
+      reopened.session.open('talk-2')
+      await settle()
+      if (late) finish()
+      await settle()
+      expect(reopened.view('talk-2')?.text).toBe('接着写')
+      reopened.session.send('talk-2')
+      expect(reopened.sent).toHaveLength(0)
+      expect(reopened.session.choiceFor('talk-2')).toMatchObject({ modelId: null, permissionMode: 'ask' })
+      reopened.session.changeSelection('talk-2', { modelId: 'replacement' })
+      reopened.session.send('talk-2')
+      reopened.session.send('talk-2')
+      expect(reopened.sent).toHaveLength(1)
+      expect(reopened.sent[0]).toMatchObject({ text: '接着写', modelId: 'replacement', permissionMode: 'ask' })
+    }
+  })
+
   it('lets the customer reuse an idle copy opened from history after its first read failed', async () => {
     const { session, stored, sent, view } = await occupied()
     expect(await session.forkAndResend('talk-1', () => true)).toBeUndefined()
@@ -1427,6 +1514,108 @@ describe('attachments', () => {
     const selectAttachments = vi.fn(async () => uiOk({ canceled: false, added: [picture], limits }))
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
+
+  it.each([false, true])('keeps attachments and a separate draft when retry needs a new model (sign in again: %s)', async signInAgain => {
+    const { session, stored, emit, view, sent, sendMessage } = await openWithPicture()
+    const provider = createFakeProvider('codex')
+    const replacement = { ...provider.models[0], id: 'another' }
+    stored.set('talk-1', createFakeConversation('talk-1', { reasoningEffort: 'high', permissionMode: 'auto' }))
+    session.open('talk-1')
+    await settle()
+    await session.addAttachments('talk-1', 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText('talk-1', '看图')
+    session.send('talk-1')
+    await settle()
+    session.setText('talk-1', '单独的草稿')
+    session.changeSelection('talk-1', { permissionId: 'full-access' })
+    if (signInAgain) session.signIn('xm:7')
+    await settle()
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models: [replacement] }]) })
+    session.resend('talk-1')
+    expect(sent).toHaveLength(1)
+    expect(view('talk-1')).toMatchObject({ text: '单独的草稿', outgoing: { text: '看图' }, outgoingAttachments: [picture] })
+    expect(session.choiceFor('talk-1').modelId).toBeNull()
+    session.resend('talk-1')
+    expect(sent).toHaveLength(1)
+    session.changeSelection('talk-1', { modelId: 'another' })
+    session.resend('talk-1')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ text: '看图', modelId: 'another', permissionMode: 'auto', reasoningEffort: 'high', attachments: sent[0].attachments })
+    expect(view('talk-1')?.text).toBe('单独的草稿')
+    expect(session.choiceFor('talk-1').permissionMode).toBe('full-access')
+  })
+
+  it('restores the blocked question separately after restart and asks for its file again even if the same words were sent earlier', async () => {
+    const owner = { siteId: 'xm', userId: 7 } as const
+    let saved: ChatDraft | undefined
+    const initial = await openWithPicture({
+      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: [] }),
+      saveDraft: async ({ owner: _owner, ...draft }) => {
+        saved = draft
+        return uiOk({ kept: true })
+      },
+    })
+    const detail = createFakeConversation('talk-1', { messages: [createFakeMessage('previous', 'earlier', 'user', '看图')] })
+    initial.stored.set('talk-1', detail)
+    initial.session.open('talk-1')
+    await settle()
+    await initial.session.addAttachments('talk-1', 'dialog')
+    initial.session.changeSelection('talk-1', { permissionId: 'auto', effortId: 'high' })
+    initial.sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    initial.session.setText('talk-1', '看图')
+    initial.session.send('talk-1')
+    await settle()
+    initial.session.setText('talk-1', '接下来要做的事')
+    expect(saved?.continuation).toMatchObject({ retryText: '看图', retryExtras: [{ kind: 'attachment', name: picture.name }] })
+    expect(JSON.stringify(saved)).not.toContain(picture.attachmentId)
+    const other = { ...picture, attachmentId: 'other', name: '下一句的图' }
+    const added = { ...picture, attachmentId: 'again' }
+    const { session, sent, view, notes, stored } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: saved ? [saved] : [] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: [other, added], limits }),
+    })
+    stored.set('talk-1', detail)
+    session.open('talk-1')
+    expect(view('talk-1')?.outgoing?.text).toBe('看图')
+    await settle()
+    expect(sent).toHaveLength(0)
+    session.resend('talk-1')
+    expect(sent).toHaveLength(0)
+    expect(notes.at(-1)).toContain(picture.name)
+    await session.addAttachments('talk-1', 'dialog')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ text: '看图', permissionMode: 'auto', reasoningEffort: 'high', attachments: [added] })
+    expect(view('talk-1')).toMatchObject({ text: '接下来要做的事', attachments: [other] })
+  })
+
+  it('does not guess between two files with the same name when retrying a restored question', async () => {
+    const saved: ChatDraft = {
+      conversationId: 'talk-1', text: '下一句',
+      continuation: {
+        modelId: 'codex-large', reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null,
+        retryText: '看图', retryExtras: [{ kind: 'attachment', name: picture.name }],
+      },
+    }
+    const other = { ...picture, attachmentId: 'other' }
+    const { session, stored, view, sent } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [saved] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: [other, picture], limits }),
+    })
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    await session.addAttachments('talk-1', 'dialog')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(0)
+    expect(view('talk-1')?.attachments).toEqual([other, picture])
+    session.removeAttachment('talk-1', 'other')
+    session.resend('talk-1')
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toEqual([picture])
+  })
 
   it('waits for explicit model selection if the chosen model disappears while reading the copy', async () => {
     const provider = createFakeProvider('codex')

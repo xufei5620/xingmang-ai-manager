@@ -1153,6 +1153,12 @@ export interface ChatDraftExtra {
   readonly name: string
 }
 
+/** 被占用挡下的那一句。另有草稿时两段字分开，已放回输入框时只需记选择，模型为 null 就必须先重选。 */
+export interface ChatDraftContinuation extends Pick<ChatConversationDefaultsSnapshot, 'modelId' | 'reasoningEffort' | 'permissionMode' | 'interactionMode' | 'fastMode'> {
+  readonly retryText?: string
+  readonly retryExtras?: readonly ChatDraftExtra[]
+}
+
 /** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
 export interface ChatDraft {
   /** null 是首页的输入框。 */
@@ -1166,6 +1172,7 @@ export interface ChatDraft {
   readonly unconfirmedExtras?: readonly ChatDraftExtra[]
   /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
   readonly unconfirmedRepeats?: number
+  readonly continuation?: ChatDraftContinuation
 }
 
 /** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */

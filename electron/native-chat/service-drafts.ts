@@ -7,9 +7,11 @@ import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import { isCatalogId, isCatalogModel } from './service-catalog-options'
 import type { NativeChatIndexStore } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { isInteractionMode, isPermissionMode } from './types'
 
 // What the customer typed and has not sent, one small file for each conversation
 // and one for the home page. Letting go of words that were sent takes a file
@@ -98,9 +100,10 @@ function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
   return { kind, name: redactSecretPatterns(own).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, 120) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }: ChatDraft): Entry {
+function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation }: ChatDraft): Entry {
   const draft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(continuation && { continuation: { ...continuation, ...(continuation.retryExtras && { retryExtras: continuation.retryExtras.map(toExtra) }) } }),
     ...(unconfirmedText ? {
       unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}), ...(unconfirmedRepeats ? { unconfirmedRepeats } : {}),
     } : {}),
@@ -130,12 +133,24 @@ function isCount(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
 
+function isContinuation(value: unknown): value is ChatDraftContinuation {
+  if (!isRecord(value) || Object.keys(value).some(key => !['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras'].includes(key))) return false
+  const { modelId, reasoningEffort, permissionMode, interactionMode, fastMode, retryText, retryExtras } = value
+  return (modelId === null || (isCatalogModel(modelId) && modelId.length <= 128))
+    && (reasoningEffort === null || (isCatalogId(reasoningEffort) && reasoningEffort.length <= 64))
+    && (permissionMode === null || isPermissionMode(permissionMode))
+    && (interactionMode === null || isInteractionMode(interactionMode))
+    && (fastMode === null || typeof fastMode === 'boolean')
+    && (retryText === undefined ? retryExtras === undefined : isText(retryText) && retryText.trim() !== '' && isExtras(retryExtras))
+}
+
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = value
+  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }
+  if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
+  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation }
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -482,10 +497,11 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
-      const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
+      const next = draft.text.trim() || draft.unconfirmedText || draft.continuation?.retryText ? pack(draft) : null
       const others = [...shelf.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
       const fits = !next || (others.length < maximumDrafts && others.reduce((sum, bytes) => sum + bytes, next.bytes) <= maximumBytes)
       const settles = !next || !fits || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
+        || next.draft.continuation?.retryText !== slot.entry?.draft.continuation?.retryText
       slot.entry = fits ? next : null
       if (settles) slot.settled = true
       const written = new Promise<void>(resolve => { slot.waiting.push(resolve) })
@@ -530,7 +546,7 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

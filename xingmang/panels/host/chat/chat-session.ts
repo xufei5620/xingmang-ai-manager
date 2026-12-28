@@ -24,14 +24,15 @@ import type { QuestionResponse } from '../../pages/conversation/question-draft'
 import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLogEntry } from '../../pages/conversation/question-log'
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
+import { findSendBlock } from '../../pages/home/composer-state'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
-import { joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
+import { describeMissing, joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
 import { createDraftKeeper, joinWords } from './draft-keeper'
 import { replayEvents } from './pending-events'
 import type { UiDomainApi } from '../bridge'
 import type { SkillList } from './skill-props'
-import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, type ChatChoice } from './provider-options'
+import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, toSelection, type ChatChoice } from './provider-options'
 
 export interface OpenConversation {
   status: 'loading' | 'failed' | 'ready'
@@ -48,6 +49,10 @@ export interface OpenConversation {
   choice?: ChatChoice
   /** 接续的问题还在输入框，不能按默认模型发出去。 */
   forkDraft?: boolean
+  /** 占用挡下的原句或副本首句，独立于后来写的草稿和选择。 */
+  retryChoice?: ChatChoice
+  /** 只有明确进入重选后，菜单才改原句的选项。 */
+  selectingRetry?: boolean
   outgoing?: OutgoingMessage
   /** 正在为未发出的这句新开对话，原处仍可接着写下一句。 */
   forking?: boolean
@@ -172,9 +177,18 @@ export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAt
   return { id: attachmentId, name, icon: kind === 'image' ? 'image' : iconForFile(name), image: kind === 'image' }
 }
 
-/** 上次交出去、没等到回话的那一句。读到对话以后跟记录对一遍，在里面就收掉。 */
-function toUnconfirmed({ unconfirmedText }: ChatDraft): OutgoingMessage | undefined {
-  return unconfirmedText ? { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } } : undefined
+/** 未确认的先跟记录对一遍。占用时肯定没发出的，重开后只能重新发送，不沿用旧的占用判断。 */
+function restoredMessage({ unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation }: ChatDraft): Partial<OpenConversation> {
+  const choice = continuation && choiceOf(continuation)
+  if (unconfirmedText) return {
+    outgoing: { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } },
+    outgoingMissing: unconfirmedExtras, outgoingRepeats: unconfirmedRepeats, retryChoice: choice,
+  }
+  if (continuation?.retryText) return {
+    outgoing: { text: continuation.retryText, attachments: [], status: { kind: 'unsent' } },
+    outgoingMissing: continuation.retryExtras, retryChoice: choice, selectingRetry: choice?.modelId === null,
+  }
+  return choice ? { forkDraft: true, choice } : {}
 }
 
 /** 客户最后连着说了几遍这句话。“继续”这样的短句常常会连着说。 */
@@ -230,6 +244,7 @@ export function createChatSession(options: ChatSessionOptions) {
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
   /** 新对话读好前还不在 conversations 里，仍要听它被移除、被别处用上的事件。 */
   const pendingForks = new Set<{ source: string; target?: string }>()
+  let openCopy: ((id: string) => void) | undefined
   const buffers = new Map<string, ReturnType<typeof createEventBuffer>>()
   /** 换人、退出就加一：上一个人还没回来的结果一律不要。 */
   let generation = 0
@@ -493,8 +508,10 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
-  function settleOutgoing({ outgoing, outgoingRepeats = 0 }: Pick<OpenConversation, 'outgoing' | 'outgoingRepeats'>, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+  function settleOutgoing({ outgoing, outgoingRepeats = 0, retryChoice }: Pick<OpenConversation, 'outgoing' | 'outgoingRepeats' | 'retryChoice'>, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
     if (!outgoing || inFlight.has(id)) return outgoing
+    // 重开后已知没发出的这一句没有本次请求编号，不能拿以前说过的同一句当回执。
+    if (retryChoice && outgoing.status.kind === 'unsent' && !askedBefore.has(id)) return outgoing
     const last = lastAsked(detail)
     // 上次打开时交出去的，那时候的编号现在对不上了。
     const arrived = askedBefore.has(id) ? last?.content === outgoing.text && last.messageId !== askedBefore.get(id) : countRepeats(detail, outgoing.text) > outgoingRepeats
@@ -512,7 +529,7 @@ export function createChatSession(options: ChatSessionOptions) {
   function show(id: string, detail?: ChatConversationDetail) {
     if (conversation(id)) return
     const draft = drafts.take(id)
-    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, missing: draft.extras, outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats } : emptyConversation
+    const view: OpenConversation = draft ? { ...emptyConversation, text: draft.text, missing: draft.extras, ...restoredMessage(draft) } : emptyConversation
     store.setState((current) => ({
       ...current,
       conversations: {
@@ -530,14 +547,12 @@ export function createChatSession(options: ChatSessionOptions) {
       const draft = drafts.take(id)
       if (!draft) continue
       patch(id, (current) => {
-        const { outgoing, outgoingMissing, outgoingRepeats } = current.outgoing ? current : { outgoing: toUnconfirmed(draft), outgoingMissing: draft.unconfirmedExtras, outgoingRepeats: draft.unconfirmedRepeats }
+        const restored = current.outgoing ? current : { ...current, ...restoredMessage(draft) }
         return {
-          ...current,
+          ...restored,
           text: joinWords(draft.text, current.text),
           missing: joinExtras(draft.extras ?? noExtras, current.missing ?? noExtras),
-          outgoing: current.detail ? settleOutgoing({ outgoing, outgoingRepeats }, current.detail, id) : outgoing,
-          outgoingMissing,
-          outgoingRepeats,
+          outgoing: current.detail ? settleOutgoing(restored, current.detail, id) : restored.outgoing,
         }
       })
     }
@@ -557,9 +572,10 @@ export function createChatSession(options: ChatSessionOptions) {
     const view = conversation(id)
     if (!view?.detail) return emptyChoice
     const provider = providerOf(view.detail.providerId)
-    const selected = view.choice ?? choiceOf(view.detail)
+    const retry = view.outgoing && view.selectingRetry ? view.retryChoice : undefined
+    const selected = retry ?? view.choice ?? choiceOf(view.detail)
     // 等重选时保留原来的强度，选定后才按新模型支持的档位核对。
-    if (view.forkDraft && !hasModel(provider, selected)) return { ...selected, modelId: null }
+    if (view.forkDraft || retry) return hasModel(provider, selected) ? selected : { ...selected, modelId: null }
     return settleChoice(provider, selected)
   }
 
@@ -570,9 +586,51 @@ export function createChatSession(options: ChatSessionOptions) {
   function keepForkDraft(id: string, choice: ChatChoice, text: string, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = []) {
     patch(id, current => ({
       ...current, forkDraft: true, choice: { ...choice, modelId: null }, outgoing: undefined,
+      retryChoice: undefined, selectingRetry: false,
       text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments], skills: joinSkills(skills, current.skills),
     }))
     notify('原来的模型已不可用，消息未发送，请重新选择模型后发送')
+  }
+
+  function requestRetryModel(id: string, choice: ChatChoice) {
+    patch(id, current => ({
+      ...current, retryChoice: { ...choice, modelId: null }, selectingRetry: true,
+      // 型号在点击之后才被拒绝，退回气泡上的重新发送入口。原有占用卡片仍能接续。
+      outgoing: current.outgoing?.status.kind === 'sending' ? { ...current.outgoing, status: { kind: 'unsent' } } : current.outgoing,
+    }))
+    notify('原来的模型已不可用，请选择模型后再重试原消息')
+  }
+
+  /** 只有重开前那几个附件和技能需要补选，后来给下一句选的不能一起交出去。 */
+  function retryOriginal(id: string, view: OpenConversation, outgoing: OutgoingMessage, choice: ChatChoice) {
+    if (!view.detail || isBusy(view) || inFlight.has(id)) return
+    const provider = providerOf(view.detail.providerId)
+    if (!hasModel(provider, choice)) return requestRetryModel(id, choice)
+    const missing = view.outgoingMissing ?? noExtras
+    const selected = toExtras(view.attachments, view.skills)
+    const needed = describeMissing(withoutChosen(missing, selected))
+    if (needed) return notify(needed)
+    // 退出后只保留了名字，遇到同名的不能擅自多带一份或少带一份。
+    const matches = (item: DraftExtras[number]) => (extra: DraftExtras[number]) => extra.kind === item.kind && extra.name === item.name
+    if (missing.some(item => selected.filter(matches(item)).length !== missing.filter(matches(item)).length)) {
+      return notify('有同名的附件或技能，请只选原消息需要的那几项再重试')
+    }
+    const restoredFiles = view.attachments.filter((_, i) => missing.some(matches(selected[i])))
+    const restoredSkills = view.skills.filter((_, i) => missing.some(matches(selected[view.attachments.length + i])))
+    const attachments = [...view.outgoingAttachments ?? [], ...restoredFiles]
+    const skills = [...view.outgoingSkills ?? [], ...restoredSkills]
+    const blocked = findSendBlock(provider, toSelection(provider, choice, null), attachments.map(toComposerAttachment))
+    if (blocked) {
+      patch(id, current => ({ ...current, selectingRetry: true }))
+      return notify(blocked)
+    }
+    if (restoredFiles.length || restoredSkills.length) {
+      patch(id, current => ({
+        ...current, attachments: current.attachments.filter(file => !restoredFiles.includes(file)),
+        skills: current.skills.filter(skill => !restoredSkills.includes(skill)),
+      }))
+    }
+    void submit(id, outgoing.text, true, attachments, skills, choice)
   }
 
   /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
@@ -585,7 +643,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const source = view.detail
     if (owner !== `${source.owner.siteId}:${source.owner.userId}`) return
     // 正在写的下一句可能已经换了模型和权限。接续只认原问题交出去的那一份。
-    const choice = ledgers.get(id)?.choice
+    const choice = view.retryChoice ?? ledgers.get(id)?.choice
     if (!choice) return
     const fork: { source: string; target?: string } = { source: id }
     const current = () => pendingForks.has(fork) && isCurrent() && conversation(id)?.outgoing === outgoing
@@ -634,7 +692,9 @@ export function createChatSession(options: ChatSessionOptions) {
       else void submit(next, outgoing.text, false, view.outgoingAttachments, view.outgoingSkills, choice)
       ledgers.delete(id)
       askedBefore.delete(id)
-      patch(id, (previous) => ({ ...previous, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined }))
+      patch(id, (previous) => ({ ...previous, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, retryChoice: undefined, selectingRetry: false }))
+      // 宿主和页面用同一个编号，重选当前对话、从副本回原对话和报错重载才分得清。
+      if (isCurrent() && started === generation) openCopy?.(next)
       return next
     } finally {
       pendingForks.delete(fork)
@@ -675,7 +735,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const uncertain = view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED'
       notify(uncertain ? '上一句未能确认是否已发送，已放回输入框，请先查看对话再发送' : '上一句未发送，已放回输入框')
     }
-    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments, skills), outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined }))
+    patch(id, (current) => ({ ...current, ...keepUnsent(current, text, attachments, skills), outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined, retryChoice: forkChoice, selectingRetry: false }))
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
     inFlight.delete(id)
@@ -689,7 +749,9 @@ export function createChatSession(options: ChatSessionOptions) {
     }
     const failure = result.ok ? { code: result.data.accepted ? 'SEND_UNCONFIRMED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
     if (forkChoice && failure.code === 'MODEL_UNAVAILABLE') {
-      keepForkDraft(id, forkChoice, text, attachments, skills)
+      if (keepsNumber || conversation(id)?.text) requestRetryModel(id, forkChoice)
+      else keepForkDraft(id, forkChoice, text, attachments, skills)
+      void loadCatalog()
       return
     }
     settleFailure(id, text, failure)
@@ -728,7 +790,11 @@ export function createChatSession(options: ChatSessionOptions) {
       return
     }
     const known = noticeCodes.has(code)
-    patch(id, (current) => ({ ...current, outgoing: { text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []), status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } } }))
+    patch(id, (current) => ({
+      ...current,
+      retryChoice: code === 'CONVERSATION_IN_USE' ? ledgers.get(id)?.choice : current.retryChoice,
+      outgoing: { text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []), status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } },
+    }))
     if (!known && customerMessage) notify(customerMessage)
   }
 
@@ -1093,18 +1159,29 @@ export function createChatSession(options: ChatSessionOptions) {
       const choice = applySelectionChange(provider, before, change)
       // 改权限或思考强度不等于同意使用默认模型。
       patch(id, current => {
-        if (!current.forkDraft) return { ...current, choice }
+        const retry = current.outgoing && current.selectingRetry
+        if (!current.forkDraft && !retry) return { ...current, choice }
         const modelId = change.modelId ?? before.modelId
-        return { ...current, choice: { ...choice, modelId, reasoningEffort: modelId ? choice.reasoningEffort : before.reasoningEffort } }
+        const chosen = {
+          ...choice, modelId, reasoningEffort: modelId ? choice.reasoningEffort : before.reasoningEffort,
+          permissionMode: change.permissionId === undefined ? before.permissionMode : choice.permissionMode,
+        }
+        return retry ? { ...current, retryChoice: chosen } : { ...current, choice: chosen }
       })
     },
 
     send(id: string) {
       const view = conversation(id)
       if (!view || view.text.trim() === '' || isBusy(view) || inFlight.has(id)) return
+      if (view.outgoing && view.selectingRetry) return
       const forkChoice = view.forkDraft ? choiceFor(id) : undefined
-      if (forkChoice && !forkChoice.modelId) return
       const { text, attachments, skills } = view
+      if (forkChoice) {
+        if (!view.detail || !forkChoice.modelId) return
+        const provider = providerOf(view.detail.providerId)
+        const blocked = describeMissing(view.missing ?? noExtras) ?? findSendBlock(provider, toSelection(provider, forkChoice, null), attachments.map(toComposerAttachment))
+        if (blocked) return notify(blocked)
+      }
       patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined, forkDraft: false }))
       void submit(id, text, true, attachments, skills, forkChoice)
     },
@@ -1112,10 +1189,19 @@ export function createChatSession(options: ChatSessionOptions) {
     /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */
     resend(id: string) {
       const view = conversation(id)
-      if (view?.outgoing) void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
+      if (!view?.outgoing) return
+      if (view.retryChoice) return retryOriginal(id, view, view.outgoing, view.retryChoice)
+      void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
     },
 
     forkAndResend,
+
+    onOpenCopy(openConversation: (id: string) => void) {
+      openCopy = openConversation
+      return () => {
+        if (openCopy === openConversation) openCopy = undefined
+      }
+    },
 
     /** 在这条对话里发一句新的话，算新的一轮。 */
     say(id: string, text: string) {

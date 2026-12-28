@@ -17,6 +17,7 @@ import type {
   ChatCompactContextInput,
   ChatCreateConversationInput,
   ChatDraftExtra,
+  ChatDraftContinuation,
   ChatFileChangeRefInput,
   ChatGetConversationInput,
   ChatInteractionMode,
@@ -564,17 +565,36 @@ function parseDraftExtras(value: unknown): ChatDraftExtra[] {
   })
 }
 
+function parseDraftContinuation(value: unknown): ChatDraftContinuation {
+  const obj = requirePlainObject(value, ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras'], '接续选项')
+  const { retryText, retryExtras } = obj
+  if (retryText !== undefined && (typeof retryText !== 'string' || !retryText.trim() || retryText.length > 200_000)) fail('未发送文字格式错误')
+  if (retryExtras !== undefined && retryText === undefined) fail('未发送文字附带内容格式错误')
+  return {
+    modelId: obj.modelId === null ? null : requireModelId(obj.modelId),
+    reasoningEffort: obj.reasoningEffort === null ? null : requireSingleLineId(obj.reasoningEffort, '思考强度', 64),
+    permissionMode: obj.permissionMode === null ? null : requireEnumValue(obj.permissionMode, CHAT_PERMISSION_MODES, '权限档位'),
+    interactionMode: obj.interactionMode === null ? null : requireEnumValue(obj.interactionMode, CHAT_INTERACTION_MODES, '交互方式'),
+    fastMode: obj.fastMode === null ? null : requireBoolean(obj.fastMode, '快速档开关'),
+    ...(retryText !== undefined ? { retryText } : {}),
+    ...(retryExtras !== undefined ? { retryExtras: parseDraftExtras(retryExtras) } : {}),
+  }
+}
+
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
   const { text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = obj
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
+  const continuation = obj.continuation === undefined ? undefined : parseDraftContinuation(obj.continuation)
+  if (continuation && (obj.conversationId === null || (continuation.retryText && unconfirmedText !== undefined))) fail('接续选项格式错误')
   return {
     owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
+    ...(continuation && { continuation }),
     conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
     text,
     ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),

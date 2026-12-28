@@ -53,30 +53,42 @@ function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folde
   return toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
 }
 
-/** 说不准发没发出去的那一句单独记，下次打开先对一遍记录；确定没发出去的，下次直接在输入框里。 */
-function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats }: OpenConversation): Words {
+/** 说不准发没发出去的那一句单独记，下次打开先对一遍记录。占用挡下的那句另存，其他没发出的字放回输入框。 */
+function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outgoingAttachments = [], outgoingSkills = [], outgoingMissing = noExtras, outgoingRepeats, forkDraft, choice, retryChoice }: OpenConversation): Words {
   const extras = joinExtras(missing, toExtras(attachments, skills))
-  if (!outgoing) return toWords(text, extras)
+  const typed = toWords(text, extras)
+  if (!outgoing) return forkDraft && choice && text.trim() ? { ...typed, continuation: choice } : typed
   const outgoingExtras = joinExtras(outgoingMissing, toExtras(outgoingAttachments, outgoingSkills))
   const { kind } = outgoing.status
   if (kind === 'sending' || (kind === 'blocked' && outgoing.status.code === 'SEND_UNCONFIRMED')) {
     return {
-      ...toWords(text, extras),
+      ...typed,
+      ...(retryChoice && { continuation: retryChoice }),
       unconfirmedText: outgoing.text,
       ...(outgoingExtras.length > 0 ? { unconfirmedExtras: outgoingExtras } : {}),
       ...(outgoingRepeats ? { unconfirmedRepeats: outgoingRepeats } : {}),
     }
   }
+  // 已知没有交出去的原句和下一句不能拼在一起。重开后只让客户手动重试。
+  if (retryChoice) return {
+    ...typed,
+    continuation: { ...retryChoice, retryText: outgoing.text, ...(outgoingExtras.length > 0 && { retryExtras: outgoingExtras }) },
+  }
   return toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras))
 }
 
 function sameWords(left: Words | undefined, right: Words): boolean {
+  const a = left?.continuation
+  const b = right.continuation
   return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
+    && a?.modelId === b?.modelId && a?.reasoningEffort === b?.reasoningEffort && a?.permissionMode === b?.permissionMode
+    && a?.interactionMode === b?.interactionMode && a?.fastMode === b?.fastMode
+    && a?.retryText === b?.retryText && sameExtras(a?.retryExtras, b?.retryExtras)
 }
 
-function isEmpty({ text, unconfirmedText }: Words): boolean {
-  return text.trim() === '' && !unconfirmedText
+function isEmpty({ text, unconfirmedText, continuation }: Words): boolean {
+  return text.trim() === '' && !unconfirmedText && !continuation?.retryText
 }
 
 /**
@@ -111,7 +123,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     }
     const { owner, maxTextLength } = kept
     const before = handed.get(id)
-    const tooLong = words.text.length > maxTextLength || (words.unconfirmedText?.length ?? 0) > maxTextLength
+    const tooLong = words.text.length > maxTextLength || (words.unconfirmedText?.length ?? 0) > maxTextLength || (words.continuation?.retryText?.length ?? 0) > maxTextLength
     const entry: Handed = { words, tooLong, lost: tooLong || (before?.lost ?? false) }
     handed.set(id, entry)
     if (tooLong && !before?.tooLong) notify(tooLongMessage)

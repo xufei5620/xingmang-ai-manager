@@ -70,6 +70,9 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
   const latest = useRef({ options, snapshot })
   latest.current = { options, snapshot }
 
+  // 和安装后打开首句一样，接续也交给宿主按真实编号切页。即使没有启用首次安装，也要接上。
+  useEffect(() => chat?.onOpenCopy(id => latest.current.options.onOpenConversation(id)), [chat])
+
   const control = useMemo(() => firstRun && chat && createPendingControl({
     firstRun,
     chat,
