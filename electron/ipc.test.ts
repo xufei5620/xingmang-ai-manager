@@ -10742,6 +10742,19 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(paymentWindow.open).not.toHaveBeenCalled()
     })
 
+    it('keeps the window closed for a Stripe top-up whose order is unknown', async () => {
+      const accountService = accountServiceStub()
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://checkout.stripe.com/c/pay/cs_test', tradeNo: null, expiresAt: null,
+      })
+      await expect(electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), {
+        amount: 10, paymentMethod: 'stripe',
+      })).rejects.toThrow('请先到「我的订单」核对这笔充值')
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+      expect(paymentWindow.open).not.toHaveBeenCalled()
+    })
+
     it.each([
       { tradeNo: 'x'.repeat(256), expiresAt: null, reason: '支付订单号格式异常' },
       { tradeNo: null, expiresAt: 'bad-date', reason: '支付到期时间格式异常' },

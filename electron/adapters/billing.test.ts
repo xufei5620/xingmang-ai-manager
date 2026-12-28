@@ -428,7 +428,7 @@ describe('billing adapter in an account-scoped host', () => {
     const { service, client, window } = fixture()
     client.createTopupPayment.mockResolvedValueOnce({ ...checkout, tradeNo: null })
     expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' })).toMatchObject({
-      ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED', customerMessage: expect.stringContaining('订单发票') },
+      ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED', customerMessage: '付款页没有打开，请先到「订单发票」核对这笔充值。没核对就换别的方式再付，可能会重复付款。' },
     })
     expect(client.createTopupPayment).toHaveBeenCalledTimes(1)
     expect(window.openUrl).not.toHaveBeenCalled()

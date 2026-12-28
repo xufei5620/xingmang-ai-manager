@@ -95,6 +95,7 @@ const topupAmountPath = '/api/user/amount'
 const topupPaymentPath = '/api/user/pay'
 const stripeTopupPaymentPath = '/api/user/stripe/pay'
 const topupOrdersPath = '/api/user/topup/self'
+const recentTopupsPageSize = 100
 const redemptionPath = '/api/user/topup'
 // 星芒服务器上「只代取 Codex 启动时那一个请求」的小服务（issue #977）发通行票的地方。它不是 new-api 的
 // 接口：反向代理把 /api/xingmang-tunnel/ 这个前缀转给那个服务；还没部署时这里落到 new-api 自己的 JSON 404。
@@ -1876,20 +1877,51 @@ export function parsePaymentForm(payload: LegacyBusinessEnvelope): NewApiPayment
   }
 }
 
+/** 认单用的订单。普通订单列表会跳过坏行，这里不能跳，还要带上订单归谁。 */
+export interface StripeTopupCandidate extends NewApiTopupOrder {
+  userId: number | null
+}
+
+/** 最近一页订单。条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
+export function parseRecentTopups(payload: unknown): StripeTopupCandidate[] | null {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return null
+  const total = finiteNumberFromWire(payload.total)
+  if (total === null || payload.items.length !== Math.min(total, recentTopupsPageSize)) return null
+  const orders: StripeTopupCandidate[] = []
+  for (const item of payload.items) {
+    const order = parseTopupOrder(item)
+    if (!order || !isRecord(item)) return null
+    orders.push({ ...order, userId: finiteNumberFromWire(item.user_id) })
+  }
+  if (new Set(orders.map(({ id }) => id)).size !== orders.length) return null
+  if (new Set(orders.map(({ tradeNo }) => tradeNo)).size !== orders.length) return null
+  return orders
+}
+
 /**
- * Stripe 下单只回付款链接、不回单号，只能拿下单前后的订单对一对。正好多出一笔还没付、渠道和数量都
- * 对得上的才算认出来；一笔没有、不止一笔都回 null，猜错了会去查别的单，客户就可能付两次。
+ * Stripe 下单只回付款链接、不回单号，只能拿下单前后的订单对一对。服务端先存订单再回链接，所以自己
+ * 那笔一定在里面；正好多出一笔、处处对得上才算认出来。猜错了会去查别的单，客户就可能付两次。
+ * 单号以 stripe_ 开头的服务端版本，单号由链接里的付款会话编号算出，照样算一遍核对。
  */
 export function findNewStripeTopup(
-  before: readonly NewApiTopupOrder[],
-  after: readonly NewApiTopupOrder[],
-  amount: number,
+  before: readonly StripeTopupCandidate[],
+  after: readonly StripeTopupCandidate[],
+  expected: { userId: number; amount: number; url: string },
 ): string | null {
   const latestId = Math.max(0, ...before.map(({ id }) => id))
-  const added = after.filter((order) => order.id > latestId && (order.paymentProvider || order.paymentMethod) === 'stripe')
+  const added = after.filter((order) => order.id > latestId
+    && (order.paymentProvider === 'stripe' || order.paymentMethod === 'stripe'))
   if (added.length !== 1) return null
   const [order] = added
-  return order.status === 'pending' && order.amount === amount ? order.tradeNo : null
+  if (order.paymentProvider !== 'stripe' || order.paymentMethod !== 'stripe') return null
+  if (order.userId !== expected.userId || order.amount !== expected.amount || order.status !== 'pending') return null
+  // 查单用的搜索词最多 128 字，更长的单号打开了付款页也查不到结果。
+  if (order.tradeNo.length > 128 || before.some(({ tradeNo }) => tradeNo === order.tradeNo)) return null
+  if (order.tradeNo.startsWith('ref_')) return order.tradeNo
+  const session = /\/(cs_[A-Za-z0-9_]+)$/u.exec(new URL(expected.url).pathname)?.[1]
+  if (!session) return null
+  const derived = `stripe_${createHash('sha256').update(session).digest('hex').slice(0, 32)}`
+  return order.tradeNo === derived ? order.tradeNo : null
 }
 
 export function parseAccountStatus(payload: unknown): NewApiAccountStatus {
@@ -3915,15 +3947,28 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   )
 
+  const readRecentTopups = (): Promise<{ userId: number; orders: StripeTopupCandidate[] | null }> => (
+    withSession(async (current) => {
+      const raw = await performRequest(
+        ctx,
+        `${topupOrdersPath}?p=1&page_size=${recentTopupsPageSize}`,
+        { method: 'GET', headers: authHeaders(current) },
+        '充值订单查询',
+      )
+      return { userId: current.userId, orders: parseRecentTopups(unwrapEnvelope(raw, '充值订单查询', [current.accessToken])) }
+    })
+  )
+
   const createStripeTopup = async (
     input: NewApiTopupPaymentInput,
     beforeOrder?: () => void,
   ): Promise<NewApiStripeTopupCheckout> => {
     const amount = validateTopupAmount(input.amount)
-    const recent = { page: 1, pageSize: 100 }
-    // 先读一次再下单：读不到就到此为止，这时还没有订单。
-    const before = await listTopupOrders(recent)
+    // 先读一次再下单：读不到、读不全就到此为止，这时还没有订单。
+    const before = await readRecentTopups()
+    if (!before.orders) throw new Error('充值订单响应格式异常')
     const checkout = await withSession(async (current) => {
+      if (current.userId !== before.userId) throw new NewApiSessionChangedError()
       const raw = await performRequest(
         ctx,
         stripeTopupPaymentPath,
@@ -3934,8 +3979,11 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
     if (checkout.kind !== 'url') throw new Error('充值支付响应格式异常')
     // 订单已经建好，读不到也不能重下，当作没认出来。
-    const after = await listTopupOrders(recent).catch(() => null)
-    return { ...checkout, tradeNo: after && findNewStripeTopup(before.orders, after.orders, amount) }
+    const after = await readRecentTopups().catch(() => null)
+    const tradeNo = after?.orders && after.userId === before.userId
+      ? findNewStripeTopup(before.orders, after.orders, { userId: before.userId, amount, url: checkout.url })
+      : null
+    return { ...checkout, tradeNo }
   }
 
   const createTopupPayment = async (
