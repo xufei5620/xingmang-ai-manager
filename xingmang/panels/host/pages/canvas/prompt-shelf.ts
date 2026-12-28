@@ -26,12 +26,13 @@ export interface PromptShelfState {
 
 interface PromptShelfOptions {
   api(): CanvasApi | undefined
+  canUndo(): boolean
   changed(state: PromptShelfState): void
   notify(message: ToastMessage): void
 }
 
 /** 提示词和收藏。点爱心先在画面上变，没存上再变回来，说明原因。 */
-export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) {
+export function createPromptShelf({ api, canUndo, changed, notify }: PromptShelfOptions) {
   let state: PromptShelfState = { prompts: [], status: 'loading' }
   let reads = 0
   /** 一个一个存：同一条连着点几下，最后存下的就是最后看见的样子。 */
@@ -73,22 +74,49 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     })
   }
 
-  function keepOwn(prompt: CanvasPromptSummary, favorite: boolean): Promise<void> {
+  function previousOwnId(promptId: string): string | undefined {
+    let previous: string | undefined
+    for (const item of state.prompts) {
+      if (item.promptId === promptId) break
+      if (item.origin === 'mine' && item.favorite) previous = item.promptId
+    }
+    return previous
+  }
+
+  function putOwn(saved: CanvasPromptSummary, afterPromptId?: string): void {
+    const prompts = state.prompts.filter((item) => item.promptId !== saved.promptId && (item.origin !== 'mine' || item.text !== saved.text))
+    const index = prompts.findIndex((item) => item.promptId === afterPromptId) + 1
+    prompts.splice(index, 0, saved)
+    set({ ...state, prompts })
+  }
+
+  function keepOwn(prompt: CanvasPromptSummary, favorite: boolean, afterPromptId: string | undefined): Promise<void> {
     return enqueue(async () => {
       const current = api()
-      const now = find(prompt.promptId)
-      if (!current || !now) return
+      if (!current) return
+      const { title, text, category } = prompt
+      // 重新收藏会换编号。旧编号即使刚被一次慢读取带回来，也不能证明已经存回去了。
+      if (favorite && state.prompts.some((item) => item.origin === 'mine' && item.text === text && item.favorite && item.promptId !== prompt.promptId)) return
       const result = favorite
-        ? await ask(() => current.savePrompt({ title: prompt.title, text: prompt.text, category: prompt.category }))
+        ? await ask(() => current.savePrompt({ title, text, category, ...(afterPromptId ? { afterPromptId } : {}) }))
         : await ask(() => current.deletePrompt({ promptId: prompt.promptId }))
       if (current !== api()) return
       if (!result.ok) {
-        replace(prompt.promptId, { ...now, favorite: !favorite })
+        replace(prompt.promptId, { ...prompt, favorite: !favorite })
         return notify({ text: result.error.customerMessage })
       }
-      // 重新存回去的换了编号。
-      if (favorite && result.data) replace(prompt.promptId, result.data)
-      if (!favorite) notify({ text: '已从我的收藏删除', actionLabel: '撤销', onAction: () => void setFavorite(prompt.promptId, true) })
+      if (result.data) return putOwn(result.data, afterPromptId)
+      if (!canUndo()) return
+      // 重新打开提示词库会读掉空心占位。撤销用删除时的内容和位置，不能再靠旧编号找。
+      let used = false
+      notify({
+        text: '已从我的收藏删除', actionLabel: '撤销',
+        onAction() {
+          if (used || !canUndo()) return
+          used = true
+          void keepOwn(prompt, true, afterPromptId)
+        },
+      })
     })
   }
 
@@ -96,7 +124,7 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     const prompt = find(promptId)
     if (!prompt || prompt.favorite === favorite) return
     replace(promptId, { ...prompt, favorite })
-    if (prompt.origin === 'mine') return keepOwn(prompt, favorite)
+    if (prompt.origin === 'mine') return keepOwn(prompt, favorite, previousOwnId(promptId))
     return enqueue(async () => {
       const current = api()
       if (!current) return
@@ -121,8 +149,7 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
         const result = await ask(() => current.savePrompt({ title: namePrompt(text), text, category: ownCategory }))
         if (current !== api()) return
         if (!result.ok) return notify({ text: result.error.customerMessage })
-        const saved = result.data
-        set({ ...state, prompts: [saved, ...state.prompts.filter(({ promptId, origin, text: known }) => promptId !== saved.promptId && (origin !== 'mine' || known !== saved.text))] })
+        putOwn(result.data)
         notify({ text: '已存进我的收藏' })
       })
     },

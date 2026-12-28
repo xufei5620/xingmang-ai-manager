@@ -1940,6 +1940,39 @@ describe('canvas controller, sign-in', () => {
 })
 
 describe('canvas prompts', () => {
+  it('still finishes saving a new prompt requested before the canvas closed', async () => {
+    const { controller, fake, disconnect } = await open()
+    controller.prompts.save('晚霞')
+    disconnect()
+    await settleWork()
+    expect(fake.service.savePrompt).toHaveBeenCalledExactlyOnceWith({ title: '晚霞', text: '晚霞', category: '我的' })
+  })
+
+  it('accepts undo after the same canvas reconnects but not once the account has left', async () => {
+    const own = { promptId: 'own', origin: 'mine' as const, title: '星空', text: '一片星空', category: '我的', favorite: true }
+    for (const renew of [false, true]) {
+      const { fake, controller, disconnect, toasts } = await open()
+      fake.service.listPrompts.mockResolvedValueOnce(uiOk([own]))
+      controller.open('prompts')
+      await settleWork()
+      controller.prompts.setFavorite(own.promptId, false)
+      await settleWork()
+      const undo = toasts.at(-1)!
+      expect(undo.actionLabel).toBe('撤销')
+      disconnect()
+      const renewed = createFakeCanvas()
+      if (renew) {
+        renewed.service.savePrompt.mockResolvedValueOnce(uiOk({ ...own, promptId: 'new' }))
+        controller.connect(renewed.service)
+        await settleWork()
+      }
+      undo.onAction?.()
+      await settleWork()
+      expect(fake.service.savePrompt).not.toHaveBeenCalled()
+      expect(renewed.service.savePrompt).toHaveBeenCalledTimes(renew ? 1 : 0)
+    }
+  })
+
   it('puts a prompt from the library on the board as a selected text and never generates', async () => {
     const { controller, fake, nodes, texts } = await open()
     controller.open('prompts')

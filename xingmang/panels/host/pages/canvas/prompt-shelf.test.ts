@@ -19,7 +19,7 @@ function setup() {
   }
   const toasts: ToastMessage[] = []
   let state: PromptShelfState = { prompts: [] }
-  const shelf = createPromptShelf({ api: () => service as unknown as CanvasApi, changed: (next) => { state = next }, notify: (message) => toasts.push(message) })
+  const shelf = createPromptShelf({ api: () => service as unknown as CanvasApi, canUndo: () => true, changed: (next) => { state = next }, notify: (message) => toasts.push(message) })
   return { service, toasts, shelf, read: () => state, favorites: () => state.prompts.filter(({ favorite }) => favorite).map(({ promptId }) => promptId) }
 }
 
@@ -52,6 +52,59 @@ describe('prompt shelf', () => {
     toasts[0].onAction?.()
     await vi.waitFor(() => expect(favorites()).toEqual(['own-2']))
     expect(service.savePrompt).toHaveBeenCalledWith({ title: '橙香', text: '橙香，夏日', category: '我的' })
+  })
+
+  it('undoes deletion after rereading the shelf, in place, with the saved id and heart', async () => {
+    const { service, shelf, toasts, read } = setup()
+    const first = { ...mine, promptId: 'recent', text: '白色' }
+    const last = { ...mine, promptId: 'older', text: '蓝色' }
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [first, mine, last, cake] })
+    await shelf.load()
+    await shelf.setFavorite(mine.promptId, false)
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [first, last, cake] })
+    await shelf.load()
+    expect(read().prompts).toEqual([first, last, cake])
+    const saved = { ...mine, promptId: 'restored' }
+    service.savePrompt.mockResolvedValueOnce({ ok: true, data: saved })
+    toasts[0].onAction?.()
+    toasts[0].onAction?.()
+    await vi.waitFor(() => expect(read().prompts).toEqual([first, saved, last, cake]))
+    expect(service.savePrompt).toHaveBeenCalledExactlyOnceWith({ title: mine.title, text: mine.text, category: mine.category, afterPromptId: first.promptId })
+  })
+
+  it('does not mistake a pending read of the deleted id for a later save when undoing', async () => {
+    const { service, shelf, toasts, favorites } = setup()
+    await shelf.load()
+    await Promise.all([shelf.load(), shelf.setFavorite(mine.promptId, false)])
+    expect(service.deletePrompt).toHaveBeenCalledWith({ promptId: mine.promptId })
+    toasts[0].onAction?.()
+    await vi.waitFor(() => expect(favorites()).toEqual(['own-2']))
+    expect(service.savePrompt).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let an old undo move or duplicate the same words saved again', async () => {
+    const { service, shelf, toasts, read } = setup()
+    await shelf.load()
+    await shelf.setFavorite(mine.promptId, false)
+    const removed = toasts[0]
+    await shelf.save(mine.text)
+    const before = read().prompts
+    removed.onAction?.()
+    await shelf.setFavorite(cake.promptId, true)
+    expect(service.savePrompt).toHaveBeenCalledTimes(1)
+    expect(read().prompts.filter(({ origin }) => origin === 'mine')).toEqual([before[0]])
+  })
+
+  it('reports a refused undo after a refresh without adding a phantom favorite', async () => {
+    const { service, shelf, toasts, read } = setup()
+    await shelf.load()
+    await shelf.setFavorite(mine.promptId, false)
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [cake] })
+    await shelf.load()
+    service.savePrompt.mockResolvedValueOnce(refused)
+    toasts[0].onAction?.()
+    await vi.waitFor(() => expect(toasts.at(-1)?.text).toBe('没有存上'))
+    expect(read().prompts).toEqual([cake])
   })
 
   it('keeps words from the board under their first line, once, and refuses too many', async () => {

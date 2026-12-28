@@ -1181,7 +1181,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     saveCurrent: board.saveTemplate,
   }
 
-  const promptShelf = createPromptShelf({ api: () => api, changed: (shelf) => set({ prompts: shelf }), notify })
+  // 离开前已经点过的保存照常收尾。留在窗口上的「撤销」只认仍连着的这份画布。
+  let connected = false
+  const promptShelf = createPromptShelf({ api: () => api, canUndo: () => connected, changed: (shelf) => set({ prompts: shelf }), notify })
   const prompts = {
     reload: () => void promptShelf.load(),
     setFavorite: (id: string, favorite: boolean) => void promptShelf.setFavorite(id, favorite),
@@ -1267,6 +1269,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     connect(next: CanvasApi) {
       const again = state.overview !== undefined
       api = next
+      connected = true
       // 接口换过以后，上一份里还在做的本机处理等不到结果了。
       const interrupted = '刚才没有做完，请再试一次。'
       if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })
@@ -1274,6 +1277,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const unsubscribe = next.subscribe(handle)
       void start(again)
       return () => {
+        if (api === next) connected = false
         flush()
         unsubscribe()
       }

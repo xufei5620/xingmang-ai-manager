@@ -179,7 +179,18 @@ function installFakeBridge() {
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
     getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
-    listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
+    listPrompts: async () => ok([...(disk.prompts ?? []), { promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
+    deletePrompt: writing(async ({ promptId }) => {
+      change({ prompts: disk.prompts.filter((item) => item.promptId !== promptId) })
+      return ok(null)
+    }),
+    savePrompt: record('savePrompt', writing(async ({ title, text, category, afterPromptId }) => {
+      const prompt = { title, text, category, promptId: crypto.randomUUID(), origin: 'mine', favorite: true }
+      const prompts = [...disk.prompts]
+      prompts.splice(prompts.findIndex((item) => item.promptId === afterPromptId) + 1, 0, prompt)
+      change({ prompts })
+      return ok(prompt)
+    })),
     listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
     getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
@@ -797,6 +808,54 @@ export default function register({ check, open, visit }) {
     }
     assert.equal((await called(page, 'generateImages')).length, 3)
     assert.equal(await paidFor(page), 0)
+  })
+
+  const library = (page) => page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+  const undoPrompt = (page) => page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+  const promptTitles = ['雪山', '野花', '晴空']
+  async function removeMiddlePrompt(page) {
+    const prompts = promptTitles.map((title) => ({ promptId: crypto.randomUUID(), title, text: title + '水彩', category: '我的', origin: 'mine', favorite: true }))
+    await openHost(page, { prompts, paid: { turns: [], asks: 0 } })
+    await openCanvas(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).getByRole('button', { name: '取消收藏' }).click()
+    await undoPrompt(page).waitFor()
+  }
+
+  check('undo restores an own prompt in place after reloading the library and keeps it on reopening', async (page) => {
+    await removeMiddlePrompt(page)
+    await allBoards(page).click()
+    await library(page).click()
+    const titles = page.locator('.canvas-prompts .canvas-card b')
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).waitFor({ state: 'detached' })
+    assert.deepEqual(await titles.allTextContents(), ['雪山', '晴空', '暖橙水果'])
+    await undoPrompt(page).click()
+    const restored = page.locator('.canvas-prompts .canvas-card', { hasText: '野花水彩' }).getByRole('button', { name: '取消收藏' })
+    await restored.waitFor({ timeout: 5_000 })
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+    assert.equal((await called(page, 'savePrompt')).length, 1)
+    await reopen(page)
+    await library(page).click()
+    await restored.waitFor()
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+  })
+
+  check('undo for an own prompt cannot save it after an account switch or a window restart', async (page) => {
+    await removeMiddlePrompt(page)
+    await page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.locator('.composer').waitFor()
+    if (await undoPrompt(page).isVisible()) await undoPrompt(page).click()
+    assert.deepEqual(await called(page, 'savePrompt'), [])
+
+    await removeMiddlePrompt(page)
+    await reopen(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    assert.equal(await undoPrompt(page).count(), 0)
+    assert.deepEqual(await page.locator('.canvas-prompts b').allTextContents(), ['雪山', '晴空', '暖橙水果'])
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {
