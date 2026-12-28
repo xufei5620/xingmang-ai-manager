@@ -5,6 +5,20 @@ import { articlesForOpenFeatures, createActionWaiter, presentRun, summarizeCheck
 const started = (actionId: string) => Promise.resolve({ ok: true as const, data: { actionId } })
 
 describe('help host model', () => {
+  it('offers billing preferences only where supported, and a real update destination', () => {
+    const forKind = (kind?: 'legacy' | 'xingmang') => articlesForOpenFeatures(helpArticles, new Set(['updates', 'subscription']), kind)
+    const subscription = (kind?: 'legacy' | 'xingmang') => forKind(kind).find(({ id }) => id === 'subscription')?.steps.map(({ text }) => text).join(' ')
+    expect(subscription('legacy')).toContain('分组')
+    expect(subscription('legacy')).not.toMatch(/优先使用|扣费顺序|按月付费/)
+    expect(subscription('xingmang')).toMatch(/“扣费顺序”.*优先使用订阅/)
+    expect(subscription('xingmang')).not.toContain('分组')
+    expect(subscription()).not.toMatch(/优先使用|分组/)
+    const steps = helpArticles.find(({ id }) => id === 'update')!.steps
+    expect(steps.flatMap(({ action }) => action ? [action.target] : [])).toEqual(['updates'])
+    expect(steps.map(({ text }) => text).join(' ')).toMatch(/重启更新.*等待完成/)
+    expect(forKind().find(({ id }) => id === 'update')?.steps[0]?.action?.target).toBe('updates')
+  })
+
   it('keeps recovery instructions specific to the current account, even while loading', () => {
     const password = (kind?: 'legacy' | 'xingmang') => articlesForOpenFeatures(helpArticles, new Set(), kind)
       .find(({ id }) => id === 'password')?.steps.map(({ text }) => text).join(' ')

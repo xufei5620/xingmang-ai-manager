@@ -11,7 +11,6 @@ export type HelpTarget =
   | 'network-settings'
   | 'diagnosis'
   | 'updates'
-  | 'running-tasks'
   | 'orders'
   | 'usage'
   | 'recharge'

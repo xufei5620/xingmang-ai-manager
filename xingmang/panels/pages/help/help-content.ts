@@ -15,6 +15,12 @@ const proxyIssues = ['proxy', 'system-proxy-software', 'claude-settings-proxy', 
 
 /** 没读到账号类型时只给通用步骤，不能先闪出另一个登录入口。 */
 export function helpStepsForAccount(article: HelpArticle, kind?: AccountKind): readonly HelpStep[] {
+  if (article.id === 'subscription' && kind) {
+    const text = kind === 'legacy'
+      ? '使用订阅对应分组的 API Key 时，费用从该套餐额度中扣除。其他分组按余额计费。'
+      : '如果“订阅套餐”里显示“扣费顺序”，可选择“优先使用订阅”或“优先使用余额”。选“仅使用订阅”或“仅使用余额”时，额度用完不会自动换另一种。'
+    return [...article.steps, { text }]
+  }
   if (article.id === 'password' && kind) {
     return kind === 'legacy' ? [
       { text: '在登录页点“在官网重置密码”，按网页提示用注册邮箱找回密码。' },
@@ -181,8 +187,8 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: '更新失败或无法重启更新',
     keywords: '升级 版本 下载 卡在',
     steps: [
-      { text: '确认网络正常后，重新下载更新。', action: { label: '版本更新', target: 'updates' } },
-      { text: '仍有任务进行时不会自动重启，请等待任务完成或先暂停任务。', action: { label: '正在运行', target: 'running-tasks' } },
+      { text: '打开“版本更新”，确认网络正常后点“检查更新”。按页面提示下载，失败时查看原因，再按提示重试。', action: { label: '版本更新', target: 'updates' } },
+      { text: '先保存工作，再点“重启更新”。如果还有任务，选“等待完成”。如果工具正在安装，选“继续安装”。完成后再回到这里重启更新。' },
     ],
   },
   {
@@ -211,8 +217,8 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: 'API 与订阅的区别',
     keywords: '套餐 按量 余额 扣费顺序',
     steps: [
-      { text: 'API 按实际用量从余额扣费；订阅按月付费，包含固定额度。', action: { label: '余额充值', target: 'recharge' } },
-      { text: '购买订阅后，可设置优先使用哪一种。', action: { label: '订阅套餐', target: 'subscription' } },
+      { text: '按量使用 API 时，从余额中扣除实际费用。充值会增加余额。', action: { label: '余额充值', target: 'recharge' } },
+      { text: '购买订阅后，可以在套餐范围内使用订阅额度。期限、额度和支付方式以所选套餐为准。', action: { label: '订阅套餐', target: 'subscription' } },
     ],
   },
   {
