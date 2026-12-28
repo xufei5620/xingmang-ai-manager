@@ -19,18 +19,17 @@ interface InstructionsDialogProps {
   value: string
   /** 上次没存就关掉的那份。 */
   draft?: string
+  retryText?: string
   /** 点“取消”是不要了，给 undefined；按 Esc 或右上角关掉的留着。 */
   onDraftChange(draft: string | undefined): void
   onSave(text: string): Promise<SettingsActionResult>
   onClose(): void
 }
 
-export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, onSave, onClose }: InstructionsDialogProps) {
+export function InstructionsDialog({ value, draft: savedDraft, retryText, onDraftChange, onSave, onClose }: InstructionsDialogProps) {
   const draft = savedDraft ?? value
   const [failure, setFailure] = useState<string>()
-  // 部分写入时，本机保存的值会先随事件回来。这一稿仍需客户主动再写一次。
-  const [partlyApplied, setPartlyApplied] = useState<string>()
-  const retryWrite = partlyApplied === draft.trim()
+  const retryWrite = retryText === draft.trim()
   const { pending, run } = useSettingsAction()
   const length = [...draft].length
 
@@ -43,10 +42,7 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
     const result = await run(() => onSave(draft.trim()))
     if (!result) return
     if (result.ok) discard()
-    else {
-      if (result.partlyApplied) setPartlyApplied(draft.trim())
-      setFailure(result.message)
-    }
+    else setFailure(result.message)
   }
 
   return (

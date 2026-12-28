@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { ConversationPage } from '../../../pages/settings/ConversationPage'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle } from '../use-loaded'
@@ -11,6 +12,12 @@ function doNothing() {}
 function ConversationSettings({ domains, showToast }: HostSettingsProps<'settings'>) {
   const { data, retry, change, adopt } = useSettings(domains.settings, showToast)
   const [draft, setDraft] = useSettingsDraft('instructions')
+  const [retryText, setRetryText] = useSettingsDraft('instructions-retry')
+  const saved = data.status === 'ready' ? data.value.instructions.trim() : undefined
+  // 主程序会单独推送已保存的内容。只撤掉同一稿的离开提醒，不影响后来输入的新字。
+  useEffect(() => {
+    if (draft !== undefined && draft.trim() === saved) setDraft(draft)
+  }, [draft, saved, setDraft])
   if (data.status !== 'ready') return <SettingsState section="conversation" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
   const { settings, workFolderName, instructions, unavailable } = data.value
 
@@ -33,14 +40,17 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
       onWorkChange={change}
       onPickFolder={() => void pickFolder()}
       instructionsDraft={draft}
+      instructionsRetryText={retryText}
       onInstructionsDraftChange={(text) => setDraft(text, text !== undefined && text.trim() !== instructions.trim() ? '自定义指令' : undefined)}
       onSaveInstructions={async (text) => {
         const result = await settle(() => domains.settings.saveInstructions({ text }))
         if (result.ok) {
+          setRetryText(undefined)
           adopt(result.data)
           return { ok: true }
         }
-        return { ok: false, message: result.error.customerMessage, partlyApplied: result.error.code === 'PARTLY_APPLIED' }
+        if (result.error.code === 'PARTLY_APPLIED') setRetryText(text)
+        return { ok: false, message: result.error.customerMessage }
       }}
     />
   )

@@ -74,6 +74,23 @@ describe('login actions', () => {
     await expect(actions.onSubmit({ ...typed, step: 'fp' })).resolves.toMatchObject({ error: { action: { kind: 'open-website' } } })
   })
 
+  it.each(['lnk', 'npw'] as const)('shows reset failures on the visible new password field at %s', async (step) => {
+    const payload = { ...typed, step, resetToken: 'example-reset' }
+    const { actions, onSignedIn } = open({ resetPassword: async () => uiErr('NETWORK_ERROR', '无法连接账号服务') })
+    await expect(actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '无法连接账号服务', highlightBox: false, action: { kind: 'network-settings' } },
+    })
+    expect(onSignedIn).not.toHaveBeenCalled()
+    const rejected = open({ resetPassword: async () => uiErr('INVALID_INPUT', '请重新获取重置链接') })
+    await expect(rejected.actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '请重新获取重置链接' }, focusField: 'npw',
+    })
+    const expired = open({ resetPassword: async () => uiErr('EMAIL_CODE_INVALID', '重置链接已过期') })
+    await expect(expired.actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '重置链接已过期', highlightBox: false, action: { kind: 'forgot-password' } },
+    })
+  })
+
   it('does not say the registration failed when only the sign-in after it did', async () => {
     const { actions, onSignedIn } = open({ register: async () => uiOk({ status: 'registered-login-failed', identifier: 'member@example.com', failureCode: 'NETWORK_ERROR', customerMessage: '' }) })
     await expect(actions.onSubmit({ ...typed, step: 'new', mode: 'reg' })).resolves.toMatchObject({ nextStep: 'in', hint: { kind: 'registered-unlogged' } })

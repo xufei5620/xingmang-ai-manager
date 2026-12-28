@@ -388,7 +388,9 @@ export function LoginPage(props: LoginPageProps) {
   function handleErrorAction(action: LoginErrorAction) {
     if (busy) return
     if (action.kind === 'forgot-password') {
-      openForgotPasswordStep()
+      // 链接失效后退回发邮件这一步，不覆盖从登录页进来时留的账号。
+      if (step === 'lnk' || step === 'npw') goToStep('fp', 'u')
+      else openForgotPasswordStep()
       return
     }
     if (action.kind === 'switch-to-code') {

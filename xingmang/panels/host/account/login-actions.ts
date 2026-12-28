@@ -99,7 +99,13 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
       }
       if (step === 'lnk' || step === 'npw') {
         const result = await account.resetPassword({ email: identifier, resetInput: payload.resetToken, newLoginPassword: password, rememberLogin: rememberPassword })
-        if (!result.ok) return describeFailure(result.error, 'lnk')
+        // 链接被识别后，两个入口都只显示新密码框。
+        if (!result.ok) {
+          if (result.error.code === 'EMAIL_CODE_INVALID') {
+            return { error: { message: result.error.customerMessage, field: 'npw', highlightBox: false, action: { kind: 'forgot-password', label: '重新获取' } } }
+          }
+          return describeFailure(result.error, 'npw')
+        }
         const { data } = result
         if (data.status === 'signed-in') return finish(data.session, '密码已重置')
         if (data.status === 'needs-two-factor') return { nextStep: 'code', codePurpose: '2fa', error: null, toast: '密码已重置', focusField: 'c6' }

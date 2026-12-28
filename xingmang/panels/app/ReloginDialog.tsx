@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useState, type FormEvent, type ReactNode } from 'react'
 import { Avatar } from '../ui/Avatar'
 import { Button } from '../ui/controls'
 import { Dialog } from '../ui/Dialog'
@@ -9,6 +9,8 @@ interface ReloginDialogProps {
   avatarUrl?: string
   accountLabel: string
   error?: string
+  highlightBox?: boolean
+  children?: ReactNode
   /** 跟在那句错误后面的按钮。 */
   errorAction?: { readonly label: string; onSelect(): void }
   busy?: boolean
@@ -18,7 +20,7 @@ interface ReloginDialogProps {
 }
 
 /** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
-export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
+export function ReloginDialog({ name, avatarUrl, accountLabel, error, highlightBox, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount, children }: ReloginDialogProps) {
   const [password, setPassword] = useState('')
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -40,7 +42,7 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorActio
           label="密码"
           autoComplete="current-password"
           value={password}
-          feedback={error ? { kind: 'error', content: errorAction ? <>{error}<button type="button" className="xm-link" onClick={errorAction.onSelect}>{errorAction.label}</button></> : error } : undefined}
+          feedback={error ? { kind: 'error', highlightBox, content: errorAction ? <>{error}<button type="button" className="xm-link" onClick={errorAction.onSelect}>{errorAction.label}</button></> : error } : undefined}
           action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
           onValueChange={setPassword}
         />
@@ -50,6 +52,7 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, error, errorActio
           <Button variant="primary" type="submit">登录</Button>
         </div>
       </form>
+      {children}
     </Dialog>
   )
 }

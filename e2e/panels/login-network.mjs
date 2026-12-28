@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
 /** 正式登录入口只接假服务。切换线路只记下改了哪一项，不碰本机的设置。 */
-function installLoginNetworkBridge({ expired, diagnosis }) {
+function installLoginNetworkBridge({ expired, diagnosis, withToast }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用', retryable: false } })
@@ -14,10 +14,12 @@ function installLoginNetworkBridge({ expired, diagnosis }) {
       for (const notify of accountListeners) notify({ type: 'session-expired', notice: { identifierHint: 'demo' } })
     },
   }
-  const login = async () => {
+  const failAfterNetworkError = async (code, customerMessage) => {
     state.attempts += 1
+    if (state.attempts > 1) return { ok: false, error: { code, customerMessage, retryable: false } }
     return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: diagnosis, retryable: true } }
   }
+  const login = () => failAfterNetworkError('INVALID_CREDENTIALS', '密码错误')
   let snapshot = { settings: { route: 'route-1' }, pendingRestart: [], unavailable: [], instructions: '不该出现在登录页的内容' }
   const settings = {
     getSettings: async () => ok(snapshot),
@@ -42,60 +44,130 @@ function installLoginNetworkBridge({ expired, diagnosis }) {
       getProfile: unsupported,
       login,
       reauthenticate: login,
+      sendPasswordResetCode: async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' }),
+      resetPassword: () => failAfterNetworkError('EMAIL_CODE_INVALID', '重置链接已过期'),
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
     },
     window: { getState: async () => ok({ platform: 'windows', theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
     chat: { listProviders: unsupported, listConversations: unsupported, listDrafts: unsupported, subscribe: quiet },
     billing: { getBalance: unsupported, subscribe: quiet },
-    domains: { list: async () => ok({ ready: ['settings'], failed: [] }), forSession: () => ({ settings }) },
+    // 外壳在读取功能列表失败时显示提示条，重登时它还在。
+    domains: { list: withToast ? unsupported : async () => ok({ ready: ['settings'], failed: [] }), forSession: () => ({ settings }) },
   }
 }
 
 export default function register({ check, open, visit }) {
-  for (const expired of [false, true]) {
-    check(`login network settings keep the diagnosis and typed password during ${expired ? 'reauthentication' : 'sign-in'}`, async (shared) => {
+  function checkLogin(name, setup, run) {
+    check(name, async (shared) => {
       await open('首页')
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       page.setDefaultTimeout(actionTimeoutMs)
       const origin = new URL(shared.url()).origin
-      const diagnosis = expired ? '系统中设置的代理无法连接，请检查代理或加速设置后重试。' : '当前网络无法解析账号服务的地址，常见于校园网、公司网。更换网络（例如手机热点）通常即可解决。'
+      const diagnosis = setup.expired ? '系统中设置的代理无法连接，请检查代理或加速设置后重试。' : '当前网络无法解析账号服务的地址，常见于校园网、公司网。更换网络（例如手机热点）通常即可解决。'
       const errors = []
       page.on('pageerror', (error) => errors.push(error))
       try {
         await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-        await page.addInitScript(installLoginNetworkBridge, { expired, diagnosis })
-        await visit(page, '/xingmang/panels/host/index.html', expired ? '.composer' : '.login-form')
-        if (expired) await page.evaluate(() => window.loginNetwork.expire())
-        const form = expired ? page.getByRole('dialog', { name: '重新登录' }) : page.locator('.login-form')
-        if (!expired) await form.locator('[data-login-field="u"]').fill('member@example.com')
-        const password = form.locator('input[type="password"]')
-        await password.fill('example-password')
-        await password.press('Enter')
-        await form.getByRole('alert').filter({ hasText: diagnosis }).waitFor()
-        await form.getByRole('button', { name: '网络设置' }).click()
-        const network = page.getByRole('dialog', { name: '网络设置' })
-        assert.equal(await network.getByRole('radio', { name: '线路 1' }).isChecked(), true)
-        assert.equal(await page.locator(expired ? '.xm-relogin' : '.login-form').evaluate((element) => Boolean(element.closest('[inert]'))), true)
-        assert.equal(await page.getByRole('dialog', { name: '设置', exact: true }).count(), 0)
-        assert.equal(await page.getByText('不该出现在登录页的内容').count(), 0)
-        await network.getByRole('radio', { name: '线路 2' }).click()
-        await network.getByRole('alert').filter({ hasText: '线路未能保存' }).waitFor()
-        assert.equal(await network.getByRole('radio', { name: '线路 1' }).isChecked(), true)
-        await network.getByRole('radio', { name: '自动' }).click()
-        await network.getByText('重启星芒后生效').waitFor()
-        assert.equal(await network.getByRole('alert').count(), 0)
-        if (expired) await network.getByRole('button', { name: '返回登录' }).click()
-        else await page.keyboard.press('Escape')
-        await network.waitFor({ state: 'detached' })
-        assert.equal(await password.inputValue(), 'example-password')
-        if (expired) assert.equal(await page.locator('main.xm-main').evaluate((main) => main.inert), true)
-        else assert.equal(await form.locator('[data-login-field="u"]').inputValue(), 'member@example.com')
-        assert.deepEqual(await page.evaluate(() => window.loginNetwork.updates), [{ route: 'route-2' }, { route: 'auto' }])
-        assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+        await page.addInitScript(installLoginNetworkBridge, { ...setup, diagnosis })
+        await visit(page, '/xingmang/panels/host/index.html', setup.expired ? '.composer' : '.login-form')
+        if (setup.withToast) await page.locator('.xm-toast').waitFor()
+        if (setup.expired) await page.evaluate(() => window.loginNetwork.expire())
+        await run(page, diagnosis)
         assert.deepEqual(errors, [])
       } finally {
         await page.close()
       }
     })
   }
+
+  for (const expired of [false, true]) {
+    checkLogin(`login network settings keep the diagnosis and typed password during ${expired ? 'reauthentication' : 'sign-in'}`, { expired }, async (page, diagnosis) => {
+      const form = expired ? page.getByRole('dialog', { name: '重新登录' }) : page.locator('.login-form')
+      if (!expired) await form.locator('[data-login-field="u"]').fill('member@example.com')
+      const password = form.locator('input[type="password"]')
+      await password.fill('example-password')
+      await password.press('Enter')
+      await form.getByRole('alert').filter({ hasText: diagnosis }).waitFor()
+      await form.getByRole('button', { name: '网络设置' }).click()
+      const network = page.getByRole('dialog', { name: '网络设置' })
+      assert.equal(await network.getByRole('radio', { name: '线路 1' }).isChecked(), true)
+      assert.equal(await page.locator(expired ? '.xm-relogin' : '.login-form').evaluate((element) => Boolean(element.closest('[inert]'))), true)
+      assert.equal(await page.getByRole('dialog', { name: '设置', exact: true }).count(), 0)
+      assert.equal(await page.getByText('不该出现在登录页的内容').count(), 0)
+      await network.getByRole('radio', { name: '线路 2' }).click()
+      await network.getByRole('alert').filter({ hasText: '线路未能保存' }).waitFor()
+      assert.equal(await network.getByRole('radio', { name: '线路 1' }).isChecked(), true)
+      await network.getByRole('radio', { name: '自动' }).click()
+      await network.getByText('重启星芒后生效').waitFor()
+      assert.equal(await network.getByRole('alert').count(), 0)
+      if (expired) await network.getByRole('button', { name: '返回登录' }).click()
+      else await page.keyboard.press('Escape')
+      await network.waitFor({ state: 'detached' })
+      assert.equal(await password.inputValue(), 'example-password')
+      if (expired) assert.equal(await page.locator('main.xm-main').evaluate((main) => main.inert), true)
+      else assert.equal(await form.locator('[data-login-field="u"]').inputValue(), 'member@example.com')
+      assert.deepEqual(await page.evaluate(() => window.loginNetwork.updates), [{ route: 'route-2' }, { route: 'auto' }])
+      assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+      assert.equal(await password.getAttribute('aria-invalid'), 'false')
+      if (expired) {
+        await password.press('Enter')
+        await form.getByRole('alert').filter({ hasText: '密码错误' }).waitFor()
+        assert.equal(await password.getAttribute('aria-invalid'), 'true')
+      }
+    })
+  }
+
+  checkLogin('network settings stay above reauthentication when a toast is present', { expired: true, withToast: true }, async (page) => {
+    const form = page.getByRole('dialog', { name: '重新登录' })
+    const password = form.locator('input[type="password"]')
+    await password.fill('example-password')
+    await password.press('Enter')
+    await form.getByRole('button', { name: '网络设置' }).click()
+    const network = page.getByRole('dialog', { name: '网络设置' })
+    const back = network.getByRole('button', { name: '返回登录' })
+    await back.waitFor()
+    assert.equal(await page.locator('.xm-toast').count(), 1)
+    // inert 会让鼠标穿过挡在上面的遮罩。只在读取层叠顺序时恢复命中，点击仍在原来的状态下做。
+    assert.equal(await back.evaluate((button) => {
+      const box = button.getBoundingClientRect()
+      const background = document.querySelector('.xm-relogin').closest('[inert]')
+      background.inert = false
+      try {
+        return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+      } finally {
+        background.inert = true
+      }
+    }), true)
+    await network.getByRole('radio', { name: '自动' }).click()
+    await network.getByText('重启星芒后生效').waitFor()
+    await back.click()
+    await network.waitFor({ state: 'detached' })
+    assert.equal(await password.inputValue(), 'example-password')
+    await password.fill('another-password')
+    assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+  })
+
+  checkLogin('a recognized reset link keeps network errors and settings next to the new password', { expired: false }, async (page, diagnosis) => {
+    await page.getByRole('button', { name: '忘记密码？' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await page.locator('[data-login-field="u"]').fill('member@example.com')
+    await page.getByRole('button', { name: '发送邮件' }).click()
+    await page.locator('[data-login-field="lnk"]').fill('https://example.com/user/reset?token=example-reset')
+    const password = page.locator('[data-login-field="npw"]')
+    await password.fill('example-password')
+    await page.getByRole('button', { name: '保存并登录' }).click()
+    await page.getByRole('alert').filter({ hasText: diagnosis }).waitFor()
+    assert.equal(await password.getAttribute('aria-invalid'), 'false')
+    await page.getByRole('button', { name: '网络设置' }).click()
+    await page.getByRole('button', { name: '返回登录' }).click()
+    assert.equal(await password.inputValue(), 'example-password')
+    assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+    await page.getByRole('button', { name: '保存并登录' }).click()
+    await page.getByRole('alert').filter({ hasText: '重置链接已过期' }).waitFor()
+    assert.equal(await password.getAttribute('aria-invalid'), 'false')
+    await page.getByRole('button', { name: '重新获取' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    assert.equal(await page.locator('[data-login-field="u"]').inputValue(), 'member@example.com')
+    assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 2)
+  })
 }
