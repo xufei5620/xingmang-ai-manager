@@ -82,8 +82,9 @@ export interface ReceivedMail {
 export interface MailboxCollection {
   /** 时间范围内、以前已经整理过的，没有重新下载。 */
   readonly knownIds: readonly string[]
-  /** 时间范围内还没收的。 */
+  /** 本次还没收到的总数，含待核对收信日期的。 */
   readonly skipped: number
+  readonly undated?: number
 }
 
 export interface CollectMailboxOptions extends MailConnection {
@@ -97,15 +98,22 @@ export interface CollectMailboxOptions extends MailConnection {
   readonly timeUp?: AbortSignal
 }
 
-async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean }> {
+async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean } | null> {
+  let missing = false
   for (const part of parts) {
-    const { bytes, truncated } = await session.fetchText(uid, part)
+    const body = await session.fetchText(uid, part)
+    if (!body) {
+      missing = true
+      continue
+    }
+    const { bytes, truncated } = body
     const decoded = decodeMailPart(bytes, part)
     const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
     // 有的信纯文字那份是空的，字都在网页那份里。
     if (cleaned.text) return { ...cleaned, truncated }
   }
-  return { text: '', linkCount: 0, truncated: false }
+  // 备用那份也空时，不能用它证明没拿到的正文是空的。只有附件的信照旧收下。
+  return missing ? null : { text: '', linkCount: 0, truncated: false }
 }
 
 export async function collectMailbox(options: CollectMailboxOptions): Promise<MailboxCollection> {
@@ -115,6 +123,11 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
     // SINCE 只看日期，还是服务器那边的日期，先多要一天，再按收到的时间细分。
     const uids = await session.searchSince(new Date(since.getTime() - DAY_MS))
     const dates = uids.length > 0 ? await session.fetchDates(uids) : new Map<number, Date>()
+    // 搜索多要了一天，缺日期的可能在范围外。只记数量，下次拿到日期再决定要不要收。
+    let undated = 0
+    for (const uid of uids) {
+      if (!dates.has(uid) && !isKnown(createMailId(mailbox.mailboxId, session.uidValidity, uid))) undated += 1
+    }
     const recent = [...dates].filter(([, date]) => date.getTime() > since.getTime()).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
     const knownIds: string[] = []
     const fresh: number[] = []
@@ -133,16 +146,17 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
           if (!receivedAt) continue
           const { sender, subject } = parseMailHeader(header.header)
           const title = maskLinks(subject)
-          const { text, linkCount, truncated } = await readText(session, header)
+          const body = await readText(session, header)
+          if (!body) continue
+          const { text, linkCount, truncated } = body
           onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
           downloaded += 1
         }
       }
     } catch (error) {
       if (downloaded === 0 || !timeUp?.aborted || signal.aborted) throw error
-      return { knownIds, skipped: fresh.length - downloaded }
     }
-    return { knownIds, skipped: fresh.length - wanted.length }
+    return { knownIds, skipped: fresh.length - downloaded + undated, ...(undated ? { undated } : {}) }
   } finally {
     session.close()
   }

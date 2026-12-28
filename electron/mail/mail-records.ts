@@ -129,6 +129,8 @@ export interface StoredReport {
   readonly filtered: readonly StoredFilteredMail[]
   /** 每个邮箱还有几封没读，键是邮箱编号。 */
   readonly skipped: Readonly<Record<string, number>>
+  /** 没读的里面，收信日期还不能确定的数量。旧汇报没有这一项。 */
+  readonly undated?: Readonly<Record<string, number>>
   readonly failedMailboxIds: readonly string[]
   readonly lateGeneratedAt: string | null
   readonly aiFamily: MailAiFamily | null
@@ -353,9 +355,16 @@ function readMail(value: unknown): StoredMail {
 
 export const MAX_DRAFTS = 20
 
+function readMailboxCounts(value: unknown): Record<string, number> {
+  return Object.fromEntries(Object.entries(record(value)).slice(0, 100).map(([mailboxId, amount]) => [identifier(mailboxId), count(amount)]))
+}
+
 export function parseMailReport(value: unknown): StoredReport | null {
   return parse(() => {
     const report = record(value)
+    const skipped = readMailboxCounts(report.skipped)
+    const undated = report.undated === undefined ? undefined : readMailboxCounts(report.undated)
+    if (undated && Object.entries(undated).some(([id, amount]) => !Object.hasOwn(skipped, id) || amount > skipped[id])) fail()
     return {
       reportId: identifier(report.reportId),
       date: day(report.date),
@@ -371,7 +380,8 @@ export function parseMailReport(value: unknown): StoredReport | null {
           ...(mail.wasSent === true ? { wasSent: true as const } : {}),
         }
       }),
-      skipped: Object.fromEntries(Object.entries(record(report.skipped)).slice(0, 100).map(([mailboxId, skipped]) => [identifier(mailboxId), count(skipped)])),
+      skipped,
+      ...(undated && { undated }),
       failedMailboxIds: list(report.failedMailboxIds, 100, identifier),
       lateGeneratedAt: optional(report.lateGeneratedAt, moment),
       aiFamily: optional(report.aiFamily, (family) => oneOf(family, mailAiFamilies)),

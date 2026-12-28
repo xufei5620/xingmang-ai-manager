@@ -615,13 +615,13 @@ export function createMailService(options: MailServiceOptions): MailService {
     const usualStart = resolveWindowStart(started, { receivedUntil: mailbox.receivedUntil })
     const cancelLimit = options.setTimer(() => { limit.abort() }, CONNECT_TIMEOUT_MS)
     try {
-      const { knownIds, skipped } = await collectMailbox({
+      const collection = await collectMailbox({
         mailbox, since: resolveWindowStart(started, mailbox), isKnown, isPast: (mailId, receivedAt) => receivedAt.getTime() <= usualStart.getTime() && hasMail(mailId), budget,
         signal: combineSignals(session, [mailboxId], [run.controller.signal]), timeUp: limit.signal,
         onMail: (mail) => { received.push(screenMail(mailbox, mail, rules, (address) => important.has(address))) },
         ...(options.openSocket ? { openSocket: options.openSocket } : {}),
       })
-      return { mailboxId, failure: null, received, knownIds, skipped }
+      return { mailboxId, failure: null, received, ...collection }
     } catch (error) {
       if (!(error instanceof MailConnectionError)) onError(error)
       return { mailboxId, failure: error instanceof MailConnectionError ? error.failure : 'unreachable', received: [], knownIds: [], skipped: 0 }
@@ -694,8 +694,8 @@ export function createMailService(options: MailServiceOptions): MailService {
         const { missedSince: _missedSince, failingSince: _failingSince, ...rest } = mailbox
         return {
           ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
-          // 还有没收的，下次从同一个地方接着看，不然过了一天就再也翻不到。
-          ...(outcome.skipped > 0 ? { missedSince: resolveMissedSince(started, mailbox) } : {}),
+          // 延迟到达或暂时缺日期的邮件，收信时间可能早于上次成功收取。保留本次实际查过的起点。
+          ...(outcome.skipped > 0 ? { missedSince: resolveWindowStart(started, mailbox).toISOString() } : {}),
           senders: countSenders(mailbox.senders, isCounted ? [] : outcome.received.flatMap((mail) => 'state' in mail ? [{ address: mail.senderAddress, name: mail.senderName, receivedAt: new Date(mail.receivedAt) }] : []), started),
         }
       }),

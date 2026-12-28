@@ -3,7 +3,7 @@ import { collectFrequentSenders, collectMailbox, countSenders, createMailId, cre
 import { localDay } from './mail-dates'
 import type { MailRuleSettings } from './mail-rules'
 import { canReuseMail, reviewMail } from './mail-run'
-import { createFakeMailbox, type FakeMail } from './mailbox-server.test-support'
+import { createFakeMailbox, type FakeMail, type FakeMailboxOptions } from './mailbox-server.test-support'
 
 const mailbox: MailboxAccess = { mailboxId: 'mailbox-1', providerId: 'qq', address: 'lin@qq.com', credential: 'code-123456' }
 const now = new Date('2026-12-26T08:00:00Z')
@@ -14,8 +14,8 @@ function mail(uid: number, minutesAgo: number, text = '请提供报价。', extr
   return { uid, receivedAt: new Date(now.getTime() - minutesAgo * 60_000), from: '陈越 <chen@example.test>', subject: '茶杯', text, ...extra }
 }
 
-async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false) {
-  const server = createFakeMailbox({ mails, credential: 'code-123456' })
+async function collect(mails: FakeMail[], isKnown: (mailId: string) => boolean = () => false, answer?: FakeMailboxOptions['answer']) {
+  const server = createFakeMailbox({ mails, credential: 'code-123456', answer })
   const received: ReceivedMail[] = []
   const result = await collectMailbox({ mailbox, since, isKnown, onMail: (item) => received.push(item), signal: new AbortController().signal, openSocket: server.openSocket, budget: createRunBudget() })
   return { ...result, received, server }
@@ -66,6 +66,52 @@ describe('collectMailbox', () => {
     expect(received[0]!.subject).toBe('看 [链接：a.test]')
     expect(received[0]!.fullText).toContain('这里[链接：phish.test]')
     expect(received[0]!.linkCount).toBe(2)
+  })
+
+  it('uses a readable alternative, but does not mistake missing data for a legitimate empty message', async () => {
+    const { received, skipped } = await collect([
+      mail(1, 1, '备选正文', { html: '<p>首选正文</p>' }),
+      mail(2, 2, '', { html: '<p>没有取到的正文</p>' }),
+      mail(3, 3, ''),
+      mail(4, 4, '漏掉的正文'),
+    ], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.includes('BODY.PEEK[2]')) return 'OK done'
+      if (parameters.startsWith('4 (UID BODY.PEEK[1]')) return '* 4 FETCH (UID 4 BODY[1]<0> NIL)\r\nOK done'
+    })
+    expect(received.map(({ fullText }) => fullText)).toEqual(['备选正文', ''])
+    expect(received[1]!.mailId).toBe(createMailId(mailbox.mailboxId, '7', 3))
+    expect(skipped).toBe(2)
+  })
+
+  it('counts only unknown messages when the date response is incomplete', async () => {
+    const known = createMailId(mailbox.mailboxId, '7', 1)
+    const result = await collect([mail(1, 1), mail(2, 2), mail(3, 3)], (id) => id === known, (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.endsWith('(UID INTERNALDATE)')) return '* 2 FETCH (UID 2 INTERNALDATE NIL)\r\nOK done'
+    })
+    expect(result).toMatchObject({ received: [], skipped: 2, undated: 2 })
+    expect(result.server.commands.some((command) => command.includes('BODY.PEEK'))).toBe(false)
+  })
+
+  it('tries the other part after a refusal for one section without swallowing connection failures', async () => {
+    const messages = [mail(1, 1, '另一份', { html: '<p>首选</p>' }), mail(2, 2, '单份'), mail(3, 3, '正常')]
+    const read = (reply: string) => collect(messages, undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.startsWith('1 (UID BODY.PEEK[2]') || parameters.startsWith('2 (UID BODY.PEEK[1]')) return reply
+    })
+    const partial = await read('NO requested section unavailable')
+    expect(partial.received.map(({ fullText }) => fullText)).toEqual(['另一份', '正常'])
+    expect(partial.skipped).toBe(1)
+    for (const reply of ['close', 'NO [UNAVAILABLE] busy', 'BAD syntax']) await expect(read(reply)).rejects.toMatchObject({ failure: 'unreachable' })
+  })
+
+  it('does not count an impossible date rolled forward by the calendar as new mail', async () => {
+    const result = await collect([mail(1, 1), mail(2, 2)], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.endsWith('(UID INTERNALDATE)')) return
+      return '* 1 FETCH (UID 1 INTERNALDATE "26-Dec-2026 03:00:00 +0000")\r\n* 2 FETCH (UID 2 INTERNALDATE "25-Dec-2026 27:00:00 +0000")\r\nOK done'
+    })
+    expect(result.received.map(({ mailId }) => mailId)).toEqual([createMailId(mailbox.mailboxId, '7', 1)])
+    expect(result).toMatchObject({ skipped: 1, undated: 1 })
   })
 
   it('keeps what it has when the time is up, and counts the rest', async () => {

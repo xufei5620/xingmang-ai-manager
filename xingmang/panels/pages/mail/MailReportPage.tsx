@@ -124,6 +124,23 @@ function StoppedNotice({ data, report, actions }: { data: MailData; report: Mail
   )
 }
 
+function reportBanner(report: MailReport, hasPending: boolean) {
+  const { status, receivedCount, skippedCount, undatedCount = 0 } = report
+  if (status === 'running' || skippedCount === 0) return { headline: reportHeadline(report) }
+
+  const allSkipped = status === 'ready' && receivedCount === 0
+  const headline = allSkipped ? `${skippedCount} 封邮件未处理`
+    : status === 'ready' && !hasPending ? `已收取 ${receivedCount} 封新邮件` : reportHeadline(report)
+  const prefix = receivedCount > 0 ? '另有 ' : ''
+  let note = allSkipped ? '' : `${prefix}${skippedCount} 封未处理。`
+  if (undatedCount === skippedCount) {
+    note = allSkipped ? '无法确认收件日期。' : `${prefix}${undatedCount} 封无法确认收件日期，暂未处理。`
+  } else if (undatedCount > 0) {
+    note += `其中 ${undatedCount} 封无法确认收件日期。`
+  }
+  return { headline, note: `${note}可点“立即更新”重试。` }
+}
+
 export function MailReportPage({ data, report, mailId, actions, replyWork, onView, notify }: MailReportPageProps) {
   const { state, now, body, bodyFailure } = data
   const today = localDate(now)
@@ -132,7 +149,9 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const stopped = report.status !== 'ready' && !running
   const hidden = running || (stopped && !hasAnalyzedMail(report))
   const { reply, due, other } = groupMails(report.items)
-  const nothingLeft = reply.length + due.length === 0 && !other.some(({ done, needsLook, suspicious }) => !done && (needsLook || suspicious))
+  const hasPending = report.items.some(({ done, bucket, needsLook, suspicious }) => !done && (bucket !== 'other' || needsLook || suspicious))
+  const nothingLeft = reply.length + due.length === 0 && !hasPending
+  const { headline, note } = reportBanner(report, hasPending)
   const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
   const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
@@ -164,8 +183,8 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
             <div className="mail-main-body">
               <div className="mail-banner">
                 <div><b>{day.monthDay}</b><span>{day.weekday}</span>{report.lateGeneratedAt && <em><Icon name="power" size={14} />{formatReceivedAt(report.lateGeneratedAt, now).split(' ').at(-1)} 补充生成</em>}</div>
-                <h1 aria-live="polite">{reportHeadline(report)}</h1>
-                {report.skippedCount > 0 && !running && <p>仅处理了最新的 {report.receivedCount} 封，另有 {report.skippedCount} 封未处理</p>}
+                <h1 aria-live="polite">{headline}</h1>
+                {note && <p>{note}</p>}
               </div>
               {failed.map(({ mailboxId, providerId, health }) => (
                 <div key={mailboxId} className="mail-notice" role="status">

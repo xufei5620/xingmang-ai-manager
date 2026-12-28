@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createFakeMailbox } from './mailbox-server.test-support'
+import { createFakeMailbox, encodeWord } from './mailbox-server.test-support'
 import {
   addressOf, answerNormally, codeOf, createFakeDisk, createMailBench, credential, digestAnswer, leaseA, leaseB, mailFrom, nextRequestId, unwrap, type MailBench, type MailBenchOptions,
 } from './mail-service.test-support'
@@ -388,6 +388,87 @@ describe('a normal day', () => {
     expect(unwrap(await bench.service.readMail(ref))).toEqual({
       mailId: ref.mailId, paragraphs: ['您好，', '请看链接[链接：phish.test]，并尽快回复。'], quote: { paragraph: 1, start: 19, end: 26 }, suspiciousNote: null, suspiciousQuote: null, hiddenLinkCount: 1, translation: null,
     })
+  })
+})
+
+describe('retrying individual unreadable messages', () => {
+  function breakHeaders(bench: MailBench, broken: readonly number[]) {
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.includes('BODYSTRUCTURE')) return
+      const uids = parameters.split(' ')[0]!.split(',').map(Number)
+      const headers = uids.map((uid) => {
+        if (broken.includes(uid)) return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ("TEXT" "PLAIN"))`
+        const subject = `Subject: ${encodeWord(`茶杯 ${uid}`)}\r\n\r\n`
+        return `* ${uid} FETCH (UID ${uid} BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL NIL "BASE64" 80 1) BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {${subject.length}}\r\n${subject})`
+      })
+      return [...headers, 'OK done'].join('\r\n')
+    }
+  }
+
+  it.each([
+    { count: 3, broken: [2], received: 2 },
+    { count: 3, broken: [1, 2, 3], received: 0 },
+    { count: 51, broken: [2], received: 49 },
+  ])('receives $received out of $count and catches up only the rest tomorrow', async ({ count, broken, received }) => {
+    const bench = await createConnected(count)
+    breakHeaders(bench, broken)
+    const report = await bench.accept()
+    expect(report).toMatchObject({ status: 'ready', receivedCount: received, skippedCount: count - received, failedMailboxIds: [] })
+    expect(bench.model.calls.flatMap(({ mails }) => mails)).toHaveLength(received)
+    delete bench.servers.qq.options.answer
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ receivedCount: count - received, skippedCount: 0 })
+    const subjects = bench.model.calls.flatMap(({ mails }) => mails.map(({ subject }) => subject))
+    expect(subjects.sort()).toEqual(bench.servers.qq.options.mails.map(({ subject }) => subject).sort())
+  })
+
+  it('does not send a missing body as empty or discard the other two messages', async () => {
+    const bench = await createConnected(3)
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.startsWith('2 (UID BODY.PEEK[1]')) return '* 2 FETCH (UID 2 BODY[1]<0> (\r\nOK done'
+    }
+    const report = await bench.accept()
+    expect(bench.model.calls[0]!.mails.map(({ subject }) => subject)).toEqual(['茶杯 1', '茶杯 3'])
+    expect(report).toMatchObject({ receivedCount: 2, skippedCount: 1, failedMailboxIds: [] })
+    delete bench.servers.qq.options.answer
+    await bench.advance(5 * 60_000)
+    expect(await bench.runNow()).toMatchObject({ receivedCount: 3, skippedCount: 0 })
+    expect(bench.model.calls[1]!.mails).toMatchObject([{ subject: '茶杯 2', text: bench.servers.qq.options.mails[1]!.text }])
+    await bench.runNow()
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
+  it('preserves the whole scan window when delayed mail predates the previous successful run', async () => {
+    const bench = await createConnected(0)
+    await bench.accept()
+    await bench.advance(HOUR)
+    arrive(bench, 1, {}, 6 * 60)
+    breakHeaders(bench, [1])
+    await bench.runNow()
+    delete bench.servers.qq.options.answer
+    await bench.advance(DAY)
+    expect((await bench.latest()).items.map(({ subject }) => subject)).toEqual(['茶杯 1'])
+  })
+
+  it('keeps uncertain dates separate across a restart and rechecks the original cut-off before downloading', async () => {
+    const bench = await createConnected(0, { now: new Date('2026-12-23T09:00:00Z') })
+    for (const uid of [1, 2, 3]) arrive(bench, uid, {}, 6 * 60)
+    arrive(bench, 4, {}, 25 * 60)
+    bench.servers.qq.options.answer = (command, parameters) => {
+      if (command !== 'UID FETCH' || !parameters.endsWith('(UID INTERNALDATE)')) return
+      return [1, 2, 3, 4].map((uid) => `* ${uid} FETCH (UID ${uid} INTERNALDATE ${uid % 2 ? '"23-Dec-2026 03:00:00 +0000"' : 'NIL'})`).join('\r\n') + '\r\nOK done'
+    }
+    const first = await bench.accept()
+    expect(first).toMatchObject({ receivedCount: 2, skippedCount: 2, undatedCount: 2 })
+    expect(bench.model.calls[0]!.mails.map(({ subject }) => subject).sort()).toEqual(['茶杯 1', '茶杯 3'])
+    await bench.service.dispose()
+    delete bench.servers.qq.options.answer
+    const next = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    expect(await next.latest()).toMatchObject({ skippedCount: 2, undatedCount: 2 })
+    next.clock = new Date(next.clock.getTime() + DAY)
+    expect(await next.runNow()).toMatchObject({ receivedCount: 1, skippedCount: 0, undatedCount: 0 })
+    expect(next.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 2']])
+    expect(next.servers.qq.commands.some((command) => command.includes('UID FETCH 4 (UID BODY.PEEK['))).toBe(false)
   })
 })
 

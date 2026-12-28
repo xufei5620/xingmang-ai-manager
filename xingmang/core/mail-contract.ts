@@ -228,8 +228,10 @@ export interface MailReport {
   readonly phase: MailRunPhase | null
   /** 收到的总数，等于 `items` 加上 `filtered` 各项。 */
   readonly receivedCount: number
-  /** 超过一次能读的封数、或者一分钟内没收完的。再点“立即更新”会接着收。 */
+  /** 本次还没收到的总数，包括没读懂的邮件。再点“立即更新”会接着收。 */
   readonly skippedCount: number
+  /** 未处理的邮件中，收信日期待确认的数量。不能算作新邮件。 */
+  readonly undatedCount?: number
   readonly items: readonly MailItem[]
   readonly filtered: MailFilteredCounts
   readonly failedMailboxIds: readonly string[]

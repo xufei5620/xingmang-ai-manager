@@ -37,7 +37,7 @@ describe('reading a mailbox', () => {
     const [first, second] = await session.fetchHeaders([11, 12])
     expect(parseMailHeader(first!.header)).toEqual({ sender: { name: '陈越', address: 'chen@example.test' }, subject: '客房茶杯采购咨询' })
     expect(second!.parts.map(({ section, kind }) => [section, kind])).toEqual([['2', 'html'], ['1', 'plain']])
-    const { bytes, truncated } = await session.fetchText(11, first!.parts[0]!)
+    const { bytes, truncated } = (await session.fetchText(11, first!.parts[0]!))!
     expect(decodeMailPart(bytes, first!.parts[0]!)).toBe('请在周五下班前提供报价。')
     expect(truncated).toBe(false)
     const senders = await session.fetchSenders([11, 12])
@@ -57,7 +57,7 @@ describe('reading a mailbox', () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 40 }), async (chunkSize) => {
       const session = await open(createMailbox({ chunkSize }))
       const [header] = await session.fetchHeaders([11])
-      const { bytes } = await session.fetchText(11, header!.parts[0]!)
+      const { bytes } = (await session.fetchText(11, header!.parts[0]!))!
       expect(decodeMailPart(bytes, header!.parts[0]!)).toBe('请在周五下班前提供报价。')
       session.close()
     }), { numRuns: 30 })
@@ -66,7 +66,7 @@ describe('reading a mailbox', () => {
   it('takes only the start of a very long text and says so', async () => {
     const session = await open(createMailbox({ mails: [{ ...mails[0]!, text: 'a'.repeat(500_000) }] }))
     const [header] = await session.fetchHeaders([11])
-    const { bytes, truncated } = await session.fetchText(11, header!.parts[0]!)
+    const { bytes, truncated } = (await session.fetchText(11, header!.parts[0]!))!
     expect(bytes.length).toBe(256 * 1024)
     expect(truncated).toBe(true)
     session.close()
@@ -75,6 +75,33 @@ describe('reading a mailbox', () => {
   it('ignores mail it did not ask for', async () => {
     const session = await open(createMailbox({ answer: (command) => command === 'UID FETCH' ? '* 1 FETCH (UID 99 INTERNALDATE "26-Dec-2026 03:20:00 +0000")\r\nOK done' : undefined }))
     expect((await session.fetchDates([11])).size).toBe(0)
+    session.close()
+  })
+
+  it('distinguishes an absent or invalid body response from a zero byte literal', async () => {
+    const mailbox = createMailbox()
+    const session = await open(mailbox)
+    const [header] = await session.fetchHeaders([11])
+    const part = header!.parts[0]!
+    for (const reply of [
+      'OK done', '* 1 FETCH (UID 11)', '* 1 FETCH (UID 11 BODY[1] NIL)', '* 1 FETCH (UID 11 BODY[1] ())',
+      '* 1 FETCH (UID 11 BODY[1]<0> {0}\r\n)', '* 1 FETCH (UID 11 BODY[2] "abc")',
+    ]) {
+      mailbox.options.answer = () => reply === 'OK done' ? reply : `${reply}\r\nOK done`
+      expect(await session.fetchText(11, part), reply).toBeNull()
+    }
+    mailbox.options.answer = () => '* 1 FETCH (UID 11 BODY[1]<0> {0}\r\n)\r\nOK done'
+    expect(await session.fetchText(11, { ...part, size: 0 })).toEqual({ bytes: Buffer.alloc(0), truncated: false })
+    session.close()
+  })
+
+  it('does not mistake an absent header or structure for a mail with no text parts', async () => {
+    const mailbox = createMailbox()
+    const session = await open(mailbox)
+    const image = 'BODYSTRUCTURE ("IMAGE" "PNG" NIL NIL NIL "BASE64" 100)'
+    const header = 'BODY[HEADER.FIELDS (FROM SUBJECT)]<0> "Subject: Photo"'
+    mailbox.options.answer = () => `* 1 FETCH (UID 11 ${image})\r\n* 2 FETCH (UID 12 ${header})\r\n* 3 FETCH (UID 13 ${image} ${header})\r\nOK done`
+    expect((await session.fetchHeaders([11, 12, 13])).map(({ uid, parts }) => [uid, parts])).toEqual([[13, []]])
     session.close()
   })
 })
