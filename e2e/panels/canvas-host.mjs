@@ -20,8 +20,12 @@ function installFakeBridge() {
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
+  // 让读盘或导入等到按完快捷键才回来，不靠机器碰巧够慢。
+  let release
+  const held = new Promise((resolve) => { release = resolve })
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
+    if (disk.hold === name) await held
     return act(...args)
   }
   const capabilities = { accountKind: 'xingmang', supportsPasswordLogin: true, supportsSavedAccountSwitch: true, passwordMinLength: 8, passwordMaxLength: 20 }
@@ -131,7 +135,7 @@ function installFakeBridge() {
             change({ projects: [...disk.projects, project] })
             return ok(snapshotOf(project))
           }),
-          openProject: late(onDisk(async ({ projectId }) => find(projectId) ? ok(snapshotOf(find(projectId))) : missing())),
+          openProject: record('openProject', late(onDisk(async ({ projectId }) => find(projectId) ? ok(snapshotOf(find(projectId))) : missing()))),
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
@@ -199,7 +203,7 @@ function installFakeBridge() {
   const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
   const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels }
+  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels, release }
 }
 
 export default function register({ check, open, visit }) {
@@ -255,14 +259,21 @@ export default function register({ check, open, visit }) {
 
   // 用浏览器自己的剪贴板和快捷键，粘贴事件落在哪里由浏览器决定。
   async function copyPicture(page, text) {
-    await page.evaluate(async (words) => {
-      const canvas = new OffscreenCanvas(2, 2)
-      canvas.getContext('2d').fillRect(0, 0, 2, 2)
-      const picture = await canvas.convertToBlob()
-      const item = { 'image/png': picture }
-      if (words) item['text/plain'] = new Blob([words], { type: 'text/plain' })
-      await navigator.clipboard.write([new ClipboardItem(item)])
-    }, text)
+    // 无头 Chromium 不能弹出写入许可框，只在准备测试图片时允许本地页面写。
+    const context = page.context()
+    await context.grantPermissions(['clipboard-write'], { origin: new URL(page.url()).origin })
+    try {
+      await page.evaluate(async (words) => {
+        const canvas = new OffscreenCanvas(2, 2)
+        canvas.getContext('2d').fillRect(0, 0, 2, 2)
+        const picture = await canvas.convertToBlob()
+        const item = { 'image/png': picture }
+        if (words) item['text/plain'] = new Blob([words], { type: 'text/plain' })
+        await navigator.clipboard.write([new ClipboardItem(item)])
+      }, text)
+    } finally {
+      await context.clearPermissions()
+    }
   }
 
   check('canvas pastes a clipboard image once after a toolbar click and again from the side column', async (page) => {
@@ -307,6 +318,107 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('ControlOrMeta+v')
     await page.getByText(/“.+\.png”打不开/).waitFor({ timeout: 5000 })
     assert.equal((await called(page, 'importPictureBytes')).length, 1)
+    assert.equal(await page.locator('[data-node]').count(), 1)
+  })
+
+  check('canvas paste leaves menus, their focus and the selection alone until they close', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await draw(page, '保留')
+    const note = page.locator('[data-node]').first()
+    await note.click()
+    await copyPicture(page)
+    for (const show of [
+      () => page.locator('.canvas-board-name').click(),
+      () => note.click({ button: 'right' }),
+      () => page.getByRole('button', { name: '示例' }).first().click(),
+    ]) {
+      await show()
+      const menu = page.getByRole('menu')
+      await menu.waitFor()
+      await page.keyboard.press('ControlOrMeta+v')
+      assert.ok(await menu.evaluate((panel) => panel.contains(document.activeElement)))
+      await page.keyboard.press('Delete')
+      assert.equal(await page.locator('[data-node].selected').count(), 1)
+      assert.deepEqual(await called(page, 'importPictureBytes'), [])
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'detached' })
+    }
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.locator('[data-node] img').waitFor()
+    assert.equal((await called(page, 'importPictureBytes')).length, 1)
+    assert.equal(await words(page).textContent(), '保留')
+  })
+
+  check('canvas paste stays out of both account confirmations', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '没存上')
+    await saveFailed(page).waitFor()
+    await page.getByRole('button', { name: '示例' }).first().click()
+    await page.getByTitle('切换账号').click()
+    await copyPicture(page)
+    for (const action of [page.getByTitle('移除账号'), page.getByRole('menuitemradio', { name: /小林/ })]) {
+      await action.click()
+      const ask = page.getByRole('alertdialog')
+      await ask.waitFor()
+      await page.keyboard.press('ControlOrMeta+v')
+      assert.ok(await ask.evaluate((panel) => panel.contains(document.activeElement)))
+      assert.deepEqual(await called(page, 'importPictureBytes'), [])
+      await ask.getByRole('button', { name: '取消' }).click()
+    }
+    assert.equal(await words(page).textContent(), '没存上')
+  })
+
+  check('canvas paste waits for the chosen board instead of writing to the previous one', async (page) => {
+    const other = { projectId: 'slow', place: 'C 盘 · 星芒AI素材', name: '乙', updatedAt: '2026-12-27T00:00:00.000Z', document: { nodes: [], edges: [] } }
+    await openHost(page, { hold: 'openProject', projects: [other] })
+    await openCanvas(page)
+    await draw(page, '甲')
+    await page.locator('[data-node]').click()
+    await page.keyboard.press('ControlOrMeta+c')
+    await page.locator('.canvas-recent', { hasText: '乙' }).click()
+    assert.deepEqual(await called(page, 'openProject'), [[{ projectId: 'slow' }]])
+    await page.keyboard.press('ControlOrMeta+v')
+    assert.equal(await page.locator('[data-node]').count(), 1)
+    await copyPicture(page)
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.getByText('正在打开画布，请打开后重新粘贴。').waitFor({ timeout: 5000 })
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByRole('region', { name: '画布，乙' }).waitFor()
+    assert.deepEqual(await called(page, 'importPictureBytes'), [])
+    assert.equal(await page.locator('[data-node]').count(), 0)
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.locator('[data-node] img').waitFor()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 1)
+    assert.equal((await called(page, 'importPictureBytes')).length, 1)
+    assert.deepEqual(await savedWords(page), ['', '甲'])
+  })
+
+  check('canvas paste protects saved words from undo until the image has arrived', async (page) => {
+    await openHost(page, { hold: 'importPictureBytes' })
+    await openCanvas(page)
+    await draw(page, '存好了')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '存好了')
+    await page.locator('.canvas-recent').first().click()
+    await copyPicture(page)
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'importPictureBytes'))
+    await page.keyboard.press('ControlOrMeta+z')
+    assert.deepEqual(await words(page).allTextContents(), ['存好了'])
+    await page.getByText('图片正在导入，请等导入完成后再撤销。').waitFor({ timeout: 5000 })
+    await page.getByRole('button', { name: '撤销', exact: true }).click()
+    await page.evaluate(() => window.fakeHost.release())
+    const image = page.locator('[data-node] img')
+    await image.waitFor()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 2)
+    await page.keyboard.press('ControlOrMeta+z')
+    await image.waitFor({ state: 'detached' })
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 1)
+    assert.deepEqual(await savedWords(page), ['存好了'])
+    await reopen(page)
+    await cards(page).first().click()
+    await words(page).getByText('存好了').waitFor()
     assert.equal(await page.locator('[data-node]').count(), 1)
   })
 

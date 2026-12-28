@@ -55,6 +55,8 @@ export interface CanvasBoardProps {
   features: CanvasFeatures
   /** 复制、剪切的那几格。放在外面：换一张画布，这里整个重来，记在这里就贴不过去了。 */
   clipboard: BoardClipboard
+  /** 侧栏刚点开另一张时，屏幕上可能还是旧的这一张。 */
+  canPaste?(): boolean
   history: BoardHistory
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
@@ -133,6 +135,16 @@ function isTyping(target: EventTarget): boolean {
   return target instanceof Element && target.closest('input, textarea') !== null
 }
 
+// 菜单和里面的二次确认画在画板外，不像弹窗那样一定会把后面设成 inert。
+function coveredByOverlay(surface: HTMLElement): boolean {
+  return Boolean(surface.closest('[inert], [hidden]') || surface.ownerDocument.querySelector('.xm-overlay-root .xm-popover, .xm-overlay-root .xm-dialog-layer'))
+}
+
+function recoverBoardFocus(surface: HTMLElement | null): void {
+  if (!surface || surface.ownerDocument.activeElement !== surface.ownerDocument.body || coveredByOverlay(surface)) return
+  surface.focus({ preventScroll: true })
+}
+
 function sameIds(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
   return first.size === second.size && [...first].every((id) => second.has(id))
 }
@@ -206,10 +218,10 @@ export function CanvasBoard(props: CanvasBoardProps) {
 
   // 正拿着焦点的那一格没了、菜单关了，焦点会掉到窗口外面，接着按 Ctrl Z 就没反应。接回来。
   useLayoutEffect(() => {
-    if (hadFocus.current && root.current?.ownerDocument.activeElement === root.current?.ownerDocument.body) root.current?.focus({ preventScroll: true })
+    if (hadFocus.current) recoverBoardFocus(root.current)
   })
   useEffect(() => {
-    if (document.activeElement === document.body) root.current?.focus({ preventScroll: true })
+    recoverBoardFocus(root.current)
     // 按着空格切到别的窗口，松开时这里收不到。
     function release() {
       setSpaceHeld(false)
@@ -460,16 +472,15 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const pasteFromClipboard = useEffectEvent((event: globalThis.ClipboardEvent) => {
     const surface = root.current
     const { clipboardData, target } = event
-    if (!surface || surface.closest('[inert], [hidden]') || !clipboardData || event.defaultPrevented) return
+    if (!surface || !clipboardData || event.defaultPrevented || coveredByOverlay(surface)) return
     if (!(target instanceof Element) || isTyping(target) || (target instanceof HTMLElement && target.isContentEditable)) return
     const clip = clipboard.current
     const copied = clip && clipboardData.getData(clipType) === clip.token ? clip : null
-    if (!surface.contains(target)) {
-      if (!copied && clipboardData.files.length === 0) return
-      // 后面紧接着按撤销、剪切，也要落在刚才粘贴的画板上。
-      surface.focus({ preventScroll: true })
-    }
+    const outside = !surface.contains(target)
+    if (outside && !copied && clipboardData.files.length === 0) return
     event.preventDefault()
+    if (props.canPaste?.() === false) return onNotify({ text: '正在打开画布，请打开后重新粘贴。' })
+    if (outside) surface.focus({ preventScroll: true })
     if (copied) {
       const here = copied.from === boardToken
       const content = here ? copied.content : bringNodes(copied.content, centerPoint())
