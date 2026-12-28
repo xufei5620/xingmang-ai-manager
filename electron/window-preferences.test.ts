@@ -205,6 +205,59 @@ describe('main window controls', () => {
   const mac = { ...windows, platform: 'darwin' }
   const small = { id: 3, workArea: { x: 0, y: 32, width: 1366, height: 696 } }
 
+  const rightScreen = { id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }
+  const leftScreen = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 1040 } }
+
+  it.each([
+    { bounds: { x: -650, y: -28, width: 1280, height: 680 }, displays: [leftScreen, rightScreen] },
+    { bounds: { x: 108, y: 20, width: 1280, height: 680 }, displays: [rightScreen] },
+    { bounds: { x: 108, y: 40, width: 1280, height: 640 }, displays: [rightScreen] },
+  ])('preserves clickable buttons with clipped padding at $bounds on restart and reveal', ({ bounds, displays }) => {
+    for (const platform of ['win32', 'linux']) {
+      const controls = { ...windows, platform }
+      expect(resolveRecoveredWindowBounds(bounds, bounds, displays, 1, controls)).toBeNull()
+      expect(resolveWindowPlacement(state({ bounds }), displays, 1, controls).bounds).toEqual(bounds)
+    }
+  })
+
+  it('allows a gap between buttons but recovers a button that falls in the gap', () => {
+    const bounds = { x: -1200, y: 30, width: 1280, height: 640 }
+    const left = { ...leftScreen, workArea: { ...leftScreen.workArea, x: -1940 } }
+    // 登录前后三键的横坐标分别为 -35、7、49 和 -43、-1、41。
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [left, rightScreen], 1, windows)).not.toBeNull()
+    const between = { ...bounds, x: -1188 }
+    expect(resolveRecoveredWindowBounds(between, between, [left, rightScreen], 1, windows)).toBeNull()
+    const seam = { ...leftScreen, workArea: { ...leftScreen.workArea, x: -1922 } }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [seam, rightScreen], 1, windows)).toBeNull()
+  })
+
+  it('keeps the Mac traffic lights when only their outer padding is clipped', () => {
+    const bounds = { x: -22, y: -18, width: 1152, height: 640 }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [rightScreen], 1, mac)).toBeNull()
+    expect(resolveWindowPlacement(state({ bounds }), [rightScreen], 1, mac).bounds).toEqual(bounds)
+    const hidden = { ...bounds, x: -30 }
+    expect(resolveRecoveredWindowBounds(hidden, hidden, [rightScreen], 1, mac)).not.toBeNull()
+  })
+
+  it('fits to the screen with the controls when the larger part of the window is on a higher screen', () => {
+    const left = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 800 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 540 } }
+    const bounds = { x: -800, y: 0, width: 1080, height: 900 }
+    const result = resolveWindowPlacement(state({ bounds }), [left, right], 1, windows)
+    expect(result.bounds).toEqual({ ...bounds, height: 540 })
+    expect(result.minimumSize.height).toBe(540)
+    expect(resolveRecoveredWindowBounds(result.bounds, result.bounds, [left, right], 1, windows)).toBeNull()
+  })
+
+  it.each([
+    { bounds: { x: 8, y: 10, width: 1080, height: 710 }, width: 1093, height: 582 },
+    { bounds: { x: 0, y: 0, width: 1280, height: 900 }, width: 1280, height: 672 },
+  ])('fits the bottom of the conversation on a $width x $height cold start with visible buttons', ({ bounds, width, height }) => {
+    const scaled = { id: 1, workArea: { x: 0, y: 0, width, height } }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width) }
+    expect(resolveWindowPlacement(state({ bounds }), [scaled], 1, controls).bounds).toEqual({ ...bounds, y: 0, height })
+  })
+
   it('uses the left controls on macOS and the right controls on Windows and Linux', () => {
     const left = { x: -550, y: 40, width: 1152, height: 640 }
     const right = { ...left, x: 800 }

@@ -1,5 +1,5 @@
 import type { BrowserWindow } from 'electron'
-import { mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds, type WindowBounds, type WindowControlLayout } from './window-preferences'
+import { fitMainWindowHeight, mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds, type WindowBounds, type WindowControlLayout } from './window-preferences'
 
 export type RecoverableWindow = Pick<
   BrowserWindow,
@@ -18,6 +18,30 @@ export interface DisplayScreen {
 // 已经显示的窗口从快捷方式、托盘或通知再次唤出时未必有 show/restore。
 // 只在这些明确的入口补一次，不监听普通 focus，否则客户在屏幕边上点一下也会挪。
 const revealChecks = new WeakMap<BrowserWindow, () => void>()
+
+// 系统缩放时暂借一个小尺寸。自动调整也会触发 move、resize 和退出时的保存，
+// 只有还在这个位置和大小时才沿用原值；客户自己拖过以后就以新摆法为准。
+const windowFits = new WeakMap<RecoverableWindow, { preferred: WindowBounds; fitted: WindowBounds }>()
+
+function sameBounds(a: WindowBounds, b: WindowBounds): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+}
+
+export function rememberWindowFit(window: RecoverableWindow, preferred: WindowBounds | undefined, fitted: WindowBounds): void {
+  if (preferred && (preferred.width > fitted.width || preferred.height > fitted.height)) {
+    windowFits.set(window, { preferred, fitted })
+  } else {
+    windowFits.delete(window)
+  }
+}
+
+export function preferredWindowBounds(window: RecoverableWindow, current: WindowBounds): WindowBounds {
+  const fit = windowFits.get(window)
+  if (!fit) return current
+  if (sameBounds(current, fit.fitted)) return fit.preferred
+  windowFits.delete(window)
+  return current
+}
 
 export function watchMainWindowRecovery(window: BrowserWindow, recover: () => void): void {
   let pending = false
@@ -56,15 +80,18 @@ export function recoverOffscreenWindow(window: RecoverableWindow, screen: Displa
   const displays = screen.getAllDisplays().map((display) => ({ id: display.id, workArea: display.workArea }))
   const maximized = window.isMaximized()
   const bounds = window.getBounds()
-  const target = resolveRecoveredWindowBounds(
-    bounds,
-    maximized ? window.getNormalBounds() : bounds,
+  // 最大化边框可以在工作区外，仍只救拔屏后够不着的窗口，还原时再看按钮。
+  const mainControls = maximized ? undefined : controls
+  const preferred = mainControls ? preferredWindowBounds(window, bounds) : bounds
+  let target = resolveRecoveredWindowBounds(
+    preferred,
+    maximized ? window.getNormalBounds() : preferred,
     displays,
     screen.getPrimaryDisplay().id,
-    // 最大化边框可以在工作区外，仍只救拔屏后够不着的窗口，还原时再看按钮。
-    maximized ? undefined : controls,
+    mainControls,
   )
-  if (!target) return null
+  if (mainControls && !target) target = fitMainWindowHeight(preferred, displays, mainControls)
+  if (!target || sameBounds(bounds, target)) return null
   // 最大化的窗口要先还原才能挪；挪到主屏以后再最大化，就铺满主屏了。
   if (maximized) window.unmaximize()
   // 系统缩放后工作区可能已经小于建窗时的最小尺寸，先按主窗口的规则调整下限。
@@ -73,6 +100,7 @@ export function recoverOffscreenWindow(window: RecoverableWindow, screen: Displa
     window.setMinimumSize(minimum.width, minimum.height)
   }
   window.setBounds(target)
+  if (mainControls) rememberWindowFit(window, preferred, target)
   if (maximized) window.maximize()
   return target
 }

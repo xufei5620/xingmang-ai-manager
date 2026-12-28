@@ -80,6 +80,13 @@ describe('main process window events', () => {
     expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, uiShell))')
   })
 
+  it('keeps the preferred normal bounds across cold starts while the display is smaller', () => {
+    const { source } = mainSource()
+    const create = moduleFunction(source, 'createWindow').getText(source)
+    expect(create).toContain('rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)')
+    expect(create).toContain('bounds: preferredWindowBounds(window, window.getNormalBounds())')
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [

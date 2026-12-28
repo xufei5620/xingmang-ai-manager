@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { BrowserWindow } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 import type { WindowBounds } from './window-preferences'
-import { fitOversizedWindow, recoverOffscreenWindow, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
+import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
 
 const laptop = { id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
 
@@ -49,6 +49,67 @@ function fakeWindow(options: {
 }
 
 describe('recoverOffscreenWindow', () => {
+  const controls = { platform: 'win32', customWindowButtons: true, zoom: 0.9 }
+  const full = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }])
+  const scaled = fakeScreen([{ id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }])
+  const original = { x: 8, y: 10, width: 1080, height: 710 }
+
+  it.each([
+    { bounds: original, expected: { x: 8, y: 0, width: 1080, height: 582 } },
+    { bounds: { x: 202, y: 20, width: 1152, height: 640 }, expected: { x: 0, y: 0, width: 1093, height: 582 } },
+  ])('restores $bounds after a temporary work area reduction', ({ bounds, expected }) => {
+    const main = fakeWindow({ bounds })
+    expect(recoverOffscreenWindow(main.window, full, controls)).toBeNull()
+    expect(recoverOffscreenWindow(main.window, scaled, controls)).toEqual(expected)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, scaled, controls)).toBeNull()
+    expect(recoverOffscreenWindow(main.window, full, controls)).toEqual(bounds)
+    expect(main.bounds()).toEqual(bounds)
+    expect(main.window.setBounds).toHaveBeenCalledTimes(2)
+  })
+
+  it('respects a smaller user size chosen while scaled', () => {
+    const main = fakeWindow({ bounds: original })
+    recoverOffscreenWindow(main.window, scaled, controls)
+    expect(main.bounds().height).toBe(582)
+    const user = { x: 14, y: 10, width: 988, height: 564 }
+    main.window.setBounds(user)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(user)
+    expect(recoverOffscreenWindow(main.window, full, controls)).toBeNull()
+    expect(main.bounds()).toEqual(user)
+  })
+
+  it('fits a shorter display even if a sliver of the window extends onto its neighbour', () => {
+    const main = fakeWindow({ bounds: { ...original, x: -4 } })
+    const left = { id: 2, workArea: { x: -1920, y: -458, width: 1920, height: 1040 } }
+    const right = { id: 1, workArea: { x: 0, y: 0, width: 1093, height: 582 } }
+    expect(recoverOffscreenWindow(main.window, fakeScreen([left, right]), controls)).toEqual({
+      x: -4, y: 0, width: 1080, height: 582,
+    })
+  })
+
+  it('remembers a cold-start fit through repeated saves and invalid display snapshots only for that window', () => {
+    const fitted = { ...original, y: 0, height: 582 }
+    const main = fakeWindow({ bounds: fitted })
+    const other = fakeWindow({ bounds: fitted })
+    rememberWindowFit(main.window, original, fitted)
+    expect(preferredWindowBounds(other.window, other.bounds())).toEqual(fitted)
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(original)
+    expect(recoverOffscreenWindow(main.window, fakeScreen([]), controls)).toBeNull()
+    expect(recoverOffscreenWindow(main.window, scaled, controls)).toBeNull()
+    expect(main.calls).toEqual([])
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(original)
+    expect(recoverOffscreenWindow(main.window, full, controls)).toEqual(original)
+  })
+
+  it('does not move or replace the saved position on a reveal with clipped button padding', () => {
+    const bounds = { x: 108, y: 40, width: 1280, height: 640 }
+    const main = fakeWindow({ bounds })
+    expect(recoverOffscreenWindow(main.window, full, { ...controls, zoom: 1 })).toBeNull()
+    expect(main.calls).toEqual([])
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+  })
+
   it('lowers the main window minimum before fitting the remaining small work area', () => {
     const display = { id: 5, workArea: { x: -800, y: 20, width: 800, height: 480 } }
     const main = fakeWindow({ bounds: { x: -600, y: 40, width: 1152, height: 640 } })

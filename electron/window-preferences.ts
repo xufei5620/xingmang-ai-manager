@@ -137,7 +137,9 @@ export function resolveWindowPlacement(
   // 冷启动也保留客户贴边、跨屏摆好的位置，但旧引导页留下的小窗口仍要补足最小尺寸。
   if (state && controls && state.bounds.width >= minimumSize.width && state.bounds.height >= minimumSize.height
     && windowControlsVisible(state.bounds, available, controls)) {
-    return { ...state, minimumSize, restored: true }
+    const bounds = fitMainWindowHeight(state.bounds, available, controls) ?? state.bounds
+    minimumSize.height = Math.min(minimumSize.height, bounds.height)
+    return { ...state, bounds, minimumSize, restored: true }
   }
   // The initial target limits are not restoration limits: preserve an existing
   // large user layout when it still fits the selected display.
@@ -244,19 +246,45 @@ function isCoveredByWorkAreas(bounds: WindowBounds, areas: readonly WindowBounds
 function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): boolean {
   const { platform, customWindowButtons, zoom } = controls
   const right = bounds.x + bounds.width
-  let buttons: WindowBounds
-  if (platform === 'darwin') {
-    // window-presentation.ts 的原生红黄绿按钮，位置以 DIP 计，不跟着网页缩放。
-    buttons = { x: bounds.x + (customWindowButtons ? 20 : 16), y: bounds.y + (customWindowButtons ? 16 : 14), width: 52, height: 12 }
-  } else if (customWindowButtons) {
-    // shell.css 的三个 42×34 按钮，距右 10、距上 17。登录后外层再往里 8，
-    // 取两种布局都能点到的区域，别因为只有外边距出了屏就挪窗口。
-    buttons = { x: right - 136 * zoom, y: bounds.y + 25 * zoom, width: 118 * zoom, height: 26 * zoom }
-  } else {
-    // 经典界面的系统窗口按钮宽度不跟随网页缩放。
-    buttons = { x: right - 138, y: bounds.y, width: 138, height: 36 * zoom }
+  const areas = displays.map((display) => display.workArea)
+  function onScreen(x: number, y: number): boolean {
+    return areas.some((area) => containsPoint(area, x, y))
   }
-  return isCoveredByWorkAreas(buttons, displays.map((display) => display.workArea))
+  function reachable(x: number, y: number): boolean {
+    if (onScreen(x, y)) return true
+    // 只容忍两块屏之间的换算缝隙，不能把任务栏或桌面外侧也算进去。
+    return areas.some((area) => {
+      const endX = area.x + area.width
+      const endY = area.y + area.height
+      return (x > endX && x < endX + COVERAGE_TOLERANCE && containsPoint(area, endX, y) && onScreen(endX + COVERAGE_TOLERANCE, y))
+        || (y > endY && y < endY + COVERAGE_TOLERANCE && containsPoint(area, x, endY) && onScreen(x, endY + COVERAGE_TOLERANCE))
+    })
+  }
+  if (platform === 'darwin') {
+    // window-presentation.ts 中原生红黄绿按钮的中心，不跟着网页缩放。
+    const left = bounds.x + (customWindowButtons ? 20 : 16)
+    const y = bounds.y + (customWindowButtons ? 22 : 20)
+    return [6, 26, 46].every((offset) => reachable(left + offset, y))
+  }
+  if (customWindowButtons) {
+    // shell.css：三个 42×34 按钮距右 10、距上 17，登录后外层再往里 8。
+    // 两种页面都要点得到每个按钮的中心，按钮之间和四周的空白可以跨过屏幕边缘。
+    return [0, 8].every((inset) => [31, 73, 115].every((offset) =>
+      reachable(right - (offset + inset) * zoom, bounds.y + (34 + inset) * zoom)))
+  }
+  // 经典界面的系统窗口按钮宽度不跟随网页缩放。
+  return isCoveredByWorkAreas({ x: right - 138, y: bounds.y, width: 138, height: 36 * zoom }, areas)
+}
+
+// 三键可用时只收回超出整块工作区高度的窗口，避免对话输入框被挡在任务栏下面。
+// 两块屏顶边不一定齐。按三键所在的屏限制高度，三键横跨屏缝或多屏合起来已经够高的都不挪。
+export function fitMainWindowHeight(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): WindowBounds | null {
+  const occupied = displays.filter(({ workArea }) => parseBounds(workArea) && intersectionArea(bounds, workArea) > 0)
+  if (occupied.length === 0) return null
+  const area = occupied.find((display) => windowControlsVisible(bounds, [display], controls))?.workArea
+  if (!area || bounds.height <= area.height) return bounds
+  if (occupied.length > 1 && isCoveredByWorkAreas(bounds, occupied.map((display) => display.workArea))) return bounds
+  return { ...bounds, y: area.y, height: area.height }
 }
 
 /**

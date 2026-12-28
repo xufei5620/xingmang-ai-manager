@@ -44,7 +44,7 @@ import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
-import { fitOversizedWindow, recoverOffscreenWindow, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
+import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
@@ -457,10 +457,10 @@ function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogSto
     }
     const moved = recoverOffscreenWindow(window, screen, controls)
     if (moved) {
-      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '窗口操作区在屏幕外，已挪回可用区域', { bounds: moved })
+      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '已按屏幕可用区域调整窗口位置或大小', { bounds: moved })
       return
     }
-    // 主窗口的按钮能用就保留客户的摆法；其他窗口照旧按整窗大小收回。
+    // 主窗口已按按钮位置和工作区高度处理；其他窗口照旧按整窗大小收回。
     if (controls) return
     const fitted = fitOversizedWindow(window, screen)
     if (fitted) runtimeLog.log('info', 'window', 'window.fitted-to-display', '窗口比所在屏幕的可用区域大，已收进这块屏', { bounds: fitted })
@@ -507,6 +507,8 @@ function createWindow(
     },
   })
 
+  rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)
+
   // Electron 默认没有右键菜单，客户手动复制、粘贴只能靠这个。
   attachEditContextMenu(window.webContents, {
     popup: (template) => { Menu.buildFromTemplate(template).popup({ window }) },
@@ -538,7 +540,7 @@ function createWindow(
   let boundsTimer: ReturnType<typeof setTimeout> | undefined
   const saveWindowState = async () => {
     if (window.isDestroyed() || window.isMinimized() || window.isFullScreen()) return
-    const windowState = { bounds: window.getNormalBounds(), maximized: window.isMaximized() }
+    const windowState = { bounds: preferredWindowBounds(window, window.getNormalBounds()), maximized: window.isMaximized() }
     await systemService.updateStoredConfig({ version: 2, windowState })
   }
   windowPreferenceFlushers.set(window.webContents, async () => {
