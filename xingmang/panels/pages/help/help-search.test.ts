@@ -17,6 +17,13 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('uses actual installation, download and diagnostic controls', () => {
+    const steps = article('tool-install').steps
+    expect(steps.map(({ text, action }) => text + action?.label).join('')).not.toMatch(/选择安装位置|其他磁盘|2 GB|自动补全/)
+    expect(steps[0]?.action).toEqual({ label: 'AI 智能体', target: 'agents' })
+    expect(steps[1]?.action?.target).toBe('network-settings')
+  })
+
   it('only suggests reinstalling when the managed tool offers that command', () => {
     expect(article('tool-crash').steps[1]?.text).toMatch(/三个点.*部分.*重新安装/)
     expect(article('antivirus').steps.at(-1)?.text).toMatch(/“重试”.*“安装”/)

@@ -149,9 +149,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     keywords: '装不上 卡住 报错 下载慢 空间不足 权限',
     issueIds: ['disk'],
     steps: [
-      { text: '确认系统盘剩余空间大于 2 GB。空间不足时，可将工具安装到其他磁盘。', action: { label: '选择安装位置', target: 'agents' } },
-      { text: '下载速度较慢或中断时，将下载源切换为“国内”后重试。', action: { label: '网络设置', target: 'network-settings' } },
-      { text: '仍无法安装时，运行检测修复，自动补全缺失的运行环境。', action: { label: '检测修复', target: 'diagnosis' } },
+      { text: '在“AI 智能体”点卡片上的失败提示，查看具体原因。提示空间不足时，先清理提示中指定的磁盘。再按卡片提示重试或继续安装。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '下载较慢或中断时，在“网络设置”里找到“下载源”，试试“自动”或“国内”，然后重试。', action: { label: '网络设置', target: 'network-settings' } },
+      { text: '仍无法安装时，打开“检测修复”并开始检测。根据结果补齐缺少的运行环境。', action: { label: '检测修复', target: 'diagnosis' } },
     ],
   },
   {
