@@ -173,6 +173,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const spacePanned = useRef(false)
   const hadFocus = useRef(false)
   const ownChange = useRef(false)
+  const deletionNotice = useRef<{ ids: ReadonlySet<string>; controller: AbortController } | null>(null)
   const [boardToken] = useState(newId)
   const [justOpened, setJustOpened] = useState(true)
   useEffect(() => {
@@ -216,6 +217,16 @@ export function CanvasBoard(props: CanvasBoardProps) {
     window.addEventListener('blur', release)
     return () => window.removeEventListener('blur', release)
   }, [])
+
+  // 撤销的可能只是删除之后的编辑。等被删的几格都回来，再在同一帧收起它们的提示。
+  useLayoutEffect(() => {
+    const deletion = deletionNotice.current
+    if (!deletion) return
+    const present = new Set(nodes.map(({ id }) => id))
+    if (![...deletion.ids].every((id) => present.has(id))) return
+    deletionNotice.current = null
+    deletion.controller.abort()
+  }, [nodes])
 
   // 外面放上来的（生成的、拖进来的）落在看不见的地方时，缩到都看得见，不让人以为没做成。
   const seenIds = useRef(new Set(nodes.map(({ id }) => id)))
@@ -295,7 +306,15 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const paid = existing.some(({ state }) => state === 'running' || state === 'unconfirmed')
     edit((current) => removeNodes(current, selected))
     select(nothing)
-    if (removed.size > 0) onNotify({ text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除', actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
+    if (removed.size === 0) return
+    const controller = new AbortController()
+    deletionNotice.current = { ids: removed, controller }
+    onNotify({
+      text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除',
+      actionLabel: '撤销',
+      onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)),
+      dismissSignal: controller.signal,
+    })
   }
 
   function paste(content: BoardDocument, offset: number) {

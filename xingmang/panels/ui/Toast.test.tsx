@@ -42,4 +42,15 @@ describe('Toast', () => {
     expect([saved, undo].reduce(receiveToast, emptyToastLine).shown).toBe(undo)
     expect([undo, newerUndo].reduce(receiveToast, emptyToastLine).shown).toBe(newerUndo)
   })
+
+  it('withdraws only the matching undo and advances the queue just once', () => {
+    const removed = { key: 1, text: '已删除', actionLabel: '撤销' }
+    const warning = { key: 2, text: '没有存上' }
+    const line = [removed, warning].reduce(receiveToast, emptyToastLine)
+    const newer = receiveToast(line, { ...removed, key: 3 })
+    expect(dismissToast(newer, removed.key)).toBe(newer)
+    const next = dismissToast(line, removed.key)
+    expect(next).toEqual({ shown: warning, waiting: [] })
+    expect(dismissToast(next, removed.key)).toBe(next)
+  })
 })

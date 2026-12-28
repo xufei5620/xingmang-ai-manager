@@ -4,6 +4,8 @@ export interface ToastMessage {
   text: string
   actionLabel?: string
   onAction?(): void
+  /** 操作已经在别处完成时，只收回这一条提示。 */
+  dismissSignal?: AbortSignal
 }
 
 const visibleMilliseconds = 4200
@@ -34,7 +36,9 @@ export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
   return [line.shown, ...line.waiting].some((toast) => toast?.text === message.text) ? line : { ...line, waiting: [...line.waiting, message] }
 }
 
-export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
+export function dismissToast(line: ToastLine, key?: number): ToastLine {
+  if (key !== undefined && line.shown?.key !== key) return line
+  const [shown, ...waiting] = line.waiting
   return { shown, waiting }
 }
 
@@ -45,7 +49,15 @@ export function useToast() {
     const key = nextKey.current += 1
     setLine((current) => receiveToast(current, { ...message, key }))
   }, [])
-  const dismiss = useCallback(() => setLine(dismissToast), [])
+  const key = line.shown?.key
+  const dismiss = useCallback(() => setLine((current) => dismissToast(current, key)), [key])
+  const signal = line.shown?.dismissSignal
+  useEffect(() => {
+    if (!signal) return
+    if (signal.aborted) return dismiss()
+    signal.addEventListener('abort', dismiss)
+    return () => signal.removeEventListener('abort', dismiss)
+  }, [signal, dismiss])
   return { toast: line.shown, show, dismiss }
 }
 
