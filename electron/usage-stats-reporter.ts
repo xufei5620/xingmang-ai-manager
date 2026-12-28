@@ -1,6 +1,14 @@
 import path from 'node:path'
 import { readBoundedResponseText } from './bounded-response'
-import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import {
+  appendSafeUtf8FileSync,
+  assertSafeDataFile,
+  ensureSafeDataDirectory,
+  localPathPresentSync,
+  readSafeUtf8File,
+  removeSafeDataFile,
+  writeAtomicSafeUtf8File,
+} from './safe-local-data'
 import {
   addUsageEvent,
   buildUsageStatsPath,
@@ -50,7 +58,7 @@ export interface UsageStatsReporter {
   stop(): void
   /** 跑一次「今天发了没有，没发就发」。定时器调它，测试也直接调。 */
   runOnce(): Promise<UsageStatsRunResult>
-  /** 客户刚在设置里关掉开关：攒着的计数和本机那份当场丢掉，不等下一次定时检查。 */
+  /** 关掉开关就作废全部计数，只保留上次成功的日期，避免当天重新打开后重复上报。 */
   discard(): Promise<void>
   /** 已排队的读写都做完时兑现；测试用。 */
   idle(): Promise<void>
@@ -135,8 +143,9 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   // Re-enabling never authorizes an earlier snapshot or lets a late response
   // subtract counters collected under the new preference.
   let consent = new AbortController()
-  // 关掉开关后本机那份删过一次就不再删：每次定时检查都去删一个不存在的文件没有意义。
-  let discarded = false
+  const discardPath = `${options.filePath}.discard`
+  let reset: 'unchecked' | 'pending' | 'cleared' = 'unchecked'
+  let checking = false
   let queue: Promise<unknown> = Promise.resolve()
   let timer: NodeJS.Timeout | null = null
   let running = false
@@ -151,40 +160,70 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
 
   async function load(): Promise<UsageStatsState> {
     if (cached) return cached
-    try {
-      const content = await readSafeUtf8File(options.filePath, storeLabel, maxStoreBytes)
-      cached = content === null ? emptyUsageStatsState() : parseUsageStatsState(content)
-    } catch {
-      cached = emptyUsageStatsState()
-    }
+    // A temporary read error must not erase the date of a previous delivery.
+    const content = await readSafeUtf8File(options.filePath, storeLabel, maxStoreBytes)
+    cached = content === null ? emptyUsageStatsState() : parseUsageStatsState(content)
     return cached
   }
 
   async function persist(next: UsageStatsState): Promise<void> {
     cached = next
-    discarded = false
+    if (reset === 'cleared') reset = 'unchecked'
     ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
     await writeAtomicSafeUtf8File(options.filePath, serializeUsageStatsState(next), storeLabel)
   }
 
-  // 客户关掉开关：攒着的计数和本机那份一起丢掉，不留到下次打开。
+  // Run inside the disk queue, before either a new event or a send can use
+  // the old file. A failed replacement leaves both the marker and the
+  // in-memory veto in place. Retrying a completed reset is harmless.
+  async function finishDiscard(): Promise<boolean> {
+    try {
+      if (reset === 'cleared') return true
+      if (reset !== 'pending' && (cached || !assertSafeDataFile(discardPath, storeLabel))) return true
+      reset = 'pending'
+      if (cached || assertSafeDataFile(options.filePath, storeLabel)) {
+        const { lastSentDay } = await load()
+        await persist({ ...emptyUsageStatsState(), lastSentDay })
+        // With no successful day there is nothing to keep. Even if removal
+        // fails, the file already contains no counters.
+        if (!lastSentDay) await removeSafeDataFile(options.filePath, storeLabel)
+      }
+      await removeSafeDataFile(discardPath, storeLabel)
+      reset = 'cleared'
+      return true
+    } catch (error) {
+      options.onLocalFailure?.(error)
+      return false
+    }
+  }
+
   function discard(): Promise<void> {
     const previous = consent
     consent = new AbortController()
     previous.abort()
+    if (reset === 'unchecked') {
+      reset = 'pending'
+      // The settings listener is synchronous. Leave an empty, durable marker
+      // before returning to it, even if an earlier write is still in flight.
+      try {
+        if (cached || localPathPresentSync(options.filePath)) {
+          ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
+          appendSafeUtf8FileSync(discardPath, '', storeLabel, { durable: true })
+        }
+      } catch (error) {
+        options.onLocalFailure?.(error)
+      }
+    }
     return serial(async () => {
-      // 排在先前的写入之后判断。删除没成功时，下次仍要试。
-      if (discarded) return
-      cached = emptyUsageStatsState()
-      await removeSafeDataFile(options.filePath, storeLabel)
-      discarded = true
-    }).catch((error: unknown) => { options.onLocalFailure?.(error) })
+      await finishDiscard()
+    })
   }
 
   function record(event: UsageStatsEvent): void {
     if (stopped || !options.isEnabled()) return
     const { signal } = consent
     void serial(async () => {
+      if (signal.aborted || !await finishDiscard()) return
       const at = now().getTime()
       const state = withoutExpiredCounters(await load(), at)
       if (signal.aborted) return
@@ -197,9 +236,20 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       await discard()
       return 'disabled'
     }
-    const { signal } = consent
+    // The disk queue is released during collection and delivery.
+    if (checking) return 'skipped'
+    checking = true
+    try {
+      return await sendIfDue(consent.signal)
+    } finally {
+      checking = false
+    }
+  }
+
+  async function sendIfDue(signal: AbortSignal): Promise<UsageStatsRunResult> {
     const day = usageStatsDay(now())
     const prepared = await serial(async () => {
+      if (signal.aborted || !await finishDiscard()) return 'disabled'
       const state = withoutExpiredCounters(await load(), now().getTime())
       if (signal.aborted || state.lastSentDay === day) return null
       const attempts = state.attemptDay === day ? state.attempts : 0
@@ -208,7 +258,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       await persist({ ...state, attemptDay: day, attempts: attempts + 1 })
       return state.counters
     })
-    if (signal.aborted) return 'disabled'
+    if (signal.aborted || prepared === 'disabled') return 'disabled'
     if (!prepared) return 'skipped'
     const pathName = buildUsageStatsPath(day, await options.collect(), prepared)
     if (!pathName) return 'skipped'
@@ -250,6 +300,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       if (running || stopped) return
       running = true
       if (!options.isEnabled()) void discard()
+      else void serial(finishDiscard)
       schedule(options.initialDelayMs ?? defaultInitialDelayMs)
     },
     stop() {

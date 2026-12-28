@@ -1,8 +1,12 @@
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
+import { buildSync } from 'esbuild'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as localData from './safe-local-data'
 import { usageEventForOperation, usageMaxAttemptsPerDay, type UsageStatsSnapshot } from './usage-stats'
 import { createMainStallMonitor, createUsageStatsReporter, type UsageStatsReporterOptions } from './usage-stats-reporter'
 
@@ -131,6 +135,45 @@ describe('usage stats reporter', () => {
     expect(fetch.calls.map((call) => new URL(call.url).origin)).toEqual(['https://updatesnew.shenfengwl.fun', 'https://xm-direct.solov.cc'])
     expect(pathOf(fetch.calls[1])).toBe(pathOf(fetch.calls[0]))
     expect(onSendFailure).toHaveBeenCalledTimes(1)
+  })
+
+  it('limits overlapping checks to one delivery per UTC day', async () => {
+    const fetch = fakeFetch()
+    const { reporter } = reporterWith({ fetchImpl: fetch.fetchImpl })
+    const results = await Promise.all([reporter.runOnce(), reporter.runOnce()])
+    expect(fetch.calls).toHaveLength(1)
+    expect(results.sort()).toEqual(['sent', 'skipped'])
+  })
+
+  it('keeps only the successful UTC day through opt-out, restart and another opt-in', async () => {
+    const fetch = fakeFetch()
+    let enabled = true
+    const options = { fetchImpl: fetch.fetchImpl, isEnabled: () => enabled }
+    const { reporter, filePath } = reporterWith(options)
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await reporter.idle()
+    enabled = false
+    await reporter.discard()
+    expect(readState(filePath)).toEqual({
+      version: 1, lastSentDay: '20261027', attemptDay: null, attempts: 0, counters: {}, countersSince: null,
+    })
+    enabled = true
+    await expect(reporter.runOnce()).resolves.toBe('skipped')
+    reporter.stop()
+
+    enabled = false
+    const restarted = reporterWith(options)
+    await restarted.reporter.discard()
+    enabled = true
+    restarted.reporter.record({ kind: 'hang', hang: 'unresponsive' })
+    restarted.setNow('2026-10-27T23:59:59.999Z')
+    await expect(restarted.reporter.runOnce()).resolves.toBe('skipped')
+    expect(fetch.calls).toHaveLength(1)
+    restarted.setNow('2026-10-28T00:00:00.000Z')
+    await expect(restarted.reporter.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls).toHaveLength(2)
+    expect(pathOf(fetch.calls[1])).toMatch(/\/h-w~1$/)
   })
 
   it('never follows a redirect and does not resend the day another way after one', async () => {
@@ -349,6 +392,86 @@ describe('usage stats reporter', () => {
       expect(fs.existsSync(filePath)).toBe(false)
     } finally {
       remove.mockRestore()
+    }
+  })
+
+  it('discards revoked counters before the first new record in a different process after a failed reset', async () => {
+    const fetch = fakeFetch()
+    let enabled = true
+    const onLocalFailure = vi.fn()
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled, onLocalFailure })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await reporter.idle()
+    enabled = false
+    const busy = new Error('busy')
+    const replace = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockRejectedValue(busy)
+    const remove = vi.spyOn(localData, 'removeSafeDataFile').mockRejectedValue(busy)
+    try {
+      await reporter.discard()
+      expect(onLocalFailure).toHaveBeenCalledWith(busy)
+      expect(readState(filePath).counters).toEqual({ 'h~s': 1 })
+      enabled = true
+      reporter.stop()
+    } finally {
+      replace.mockRestore()
+      remove.mockRestore()
+    }
+    expect(fetch.calls).toHaveLength(0)
+
+    const entry = path.join(directory, 'reporter.cjs')
+    buildSync({ entryPoints: ['electron/usage-stats-reporter.ts'], bundle: true, platform: 'node', outfile: entry })
+    const { stdout } = await promisify(execFile)(process.execPath, ['-e', `
+      const { createUsageStatsReporter } = require(process.argv[1])
+      const reporter = createUsageStatsReporter({
+        filePath: process.argv[2],
+        now: () => new Date('2026-10-27T04:00:00Z'),
+        isEnabled: () => true,
+        collect: async () => JSON.parse(process.argv[3]),
+        fetchImpl: async url => { console.log(new URL(url).pathname); return new Response('', { status: 404 }) },
+      })
+      reporter.record({ kind: 'hang', hang: 'unresponsive' })
+      reporter.runOnce().then(result => console.log(result))
+    `, entry, filePath, JSON.stringify(snapshot())], { windowsHide: true, timeout: 15_000 })
+    expect(stdout.trim().split(/\r?\n/)).toEqual([expect.stringMatching(/\/h-w~1$/), 'sent'])
+    expect(readState(filePath)).toMatchObject({ lastSentDay: '20261027', counters: {} })
+  })
+
+  it('blocks reporting until the reset succeeds and keeps the previous delivery day', async () => {
+    const fetch = fakeFetch()
+    let enabled = true
+    const options = { fetchImpl: fetch.fetchImpl, isEnabled: () => enabled }
+    const { reporter } = reporterWith(options)
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await reporter.idle()
+    const replace = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockRejectedValue(new Error('busy'))
+    const remove = vi.spyOn(localData, 'removeSafeDataFile').mockRejectedValue(new Error('busy'))
+    const restarted = reporterWith(options)
+    try {
+      enabled = false
+      await reporter.discard()
+      reporter.stop()
+      enabled = true
+      await expect(restarted.reporter.runOnce()).resolves.toBe('disabled')
+      restarted.setNow('2026-10-28T00:00:00Z')
+      await expect(restarted.reporter.runOnce()).resolves.toBe('disabled')
+      expect(fetch.calls).toHaveLength(1)
+    } finally {
+      replace.mockRestore()
+      remove.mockRestore()
+    }
+    restarted.reporter.stop()
+    const recovered = reporterWith(options)
+    recovered.reporter.start()
+    try {
+      await recovered.reporter.idle()
+      expect(readState(recovered.filePath).counters).toEqual({})
+      await expect(recovered.reporter.runOnce()).resolves.toBe('skipped')
+      recovered.setNow('2026-10-28T00:00:00Z')
+      await expect(recovered.reporter.runOnce()).resolves.toBe('sent')
+      expect(pathOf(fetch.calls[1])).toMatch(/\/h-0$/)
+    } finally {
+      recovered.reporter.stop()
     }
   })
 
