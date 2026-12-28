@@ -867,6 +867,66 @@ export interface ChatConversationListPage {
   readonly hasMore: boolean
 }
 
+export interface ChatListProjectsInput {
+  /** 省略时合并当前账号下所有工具的对话，供搜索使用。 */
+  readonly providerId?: string
+  /** 只能接着同一次工具筛选翻页。 */
+  readonly cursor?: string
+  /** 默认 50 个项目，最多 200 个。 */
+  readonly limit?: number
+}
+
+export interface ChatProjectSummary {
+  /** 同一账号各工具共用的列表编号。不能用它打开目录或创建对话。 */
+  readonly projectId: string
+  readonly displayName: string
+  readonly isDefaultWorkspace: boolean
+  readonly conversationCount: number
+  /** 筛选后最近一条对话的更新时间。 */
+  readonly updatedAt: string
+  /** 与 listConversations 的结果按编号关联，不按可能重名的显示名关联。 */
+  readonly conversationIds: readonly string[]
+}
+
+export interface ChatProjectListPage {
+  readonly items: readonly ChatProjectSummary[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+/** 主程序和预览共用分页规则。先筛工具、归组，再分页，避免一组被对话分页截断。 */
+export function buildChatProjectPage<T extends Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>>(
+  records: readonly T[],
+  { providerId, cursor, limit = 50 }: ChatListProjectsInput,
+  projectIdFor: (record: T) => string,
+): ChatProjectListPage | null {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null
+  type Group = Omit<ChatProjectSummary, 'conversationCount' | 'conversationIds'> & { conversationIds: string[] }
+  const groups = new Map<string, Group>()
+  const ordered = records.filter(record => providerId === undefined || record.providerId === providerId)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
+  for (const record of ordered) {
+    const projectId = projectIdFor(record)
+    const group = groups.get(projectId)
+    if (group) {
+      group.conversationIds.push(record.conversationId)
+    } else {
+      const { displayName, isDefaultWorkspace } = record.projectFolder
+      groups.set(projectId, {
+        projectId, isDefaultWorkspace, displayName: isDefaultWorkspace ? '未选择文件夹' : displayName,
+        updatedAt: record.updatedAt, conversationIds: [record.conversationId],
+      })
+    }
+  }
+  const projects = [...groups.values()]
+  const pageCursor = (item: Group) => (providerId ?? 'all') + '.' + item.projectId
+  const start = cursor === undefined ? 0 : projects.findIndex(item => pageCursor(item) === cursor) + 1
+  if (cursor !== undefined && !start) return null
+  const items = projects.slice(start, start + limit).map(item => ({ ...item, conversationCount: item.conversationIds.length }))
+  const hasMore = start + items.length < projects.length
+  return { items, hasMore, nextCursor: hasMore ? pageCursor(items[items.length - 1]) : null }
+}
+
 export interface ChatCreateConversationInput {
   readonly providerId: string
   readonly billingSourceKind?: ChatBillingSourceKind
@@ -1285,4 +1345,9 @@ export interface ChatDomainService {
   startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
   stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
+}
+
+/** 只在主窗口的对话列表提供项目分组。内部托管的对话不进入这个列表。 */
+export interface ChatBridgeService extends ChatDomainService {
+  listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
 }
