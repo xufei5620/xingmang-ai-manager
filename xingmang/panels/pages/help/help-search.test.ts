@@ -17,6 +17,12 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('directs usage questions to individual requests, not a conversation rollup', () => {
+    const text = article('usage').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/使用记录.*请求编号.*扣费方式/)
+    expect(text).not.toContain('按对话汇总')
+  })
+
   it('uses actual installation, download and diagnostic controls', () => {
     const steps = article('tool-install').steps
     expect(steps.map(({ text, action }) => text + action?.label).join('')).not.toMatch(/选择安装位置|其他磁盘|2 GB|自动补全/)

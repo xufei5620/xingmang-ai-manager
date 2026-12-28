@@ -208,7 +208,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     supportTopic: 'billing',
     title: '查看每次使用的费用',
     keywords: '扣费 花费 用量 贵 账单 明细',
-    steps: [{ text: '用量明细按对话汇总，可展开查看每次请求的模型、输入与输出。', action: { label: '用量明细', target: 'usage' } }],
+    steps: [{ text: '在“用量明细”的“使用记录”里选择日期，按时间或请求编号找到这次请求。展开该条记录，查看扣费方式和金额。一次对话可能有多条记录。', action: { label: '用量明细', target: 'usage' } }],
   },
   {
     id: 'subscription',
