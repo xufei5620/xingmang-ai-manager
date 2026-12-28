@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAiChatService } from '../ai-chat-service'
 import { AI_CHAT_LIMITS } from '../ai-chat-protocol'
+import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { createUnattendedModelClient, unattendedModelLimits, type UnattendedModelRequest } from './client'
 
 const models: Record<string, string[]> = { 'claude-group': ['claude-sonnet-5'], 'codex-group': ['gpt-6.1-sol'], other: ['deepseek-flash'] }
@@ -57,6 +59,31 @@ describe('unattended model client', () => {
     await expect(unread.client.complete(request())).rejects.toMatchObject({ kind: 'not-sent', message: '暂时没读到，请重试' })
     expect(unread.fetch).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('keeps a key limit local to the affected group and reads it again after the limit changes', async () => {
+    const { client, listModels, fetch } = setup(async () => sse('好'))
+    listModels.mockImplementation(async (group) => {
+      if (group === 'codex-group') throw new ChatKeyQuotaExhaustedError()
+      // 别的分组也有 GPT，不能在首选分组额度用完时改用它。
+      return [...(models[group] ?? []), 'gpt-6.1-sol']
+    })
+    const onHandedOver = vi.fn(async () => undefined)
+    const [options] = await Promise.all([
+      client.listOptions(),
+      expect(client.complete(request({ family: 'gpt', onHandedOver }))).rejects.toMatchObject({
+        kind: 'not-sent', reason: 'other', message: relayQuotaFailureMessages.keyLimit,
+      }),
+    ])
+    expect(options.find(({ family }) => family === 'gpt')).toMatchObject({ available: false, unavailableReason: relayQuotaFailureMessages.keyLimit })
+    expect(options.find(({ family }) => family === 'claude')).toMatchObject({ available: true, unavailableReason: null })
+    expect(listModels.mock.calls.filter(([group]) => group === 'codex-group')).toHaveLength(1)
+    expect(onHandedOver).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    listModels.mockImplementation(async (group) => models[group] ?? [])
+    await expect(client.complete(request({ family: 'gpt', onHandedOver }))).resolves.toBe('好')
+    expect(onHandedOver).toHaveBeenCalledWith({ group: 'codex-group', model: 'gpt-6.1-sol' })
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 
   it('refuses material over its own limit before asking anything', async () => {
