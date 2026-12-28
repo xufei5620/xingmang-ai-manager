@@ -52,6 +52,13 @@ describe('sidebar', () => {
     expect(html).toContain('aria-label="Alex 的账号"')
   })
 
+  it('offers a restart only once a new version is ready, and says which one even as an icon', () => {
+    expect(render()).not.toContain('重启更新')
+    const update = { version: '1.0.1', onRestart: doNothing }
+    expect(readButtons(render({ update }))).toContain('重启更新到 1.0.1')
+    expect(render({ update, collapsed: true })).toContain('data-tip="重启更新到 1.0.1"')
+  })
+
   it('still warns about a low balance when collapsed, where the balance itself is hidden', () => {
     expect(render({ collapsed: true })).not.toContain('去充值')
     expect(render({ collapsed: true, account: lowBalanceAccount })).toContain('余额 $0.86，去充值')

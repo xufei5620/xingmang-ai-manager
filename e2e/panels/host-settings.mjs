@@ -1068,6 +1068,54 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByRole('button', { name: '余额充值' }).count(), 0)
   })
 
+  check('a downloaded update can be installed from the sidebar, after saying what the system will ask for', async (page) => {
+    await openHost(page)
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await page.getByRole('button', { name: '版本 1.0.0' }).waitFor()
+    assert.equal(await restart.count(), 0)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.1' }))
+    await restart.waitFor()
+    // 刚冒出来就落在它上面的那一下，是冲着别处去的。
+    await restart.dispatchEvent('click')
+    const question = page.getByRole('dialog', { name: '重启更新' })
+    assert.equal(await question.count(), 0)
+    await readTheQuestion(page)
+    // 双击的第二下不能把确认也点掉。
+    await restart.dblclick()
+    await question.getByText('重启后可能弹出系统密码框').waitFor()
+    await question.getByRole('button', { name: '稍后' }).click()
+    await question.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'install'), [])
+    await restart.click()
+    await readTheQuestion(page)
+    await question.getByRole('button', { name: '立即重启' }).click()
+    await question.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'install'), [[]])
+  })
+
+  check('an update that would not install from the sidebar opens the page that says why', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.emit('updates', { type: 'update-changed', snapshot: { state: { status: 'ready', version: '1.0.1' }, currentVersion: '1.0.0', releases: [], required: false, needsSystemInstaller: false, installNote: null } }))
+    const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+    await restart.waitFor()
+    await readTheQuestion(page)
+    await restart.click()
+    assert.deepEqual(await called(page, 'install'), [[]])
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', failedStep: 'install', message: '安装程序被系统拦下' }))
+    await settings(page).getByText('安装程序被系统拦下').waitFor()
+    assert.equal(await restart.count(), 0)
+  })
+
+  check('the version in the corner opens the update page, and a failed download stays quiet', async (page) => {
+    await openHost(page)
+    const version = page.getByRole('button', { name: '版本 1.0.0' })
+    await version.waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '网络中断' }))
+    assert.equal(await settings(page).count(), 0)
+    await version.click()
+    await settings(page).getByRole('heading', { name: '版本更新' }).waitFor()
+  })
+
   check('a conversation that starts again while its removal is being confirmed stays in the list', async (page) => {
     await openSettings(page, { answered: true })
     await page.keyboard.press('Escape')

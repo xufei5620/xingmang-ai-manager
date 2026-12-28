@@ -22,6 +22,7 @@ import { teamworkCard } from '../pages/app-center/app-presentation'
 import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
+import { RestartNoteDialog } from '../pages/settings/UpdateDialogs'
 import type { SettingsActionResult } from '../pages/settings/use-settings-action'
 import { Popover } from '../ui/Popover'
 import { useToast, type ToastMessage } from '../ui/Toast'
@@ -60,6 +61,7 @@ import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
+import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
@@ -225,6 +227,9 @@ export function HostApp(props: HostAppProps) {
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
   useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
+  const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
+  /** 重启前还有一句要先告诉客户，正写在屏幕上。 */
+  const [readingRestartNote, setReadingRestartNote] = useState(false)
   const unsaved = useUnsavedWork({
     accountScope: place.scope,
     closeWindow: domains && readyDomains.includes('closeWindow') ? domains.closeWindow : null,
@@ -696,6 +701,7 @@ export function HostApp(props: HostAppProps) {
           onOpen: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
         } : undefined,
       }}
+      version={{ current: appUpdate.currentVersion ?? undefined, onOpen: () => openSection('updates') }}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
@@ -704,6 +710,7 @@ export function HostApp(props: HostAppProps) {
         account,
         activeId: trail.current === 'teamwork' && conversationId === null ? 'apps' : trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,
+        update: appUpdate.ready ? { version: appUpdate.ready.version, onRestart: () => appUpdate.ready?.note ? setReadingRestartNote(true) : leavingText.guard(appUpdate.install) } : undefined,
         onNoticeAction: signInRetry.retry,
         agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
         agentsHighlighted: upgradeNotice,
@@ -796,6 +803,17 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {settingsDialog}
+          {readingRestartNote && appUpdate.ready?.note && (
+            <RestartNoteDialog
+              version={appUpdate.ready.version}
+              note={appUpdate.ready.note}
+              onRestart={() => {
+                setReadingRestartNote(false)
+                leavingText.guard(appUpdate.install)
+              }}
+              onClose={() => setReadingRestartNote(false)}
+            />
+          )}
           {hostState.phase === 'expired' && activeBridge && (
             <HostRelogin
               account={activeBridge.account}

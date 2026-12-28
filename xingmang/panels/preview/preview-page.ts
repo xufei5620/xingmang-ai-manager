@@ -21,6 +21,8 @@ export interface ShellLook {
   notice?: SidebarNotice
   /** 窗口顶上那一行公告，不写就空着。 */
   news?: string
+  /** 下好的新版本，不写就没有“重启更新”。 */
+  updateVersion?: string
   /** 不写就是全部开放。 */
   openFeatures?: OpenFeatures
   /** 打开画面以后依次点哪些按钮，按它们的读屏名字或字找。 */

@@ -23,6 +23,14 @@
     "page": "home",
     "script": "S.news=NEWS"
   },
+  "顶部栏2_公告和更新": {
+    "page": "home",
+    "script": "S.news=NEWS;S.update='1.0.1'"
+  },
+  "顶部栏3_公告和更新_深色": {
+    "page": "home",
+    "script": "S.news=NEWS;S.update='1.0.1';S.theme='dark'"
+  },
   "首页6_搜索": {
     "page": "home",
     "script": "S.pop='search'"

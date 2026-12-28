@@ -90,7 +90,7 @@ export default function register({ check, open }) {
   }
 
   check('the window can still be dragged by the sidebar, and by the top edge while a dialog is open', async (page) => {
-    for (const scenario of ['首页', '顶部栏1_公告']) {
+    for (const scenario of ['首页', '顶部栏1_公告', '顶部栏2_公告和更新']) {
       await open(scenario)
       assert.deepEqual((await page.evaluate(measure)).lost, [], scenario)
     }

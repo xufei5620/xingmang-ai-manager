@@ -7,12 +7,13 @@ import { Avatar } from '../ui/Avatar'
 import { AppTile } from '../ui/AppTile'
 import { classNames } from '../ui/class-names'
 import { Button, IconButton } from '../ui/controls'
+import { useDeliberateClick } from '../ui/deliberate-click'
 import { Icon } from '../ui/Icon'
 import { CountBadge } from '../ui/marks'
 import { formatBalance } from './balance'
 import { isPageOpen, type SidebarAppId } from './features'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
-import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps } from './types'
+import type { SidebarApp, SidebarEntry, SidebarNotice, SidebarProps, SidebarUpdate } from './types'
 
 interface SidebarRefs {
   accountRef?: RefObject<HTMLButtonElement | null>
@@ -38,6 +39,17 @@ function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collap
       <span className="xm-spacer"><b>{notice.title}</b><small>{notice.detail}</small></span>
       {onAction && <button type="button" onClick={onAction}>{notice.actionLabel}</button>}
     </div>
+  )
+}
+
+/** 收成图标时只剩那个圆角方块，停上去写着是哪一版。它是自己冒出来的，刚出来那半秒的点击是冲着别处去的，不能把软件重启了。 */
+function UpdateRow({ update }: { update: SidebarUpdate }) {
+  const press = useDeliberateClick()
+  const label = `重启更新到 ${update.version}`
+  return (
+    <button type="button" className="xm-update" aria-label={label} data-tip={label} onClick={(event) => press(event, update.onRestart)}>
+      <span className="mark"><Icon name="refresh-cw" size={16} /></span><b>重启更新</b><small>{update.version}</small>
+    </button>
   )
 }
 
@@ -106,6 +118,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
       </div>
       <span className="xm-spacer" />
       {notice && <Notice notice={notice} collapsed={collapsed} onAction={props.onNoticeAction} />}
+      {props.update && <UpdateRow update={props.update} />}
       {openFeatures.has('agents') && (
         <button
           ref={props.agentsRef}

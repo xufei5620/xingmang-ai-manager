@@ -17,6 +17,8 @@ const home: PreviewPage = {
     首页8_更换背景: { scene: { ...weekday, scene: 'kites' }, open: '更换背景' },
     首页9_选择城市: { scene: { ...weekday, scene: 'kites' }, open: ['更换背景', '杭州'] },
     顶部栏1_公告: { scene: monday, news: sampleNews },
+    顶部栏2_公告和更新: { scene: monday, news: sampleNews, updateVersion: '1.0.1' },
+    顶部栏3_公告和更新_深色: { theme: 'dark', scene: { ...monday, time: 'night' }, news: sampleNews, updateVersion: '1.0.1' },
     首页_深色: { theme: 'dark', scene: { ...monday, time: 'night' } },
     首页背景_1周一_折纸鸟: { scene: monday },
     首页背景_2周二_纸飞机: { scene: { ...weekday, scene: 'paper-planes' } },

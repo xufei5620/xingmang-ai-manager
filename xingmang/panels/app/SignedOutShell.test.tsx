@@ -308,6 +308,7 @@ describe('SignedOutShell', () => {
         windowActions={windowActions}
         toast={{ key: 1, text: '已保存' }}
         topBar={{}}
+        version={{ onOpen: () => undefined }}
         sidebar={{
           openFeatures: allFeatures,
           entries: sidebarEntries,
@@ -386,6 +387,7 @@ describe('SignedOutShell', () => {
         theme="light"
         windowActions={windowActions}
         topBar={{}}
+        version={{ onOpen: () => undefined }}
         sidebar={{
           openFeatures: allFeatures,
           entries: sidebarEntries,

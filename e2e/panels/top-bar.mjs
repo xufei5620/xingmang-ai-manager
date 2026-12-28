@@ -34,6 +34,30 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  for (const [width, height] of windows) {
+    for (const platform of ['windows', 'macos']) {
+      check(`the version stays in the bottom right corner and the restart stays in reach at ${width}x${height} on ${platform}`, async (page) => {
+        await page.setViewportSize({ width, height })
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        await visit(page, `/xingmang/panels/preview/index.html?platform=${platform}&scenario=${encodeURIComponent('顶部栏2_公告和更新')}`, '.xm-versionbar button')
+        const version = page.getByRole('button', { name: '版本 1.0.0' })
+        const [corner, main, sidebar] = await Promise.all([version, page.locator('main.xm-main'), page.locator('.xm-sidebar')].map(boxOf))
+        assert.ok(corner.top >= main.bottom && corner.bottom <= height && corner.right <= width && corner.right > width - 24, JSON.stringify({ corner, main }))
+        const restart = page.getByRole('button', { name: '重启更新到 1.0.1' })
+        const row = await boxOf(restart)
+        assert.ok(row.left >= sidebar.left && row.right <= sidebar.right && row.bottom <= height, JSON.stringify({ row, sidebar }))
+        await restart.click({ trial: true })
+        // 收成图标以后字没有了，停上去要说清是哪一版。
+        if (width < 1180) {
+          await restart.hover()
+          await page.locator('.xm-tooltip').getByText('重启更新到 1.0.1').waitFor()
+        }
+        await version.click()
+        await page.getByRole('dialog', { name: '设置' }).getByRole('heading', { name: '版本更新' }).waitFor()
+      })
+    }
+  }
+
   // 系统按固定的屏幕像素把三个按钮画在左上角：从 (16, 14) 起，三个 14 像素的圆，隔 6 像素。窗口放大时页面会跟着变大，不放大时最挤。
   check('nothing on the page sits under the three window buttons macOS draws', async (page) => {
     for (const [width, height] of windows) {

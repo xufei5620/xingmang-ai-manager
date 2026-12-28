@@ -1,5 +1,5 @@
-/* 左侧栏、主面板和窗口按钮。--bar 是最上面那一条的高，主面板、弹出菜单和提示都从它下面开始 */
-.xm-app { --bar: 44px; }
+/* 左侧栏、主面板和窗口按钮。--bar 是最上面那一条的高，主面板、弹出菜单和提示都从它下面开始；--foot 是写版本号的最下面那一条 */
+.xm-app { --bar: 44px; --foot: 30px; }
 .xm-sidebar {
   position: absolute;
   left: 0;
@@ -80,6 +80,13 @@
 .xm-notice small { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
 .xm-notice > button { height: 30px; padding: 0 10px; border-radius: 9px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 13px; font-weight: 500; color: var(--ink); white-space: nowrap; flex: none; }
 
+/* 新版本下好了 */
+.xm-update { width: 100%; height: 42px; margin: 6px 0 8px; padding: 0 12px 0 7px; border-radius: 12px; display: flex; align-items: center; gap: 10px; flex: none; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), 0 1px 3px #12294d14; animation: xm-rise .2s ease-out; transition: box-shadow .14s; }
+.xm-update:hover { box-shadow: 0 0 0 1px var(--blue), 0 2px 8px #12294d1f; }
+.xm-update > .mark { width: 28px; height: 28px; border-radius: 9px; background: var(--primary); color: var(--on-primary); display: grid; place-items: center; flex: none; }
+.xm-update > b { flex: 1; font-size: 14px; white-space: nowrap; }
+.xm-update > small { font-size: 13px; color: var(--ink-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 .xm-sidebar .xm-nav-item { position: relative; }
 .xm-sidebar-scroll .xm-nav-item { scroll-margin-block: 28px; }
 .xm-sidebar .xm-nav-item > .xm-nav-label:has(+ .xm-count) { flex: 1; }
@@ -96,6 +103,9 @@
 .collapsed .xm-nav-item.account { flex: none; width: 44px; padding: 0 4px; }
 .collapsed .xm-sidebar-heading::after { opacity: 1; }
 .xm-nav-item.low-balance > svg { color: var(--danger); }
+.collapsed .xm-update { width: 44px; padding: 0; justify-content: center; background: none; box-shadow: none; }
+.collapsed .xm-update:hover { background: var(--hover-soft); }
+.collapsed .xm-update > :not(.mark) { display: none; }
 .collapsed .xm-notice { padding: 0; height: 41px; justify-content: center; border-radius: 11px; }
 
 .xm-main {
@@ -103,7 +113,7 @@
   left: 236px;
   right: 8px;
   top: var(--bar);
-  bottom: 8px;
+  bottom: var(--foot);
   border-radius: 18px;
   background: var(--panel);
   box-shadow: 0 0 0 1px var(--line), 0 10px 34px #12294d12;
@@ -153,7 +163,7 @@
   .xm-nav-item.minor { height: 34px; margin-bottom: 4px; }
 }
 @media (max-height: 699px) {
-  .xm-app { --bar: 40px; }
+  .xm-app { --bar: 40px; --foot: 28px; }
   .xm-nav-item { height: 35px; }
   .xm-nav-item.app { height: 39px; }
   .xm-sidebar-heading { padding-top: 7px; }
@@ -187,5 +197,6 @@
   .collapsed .xm-sidebar-heading { height: 14px; padding: 0; }
   .collapsed .xm-sidebar-heading::after { top: 6px; }
   .collapsed .xm-app-tile { transform: scale(.87); }
+  .collapsed .xm-update { height: 34px; margin-bottom: 4px; }
   .collapsed .xm-account-row { margin-top: 2px; }
 }

@@ -5,6 +5,7 @@ import { ShellOverlayRoot } from './ShellOverlayRoot'
 import { Sidebar } from './Sidebar'
 import { TopBar, type TopBarProps } from './TopBar'
 import type { DesktopPlatform, SidebarProps } from './types'
+import { VersionBar, type VersionBarProps } from './VersionBar'
 import type { WindowActions } from './WindowControls'
 
 interface AppShellProps {
@@ -19,6 +20,7 @@ interface AppShellProps {
   /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。打开着网页作品时不给，免得误按把它关掉。 */
   onBack?(): void
   topBar: TopBarProps
+  version: VersionBarProps
   windowActions: WindowActions
   maximized?: boolean
   children: ReactNode
@@ -85,6 +87,7 @@ export function AppShell(props: AppShellProps) {
         <div className="xm-drag-strip" />
         {props.children}
       </main>
+      <VersionBar {...props.version} />
     </ShellOverlayRoot>
   )
 }

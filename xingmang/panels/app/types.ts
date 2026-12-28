@@ -39,6 +39,11 @@ export interface SidebarNotice {
   actionLabel: string
 }
 
+export interface SidebarUpdate {
+  version: string
+  onRestart(): void
+}
+
 export interface SidebarProps {
   /** 没在里面的入口不显示，连同“我的应用”标题、AI 智能体和充值按钮。 */
   openFeatures: OpenFeatures
@@ -51,6 +56,8 @@ export interface SidebarProps {
   collapsed: boolean
   theme: 'light' | 'dark'
   notice?: SidebarNotice
+  /** 新版本下好了才给，左侧栏多出“重启更新”。 */
+  update?: SidebarUpdate
   /** “AI 智能体”右边的小标记，例如正在安装的进度圆环。 */
   agentsMark?: ReactNode
   /** 升级提示指着“AI 智能体”时，把那一行框出来。 */

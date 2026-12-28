@@ -19,6 +19,12 @@
 .xm-topbar-bell > i { position: absolute; right: 7px; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: #cf3f33; box-shadow: 0 0 0 2px var(--window-fade); }
 .xm-topbar .xm-window-controls { position: static; }
 
+/* 窗口最下面那一条，只写版本号。主面板本来就留着 8 像素的边，只多用二十来个像素 */
+.xm-versionbar { position: absolute; left: 236px; right: 8px; bottom: 0; height: var(--foot); display: flex; align-items: center; justify-content: flex-end; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.xm-app[data-collapsed='true'] .xm-versionbar { left: 68px; }
+.xm-versionbar > button { height: 24px; padding: 0 9px; border-radius: 7px; color: var(--ink-2); transition: .14s; }
+.xm-versionbar > button:hover { background: var(--hover-soft); color: var(--ink); }
+
 /* Mac：左侧栏收成图标时比系统那三个按钮还窄一点，从它们右边开始排 */
 [data-platform='macos'] .xm-topbar { padding-right: 12px; }
 [data-platform='macos'][data-collapsed='true'] .xm-topbar { padding-left: 16px; }

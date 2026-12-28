@@ -272,6 +272,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
         news: news !== undefined && <TopBarNews title={news} onOpen={() => { setNews(undefined); setDialog('announcement') }} onClose={() => setNews(undefined)} />,
         messages: openFeatures.has('messages') ? { unreadCount, open: panel === 'messages', onOpen: () => setPanel('messages') } : undefined,
       }}
+      version={{ current: '1.0.0', onOpen: () => goTo('updates') }}
       sidebar={{
         openFeatures,
         entries: sidebarEntries,
@@ -282,6 +283,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
         agentsMark: activeId === 'home' ? undefined : home.agentsMark,
         agentsHighlighted: activeId === 'home' && Boolean(home.agentsNotice),
         notice: scenario.notice,
+        update: scenario.updateVersion === undefined ? undefined : { version: scenario.updateVersion, onRestart: notYet },
         accountOpen: panel === 'account',
         onNavigate: (id) => goTo(id, 'sidebar'),
         onBrand: () => goTo('home', 'sidebar'),
