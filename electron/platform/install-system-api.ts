@@ -10,6 +10,7 @@ import type {
 import { AppSettingsStore } from '../app-settings'
 import { ipcEventChannels, type RendererNavigationTarget } from '../ipc-contract'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
+import { revealMainWindow } from '../window-recovery'
 import { platformChannels } from './contract'
 import { registerPlatformHandlers, type PlatformIpcLogger } from './ipc'
 import { PlatformSettingsStore } from './settings-store'
@@ -169,11 +170,7 @@ export function installPlatformSystemApi(
               ...store.read().notifications,
             }),
             focusMainWindow: () => {
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                if (mainWindow.isMinimized()) mainWindow.restore()
-                mainWindow.show()
-                mainWindow.focus()
-              }
+              if (mainWindow) revealMainWindow(mainWindow)
             },
             // 主进程只能认主窗口的页面：窗口被换成别处的地址时不发，同状态推送的口径。
             // 界面缩在托盘里被关掉的，先存着，重新加载好了再发（renderer-delivery-bridge.ts）；

@@ -67,6 +67,27 @@ describe('main process window events', () => {
     expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
   })
 
+  it('recovers the main controls on desktop, tray, notification and display changes', () => {
+    const { source } = mainSource()
+    expect(moduleFunction(source, 'focusExistingWindow').getText(source)).toContain('revealMainWindow(window)')
+    const startup = startupCallback(source).getText(source)
+    expect(startup).toContain('onOpen: showMainWindow')
+    expect(startup).toMatch(/const showMainWindow = \(\) => \{[^}]*revealMainWindow\(mainWindow\)/)
+    expect(startup).toMatch(/focusMainWindow: \(\) => \{[^}]*revealMainWindow\(managedMainWindow\)/)
+    expect(startup).toContain("screen.on('display-removed', onDisplaysChanged)")
+    expect(startup).toContain("screen.on('display-metrics-changed', onDisplaysChanged)")
+    expect(startup).toContain('recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)')
+    expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))')
+    expect(moduleFunction(source, 'recoverWindowPlacement').getText(source)).toContain('readUiScale: () => systemService.readStoredConfig().uiScale')
+  })
+
+  it('keeps the preferred normal bounds across cold starts while the display is smaller', () => {
+    const { source } = mainSource()
+    const create = moduleFunction(source, 'createWindow').getText(source)
+    expect(create).toContain('rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)')
+    expect(create).toContain('bounds: preferredWindowBounds(window, window.getNormalBounds())')
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [
