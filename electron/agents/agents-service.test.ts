@@ -1,12 +1,17 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
+import { createAccountWorkGate } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
-import { InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
+import { handOffInstallCancellation, InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import type { IpcHandlerContext } from '../ipc/handlers/context'
 import { registerExternalClientHandlers } from '../ipc/handlers/external-clients'
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
+import { createToolInstallBoard } from '../tool-install-board'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 
@@ -55,15 +60,17 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
   const confirmReplacement = vi.fn<AccountToolSetup['confirmReplacement']>(async () => undefined)
   const setupStates: Record<ActiveProviderId, ToolSetupState> = { claude: { kind: 'ready' }, codex: { kind: 'ready' }, grok: { kind: 'ready' } }
   const confirmExpiredKey = vi.fn<(name: string) => Promise<ExpiredKeyChoice>>(async () => 'cancel')
+  const assertInstallAccount = vi.fn(() => Promise.resolve())
+  const installHarness = vi.fn()
   const service = createAgentsService({
     platform: 'win32',
     homeDirectory: '/home/x',
-    operations: { run: run as never, assertInstallAccount: vi.fn(async () => undefined) },
+    operations: { run: run as never, assertInstallAccount },
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
       officialProviders: () => [],
-      harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: vi.fn() },
+      harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: installHarness },
       toolSetup: { whenReady, retry, confirmReplacement, states: () => setupStates },
     },
     captureAccount() {
@@ -88,7 +95,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
-  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, installed, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
 }
 
 afterEach(() => {
@@ -207,6 +214,8 @@ describe('agents service', () => {
       try {
         expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
         const result = await app.service.cancelInstall({ toolId })
+        expect(app.service.activeCount()).toBe(0)
+        expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' })
         checking.resolve()
         await new Promise<void>((resolve) => setImmediate(resolve))
         expect(install).not.toHaveBeenCalled()
@@ -228,6 +237,80 @@ describe('agents service', () => {
       }
     },
   )
+
+  describe.each(['codex', 'deepseek'] as const)('cancelling the account check for %s', (toolId) => {
+    async function startCheck() {
+      const first = deferred<void>()
+      const next = deferred<void>()
+      const install = vi.fn()
+      const onInstallFinished = vi.fn()
+      const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-install-check-')))
+      const installs = createToolInstallBoard({ filePath: path.join(root, 'unfinished.json') })
+      const app = createFixture({
+        'cli:install': async (_args, target) => {
+          await app.assertInstallAccount()
+          handOffInstallCancellation(target)
+          install()
+          app.installed.add(toolId)
+        },
+      }, undefined, { installs, onInstallFinished, beginAccountWork: gate.queue })
+      onTestFinished(async () => {
+        app.service.dispose()
+        await installs.whenSaved()
+        await fs.promises.rm(root, { recursive: true, force: true })
+      })
+      app.installHarness.mockImplementation(install)
+      app.assertInstallAccount.mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise)
+      await app.ready()
+      expect(await app.service.install({ toolIds: [toolId] })).toMatchObject({ ok: true })
+      expect(app.assertInstallAccount).toHaveBeenCalledTimes(1)
+      expect(installs.current(toolId)).toMatchObject({ page: 'agents', cancellable: true })
+      expect(await app.service.cancelInstall({ toolId })).toMatchObject({ ok: true })
+      return { ...app, first, next, install, onInstallFinished, installs }
+    }
+
+    it('releases the card and the shared install even when the check never answers', async () => {
+      const app = await startCheck()
+      expect(app.service.activeCount()).toBe(0)
+      expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' })
+      expect(app.installs.current(toolId)).toBeNull()
+      expect(app.installs.failure(toolId)).toBeNull()
+      expect(app.install).not.toHaveBeenCalled()
+      expect(app.onInstallFinished).not.toHaveBeenCalled()
+    })
+
+    it('ignores an approval one second after cancellation', async () => {
+      const app = await startCheck()
+      vi.useFakeTimers()
+      setTimeout(() => app.first.resolve(), 1000)
+      await vi.advanceTimersByTimeAsync(999)
+      expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(app.install).not.toHaveBeenCalled()
+      expect(app.whenReady).not.toHaveBeenCalled()
+      expect(app.notices()).toEqual([])
+      expect(app.onInstallFinished).not.toHaveBeenCalled()
+      expect(await app.statusOf(toolId)).toEqual({ kind: 'not-installed' })
+    })
+
+    it('lets a new install start immediately and ignores the first answer while the second check is pending', async () => {
+      const app = await startCheck()
+      await app.service.install({ toolIds: [toolId] })
+      expect(app.assertInstallAccount).toHaveBeenCalledTimes(2)
+      app.first.resolve()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(app.service.activeCount()).toBe(1)
+      expect(app.installs.current(toolId)).toMatchObject({ page: 'agents', cancellable: true })
+      expect(app.install).not.toHaveBeenCalled()
+      expect(app.notices()).toEqual([])
+      app.next.resolve()
+      await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+      expect(app.install).toHaveBeenCalledTimes(1)
+      expect(app.onInstallFinished).toHaveBeenCalledTimes(1)
+      expect(app.onInstallFinished).toHaveBeenCalledWith(expect.objectContaining({ succeeded: true }))
+    })
+  })
 
   it('installs only what is missing, and never starts the same tool twice', async () => {
     const gate = deferred<void>()

@@ -4,6 +4,7 @@ import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, Antigrav
 import type { AccountSourceSwitchResult } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
+import { raceAbort } from '../bounded-response'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
 import type { DiskSpaceReading } from '../disk-space'
@@ -365,12 +366,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** `work` 在换好文件以后还有别的事要做的，换好时叫一声 `changed`：等看清楚只等那以后的一遍。 */
-  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void) => Promise<void | 'delegated'>): void {
+  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated'>): void {
     const { target } = agentTools[id]
     if (target.kind === 'cli') delegated.stop(target.provider)
     const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
     tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
-    aborts.set(id, new AbortController())
+    const controller = new AbortController()
+    aborts.set(id, controller)
     // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
     if (deps.installs && task === 'install' && detectedStatus(id, facts).kind !== 'installed') {
       const run = deps.installs.start(id, 'agents', () => cancelOwnInstall(id))
@@ -384,7 +386,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       let look = null as Promise<void> | null
       let failure: ToolInstallFailure | undefined
       try {
-        handedOff = await work(() => { look = lookAfterChange(id) }) === 'delegated'
+        handedOff = await work(() => { look = lookAfterChange(id) }, controller.signal) === 'delegated'
         done = true
         if (task !== 'uninstall') deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
@@ -421,13 +423,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     })()
   }
 
-  async function installHarness(id: AgentToolId, target: RendererMessageTarget): Promise<void> {
-    await deps.operations.assertInstallAccount(id)
-    const stop = aborts.get(id)?.signal
+  async function installHarness(id: AgentToolId, target: RendererMessageTarget, stop: AbortSignal): Promise<void> {
     const work = deps.beginAccountWork()
     try {
       await deps.system.harness.install({
-        signal: stop ? AbortSignal.any([work.signal, stop]) : work.signal,
+        signal: AbortSignal.any([work.signal, stop]),
         run: (operation) => work.run(operation),
         isCurrent: () => work.isCurrent(),
       }, target, {
@@ -440,18 +440,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update'): Promise<string | undefined> {
+  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal): Promise<string | undefined> {
     const { target } = agentTools[id]
-    const progress = progressTarget(id)
-    // 点击安装时已经显示可取消。远程开关、账号检查通过之前，取消只属于本次任务。
-    // 更新可能要先卸后装，沿用安装器原有的取消边界。
-    if (task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity') {
-      const controller = aborts.get(id)
-      onInstallReady(progress, () => {
-        if (!controller || controller.signal.aborted || aborts.get(id) !== controller) throw new InstallCancelledError()
-        aborts.delete(id)
-      })
-    }
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
     switch (target.kind) {
@@ -477,13 +467,28 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return result.configureError ? `${spaced(id)}已安装，开始使用时会再次配置账号。` : undefined
       }
       case 'deepseek':
-        await installHarness(id, progress)
+        await installHarness(id, progress, signal)
     }
   }
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
-    begin(id, task, async (changed) => {
-      const unfinished = await runInstaller(id, task)
+    begin(id, task, async (changed, signal) => {
+      const { target } = agentTools[id]
+      const progress = progressTarget(id)
+      // 只在安装器接手前允许立即结束。更新可能先卸后装，Antigravity 不支持取消。
+      const checksInHandler = task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity'
+      if (target.kind === 'deepseek') {
+        await raceAbort(deps.operations.assertInstallAccount(id), signal)
+        signal.throwIfAborted()
+      } else if (checksInHandler) {
+        // 账号检查可能供多次安装共用。取消只结束本次等待，迟到的答复不能启动安装器。
+        onInstallReady(progress, () => {
+          if (signal.aborted || aborts.get(id)?.signal !== signal) throw new InstallCancelledError()
+          aborts.delete(id)
+        })
+      }
+      const installing = runInstaller(id, task, progress, signal)
+      const unfinished = await (checksInHandler ? raceAbort(installing, signal) : installing)
       if (unfinished) {
         notify(id, 'problem', unfinished)
         return
@@ -498,7 +503,6 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           return
         }
       }
-      const { target } = agentTools[id]
       if (target.kind === 'external') connectAfterLogin.add(target.tool)
       // 外部桌面应用这时候账号还没接好，不说已经能对话。
       notify(id, 'success', `${spaced(id)}${task === 'update' ? '已更新' : `已装好，可以开始${target.kind === 'external' ? '使用' : '对话'}`}`)
