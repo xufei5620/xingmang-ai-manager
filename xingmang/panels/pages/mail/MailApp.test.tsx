@@ -118,6 +118,13 @@ describe('MailApp', () => {
     expect(draw({ ...reportView, mailId: 'mia' }, { body: { ...mailBodies.mia!, translation: miaTranslation } })).toContain('aria-label="语言"')
   })
 
+  it('shows a translation that finished while the reader was away without another click', () => {
+    const html = draw({ ...reportView, mailId: 'mia' }, { body: { ...mailBodies.mia!, translation: miaTranslation } })
+    expect(html).toContain(miaTranslation.subject)
+    expect(html).toContain('由 AI 翻译，请以原文为准')
+    expect(html).not.toContain('翻译为中文')
+  })
+
   it('names the mailbox that failed and still shows the mail of the others', () => {
     const state = { ...mailState, mailboxes: mailState.mailboxes.map((box) => box.providerId === 'qq' ? { ...box, health: 'credential-invalid' as const } : box) }
     const html = draw(reportView, { state, report: partlyFailedReport })
@@ -199,6 +206,24 @@ describe('MailApp', () => {
     expect(html).toContain('value="58"')
     expect(html).toContain('value="语气客气一点"')
     expect(draw({ ...reportView, mailId: 'lin' }, { body: mailBodies.lin! }, replyWork)).not.toContain('value="58"')
+  })
+
+  it('keeps new replies locked for this mail only when viewing an earlier draft', () => {
+    const store = createReplyWorkStore()
+    store.change('chen', (work) => ({
+      ...work, chosen: 'option:accept', requested: 'custom:另约时间', drafts: {
+        'option:accept': { status: 'ready', pieces: [{ kind: 'text', text: '客户改过的报价' }], chineseMeaning: null },
+        'custom:另约时间': { status: 'writing' },
+      },
+    }))
+    const html = draw({ ...reportView, mailId: 'chen' }, { body: mailBodies.chen! }, store)
+    expect(html).toContain('客户改过的报价')
+    expect(html).toContain('生成中')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>婉拒</)
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>接受并报价</)
+    expect(html).toMatch(/<input(?=[^>]*自定义回复要求)[^>]*disabled=""/)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>生成草稿</)
+    expect(draw({ ...reportView, mailId: 'lin' }, { body: mailBodies.lin! }, store)).not.toMatch(/<button[^>]*disabled=""[^>]*>生成草稿</)
   })
 
   it('says a report or a mail could not be read instead of loading forever, and offers no paid run meanwhile', () => {

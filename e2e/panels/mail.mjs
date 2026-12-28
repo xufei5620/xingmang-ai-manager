@@ -47,6 +47,15 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
+    draftReply: async ({ mailId, source }) => {
+      const done = await new Promise((resolve) => { window.finishDraft = resolve })
+      return done ? ok((await fixtures()).sampleDraft(mailId, source)) : { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '草稿未生成' } }
+    },
+    translateMail: async () => {
+      const error = await new Promise((resolve) => { window.finishTranslation = resolve })
+      if (error) throw new Error('Lost translation reply')
+      return ok((await fixtures()).miaTranslation)
+    },
   }), {
     get: (target, name) => (...values) => {
       mailCalls.push(name)
@@ -256,6 +265,118 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
     assert.match(await page.getByRole('textbox', { name: '回复草稿，可编辑' }).textContent(), /谢谢/)
     assert.equal(await page.getByLabel('自定义回复要求').inputValue(), '再客气一点')
+  })
+
+  function checkReader(name, run) {
+    check(name, async (shared) => {
+      await openMail('应用4_邮件汇报_4今日汇报')
+      const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
+      try {
+        await page.addInitScript(installFakeHost)
+        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+        const button = (name) => page.getByRole('button', { name, exact: typeof name === 'string' })
+        const entry = button('邮件汇报')
+        const calls = (method) => page.evaluate((key) => window.mailCalls.filter((name) => name === key).length, method)
+        await entry.click()
+        await run(page, button, calls)
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  checkReader('mail allows reading a finished draft but blocks a second request until success or failure', async (page, button, calls) => {
+    await button(/订购 40 只茶杯/).click()
+    const ready = button('接受并报价')
+    const later = button('接受，延后交付')
+    const instruction = page.getByLabel('自定义回复要求')
+    const generate = button('生成草稿')
+    await ready.click()
+    await page.evaluate(() => window.finishDraft(true))
+    await page.getByLabel('填写价格').fill('58')
+    await instruction.fill('语气客气一点')
+    await later.click()
+    await page.getByText('生成中', { exact: true }).waitFor()
+    // 同时拦住直接提交表单和选另一种写法。已经写好的仍能打开和编辑。
+    await page.locator('.mail-instruction').evaluate((form) => form.requestSubmit())
+    await button('婉拒').evaluate((chip) => chip.click())
+    assert.equal(await calls('draftReply'), 2)
+    assert.equal(await button('婉拒').isDisabled(), true)
+    assert.equal(await instruction.isDisabled(), true)
+    assert.equal(await generate.isDisabled(), true)
+    await ready.click()
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
+    assert.equal(await generate.isDisabled(), true)
+    await page.evaluate(() => window.finishDraft(true))
+    await page.locator('.mail-instruction input:enabled').waitFor()
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
+    await later.click()
+    await page.getByText(/您好，来信收到/).waitFor()
+    assert.equal(await calls('draftReply'), 2)
+    await generate.click()
+    await page.evaluate(() => window.finishDraft(false))
+    await page.getByText('草稿未生成').waitFor()
+    assert.equal(await instruction.inputValue(), '语气客气一点')
+    assert.equal(await generate.isEnabled(), true)
+    assert.equal(await button('婉拒').isEnabled(), true)
+    assert.equal(await calls('draftReply'), 3)
+  })
+
+  checkReader('mail keeps a custom draft readable and reports the failure of another draft after leaving', async (page, button, calls) => {
+    await button(/订购 40 只茶杯/).click()
+    await page.getByLabel('自定义回复要求').fill('谢谢来信')
+    await button('生成草稿').click()
+    await page.evaluate(() => window.finishDraft(true))
+    await page.getByText(/您好，来信收到/).waitFor()
+    await button('婉拒').click()
+    await button('查看草稿').click()
+    await button('首页').first().click()
+    await page.locator('.mail-panel').waitFor({ state: 'detached' })
+    await button('邮件汇报').click()
+    await page.getByText(/您好，来信收到/).waitFor()
+    assert.equal(await button('接受并报价').isDisabled(), true)
+    await page.evaluate(() => window.finishDraft(false))
+    await page.locator('.mail-instruction input:enabled').waitFor()
+    assert.equal(await page.getByText('草稿未生成').isVisible(), true)
+    assert.equal(await page.getByText(/您好，来信收到/).isVisible(), true)
+    assert.equal(await calls('draftReply'), 2)
+  })
+
+  checkReader('mail shows a pending translation across pages and switches to the result without a second request', async (page, button, calls) => {
+    await button(/杂志申请刊登茶碗照片/).click()
+    await button('翻译为中文').click()
+    await button('翻译中').waitFor()
+    await button('首页').first().click()
+    await page.locator('.mail-panel').waitFor({ state: 'detached' })
+    await button('邮件汇报').click()
+    await page.locator('.mail-translate').waitFor()
+    assert.equal(await button('翻译中').isVisible(), true)
+    assert.equal(await button('翻译中').isDisabled(), true)
+    await page.evaluate(() => window.finishTranslation())
+    await page.getByText('希望在三月刊刊登您的茶碗作品').waitFor()
+    await page.getByRole('radio', { name: '原文' }).click()
+    await page.getByText('two pages, with your name').waitFor()
+    assert.equal(await calls('translateMail'), 1)
+  })
+
+  checkReader('mail unlocks translation after a lost reply and isolates late results across accounts', async (page, button, calls) => {
+    const open = () => button(/杂志申请刊登茶碗照片/).click()
+    await open()
+    await button('翻译为中文').click()
+    await page.evaluate(() => window.finishTranslation('lost'))
+    await page.getByText(/未收到结果，可能已扣费/).waitFor()
+    assert.equal(await calls('translateMail'), 1)
+    await button('翻译为中文').click()
+    await button('翻译中').waitFor()
+    await page.evaluate(() => window.signInAs(8, 2))
+    await page.locator('.mail-panel').waitFor({ state: 'detached' })
+    await button('邮件汇报').click()
+    await open()
+    await button('翻译为中文').waitFor()
+    await page.evaluate(() => window.finishTranslation())
+    await page.getByText('two pages, with your name').waitFor()
+    assert.equal(await button('翻译为中文').isEnabled(), true)
+    assert.equal(await calls('translateMail'), 2)
   })
 
   check('a half-written reply survives a renewed sign-in on another page, but not another customer', async (shared) => {

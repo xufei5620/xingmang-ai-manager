@@ -6,7 +6,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt, mailProviderNames } from './mail-view'
-import { readDraft, toDraftPieces, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
+import { readDraft, requestedDraft, toDraftPieces, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
 import type { MailActions } from './types'
 
 type DraftSource = MailReplyDraft['source']
@@ -69,10 +69,15 @@ interface ReplyAreaProps extends Pick<MailReaderProps, 'mail' | 'actions' | 'rep
 
 function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAreaProps) {
   const { mailId } = mail
-  const { chosen, instruction, drafts } = useSyncExternalStore(replyWork.subscribe, () => replyWork.get(mailId), () => replyWork.get(mailId))
+  const reply = useSyncExternalStore(replyWork.subscribe, () => replyWork.get(mailId), () => replyWork.get(mailId))
+  const { chosen, instruction, drafts } = reply
   const input = useRef<HTMLInputElement>(null)
   const text = useRef<HTMLDivElement>(null)
   const current = chosen === null ? undefined : drafts[chosen]
+  const requested = requestedDraft(reply)
+  const busy = requested?.status === 'writing'
+  const customKey = draftKey({ instruction })
+  const canReadCustom = drafts[customKey]?.status === 'ready' && chosen !== customKey
 
   /** 写到一半换了别的信，写好的照样记在这封信名下。 */
   function keepDraft(key: string, draft: DraftState): void {
@@ -81,11 +86,15 @@ function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAr
 
   async function write(source: DraftSource) {
     const key = draftKey(source)
-    replyWork.change(mailId, (work) => ({ ...work, chosen: key }))
-    const known = replyWork.get(mailId).drafts[key]?.status
-    if (known === 'writing' || known === 'ready') return
+    // 选已写好的只切换显示。连点、回车提交都要按这一刻的整封信判断，不能只看选中的那份。
+    const latest = replyWork.get(mailId)
+    if (latest.drafts[key]?.status === 'ready') {
+      replyWork.change(mailId, (work) => ({ ...work, chosen: key }))
+      return
+    }
+    if (requestedDraft(latest)?.status === 'writing') return
     const writing: DraftState = { status: 'writing' }
-    keepDraft(key, writing)
+    replyWork.change(mailId, (work) => ({ ...work, chosen: key, requested: key, drafts: { ...work.drafts, [key]: writing } }))
     const result = await actions.draftReply(mailRef, source)
     // 断开时连自定义的回信要求也删了。旧请求即便失败，也不能把含原话的 key 写回来。
     if (replyWork.get(mailId).drafts[key] !== writing) return
@@ -94,6 +103,7 @@ function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAr
 
   function writeOwn(event: FormEvent) {
     event.preventDefault()
+    if (busy && !canReadCustom) return
     if (instruction.trim()) void write({ instruction: instruction.trim() })
     else {
       input.current?.focus()
@@ -123,15 +133,18 @@ function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAr
       <div className="mail-reply-title"><b>回复草稿</b>{marks}</div>
       {mail.replyOptions.length > 0 && (
         <div className="mail-chips">
-          {mail.replyOptions.map(({ optionId, label }) => <button key={optionId} type="button" className="mail-chip" aria-pressed={chosen === `option:${optionId}`} onClick={() => void write({ optionId })}>{label}</button>)}
+          {mail.replyOptions.map(({ optionId, label }) => {
+            const key = draftKey({ optionId })
+            return <button key={optionId} type="button" className="mail-chip" aria-pressed={chosen === key} disabled={busy && drafts[key]?.status !== 'ready'} onClick={() => void write({ optionId })}>{label}</button>
+          })}
         </div>
       )}
       <form className={classNames('mail-instruction', chosen?.startsWith('custom:') && 'chosen')} onSubmit={writeOwn}>
-        <input ref={input} value={instruction} maxLength={200} autoComplete="off" aria-label="自定义回复要求" placeholder="自定义回复要求" onChange={(event) => { const { value } = event.target; replyWork.change(mailId, (work) => ({ ...work, instruction: value })) }} />
-        <Button type="submit" variant="quiet">生成草稿</Button>
+        <input ref={input} disabled={busy} value={instruction} maxLength={200} autoComplete="off" aria-label="自定义回复要求" placeholder="自定义回复要求" onChange={(event) => { const { value } = event.target; replyWork.change(mailId, (work) => ({ ...work, instruction: value })) }} />
+        <Button type="submit" variant="quiet" disabled={busy && !canReadCustom}>{canReadCustom ? '查看草稿' : '生成草稿'}</Button>
       </form>
-      {current?.status === 'writing' && <div className="mail-draft" role="status"><span className="mail-thinking">生成中</span></div>}
-      {current?.status === 'failed' && <div className="mail-draft" role="alert"><span className="mail-draft-failed">{current.error}</span></div>}
+      {busy && <div className="mail-draft" role="status"><span className="mail-thinking">{current?.status === 'ready' ? '另一份草稿生成中' : '生成中'}</span></div>}
+      {requested?.status === 'failed' && <div className="mail-draft" role="alert"><span className="mail-draft-failed">{requested.error}</span></div>}
       {current?.status === 'ready' && chosen !== null && (
         <>
           <div className="mail-draft"><DraftText key={chosen} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, { ...current, pieces })} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
@@ -145,25 +158,28 @@ function ReplyArea({ mail, mailRef, actions, replyWork, notify, marks }: ReplyAr
 export function MailReader({ mail, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
   const mailRef: MailRef = { reportId, mailId: mail.mailId }
   const panel = useRef<HTMLElement>(null)
-  const [language, setLanguage] = useState<'original' | 'chinese'>('original')
-  const [translating, setTranslating] = useState(false)
-  const alive = useRef(true)
+  const [language, setLanguage] = useState<'original' | 'chinese'>('chinese')
   useEffect(() => {
-    alive.current = true
     // 从“其他邮件”点开的，那个按钮已经不在了，焦点落到外面，按 Esc 就关不掉。
     if (!panel.current?.closest('.mail-report')?.contains(document.activeElement)) panel.current?.focus({ preventScroll: true })
-    return () => { alive.current = false }
   }, [])
-  const translation = body?.translation ?? null
+  const readTranslation = () => replyWork.get(mail.mailId).translation
+  const job = useSyncExternalStore(replyWork.subscribe, readTranslation, readTranslation)
+  const translating = job?.status === 'translating'
+  const translation = body && (body.translation ?? (job?.status === 'ready' ? job.value : null))
   const chinese = language === 'chinese' ? translation : null
 
   async function translate() {
-    setTranslating(true)
+    if (readTranslation()?.status === 'translating') return
+    const pending = { status: 'translating' } as const
+    replyWork.change(mail.mailId, (work) => ({ ...work, translation: pending }))
     const result = await actions.translate(mailRef)
-    if (!alive.current) return
-    setTranslating(false)
-    if (result.error === undefined) setLanguage('chinese')
-    else notify({ text: result.error })
+    // 切页不取消，断开邮箱后即便重连读到同一封信，也不接上次的结果。
+    if (readTranslation() !== pending) return
+    replyWork.change(mail.mailId, (work) => ({
+      ...work,
+      translation: result.error === undefined ? { status: 'ready', value: result.data } : { status: 'failed', error: result.error },
+    }))
   }
 
   function finish() {
@@ -205,7 +221,10 @@ export function MailReader({ mail, reportId, body, bodyFailure, now, actions, re
         <ScrollArea>
           <div className="mail-reader-body">
             {mail.foreignLanguage && body && !translation && (
-              <div className="mail-translate"><span>{mail.foreignLanguage}邮件</span><Button disabled={translating} onClick={() => void translate()}><Icon name="languages" size={16} />{translating ? '翻译中' : '翻译为中文'}</Button></div>
+              <>
+                <div className="mail-translate"><span>{mail.foreignLanguage}邮件</span><Button disabled={translating} onClick={() => void translate()}><Icon name="languages" size={16} />{translating ? '翻译中' : '翻译为中文'}</Button></div>
+                {job?.status === 'failed' && <p className="mail-note strong" role="alert">{job.error}</p>}
+              </>
             )}
             <h3>{chinese?.subject ?? mail.subject}</h3>
             {mail.suspicious && body && (

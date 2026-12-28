@@ -1,4 +1,4 @@
-import type { MailBlankKind, MailReplyDraft } from '../../../core/mail-contract'
+import type { MailBlankKind, MailReplyDraft, MailTranslation } from '../../../core/mail-contract'
 
 /** 草稿里的一段。客户改过的字、填过的空都记在这里。 */
 export type DraftPiece =
@@ -13,9 +13,20 @@ export type DraftState =
 export interface ReplyWork {
   /** 正在看哪一份草稿。 */
   readonly chosen: string | null
+  /** 上一次提交的是哪一份。切去看旧稿不能把进度和失败提示也切走。 */
+  readonly requested?: string
   /** 还没提交的那句回信要求。 */
   readonly instruction: string
   readonly drafts: Readonly<Record<string, DraftState>>
+  /** 换页后新读到的正文可能比翻译先回来。两页共用这一份进度和结果。 */
+  readonly translation?:
+    | { readonly status: 'translating' }
+    | { readonly status: 'ready'; readonly value: MailTranslation }
+    | { readonly status: 'failed'; readonly error: string }
+}
+
+export function requestedDraft(work: ReplyWork): DraftState | undefined {
+  return work.requested === undefined ? undefined : work.drafts[work.requested]
 }
 
 /**

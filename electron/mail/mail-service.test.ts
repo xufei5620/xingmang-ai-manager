@@ -1340,6 +1340,52 @@ describe('drafts and translations', () => {
     expect(reopened.model.calls).toEqual([])
   })
 
+  it('starts only one draft when different options and a custom reply arrive together', async () => {
+    const bench = await createConnected(1)
+    const { reportId, items } = await bench.accept()
+    const { mailId, replyOptions } = items[0]!
+    const first = { reportId, mailId, source: { optionId: replyOptions[0]!.optionId } }
+    const second = { reportId, mailId, source: { optionId: replyOptions[1]!.optionId } }
+    const results = await Promise.all([
+      bench.service.draftReply(first),
+      bench.service.draftReply(second),
+      bench.service.draftReply({ reportId, mailId, source: { instruction: '过几天再回复' } }),
+    ])
+    expect(bench.model.calls.filter(({ kind }) => kind === 'draft')).toHaveLength(1)
+    expect(results.map(codeOf)).toEqual(['ok', 'RUN_IN_PROGRESS', 'RUN_IN_PROGRESS'])
+    expect(unwrap(await bench.service.draftReply(second)).source).toEqual(second.source)
+    expect(bench.model.calls.filter(({ kind }) => kind === 'draft')).toHaveLength(2)
+  })
+
+  it('blocks edited instructions until the draft fails but allows cached drafts, other mail and translation', async () => {
+    const bench = await createConnected(1)
+    arrive(bench, 2, { subject: 'Photos', text: 'Could you let us know whether we may print the photos?' })
+    await bench.accept()
+    const { ref, mail } = await mailOf(bench, 'Photos')
+    const other = await mailOf(bench, '茶杯 1')
+    const saved = { ...ref, source: { optionId: mail.replyOptions[0]!.optionId } }
+    const ready = unwrap(await bench.service.draftReply(saved))
+    const before = bench.model.calls.length
+    let finish = (_answer: string) => { /* 等下面换掉。 */ }
+    bench.model.answer = () => new Promise<string>((resolve) => { finish = resolve })
+    const pending = bench.service.draftReply({ ...ref, source: { instruction: '可以印刷' } })
+    await bench.until(() => bench.model.calls.length > before)
+    bench.model.answer = answerNormally
+    const same = bench.service.draftReply({ ...ref, source: { instruction: '  可以印刷  ' } })
+    const edited = { ...ref, source: { instruction: '请勿印刷' } }
+    const changed = bench.service.draftReply(edited)
+    expect(unwrap(await bench.service.draftReply(saved))).toEqual(ready)
+    unwrap(await bench.service.draftReply({ ...other.ref, source: edited.source }))
+    unwrap(await bench.service.translateMail(ref))
+    finish('未写完')
+    expect(codeOf(await pending)).toBe('INVALID_AI_RESULT')
+    expect(codeOf(await same)).toBe('INVALID_AI_RESULT')
+    expect(codeOf(await changed)).toBe('RUN_IN_PROGRESS')
+    expect(bench.model.calls.slice(before).map(({ kind }) => kind)).toEqual(['draft', 'draft', 'translate'])
+    expect(unwrap(await bench.service.draftReply(edited)).source).toEqual(edited.source)
+    expect(bench.model.calls).toHaveLength(before + 4)
+  })
+
   it('leaves out facts the model made up', async () => {
     const bench = await createConnected(1)
     await bench.accept()

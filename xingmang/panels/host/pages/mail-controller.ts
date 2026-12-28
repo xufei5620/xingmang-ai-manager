@@ -153,13 +153,13 @@ export function createMailController(options: MailControllerOptions): MailContro
     return memory.draftOwners.get(mailId)
   }
 
-  /** 汇报换掉或离开页面时，只有写过回信的才需要跨页面记住归属。 */
+  /** 汇报换掉或离开页面时记住回信和翻译的归属，断开一个邮箱不影响其他邮箱。 */
   function releaseReport(reportId: string): void {
     const report = reports.get(reportId)
     if (!report) return
     for (const { mailId, mailboxId } of report.items) {
-      const { chosen, instruction } = memory.replyWork.get(mailId)
-      if (chosen !== null || instruction) memory.draftOwners.set(mailId, mailboxId)
+      const { chosen, instruction, translation } = memory.replyWork.get(mailId)
+      if (chosen !== null || instruction || translation) memory.draftOwners.set(mailId, mailboxId)
       else memory.draftOwners.delete(mailId)
     }
     reports.delete(reportId)
@@ -175,6 +175,12 @@ export function createMailController(options: MailControllerOptions): MailContro
   function clearContent(): void {
     // 同一编号下可能是多个邮箱的信。换一组在读记录，让旧请求既不能写回来，也不挡重读。
     reading = new Set()
+    // 已写好的译文下次随正文读回来。只在跨页的请求还没结束时需要接着等。
+    for (const id of bodies.keys()) {
+      if (memory.replyWork.get(id).translation?.status === 'ready') {
+        memory.replyWork.change(id, ({ translation: _translation, ...work }) => work)
+      }
+    }
     for (const id of reports.keys()) releaseReport(id)
     bodies.clear()
     reportFailure = null

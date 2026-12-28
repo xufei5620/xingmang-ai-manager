@@ -362,6 +362,32 @@ describe('mail controller', () => {
     expect(['chen', staying, 'gone'].map((mailId) => fixture.memory.replyWork.get(mailId).instruction)).toEqual(['', '写到一半', ''])
   })
 
+  it('keeps only the still connected mailbox translation in progress when the page changes', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    const { memory } = fixture
+    const pending = { status: 'translating' } as const
+    for (const id of ['chen', 'mia']) memory.replyWork.change(id, (work) => ({ ...work, translation: pending }))
+    fixture.stop()
+    const next = createFixture({ getReport: async () => ok(cleaned) }, remaining, memory)
+    await next.settle()
+    expect(memory.replyWork.get('chen').translation).toBeUndefined()
+    expect(memory.replyWork.get('mia').translation).toBe(pending)
+    next.stop()
+  })
+
+  it('releases completed translations with the mail bodies without clearing reply instructions', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', reportId, mailId: 'mia' })
+    await fixture.settle()
+    const { replyWork } = fixture.memory
+    replyWork.change('mia', (work) => ({ ...work, instruction: '谢谢', translation: { status: 'ready', value: miaTranslation } }))
+    fixture.stop()
+    expect(replyWork.get('mia').translation).toBeUndefined()
+    expect(replyWork.get('mia').instruction).toBe('谢谢')
+  })
+
   it('drops a disconnected mailbox before reporting a cleanup failure, even if reloading the mixed report fails', async () => {
     const cleanupNotice = '邮箱已断开，部分本机记录未能清理'
     const fixture = createFixture({

@@ -132,6 +132,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-reply-title b { font-size: 14px; margin-right: auto; }
 .mail-reader-foot .mail-chips { gap: 7px; }
 .mail-reader-foot .mail-chip { background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.mail-reader-foot .mail-chip:disabled, .mail-instruction .xm-button:disabled { color: var(--ink-3); cursor: default; }
 .mail-reader-foot .mail-chip[aria-pressed='true'], .mail-instruction.chosen, .mail-instruction:focus-within, .mail-draft:focus-within { box-shadow: 0 0 0 2px #4a86d8; }
 .mail-instruction { height: 40px; margin-top: 8px; border-radius: 12px; padding: 0 3px 0 13px; display: flex; align-items: center; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 14px; }
 .mail-instruction input { flex: 1; }
