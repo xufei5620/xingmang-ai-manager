@@ -6,13 +6,50 @@ import { DataPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
-import { describeUpdate, UpdatePage } from './UpdatePage'
+import { describeUpdate, UpdatePage, type UpdateState } from './UpdatePage'
 import { KeyboardPage } from './KeyboardPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
 
 describe('update actions', () => {
+  function drawPaused(state: UpdateState, needsSystemInstaller = false, rollbackRecordUnreadable = false) {
+    return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      pausedAfterRollback needsSystemInstaller={needsSystemInstaller} rollbackRecordUnreadable={rollbackRecordUnreadable}
+      installNote="安装时需要确认" checkOnStart downloadAutomatically runningTaskCount={0}
+      onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+  }
+
+  it('explains why automatic updates are paused, without hiding the manual check', () => {
+    const html = drawPaused({ status: 'current' })
+    expect(html).toContain('已暂停自动更新')
+    expect(html).toContain('装回旧版')
+    expect(html).toContain('当前版本 v1.0.0')
+    expect(html).toContain('检查更新')
+    expect(html).toContain('启动时检查更新')
+    expect(html).not.toMatch(/最新版本|自动下载更新/)
+  })
+
+  it('does not claim a rollback when the version history cannot be read', () => {
+    const html = drawPaused({ status: 'current' }, false, true)
+    expect(html).toContain('无法确认上次运行的版本')
+    expect(html).not.toMatch(/装回旧版|最新版本/)
+  })
+
+  it('keeps manual actions, errors and the Mac notice visible without promising a silent install', () => {
+    const offer = drawPaused({ status: 'available', version: '1.0.1' })
+    expect(offer).toContain('有新版本 v1.0.1')
+    expect(offer).toContain('下载更新')
+    const ready = drawPaused({ status: 'ready', version: '1.0.1' })
+    expect(ready).toContain('更新已下载')
+    expect(ready).toContain('1.0.1')
+    expect(ready).toContain('重启并安装')
+    expect(ready).toContain('安装时需要确认')
+    expect(ready).not.toMatch(/重启后完成|重启后生效/)
+    expect(drawPaused({ status: 'ready', version: '1.0.1' }, true)).toContain('安装新版本')
+    expect(drawPaused({ status: 'check-failed', message: '网络中断' })).toContain('网络中断')
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {

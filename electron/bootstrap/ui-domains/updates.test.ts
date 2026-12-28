@@ -45,6 +45,32 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('updates domain', () => {
+  it('publishes a rollback pause and its removal even without a change of phase', async () => {
+    const f = createFixture({ phase: 'not-available' })
+    f.push({ phase: 'not-available', pausedAfterRollback: true })
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({
+      type: 'update-changed', snapshot: expect.objectContaining({ pausedAfterRollback: true, state: { status: 'current' } }),
+    })
+    await expect(f.service.getState()).resolves.toMatchObject({ ok: true, data: { pausedAfterRollback: true } })
+    f.push({ phase: 'not-available', pausedAfterRollback: false })
+    expect(f.events).toHaveBeenCalledTimes(2)
+    expect(f.events.mock.lastCall?.[0].snapshot.pausedAfterRollback).toBeFalsy()
+    f.dispose?.()
+  })
+
+  it('waits for a new click if retrying a paused download finds a different version', async () => {
+    const f = createFixture({ phase: 'error', availableVersion: '1.0.1', failedStep: 'download', pausedAfterRollback: true })
+    f.updater.check.mockResolvedValue(updateSnapshot({ phase: 'available', availableVersion: '1.0.2', pausedAfterRollback: true }))
+    await f.service.download()
+    await settled()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    expect(f.updater.download).not.toHaveBeenCalled()
+    f.push({ phase: 'available', availableVersion: '1.0.2', pausedAfterRollback: true })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenCalledExactlyOnceWith({ ignoreDiskSpace: false })
+    f.dispose?.()
+  })
+
   it('starts the first check itself, since the 1.0 interface does not ask for it', async () => {
     const f = createFixture()
     await settled()
@@ -116,6 +142,14 @@ describe('updates domain', () => {
 })
 
 describe('update snapshot', () => {
+  it('only attributes a pause to an unreadable version record while it is in force', () => {
+    const paused = buildUiUpdateSnapshot(updateSnapshot({ pausedAfterRollback: true, rollbackRecordUnreadable: true }))
+    expect(paused).toMatchObject({ pausedAfterRollback: true, rollbackRecordUnreadable: true })
+    const required = buildUiUpdateSnapshot(updateSnapshot({ requiredVersion: '1.0.1', rollbackRecordUnreadable: true }))
+    expect(required.pausedAfterRollback).toBeFalsy()
+    expect(required.rollbackRecordUnreadable).toBeFalsy()
+  })
+
   it.each([
     ['downloaded', 'install', 'UPDATE_HANDOFF_BLOCKED'],
     ['downloaded', 'install', 'UPDATE_SIGNATURE_REJECTED'],

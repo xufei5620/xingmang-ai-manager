@@ -33,7 +33,7 @@ export interface RequiredUpdateGateState {
   manualReinstall: boolean
 }
 
-type GateSnapshot = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'error' | 'failedStep' | 'development' | 'rollback' | 'progress' | 'requiredVersion' | 'diskShortfall' | 'installMethod' | 'checkingMinimumVersion'>
+type GateSnapshot = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'error' | 'failedStep' | 'development' | 'rollback' | 'progress' | 'requiredVersion' | 'diskShortfall' | 'installMethod' | 'checkingMinimumVersion' | 'needsDownloadConfirmation'>
 
 /**
  * 状态文件说本机低于最低版本时，那层关不掉的提示该长什么样；不该拦时返回 null。
@@ -121,7 +121,7 @@ export function requiredUpdateFollowUp(update: GateSnapshot | null | undefined):
   const gate = requiredUpdateGate(update)
   if (!gate || gate.action === null || gate.action === 'check') return null
   // 空间不够时不替他接着点：再量一次结果多半一样，等他清出空间自己点「重试」。
-  if (update.phase === 'available') return update.diskShortfall ? null : 'download'
+  if (update.phase === 'available') return update.diskShortfall || update.needsDownloadConfirmation ? null : 'download'
   if (update.phase === 'downloaded') return 'install'
   return null
 }

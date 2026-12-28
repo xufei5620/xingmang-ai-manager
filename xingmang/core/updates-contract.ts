@@ -30,6 +30,10 @@ export interface UiUpdateSnapshot {
   readonly releases: ReadonlyArray<UiReleaseNote>
   /** 这一版已经停用，不更新不能继续用。 */
   readonly required: boolean
+  /** 自动检查可能隐藏了退回前的版本，不能称当前版本为最新版。 */
+  readonly pausedAfterRollback?: boolean
+  /** 记录读不准时只说明暂停，不断言发生过退回。 */
+  readonly rollbackRecordUnreadable?: boolean
   /** 装更新要客户自己在系统的安装窗口里点一下，不会自动重开。 */
   readonly needsSystemInstaller: boolean
   /** 装之前要先告诉客户的一句，例如 Mac 重开时会弹系统密码框。没有就是 null。 */
