@@ -1,7 +1,7 @@
 import type { BrowserWindow } from 'electron'
 import type { AccountWorkGate } from '../account-work-gate'
 import { BillingRejection } from '../billing-rejection'
-import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from '../billing-checkout'
+import { openSubscriptionCheckout, openTopupCheckout, resolveTopupReceipt, type BillingPaymentWindow } from '../billing-checkout'
 import { isRecord } from '../input-guards'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import {
@@ -14,6 +14,7 @@ import {
   NewApiAuthenticationError, NewApiNetworkError,
   type NewApiSubscriptionCheckout, type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod, type PaymentOrderProgress,
 } from '../new-api-client'
+import { resolvePaymentQrMethod } from '../payment-qr-page'
 import { requestDiagnosticsOf } from '../request-diagnostics'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
@@ -403,7 +404,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         topupAmount: parsed.amount,
         creditedUsd: parsed.amount >= (info.creditUnknownFrom ?? Infinity) ? null : info.creditMultiplier === undefined ? parsed.amount : Math.round(parsed.amount * info.creditMultiplier * 100) / 100,
         planId: null, planTitle: null,
-      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
+      }, quoted, () => openTopupCheckout(checkout, paymentWindow, options.parent?.(), resolveTopupReceipt(parsed.amount, method.type, info)))
     }, true),
     closePaymentWindow,
     listTopupOrders: (query?: unknown) => run(async lease => {
@@ -491,7 +492,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         kind: 'subscription', methodType: method.type, methodName: method.name,
         payable: checkoutPayable(checkout),
         topupAmount: null, creditedUsd: null, planId: plan.id, planTitle: plan.title || null,
-      }, { amount: plan.priceAmount, currency: plan.currency.toUpperCase() }, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
+      }, { amount: plan.priceAmount, currency: plan.currency.toUpperCase() }, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.(), { method: resolvePaymentQrMethod(method.type) }))
     }, true),
     purchaseWithBalance: (input: unknown) => mutate(async lease => {
       if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')

@@ -366,8 +366,9 @@ describe('drawn QR payment page wording', () => {
   })
 
   it('writes yuan for CNY and keeps any other currency code as it is', () => {
-    expect(formatPaymentQrAmount(12, 'CNY')).toBe('12.00 元')
-    expect(formatPaymentQrAmount(10.2, 'USD')).toBe('10.20 USD')
+    expect(formatPaymentQrAmount(12, 'CNY')).toBe('¥12.00')
+    expect(formatPaymentQrAmount(10.2, 'USD')).toBe('$10.20')
+    expect(formatPaymentQrAmount(10.2, 'EUR')).toBe('10.20 EUR')
   })
 
   it('draws the amount in yuan and the local deadline instead of the raw UTC timestamp', async () => {
@@ -378,9 +379,9 @@ describe('drawn QR payment page wording', () => {
     await harness.controller.openQrCode({ ...qrPayment(), amount: 12, expiresAt })
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
-    expect(html).toContain('<p>金额：<strong>12.00 元</strong></p>')
-    expect(html).toContain('<p>订单号：sub2-qr-1</p>')
-    expect(html).toContain('<p>请在今天 14:35 前完成付款</p>')
+    expect(html).toContain('<strong>¥12.00</strong>')
+    expect(html).toContain('<span>订单号</span><span>sub2-qr-1</span>')
+    expect(html).toContain('请在 <b>今天 14:35</b> 前完成付款')
     expect(html).not.toContain('有效期至')
     expect(html).not.toContain('CNY')
     expect(html).not.toContain(expiresAt)
@@ -392,7 +393,7 @@ describe('drawn QR payment page wording', () => {
     await harness.controller.openQrCode(qrPayment())
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
-    expect(html).toContain('<p>金额：<strong>1.00 元</strong></p>')
+    expect(html).toContain('<strong>¥1.00</strong>')
     expect(html).not.toContain('前完成付款')
     harness.controller.destroy()
   })
@@ -403,11 +404,23 @@ describe('drawn QR payment page wording', () => {
     await harness.controller.openQrCode({ code, tradeNo, expiresAt, priceUnknown: true })
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
-    expect(html).toContain('<p>金额：<strong>以付款页为准</strong></p>')
-    expect(html).toContain('<p>订单号：sub2-qr-1</p>')
-    expect(html).toContain('<img alt="支付二维码" src="data:image/png;base64,AA==">')
-    expect(html).not.toMatch(/0\.00|CNY|元/)
+    expect(html).toContain('>以付款页为准</strong>')
+    expect(html).toContain('<span>订单号</span><span>sub2-qr-1</span>')
+    expect(html).toContain('alt="支付二维码" src="data:image/png;base64,AA=="')
+    expect(html).not.toMatch(/0\.00|CNY|¥|到账/)
     expect(html).not.toContain(code)
+    harness.controller.destroy()
+  })
+
+  it('writes the channel, the credit and the bonus of this order, and draws the code with a full quiet zone', async () => {
+    const harness = createHarness()
+    vi.mocked(QRCode.toDataURL).mockClear()
+    await harness.controller.openQrCode({ ...qrPayment(), amount: 200, receipt: { method: 'wechat', creditedUsd: 220, bonusUsd: 20 } })
+    const loaded = harness.window.loadURL.mock.calls[0]![0]
+    const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
+    expect(html).toContain('微信扫码支付')
+    expect(html).toContain('到账 $220.00，含赠送 $20.00')
+    expect(vi.mocked(QRCode.toDataURL).mock.calls[0]?.[1]).toMatchObject({ margin: 4, errorCorrectionLevel: 'M' })
     harness.controller.destroy()
   })
 

@@ -6,6 +6,14 @@ import {
 import { randomUUID } from 'node:crypto'
 import type { NewApiPaymentForm, NewApiPaymentFormField } from './new-api-client'
 import { networkFailureCode } from './network-failure'
+import {
+  buildPaymentQrPage,
+  choosePaymentQrSize,
+  cleanPaymentQrReceipt,
+  paymentQrColor,
+  paymentQrQuietZone,
+  type PaymentQrReceipt,
+} from './payment-qr-page'
 import type { PaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
 
@@ -157,6 +165,8 @@ interface PaymentQrOrder {
   code: string
   tradeNo: string | null
   expiresAt: string | null
+  /** 付款方式、到账和赠送，只用来显示。缺省 = 不写这几行。 */
+  receipt?: PaymentQrReceipt
 }
 
 export type PaymentQrCodeInput = PaymentQrOrder & (
@@ -207,7 +217,10 @@ export function validatePaymentQrCode(input: PaymentQrCodeInput): PaymentQrCodeI
   }
   if (input.tradeNo !== null && (typeof input.tradeNo !== 'string' || input.tradeNo.length > paymentFormLimits.tradeNoLength)) throw new PaymentCheckoutRejected('支付订单号格式异常')
   if (input.expiresAt !== null && (typeof input.expiresAt !== 'string' || input.expiresAt.length > paymentQrLimits.expiresAtLength || Number.isNaN(Date.parse(input.expiresAt)))) throw new PaymentCheckoutRejected('二维码到期时间格式异常')
-  const order = { code: parsed.href, tradeNo: input.tradeNo, expiresAt: input.expiresAt }
+  const order = {
+    code: parsed.href, tradeNo: input.tradeNo, expiresAt: input.expiresAt,
+    ...(input.receipt ? { receipt: cleanPaymentQrReceipt(input.receipt) } : {}),
+  }
   if (input.priceUnknown === true) {
     if ('amount' in input || 'currency' in input) throw new PaymentCheckoutRejected('二维码金额信息冲突')
     return Object.freeze({ ...order, priceUnknown: true })
@@ -221,10 +234,11 @@ export function validatePaymentQrCode(input: PaymentQrCodeInput): PaymentQrCodeI
 function padClock(value: number): string { return String(value).padStart(2, '0') }
 
 /**
- * 扫码付款页上的金额：人民币写「12.00 元」，别的币种照旧写代码（D51）。
+ * 扫码付款页上的金额，跟 1.0 界面里付出去的钱一个写法：人民币写「¥12.00」，美元写「$10.20」，别的币种写代码。
  */
 export function formatPaymentQrAmount(amount: number, currency: string): string {
-  return `${amount.toFixed(2)} ${currency === 'CNY' ? '元' : currency}`
+  const text = amount.toFixed(2)
+  return currency === 'CNY' ? `¥${text}` : currency === 'USD' ? `$${text}` : `${text} ${currency}`
 }
 
 /**
@@ -243,10 +257,6 @@ export function formatPaymentQrDeadline(expiresAt: string, now: number): string 
   if (sameYear && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()) return `今天 ${clock}`
   if (sameYear) return `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/gu, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 }
 
 const terminalPaymentPatterns: ReadonlyArray<readonly [PaymentWindowTerminalStatus, RegExp]> = [
@@ -831,15 +841,18 @@ export function createPaymentWindowController(
       const validated = validatePaymentQrCode(input)
       // 二维码库连带它的 PNG 编码有五十多个文件，只有扫码付款用得到，点到这一步才加载，不拖慢开机。
       const QRCode = (await import('qrcode')).default
+      const size = choosePaymentQrSize(validated.code)
       const image = await QRCode.toDataURL(validated.code, {
-        errorCorrectionLevel: 'M', margin: 2, width: 360,
+        errorCorrectionLevel: 'M', margin: paymentQrQuietZone, width: size * 2, color: paymentQrColor,
       })
       if (requestGeneration !== openRequestGeneration) return
       const deadline = validated.expiresAt ? formatPaymentQrDeadline(validated.expiresAt, Date.now()) : null
-      const amount = validated.priceUnknown ? '以付款页为准' : formatPaymentQrAmount(validated.amount, validated.currency)
-      // Static, script-free document. The QR payload is encoded into the
-      // image only; the window never navigates to weixin:// or any QR URL.
-      const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>安全支付 - 星芒AI</title><style>body{font-family:system-ui,sans-serif;background:#f5f6f7;color:#152b33;display:flex;justify-content:center;margin:0;padding:32px}main{background:#fff;padding:24px 32px;border-radius:12px;text-align:center;box-shadow:0 2px 12px #0002}img{width:360px;height:360px;image-rendering:auto}p{margin:10px 0;color:#456}strong{color:#152b33}</style></head><body><main><h2>扫码支付</h2><img alt="支付二维码" src="${escapeHtml(image)}"><p>金额：<strong>${escapeHtml(amount)}</strong></p>${validated.tradeNo ? `<p>订单号：${escapeHtml(validated.tradeNo)}</p>` : ''}${deadline ? `<p>请在${escapeHtml(deadline)} 前完成付款</p>` : ''}</main></body></html>`
+      // The QR payload is encoded into the image only; the window never
+      // navigates to weixin:// or any QR URL.
+      const html = buildPaymentQrPage({
+        image, size, deadline, tradeNo: validated.tradeNo, receipt: validated.receipt ?? {},
+        amount: validated.priceUnknown ? null : formatPaymentQrAmount(validated.amount, validated.currency),
+      })
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
       await openTarget(dataUrl, { allowedOrigins: new Set([accountOrigin]), allowedHostSuffixes: [] }, parent, undefined, validated.tradeNo, validated.expiresAt)
     },
