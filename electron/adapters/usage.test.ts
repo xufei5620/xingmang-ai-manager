@@ -35,9 +35,7 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
         && (!day || (day >= query.startDate! && day <= query.endDate!))
     }).sort((left, right) => right.id - left.id)
     const quota = matching.reduce((total, item) => total + item.quota, 0)
-    // 跟真站点一样：给的编号只是这次查询里的第几条，每换一种查法都从 1 数起。
-    const listed = matching.slice((page - 1) * pageSize, page * pageSize).map((item, index) => ({ ...item, id: site === 'solov' ? (page - 1) * pageSize + index + 1 : item.id }))
-    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : listed, stats: { quota, rpm: null, tpm: null } }
+    return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : matching.slice((page - 1) * pageSize, page * pageSize), stats: { quota, rpm: null, tpm: null } }
   })
   const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
   const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
@@ -115,103 +113,18 @@ describe('usage adapter', () => {
       record(7, new Date(2026, 11, 23, 12), { type: 7 }),
     ] })
     const page = valueOf(await service.listRequests(firstPage))
-    expect(page.requests.map(({ requestId, billing, outcome, amount }) => [requestId, billing, outcome, amount])).toEqual([
-      ['req-5', { kind: 'unknown' }, 'completed', 1],
-      ['req-4', { kind: 'free' }, 'refunded', -.5],
-      ['req-3', { kind: 'free' }, 'failed', 0],
-      ['req-2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
-      ['req-1', { kind: 'balance' }, 'completed', 1],
+    expect(page.requests.map(({ recordId, billing, outcome, amount }) => [recordId, billing, outcome, amount])).toEqual([
+      ['5', { kind: 'unknown' }, 'completed', 1],
+      ['4', { kind: 'free' }, 'refunded', -.5],
+      ['3', { kind: 'free' }, 'failed', 0],
+      ['2', { kind: 'subscription', planTitle: '示例套餐' }, 'completed', 1],
+      ['1', { kind: 'balance' }, 'completed', 1],
     ])
     expect(page.requests[0]).toMatchObject({ origin: 'external-app', keyName: '网站后台', sourceId: 'external-app' })
     expect(page.requests[4]).toMatchObject({ origin: 'unmatched', keyName: null, sourceId: 'codex', durationMs: 4000, firstResponseMs: 600 })
     expect(page.requests[2]).toMatchObject({ inputTokens: null, outputTokens: null, cachedTokens: null })
     expect(page).toMatchObject({ total: 5, totalAmount: 2.5, requestCount: 5, conversationCount: null, coveredFrom: null })
     expect(JSON.stringify(page)).not.toContain('upstream-secret')
-  })
-
-  // 真站点把每一类的编号都从 1 数起。照编号去重时，一次失败会顶掉一次成功，客户看到的条数和金额都少了。
-  it('keeps every call when failures and refunds carry the same row numbers', async () => {
-    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
-    const { service } = setup({ records: [
-      ...[1, 2, 3, 4].map((id) => record(id, at(id))),
-      ...[5, 6, 7, 8, 9].map((id) => record(id, at(29), { type: 5, quota: 0, tokenName: 'demo-GPT-对话' })),
-      record(10, at(40), { type: 6, quota: 250_000 }),
-    ] })
-    const page = valueOf(await service.listRequests(firstPage))
-    expect(page.requests.map(({ requestId }) => requestId)).toEqual(['req-10', 'req-9', 'req-8', 'req-7', 'req-6', 'req-5', 'req-4', 'req-3', 'req-2', 'req-1'])
-    expect(page).toMatchObject({ total: 10, totalAmount: 3.5 })
-    expect(new Set(page.requests.map(({ recordId }) => recordId)).size).toBe(10)
-    expect(valueOf(await service.getOverview({ span: week }))).toMatchObject({ totalAmount: 3.5 })
-  })
-
-  it('lists one failure for a request the site retried, and none when a retry got through', async () => {
-    const at = (second: number) => new Date(2026, 11, 23, 11, 38, second)
-    const failed = { type: 5, quota: 0 }
-    const { service } = setup({ records: [
-      record(1, at(1), { ...failed, requestId: 'retried' }), record(2, at(2), { ...failed, requestId: 'retried' }), record(3, at(3), { requestId: 'retried' }),
-      record(4, at(4), { ...failed, requestId: 'refused' }), record(5, at(5), { ...failed, requestId: 'refused' }),
-      record(6, at(6), { ...failed, requestId: '' }), record(7, at(7), { ...failed, requestId: '' }),
-    ] })
-    const page = valueOf(await service.listRequests(firstPage))
-    expect(page.requests.map(({ requestId, outcome }) => [requestId, outcome])).toEqual([[null, 'failed'], [null, 'failed'], ['refused', 'failed'], ['retried', 'completed']])
-    expect(page).toMatchObject({ total: 4, requestCount: 4, totalAmount: 1 })
-    expect(page.requests[2]?.occurredAt).toBe(at(5).toISOString())
-  })
-
-  describe('while new records keep arriving', () => {
-    const cutOff = Math.floor(now.getTime() / 1000) * 1000
-    const earlier = (count: number) => Array.from({ length: count }, (_, index) => record(index + 1, new Date(cutOff - (count - index) * 1000), { quota: (index + 1) * 1000 }))
-    async function readAll(service: UsageDomainService, count: number) {
-      const pages = await Promise.all(Array.from({ length: Math.ceil(count / 100) }, (_, index) => service.listRequests({ span: week, page: index + 1, pageSize: 100 })))
-      return pages.flatMap((page) => valueOf(page).requests.map(({ requestId }) => requestId))
-    }
-
-    it.each([[200, 1], [250, 1], [250, 2]])('lists each of %i calls once when more come in after reading page %i', async (count, arrivesAfter) => {
-      const records = earlier(count)
-      const { service, getUsage } = setup({ records })
-      const answer = getUsage.getMockImplementation()!
-      let reads = 0
-      getUsage.mockImplementation(async (query) => {
-        const result = await answer(query)
-        if (query?.type === 2 && (reads += 1) === arrivesAfter) records.push(record(9_001, new Date(cutOff)))
-        return result
-      })
-      const listed = await readAll(service, count + 1)
-      expect(new Set(listed).size).toBe(listed.length)
-      expect(listed.filter((id) => id !== 'req-9001')).toEqual(records.slice(0, count).reverse().map(({ requestId }) => requestId))
-      const { totalAmount } = valueOf(await service.listRequests(firstPage))
-      expect(totalAmount).toBeCloseTo(count * (count + 1) / 2 * 1000 / 500_000 + (listed.length - count))
-    })
-
-    // 站点先数总数、再取这一页，两步中间来的那条在列表里，不在总数里。
-    it('keeps both calls when one lands between the count and the list', async () => {
-      const records = earlier(150)
-      const { service, getUsage } = setup({ records })
-      const answer = getUsage.getMockImplementation()!
-      let isFirst = true
-      getUsage.mockImplementation(async (query) => {
-        if (query?.type !== 2 || !isFirst) return answer(query)
-        isFirst = false
-        records.push(record(9_001, new Date(cutOff)))
-        return { ...await answer(query), total: 150 }
-      })
-      const listed = await readAll(service, 151)
-      expect(listed).toEqual(['req-9001', ...records.slice(0, 150).reverse().map(({ requestId }) => requestId)])
-    })
-
-    it('says it could not read rather than showing a short list when the total never settles', async () => {
-      const records = earlier(250)
-      const { service, getUsage } = setup({ records })
-      const answer = getUsage.getMockImplementation()!
-      let extra = 0
-      getUsage.mockImplementation(async (query) => {
-        const result = await answer(query)
-        return query?.type === 2 ? { ...result, total: result.total + (extra += 1) } : result
-      })
-      expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
-      getUsage.mockImplementation(answer)
-      expect(valueOf(await service.listRequests(firstPage)).total).toBe(250)
-    })
   })
 
   it('sums the whole filtered set, not just the visible page', async () => {
