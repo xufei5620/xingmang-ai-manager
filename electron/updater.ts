@@ -1160,6 +1160,7 @@ export function createUpdaterService(
   }
   const verifyPackageDigest = runtime.verifyPackageDigest
   const verifyPackageSignature = runtime.verifyPackageSignature
+  const verifyMacInstall = platform === 'darwin' && Boolean(verifyPackageSignature)
   const macRunsArm64 = platform === 'darwin' ? runtime.macRunsArm64 : undefined
   const localManifest = <T extends UpdateInfo>(info: T) => macRunsArm64 === undefined ? info : buildMacUpdateInfo(info, macRunsArm64)
   // 撤回、放量、最低版本可以只对某几种安装包生效（#1155 第 5 条），这台电脑按这几种写法去对。
@@ -1258,6 +1259,13 @@ export function createUpdaterService(
   function isWithdrawn(version: string | null | undefined): boolean {
     return Boolean(version)
       && resolveReleaseGuardFor(releaseGuard, releasePlatforms).badVersions.includes(String(version).trim().replace(/^v/i, ''))
+  }
+
+  function shouldWithdrawOffer(version: string | null): boolean {
+    if (!version) return false
+    if (isWithdrawn(version)) return true
+    // Mac 回退的许可跟着本机版本的撤回状态走，不能沿用查更新时的 allowDowngrade。
+    return verifyMacInstall && isOlderVersion(version, runtime.currentVersion) && !isWithdrawn(runtime.currentVersion)
   }
 
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：
@@ -1488,7 +1496,7 @@ export function createUpdaterService(
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
     if (
       !installRequest
-      && isWithdrawn(snapshot.availableVersion)
+      && shouldWithdrawOffer(snapshot.availableVersion)
       && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled')
     ) withdrawOffer()
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」或拿着不够格的候选/已下包，
@@ -1681,6 +1689,15 @@ export function createUpdaterService(
     try { runtime.installQuitAborted?.() } catch { /* The rejection that follows is what the user needs to see. */ }
   }
 
+  // applyServiceStatus 不抢正在安装的包。等退出清理完成、以及复核返回时，
+  // 只有尚未交给系统的这次请求能撤销退出，恢复窗口并收起已失效的更新。
+  const abortWithdrawnMacInstall = (): boolean => {
+    if (!verifyMacInstall || !verifiedPackage || !shouldWithdrawOffer(verifiedPackage.version)) return false
+    abortInstallQuit()
+    withdrawOffer()
+    return true
+  }
+
   // 下载好到重启可能隔很久。交给 Squirrel.Mac 或 Windows 提权脚本之前，再核一次已验签的摘要。
   // Windows（S01）仍由脚本在只有管理员能改的位置复制、核对、执行。
   const launchVerifiedHandoff = (signal: AbortSignal): boolean => {
@@ -1693,7 +1710,7 @@ export function createUpdaterService(
     // 等的这段时间里这一版被撤回、被顶掉，或者安装请求已经被别处收尾：不再往下交。
     const superseded = () => {
       if (signal.aborted) return true
-      if (verifiedPackage === updatePackage) return false
+      if (verifiedPackage === updatePackage) return abortWithdrawnMacInstall()
       abortInstallQuit()
       return true
     }
@@ -1760,9 +1777,9 @@ export function createUpdaterService(
 
   const launchInstaller = (signal: AbortSignal): boolean => {
     if (signal.aborted) return false
-    if (abortBelowMinimumInstall()) return false
+    if (abortWithdrawnMacInstall() || abortBelowMinimumInstall()) return false
     if (systemInstaller) return launchSystemInstaller(signal)
-    if (windowsInstallHandoff || (platform === 'darwin' && verifyPackageSignature)) return launchVerifiedHandoff(signal)
+    if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal)
     return launchNativeInstaller()
   }
 
@@ -1806,7 +1823,7 @@ export function createUpdaterService(
     clearDownloadRetry()
     lastOfferedInfo = null
     // 下载途中被撤回的版本：下好了也不留，免得用户一点「重启安装」装上它。
-    if (isWithdrawn(info.version)) {
+    if (shouldWithdrawOffer(info.version)) {
       withdrawOffer()
       return
     }
@@ -2799,7 +2816,7 @@ export function createUpdaterService(
       requireEnabled()
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
-      if (isWithdrawn(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
+      if (shouldWithdrawOffer(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
       if (isUpdateBelowRequiredVersion(snapshot)) throw new Error(belowMinimumMessage)
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')

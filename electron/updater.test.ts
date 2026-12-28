@@ -5315,11 +5315,14 @@ describe('downloaded package publisher signature', () => {
       root = await mkdtemp(path.join(tmpdir(), 'xingmang-mac-update-'))
       const client = new FakeMacUpdater()
       const installQuitAborted = vi.fn()
+      const prepareInstallQuit = vi.fn<() => Promise<void> | void>()
+      const verifyPackageDigest = vi.fn(verifyUpdatePackageDigest)
       updater = createUpdaterService(client, {
         currentVersion: '1.0.0', isPackaged: true, platform: 'darwin', macRunsArm64: arm64,
-        verifyPackageDigest: verifyUpdatePackageDigest,
+        verifyPackageDigest,
         verifyPackageSignature: shouldVerifyUpdateSignature('darwin', false) ? verifyPackageSignature : undefined,
         macInstallHandoff: macInstallHandoffFor(client),
+        prepareInstallQuit,
         installQuitAborted,
       })
       function zip(chip: string) {
@@ -5356,7 +5359,7 @@ describe('downloaded package publisher signature', () => {
           updater.install()
         })
       }
-      return { client, own, other, info, file, installQuitAborted, finishDownload, requestInstall }
+      return { client, own, other, info, file, prepareInstallQuit, installQuitAborted, verifyPackageDigest, finishDownload, requestInstall }
     }
 
     it.each([
@@ -5432,6 +5435,59 @@ describe('downloaded package publisher signature', () => {
       })
       expect(installQuitAborted).toHaveBeenCalledOnce()
       expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { stage: 'prepare', version: '1.1.0', withdrawn: ['1.1.0'] },
+      { stage: 'digest', version: '1.1.0', withdrawn: ['1.1.0'] },
+      { stage: 'digest', version: '0.2.28', withdrawn: ['1.0.0', '0.2.28'] },
+      { stage: 'digest', version: '0.2.28', withdrawn: [] },
+    ])('respects the latest Mac release guard for $version at $stage ($withdrawn)', async ({ stage, version, withdrawn }) => {
+      const { client, finishDownload, prepareInstallQuit, installQuitAborted, verifyPackageDigest } = await macDownload(true, version)
+      if (version === '0.2.28') updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+      await finishDownload()
+      let resume!: () => void
+      const pending = new Promise<void>((resolve) => { resume = resolve })
+      if (stage === 'prepare') prepareInstallQuit.mockReturnValueOnce(pending)
+      verifyPackageDigest.mockReturnValueOnce(pending.then(() => true))
+      expect(updater.install()).toEqual({ accepted: true })
+      expect(updater.getState().installHandoffLocked).toBe(true)
+      expect(verifyPackageDigest).toHaveBeenCalledTimes(stage === 'prepare' ? 1 : 2)
+      updater.setServiceStatus({ maintenance: null, badVersions: withdrawn, updatedAt: '2026-12-02T00:00:00Z' })
+      updater.setServiceStatus({ maintenance: null, badVersions: [], updatedAt: '2026-12-01T00:00:00Z' })
+      resume()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+      expect(installQuitAborted).toHaveBeenCalledOnce()
+      expect(updater.getState()).toMatchObject({ phase: 'idle', availableVersion: null, rollback: false })
+      expect(updater.getState().installHandoffLocked).toBeUndefined()
+      expect(() => updater.install()).toThrow('尚未下载')
+    })
+
+    it('retires a pending Mac rollback when it no longer applies to this platform', async () => {
+      const { client, finishDownload } = await macDownload(false, '0.2.28')
+      updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+      await finishDownload()
+      expect(updater.getState()).toMatchObject({ phase: 'downloaded', rollback: true })
+      updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'], badVersionPlatforms: { '1.0.0': ['windows'] } })
+      expect(updater.getState()).toMatchObject({ phase: 'idle', availableVersion: null, rollback: false })
+      expect(() => updater.install()).toThrow('尚未下载')
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+    })
+
+    it('keeps the Mac handoff for unrelated or rejected status changes', async () => {
+      const { client, finishDownload, verifyPackageDigest, installQuitAborted } = await macDownload(false)
+      await finishDownload()
+      verifyPackageDigest.mockImplementationOnce(async () => {
+        updater.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'], badVersionPlatforms: { '1.1.0': ['windows'] } })
+        updater.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'], releaseGuardRejected: 'signature' })
+        return true
+      })
+      updater.install()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(client.nativeCheckForUpdates).toHaveBeenCalledOnce()
+      expect(installQuitAborted).not.toHaveBeenCalled()
     })
 
     it('hands a site-signed classic zip to Squirrel when 1.0 is withdrawn', async () => {
