@@ -37,6 +37,7 @@ function store(overrides: Partial<ChatAttachmentStore> = {}): ChatAttachmentStor
     ...overrides,
   }
 }
+import type { RefusedFile } from './picked-file'
 
 describe('prepareChatImage', () => {
   it('keeps a small image byte for byte', () => {
@@ -207,6 +208,24 @@ describe('chat attachment service', () => {
       expect(files.inspectLocalFile).toHaveBeenCalledWith('/private/b.png', CHAT_ATTACHMENT_LIMITS.sourceBytes)
       expect(files.storeLocalBytes).not.toHaveBeenCalled()
     }
+  })
+
+  it('stores the good ones and hands over the bad ones, each by name, to a page that takes them', async () => {
+    const contents: Record<string, Buffer> = { '/x/a.png': png(10, 10), '/x/b.png': Buffer.from('text file contents here!!'), '/x/d.png': png(20, 20) }
+    const files = store({ readLocalFile: vi.fn(async (filePath: string) => contents[filePath] ?? (() => { throw new Error('gone') })()) })
+    const paths = Object.keys(contents).concat('/x/c.png')
+    const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => paths, readClipboardImage: async () => null, readClipboardFiles: async () => paths })
+    for (const add of [service.pick, (userId: number, remaining: number, _pick: undefined, limit: number | undefined, onRefused: (file: RefusedFile) => void) => service.paste(userId, remaining, limit, onRefused)]) {
+      const refused: RefusedFile[] = []
+      await expect(add(7, 4, undefined, undefined, (file) => refused.push(file))).resolves.toHaveLength(2)
+      expect(refused).toEqual([
+        { name: 'b.png', reason: '“b.png”不是可用的图片，仅支持 PNG、JPG 和 WebP' },
+        { name: 'c.png', reason: '“c.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。' },
+      ])
+    }
+    // 全都不行还是整个算失败，说第一张。
+    paths.splice(0, paths.length, '/x/b.png', '/x/c.png')
+    await expect(service.pick(7, 4, undefined, undefined, () => undefined)).rejects.toMatchObject({ message: '该文件不是可用的图片，仅支持 PNG、JPG 和 WebP', customerMessage: expect.stringContaining('“b.png”') })
   })
 
   it('never looks twice at a picture that could be read', async () => {

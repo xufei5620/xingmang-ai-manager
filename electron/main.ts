@@ -1951,23 +1951,17 @@ if (!hasSingleInstanceLock) {
         reducedMotion: storedAppearance.reducedMotion === true,
       }
     }
-    const usageStatsEnabled = (): boolean => {
-      let preference: boolean | undefined
-      try {
-        preference = new PlatformSettingsStore(platformPreferencesPath).read().privacy?.anonymousUsage
-      } catch {
-        return false
-      }
-      return shouldSendUsageStats({
-        packaged: app.isPackaged,
-        localBuild: applicationPackage.xingmangLocalBuild === true,
-        env: process.env,
-        preference,
-      })
-    }
+    const usagePreferences = new PlatformSettingsStore(platformPreferencesPath, storedSettings.theme)
+    const usageAllowed = () => shouldSendUsageStats({
+      packaged: app.isPackaged,
+      localBuild: applicationPackage.xingmangLocalBuild === true,
+      env: process.env,
+      preference: undefined,
+    })
+    const readUsageBatch = () => usageAllowed() ? usagePreferences.readUsageBatch() : null
     diagnostics.attachFeedbackDescribers({
       latestTraySystem: () => latestTraySystem,
-      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: usageStatsEnabled() }),
+      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: readUsageBatch() !== null }),
     })
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
@@ -2466,10 +2460,15 @@ if (!hasSingleInstanceLock) {
         : null
     }
     // 匿名使用统计（usage-stats.ts，yoyo 10-26 选的「推荐档」）：每天最多发成一次版本、系统、装了哪些工具、
-    // 更新和安装成没成功、卡住几次，不带账号和电脑编号。开关 usageStatsEnabled 在上面接反馈报告那里。
+    // 更新和安装成没成功、卡住几次，不带账号、电脑编号或隐私开关的批次号。
+    if (usageAllowed()) {
+      await usagePreferences.initializeUsageBatch().catch((error: unknown) => {
+        runtimeLog.exception('usage-stats', 'local.failed', error)
+      })
+    }
     const usageStats = createUsageStatsReporter({
       filePath: path.join(managerDataDirectory, 'usage-stats.json'),
-      isEnabled: usageStatsEnabled,
+      readBatch: readUsageBatch,
       collect: async () => {
         const siteId = accounts.getSiteId()
         const accountState = accountService.getSessionState()
@@ -2492,10 +2491,11 @@ if (!hasSingleInstanceLock) {
           tools: usageToolInventory(scan, externalClients),
         }
       },
-      fetchImpl: (url, init) => chromiumSessionFetch(session.defaultSession)(url, init),
+      fetchImpl: sessionFetch,
+      fetchDirect: networkRoutes.siteDirectFetch,
       onSendFailure: (error) => {
         const reason = classifyNetworkFailure(error)
-        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次没发出去，过一会儿再试', reason ? { networkFailure: reason } : undefined)
+        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次未能确认送达', reason ? { networkFailure: reason } : undefined)
       },
       onLocalFailure: (error) => { runtimeLog.exception('usage-stats', 'local.failed', error) },
     })
@@ -2537,7 +2537,7 @@ if (!hasSingleInstanceLock) {
       noteAccountChangedForVersionReport = () => { clientVersionReporter.accountChanged() }
       clientVersionReporter.start()
     }
-    // 设置里一关就删掉本机攒的计数（方案第 5 节「关掉后立刻停，计数文件一起删掉」），不等最多 6 小时后的那次定时检查。
+    // 开关落盘时旧批次已作废。这里立刻中断请求，清理本机计数，保留日报日期和尝试次数。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
     })
@@ -2963,12 +2963,11 @@ if (!hasSingleInstanceLock) {
       stalled: () => accounts.stalledAccount() !== null,
       onFailure: (error, attempt) => runtimeLog.exception('account', 'session.restore.retry-failed', error, { attempt }),
     })
-    // 预算先到时界面拿到的是「正在恢复」。恢复成功会照常发一次会话变化；没恢复
-    // 成（没有保存的账号、登录已失效）时账号并没有变化，没人会发，界面就会一直停在
-    // 「正在恢复」——这里补发一次。联不上而登录留着时账号服务自己发过了。
+    // 预算先到时界面拿到的是「正在恢复」。没有保存的登录时账号没变化，需要补发一次。
+    // 恢复成功、明确失效和暂时联不上时账号服务都已经发过了。
     void accountRestore.catch(() => false).then((restored) => {
       accountRestoreRetry.schedule()
-      if (restored || accounts.stalledAccount() || !accountStartupGate.releasedEarly()) return
+      if (restored || accounts.stalledAccount() || accounts.hasExpiredRestore() || !accountStartupGate.releasedEarly()) return
       sendToMainWindow('onAccountSessionChanged', accounts.client.getSessionState())
     })
     // 加速宿主建窗口不等（第 4 条，0.2.22 性能体检），开机也不读加速文件（S-3，0.2.24 启动速度深查）：上次崩溃
@@ -4123,14 +4122,17 @@ if (!hasSingleInstanceLock) {
         return hold
       },
       onUpdateQuitAborted: () => {
+        createAccountClient.resumeAfterAbortedQuit()
         canvasProjectFileInbox.resumeAfterAbortedQuit()
         accountRestoreRetry.resumeAfterAbortedQuit()
         uiServices?.resumeAfterAbortedQuit()
       },
-      prepareToQuit: async () => {
+      prepareToQuit: async (reason) => {
         canvasProjectFileInbox.suspendForQuit()
         videoStudioRequests.cancelPending()
         accountRestoreRetry.suspendForQuit()
+        // 服务端可能已经换过登录凭据了。和其它清理并行，仍受窗口退出总时限约束。
+        const refreshing = createAccountClient.suspendForQuit()
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。
         if (acceleration?.hasPossibleSession()) runtimeLog.log('info', 'network', 'acceleration.quit.stop', '退出前断开加速、改回网络设置')
@@ -4140,7 +4142,11 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
+        try {
+          await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit(reason)])
+        } finally {
+          await refreshing
+        }
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,

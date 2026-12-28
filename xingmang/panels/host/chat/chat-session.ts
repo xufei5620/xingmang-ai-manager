@@ -84,7 +84,7 @@ export interface ChatSessionState {
   folderId: string | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
-  /** 输入框里的字只有界面自己拿着，主程序没替客户留住。 */
+  /** 文字、选择的名称或删空操作还没有确认写入。 */
   wordsAtRisk: boolean
 }
 
@@ -113,7 +113,7 @@ export const emptyChatState: ChatSessionState = {
   folderId: null,
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
-  wordsAtRisk: true,
+  wordsAtRisk: false,
 }
 
 type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
@@ -157,10 +157,9 @@ function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSumma
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
 }
 
-/** 有没有只在界面这里、关掉就没了的：挂着的附件、选好的技能和文件夹、正在发或者说不准的那一句、主程序没留住的字。这时候不能把界面关掉。 */
-export function hasUnsentWords({ homeText, homeAttachments, homeSkills, folderId, conversations, wordsAtRisk }: ChatSessionState): boolean {
-  return (wordsAtRisk && homeText.trim() !== '') || homeAttachments.length > 0 || homeSkills.length > 0 || folderId !== null
-    || Object.values(conversations).some(({ text, attachments, skills, outgoing }) => (wordsAtRisk && text.trim() !== '') || attachments.length > 0 || skills.length > 0 || outgoing !== undefined)
+/** 草稿确认写入后可以靠名称提醒客户重选。建对话、持有工作文件夹或还有待发送的消息时仍不能关。 */
+export function hasUnsentWords({ creating, folderId, conversations, wordsAtRisk }: ChatSessionState): boolean {
+  return wordsAtRisk || creating || folderId !== null || Object.values(conversations).some(({ outgoing }) => outgoing !== undefined)
 }
 
 export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAttachmentInput): ComposerAttachment {
@@ -835,8 +834,9 @@ export function createChatSession(options: ChatSessionOptions) {
       if (started !== generation) return
       picking.delete(id)
       if (!result.ok) return notify(result.error.customerMessage)
-      const { added } = result.data
+      const { added, skippedReason } = result.data
       if (added.length > 0) changeAttachments(id, (current) => [...current, ...added])
+      if (skippedReason) notify(skippedReason)
     },
 
     removeAttachment(id: string | null, attachmentId: string) {
@@ -916,9 +916,9 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
     async sendFromHome(): Promise<string | undefined> {
-      const { homeText, homeAttachments, homeSkills, creating, providerId, choices, folderId } = store.getState()
+      const { homeText, homeAttachments, homeSkills, homeMissing, creating, providerId, choices, folderId } = store.getState()
       const choice = choices[providerId]
-      if (creating || homeText.trim() === '' || !choice) return undefined
+      if (creating || homeMissing.length > 0 || homeText.trim() === '' || !choice) return undefined
       const started = generation
       update({ creating: true })
       // 建对话之前先看技能还在不在：选好以后可能在别处删掉、改名了。少了哪个，标签上会写明。
@@ -975,7 +975,7 @@ export function createChatSession(options: ChatSessionOptions) {
 
     send(id: string) {
       const view = conversation(id)
-      if (!view || view.text.trim() === '' || isBusy(view) || inFlight.has(id)) return
+      if (!view || view.missing?.length || view.text.trim() === '' || isBusy(view) || inFlight.has(id)) return
       const { text, attachments, skills } = view
       patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined }))
       void submit(id, text, true, attachments, skills)
@@ -984,7 +984,18 @@ export function createChatSession(options: ChatSessionOptions) {
     /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */
     resend(id: string) {
       const view = conversation(id)
-      if (view?.outgoing) void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
+      if (!view?.outgoing) return
+      if (view.outgoingMissing?.length) {
+        // 重启后只有名称，先让客户处理缺失提示，不能直接少带东西重发。
+        patch(id, (current) => ({
+          ...current, ...keepUnsent(current, '', [], []),
+          outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined,
+        }))
+        forgetChosen(id)
+        notify('上一句未能确认是否已发送，已放回输入框，请先查看对话再发送')
+        return
+      }
+      void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
     },
 
     /** 在这条对话里发一句新的话，算新的一轮。 */

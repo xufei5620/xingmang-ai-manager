@@ -125,6 +125,30 @@ describe('canvas board store', () => {
     expect(copy.document.nodes).toEqual([node('a'), node('b', { state: 'planned' })])
   })
 
+  it('is counted when a backup is found again, without what was deleted and without touching the folder', async () => {
+    const fixture = await canvasFixture()
+    const store = createCanvasBoardStore({ shelf: 'projects/v1' })
+    const folder = fixture.folder()
+    await store.create(folder, '海报', board('a'))
+    const broken = await store.create(folder, '打不开的', board('b'))
+    const removed = await store.create(folder, '不要了', board('c'))
+    await store.remove(folder, removed.projectId)
+    fs.writeFileSync(projectFile(fixture, broken.projectId), '{')
+    fs.rmSync(`${projectFile(fixture, broken.projectId)}.bak`, { force: true })
+    // 重装以后：这台电脑上的登记没了，文件夹还在。
+    fs.rmSync(path.join(fixture.userData, 'media-roots'), { recursive: true })
+    expect(await fixture.inbox.mediaRoots.inspect(7, fixture.mediaRoot)).toEqual({ kind: 'rebuild', works: 0, boards: 2, missing: 0 })
+    expect(fs.readFileSync(projectFile(fixture, broken.projectId), 'utf8')).toBe('{')
+    // 只有画布、没有图片的也算以前的文件夹，不在别处另建一个空的。
+    expect(await fixture.inbox.mediaRoots.findEarlier(7, [fixture.mediaRoot])).toEqual({
+      present: true, usable: { directory: fixture.mediaRoot, works: 0, boards: 2 },
+    })
+    // 画布那一格读不了，照样找得回来，只是不说有几个。
+    fs.rmSync(path.join(fixture.account(), 'projects', 'v1'), { recursive: true })
+    fs.writeFileSync(path.join(fixture.account(), 'projects', 'v1'), '')
+    expect(await fixture.inbox.mediaRoots.inspect(7, fixture.mediaRoot)).toMatchObject({ works: 0, boards: null })
+  })
+
   it('keeps every account and every site to itself', async () => {
     const { fixture, folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)

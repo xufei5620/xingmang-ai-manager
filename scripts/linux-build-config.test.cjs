@@ -8,6 +8,7 @@ const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 
 const root = path.resolve(__dirname, '..')
 const configPath = path.join(root, 'electron-builder.config.cjs')
+const speechEnginePath = path.join(root, 'scripts', 'stage-speech-engine.cjs')
 const packageJson = require(path.join(root, 'package.json'))
 const afterInstallPath = path.join(root, 'build', 'linux', 'after-install.tpl')
 const upstreamAfterInstallPath = require.resolve('app-builder-lib/templates/linux/after-install.tpl')
@@ -50,10 +51,15 @@ function runBeforePack(electronPlatformName, overrides = {}) {
 
 // packager 只给要它的那一支：Windows 的 afterPack 要往 buildResourcesDir 写安装包顶层条目名单（D05）。
 function runAfterPack(electronPlatformName, appOutDir, overrides = {}, packager = undefined) {
-  const context = { electronPlatformName, appOutDir, arch: 1, ...(packager ? { packager } : {}) }
+  const context = { electronPlatformName, appOutDir, arch: 1, packager: packager ?? {} }
+  // A 1.0 package stages the speech engine first, which fetches it from npm;
+  // stage-speech-engine.test.cjs checks that step.
   return spawnSync(process.execPath, ['-e', `
+    require(${JSON.stringify(speechEnginePath)}).stageSpeechEngine = async () => ({ packages: [], files: 0, bytes: 0 })
     const config = require(${JSON.stringify(configPath)})
-    config.afterPack(${JSON.stringify(context)})
+    const context = ${JSON.stringify(context)}
+    context.packager.getResourcesDir = (directory) => directory
+    config.afterPack(context)
       .then(() => process.stdout.write('ok'))
       .catch((error) => { process.stderr.write(String(error && error.message)); process.exit(3) })
   `], { cwd: root, encoding: 'utf8', env: cleanBuildEnvironment(overrides) })

@@ -5244,6 +5244,20 @@ describe('refresh whose answer was lost (catch-up inside the replay window)', ()
     expect(log).toHaveBeenCalledExactlyOnceWith('warn', 'session.refresh.lost', expect.any(String), { failure: 'timeout', elapsedMs: 21_000 })
   })
 
+  it('does not retry a lost refresh on a clock that jumped backwards during sleep', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl, { lostRefreshRetryDelayMs: 0 })
+    vi.useFakeTimers({ now: new Date('2026-10-27T07:00:00Z'), toFake: ['Date'] })
+    fetchImpl.mockImplementationOnce(() => {
+      vi.setSystemTime(Date.now() - 60_000)
+      return abortedFetch()
+    }).mockResolvedValueOnce(rotatedResponse())
+
+    await expect(client.refreshAccessToken()).rejects.toBeInstanceOf(NewApiNetworkError)
+    expect(refreshCalls(fetchImpl)).toHaveLength(1)
+    expect(client.isAuthenticated()).toBe(true)
+  })
+
   it('does not catch up for a login that ended while it waited', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl, { lostRefreshRetryDelayMs: 50 })

@@ -12,8 +12,9 @@
 .purchase-pay { flex: 1; display: flex; flex-direction: column; border-radius: 18px; padding: 19px 20px 20px; color: #16243d; background-size: cover; background-position: 50%; box-shadow: 0 0 0 1px #14284a1a, 0 10px 28px #12294d26; }
 .purchase-pay > span { font-size: 14px; color: #33486a; }
 .purchase-pay > strong { font-size: 36px; font-weight: 600; line-height: 1.3; }
-.purchase-pay > div { display: flex; align-items: center; justify-content: space-between; height: 36px; margin: auto -8px 0; padding: 0 12px; border-radius: 10px; background: #0f1f3bd9; color: #fff; font-size: 14px; }
+.purchase-pay > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 6px; min-height: 36px; margin: auto -8px 0; padding: 0 12px; border-radius: 10px; background: #0f1f3bd9; color: #fff; font-size: 14px; }
 .purchase-pay > div > span { color: #d5e0f0; }
+.purchase-pay > div > b { margin-left: auto; }
 .purchase-pay > div:has(+ p) { border-radius: 10px 10px 0 0; }
 .purchase-pay > p { margin: 0 -8px; padding: 0 12px 8px; border-radius: 0 0 10px 10px; background: #0f1f3bd9; color: #d5e0f0; font-size: 14px; line-height: 20px; }
 .purchase-pay > button { height: 44px; margin-top: 12px; border-radius: 12px; font-size: 15px; font-weight: 500; text-align: center; background: #fff; color: #12294d; box-shadow: 0 0 0 1px #14284a24, 0 1px 2px #12294d0f; }

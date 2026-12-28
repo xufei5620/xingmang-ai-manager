@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import {
   ensureSafeDataDirectory,
@@ -77,27 +78,53 @@ export interface PlatformPreferenceStore {
   ): Promise<PlatformPreferences>
 }
 
+// The window, theme and privacy services can open separate stores for the
+// same file. A stale theme write must never put a revoked batch back.
+const pendingWrites = new Map<string, Promise<PlatformPreferences>>()
+const batchPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+interface StoredPreferences {
+  preferences: PlatformPreferences
+  // Only legacy settings lack this field while enabled. Invalid data stays
+  // invalid until the customer explicitly enables reporting again.
+  usageBatch?: string | null
+}
+
 export class PlatformSettingsStore implements PlatformPreferenceStore {
-  private tail: Promise<unknown> = Promise.resolve()
   constructor(
     private readonly filename: string,
     private readonly fallbackTheme: PlatformThemePreference = 'system',
   ) {}
 
   read(): PlatformPreferences {
+    return this.readStored().preferences
+  }
+
+  readUsageBatch(): string | null {
+    try {
+      const { preferences, usageBatch } = this.readStored()
+      return preferences.privacy?.anonymousUsage === true ? usageBatch ?? null : null
+    } catch {
+      return null
+    }
+  }
+
+  private readStored(): StoredPreferences {
     const source = readSafeUtf8FileSync(
       this.filename,
       '系统界面设置',
       16 * 1024,
     )
     if (source === null)
-      return {
-        version: 1,
-        themePreference: this.fallbackTheme,
-        highContrast: false,
-      }
+      return { preferences: { version: 1, themePreference: this.fallbackTheme, highContrast: false } }
     try {
-      return parsePlatformPreferences(JSON.parse(source))
+      const record = JSON.parse(source)
+      const preferences = parsePlatformPreferences(record)
+      if (record.usageBatch === undefined) return { preferences }
+      const usageBatch = record.privacy?.anonymousUsage === true &&
+        typeof record.usageBatch === 'string' && batchPattern.test(record.usageBatch)
+        ? record.usageBatch : null
+      return { preferences, usageBatch }
     } catch (error) {
       throw new Error(
         error instanceof SyntaxError
@@ -110,19 +137,36 @@ export class PlatformSettingsStore implements PlatformPreferenceStore {
   }
 
   update(patch: Partial<Omit<PlatformPreferences, 'version'>>) {
-    const task = this.tail
+    return this.save(patch)
+  }
+
+  // 新装和旧版默认开启的电脑也要先存下批次号，不能把历史计数归到这一批。
+  initializeUsageBatch() {
+    return this.save({ privacy: { anonymousUsage: true } }, true)
+  }
+
+  private save(patch: Partial<Omit<PlatformPreferences, 'version'>>, initialize = false) {
+    const file = path.resolve(this.filename)
+    const task = (pendingWrites.get(file) ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
-        const next = parsePlatformPreferences({ ...this.read(), ...patch })
+        const { preferences, usageBatch } = this.readStored()
+        if (initialize && (preferences.privacy?.anonymousUsage === false || usageBatch !== undefined)) return preferences
+        const next = parsePlatformPreferences({ ...preferences, ...patch })
+        const batch = next.privacy?.anonymousUsage === false ? undefined
+          : patch.privacy?.anonymousUsage === true ? usageBatch ?? randomUUID() : usageBatch
         ensureSafeDataDirectory(path.dirname(this.filename), '系统界面设置目录')
         await writeAtomicSafeUtf8File(
           this.filename,
-          JSON.stringify(next, null, 2) + '\n',
+          JSON.stringify({ ...next, usageBatch: batch }, null, 2) + '\n',
           '系统界面设置',
         )
         return next
       })
-    this.tail = task
+      .finally(() => {
+        if (pendingWrites.get(file) === task) pendingWrites.delete(file)
+      })
+    pendingWrites.set(file, task)
     return task
   }
 }

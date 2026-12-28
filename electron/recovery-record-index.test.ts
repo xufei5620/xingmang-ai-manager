@@ -60,6 +60,32 @@ function stage(root: string, n: number, bytes: string | Buffer, backup = false):
 }
 
 describe('recovery record index', () => {
+  it('finishes an interrupted identical receipt backup before scanning the index', async () => {
+    const root = fixture()
+    const record = video(1)
+    const file = put(root, record)
+    const pending = stage(root, 1, JSON.stringify(record), true)
+    const backup = path.join(path.dirname(file), '.' + path.basename(file) + '.bak')
+    fs.linkSync(pending, backup)
+    const index = await readRecoveryIndex(root, owner, current)
+    expect(index.byId.get(record.deliveryId)).toEqual(record)
+    expect(fs.lstatSync(backup).nlink).toBe(1)
+    expect(fs.existsSync(pending)).toBe(false)
+    await files.writeRecoveryJson(file, fs.readFileSync(file), { ...record, revision: 2 }, current)
+    expect((await readRecoveryIndex(root, owner, current)).byId.get(record.deliveryId)?.revision).toBe(2)
+  })
+
+  it('preserves a two-name backup that differs from the current receipt', async () => {
+    const root = fixture()
+    const file = put(root, video(1))
+    const pending = stage(root, 1, JSON.stringify({ ...video(1), taskId: 'other' }), true)
+    const backup = path.join(path.dirname(file), '.' + path.basename(file) + '.bak')
+    fs.linkSync(pending, backup)
+    await expect(readRecoveryIndex(root, owner, current)).rejects.toThrow()
+    expect(fs.lstatSync(backup).nlink).toBe(2)
+    expect(fs.existsSync(pending)).toBe(true)
+  })
+
   it('derives the shard from the exact lowercase v4 id and rejects arbitrary path components', () => {
     const root = fixture()
     expect(recoveryRecordPath(root, id(1))).toBe(path.join(root, 'records', 'ae', id(1) + '.json'))

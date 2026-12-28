@@ -105,7 +105,11 @@ function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
       <span className="automations-run-time">{describeMoment(run.status === 'skipped' ? run.scheduledFor ?? run.startedAt : run.startedAt, now)}</span>
       <span className="automations-run-title"><b title={run.title}>{run.title}</b>{note && <small title={note}>{note}</small>}</span>
-      <span className="automations-run-state"><span className={`automations-tone-${look.tone}`} title={state}><Icon name={look.icon} size={16} /><span>{state}</span></span></span>
+      <span className="automations-run-state">
+        <span className={`automations-tone-${look.tone}`} title={state}>
+          <Icon name={look.icon} size={16} /><span className={run.updateInterrupted ? 'automations-update-stop' : undefined}>{state}</span>
+        </span>
+      </span>
       <span className="automations-run-cost">{run.costLabel}</span>
       {runActions(run).map((action) => (
         <Button

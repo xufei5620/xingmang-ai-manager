@@ -4,6 +4,7 @@ import type { UnattendedRateLimiter } from '../automations/unattended-rate-limit
 import { localSlot } from '../automations/schedule'
 import type { TaskSchedulerOptions } from '../automations/scheduler'
 import type { RealmAccountOwner } from '../realm-account'
+import { resolveRelocatedPath } from '../relocated-folders'
 import type { ModelFamilyOption, UnattendedModelClient } from '../unattended-model/client'
 import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
@@ -17,7 +18,7 @@ import { appendAnswer, createCustomEngine, createDescribeEngine } from './custom
 import { createNewsEngine } from './news-engine'
 import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, OutputRootMissingError, saveOutput } from './outputs'
 import { listSourceFiles } from './source-files'
-import { createTidyEngine } from './tidy-engine'
+import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
 import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 import { isSameSite, maximumLinkLength, parseSiteAddress, type WebReader } from './web-reader'
 
@@ -76,6 +77,7 @@ const presets = {
 } as const
 
 const placeNames = { downloads: '下载', desktop: '桌面' } as const
+const shortcuts = ['downloads', 'desktop'] as const
 
 const defaultFamily = 'deepseek'
 const draftAvatars = ['owl', 'crane', 'pink'] as const
@@ -105,7 +107,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
   let otherOutputRoot: string | null = null
   const engines = {
-    tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime() }),
+    tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime(), onEmptyChoice }),
     news: createNewsEngine({ web: options.web, now }),
     custom: createCustomEngine({ folders, web: options.web, now, save: (bot, fileName, blocks) => inOutputRoot((root) => saveOutput(root, bot.name, fileName, blocks)) }),
     describe: createDescribeEngine(),
@@ -116,7 +118,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const describing = new Map<string, Promise<string>>()
   let current: { readonly key: string; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
   let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
-  let tidyPlaces: CompanionDetail['tidyPlaces'] = []
+  let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
+  let placesRevision = 0
+  let staleChoiceId: string | null = null
   let disposed = false
   let suspended = false
   /** 停下的那一刻还没启用的草稿。没退成、还是同一个人，配置页开着的那份要能接着用。重新读成了才放下。 */
@@ -147,6 +151,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return current
     }
     current?.session.dispose()
+    placesRevision += 1
+    staleChoiceId = null
     undoTokens.clear()
     scans.clear()
     describing.clear()
@@ -196,7 +202,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   function detailOf(live: LiveBot): CompanionDetail {
-    return buildDetail(live.bot, live.activity, contextOf(live))
+    const detail = buildDetail(live.bot, live.activity, contextOf(live))
+    if (detail.kind !== 'tidy' || !isEmptyTidyChoice(detail.currentRun)) return detail
+    // 失效的空目录提示只从眼前的结果撤下，保留快捷入口、原来的记录和定时安排。
+    return { ...detail, tidyPlaces, currentRun: detail.folder?.folderId === staleChoiceId ? null : detail.currentRun }
   }
 
   function draftOf(live: LiveBot): CompanionDraft {
@@ -218,7 +227,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return {
       sessionRevision: lease.sessionRevision, companions,
       needsCustomerCount: companions.filter(({ needsCustomer }) => needsCustomer).length,
-      recentRuns: listRecentRuns(live.map(({ bot }) => bot)),
+      // 手选空目录只在原处提示。取最近 20 条之前排除，免得反复选择挤掉真正的任务消息。
+      recentRuns: listRecentRuns(live.map(({ bot }) => bot.kind !== 'tidy' ? bot : {
+        ...bot,
+        last: isEmptyTidyChoice(bot.last) ? null : bot.last,
+        history: bot.history.filter((run) => !isEmptyTidyChoice(run)),
+      })),
       suggestedKinds: ['mail', ...(['news', 'tidy'] as const).filter((kind) => !kinds.has(kind))],
       runsWithoutOpening: options.startsWithComputer(),
       draft: draft ? draftOf(draft) : null,
@@ -391,12 +405,36 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
   }
 
-  async function refreshPlaces(): Promise<void> {
+  function onEmptyChoice(folder: string): void {
+    // 以本次实际扫描为准，预检和更早开始的计数都可能已经过时。
+    placesRevision += 1
+    tidyPlaces = tidyPlaces.map((entry) => {
+      const shortcut = options.findPlace(entry.place)
+      return shortcut !== null && resolveRelocatedPath(shortcut) === folder ? { ...entry, fileCount: 0 } : entry
+    })
+  }
+
+  async function refreshPlaces(bot?: StoredBot): Promise<void> {
+    const revision = ++placesRevision
     const time = now().getTime()
-    tidyPlaces = await Promise.all((['downloads', 'desktop'] as const).map(async (place) => {
-      const folder = options.findPlace(place)
-      return { place, fileCount: folder === null ? null : await countTidyFiles(folder, folders, time) }
-    }))
+    const selected = bot && isEmptyTidyChoice(bot.last) ? bot.folder : null
+    // 从快捷入口选过的目录只数一次，卡片和提示必须看到同一份结果。读不出来也不能说是空的。
+    const counts = new Map<string, Promise<number | null>>()
+    function count(folder: string | null) {
+      if (folder === null) return null
+      // 实际路径只用来认出同一个目录，读取时原路径仍要过整理目录的全部检查。
+      const key = resolveRelocatedPath(folder)
+      const result = counts.get(key) ?? countTidyFiles(folder, folders, time)
+      counts.set(key, result)
+      return result
+    }
+    const [places, selectedCount] = await Promise.all([
+      Promise.all(shortcuts.map(async (place) => ({ place, fileCount: await count(options.findPlace(place)) }))),
+      selected?.allowed && !options.isElevated() ? count(selected.path) : null,
+    ])
+    if (revision !== placesRevision) return
+    tidyPlaces = places
+    staleChoiceId = selected && selectedCount !== 0 ? selected.folderId : null
   }
 
   /** 新建时先用能用的那一家，省得一上来就要改。 */
@@ -473,7 +511,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     getOverview,
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
-      await Promise.all([refreshOptions(), bot.kind === 'tidy' && bot.folder === null ? refreshPlaces() : null, scan(bot)])
+      const showPlaces = bot.kind === 'tidy' && (bot.folder === null || isEmptyTidyChoice(bot.last))
+      await Promise.all([refreshOptions(), showPlaces ? refreshPlaces(bot) : null, scan(bot)])
     }),
 
     addPreset: (input) => reply(async () => {
@@ -481,8 +520,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       if (kind !== 'tidy' && kind !== 'news') throw invalid()
       const { session } = await open()
       const ai = await pickFamily()
-      if (kind === 'tidy') await refreshPlaces()
-      const existing = session.list().find(({ bot }) => bot.kind === kind)
+      const findPreset = () => session.list().find(({ bot }) => bot.kind === kind)
+      if (kind === 'tidy') await refreshPlaces(findPreset()?.bot)
+      const existing = findPreset()
       if (existing) return detailOf(existing)
       requireRoom(session)
       const bot = newBot(kind, ai, presets[kind])

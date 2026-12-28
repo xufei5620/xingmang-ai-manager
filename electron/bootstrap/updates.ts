@@ -18,8 +18,8 @@ import { cleanupFinishedLinuxHandoff, createLinuxUpdateHandoffRecordStore, handO
 import type { ReleaseGuardStore } from '../release-guard-store'
 import type { RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
-import { createServiceStatusMonitor, locateServiceStatusUrl, pickServiceSwitches, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
-import { createServiceSwitchesStore } from '../service-switches-store'
+import { createServiceStatusMonitor, locateServiceStatusUrl, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
+import { applyStoredServiceSwitches, createServiceSwitchesStore } from '../service-switches-store'
 import type { SystemService } from '../system-service'
 import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDirectUpdateFeed, packagedUpdateFeed, updateFeedLineFor } from '../update-feed-route'
 import { verifyUpdatePackageDigest } from '../update-package-digest'
@@ -266,11 +266,8 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       // electron-updater 按 `uname -a`（带电脑名）判断 Apple 芯片，Intel Mac 会被挑上 arm64 包（#1155）。
       // Intel 版在 Apple 芯片上经 Rosetta 跑时 process.arch 是 x64，这时照样算能跑 arm64，让它换回 M 系列芯片版。
       ...(process.platform === 'darwin' ? { macRunsArm64: process.arch === 'arm64' || app.runningUnderARM64Translation } : {}),
-      // 未签名通道里 Windows 和 Linux 的清单由发布者 Ed25519 签过（update-package-signature.ts），
-      // 两边的包自己都没有装前能核的签名，只认它。Mac 的包由 Squirrel.Mac 按钉住的发布证书验签。
-      // Linux 从第一次对外发的那一版起清单就带签名，没有不认签名的老客户端要照顾。
-      // 两套包同钥同名（0.2.27 起），只认签了本包这一站的那份签名，另一站的包换进来也装不上。
-      ...(unsignedChannel && shouldVerifyUpdateSignature(process.platform)
+      // 两站的 Mac 包共用同一张证书。交给 Squirrel.Mac 验证书之前，先用清单签名认准本包这一站。
+      ...(shouldVerifyUpdateSignature(process.platform, unsignedChannel)
         ? { verifyPackageSignature: (version: string, entry: Readonly<Record<string, unknown>>) => verifyUpdateEntrySignature(version, entry, packageSite) }
         : {}),
       // 盘快满的电脑上别每 3 小时下一次注定失败的安装包（第二十二批 2）。
@@ -388,19 +385,37 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     // 远程关功能、已知问题提示、充值方式开关同样记在本地（D83）：重开软件时状态文件还没读到、或者一直读不到，
     // 关掉的功能不放出来，「先这样绕过去」那句照样摆着，藏掉的付款方式也不冒出来。读不到状态文件的包不用它：
     // 那里永远不会读到新的来换掉它。
-    const serviceSwitchesStore = createServiceSwitchesStore({ filePath: path.join(managerDataDirectory, 'service-switches.json') })
-    const serviceSwitchesAtLaunch = serviceStatusUrl ? serviceSwitchesStore.read() : null
-    if (serviceSwitchesAtLaunch) updaterService.restoreServiceSwitches(serviceSwitchesAtLaunch)
+    const serviceSwitchesStore = createServiceSwitchesStore({
+      site: packageSite,
+      filePath: path.join(managerDataDirectory, `service-switches-${packageSite}.json`),
+      onConflict: () => runtimeLog.log('warn', 'updater', 'service-switches.conflict', '同一时间的远程开关内容不一致，已保留原记录'),
+    })
+    // 首次读到本地记录的也可能是充值页。更新器只在还没采用过开关时恢复一次。
+    function restoreSavedSwitches() {
+      const saved = serviceSwitchesStore.read()
+      if (saved) updaterService.restoreServiceSwitches(saved)
+      return saved
+    }
+    const serviceSwitchesAtLaunch = serviceStatusUrl ? restoreSavedSwitches() : null
     const serviceStatusMonitor = serviceStatusUrl
       ? createServiceStatusMonitor({
         // 状态文件和更新目录在一起：更新走直连那份时，状态文件也读直连上的那份。
         // 系统代理指着已经关掉的代理软件时也照检查更新那样改直连再读一次：强制更新、撤回名单、远程开关都在这份文件里。
-        read: () => readServiceStatus({
-          url: directUpdateFeed && updateFeedLine === 'direct' ? directUpdateFeed.serviceStatusUrl : serviceStatusUrl,
-          fetch: chromiumSessionFetch(autoUpdater.netSession),
-          retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
-          restoreProxy: updateSessionDirectRetry.restoreProxy,
-        }),
+        read: async () => {
+          const status = await readServiceStatus({
+            packageSite,
+            url: directUpdateFeed && updateFeedLine === 'direct' ? directUpdateFeed.serviceStatusUrl : serviceStatusUrl,
+            fetch: chromiumSessionFetch(autoUpdater.netSession),
+            retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
+            restoreProxy: updateSessionDirectRetry.restoreProxy,
+          })
+          // 开机没能读出本机记录时，离线也要再试。不要把本地开关当成读到了整份线上状态。
+          if (!status && !serviceSwitchesAtLaunch) restoreSavedSwitches()
+          // 刷新和订阅都能把开关交给更新器，所以要在监视器分发之前确认落盘。
+          return applyStoredServiceSwitches(status, serviceSwitchesStore, (cause) => {
+            runtimeLog.exception('updater', 'service-switches.save-failed', cause)
+          })
+        },
         onChange: (status) => {
           updaterService.setServiceStatus(status)
           const toolRouteRewriteMode = status?.toolRouteRewrite === 'merge' ? 'merge' : 'targeted'
@@ -414,22 +429,17 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
             // 撤回名单、放量、最低版本没签名或签名不对，这几项没采用（D85）：排查「撤回了怎么没生效」先看这一项。
             ...(status?.releaseGuardRejected ? { releaseGuardRejected: status.releaseGuardRejected } : {}),
           })
-          // 读成功的才记，没写型号表的那次记成没有；没读到（null）不动记下的那份。三样开关同理，一样都没写就记成空的。
+          // 读成功的才记，没写型号表的那次记成没有；没读到（null）不动记下的那份。
           if (status) {
             cliModelHintsStore.write(status.cliModels ?? null).catch((cause: unknown) => {
               runtimeLog.exception('updater', 'cli-models.save-failed', cause)
-            })
-            serviceSwitchesStore.write(pickServiceSwitches(status)).catch((cause: unknown) => {
-              runtimeLog.exception('updater', 'service-switches.save-failed', cause)
             })
           }
         },
       })
       : null
     serviceStatusMonitor?.start()
-    // 充值方式开关跟分组对照一样搭启动那次读的便车，这次没读到就用上一次读成功的那份：一次定时读失败
-    // 不该把刚藏掉的那种付款方式又放出来。这次打开以后一次也没读成功过，就用记在本地的那份（D83）。
-    // 版本和平台按更新服务的同一套写法去对。
+    // 充值和更新器共用落盘的那一份，包含启动后才恢复可读的本地记录。
     const releasePlatforms = resolveReleasePlatforms({
       platform: process.platform,
       arch: process.arch,
@@ -438,7 +448,9 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     async function hiddenPaymentMethods(): Promise<string[]> {
       if (!serviceStatusMonitor) return []
       await serviceStatusMonitor.settled()
-      return resolveHiddenPaymentMethodsFor(serviceStatusMonitor.lastKnown() ?? serviceSwitchesAtLaunch, app.getVersion(), releasePlatforms)
+      const latest = serviceStatusMonitor.lastKnown()
+      const switches = latest?.switchesUpdatedAt ? latest : serviceSwitchesAtLaunch ?? restoreSavedSwitches()
+      return resolveHiddenPaymentMethodsFor(switches, app.getVersion(), releasePlatforms)
     }
     // 在线换节点（acceleration-online-nodes.ts）：节点文件跟状态文件放在一起，读法也一样，只有能加速的平台读。
     // 一律读包里那份更新目录：直连那份只放行白名单里的文件。日志里只有发布时间和线路条数，不写节点内容（I13）。

@@ -1,13 +1,17 @@
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import type { UpdateInfo } from 'builder-util-runtime'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
 import { setPageNamesUi } from './ui-page-names'
-import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
-import { buildIntelMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
+import { verifyUpdatePackageDigest } from './update-package-digest'
+import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, shouldVerifyUpdateSignature, verifyUpdateEntrySignature } from './update-package-signature'
+import { buildMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
 
 // What electron-updater's Provider.resolveFiles hands MacUpdater.filterFilesForArch.
 interface ResolvedUpdateFile {
@@ -1245,6 +1249,39 @@ describe('service status from the update feed', () => {
     service.dispose()
   })
 
+  it('never reopens a feature from a stale, incomplete or conflicting snapshot after restart', () => {
+    const service = createUpdaterService(new FakeUpdater(), { currentVersion: '1.0.0', isPackaged: true })
+    const switchesUpdatedAt = '2026-09-23T06:00:00.000Z'
+    const off = {
+      switchesUpdatedAt, featuresOff: [{ feature: 'canvas-runtime' as const }],
+      knownIssues: [{ page: 'home' as const, message: '请稍后再试。' }], paymentMethodsOff: [],
+    }
+    service.restoreServiceSwitches(off)
+    const clear = { maintenance: null, knownIssues: [], featuresOff: [], paymentMethodsOff: [] }
+    const next = '2026-09-23T06:00:00.001Z'
+    for (const status of [
+      { ...clear, switchesUpdatedAt: '2026-09-23T05:59:59.999Z', updatedAt: next },
+      { ...clear, switchesUpdatedAt },
+      clear,
+      { maintenance: null, switchesUpdatedAt: next, featuresOff: [] },
+    ]) {
+      service.setServiceStatus(status)
+      expect(service.getState().featuresOff).toEqual(['canvas-runtime'])
+      expect(service.getState().knownIssues).toEqual(off.knownIssues)
+    }
+    service.setServiceStatus({ ...clear, switchesUpdatedAt: next, releaseGuardRejected: 'signature' })
+    expect(service.getState().featuresOff).toEqual([])
+    expect(service.getState().knownIssues).toEqual([])
+    service.setServiceStatus({ ...off, maintenance: null })
+    expect(service.getState().featuresOff).toEqual([])
+    service.dispose()
+  })
+
+  // The updater receives complete, persisted snapshots from the host. An
+  // explicit release is a later snapshot with empty lists, never an omission.
+  const storedSwitches = { switchesUpdatedAt: '2026-09-23T06:00:00.000Z', featuresOff: [], paymentMethodsOff: [], knownIssues: [] }
+  const releasedSwitches = { ...storedSwitches, switchesUpdatedAt: '2026-09-23T06:00:00.001Z' }
+
   it('carries only the known issues for this version and package, and keeps them across a failed read', () => {
     const client = new FakeUpdater()
     const service = createUpdaterService(client, { currentVersion: '0.2.23', isPackaged: true, platform: 'win32', arch: 'x64' })
@@ -1254,6 +1291,7 @@ describe('service status from the update feed', () => {
 
     const status = {
       maintenance: null,
+      ...storedSwitches,
       knownIssues: [
         { page: 'recharge' as const, message: '支付宝暂时打不开，请先用微信付款。', action: 'support' as const, versions: ['0.2.23'], platforms: ['windows'] },
         { page: 'home' as const, message: '只给 Mac', platforms: ['mac'] },
@@ -1268,7 +1306,7 @@ describe('service status from the update feed', () => {
     service.setServiceStatus(null)
     expect(service.getState().knownIssues).toEqual(shown)
     // 读到了、发布者撤掉了，才收起来。
-    service.setServiceStatus({ maintenance: null })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches })
     expect(service.getState().knownIssues).toEqual([])
     expect(seen).toEqual([shown, []])
     service.dispose()
@@ -1283,6 +1321,7 @@ describe('service status from the update feed', () => {
 
     const status = {
       maintenance: null,
+      ...storedSwitches,
       featuresOff: [
         { feature: 'launch:codex' as const, platforms: ['mac'] },
         { feature: 'video-studio' as const, versions: ['0.2.23'] },
@@ -1296,7 +1335,7 @@ describe('service status from the update feed', () => {
     // 一次没读到状态文件：关掉的照样关着，坏掉的那条路不能因为这一次又开了。
     service.setServiceStatus(null)
     expect(service.getState().featuresOff).toEqual(['video-studio', 'launch:codex'])
-    service.setServiceStatus({ maintenance: null })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches })
     expect(service.getState().featuresOff).toEqual([])
     expect(seen).toEqual([['video-studio', 'launch:codex'], []])
     service.dispose()
@@ -1309,6 +1348,7 @@ describe('service status from the update feed', () => {
     const seen: unknown[] = []
     service.subscribe((state) => seen.push([state.featuresOff, state.knownIssues]))
     service.restoreServiceSwitches({
+      ...storedSwitches,
       knownIssues: [
         { page: 'chat', message: '聊天先换个型号用。' },
         { page: 'home', message: '只给 0.2.23', versions: ['0.2.23'] },
@@ -1325,10 +1365,10 @@ describe('service status from the update feed', () => {
     service.setServiceStatus(null)
     expect(service.getState().featuresOff).toEqual(['video-studio', 'launch:codex'])
     // 读到了，以读到的为准；之后再交记下的那份也不理。
-    service.setServiceStatus({ maintenance: null, featuresOff: [{ feature: 'codex-remote' }] })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches, featuresOff: [{ feature: 'codex-remote' }] })
     expect(service.getState().featuresOff).toEqual(['codex-remote'])
     expect(service.getState().knownIssues).toEqual([])
-    service.restoreServiceSwitches({ featuresOff: [{ feature: 'launch:codex' }] })
+    service.restoreServiceSwitches({ ...storedSwitches, featuresOff: [{ feature: 'launch:codex' }] })
     expect(service.getState().featuresOff).toEqual(['codex-remote'])
     expect(seen).toEqual([
       [['video-studio', 'launch:codex'], [{ page: 'chat', message: '聊天先换个型号用。' }]],
@@ -1343,7 +1383,7 @@ describe('service status from the update feed', () => {
     const listener = vi.fn()
     service.subscribe(listener)
     service.restoreServiceSwitches({})
-    service.restoreServiceSwitches({ featuresOff: [{ feature: 'video-studio', versions: ['0.2.23'] }], knownIssues: [{ page: 'all', message: '只给 Windows', platforms: ['windows'] }] })
+    service.restoreServiceSwitches({ ...storedSwitches, featuresOff: [{ feature: 'video-studio', versions: ['0.2.23'] }], knownIssues: [{ page: 'all', message: '只给 Windows', platforms: ['windows'] }] })
     expect(listener).not.toHaveBeenCalled()
     expect(service.getState()).not.toHaveProperty('featuresOff')
     expect(service.getState()).not.toHaveProperty('knownIssues')
@@ -2958,21 +2998,21 @@ describe('Mac update package architecture', () => {
   it('leaves electron-updater nothing but the Intel package to pick', () => {
     // A computer name containing "ARM" makes electron-updater believe an Intel Mac is arm64.
     expect(pickedBy(macManifest(), true)).toEqual([arm64Zip])
-    const narrowed = buildIntelMacUpdateInfo(macManifest())
+    const narrowed = buildMacUpdateInfo(macManifest(), false)
     expect(pickedBy(narrowed, true)).toEqual([x64Zip])
     expect(pickedBy(narrowed, false)).toEqual([x64Zip])
     expect(narrowed).toMatchObject({ path: x64Zip, sha512: 'x64-digest' })
   })
 
   it('does not fall back to the legacy arm64 path when the manifest has no Intel package', () => {
-    const narrowed = buildIntelMacUpdateInfo({ ...macManifest(), files: [macManifest().files[0]] })
+    const narrowed = buildMacUpdateInfo({ ...macManifest(), files: [macManifest().files[0]] }, false)
     expect(narrowed).toMatchObject({ files: [], path: '', sha512: '' })
     expect(pickedBy(narrowed, true).some((url) => url.includes('arm64'))).toBe(false)
   })
 
   it('returns a manifest without arm64 packages unchanged', () => {
     const manifest = { ...updateInfo(), files: [{ url: x64Zip, sha512: 'x64-digest', size: 110 }], path: x64Zip, sha512: 'x64-digest' }
-    expect(buildIntelMacUpdateInfo(manifest)).toBe(manifest)
+    expect(buildMacUpdateInfo(manifest, false)).toBe(manifest)
   })
 
   it('strips arm64 packages from the offer electron-updater will download on an Intel Mac', () => {
@@ -2987,9 +3027,18 @@ describe('Mac update package architecture', () => {
     service.dispose()
   })
 
-  it('keeps the arm64 package for Macs that can run it and off the Mac', () => {
+  it('offers only arm64 to Apple Silicon even under Rosetta', () => {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, platform: 'darwin', arch: 'x64', macRunsArm64: true })
+    const info = macManifest()
+    client.emit('update-available', info)
+    expect(info.files.map((entry) => entry.url)).toEqual([arm64Zip])
+    expect(pickedBy(info, true)).toEqual([arm64Zip])
+    service.dispose()
+  })
+
+  it('leaves the offer intact without a known Mac chip or off the Mac', () => {
     for (const runtime of [
-      { platform: 'darwin' as const, macRunsArm64: true },
       { platform: 'darwin' as const },
       { platform: 'win32' as const, macRunsArm64: false },
     ]) {
@@ -5220,6 +5269,7 @@ describe('downloaded package publisher signature', () => {
     return createUpdaterService(client, {
       currentVersion: '1.0.0',
       isPackaged: true,
+      platform: 'win32',
       verifyPackageDigest: async () => digestMatches,
       verifyPackageSignature,
     })
@@ -5286,6 +5336,210 @@ describe('downloaded package publisher signature', () => {
     client.emit('update-downloaded', downloaded([signedEntry()]))
     await vi.waitFor(() => expect(updater.getState().phase).toBe('error'))
     updater.dispose()
+  })
+
+  describe('Mac publisher checks before Squirrel', () => {
+    let root: string
+    let updater: UpdaterService
+
+    afterEach(async () => {
+      updater?.dispose()
+      if (root) await rm(root, { recursive: true, force: true })
+    })
+
+    async function macDownload(arm64: boolean, version = '1.1.0', site: 'xm' | 'api' = 'xm') {
+      root = await mkdtemp(path.join(tmpdir(), 'xingmang-mac-update-'))
+      const client = new FakeMacUpdater()
+      const installQuitAborted = vi.fn()
+      const prepareInstallQuit = vi.fn<() => Promise<void> | void>()
+      const verifyPackageDigest = vi.fn(verifyUpdatePackageDigest)
+      updater = createUpdaterService(client, {
+        currentVersion: '1.0.0', isPackaged: true, platform: 'darwin', macRunsArm64: arm64,
+        verifyPackageDigest,
+        verifyPackageSignature: shouldVerifyUpdateSignature('darwin', false) ? verifyPackageSignature : undefined,
+        macInstallHandoff: macInstallHandoffFor(client),
+        prepareInstallQuit,
+        installQuitAborted,
+      })
+      function zip(chip: string) {
+        const url = `XingMang-AI-Manager-${version}-${chip}.zip`
+        const target = { url, sha512: createHash('sha512').update(url).digest('base64') }
+        return { ...target, ...signedEntry(version, target, site) }
+      }
+      const intel = zip('Intel-x64')
+      const apple = zip('Apple-Silicon-arm64')
+      const [own, other] = arm64 ? [apple, intel] : [intel, apple]
+      const file = path.join(root, own.url)
+      await writeFile(file, own.url)
+      // The other chip is first and owns both legacy fields. Neither determines the file we install.
+      const info = { ...updateInfo(version), files: [other, own], path: other.url, sha512: other.sha512 }
+      // Listen before the event so even an immediate rejection is observed. Disk I/O has no fixed latency.
+      function finishDownload(downloadedFile = file, files = info.files) {
+        return new Promise<void>((resolve) => {
+          const stop = updater.subscribe(({ phase }) => {
+            if (phase !== 'error' && phase !== 'downloaded') return
+            stop()
+            resolve()
+          })
+          client.emit('update-downloaded', { ...info, files, downloadedFile })
+        })
+      }
+      function requestInstall() {
+        return new Promise<void>((resolve) => {
+          client.nativeCheckForUpdates.mockImplementationOnce(() => resolve())
+          const stop = updater.subscribe(({ error }) => {
+            if (!error) return
+            stop()
+            resolve()
+          })
+          updater.install()
+        })
+      }
+      return { client, own, other, info, file, prepareInstallQuit, installQuitAborted, verifyPackageDigest, finishDownload, requestInstall }
+    }
+
+    it.each([
+      ['missing v2', 'UPDATE_SIGNATURE_MISSING'],
+      ['invalid v2', 'UPDATE_SIGNATURE_INVALID'],
+      ['other site', 'UPDATE_SIGNATURE_OTHER_SITE'],
+      ['changed bytes', 'UPDATE_PACKAGE_DIGEST_MISMATCH'],
+    ])('rejects %s without starting the native check', async (reason, code) => {
+      const { client, own, file, finishDownload } = await macDownload(true, '1.1.0', reason === 'other site' ? 'api' : 'xm')
+      if (reason === 'missing v2') Object.assign(own, { xingmangSignature: 'legacy', [UPDATE_SITE_SIGNATURE_FIELD]: undefined })
+      if (reason === 'invalid v2') Object.assign(own, signedEntry('1.2.0', own))
+      if (reason === 'changed bytes') await writeFile(file, 'different content')
+      await finishDownload()
+      expect(updater.getState()).toMatchObject({
+        phase: 'error', currentVersion: '1.0.0', failedStep: 'download', error: { code, message: expect.stringMatching(/阻止安装|停止安装/) },
+      })
+      expect(() => updater.install()).toThrow('尚未下载')
+      expect(client.autoInstallOnAppQuit).toBe(false)
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    })
+
+    it.each([false, true])('keeps only the matching signed zip and still requires native approval (arm64=%s)', async (arm64) => {
+      const { client, own, info, finishDownload, requestInstall } = await macDownload(arm64)
+      client.emit('update-available', info)
+      expect(info).toMatchObject({ files: [own], path: own.url, sha512: own.sha512 })
+      await finishDownload()
+      expect(updater.getState().phase).toBe('downloaded')
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+      await requestInstall()
+      expect(client.nativeCheckForUpdates).toHaveBeenCalledOnce()
+      client.nativeUpdater.emit('error', new Error('Code signature at URL file:///app did not pass validation'))
+      expect(updater.getState().error?.code).toBe(updateSignatureRejectedCode)
+      expect(client.nativeQuitAndInstall).not.toHaveBeenCalled()
+    })
+
+    it.each([false, true])('rejects a signed zip for the other chip (arm64=%s)', async (arm64) => {
+      const { client, other, finishDownload } = await macDownload(arm64)
+      const file = path.join(root, other.url)
+      await writeFile(file, other.url)
+      await finishDownload(file, [other])
+      expect(updater.getState().phase).toBe('error')
+      expect(() => updater.install()).toThrow('尚未下载')
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    })
+
+    it.each(['missing', 'ambiguous'])('stops the download when the Mac zip is %s despite a legacy path', async (reason) => {
+      const { client, info, own, other } = await macDownload(true)
+      info.files = reason === 'missing' ? [other] : [own, other, own]
+      client.emit('update-available', info)
+      expect(updater.getState()).toMatchObject({
+        phase: 'error', failedStep: 'check', error: { code: 'UPDATE_MAC_PACKAGE_UNAVAILABLE', message: expect.stringContaining('芯片') },
+      })
+      await expect(updater.download()).rejects.toThrow('没有可下载')
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    })
+
+    it('uses the same manifest entry throughout the asynchronous file check', async () => {
+      const { own, finishDownload } = await macDownload(true)
+      const checked = finishDownload()
+      Object.assign(own, { sha512: 'changed after the event' })
+      await checked
+      expect(updater.getState().phase).toBe('downloaded')
+    })
+
+    it('checks the signed digest again if the zip changes while waiting to restart', async () => {
+      const { client, file, installQuitAborted, finishDownload, requestInstall } = await macDownload(false)
+      await finishDownload()
+      expect(updater.getState().phase).toBe('downloaded')
+      await writeFile(file, 'changed after verification')
+      await requestInstall()
+      expect(updater.getState()).toMatchObject({
+        phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_CHANGED' },
+      })
+      expect(installQuitAborted).toHaveBeenCalledOnce()
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { stage: 'prepare', version: '1.1.0', withdrawn: ['1.1.0'] },
+      { stage: 'digest', version: '1.1.0', withdrawn: ['1.1.0'] },
+      { stage: 'digest', version: '0.2.28', withdrawn: ['1.0.0', '0.2.28'] },
+      { stage: 'digest', version: '0.2.28', withdrawn: [] },
+    ])('respects the latest Mac release guard for $version at $stage ($withdrawn)', async ({ stage, version, withdrawn }) => {
+      const { client, finishDownload, prepareInstallQuit, installQuitAborted, verifyPackageDigest } = await macDownload(true, version)
+      if (version === '0.2.28') updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+      await finishDownload()
+      let resume!: () => void
+      const pending = new Promise<void>((resolve) => { resume = resolve })
+      if (stage === 'prepare') prepareInstallQuit.mockReturnValueOnce(pending)
+      verifyPackageDigest.mockReturnValueOnce(pending.then(() => true))
+      expect(updater.install()).toEqual({ accepted: true })
+      expect(updater.getState().installHandoffLocked).toBe(true)
+      expect(verifyPackageDigest).toHaveBeenCalledTimes(stage === 'prepare' ? 1 : 2)
+      updater.setServiceStatus({ maintenance: null, badVersions: withdrawn, updatedAt: '2026-12-02T00:00:00Z' })
+      updater.setServiceStatus({ maintenance: null, badVersions: [], updatedAt: '2026-12-01T00:00:00Z' })
+      resume()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+      expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+      expect(installQuitAborted).toHaveBeenCalledOnce()
+      expect(updater.getState()).toMatchObject({ phase: 'idle', availableVersion: null, rollback: false })
+      expect(updater.getState().installHandoffLocked).toBeUndefined()
+      expect(() => updater.install()).toThrow('尚未下载')
+    })
+
+    it('retires a pending Mac rollback when it no longer applies to this platform', async () => {
+      const { client, finishDownload } = await macDownload(false, '0.2.28')
+      updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
+      await finishDownload()
+      expect(updater.getState()).toMatchObject({ phase: 'downloaded', rollback: true })
+      updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'], badVersionPlatforms: { '1.0.0': ['windows'] } })
+      expect(updater.getState()).toMatchObject({ phase: 'idle', availableVersion: null, rollback: false })
+      expect(() => updater.install()).toThrow('尚未下载')
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+    })
+
+    it('keeps the Mac handoff for unrelated or rejected status changes', async () => {
+      const { client, finishDownload, verifyPackageDigest, installQuitAborted } = await macDownload(false)
+      await finishDownload()
+      verifyPackageDigest.mockImplementationOnce(async () => {
+        updater.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'], badVersionPlatforms: { '1.1.0': ['windows'] } })
+        updater.setServiceStatus({ maintenance: null, badVersions: ['1.1.0'], releaseGuardRejected: 'signature' })
+        return true
+      })
+      updater.install()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(client.nativeCheckForUpdates).toHaveBeenCalledOnce()
+      expect(installQuitAborted).not.toHaveBeenCalled()
+    })
+
+    it('hands a site-signed classic zip to Squirrel when 1.0 is withdrawn', async () => {
+      const { client, info, finishDownload, requestInstall } = await macDownload(true, '0.2.28')
+      updater.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'], rollout: null })
+      client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', info) })
+      await expect(updater.check()).resolves.toMatchObject({ phase: 'available', rollback: true })
+      expect(client.allowDowngrade).toBe(true)
+      await finishDownload()
+      expect(updater.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '0.2.28', rollback: true })
+      await requestInstall()
+      expect(client.nativeCheckForUpdates).toHaveBeenCalledOnce()
+      expect(client.nativeQuitAndInstall).not.toHaveBeenCalled()
+      client.nativeUpdater.emit('update-downloaded')
+      expect(client.nativeQuitAndInstall).toHaveBeenCalledOnce()
+    })
   })
 })
 

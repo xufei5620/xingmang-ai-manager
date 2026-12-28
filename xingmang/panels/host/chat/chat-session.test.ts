@@ -444,16 +444,39 @@ describe('words that were not sent', () => {
     }
   })
 
-  it('no longer hold the window open once the main process has them, but files do', async () => {
+  it('hold the window open until the latest change or deletion has reached disk', async () => {
     const { session, view } = await openWithDrafts([{ conversationId: null, text: '上次写的' }], {
       selectAttachments: async () => uiOk({ canceled: false, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } as never),
     })
     expect(session.hasUnsentWords()).toBe(false)
     session.setHomeText('接着写')
+    expect(session.hasUnsentWords()).toBe(true)
+    await settle()
     expect(session.hasUnsentWords()).toBe(false)
     await session.addAttachments(null, 'dialog')
     expect(session.hasUnsentWords()).toBe(true)
+    await settle()
+    expect(session.hasUnsentWords()).toBe(false)
+    session.setHomeText('')
+    session.removeAttachment(null, 'a1')
+    expect(session.hasUnsentWords()).toBe(true)
+    await settle()
+    expect(session.hasUnsentWords()).toBe(false)
     expect(view('talk-1')).toBeUndefined()
+  })
+
+  it('ignore an older write receipt while the next choice is still being saved', async () => {
+    const { session, saveDraft } = await openWithDrafts()
+    const finish: (() => void)[] = []
+    saveDraft.mockImplementation(() => new Promise(resolve => { finish.push(() => resolve(uiOk({ kept: true }))) }))
+    session.setHomeText('早')
+    session.setHomeText('早上好')
+    finish[0]()
+    await settle()
+    expect(session.hasUnsentWords()).toBe(true)
+    finish[1]()
+    await settle()
+    expect(session.hasUnsentWords()).toBe(false)
   })
 
   describe('and what was chosen for them', () => {
@@ -474,21 +497,28 @@ describe('words that were not sent', () => {
       return opened
     }
 
-    it('hold the window open like a file does, with or without words', async () => {
+    it('hold the window until skill names reach disk and keep a live folder open', async () => {
       const { session, stored } = await openWithChoices()
       session.toggleSkill(null, '周报整理')
       expect(session.hasUnsentWords()).toBe(true)
+      await settle()
+      expect(session.hasUnsentWords()).toBe(false)
       session.toggleSkill(null, '周报整理')
+      await settle()
       expect(session.hasUnsentWords()).toBe(false)
       await session.browseFolder()
+      await settle()
       expect(session.hasUnsentWords()).toBe(true)
       session.selectFolder(null)
+      await settle()
       expect(session.hasUnsentWords()).toBe(false)
       stored.set('talk-2', createFakeConversation('talk-2'))
       session.open('talk-2')
       await settle()
       session.toggleSkill('talk-2', '周报整理')
       expect(session.hasUnsentWords()).toBe(true)
+      await settle()
+      expect(session.hasUnsentWords()).toBe(false)
     })
 
     it('are kept for the home page only, once they were taken there from a conversation that can take no more', async () => {
@@ -524,20 +554,79 @@ describe('words that were not sent', () => {
       }
     })
 
-    it('are written down by kind and name only, and only as long as there are words', async () => {
+    it('are written down by kind and name only, even before or after words', async () => {
       const { session, handed } = await openWithChoices()
       session.toggleSkill(null, '周报整理')
       await session.browseFolder()
       await session.addAttachments(null, 'dialog')
-      expect(handed).toEqual([])
+      expect(handed.at(-1)).toEqual({ conversationId: null, text: '', extras: [file, skill, folder] })
+      handed.length = 0
       session.setHomeText('整理')
       session.selectFolder(null)
       session.setHomeText('')
       expect(handed).toEqual([
         { conversationId: null, text: '整理', extras: [file, skill, folder] },
         { conversationId: null, text: '整理', extras: [file, skill] },
-        { conversationId: null, text: '' },
+        { conversationId: null, text: '', extras: [file, skill] },
       ])
+    })
+
+    it('keep a file without words busy when writing fails and release it only on retry success', async () => {
+      vi.useFakeTimers()
+      try {
+        const { session, saveDraft, handed } = await openWithChoices()
+        saveDraft.mockResolvedValueOnce(uiOk({ kept: false, problem: 'not-written', cause: 'disk-full' }))
+        await session.addAttachments(null, 'dialog')
+        await settle()
+        expect(handed).toEqual([{ conversationId: null, text: '', extras: [file] }])
+        expect(session.hasUnsentWords()).toBe(true)
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(handed).toHaveLength(2)
+        expect(session.hasUnsentWords()).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('preserve a name-only reminder across restarts and require a decision before sending', async () => {
+      const { session, stored, sent, handed, createConversation } = await openWithChoices([
+        { conversationId: null, text: '', extras: [file, skill] },
+        { conversationId: 'talk-2', text: '', extras: [file] },
+      ])
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      expect(handed).toEqual([])
+      expect(session.hasUnsentWords()).toBe(false)
+      session.setHomeText('整理')
+      session.setText('talk-2', '看看')
+      await session.addAttachments(null, 'dialog')
+      expect(session.getState().homeMissing).toEqual([skill])
+      expect(await session.sendFromHome()).toBeUndefined()
+      session.send('talk-2')
+      expect(createConversation).not.toHaveBeenCalled()
+      expect(sent).toEqual([])
+      session.toggleSkill(null, '周报整理')
+      await session.sendFromHome()
+      expect(sent[0]).toMatchObject({ text: '整理', attachments: [{ name: file.name }], skillIds: [skill.name] })
+      session.dismissMissing('talk-2')
+      session.send('talk-2')
+      expect(sent[1]).toMatchObject({ text: '看看' })
+    })
+
+    it('never resends a restored message without the missing file', async () => {
+      const { session, stored, sent, view } = await openWithChoices([
+        { conversationId: 'talk-2', text: '', unconfirmedText: '看看', unconfirmedExtras: [file] },
+      ])
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      session.resend('talk-2')
+      expect(sent).toEqual([])
+      expect(view('talk-2')).toMatchObject({ text: '看看', missing: [file] })
+      await session.addAttachments('talk-2', 'dialog')
+      session.send('talk-2')
+      expect(sent[0]).toMatchObject({ text: '看看', attachments: [{ name: file.name }] })
     })
 
     it('are named when the words come back without them, until they are chosen again or waved away', async () => {
@@ -590,6 +679,9 @@ describe('words that were not sent', () => {
       session.setHomeText('  ')
       expect(session.getState().homeMissing).toEqual([])
       const again = await openWithChoices([{ conversationId: null, text: '上次写的', extras: [skill] }])
+      expect(await again.session.sendFromHome()).toBeUndefined()
+      expect(again.session.getState().homeMissing).toEqual([skill])
+      again.session.dismissMissing(null)
       expect(await again.session.sendFromHome()).toBe('talk-1')
       expect(again.session.getState().homeMissing).toEqual([])
     })
@@ -1310,6 +1402,15 @@ describe('attachments', () => {
     expect(sent[0]).toMatchObject({ text: '看看这张图', attachments: [picture] })
     expect(session.getState().homeAttachments).toEqual([])
     expect(view('talk-1')?.attachments).toEqual([])
+  })
+
+  it('adds the good files and says which one was left out', async () => {
+    const { session, selectAttachments, notes } = await openWithPicture()
+    const { data } = await selectAttachments() as { data: object }
+    selectAttachments.mockResolvedValueOnce(uiOk({ ...data, skippedReason: '“b.png”是空文件，没有内容。' }) as never)
+    await session.addAttachments(null, 'dialog')
+    expect(session.getState().homeAttachments).toEqual([picture])
+    expect(notes).toEqual(['“b.png”是空文件，没有内容。'])
   })
 
   it('asks for text only when the model cannot look at pictures', async () => {

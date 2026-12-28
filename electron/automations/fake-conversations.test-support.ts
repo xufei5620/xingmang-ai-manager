@@ -13,6 +13,7 @@ export function createFakeConversations() {
   const listeners = new Set<(event: AutomationConversationEvent) => void>()
   const opened: AutomationOpenInput[] = []
   const sent: AutomationSendInput[] = []
+  const lastRequest = new Map<string, string>()
   const stopped: string[] = []
   const declined: string[] = []
   const signIn = { current: null as UiAccountLease | null }
@@ -27,7 +28,10 @@ export function createFakeConversations() {
     ),
     reconnect: async (_input: AutomationReconnectInput): Promise<AutomationReconnectResult> => ({ ok: true }),
     send: async (_input: AutomationSendInput): Promise<AutomationSendResult> => ({ outcome: 'accepted' }),
-    stop: async (_conversationId: string): Promise<void> => undefined,
+    stop: async (conversationId: string): Promise<void> => {
+      const clientRequestId = lastRequest.get(conversationId)
+      if (clientRequestId) emit(conversationId, { type: 'stopped', clientRequestId, stillOpen: false })
+    },
     decline: async (): Promise<boolean> => true,
     /** 打开软件以后客户自己发的那一轮答了什么。 */
     readNewAnswer: async (_conversationId: string): Promise<string | null> => null,
@@ -43,6 +47,7 @@ export function createFakeConversations() {
     async send(input) {
       if (refused(input.lease)) return { outcome: 'not-sent', reason: 'account-switched' }
       sent.push(input)
+      lastRequest.set(input.conversationId, input.clientRequestId)
       return behavior.send(input)
     },
     async stop({ lease, conversationId }) {
@@ -61,13 +66,16 @@ export function createFakeConversations() {
       return () => listeners.delete(listener)
     },
   }
+  function emit(conversationId: string, body: EventBody): void {
+    // 真实对话服务在收尾时带回原请求编号和关闭结果。显式传 undefined 仍可模拟缺失。
+    const end = body.type === 'completed' || body.type === 'failed' || body.type === 'stopped'
+    const defaults = end ? { clientRequestId: lastRequest.get(conversationId), stillOpen: false } : {}
+    for (const listener of [...listeners]) listener({ ...defaults, ...body, conversationId } as AutomationConversationEvent)
+  }
   return {
-    port, behavior,
+    port, behavior, emit,
     /** 只有登录变了，自动任务这边还没收到通知。不设就不核对。 */
     signIn, opened, sent, stopped, declined,
     listenerCount: () => listeners.size,
-    emit(conversationId: string, body: EventBody) {
-      for (const listener of [...listeners]) listener({ ...body, conversationId } as AutomationConversationEvent)
-    },
   }
 }

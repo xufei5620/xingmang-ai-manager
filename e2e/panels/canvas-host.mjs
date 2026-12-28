@@ -29,7 +29,8 @@ function installFakeBridge() {
   const folderSnapshot = () => ({ sessionRevision: 1, state: disk.folder, displayLocation: disk.folder === 'missing' ? null : disk.place, missingWorks: 0, createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0 })
   const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
   /** 主进程真去读文件夹，读不了就都是这一句。 */
-  const onDisk = (act) => async (input) => disk.folder === 'ready' ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
+  const usable = () => disk.folder === 'ready' && !disk.gone
+  const onDisk = (act) => async (input) => usable() ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
   /** 盘上的读回来总要一会儿。页面这时候没了，等着读完再存的那一笔就没有了。 */
   const late = (act) => async (input) => {
     const answer = await act(input)
@@ -96,7 +97,7 @@ function installFakeBridge() {
       list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
-          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
+          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: usable(), maximumNodes: 500 }),
           getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
@@ -147,7 +148,7 @@ function installFakeBridge() {
         },
         storage: {
           getState: async () => ok(folderSnapshot()),
-          recheck: record('recheck', async () => { setFolder({}); return ok(folderSnapshot()) }),
+          recheck: record('recheck', async () => { setFolder(disk.gone === 'lost' ? { folder: 'unavailable' } : {}); return ok(folderSnapshot()) }),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
           browseForPlace: async () => ok(null),
           browseForExistingFolder: async () => ok(null),
@@ -901,6 +902,27 @@ export default function register({ check, open, visit }) {
     await undo.click()
     await toast.getByText('上次没发出去的文字暂时读不出来').waitFor()
     await words(page).getByText('删错了').waitFor()
+  })
+
+  check('a disk that went away unnoticed is named as missing, with the way back in sight', async (page) => {
+    // 盘是开着软件时拔的：设置那边还写着一切正常，只有画布读不了。
+    await openHost(page, { gone: 'lost' })
+    await page.getByRole('button', { name: '无限画布' }).first().click()
+    await folderPage(page).getByRole('heading', { name: '素材文件夹找不到了' }).waitFor()
+    await folderPage(page).getByText('硬盘可能没有接上').waitFor()
+    await folderPage(page).getByRole('button', { name: '找回原文件夹' }).waitFor()
+    assert.equal(await folderPage(page).getByText('生成的图片和视频保存在此处').count(), 0)
+  })
+
+  check('trying a folder again that still cannot be used says so', async (page) => {
+    await openHost(page, { gone: 'stuck' })
+    await page.getByRole('button', { name: '无限画布' }).first().click()
+    await folderPage(page).getByRole('heading', { name: '素材文件夹还用不了' }).waitFor()
+    await folderPage(page).getByRole('alert').getByText('素材文件夹还是用不了').waitFor()
+    await page.evaluate(() => window.fakeHost.setFolder({ gone: undefined }))
+    // 盘接好了，再试一次就进去。
+    await folderPage(page).getByRole('button', { name: '再试一次' }).click().catch(() => undefined)
+    await folderPage(page).waitFor({ state: 'detached' })
   })
 
   check('a folder that disappears while drawing keeps the board, and it is saved into the next folder', async (page) => {

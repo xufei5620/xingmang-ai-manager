@@ -121,10 +121,15 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
     case 'awaiting-answer': return { tone: 'attention', icon: 'message-circle-question-mark', label: '待回答' }
     case 'awaiting-confirmation': return { tone: 'attention', icon: 'hand', label: '待确认', detail: describePending(run) }
     case 'completed': return { tone: 'success', icon: 'circle-check', label: run.summary || '已完成' }
-    case 'stopped': return { tone: 'idle', icon: 'clock-3', label: '已停止' }
+    case 'stopped': return run.updateInterrupted
+      ? { tone: 'attention', icon: 'clock-3', label: '软件更新没装完，这个任务先停了' }
+      : { tone: 'idle', icon: 'clock-3', label: '已停止' }
     case 'failed': return { tone: 'failed', icon: 'triangle-alert', label: failureLabels[run.failureReason ?? 'other'] }
     case 'paused': return { tone: 'attention', icon: 'hand', label: run.pauseReason === 'failed-repeatedly' ? '连续 3 次未完成，已暂停' : '运行满 1 小时，已暂停' }
-    case 'unconfirmed': return { tone: 'attention', icon: 'hand', label: '结果未确认，请查看对话' }
+    case 'unconfirmed': return {
+      tone: 'attention', icon: 'hand',
+      label: run.pauseReason === 'failed-repeatedly' ? '结果未确认，连续 3 次未完成，已暂停' : '结果未确认，请查看对话',
+    }
     case 'skipped': return { tone: 'idle', icon: 'clock-3', label: describeSkip(run, attention) }
   }
 }
@@ -158,7 +163,8 @@ export function runActions(run: AutomationRunView): ReadonlyArray<RunAction> {
     ]
     case 'queued':
     case 'running': return ['stop', ...open]
-    case 'stopped':
+    // 排队时被更新打断的也写「继续」。是否发原文仍由主进程按实际进度决定。
+    case 'stopped': return run.resume === null ? open : [run.updateInterrupted ? 'continue' : run.resume]
     case 'failed':
     case 'paused': return run.resume === null ? open : [run.resume]
     case 'completed':

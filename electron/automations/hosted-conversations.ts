@@ -43,13 +43,13 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
   }
 }
 
-/** 已经不是这次登录了：对话服务换账号时把它的都停了，没有还在跑的。 */
+/** 换账号时由对话服务接手清理，退出时仍要单独核实工具的结果。 */
 function isGone({ code }: HostedChatError): boolean {
   return code === 'ACCOUNT_SWITCHED' || code === 'UNAUTHENTICATED' || code === 'CONVERSATION_NOT_FOUND'
 }
 
 function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): AutomationConversationEvent {
-  const end = { conversationId: event.conversationId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+  const end = { conversationId: event.conversationId, clientRequestId: event.clientRequestId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
   switch (event.reason) {
     case 'network-disconnected':
       return { ...end, type: 'failed', reason: 'network' }
@@ -110,11 +110,14 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'request-closed':
       return { conversationId, type: 'resolved' }
     case 'completed':
-      return { conversationId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
+      return { conversationId, clientRequestId: event.clientRequestId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
     case 'stopped':
       return toStopEvent(event)
     case 'failed':
-      return { conversationId, type: 'failed', reason: toFailureReason(event.error), hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+      return {
+        conversationId, clientRequestId: event.clientRequestId, type: 'failed', reason: toFailureReason(event.error),
+        hasProgress: event.hasProgress, stillOpen: !event.toolClosed,
+      }
   }
 }
 
@@ -195,9 +198,9 @@ export function createHostedConversations(
       if (sent.outcome === 'not-sent') return { outcome: 'not-sent', reason: toFailureReason(sent.error) }
       return { outcome: sent.outcome }
     },
-    async stop({ lease, conversationId }) {
+    async stop({ lease, conversationId, forQuit }) {
       const result = await connect()?.stop({ lease, conversationId })
-      if (result && (result.ok ? result.data.toolClosed : isGone(result.error))) return
+      if (result && (result.ok ? result.data.toolClosed === true : !forQuit && isGone(result.error))) return
       // 没法证明已经停下，任务那边记「结果未确认」。
       throw new Error('没有确认停下')
     },

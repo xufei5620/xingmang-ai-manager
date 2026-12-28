@@ -111,7 +111,7 @@ interface Desk {
   /** Sent according to the ledger, but their request record is gone from the folder. By project. */
   orphans: Map<string, number>
   projects: Map<string, { requests: Map<string, GenerationRequest>; damaged: number }>
-  active: Set<string>
+  active: Map<string, 'opening' | 'sending'>
   recovering: Map<string, Promise<GenerationRequest>>
   volatile: Map<string, Volatile>
   runs: Map<string, AbortController>
@@ -175,7 +175,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, { ...held, ...volatile.get(key) })
     late.delete(session.inbox)
     const desk: Desk = {
-      session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Set(), recovering: new Map(),
+      session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Map(), recovering: new Map(),
       volatile, runs: new Map(),
     }
     desks.set(id, desk)
@@ -256,8 +256,15 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   /** Closes a request that provably never left. Works from any point before the send. */
-  async function release(desk: Desk, store: GenerationStore, key: GenerationKey): Promise<void> {
-    const request = await store.readRequest(key)
+  async function release(
+    desk: Desk, store: GenerationStore, key: GenerationKey, reason: 'cancel' | 'reconcile' = 'cancel',
+  ): Promise<void> {
+    let request: GenerationRequest | null
+    try { request = await store.readRequest(key) } catch (error) {
+      // Keep the damaged registration open. Its own project counts it when loading requests.
+      if (reason !== 'reconcile') throw error
+      return desk.session.assertCurrent()
+    }
     if (request?.phase === 'unconfirmed') await saveRequest(desk, store, request, { ...request, phase: 'not_submitted' })
     const entry = await store.readEntry(key)
     if (entry && (entry.phase === 'registered' || entry.phase === 'armed')) {
@@ -286,7 +293,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     let recent = 0
     for (const entry of await store.entries()) {
       if (entry.phase === 'registered') {
-        await release(desk, store, entry)
+        await release(desk, store, entry, 'reconcile')
         continue
       }
       const armedAt = Date.parse(entry.armedAt ?? '')
@@ -328,7 +335,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       return
     }
     // Sent before the same person signed in again, and its reply is still to come.
-    if (desk.active.has(keyOf(entry))) return
+    if (desk.active.get(keyOf(entry)) === 'sending') return
     if (!OPEN_PHASES.has(request.phase) || request.recovery === 'disk') return
     const stashed = await findStashedResults(desk.session, root, entry, request.assets)
     if (stashed.length) {
@@ -591,7 +598,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const signal = AbortSignal.any(signals.filter((entry) => entry !== undefined))
     // Two clicks in the same moment share the id before either reached the disk.
     if (active.has(id)) throw new GenerationNotSubmitted('这次生成已经在进行，不用再点。')
-    active.add(id)
+    // A retry may itself be opening a previous login's unfinished request.
+    active.set(id, 'opening')
     try {
       await open(desk)
       if (automatic) {
@@ -602,6 +610,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       session.assertCurrent()
       const admission = await admit(desk, input, key, signal)
       if ('known' in admission) return { request: admission.known, sent: false }
+      active.set(id, 'sending')
       let known = admission.registered
       try {
         session.assertCurrent()
@@ -665,7 +674,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       })
       let request: GenerationRequest
       if (reply.kind === 'content') {
-        known = await noted(withIds)
+        // Stash the only copy first. keep's update writes any ids that note could not save.
+        if (ids.gatewayRequestId || ids.taskId) desk.volatile.set(id, { ...desk.volatile.get(id), ...ids })
         request = await keep(desk, known, reply.files)
       } else if (reply.kind === 'task') {
         request = await noted((before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))

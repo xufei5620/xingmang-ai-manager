@@ -272,7 +272,7 @@ describe('the group chat page on real data', () => {
   it('sends an added image by its own number', async () => {
     const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
     const start = vi.fn(async () => ok(group))
-    const chooseImages = vi.fn(async () => ok([image]))
+    const chooseImages = vi.fn(async () => ok({ images: [image] }))
     const live = await open(createDomain({ start, chooseImages }).domain)
     live.changeDraft({ text: '做网页' })
     await live.addImages(null)
@@ -283,13 +283,13 @@ describe('the group chat page on real data', () => {
 
   it('adds the same picture only once', async () => {
     const picture = (attachmentId: string, name: string) => ({ attachmentId, name, kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 })
-    const chooseImages = vi.fn(async () => ok([picture('asset-1', '图片 1')]))
+    const chooseImages = vi.fn(async () => ok({ images: [picture('asset-1', '图片 1')] }))
     const live = await open(createDomain({ chooseImages }).domain)
     await live.addImages(null, 'paste')
     await live.addImages(null, 'paste')
     expect(live.getState().draft?.attachments).toHaveLength(1)
     expect(toasts).toEqual([{ text: '该图片已添加' }])
-    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', '图片 2'), picture('asset-2', '图片 3')]))
+    chooseImages.mockResolvedValueOnce(ok({ images: [picture('asset-1', '图片 2'), picture('asset-2', '图片 3')] }))
     await live.addImages(null)
     expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
   })
@@ -298,18 +298,29 @@ describe('the group chat page on real data', () => {
     expect(maximumImageBytes).toBe(GROUP_CHAT_LIMITS.imageBytes)
     const megabyte = 1024 ** 2
     const picture = (attachmentId: string, sizeBytes: number) => ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType: 'image/png', sizeBytes })
-    const chooseImages = vi.fn(async () => ok([picture('asset-1', 2 * megabyte), picture('asset-2', 2 * megabyte)]))
+    const chooseImages = vi.fn(async () => ok({ images: [picture('asset-1', 2 * megabyte), picture('asset-2', 2 * megabyte)] }))
     const live = await open(createDomain({ chooseImages }).domain)
     await live.addImages(null)
-    chooseImages.mockResolvedValueOnce(ok([picture('asset-3', 2 * megabyte), picture('asset-4', 1)]))
+    chooseImages.mockResolvedValueOnce(ok({ images: [picture('asset-3', 2 * megabyte), picture('asset-4', 1)] }))
     await live.addImages(null)
     expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
     expect(toasts).toEqual([{ text: '图片合计不能超过 6 MB，请减少图片' }])
     // 正好 6 MB 的加得进来，已经加过的那张不算两遍。
-    chooseImages.mockResolvedValueOnce(ok([picture('asset-1', 2 * megabyte), picture('asset-3', 2 * megabyte)]))
+    chooseImages.mockResolvedValueOnce(ok({ images: [picture('asset-1', 2 * megabyte), picture('asset-3', 2 * megabyte)] }))
     await live.addImages(null)
     expect(live.getState().draft?.attachments).toHaveLength(3)
     expect(toasts).toHaveLength(1)
+  })
+
+  it('adds the good pictures and says which could not be added', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const chooseImages = vi.fn(async () => ok({ images: [image], skippedReason: '“b.png”是空文件，没有内容。' }))
+    const live = await open(createDomain({ chooseImages }).domain)
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    await live.addImages(null)
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    expect(toasts).toEqual([{ text: '“b.png”是空文件，没有内容。' }, { text: '该图片已添加。“b.png”是空文件，没有内容。' }])
   })
 
   it('reads the answers of an earlier round once, and again when another AI has moved on', async () => {
@@ -333,12 +344,12 @@ describe('the group chat page on real data', () => {
 
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {
     const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
-    const chooseImages = vi.fn(async () => ok([image]))
+    const chooseImages = vi.fn(async () => ok({ images: [image] }))
     const live = await open(createDomain({ chooseImages }).domain)
     await live.addImages(group.groupId, 'paste')
     expect(chooseImages).toHaveBeenCalledWith({ attached: 0, source: 'paste' })
     expect(live.getState().followUps[group.groupId]?.attachments).toHaveLength(1)
-    chooseImages.mockResolvedValueOnce(ok([]))
+    chooseImages.mockResolvedValueOnce(ok({ images: [] }))
     await live.addImages(group.groupId, 'paste')
     expect(toasts).toEqual([{ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' }])
   })

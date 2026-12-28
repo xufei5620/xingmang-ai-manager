@@ -8,7 +8,7 @@ import { boardFullText, maximumNodes, placeText, type NewPicture, type Point } f
 import { findProvider, maximumPrompt, settleGeneration } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
-import { describeUnreadablePicture, findPictureProblem } from '../../picked-picture'
+import { describeRefusedPictures, describeUnreadablePicture, findPictureProblem } from '../../picked-picture'
 import { createBoardSession, type BoardSession, type BoardSnapshot } from './board-session'
 import {
   ask, besideContent, createBoardPainter, describeDuration, findOutput, latestKitOutputs, nameApart, putTurn, resolveChoice, resolveVideoShape, saveApartFirst, settleSelections, type CanvasApi, type CanvasSelections, type ClipOf, type KitPictures, type LocalVersion, type PictureSize, type PictureUrl,
@@ -118,10 +118,6 @@ function withCover(projects: readonly CanvasProjectSummary[], { projectId, histo
   const coverAssetId = history.present.nodes.filter(({ kind, assetId, state }) => kind === 'image' && assetId !== undefined && state === undefined).at(-1)?.assetId
   if (!projects.some((project) => project.projectId === projectId && project.coverAssetId !== coverAssetId)) return projects
   return projects.map((project) => project.projectId === projectId ? { ...project, coverAssetId } : project)
-}
-
-function describeSkipped(count: number, reason: string): string {
-  return `有 ${count} 张没有加进来。${reason}`
 }
 
 function describeLeft(count: number): string | undefined {
@@ -560,9 +556,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     if (picking) return
     picking = true
     try {
-      await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped, skippedReason = '只能放 PNG、JPG 或 WebP，每张 64 MB 以内。' }) => {
+      await load((current) => current.importPictures({ source: 'files', multiple }), ({ assets: added, skipped, skippedReason }) => {
         const left = accept(added)
-        tell(skipped > 0 ? describeSkipped(skipped, skippedReason) : undefined, left)
+        tell(skipped > 0 ? skippedReason ?? `有 ${skipped} 张没有加进来。只能放 PNG、JPG 或 WebP，每张 64 MB 以内。` : undefined, left)
       })
     } finally {
       picking = false
@@ -571,23 +567,22 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   async function importFiles(files: readonly File[], accept: AcceptPictures): Promise<void> {
     const added: CanvasAssetSummary[] = []
-    const reasons = new Set<string>()
+    const refused: { readonly name: string; readonly reason: string }[] = []
     for (const file of files) {
       const problem = findPictureProblem(file, maximumPictureBytes)
       const content = problem === undefined ? await file.arrayBuffer().catch(() => null) : null
       if (!content) {
-        reasons.add(problem ?? describeUnreadablePicture(file.name))
+        refused.push({ name: file.name, reason: problem ?? describeUnreadablePicture(file.name) })
         continue
       }
       const result = await ask(() => requireApi().importPictureBytes({ name: file.name.slice(0, 200) || '图片', bytes: new Uint8Array(content) }))
       if (result.ok) added.push(result.data)
-      else reasons.add(result.error.customerMessage)
+      else refused.push({ name: file.name, reason: result.error.customerMessage })
     }
     // 拖进来一大堆都不行时，全念出来一条提示放不下。
-    const refused = [...reasons].slice(0, 2).join('')
-    if (added.length === 0) return tell(refused)
+    if (added.length === 0) return tell([...new Set(refused.map(({ reason }) => reason))].slice(0, 2).join(''))
     const left = accept(added)
-    tell(refused && describeSkipped(files.length - added.length, refused), left)
+    tell(describeRefusedPictures(refused), left)
   }
 
   async function download(assetIds: readonly string[], unit = '张图片'): Promise<void> {

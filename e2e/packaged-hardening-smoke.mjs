@@ -4,10 +4,14 @@ import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import TOML from '@iarna/toml'
+import packageUiUtils from '../scripts/package-ui-utils.cjs'
+
+const { resolvePackageUi } = packageUiUtils
 
 function parseArguments(argv) {
   let executable = 'release/win-unpacked/星芒AI管理工具.exe'
-  let expectedUi = 'classic'
+  // 没写明的看版本号，跟出包时用的是同一个判断：1.0 起的包开出来还是经典界面就算没过。
+  let expectedUi = resolvePackageUi({})
   let positionalSeen = false
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]

@@ -82,6 +82,7 @@ export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertRe
   switchSavedAccount?(id: string): Promise<unknown>
   removeSavedAccount?(id: string): Promise<void>
   restoringAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
+  hasExpiredRestore?(): boolean
   stalledAccount?(): { siteId: RealmAccountSiteId; userId: number } | null
   latestLoginHint?(): Promise<RealmLoginHintSummary | null>
   loginHintOwner?(identifier: string): Promise<RealmAccountOwner | null>
@@ -425,7 +426,11 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     const pendingView = pendingTwoFactor?.uiSiteId === uiSite
       ? toPendingView(pendingTwoFactor, now())
       : null
-    const notice = !authenticated && !restoring ? expiredNotice : null
+    // 恢复失败时这里可能还没建起来，没有 lastAuthenticatedOwner 可供推断。
+    let notice = !authenticated && !restoring ? expiredNotice : null
+    if (!authenticated && !restoring && !notice && !pendingView && realmAccounts.hasExpiredRestore?.()) {
+      notice = { expiredUserId: null, identifierHint: null, reason: 'sessionExpired', customerMessage: defaultExpiredMessage('sessionExpired') }
+    }
     return {
       authenticated: Boolean(lease),
       sessionRevision: rev,

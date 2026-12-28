@@ -154,10 +154,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     if (alive(session)) emit({ type: 'storage-changed', sessionRevision: session.lease.sessionRevision, snapshot: snapshot(session) })
   }
 
-  function found(session: Session, directory: string, works: number, missingWorks = 0): StorageFoundFolder {
+  function found(session: Session, directory: string, { works, boards, missing = 0 }: { works: number; boards: number | null; missing?: number }): StorageFoundFolder {
     const foundId = randomUUID()
-    session.found.set(foundId, { directory, missingWorks })
-    return { foundId, displayLocation: display(directory), works, missingWorks }
+    session.found.set(foundId, { directory, missingWorks: missing })
+    return { foundId, displayLocation: display(directory), works, boards, missingWorks: missing }
   }
 
   function display(directory: string): string {
@@ -236,7 +236,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       const { userId } = session.lease
       const earlier = await recovery.mediaRoots.findEarlier(userId, await listDefaultMediaRootFolders(choice))
       if (!alive(session)) return false
-      if (earlier.usable) session.earlier = found(session, earlier.usable.directory, earlier.usable.works)
+      if (earlier.usable) session.earlier = found(session, earlier.usable.directory, earlier.usable)
       if (earlier.present) return false
       const [place] = await suggestMediaRootFolders(choice)
       const directory = place?.directory ?? (choice.platform === 'win32' ? path.win32 : path.posix).join(choice.home, mediaRootFolderName)
@@ -430,8 +430,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     browseForExistingFolder: () => exclusive<StorageFoundFolder | null>(async (session) => {
       const directory = await options.pickFolder('找回原来的素材文件夹')
       if (directory === null || !alive(session)) return { ok: true, data: null }
-      const { works, missing } = await recovery.mediaRoots.inspect(session.lease.userId, directory)
-      return { ok: true, data: found(session, directory, works, missing) }
+      const inspected = await recovery.mediaRoots.inspect(session.lease.userId, directory)
+      return { ok: true, data: found(session, directory, inspected) }
     }),
     useExistingFolder: (input) => exclusive<StorageSnapshot>(async (session) => {
       const chosen = isIdentifier(input?.foundId) ? session.found.get(input.foundId) : undefined
@@ -452,7 +452,14 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')
       const { directory } = await recovery.mediaRoots.describe(session.lease.userId)
       if (!alive(session)) return { ok: true, data: null }
-      if (!directory) return fail('FOLDER_REJECTED', '素材文件夹没有找到。')
+      if (!directory) {
+        // 盘是开着软件时没的，这里才知道。不重新看一遍，页面还一直写着作品保存在那里。
+        void exclusive<null>(async () => {
+          await refresh(session)
+          return { ok: true, data: null }
+        })
+        return fail('FOLDER_REJECTED', '素材文件夹没有找到。')
+      }
       await options.openDirectory(directory)
       return { ok: true, data: null }
     }),

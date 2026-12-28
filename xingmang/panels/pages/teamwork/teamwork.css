@@ -271,10 +271,13 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
   .teamwork-bot-settings h2 { margin-bottom: 14px; }
 }
 
-/* 左边这一列窄的时候：留住模型名，先收掉权限和上下文的字 */
+/* 模型、语音和发送一起换到第二行，上一行留给附件和权限。 */
 .working > .teamwork-conversation { container: teamwork-conversation / inline-size; }
 @container teamwork-conversation (max-width: 420px) {
-  .conversation-composer .composer-permission > span, .conversation-composer .context > .xm-number { display: none; }
+  .conversation-composer .context > .xm-number { display: none; }
+  .teamwork-conversation .conversation-composer-toolbar:has(.composer-model-bar) { flex-wrap: wrap; justify-content: flex-end; }
+  .teamwork-conversation .conversation-composer-toolbar:has(.composer-model-bar) > .xm-spacer { flex-basis: 40%; }
+  .conversation-composer .composer-model-bar { max-width: 100%; flex-shrink: 0; }
   .conversation-composer .composer-model-bar .model { min-width: 0; }
 }
 /* 主面板窄的时候：两栏都收紧，数字和间距让出地方 */

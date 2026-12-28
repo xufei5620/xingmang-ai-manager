@@ -5,7 +5,7 @@ import { readDirectoryEntries } from './bounded-directory'
 import { accountScope } from './media-root-setup'
 import { isRealmRecord } from './realm-account'
 import { requireEvidence, type RecoverySession } from './recovery-account'
-import { ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson } from './recovery-files'
+import { ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, resumeAccountJson, writeRecoveryJson } from './recovery-files'
 import { isRecoveryUuid, parseStrictJson, type RecoveryOwner } from './recovery-inbox-v1'
 import type { RecoveryRoot } from './recovery-media-root'
 import {
@@ -57,6 +57,7 @@ export function createGenerationStore(session: RecoverySession, root: RecoveryRo
   }
 
   async function read<T>(file: string, parse: (raw: Buffer) => T): Promise<{ raw: Buffer; value: T } | null> {
+    resumeAccountJson(file, assertCurrent, parse)
     const raw = await readRecoveryFile(file, generationRecordLimit)
     assertCurrent()
     return raw && { raw, value: parse(raw) }
@@ -137,14 +138,13 @@ export function createGenerationStore(session: RecoverySession, root: RecoveryRo
     },
     async standaloneProject() {
       const file = path.join(root.directory, 'requests', 'standalone.json')
-      const raw = await readRecoveryFile(file, generationRecordLimit)
-      assertCurrent()
-      if (raw) {
+      const saved = await read(file, (raw) => {
         const value = parseStrictJson(raw, generationRecordLimit)
         requireEvidence(isRealmRecord(value) && isRecoveryUuid(value.projectId)
           && isDeepStrictEqual(value, { version: 1, ...owner, projectId: value.projectId }))
         return value.projectId
-      }
+      })
+      if (saved) return saved.value
       const projectId = randomUUID()
       ensureRecoveryDirectory(path.dirname(file))
       await writeRecoveryJson(file, null, { version: 1, ...owner, projectId }, assertCurrent)

@@ -1,3 +1,4 @@
+import { namePicture } from '../picked-file'
 import type { CanvasErrorCode } from '../ui-bridge/core/canvas-contract'
 
 /** 能直接给客户看的失败。没包成这个的，一律按「没读到」「没存上」说，不把系统原话交出去。 */
@@ -5,7 +6,13 @@ export class CanvasFailure extends Error {
   constructor(readonly code: CanvasErrorCode, message: string) { super(message) }
 }
 
+/** 图片自己有问题的写出是哪一张；文件夹、硬盘的问题跟哪一张没关系，照原话说。 */
+export function nameFailure(failure: CanvasFailure, name: string): CanvasFailure {
+  return failure.code === 'PICTURE_UNSUPPORTED' ? new CanvasFailure(failure.code, namePicture(failure.message, name)) : failure
+}
+
 export const canvasMessages = {
+  folderMoving: '正在更换素材文件夹，请稍等。一直没换好的，请到「设置 › 数据隐私」看一下。',
   folderNotReady: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。',
   readFailed: '没有读出来，请稍后再试。',
   writeFailed: '没有存上，请看看硬盘空间，再试一次。',

@@ -67,9 +67,9 @@ describe('files that go with a message', () => {
     }
   })
 
-  it('says which file does not fit and adds none of them', async () => {
+  it('says which file does not fit when nothing is left to add', async () => {
     const cases: [Record<string, Buffer | string>, string][] = [
-      [{ 'a.txt': '一', 'b.zip': Buffer.from([80, 75, 3, 4, 0, 0, 0]) }, '暂不支持添加“b.zip”'],
+      [{ 'b.zip': Buffer.from([80, 75, 3, 4, 0, 0, 0]) }, '暂不支持添加“b.zip”'],
       [{ 'a.txt': 'a'.repeat(256 * 1024 + 1) }, '“a.txt”超过 256 KB'],
       [{ 'a.txt': ' \n' }, '“a.txt”没有内容'],
       [Object.fromEntries([1, 2, 3, 4, 5, 6].map(number => [number + '.txt', 'a'])), '最多添加 5 个'],
@@ -86,6 +86,33 @@ describe('files that go with a message', () => {
       expect(failed).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: expect.stringContaining('“a.txt”无法读取') } })
       expect(JSON.stringify(failed)).not.toContain('private-folder')
     }
+  })
+
+  it('adds the good files and says which ones it left out', async () => {
+    const cut = png.subarray(0, 12)
+    const cases: [Record<string, Buffer | string>, string[], string | undefined][] = [
+      [{ 'a.png': png, 'b.png': 'not a picture' }, ['a.png'], '“b.png”不是可用的图片，请更换文件。'],
+      [{ 'b.png': '', 'c.png': cut, 'a.png': png }, ['a.png'], '“b.png”等 2 张打不开。'],
+      [{ 'b.zip': Buffer.from([80, 75, 3, 4, 0, 0, 0]), 'c.png': '', 'a.txt': '一' }, ['a.txt'], '“b.zip”等 2 个文件打不开。'],
+      [{ 'a.png': png }, ['a.png'], undefined],
+    ]
+    for (const [files, names, skippedReason] of cases) {
+      const paths = Object.keys(files).map(name => path.join(folder, name))
+      const f = fixture(answer, { attachments: host(files, { readClipboardFiles: async () => paths }) })
+      for (const source of ['dialog', 'paste'] as const) {
+        const result = take(await f.chat.selectAttachments({ source }))
+        expect(result.added.map(({ name }) => name)).toEqual(names)
+        expect(result.skippedReason).toBe(skippedReason)
+        expect(JSON.stringify(result)).not.toContain('private-folder')
+      }
+    }
+  })
+
+  it('names a picture that is too large to shrink', async () => {
+    const wide = Buffer.from(png)
+    wide.writeUInt32BE(5000, 16)
+    const f = fixture(answer, { attachments: host({ 'a.png': wide }) })
+    expect(await f.chat.selectAttachments()).toMatchObject({ ok: false, error: { customerMessage: '“a.png”无法打开，请更换图片后重试' } })
   })
 
   it('counts what is already in the draft, and forgets what was removed or belongs to somebody else', async () => {

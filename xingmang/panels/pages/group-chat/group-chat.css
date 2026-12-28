@@ -234,6 +234,12 @@
   .group-chat-request i, .group-chat-card.zoomed .group-chat-switch { display: none; }
   .group-chat-aside { width: 264px; }
 }
+@container group-chat (max-width: 640px) {
+  .group-chat-chosen { margin-inline: 12px; gap: 12px; }
+  .group-chat-aside { width: 212px; }
+  .group-chat-aside > .group-chat-card { min-width: 0; }
+  .group-chat-card.aside > header { gap: 6px; padding-inline: 9px 6px; }
+}
 @container group-chat (max-height: 640px) {
   .group-chat-new > h1 { margin: 64px 24px 26px; font-size: 30px; }
   .group-chat-examples { margin-top: 30px; }

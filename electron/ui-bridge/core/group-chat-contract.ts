@@ -416,13 +416,19 @@ export type GroupChatEvent = { readonly sessionRevision: number } & (
   | { readonly type: 'group-removed'; readonly groupId: string }
 )
 
+export interface GroupChatChosenImages {
+  readonly images: readonly ChatMessageAttachmentInput[]
+  /** 一起选的里面有几张没加上时，是哪一张、为什么，直接给客户看。 */
+  readonly skippedReason?: string
+}
+
 export interface GroupChatDomainService {
   /** 用过的在前。 */
   listFolders(): Promise<UiResult<readonly GroupChatFolder[], GroupChatErrorCode>>
   /** 打开系统的文件夹选择窗口。取消是 null。 */
   chooseFolder(): Promise<UiResult<GroupChatFolder | null, GroupChatErrorCode>>
-  /** 打开系统的图片选择窗口，或者从剪贴板取。过大的缩小以后再存。取消、剪贴板里没有图片是空的。 */
-  chooseImages(input: GroupChatChooseImagesInput): Promise<UiResult<readonly ChatMessageAttachmentInput[], GroupChatErrorCode>>
+  /** 打开系统的图片选择窗口，或者从剪贴板取。过大的缩小以后再存。取消、剪贴板里没有图片是空的。一张都没加上才算失败。 */
+  chooseImages(input: GroupChatChooseImagesInput): Promise<UiResult<GroupChatChosenImages, GroupChatErrorCode>>
   /** 只在文件夹里指给客户看，不替客户打开 AI 写的文件。 */
   showInFolder(input: GroupChatShowInFolderInput): Promise<UiResult<{ readonly shown: true }, GroupChatErrorCode>>
   getSnapshot(): Promise<UiResult<GroupChatSnapshot, GroupChatErrorCode>>

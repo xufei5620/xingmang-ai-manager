@@ -187,6 +187,8 @@ export interface ChatSelectAttachmentsResult {
   readonly canceled: boolean
   readonly added: readonly ChatMessageAttachmentInput[]
   readonly limits: ChatAttachmentLimits
+  /** 一起选的里面有几个没加上时，是哪一个、为什么，直接给客户看。一个都没加上算失败，不走这里。 */
+  readonly skippedReason?: string
 }
 
 export interface ChatRemoveAttachmentInput {

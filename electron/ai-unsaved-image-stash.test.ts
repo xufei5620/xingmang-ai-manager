@@ -101,6 +101,42 @@ describe('AiUnsavedImageStash', () => {
     expect(fs.readdirSync(path.join(root, 'user-42'))).toEqual([stashedImageFileName(png())])
   })
 
+  it('keeps distinct interrupted generations and replays each backup only once', async () => {
+    const { root, stash, library } = setup()
+    const directory = path.join(root, 'user-42')
+    for (const seed of [1, 2]) {
+      const publishedAssetId = Buffer.alloc(32, seed).toString('base64url')
+      await stash.keep(42, Object.assign(png(), { publishedAssetId }))
+    }
+    const backups = fs.readdirSync(directory)
+    expect(backups).toHaveLength(2)
+    await expect(stash.flush(42)).resolves.toBe(2)
+    const first = await library.listOwnedIndex(42)
+    expect(first).toHaveLength(2)
+    // The app may exit between committing a fallback and removing its stash.
+    for (const name of backups) fs.writeFileSync(path.join(directory, name), png())
+    await expect(stash.flush(42)).resolves.toBe(2)
+    expect(await library.listOwnedIndex(42)).toEqual(first)
+  })
+
+  it('keeps a mismatched backup and never imports it under another account', async () => {
+    const { root, stash, library } = setup()
+    const publishedAssetId = Buffer.alloc(32, 3).toString('base64url')
+    await stash.keep(42, Object.assign(png(), { publishedAssetId }))
+    const directory = path.join(root, 'user-42')
+    const name = fs.readdirSync(directory)[0]
+    const other = path.join(root, 'user-7')
+    fs.mkdirSync(other)
+    fs.copyFileSync(path.join(directory, name), path.join(other, name))
+    fs.writeFileSync(path.join(directory, name), png(9))
+    await expect(stash.flush(7)).resolves.toBe(0)
+    await expect(stash.flush(42)).resolves.toBe(0)
+    expect(fs.readdirSync(directory)).toEqual([name])
+    expect(fs.readdirSync(other)).toEqual([name])
+    await expect(library.listOwnedIndex(7)).resolves.toEqual([])
+    await expect(library.listOwnedIndex(42)).resolves.toEqual([])
+  })
+
   it('stores a picture once even when the stashed copy could not be removed last time', async () => {
     const { outputRoot, root, stash } = setup()
     await stash.keep(42, png())
@@ -469,6 +505,23 @@ describe('AiUnsavedImageStash with cross-version recovery', () => {
     await expect(restarted.flush(42)).resolves.toBe(0)
     expect(readdir.mock.calls.every(([directory]) => directory !== root && !String(directory).startsWith(root + path.sep))).toBe(true)
     expect(fs.readFileSync(path.join(root, 'user-42', stashedImageFileName(png())))).toEqual(png())
+    expect(libraryFiles(outputRoot, 42)).toHaveLength(1)
+  })
+
+  it('rechecks the session after looking up the original and before writing a fallback', async () => {
+    const { create, library, signIn, changeMode, outputRoot } = guardedSetup()
+    const publishedAssetId = Buffer.alloc(32, 4).toString('base64url')
+    await expect(create().keep(42, Object.assign(png(), { publishedAssetId }))).resolves.toBe('disk')
+    changeMode('complete')
+    vi.spyOn(library, 'readOwned').mockImplementationOnce(async () => {
+      signIn(7)
+      throw new Error('original unavailable')
+    })
+    await expect(create().flush(42)).resolves.toBe(0)
+    expect(libraryFiles(outputRoot, 42)).toEqual([])
+    expect(libraryFiles(outputRoot, 7)).toEqual([])
+    signIn(42)
+    await expect(create().flush(42)).resolves.toBe(1)
     expect(libraryFiles(outputRoot, 42)).toHaveLength(1)
   })
 

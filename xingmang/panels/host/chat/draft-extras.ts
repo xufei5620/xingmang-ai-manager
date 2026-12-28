@@ -4,6 +4,7 @@ import type { ChatDraftExtra, ChatMessageAttachmentInput, SkillForChat } from '.
 export type DraftExtras = ReadonlyArray<ChatDraftExtra>
 
 export const noExtras: DraftExtras = []
+export const missingChoiceHint = '请先重新选择，不需要时可点“知道了”'
 
 const kindLabels: ReadonlyArray<readonly [ChatDraftExtra['kind'], string]> = [['attachment', '附件'], ['skill', '技能'], ['folder', '工作文件夹']]
 const namesShown = 3

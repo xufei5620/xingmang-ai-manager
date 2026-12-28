@@ -47,22 +47,34 @@ async function installFakeHost() {
   function record(name, run = async () => ok({})) {
     return async (input) => { world.calls.push([name, input]); return run(input) }
   }
+  /**
+   * 换一轮任务再回话。发完事件，界面在同一轮里还排着一堆要画的；这时候回话，碰上一次垃圾回收，
+   * 浏览器就把回话丢了（`Resulting promise was garbage collected`，见 docs/TEST-BASELINE.md）。
+   */
+  const inOwnTask = () => new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = () => { port1.close(); resolve() }
+    port2.postMessage(null)
+  })
   /** 首页那一条现在该是什么样。 */
   world.showInstall = (providerId, phase, extra) => {
     firstRun = { ...firstRun, defaultTool: { ...defaultTool, effectiveProviderId: providerId, showInstallAction: extra?.interrupted === true }, installState: installState(providerId, phase, extra) }
     firstRunEvents.emit({ type: 'default-tool-changed', sessionRevision: 1, defaultTool: firstRun.defaultTool })
     firstRunEvents.emit({ type: 'install-state-changed', sessionRevision: 1, installState: firstRun.installState })
+    return inOwnTask()
   }
   /** 默认那一家以外的。 */
   world.showOther = (providerId, phase, extra) => {
     firstRun = { ...firstRun, otherInstalls: [installState(providerId, phase, extra)] }
     // 叫首页整份重读，像刚打开软件时那样。
     firstRunEvents.emit({ type: 'account-scope-reset' })
+    return inOwnTask()
   }
   world.addDesktop = () => { desktopTools.push(['codex-desktop', 'codex-desktop']) }
   world.showAgent = (id, status) => {
     agentStatus[id] = status
     agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
+    return inOwnTask()
   }
   world.finish = async (providerId, notice) => {
     installed[providerId] = true
@@ -70,12 +82,13 @@ async function installFakeHost() {
     agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
     if (notice) agentEvents.emit({ type: 'notice', sessionRevision: 1, toolId: agentIds[providerId], tone: 'success', message: notice })
     chatEvents.emit({ type: 'providers-changed', sessionRevision: 1, snapshot: await catalog() })
-    world.showInstall(firstRun.defaultTool.effectiveProviderId, installed[firstRun.defaultTool.effectiveProviderId] ? 'ready' : 'idle')
+    await world.showInstall(firstRun.defaultTool.effectiveProviderId, installed[firstRun.defaultTool.effectiveProviderId] ? 'ready' : 'idle')
   }
   /** 主程序重读了一遍名单：断着网时三家都读不到。 */
   world.readListAgain = async (online) => {
     reachable = online
     chatEvents.emit({ type: 'providers-changed', sessionRevision: 1, snapshot: await catalog() })
+    await inOwnTask()
   }
   world.missing = (providerId) => { installed[providerId] = false }
   const domains = {
@@ -175,7 +188,7 @@ export default function register({ check, open, visit }) {
   }))
 
   check('the permission notice says why it is needed and what happens otherwise, and fits every window size', (shared) => withHost(shared, async (page) => {
-    await page.evaluate(() => { window.world.missing('dsh'); window.world.showInstall('dsh', 'waiting-elevation') })
+    await page.evaluate(() => { window.world.missing('dsh'); return window.world.showInstall('dsh', 'waiting-elevation') })
     const bar = page.locator('.first-run-bar')
     for (const size of [{ width: 1200, height: 760 }, { width: 960, height: 560 }]) {
       await resize(page, size)
@@ -191,7 +204,7 @@ export default function register({ check, open, visit }) {
     // 「AI 智能体」那张卡说的是同一件事，也从那里接着装。
     await page.evaluate(() => {
       window.world.addDesktop()
-      for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'not-installed', needsAuthorization: true })
+      return Promise.all(['deepseek', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'not-installed', needsAuthorization: true })))
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
@@ -240,7 +253,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => {
       window.world.addDesktop()
       window.world.showOther('codex', 'idle', { interrupted: true })
-      for (const id of ['codex', 'codex-desktop']) window.world.showAgent(id, { kind: 'not-installed', interrupted: true })
+      return Promise.all(['codex', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'not-installed', interrupted: true })))
     })
     const bar = page.locator('.first-run-bar')
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
@@ -276,7 +289,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(async () => {
       await window.world.readListAgain(false)
       window.world.showOther('codex', 'failed', { failureKind: 'network', retryable: true, retryPage: 'agents' })
-      window.world.showAgent('codex', { kind: 'failed', task: 'install', reason: 'network', shortLabel: '安装未完成', title: '安装未完成', detail: '' })
+      await window.world.showAgent('codex', { kind: 'failed', task: 'install', reason: 'network', shortLabel: '安装未完成', title: '安装未完成', detail: '' })
     })
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
     const row = page.getByRole('menuitemradio', { name: /Codex/ })
@@ -337,7 +350,7 @@ export default function register({ check, open, visit }) {
       await resize(page, size)
       for (const [reason, { diskSpace }, title, button] of reasons) {
         await page.evaluate(([why, disk]) => {
-          for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'failed', task: 'install', reason: why, ...(disk ? { diskSpace: disk } : {}), shortLabel: '安装未完成', title: '安装未完成', detail: '' })
+          return Promise.all(['deepseek', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'failed', task: 'install', reason: why, ...(disk ? { diskSpace: disk } : {}), shortLabel: '安装未完成', title: '安装未完成', detail: '' })))
         }, [reason, diskSpace])
         for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
           const card = page.getByRole('article', { name, exact: true })
@@ -386,7 +399,7 @@ export default function register({ check, open, visit }) {
     async function show([step, percent]) {
       await page.evaluate(([at, done]) => {
         window.world.showInstall('dsh', at === 'runtime' ? 'installing-runtime' : 'installing-tool', { step: at, progressPercent: done })
-        for (const id of ['deepseek', 'codex-desktop']) window.world.showAgent(id, { kind: 'running', task: 'install', step: at, percent: done, cancellable: true })
+        return Promise.all(['deepseek', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'running', task: 'install', step: at, percent: done, cancellable: true })))
       }, [step, percent])
     }
     function assertProgress(text, [, percent, words], where) {

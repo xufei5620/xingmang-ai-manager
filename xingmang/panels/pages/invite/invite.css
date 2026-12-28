@@ -35,6 +35,9 @@
 .invite-code .xm-icon-button { color: #33486a; }
 .invite-code .xm-icon-button:hover { background: #12294d14; }
 .invite-code .xm-icon-button[disabled] { opacity: .5; cursor: default; background: none; }
+.xm-app[data-theme='dark'] .invite-code { background: var(--card); color: var(--ink); }
+.xm-app[data-theme='dark'] .invite-code :is(small, .xm-icon-button) { color: var(--ink-2); }
+.xm-app[data-theme='dark'] .invite-code .xm-icon-button:hover:not([disabled]) { background: var(--fill-2); }
 .xm-app .invite-header .xm-button.invite-link { height: 48px; padding: 0 20px; border-radius: 14px; font-size: 15px; background: linear-gradient(180deg, #1d3f72, #12294d); color: #fff; box-shadow: 0 6px 18px #0c1a3340; }
 .xm-app .invite-header .xm-button.invite-link:hover:not([disabled]) { background: linear-gradient(180deg, #24497f, #17325c); }
 .xm-app .invite-header .xm-button.invite-link[disabled] { opacity: .72; }

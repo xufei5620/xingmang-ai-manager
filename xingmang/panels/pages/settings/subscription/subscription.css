@@ -35,5 +35,9 @@
   .plan-option > b { font-size: 21px; }
   .plan-option small { margin-left: 3px; }
 }
+@container (max-width: 340px) {
+  .plan-option { padding-inline: 9px; }
+  .plan-option small { display: block; margin-left: 0; }
+}
 .plan-short { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
 .plan-short button { color: var(--blue); font-weight: 500; border-radius: 6px; }

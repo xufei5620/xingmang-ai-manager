@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAccountAdapter } from '../adapters/account'
 import { parseRealmSavedAccount, type RealmSavedAccount } from '../realm-account'
 import { createRealmAccountService } from '../realm-account-service'
 import { createSessionRealmAccountVault, type RealmAccountVault } from '../realm-account-vault'
@@ -139,18 +140,131 @@ describe('account clients', () => {
 // 0.2.25 总单第 19 项（11-18 复核 O08）：开机恢复联不上、等自动重试的时候，客户自己又登了同一个号。
 // 重试那次续期晚回来，换来的是旧登录的凭据；它以前不看本机记录是不是还是自己出发时那份，直接写回，
 // 把刚登的盖掉，重启后拿旧凭据恢复就被退出来。这里用真的账号客户端和账号库走一遍，只把网络换成假的。
-describe('a late startup retry against a fresh login of the same account', () => {
-  function start(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>) {
-    const vault = createSessionRealmAccountVault()
+describe('account recovery and credential rotation', () => {
+  function start(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>, vault = createSessionRealmAccountVault()) {
     const log = runtimeLog()
     const createClient = createAccountClientFactory({
       vault,
       routes: { relayRouting: {}, proxyBypass: {}, routedAccountRelayFetch: fetchImpl, routedAccountFetch: fetchImpl } as unknown as AccountClientFactoryOptions['routes'],
       runtimeLog: log as unknown as RuntimeLogStore,
     })
-    const service = () => createRealmAccountService({ vault, createClient, quiesce: async () => undefined, startupRetryDelayMs: 0 })
-    return { vault, log, service }
+    const service = (onChanged?: () => void) => createRealmAccountService({ vault, createClient, quiesce: async () => undefined, startupRetryDelayMs: 0, onChanged })
+    return { vault, log, service, createClient }
   }
+
+  it.each([false, true])('reports a rejected saved login before the first user action (offline first: %s)', async (offline) => {
+    let unavailable = offline
+    const { vault, service } = start(async () => unavailable
+      ? json({ success: false, message: '系统维护中' }, 503)
+      : json({ success: false, message: 'Unauthorized' }, 401))
+    await vault.activate(parseRealmSavedAccount({ version: 2, realmId: 'xm-account', origin: 'https://xm.solov.cc', userId: '7',
+      username: 'fixture', credential: { kind: 'new-api', cookies: ['refresh_token=fixture'] } }))
+    const accounts = service(() => adapter.onSessionChanged())
+    const adapter = createAccountAdapter({ realmAccounts: accounts })
+    const events: unknown[] = []
+    adapter.service.subscribe((event) => { if (event.type === 'session-changed') events.push(event.session) })
+    if (offline) {
+      await expect(accounts.restoreActive()).rejects.toThrow()
+      expect(events.at(-1)).toMatchObject({ restoring: { retrying: true }, expiredNotice: null })
+      unavailable = false
+    }
+    await expect(accounts.restoreActive()).resolves.toBe(false)
+    const expired = { authenticated: false, account: null, lease: null, restoring: null,
+      expiredNotice: { reason: 'sessionExpired', expiredUserId: null, identifierHint: null, customerMessage: expect.stringContaining('登录已过期') } }
+    expect(events.at(-1)).toMatchObject(expired)
+    const openedLater = createAccountAdapter({ realmAccounts: accounts })
+    expect(await openedLater.service.getSession()).toMatchObject({ ok: true, data: expired })
+    await accounts.logout()
+    expect(await openedLater.service.getSession()).toMatchObject({ ok: true, data: { expiredNotice: null } })
+    expect(await vault.active()).toBeNull()
+    adapter.dispose()
+    openedLater.dispose()
+  })
+
+  it.each(['startup', 'active'])('holds quit through both the %s refresh and its vault write, then restores the new login', async (phase) => {
+    const response = deferred()
+    const sent = deferred()
+    const writing = deferred()
+    const disk = deferred()
+    const vault = createSessionRealmAccountVault()
+    const user = { id: 7, username: 'fixture', group: 'default', role: 1, quota: 0, used_quota: 0 }
+    let calls = 0
+    const { service, createClient } = start(async (url, init) => {
+      const route = new URL(url).pathname
+      if (route === '/api/user/login') return json({ success: true, data: { access_token: 'access', user } }, 200,
+        { 'set-cookie': 'refresh_token=initial; HttpOnly' })
+      if (route === '/api/user/self') return json({ success: true, data: user })
+      if (route !== '/api/user/auth/refresh') throw new Error('unexpected request')
+      calls += 1
+      if (calls === 1) {
+        sent.resolve()
+        await response.promise
+      } else if (new Headers(init?.headers).get('cookie') !== 'refresh_token=next') {
+        return json({ success: false, message: 'Unauthorized' }, 401)
+      }
+      return json({ success: true, data: { access_token: 'renewed' } }, 200, { 'set-cookie': 'refresh_token=next; HttpOnly' })
+    }, { ...vault, async rotateCredential(...args) {
+      writing.resolve()
+      await disk.promise
+      return vault.rotateCredential(...args)
+    } })
+    const accounts = service()
+    await accounts.login({ username: 'fixture', password: 'test-password' })
+    const renew = () => accounts.withServiceAuthorization(async (headers) => headers.Authorization === 'Bearer renewed', (ok) => !ok)
+    const request = phase === 'startup' ? service().restoreActive() : renew()
+    await sent.promise
+    const finished = vi.fn()
+    const quitting = createClient.suspendForQuit().then(finished)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(finished).not.toHaveBeenCalled()
+    response.resolve()
+    await writing.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(finished).not.toHaveBeenCalled()
+    disk.resolve()
+    await quitting
+    expect((await vault.active())?.credential).toEqual({ kind: 'new-api', cookies: ['refresh_token=next'] })
+    await expect(request).resolves.toBe(true)
+    await expect(service().restoreActive()).rejects.toThrow()
+    expect(calls).toBe(1)
+    createClient.resumeAfterAbortedQuit()
+    await expect(service().restoreActive()).resolves.toBe(true)
+    expect(calls).toBe(2)
+  })
+
+  it('waits for a history account rotation but not the next profile read on quit', async () => {
+    const sent = deferred()
+    const response = deferred()
+    const profile = deferred()
+    const user = { id: 42, username: 'fixture', email: 'fixture@example.test', balance: 1, status: 'active' }
+    const { service, createClient, vault } = start(async (url, init) => {
+      const path = new URL(url).pathname
+      if (path === '/api/v1/auth/refresh') {
+        sent.resolve()
+        await response.promise
+        return json({ code: 0, data: { access_token: 'renewed', refresh_token: 'next', token_type: 'Bearer' } })
+      }
+      if (path !== '/api/v1/auth/me' && path !== '/api/v1/user/profile') throw new Error('unexpected request')
+      if (new Headers(init?.headers).get('authorization') !== 'Bearer renewed') return json({ code: 401, message: 'Unauthorized' }, 401)
+      await profile.promise
+      return json({ code: 0, data: user })
+    })
+    await vault.activate(parseRealmSavedAccount({ version: 2, realmId: 'api-account', origin: 'https://api.solov.cc', userId: '42',
+      username: 'fixture', credential: { kind: 'sub2api', accessToken: 'old', refreshToken: 'initial', expiresAt: null } }))
+    const request = service().restoreActive()
+    await sent.promise
+    const finished = vi.fn()
+    const quitting = createClient.suspendForQuit().then(finished)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const finishedEarly = finished.mock.calls.length > 0
+    response.resolve()
+    await quitting
+    const stored = await vault.active()
+    profile.resolve()
+    await expect(request).resolves.toBe(true)
+    expect(finishedEarly).toBe(false)
+    expect(stored?.credential).toMatchObject({ kind: 'sub2api', refreshToken: 'next' })
+  })
 
   it('keeps the fresh 星芒 login on this computer and restores it after a restart', async () => {
     const user = { id: 7, username: 'fixture', group: 'default', role: 1, quota: 0, used_quota: 0 }

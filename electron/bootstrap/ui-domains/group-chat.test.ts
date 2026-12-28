@@ -108,7 +108,7 @@ afterEach(async () => {
 
 async function start(): Promise<GroupChatView> {
   const folder = data(await runtime.service.chooseFolder())!
-  const attachments = data(await runtime.service.chooseImages({ attached: 0 }))
+  const attachments = data(await runtime.service.chooseImages({ attached: 0 })).images
   const group = data(await runtime.service.start({
     clientRequestId: 'request-1', text: '做网页', providerIds: ['dsh', 'codex', 'claude'], folder: { kind: 'project', folderId: folder.folderId }, attachments,
   }))
@@ -190,10 +190,10 @@ describe('the group chat domain', () => {
 
   it('opens the picture picker on the main window, and takes a pasted picture without opening it', async () => {
     showOpenDialog.mockClear()
-    expect(data(await runtime.service.chooseImages({ attached: 0 }))).toMatchObject([{ attachmentId: 'asset-1' }])
+    expect(data(await runtime.service.chooseImages({ attached: 0 })).images).toMatchObject([{ attachmentId: 'asset-1' }])
     expect(showOpenDialog).toHaveBeenCalledWith(mainWindow, expect.objectContaining({ properties: ['openFile', 'multiSelections'] }))
     showOpenDialog.mockClear()
-    expect(data(await runtime.service.chooseImages({ attached: 1, source: 'paste' }))).toMatchObject([{ attachmentId: 'asset-2', name: '图片 2' }])
+    expect(data(await runtime.service.chooseImages({ attached: 1, source: 'paste' })).images).toMatchObject([{ attachmentId: 'asset-2', name: '图片 2' }])
     expect(showOpenDialog).not.toHaveBeenCalled()
   })
 
@@ -219,14 +219,14 @@ describe('the group chat domain', () => {
     const choose = async (count: number) => { showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: Array.from({ length: count }, (_, index) => `${index + 1}.png`) }) }
     showOpenDialog.mockClear()
     await choose(8)
-    expect(data(await service.chooseImages({ attached: 0 })).map(({ attachmentId }) => attachmentId)).toEqual(Array.from({ length: 8 }, (_, index) => `asset-${index + 1}`))
-    expect(data(await service.chooseImages({ attached: 0, source: 'paste' }))).toMatchObject([{ attachmentId: 'asset-100', name: '图片 1' }])
-    expect(data(await service.chooseImages({ attached: 7, source: 'paste' }))).toMatchObject([{ name: '图片 8' }])
+    expect(data(await service.chooseImages({ attached: 0 })).images.map(({ attachmentId }) => attachmentId)).toEqual(Array.from({ length: 8 }, (_, index) => `asset-${index + 1}`))
+    expect(data(await service.chooseImages({ attached: 0, source: 'paste' })).images).toMatchObject([{ attachmentId: 'asset-100', name: '图片 1' }])
+    expect(data(await service.chooseImages({ attached: 7, source: 'paste' })).images).toMatchObject([{ name: '图片 8' }])
     // 选多了一张都不加，说清还能加几张。
     await choose(4)
     expect(await service.chooseImages({ attached: 5 })).toMatchObject({ ok: false, error: { customerMessage: expect.stringMatching(/还可添加 3 张图片，本次选择了 4 张/) } })
     await choose(3)
-    expect(data(await service.chooseImages({ attached: 5 })).map(({ name }) => name)).toEqual(['图片 6', '图片 7', '图片 8'])
+    expect(data(await service.chooseImages({ attached: 5 })).images.map(({ name }) => name)).toEqual(['图片 6', '图片 7', '图片 8'])
     expect(showOpenDialog).toHaveBeenCalledTimes(3)
     expect(readClipboardImage).toHaveBeenCalledTimes(2)
     for (const source of [undefined, 'paste'] as const) {
@@ -246,7 +246,7 @@ describe('the group chat domain', () => {
     fs.truncateSync(place(files.large), 20 * 1024 * 1024 + 1)
     const storeLocalBytes = vi.fn(async () => ({ assetId: 'asset-1', localUrl: '', mimeType: 'image/png' as const, fileName: 'asset-1.png' }))
     const attachments = createChatAttachmentService({
-      store: { readLocalFile: readBoundedOwnedFile, inspectLocalFile: inspectPickedFile, storeLocalBytes, readOwned: async () => { throw new Error('not read') } },
+      store: { readLocalFile: readBoundedOwnedFile, inspectLocalFile: inspectPickedFile, storeLocalBytes, readOwned: async (_userId, assetId) => ({ asset: { assetId, localUrl: '', mimeType: 'image/png' as const, fileName: '' }, bytes: picture(100) }) },
       codec: { decode: () => null }, pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => [],
     })
     const { service, dispose } = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats, attachments), { pictures, home: root })!
@@ -256,10 +256,19 @@ describe('the group chat domain', () => {
       return result.ok ? 'added' : result.error.customerMessage
     }
     expect(await said(files.empty)).toBe('“空的.png”是空文件，没有内容。')
-    expect(await said(files.good, files.empty)).toBe('“空的.png”是空文件，没有内容。')
     expect(await said(files.large)).toBe('“大的.png”超过 20 MB，请更换较小的图片。')
     expect(await said(files.gone)).toBe('“走了.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。')
+    fs.writeFileSync(place('改了后缀.png'), 'text file contents here!!')
+    expect(await said('改了后缀.png')).toBe('“改了后缀.png”不是可用的图片，仅支持 PNG、JPG 和 WebP')
     expect(storeLocalBytes).not.toHaveBeenCalled()
+    // 有好的就先加上好的，再说哪一张没加上。
+    const added = async (...names: string[]) => {
+      showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: names.map(place) })
+      return data(await service.chooseImages({ attached: 2 }))
+    }
+    expect(await added(files.empty, files.good)).toMatchObject({ images: [{ attachmentId: 'asset-1', name: '图片 3' }], skippedReason: '“空的.png”是空文件，没有内容。' })
+    expect(await added('改了后缀.png', files.good, files.empty)).toMatchObject({ images: [{ attachmentId: 'asset-1' }], skippedReason: '“改了后缀.png”等 2 张打不开。' })
+    expect(await added(files.good)).toEqual({ images: [expect.anything()] })
     dispose?.()
   })
 

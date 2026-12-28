@@ -177,7 +177,7 @@ export interface CanvasImportResult {
   readonly assets: readonly CanvasAssetSummary[]
   /** 选了、但没加进来的张数：格式不行、太大、读不出来。一张都没加进来时整个算失败，不走这里。 */
   readonly skipped: number
-  /** 为什么没加进来，直接给客户看；原因多时只说两种。 */
+  /** 为什么没加进来，直接给客户看：一张写原因，多张只写第一张的名字和张数。 */
   readonly skippedReason?: string
 }
 

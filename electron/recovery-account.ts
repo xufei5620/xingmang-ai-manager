@@ -13,7 +13,7 @@ import {
 import { activeRelocatedFolderPolicy } from './relocated-folders'
 import { tryRecoveryLock } from './recovery-lock'
 import { readRecoveryIndex, recoveryRecordPath, type RecoveryIndex } from './recovery-record-index'
-import { listRecoveryImages, readRecoverySources, type RecoverySources } from './recovery-sources'
+import { listRecoveryImages, readRecoveryImage, readRecoverySources, type RecoverySources } from './recovery-sources'
 import type { StoredAiVideoTask } from './ai-video-task-store'
 import type { RecoveryRootOptions } from './recovery-media-root'
 
@@ -273,6 +273,7 @@ export async function updateRecoveryRecord(
 export async function registerRecoverySources(
   session: RecoverySession, sources: RecoverySources, index: RecoveryIndex,
   inspectLegacy: InspectLegacy, policy?: RecoveryTakeoverPolicy,
+  verifyOnly?: RecoveryRecord,
 ): Promise<number> {
   requireEvidence(!index.hasUncommittedRecords)
   const { inbox, owner, assertCurrent } = session
@@ -286,11 +287,25 @@ export async function registerRecoverySources(
     asset: RecoveryLegacyAsset | null = null,
   ) {
     assertCurrent()
-    const deliveryId = randomUUID()
+    // During reconciliation replay the original inventory without writing.
+    // Only the generated id and time come from the interrupted receipt.
+    const deliveryId = verifyOnly?.deliveryId ?? randomUUID()
     const data = parseRecoveryRecord(Buffer.from(JSON.stringify({
-      ...owner, version: 1, revision: 1, updatedAt: new Date().toISOString(), deliveryId,
+      ...owner, version: 1, revision: 1, updatedAt: verifyOnly?.updatedAt ?? new Date().toISOString(), deliveryId,
       ...fields, phase: asset ? 'delivered' : 'pending', attempt: null, asset,
     })), owner, deliveryId)
+    if (verifyOnly) {
+      if (JSON.stringify(data) === JSON.stringify(verifyOnly)) {
+        if (data.imageSha256) {
+          const original = images.find(name => name.startsWith(data.imageSha256!))
+          requireEvidence(original)
+          await readRecoveryImage(session.oldRoot, Number(owner.userId), original)
+          assertCurrent()
+        }
+        added++
+      }
+      return
+    }
     const file = recoveryRecordPath(inbox, deliveryId)
     ensureRecoveryDirectory(path.dirname(file))
     await writeRecoveryJson(file, null, data, assertCurrent)
@@ -406,7 +421,12 @@ export async function recoverySnapshot(
     const { state, raw } = await readRecoveryState(session)
     const { owner, inbox, assertCurrent } = session
     assertRecoveryPath(path.join(inbox, 'records'))
-    const index = await readRecoveryIndex(inbox, owner, assertCurrent)
+    const index = await readRecoveryIndex(inbox, owner, assertCurrent, policy ? async (known, candidate) => {
+      const proof = await readRecoverySources(session.oldRoot, Number(owner.userId), assertCurrent)
+      assertCurrent()
+      requireEvidence(!Object.values(proof).some(source => source.damaged))
+      return await registerRecoverySources(session, proof, known, inspectLegacy, policy, candidate) === 1
+    } : undefined)
     assertCurrent()
     const sources = await readRecoverySources(session.oldRoot, Number(owner.userId), assertCurrent)
     assertCurrent()

@@ -1,7 +1,84 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+/** 正式窗口接假主程序，保留窗口对双击的统一处理。 */
+function installTidyHost() {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
+  const sample = () => import('/xingmang/panels/fixtures/bots.ts')
+  window.tidyActions = []
+  const change = async (action, state) => {
+    window.tidyActions.push(action)
+    return ok({ ...(await sample()).tidyListingBot, state, statusLabel: state === 'paused' ? '已暂停' : '已停止' })
+  }
+  const bots = service({
+    subscribe: quiet,
+    getOverview: async () => ok((await sample()).overview),
+    getCompanion: async () => ok((await sample()).tidyListingBot),
+    pause: () => change('pause', 'paused'),
+    resume: () => change('resume', 'idle'),
+  })
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
+    billing: service({ subscribe: quiet }), recovery: service({}),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
+    domains: { list: async () => ok({ ready: ['bots'], failed: [] }), forSession: () => ({ bots }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openBots = (scenario) => open(scenario, '.bots-page')
+
+  check('a second click on pause cannot resume a bot that was analysing files', async (shared) => {
+    await openBots('应用7_Bot_全部Bot')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage()
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installTidyHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).first().click()
+      await page.locator('.bots-entry').filter({ hasText: '文件整理' }).first().click()
+      await page.getByRole('heading', { name: '分析文件中' }).waitFor()
+      const pause = page.getByTitle('暂停 Bot')
+      const resume = page.getByRole('button', { name: '恢复运行' })
+      const waitingForMouse = () => resume.evaluate((button) => getComputedStyle(button).cursor === 'default' && button.classList.contains('settling'))
+      const box = await pause.boundingBox()
+      const point = [box.x + box.width / 2, box.y + box.height / 2]
+      await page.mouse.click(...point)
+      await resume.waitFor()
+      assert.equal(await waitingForMouse(), true)
+      // 两次都被系统当成单击时，窗口按双击次数做的保护管不到。
+      await page.mouse.click(...point)
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause'])
+      assert.equal(await page.getByText('已暂停', { exact: true }).isVisible(), true)
+      // 在灰色按钮另一侧按住，等亮起再松开。click 到达时已经过了保护期。
+      const target = await resume.boundingBox()
+      await page.mouse.move(target.x + 12, target.y + target.height / 2)
+      await page.mouse.down()
+      assert.equal(await waitingForMouse(), true)
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600)))))
+      assert.equal(await waitingForMouse(), false)
+      await page.mouse.up()
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause'])
+      await resume.click()
+      await pause.waitFor()
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause', 'resume'])
+      // 这次系统认出了双击。键盘随后明确要求恢复，照常响应。
+      await page.mouse.click(...point)
+      await resume.waitFor()
+      await page.mouse.down({ clickCount: 2 })
+      await page.mouse.up({ clickCount: 2 })
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause', 'resume', 'pause'])
+      assert.equal(await waitingForMouse(), true)
+      await resume.press('Enter')
+      await pause.waitFor()
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause', 'resume', 'pause', 'resume'])
+    } finally {
+      await page.close()
+    }
+  })
 
   // 一种窗口一条，分得开，不挤在同一份里。
   for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {

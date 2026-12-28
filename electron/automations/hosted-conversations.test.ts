@@ -60,7 +60,7 @@ describe('hosted conversations for scheduled tasks', () => {
     expect(events.map(({ type }) => type)).toEqual([
       'turn-started', 'progress', 'waiting', 'resolved', 'waiting', 'resolved', 'waiting', 'resolved', 'completed',
     ])
-    expect(events.at(-1)).toEqual({ conversationId, type: 'completed', text: '做好了', stillOpen: false })
+    expect(events.at(-1)).toEqual({ conversationId, clientRequestId: number, type: 'completed', text: '做好了', stillOpen: false })
   })
 
   it('names the files that wait, never their folders, and knows what can only be declined', async () => {
@@ -145,7 +145,7 @@ describe('hosted conversations for scheduled tasks', () => {
     chats.turns[0].text('做到一半')
     chats.loseTool()
     await expect(port.stop({ lease: alice, conversationId })).rejects.toThrow('没有确认停下')
-    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', hasProgress: true, stillOpen: true })
+    expect(events.at(-1)).toEqual({ conversationId, type: 'stopped', clientRequestId: number, hasProgress: true, stillOpen: true })
     await send(await open())
     chats.turns[1].fail()
     expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false, stillOpen: true })

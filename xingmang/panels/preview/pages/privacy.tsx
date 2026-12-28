@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { sampleNotices } from '../../fixtures/licenses'
 import { previewLegalDocuments } from '../../fixtures/login'
 import { succeed, wait } from '../../fixtures/settings-sample'
 import { useSteps, type Step } from '../../fixtures/settings-steps'
@@ -45,7 +44,6 @@ function PrivacyPreview({ data, context }: { data: PrivacyScene; context: Previe
       }}
       {...privacy}
       legalDocuments={previewLegalDocuments}
-      onReadLicenses={async () => ({ ok: true, text: sampleNotices })}
       onCleanUp={async () => {
         await wait(400)
         setCleaned(true)
@@ -68,7 +66,6 @@ export default definePreviewPage<PrivacyScene>({
     设置_数据隐私_导出: { scene: monday, data: { steps: [{ click: '导出' }] } },
     设置_数据隐私_导入: { scene: monday, data: { importReady: true, steps: [{ click: '导入' }] } },
     设置_数据隐私_用户协议: { scene: monday, data: { steps: [{ click: '查看用户协议和隐私政策' }] } },
-    设置_数据隐私_开源许可: { scene: monday, data: { steps: [{ click: '查看开源许可' }, { click: 'react 19.2.8MIT' }] } },
   },
   draw: (data, context) => <PrivacyPreview data={data} context={context} />,
 })

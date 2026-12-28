@@ -46,6 +46,7 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       writeLaunchAtLogin: (enabled) => environment.writeLaunchAtLogin(enabled),
     },
     limiter: resolveUnattendedParts(environment).limiter,
+    currentVersion: environment.launch?.currentVersion,
     now: () => new Date(),
     setTimer: startTimer,
     // 只记出了什么类型的错：系统的报错里会带完整路径。
@@ -79,9 +80,12 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
       subscribe: (listener) => service.subscribe(({ overview }) => listener(buildAutomationMessages(overview))),
     },
     activeWork: () => [{ label: '自动任务', count: service.countRunning(), mayCost: true }],
-    prepareToQuit() {
+    prepareToQuit(quit) {
       suspended = true
-      return service.suspend()
+      return service.suspend({
+        updateFrom: quit?.reason === 'install-update' ? environment.launch?.currentVersion : undefined,
+        chatStopped: quit?.chatStopped,
+      })
     },
     quitAborted() {
       suspended = false

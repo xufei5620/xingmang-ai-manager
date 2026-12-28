@@ -73,6 +73,7 @@
 .account-switcher-title .xm-button { padding: 0 8px 0 2px; font-size: 15px; color: var(--ink); }
 .account-switcher-row { position: relative; }
 .account-switcher-row > .xm-menu-row { height: 56px; }
+.account-switcher-row > .xm-menu-row[aria-checked='false'] { padding-right: 48px; }
 .account-switcher-row > .xm-menu-row > span:not(.xm-avatar) { flex: 1; min-width: 0; text-align: left; }
 .account-switcher-row :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switcher-row b { font-size: 15px; }

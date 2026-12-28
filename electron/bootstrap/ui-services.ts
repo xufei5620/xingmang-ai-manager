@@ -34,6 +34,7 @@ import type {
 } from '../ui-bridge/contract'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 import { createUiDomainsHost } from './ui-domains/host'
+import type { QuitReason } from '../window-lifecycle'
 import type { UiDomainActiveWork, UiDomainHostParts } from './ui-domains/types'
 import { clearUiTrialPreference, readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 
@@ -166,7 +167,7 @@ export interface UiServicesHost {
   switchTrialUi(): Promise<boolean>
   /** 各领域还有什么在做，退出、重启之前告诉客户。 */
   activeWork(): readonly UiDomainActiveWork[]
-  prepareToQuit(): Promise<void>
+  prepareToQuit(reason?: QuitReason): Promise<void>
   /** 说好要退、又没退成（例如安装器没起来）：停掉的对话放开，各领域接着干活。 */
   resumeAfterAbortedQuit(): void
   dispose(): void
@@ -746,12 +747,12 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       const replying = chat?.getActiveTurnCount() ?? 0
       return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
     },
-    async prepareToQuit() {
+    async prepareToQuit(reason = 'quit') {
       if (!disposed) {
         releaseQuitHold ??= chat?.holdNewTurns('released') ?? null
         pauseChat()
       }
-      await Promise.all([chatStopped, domains?.prepareToQuit()])
+      await Promise.all([chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
     },
     resumeAfterAbortedQuit() {
       releaseQuitHold?.()

@@ -1,11 +1,15 @@
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { InstallCancelledError } from './install-cancellation'
+import { installReasonCodes, installStepCodes, installTargetCodes } from './install-failure-codes'
 import { createRelayEndpointRoutingSnapshot } from './relay-sites'
 import {
   addUsageEvent,
   buildUsageStatsPath,
+  createInstallFailureObserver,
   emptyUsageStatsState,
   isMainProcessStall,
   parseUsageCounters,
@@ -16,6 +20,7 @@ import {
   shouldSendUsageStats,
   subtractUsageCounters,
   usageAccountKind,
+  usageArgumentChannels,
   usageCounterCap,
   usageCounterMaxAgeMs,
   usageEventForOperation,
@@ -27,6 +32,7 @@ import {
   usageToolInventory,
   withoutExpiredCounters,
   type UsageStatsCounters,
+  type UsageOperation,
   type UsageStatsEvent,
   type UsageStatsSnapshot,
 } from './usage-stats'
@@ -222,6 +228,201 @@ describe('usage stats snapshot pieces', () => {
   })
 })
 
+function failedInstall(error: unknown) {
+  return usageEventForOperation({ channel: 'cli:install', args: ['claude'], failed: true, durationMs: 1, error })
+}
+
+describe('anonymous install failure details', () => {
+  const { parseInstallDetails } = createRequire(__filename)('../scripts/update-feed-stats.cjs') as {
+    parseInstallDetails(query: string): { label: string; count: number }[]
+  }
+
+  it('decodes every permitted code with the actual daily report and excludes cancellation', () => {
+    for (const target of Object.values(installTargetCodes)) {
+      for (const step of Object.values(installStepCodes)) {
+        for (const reason of Object.values(installReasonCodes)) {
+          const query = '?j=' + target + '~' + step + '~' + reason + '~1'
+          expect(parseInstallDetails(query)).toHaveLength(reason === installReasonCodes.cancelled ? 0 : 1)
+        }
+      }
+    }
+  })
+
+  it('reports classic Antigravity CLI and desktop failures separately without changing the legacy path', () => {
+    const channel = 'antigravity:install'
+    const events = ['cli', 'desktop'].map((target) => {
+      // Mirror ipc.ts: channels outside the allowlist lose the target before classification.
+      const args = [target, 'ignored']
+      return usageEventForOperation({
+        channel, args: usageArgumentChannels.has(channel) ? args.slice(0, 1) : [],
+        failed: true, durationMs: 1, error: new Error('ENOSPC C:\\Users\\test-person\\x'),
+      })
+    })
+    expect(events).toEqual(['antigravity', 'antigravityDesktop'].map((target) => ({
+      kind: 'install', target, category: 'machine', detail: { step: 'install', reason: 'disk-full' },
+    })))
+    const counts = countersOf(...events.filter((event) => event !== null))
+    expect(counts).toEqual({ 'j~ag~in~disk': 1, 'j~agd~in~disk': 1 })
+    const request = buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...counts })
+    expect(request).toBe(sharedSample + '?j=agd~in~disk~1_ag~in~disk~1')
+    expect(parseInstallDetails(request!.slice(sharedSample.length))).toEqual([
+      { label: 'Antigravity 桌面端 · 安装 · 磁盘空间不足', count: 1 },
+      { label: 'Antigravity · 安装 · 磁盘空间不足', count: 1 },
+    ])
+  })
+
+  it('ignores missing or unknown classic Antigravity targets, cancellations and successes', () => {
+    const failed = { channel: 'antigravity:install', failed: true, durationMs: 1, error: new Error('ENOSPC') }
+    for (const args of [[], ['unknown'], ['antigravity'], ['constructor'], [['cli']], [{ target: 'desktop' }]]) {
+      expect(usageEventForOperation({ ...failed, args })).toBeNull()
+    }
+    expect(usageEventForOperation({ ...failed, args: ['cli'], error: new InstallCancelledError() })).toBeNull()
+    expect(usageEventForOperation({ ...failed, args: ['desktop'], failed: false })).toBeNull()
+  })
+
+  it('maps only known panel tool IDs and passes codes alone to the existing observer', () => {
+    const operations: UsageOperation[] = []
+    const record = createInstallFailureObserver((operation) => operations.push(operation))
+    for (const id of ['codex-desktop', 'claude-desktop', 'antigravity', 'antigravity-desktop', 'deepseek', 'dsh', 'grok', 'claude', 'codex', 'workbuddy']) {
+      record(id, new Error('EACCES C:\\Users\\test-person\\x'), 'configure')
+    }
+    record('constructor', new Error('ENOSPC'))
+    record('unknown-tool', new Error('ENOSPC'))
+    record('codex', new InstallCancelledError())
+    expect(operations.map(usageEventForOperation)).toEqual([
+      'codexDesktop', 'claudeDesktop', 'antigravity', 'antigravityDesktop', 'deepseek', 'deepseek', 'grok', 'claude', 'codex', 'workbuddy',
+    ].map((target) => ({ kind: 'install', target, category: 'machine', detail: { step: 'configure', reason: 'permission' } })))
+    expect(JSON.stringify(operations)).not.toMatch(/Users|test-person|EACCES/)
+    const counts = countersOf(...operations.map((operation) => usageEventForOperation(operation)!))
+    expect(counts['j~ds~cf~perm']).toBe(2)
+    expect(buildUsageStatsPath('20261027', snapshot(), counts)?.split('?')[0]).not.toMatch(/(?:ds|ag|agd)~/)
+    expect(() => createInstallFailureObserver(() => { throw new Error('unavailable') })('codex', 'EPERM')).not.toThrow()
+  })
+
+  it('keeps legacy counters and the URL bound even when the local store contains all breakdowns', () => {
+    const counters: Record<string, number> = { 'h~e': 99, 'h~w': 99, 'h~pf': 99, 'h~ps': 99, 'h~s': 99 }
+    for (const target of ['cdx', 'cc', 'cx', 'gk', 'cd', 'wb', 'oc', 'nd', 'gt', 'py']) {
+      for (const category of ['mac', 'crt', 'net', 'src', 'oth']) counters['i~' + target + '~' + category] = 99
+      for (const step of ['ck', 'dl', 'vf', 'in', 'cf', 'op']) {
+        for (const reason of ['net', 'cut', 'perm', 'blk', 'disk', 'hash', 'node', 'os', 'time', 'busy', 'unk']) {
+          counters['j~' + target + '~' + step + '~' + reason] = 99
+        }
+      }
+    }
+    for (const step of ['chk', 'dl', 'ins']) {
+      for (const category of ['mac', 'crt', 'net', 'src', 'oth']) counters['f~' + step + '~' + category] = 99
+    }
+    const parsed = parseUsageCounters(counters)
+    const suffix = 'a'.repeat(30)
+    const appVersion = '123456.123456.123456-' + suffix
+    const cli = '123456.123456.123456.123456-' + suffix
+    const result = buildUsageStatsPath('20261027', snapshot({
+      appVersion, account: 'api', arch: 'arm64', update: { state: 'install-failed', version: appVersion },
+      tools: { clis: { claude: cli, codex: cli, grok: cli }, gemini: null, desktops: {} },
+    }), parsed)!
+    expect(result).toContain('/h-e~99_pf~99_ps~99_s~99_w~99?j=')
+    expect(result.split('?j=')[1].split('_')).toHaveLength(Object.keys(parsed).filter((key) => key.startsWith('j~')).length)
+    expect(result).toContain('py~src~99')
+    expect(result.length).toBeLessThanOrEqual(1500)
+  })
+
+  it.each([
+    ['npm ERR! code ENOTFOUND', 'download', 'unreachable'],
+    ['connect ECONNREFUSED', 'download', 'unreachable'],
+    ['read ECONNRESET', 'download', 'interrupted'],
+    ['连接提前结束，安装包没下完', 'download', 'interrupted'],
+    ['npm ERR! code EPERM', 'install', 'permission'],
+    ['EACCES: permission denied', 'install', 'permission'],
+    ['安装文件已被安全软件拦截', 'install', 'blocked'],
+    ['杀毒软件已将安装文件隔离', 'install', 'blocked'],
+    ['安装包下载不完整', 'download', 'interrupted'],
+    ['Codex 桌面端需要 macOS 15.0 或更高版本，本机无法安装。', 'check', 'unsupported-os'],
+    ['下载的安装包不是官方原版，已删除，未安装。', 'verify', 'integrity'],
+    ['Claude Desktop 下载失败，请检查网络后重试。', 'download', 'unreachable'],
+    ['下载长时间未完成，已超时中止', 'download', 'timeout'],
+    ['npm 官方源：下载长时间未完成，已超时中止；国内 npm 镜像：与下载源的连接已中断（错误码 ETIMEDOUT、ECONNRESET）。', 'download', 'interrupted'],
+    ['ENOSPC: no space left on device', 'install', 'disk-full'],
+    ['npm ERR! code EINTEGRITY', 'verify', 'integrity'],
+    ['未检测到 npm，请先安装 Node.js', 'check', 'missing-node'],
+    ['本机的 Windows 版本过旧，无法安装 Codex 桌面端。', 'check', 'unsupported-os'],
+    ['npm ERR! code ETIMEDOUT', 'download', 'timeout'],
+    ['EBUSY: resource busy or locked', 'install', 'busy'],
+    ['Claude Code 正在安装中', 'install', 'busy'],
+    ['Node.js 安装完成后仍未检测到可用的 npm，请重启本程序后再试', 'check', 'missing-node'],
+    ['安装包下载失败：EINTEGRITY', 'verify', 'integrity'],
+    ['镜像源：下载安装包时网络不通；官方源：Windows Installer 安装失败（错误 1603）。', 'install', 'unknown'],
+    ['Python 3.12 自动安装失败：winget：命令执行失败（退出码 -1978335215）：winget.exe；Python 官方安装包：Python 安装包下载失败：HTTP 503', 'download', 'unreachable'],
+    ['Windows 正在安装其他程序（错误 1618），Node.js 尚未安装。', 'install', 'busy'],
+    ['Windows Installer 拒绝了机器级安装（错误 1925）', 'install', 'permission'],
+    ['msiexec exited with code 1625', 'install', 'blocked'],
+    ['msiexec 退出码 1633', 'check', 'unsupported-os'],
+    ['winget.exe 退出码 -1978335215', 'verify', 'integrity'],
+    ['winget 0x8A150105', 'install', 'disk-full'],
+    ['winget 0x8A15010F', 'install', 'blocked'],
+    ['Windows Installer 错误 1620', 'verify', 'integrity'],
+    ['写入配置失败：EACCES', 'configure', 'permission'],
+    ['打开工具失败：EPERM', 'launch', 'permission'],
+    ['Windows Installer 安装失败（错误 1603）。请检查系统安装权限', 'install', 'unknown'],
+    ['unrecognised error in C:\\Users\\1618\\program', 'install', 'unknown'],
+  ])('identifies the step and reason for %s', (message, step, reason) => {
+    expect(failedInstall(new Error(message))).toMatchObject({ kind: 'install', detail: { step, reason } })
+  })
+
+  it('prefers the final failure over an earlier source and reads bounded nested installer diagnostics', () => {
+    expect(failedInstall(new Error('Windows 正在安装其他程序（错误 1618）', { cause: new Error('ETIMEDOUT') })))
+      .toMatchObject({ detail: { step: 'install', reason: 'busy' } })
+    expect(failedInstall(new Error('fetch failed', { cause: { code: 'ECONNRESET' } })))
+      .toMatchObject({ detail: { step: 'download', reason: 'interrupted' } })
+    expect(failedInstall({ message: '命令执行失败', stderr: 'npm error code ENOSPC' }))
+      .toMatchObject({ detail: { step: 'install', reason: 'disk-full' } })
+    expect(failedInstall({ exitCode: 0x8a150102 })).toMatchObject({ detail: { step: 'install', reason: 'busy' } })
+    expect(failedInstall({ message: 'Windows Installer 安装失败（错误 1603）', cause: new Error('ENOTFOUND') }))
+      .toMatchObject({ detail: { step: 'install', reason: 'unknown' } })
+    expect(failedInstall({ message: '网络请求失败', cause: { code: 'ETIMEDOUT' } })).toMatchObject({ detail: { reason: 'timeout' } })
+    expect(failedInstall({ message: '安装失败', storeExitCode: -1978334964 })).toBeNull()
+    expect(failedInstall({ message: '安装失败', originalError: { official: new Error('read ECONNRESET') } }))
+      .toMatchObject({ detail: { step: 'download', reason: 'interrupted' } })
+    expect(failedInstall({ message: '安装失败', reason: 'unsupported' })).toMatchObject({ detail: { step: 'check', reason: 'unsupported-os' } })
+    const loop: { cause?: unknown } = {}
+    loop.cause = loop
+    expect(failedInstall(loop)).toMatchObject({ detail: { reason: 'unknown' } })
+  })
+
+  it('keeps a structured code when output is long and distinguishes redirected requests from user cancellation', () => {
+    expect(failedInstall({ message: 'x'.repeat(50000), code: 'EPERM' })).toMatchObject({ detail: { reason: 'permission' } })
+    expect(failedInstall('Redirect was cancelled')).toMatchObject({ detail: { reason: 'unreachable' } })
+    expect(failedInstall({ code: 'TIMED_OUT', message: '命令执行时间过长，已中止' })).toMatchObject({ detail: { reason: 'timeout' } })
+    expect(failedInstall({ code: '0x80070642' })).toBeNull()
+  })
+
+  it.each([new InstallCancelledError(), '安装已取消。', '已取消管理员授权，Node.js 尚未安装', { exitCode: 1602 }, 'winget 0x8A15010C'])(
+    'excludes a cancellation from both counts (%s)', (error) => {
+      expect(failedInstall(error)).toBeNull()
+    })
+
+  it('preserves the old path and counts only closed codes, including after restart', () => {
+    const event = failedInstall(new Error('read ECONNRESET'))!
+    const counts = countersOf(event, event)
+    expect(counts).toEqual({ 'i~cc~net': 2, 'j~cc~dl~cut': 2 })
+    expect(parseUsageCounters({ ...counts, 'j~cc~dl~private': 1, 'j~cc~other~net': 1, 'j~name~dl~cut': 1 })).toEqual(counts)
+    expect(parseUsageCounters({ 'j~cc~in~cancel': 1 })).toEqual({})
+    const legacy = buildUsageStatsPath('20261027', snapshot(), { 'i~cc~net': 2 })
+    expect(buildUsageStatsPath('20261027', snapshot(), counts)).toBe(legacy + '?j=cc~dl~cut~2')
+    expect(subtractUsageCounters(addUsageEvent(counts, event), counts)).toEqual(countersOf(event))
+  })
+
+  it('never incorporates arbitrary error text into counters or the request', () => {
+    fc.assert(fc.property(fc.string(), (input) => {
+      const error = { message: 'npm ERR! code EACCES', stderr: 'path C:\\Users\\test-user\\' + input }
+      const counts = countersOf(failedInstall(error)!)
+      expect(counts).toEqual({ 'i~cc~mac': 1, 'j~cc~in~perm': 1 })
+      expect(buildUsageStatsPath('20261027', snapshot(), counts)).toBe(
+        buildUsageStatsPath('20261027', snapshot(), { 'i~cc~mac': 1 }) + '?j=cc~in~perm~1',
+      )
+    }))
+  })
+})
+
 describe('usage stats events', () => {
   it('reduces an error to one of five categories', () => {
     expect(usageFailureCategory(new Error('npm ERR! code ENOSPC: no space left on device, write C:\\Users\\yoyo\\a'))).toBe('machine')
@@ -234,10 +435,11 @@ describe('usage stats events', () => {
 
   it('counts failed installs by target, never a cancel or a success', () => {
     const failed = { args: [], durationMs: 1000, failed: true, error: new Error('npm ERR! code ETIMEDOUT') }
-    expect(usageEventForOperation({ ...failed, channel: 'cli:install', args: ['claude'] })).toEqual({ kind: 'install', target: 'claude', category: 'network' })
-    expect(usageEventForOperation({ ...failed, channel: 'external-clients:install', args: ['workbuddy'] })).toEqual({ kind: 'install', target: 'workbuddy', category: 'network' })
-    expect(usageEventForOperation({ ...failed, channel: 'runtime:install-node' })).toEqual({ kind: 'install', target: 'node', category: 'network' })
-    expect(usageEventForOperation({ ...failed, channel: 'desktop:install-codex' })).toEqual({ kind: 'install', target: 'codexDesktop', category: 'network' })
+    const detail = { step: 'download', reason: 'timeout' }
+    expect(usageEventForOperation({ ...failed, channel: 'cli:install', args: ['claude'] })).toEqual({ kind: 'install', target: 'claude', category: 'network', detail })
+    expect(usageEventForOperation({ ...failed, channel: 'external-clients:install', args: ['workbuddy'] })).toEqual({ kind: 'install', target: 'workbuddy', category: 'network', detail })
+    expect(usageEventForOperation({ ...failed, channel: 'runtime:install-node' })).toEqual({ kind: 'install', target: 'node', category: 'network', detail })
+    expect(usageEventForOperation({ ...failed, channel: 'desktop:install-codex' })).toEqual({ kind: 'install', target: 'codexDesktop', category: 'network', detail })
     // The retired Gemini CLI, a cancel, a success, and channels that install nothing.
     expect(usageEventForOperation({ ...failed, channel: 'cli:install', args: ['gemini'] })).toBeNull()
     expect(usageEventForOperation({ ...failed, channel: 'cli:install', args: ['claude'], error: new InstallCancelledError() })).toBeNull()

@@ -8,19 +8,31 @@ import { connectHostedChats } from '../../native-chat/internal/hosted-chats'
 import { createChatDomain } from '../../native-chat/service'
 import { createNativeChatIndexStore } from '../../native-chat/service-index'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
+import { automationsDomain } from '../../ui-bridge/domains/automations'
 import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
 import { until } from '../../until.test-support'
 import { createUiChatHost } from '../ui-chat'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHostOptions } from '../ui-services'
+import { createAutomationsRuntime } from './automations'
 import { createGroupChatRuntime } from './group-chat'
 import { createUiDomainsHost } from './host'
 import { createTaskRollbackRuntime, createTeamworkRuntime } from './teamwork'
 
+const saved = vi.hoisted(() => ({ status: '' }))
 vi.mock('electron', () => ({
   ipcMain: { handle: () => undefined, removeHandler: () => undefined },
-  dialog: {}, net: { isOnline: () => true }, shell: {}, safeStorage: {},
+  dialog: {}, net: { isOnline: () => true }, shell: {},
+  safeStorage: {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (text: string) => {
+      if (text.includes('"tasks":') && text.includes('"runs":')) saved.status = JSON.parse(text).runs[0]?.status
+      return Buffer.from(text)
+    },
+    decryptString: (data: Buffer) => data.toString(),
+  },
 }))
 
 const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
@@ -30,6 +42,7 @@ let base: string
 let cleanups: (() => Promise<void>)[]
 
 beforeEach(() => {
+  saved.status = ''
   base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-quit-')))
   cleanups = []
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
@@ -95,6 +108,7 @@ async function openApp() {
   let teamwork!: ReturnType<typeof createTeamworkRuntime>
   let rollback!: ReturnType<typeof createTaskRollbackRuntime>
   let group!: ReturnType<typeof createGroupChatRuntime>
+  let automations!: ReturnType<typeof createAutomationsRuntime>
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const accountWork = createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision })
   const accountSessionReady = Promise.resolve()
@@ -110,6 +124,7 @@ async function openApp() {
     registerBridge: () => () => undefined, retrySignIn: async () => false, onAccountBalance() {}, onRendererActivity() {}, chat,
     domains: {
       runtimeLog, accountWork, accountSessionReady, userDataDirectory: base, platform: 'win32', mainWindow: () => null,
+      launch: { currentVersion: '1.0.0' },
       readAccountLease: () => lease, hostedChats: () => hostedChats, whenChatReady: chat.whenReady,
       windowsExecution: { mode: 'same-user', highIntegrity: false },
       hostOptions: { externalShell: {}, documentsDirectory: () => path.join(base, 'documents'), chatAttachments: { pick: async () => [], readDataUri: async () => {
@@ -120,15 +135,16 @@ async function openApp() {
     },
     createDomains: (options: Parameters<typeof createUiDomainsHost>[0]) => createUiDomainsHost({
       ...options,
-      definitions: { teamwork: teamworkDomain, taskRollback: taskRollbackDomain, groupChat: groupChatDomain },
+      definitions: { teamwork: teamworkDomain, taskRollback: taskRollbackDomain, groupChat: groupChatDomain, automations: automationsDomain },
       factories: {
+        automations: (environment) => automations = createAutomationsRuntime(environment),
         teamwork: (environment) => teamwork = createTeamworkRuntime(environment),
         taskRollback: (environment) => rollback = createTaskRollbackRuntime(environment),
         groupChat: (environment) => group = createGroupChatRuntime(environment, { pictures: { draw: async () => null as never, dispose: () => undefined }, home: base, stopTimeoutMs: 300 }),
       },
     }),
   } as unknown as UiServicesHostOptions)
-  if (!teamwork || !rollback || !group) throw new Error('not connected')
+  if (!teamwork || !rollback || !group || !automations) throw new Error('not connected')
   await chat.whenReady()
 
   async function prepareToQuit(): Promise<void> {
@@ -153,7 +169,7 @@ async function openApp() {
     host.dispose()
     await chat.dispose()
   })
-  return { host, home, sent, tools, slow, opening, picture, prepareToQuit, anHourLater, teamwork: teamwork.service, rollback: rollback.service, group: group.service }
+  return { host, home, sent, tools, slow, opening, picture, prepareToQuit, anHourLater, teamwork: teamwork.service, rollback: rollback.service, group: group.service, automations: automations.service }
 }
 
 type OpenApp = Awaited<ReturnType<typeof openApp>>
@@ -185,6 +201,44 @@ async function readMembers({ group }: OpenApp) {
 }
 
 describe('quitting for an update that is called off, with the real chat', () => {
+  it.each([true, false])('reports the actual automation stop when chat shuts down at the same time (closed=%s)', async (closed) => {
+    const app = await openApp()
+    const { automations, host, sent } = app
+    await until(async () => expect((await automations.getOverview()).ok).toBe(true))
+    data(await automations.tryTask({
+      clientRequestId: 'first', taskId: null,
+      draft: {
+        templateId: null, title: '日报', content: '做日报', schedule: { frequency: 'daily', time: '09:00' },
+        providerId: 'codex', folderId: null, notifyOnCompletion: false,
+      },
+    }))
+    await until(() => expect(sent).toEqual(['codex']))
+    // 界面把「正在交给工具」也显示成运行中，退出前要等这次发送确实被接收。
+    await until(() => expect(saved.status).toBe('running'))
+    const tool = app.tools.get('codex')!
+    if (!closed) {
+      tool.setCloseReturnsFalse(true)
+      tool.setForceTerminateError(new Error('还在'))
+    }
+    await host.prepareToQuit('install-update')
+    host.resumeAfterAbortedQuit()
+    await app.anHourLater()
+    await until(async () => expect((await automations.getOverview()).ok).toBe(true))
+    const [run] = data(await automations.getOverview()).runs
+    expect(sent).toEqual(['codex'])
+    if (closed) {
+      expect(run).toMatchObject({ status: 'stopped', updateInterrupted: true, resume: 'continue' })
+      data(await automations.continueRun({ runId: run.runId, clientRequestId: 'second' }))
+      await until(() => expect(sent).toEqual(['codex', 'codex']))
+    } else {
+      expect(run).toMatchObject({ status: 'unconfirmed', resume: null })
+      expect(run).not.toHaveProperty('updateInterrupted')
+      expect(await automations.continueRun({ runId: run.runId, clientRequestId: 'second' }))
+        .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      expect(sent).toEqual(['codex'])
+    }
+  })
+
   it('stops a teamwork without a false warning, sends nothing by itself, and lets the customer carry on', async () => {
     const app = await openApp()
     const { request, read, teamworkId, notices, isHeld } = await startTeamwork(app)

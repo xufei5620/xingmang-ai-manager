@@ -25,6 +25,7 @@ import { isChatKeyName } from '../new-api-client'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
 import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
+import type { AssetPublicationWarning } from '../ai-asset-publication'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiAudioAssetStore } from '../ai-audio-asset-store'
 import { createChatAttachmentService, prepareImageReference, type ChatImageCodec } from '../ai-chat-attachments'
@@ -303,7 +304,11 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     // 这个账号的作品库：画布项目文件夹写不进多半是文件夹本身出了状况（被移走、U 盘拔了），补回原处还是失败。
     // 收在哪要原样交回去：只留在内存里的，生图那边得提醒先别退出（总单 #61）。
     const keepUnsavedImage = (userId: number, bytes: Buffer): Promise<AiUnsavedImagePlace | null> => unsavedImages.keep(userId, bytes)
+    const onPublicationRecordUnavailable: AssetPublicationWarning = (code) => runtimeLog.log(
+      'warn', 'ai-chat', 'asset.publication.record-unavailable', '保存记录暂时无法写入，本次继续保存作品', { code },
+    )
     const assetStore = new AiAssetStore({
+      onPublicationRecordUnavailable,
       outputRoot: aiOutputRoot,
       keepUnsaved: keepUnsavedImage,
       // 全局保存位置在「文档」里，写不进多半是整个文档出了状况，用户自己能绕开的是
@@ -344,6 +349,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
     })
     const videoAssets = new AiVideoAssetStore({
+      onPublicationRecordUnavailable,
       resolveRecoveryVideo: recovery.resolveVideo,
       captureRecoveryAuthorization: recovery.captureAuthorization,
       outputRoot: aiOutputRoot,
@@ -398,6 +404,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     })
     const createProjectAssetContext = (outputRoot: string, projectId?: string) => {
       const images = new AiAssetStore({
+        onPublicationRecordUnavailable,
         outputRoot,
         keepUnsaved: keepUnsavedImage,
         unwritableGuidance: '该项目的文件夹可能已被移动，或无法写入新文件。请新建项目或更换文件夹后重试。',
@@ -421,6 +428,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         },
       })
       const videos = new AiVideoAssetStore({
+        onPublicationRecordUnavailable,
         outputRoot,
         resolveRecoveryVideo: projectId ? (userId, deliveryId) => recovery.resolveVideo(userId, deliveryId, projectId) : undefined,
         captureRecoveryAuthorization: recovery.captureAuthorization,

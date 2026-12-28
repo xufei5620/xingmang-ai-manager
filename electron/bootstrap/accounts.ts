@@ -76,6 +76,16 @@ export interface AccountClientFactoryOptions {
 /** 账号服务换站点、恢复登录时用它给每个站点建客户端（createRealmAccountService 的 createClient）。 */
 export function createAccountClientFactory(options: AccountClientFactoryOptions) {
   const { vault, routes: { relayRouting, proxyBypass, routedAccountRelayFetch, routedAccountFetch }, runtimeLog } = options
+  // 开机恢复用的候选客户端和正在用的客户端都可能续期。只等已经发出的续期到写盘为止，
+  // 不等后面的个人资料、余额等查询，也不让退出期间的新请求再换掉刚保存的凭据。
+  const refreshing = new Set<Promise<unknown>>()
+  let quitting = false
+  async function runRefresh<T>(refresh: () => Promise<T>): Promise<T> {
+    if (quitting) throw new Error('星芒正在退出，请稍后再试')
+    const pending = refresh()
+    refreshing.add(pending)
+    try { return await pending } finally { refreshing.delete(pending) }
+  }
   // 系统代理活着却不转发时（代理软件换了线路、规则把账号服务挡了），账号请求只会
   // 一直超时。客户端在网络层失败后来问这一句，和登没登录无关；所以兜底必须建在
   // 账号服务之前，开机恢复登录的头一个请求就用得上。
@@ -113,7 +123,7 @@ export function createAccountClientFactory(options: AccountClientFactoryOptions)
       // 它不告诉我们续期前是哪一份，就在这里记着它手上那份：恢复时是交进去的那条记录，之后每换一次
       // （登录、续期）它都先报一次 onSessionChange。
       let held: RealmCredential | null = null
-      const backend = createSub2ApiRelayBackend({ fetchImpl: routedAccountRelayFetch,
+      const backend = createSub2ApiRelayBackend({ fetchImpl: routedAccountRelayFetch, runRefresh,
         onSessionChange: (account) => {
           held = account?.credential ?? null
           onSessionChange(account)
@@ -148,7 +158,7 @@ export function createAccountClientFactory(options: AccountClientFactoryOptions)
         credential: { kind: 'new-api', cookies: persisted.cookies } }) : null
     }
     // 客户端认的一直是默认线路的地址（登录记录、凭据都按它记），这会儿走哪条线路由请求这一层换。
-    client = createNewApiClient({ baseUrl: requireRelaySite(siteId).accountBaseUrl, fetchImpl: routedAccountFetch,
+    client = createNewApiClient({ baseUrl: requireRelaySite(siteId).accountBaseUrl, fetchImpl: routedAccountFetch, runRefresh,
       retryOffProxy: (failure) => recoverAccountRequestOffProxy(siteId, failure),
       // 续期没等到回话、补续，和服务器不认这次登录：反馈报告里看得出客户为什么被退出来。
       log: (level, event, message, detail) => runtimeLog.log(level, 'account', event, message, { siteId, ...detail }),
@@ -163,5 +173,11 @@ export function createAccountClientFactory(options: AccountClientFactoryOptions)
       await client.endPersistedServerSession({ userId: Number(record.userId), cookies: [...record.credential.cookies] })
     } }
   }
-  return createClient
+  return Object.assign(createClient, {
+    async suspendForQuit() {
+      quitting = true
+      await Promise.allSettled(refreshing)
+    },
+    resumeAfterAbortedQuit() { quitting = false },
+  })
 }

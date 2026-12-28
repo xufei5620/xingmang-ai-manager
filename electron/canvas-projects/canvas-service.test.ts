@@ -646,10 +646,14 @@ describe('canvas service: pictures in and out', () => {
     fixture.dialogs.readPicture.mockImplementation(async (filePath) => ({ name: filePath, bytes: filePath === 'b.png' ? await solidPng(6, 4) : Buffer.from('not a picture') }))
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif', 'b.png', 'c.txt'])
     expect(dataOf(await service.importPictures({ source: 'files', multiple: true }))).toMatchObject({
-      assets: [{ title: 'b' }], skipped: 2, skippedReason: '这张图片打不开，请换成 PNG、JPG 或 WebP 再试。',
+      assets: [{ title: 'b' }], skipped: 2, skippedReason: '“a.gif”等 2 张打不开。',
     })
+    fixture.dialogs.pickPictures.mockResolvedValue(['b.png', 'c.txt'])
+    expect(dataOf(await service.importPictures({ source: 'files', multiple: true })).skippedReason).toBe('“c.txt”打不开，请换成 PNG、JPG 或 WebP 再试。')
     fixture.dialogs.pickPictures.mockResolvedValue(['a.gif'])
-    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED' } })
+    const customerMessage = '“a.gif”打不开，请换成 PNG、JPG 或 WebP 再试。'
+    expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'PICTURE_UNSUPPORTED', customerMessage } })
+    expect(await service.importPictureBytes({ name: 'a.gif', bytes: Buffer.from('not a picture') })).toMatchObject({ ok: false, error: { customerMessage } })
   })
 
   it('goes on after a picture that could not be stored and says how many are there', async () => {
@@ -865,6 +869,22 @@ describe('canvas service: account and folder', () => {
     expect(await service.listProjects()).toMatchObject({ ok: false, error: { code: 'FOLDER_NOT_READY', retryable: true } })
     fs.renameSync(moved, fixture.account())
     expect(dataOf(await service.listProjects())).toHaveLength(1)
+  })
+
+  it('says that the folder is being moved instead of calling it unusable, and saves once the move is over', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ name: '海报' }))
+    const transaction = path.join(fixture.userData, 'media-roots', 'v1', 'xm-account', 'user-7', 'transaction.json')
+    fs.writeFileSync(transaction, '{}')
+    const save = () => service.saveProject({ projectId, baseRevision: revision, document: { nodes: [], edges: [] } })
+    expect(await save()).toMatchObject({
+      ok: false, error: { code: 'FOLDER_NOT_READY', retryable: true, customerMessage: '正在更换素材文件夹，请稍等。一直没换好的，请到「设置 › 数据隐私」看一下。' },
+    })
+    fs.unlinkSync(transaction)
+    dataOf(await save())
+    fs.renameSync(fixture.account(), `${fixture.account()}-away`)
+    expect(await save()).toMatchObject({ ok: false, error: { customerMessage: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。' } })
   })
 
   it('leaves no listener behind after it is disposed', async () => {

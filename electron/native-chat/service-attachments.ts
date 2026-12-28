@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { CHAT_ATTACHMENT_LIMITS, prepareChatImage, type ChatImageCodec } from '../ai-chat-attachments'
 import { inspectAiImage } from '../ai-asset-store'
-import { attachmentName, describePickedPicture } from '../picked-file'
+import { attachmentName, describePickedPicture, describeRefusedFiles, namePicture, type RefusedFile } from '../picked-file'
 import type {
   ChatAttachmentCompatibilityWarning, ChatAttachmentLimits, ChatDomainService, ChatMessageAttachmentInput, ChatModelOption,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ResolvedNativeChatAttachment } from './attachments'
-import { checkFields, failure, reject, sameOwner, validId, type ChatScope } from './service-scope'
+import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type ChatScope } from './service-scope'
 
 // The renderer only learns a number, a name and a size. Paths and contents
 // come from the system dialog or the clipboard and stay in this process. They
@@ -93,13 +93,14 @@ function isImage(bytes: Buffer): boolean {
   }
 }
 
-function readImage(bytes: Buffer, codec: ChatImageCodec): ResolvedNativeChatAttachment & { bytes: Buffer } {
+function readImage(bytes: Buffer, codec: ChatImageCodec, name?: string): ResolvedNativeChatAttachment & { bytes: Buffer } {
   try {
     const prepared = prepareChatImage(bytes, codec)
     return { kind: 'image', mimeType: inspectAiImage(prepared).mimeType, bytes: prepared }
   } catch (error) {
     // These are written for the customer and name no path.
-    reject('ATTACHMENT_LIMIT_EXCEEDED', error instanceof Error ? error.message : undefined)
+    const message = error instanceof Error ? error.message : undefined
+    reject('ATTACHMENT_LIMIT_EXCEEDED', message && name ? namePicture(message, name) : message)
   }
 }
 
@@ -134,7 +135,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     }
     const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
     const picture = withoutTrailer(bytes)
-    if (isImage(picture)) return readImage(picture, codec)
+    if (isImage(picture)) return readImage(picture, codec, name)
     if (claimsPicture) reject('UNSUPPORTED', `“${name}”不完整或已损坏，请重新保存或更换图片。`)
     const text = decodeAttachmentText(bytes)
     if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
@@ -170,6 +171,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
         const full = `每条消息最多添加 ${limits.maxCount} 个附件。`
         if (remaining < 1) reject('ATTACHMENT_LIMIT_EXCEEDED', full)
         const added: Held[] = []
+        const refused: (RefusedFile & { readonly picture: boolean })[] = []
         const picture = source === 'paste' ? await host.readClipboardImage() : null
         scope.check(lease)
         if (picture?.length) added.push(hold(lease, '截图', readImage(picture, host.codec)))
@@ -177,14 +179,22 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
           const files = source === 'paste' ? await host.readClipboardFiles() : await host.pickFiles(kinds)
           scope.check(lease)
           if (files.length > remaining) reject('ATTACHMENT_LIMIT_EXCEEDED', full)
-          // All or nothing: one bad file leaves no half-added batch behind.
+          // The good files are added and the bad ones named. Only when none is good does the whole thing fail.
+          let firstFault: ServiceFault | null = null
           for (const filePath of new Set(files)) {
             const name = attachmentName(filePath)
-            const content = await read(filePath, name)
+            try {
+              const content = await read(filePath, name)
+              if (!kinds.some(kind => kind === content.kind)) reject('UNSUPPORTED', `暂不支持添加“${name}”。`)
+              added.push(hold(lease, name, content))
+            } catch (error) {
+              if (!(error instanceof ServiceFault)) throw error
+              firstFault ??= error
+              refused.push({ name, reason: error.detail.customerMessage, picture: pictureExtensions.has(path.extname(filePath).toLowerCase()) })
+            }
             scope.check(lease)
-            if (!kinds.some(kind => kind === content.kind)) reject('UNSUPPORTED', `暂不支持添加“${name}”。`)
-            added.push(hold(lease, name, content))
           }
+          if (firstFault && added.length === 0) throw firstFault
         }
         if (size([...existing, ...added]) > limits.maxTotalBytes) {
           reject('ATTACHMENT_LIMIT_EXCEEDED', `一条消息的附件合计不能超过 ${limits.maxTotalBytes / megabyte} MB。`)
@@ -195,7 +205,8 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
           if (size(held.values()) <= maximumHeld) break
           held.delete(id)
         }
-        return { canceled: added.length === 0, added: added.map(item => item.ref), limits }
+        const skippedReason = describeRefusedFiles(refused, refused.every(file => file.picture) ? '张' : '个文件')
+        return { canceled: added.length === 0, added: added.map(item => item.ref), limits, ...(skippedReason ? { skippedReason } : {}) }
       })
     },
     removeAttachment(input) {

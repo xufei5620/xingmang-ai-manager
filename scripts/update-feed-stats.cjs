@@ -58,6 +58,16 @@ const USAGE_INSTALL_TARGETS = [
   ['cc', 'Claude Code'], ['cx', 'Codex'], ['gk', 'Grok'], ['cdx', 'Codex 桌面端'], ['cd', 'Claude 桌面端'],
   ['wb', 'WorkBuddy'], ['oc', 'OpenCode'], ['nd', 'Node.js'], ['gt', 'Git'], ['py', 'Python'],
 ]
+// 对应 electron/install-failure-codes.ts。旧路径只认识上面的工具，这张表只解可选明细。
+const INSTALL_DETAIL_TOOLS = new Map([...USAGE_INSTALL_TARGETS, ['ds', 'DeepSeek'], ['ag', 'Antigravity'], ['agd', 'Antigravity 桌面端']])
+const INSTALL_STEPS = new Map([
+  ['ck', '检查电脑'], ['dl', '下载'], ['vf', '核对'], ['in', '安装'], ['cf', '配置'], ['op', '打开'],
+])
+const INSTALL_REASONS = new Map([
+  ['net', '连不上下载地址'], ['cut', '下载中断'], ['perm', '没有权限'], ['blk', '被安全软件或系统策略拦截'],
+  ['disk', '磁盘空间不足'], ['hash', '核对未通过'], ['node', '缺少可用的 Node.js'], ['os', '系统版本不支持'],
+  ['time', '超时'], ['busy', '正在安装或文件被占用'], ['unk', '原因不明'],
+])
 const USAGE_UPDATE_STEPS = [['chk', '星芒更新：检查失败'], ['dl', '星芒更新：下载失败'], ['ins', '星芒更新：安装失败']]
 const USAGE_HANGS = [
   ['w', '窗口没响应'], ['s', '整个界面卡住 2 秒以上'], ['ps', '付款页 10 秒以上才打开'], ['pf', '付款页没打开'], ['e', '上次意外退出（闪退）'],
@@ -252,6 +262,7 @@ async function readDatasetLimits(client, zoneTag) {
     withIp: !fields || hasField(fields, 'clientIP'),
     withHour: !fields || hasField(fields, 'datetimeHour'),
     withPath: !fields || hasField(fields, 'clientRequestPath'),
+    withQuery: Boolean(fields && hasField(fields, 'clientRequestQuery')),
     withStatus: !fields || hasField(fields, 'edgeResponseStatus'),
   }
 }
@@ -294,6 +305,7 @@ function buildGroupsQuery(pageSize, dimensions) {
 
 // 状态码 Cloudflare 给的是数字，别的维度都是字符串。
 function validDimension(name, value) {
+  if (name === 'clientRequestQuery' && value == null) return true
   return name === 'edgeResponseStatus' ? Number.isSafeInteger(value) && value >= 100 && value <= 599 : typeof value === 'string'
 }
 
@@ -314,6 +326,7 @@ function parseGroupRows(zone, dimensionNames) {
       userAgent: dimensions.userAgent ?? null,
       clientIP: dimensions.clientIP ?? null,
       path: dimensions.clientRequestPath ?? null,
+      ...(dimensionNames.includes('clientRequestQuery') ? { installDetails: parseInstallDetails(dimensions.clientRequestQuery) } : {}),
       status: dimensions.edgeResponseStatus ?? null,
       time,
     }
@@ -363,12 +376,12 @@ function failedRequestQuery(feed = SITE_FEEDS.xm) {
 }
 
 // 每天打卡只按地址分：内容整个在地址里，一台电脑一天一条，不用 IP 也不用小时。
-function usageQuery(limits) {
+function usageQuery(limits, withDetails = false) {
   if (!limits.withPath) return null
   return {
     label: '每天打卡',
     filter: { clientRequestPath_like: USAGE_PATH_PATTERN },
-    dimensions: ['clientRequestPath'],
+    dimensions: withDetails && limits.withQuery ? ['clientRequestPath', 'clientRequestQuery'] : ['clientRequestPath'],
   }
 }
 
@@ -734,6 +747,25 @@ const USAGE_STEP_CODES = codesOf(USAGE_UPDATE_STEPS)
 const USAGE_HANG_CODES = codesOf(USAGE_HANGS)
 const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
+// Never carry the raw query into the report. Old clients omit it, and a
+// malformed or future extension must not invalidate a valid daily check-in.
+function parseInstallDetails(query) {
+  if (typeof query !== 'string' || query.length > 1500 || !/^\??j=[a-z0-9~_]+$/.test(query)) return []
+  const details = []
+  const seen = new Set()
+  for (const token of query.slice(query.indexOf('=') + 1).split('_')) {
+    const parts = token.split('~')
+    const [tool, step, reason, count] = parts
+    if (parts.length !== 4 || !INSTALL_DETAIL_TOOLS.has(tool) || !INSTALL_STEPS.has(step)
+      || !INSTALL_REASONS.has(reason) || !/^[1-9]\d?$/.test(count)) return []
+    const label = [INSTALL_DETAIL_TOOLS.get(tool), INSTALL_STEPS.get(step), INSTALL_REASONS.get(reason)].join(' · ')
+    if (seen.has(label)) return []
+    seen.add(label)
+    details.push({ label, count: Number(count) })
+  }
+  return details
+}
+
 // 日期按 UTC：客户端按 UTC 分天，Cloudflare 也是。
 function parseUsageDay(value) {
   const match = /^(\d{4})(\d{2})(\d{2})$/.exec(value)
@@ -863,7 +895,7 @@ function summarizeUsage(usagePieces, window) {
       const weight = row.count * row.sampleInterval
       sampleInterval = Math.max(sampleInterval, row.sampleInterval)
       const record = parseUsagePath(row.path)
-      if (record) records.push({ ...record, weight })
+      if (record) records.push({ ...record, weight, ...(row.installDetails?.length ? { installDetails: row.installDetails } : {}) })
       else unrecognized += weight
     }
   }
@@ -1347,6 +1379,11 @@ function renderUsageRates(usage) {
     '- 每种一天最多记 99 次。没发出去的攒着，最多留 7 天，算在发出去的那天。',
   )
   if (machineDays.total < SMALL_SAMPLE) lines.push(`- 这段时间的打卡加起来不到 ${SMALL_SAMPLE} 台·天，只能粗看。`)
+  const breakdown = records.flatMap((record) => (record.installDetails ?? []).map(({ label, count }) => ({ label, weight: count * record.weight })))
+  if (breakdown.length) {
+    const shares = shareList(weightsBy(breakdown, (item) => item.label), sumWeights(breakdown), 10)
+    lines.push('', '### 安装失败明细', '', '只统计带有步骤和原因编号的失败，按占比列出前十项。', '', shares)
+  }
   return lines
 }
 
@@ -1649,7 +1686,16 @@ async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl
     : null
   if (feed && feed.site !== 'xm') return renderReport(aggregateStats(pieces, limits.withIp), window, limits, days, downloads, undefined, null, feed)
   const usageSpec = usageQuery(limits)
-  const usagePieces = usageSpec ? await queryWindow(client, zoneTag, limits, window, usageSpec) : null
+  let usagePieces = null
+  // 只在日报这一段要明细。字段表和实际权限不一致时，整段回到原来的查询，不把两次结果相加。
+  if (usageSpec && limits.withQuery) {
+    try {
+      usagePieces = await queryWindow(client, zoneTag, limits, window, usageQuery(limits, true))
+    } catch (error) {
+      if (!(error instanceof StatsError)) throw error
+    }
+  }
+  if (usageSpec && !usagePieces) usagePieces = await queryWindow(client, zoneTag, limits, window, usageSpec)
   const usage = usagePieces ? summarizeUsage(usagePieces, window) : null
   const stats = aggregateStats(pieces, limits.withIp)
   let counts = null
@@ -1710,6 +1756,7 @@ module.exports = {
   parseDays,
   networkOf,
   parseInstallerPath,
+  parseInstallDetails,
   parseUsagePath,
   planCountWindow,
   planWindow,

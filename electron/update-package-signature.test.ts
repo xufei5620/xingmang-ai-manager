@@ -128,16 +128,23 @@ describe('update package signature', () => {
     expect(verifyUpdateEntrySignature('0.2.11', signed(privateKey), 'xm', ['garbage', rsaPublic])).toMatchObject({ ok: false, code: 'UPDATE_SIGNATURE_UNCONFIGURED' })
   })
 
-  it('is required on Windows and Linux and left to Squirrel.Mac on macOS', () => {
+  it('requires the site signature even on the natively signed Mac channel', () => {
+    expect(shouldVerifyUpdateSignature('darwin')).toBe(true)
+    expect(shouldVerifyUpdateSignature('darwin', false)).toBe(true)
+    expect(shouldVerifyUpdateSignature('darwin', true)).toBe(true)
+  })
+
+  it('keeps the unsigned-channel requirement on Windows and Linux', () => {
     expect(shouldVerifyUpdateSignature('win32')).toBe(true)
     // Linux 的 deb 交给系统安装程序以 root 装，dpkg 自己不验签：只剩这道。
     expect(shouldVerifyUpdateSignature('linux')).toBe(true)
-    expect(shouldVerifyUpdateSignature('darwin')).toBe(false)
+    expect(shouldVerifyUpdateSignature('win32', false)).toBe(false)
+    expect(shouldVerifyUpdateSignature('linux', false)).toBe(false)
   })
 
-  it('is wired into the unsigned update channel through that one rule, for this package\'s own site', () => {
+  it('uses the platform and channel rule for this package\'s own site', () => {
     const main = readMainWiringSource()
-    expect(main).toContain('...(unsignedChannel && shouldVerifyUpdateSignature(process.platform)\n'
+    expect(main).toContain('...(shouldVerifyUpdateSignature(process.platform, unsignedChannel)\n'
       + '        ? { verifyPackageSignature: (version: string, entry: Readonly<Record<string, unknown>>) => verifyUpdateEntrySignature(version, entry, packageSite) }\n'
       + '        : {}),')
     expect(main.match(/verifyPackageSignature:/g)).toHaveLength(1)

@@ -25,8 +25,8 @@ const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMA
 // （主进程据此把登录框默认的账号来源、没登录时的客服、下载页换成历史站的，见 electron/package-site.ts）。
 const packageSite = resolvePackageSite(process.env)
 // 这一包默认进经典界面还是 1.0 新界面（M1-26a 第 2 条，scripts/package-ui-utils.cjs）：
-// 不设 XINGMANG_UI 时打出来的包与合并前一模一样；只有设成 '1.0' 才写 xingmangUi 并带上 dist-panels/。
-const packageUi = resolvePackageUi(process.env)
+// 不设 XINGMANG_UI 时看版本号，1.0 起是新界面；新界面的包才写 xingmangUi 并带上 dist-panels/。
+const packageUi = resolvePackageUi(process.env, packageVersion)
 
 function resolveUpdateUrl() {
   return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })

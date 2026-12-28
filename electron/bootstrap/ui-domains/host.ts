@@ -13,6 +13,7 @@ import type {
   UiDomainEnvironment,
   UiDomainFactories,
   UiDomainHostParts,
+  UiDomainQuit,
   UiDomainRuntime,
 } from './types'
 
@@ -47,7 +48,7 @@ export interface UiDomainsHost {
   onResumed(): void
   onRendererReleased(): void
   activeWork(): readonly UiDomainActiveWork[]
-  prepareToQuit(): Promise<void>
+  prepareToQuit(quit?: UiDomainQuit): Promise<void>
   /**
    * 准备退出以后又没退成。每个领域等自己停完、账号换完、对话也放开了才接着干活，
    * 这中间又准备退出、真的关了，就不作数。
@@ -221,8 +222,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     }
   }
 
-  async function stopForQuit(runtime: AnyRuntime, id: string): Promise<void> {
-    const stopping = (async () => { await runtime.prepareToQuit?.() })()
+  async function stopForQuit(runtime: AnyRuntime, id: string, quit?: UiDomainQuit): Promise<void> {
+    const stopping = (async () => { await runtime.prepareToQuit?.(quit) })()
     quitStops.set(id, Promise.allSettled([quitStops.get(id), stopping]))
     await stopping
   }
@@ -308,11 +309,11 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       })
       return work
     },
-    async prepareToQuit() {
+    async prepareToQuit(quit) {
       if (disposed) return
       quitting = true
       quitAttempt += 1
-      await settleAll('prepare-to-quit', QUIT_TIMEOUT_MS, stopForQuit)
+      await settleAll('prepare-to-quit', QUIT_TIMEOUT_MS, (runtime, id) => stopForQuit(runtime, id, quit))
     },
     resumeAfterAbortedQuit(whenChatReleased) {
       if (disposed || !quitting) return
