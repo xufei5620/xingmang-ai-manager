@@ -62,6 +62,7 @@ export interface TeamworkTask {
   artifact?: TeamworkArtifact
   /** 做完时说的一句。 */
   resultSummary?: string
+  executionNotice?: string
   /** 客户中途补充的要求。 */
   customerNote?: string
   reviews: ReadonlyArray<TeamworkReview>

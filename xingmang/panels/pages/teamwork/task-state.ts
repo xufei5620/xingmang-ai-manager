@@ -27,13 +27,18 @@ export function groupByStage(tasks: ReadonlyArray<TeamworkTask>): ReadonlyArray<
   return [...stages].sort(([first], [second]) => first - second).map(([, stage]) => stage)
 }
 
+export function hasPassedReview(task: TeamworkTask): boolean {
+  return !task.executionNotice && task.reviews.at(-1)?.verdict === 'passed'
+}
+
 export function describeTask(task: TeamworkTask, stages: ReadonlyArray<ReadonlyArray<TeamworkTask>>, reviewEnabled: boolean): TaskPresentation {
   const current = task.steps.findIndex(({ status }) => status === 'running')
   const progress = current < 0 || task.steps.length === 0 ? undefined : (current + .5) / task.steps.length
   if (task.status === 'running') return { tone: 'running', label: task.steps[current]?.title ?? '进行中', progress }
   if (task.status === 'checking') return { tone: 'running', label: '检查中' }
   if (task.status === 'reworking') return { tone: 'reworking', label: '已退回，修改中', progress }
-  if (task.status === 'completed') return { tone: 'done', label: reviewEnabled ? '检查通过' : '已完成' }
+  if (task.status === 'completed' && task.executionNotice) return { tone: 'attention', label: '有操作未获同意' }
+  if (task.status === 'completed') return { tone: 'done', label: reviewEnabled && hasPassedReview(task) ? '检查通过' : '已完成' }
   if (task.status === 'interrupted') return { tone: 'error', label: '连接中断' }
   if (task.status === 'stopped') return { tone: 'stopped', label: '已停止' }
   if (task.status === 'skipped') return { tone: 'waiting', label: '已跳过' }

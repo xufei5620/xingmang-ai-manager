@@ -78,6 +78,16 @@ export default function register({ check, open }) {
     assert.ok(menu.x + menu.width <= trigger.x + trigger.width + 1)
   })
 
+  check('a result without a picture offers the folder inside the result tab', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openTeamwork('多AI分工21_照片整理完成')
+    const result = page.locator('.teamwork-panel-body.result')
+    await result.getByText('请在文件夹中打开', { exact: true }).waitFor()
+    await result.getByRole('button', { name: '打开文件夹' }).click()
+    // 画面夹具的打开回调只发提示，不在测试机上打开系统文件夹。
+    await page.getByText('这一步还没做', { exact: true }).waitFor()
+  })
+
   check('undo asks which files, counts them, and can be brought back', async (page) => {
     await openTeamwork('多AI分工11_完成')
     await page.getByRole('button', { name: '撤销本次修改' }).click()

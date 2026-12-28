@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { net, shell } from 'electron'
+import { createPagePictureMaker, type PagePictureMaker } from '../../group-chat/page-picture'
 import { buildTeamworkMessages, unwrapMessages } from '../../message-center/source-messages'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
@@ -13,6 +14,7 @@ const pruneIntervalMs = 24 * 60 * 60 * 1000
 interface TeamworkParts {
   readonly teamwork: TeamworkService
   readonly rollback: TaskRollbackService
+  readonly pictures: PagePictureMaker
 }
 
 // 分工和撤销是两个领域，用的是同一份记录：谁先建，另一个就接着用。
@@ -47,11 +49,14 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
       stop: (reviewId) => teamwork.reviewRunner.stop(reviewId),
     },
   })
+  const pictures = createPagePictureMaker()
   const teamwork: TeamworkService = createTeamworkService({
     rootDirectory: path.join(environment.userDataDirectory, 'teamwork'),
     getLease,
     agents: createHostedAgents({ chats, isOnline: () => net.isOnline(), getLease, platform: environment.platform }),
     recorder: rollback.recorder,
+    readChanges: rollback.domain.getTaskSnapshot,
+    drawResult: pictures.draw,
     async resolveProject(folderId) {
       const lease = getLease()
       const found = lease ? await chats.inspectFolder({ lease, folderId }) : null
@@ -60,7 +65,7 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
     showInFolder: createShowInFolder(environment),
     onError: (event, error) => environment.runtimeLog.exception('main', `teamwork.${event}`, error),
   })
-  return { teamwork, rollback }
+  return { teamwork, rollback, pictures }
 }
 
 function partsOf(environment: UiDomainEnvironment): TeamworkParts | null {
@@ -89,7 +94,10 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
     prepareToQuit: () => teamwork.suspend(),
     quitAborted: () => teamwork.resume(),
-    dispose: () => { void teamwork.dispose() },
+    dispose: () => {
+      parts.pictures.dispose()
+      void teamwork.dispose()
+    },
   }
 }
 

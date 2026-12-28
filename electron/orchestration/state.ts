@@ -60,6 +60,8 @@ export interface StoredTask {
   noteWaiting: boolean
   /** 主进程自己看到它改过的，不靠 AI 说。 */
   changed: string[]
+  /** 从本次要求开始计，继续、退回和检查沿用。changed 是整组历史，不能拿来回答这次改了什么。 */
+  execution?: { changed: string[]; denied: string[]; uncertain: boolean }
   lastText: string
   contextOmitted: boolean
   unchecked: boolean
