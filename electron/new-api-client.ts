@@ -1882,9 +1882,10 @@ export interface StripeTopupCandidate extends NewApiTopupOrder {
   userId: number | null
 }
 
-/** 最近一页订单。条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
+/** 最近一页订单。不是要的那一页、条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
 export function parseRecentTopups(payload: unknown): StripeTopupCandidate[] | null {
   if (!isRecord(payload) || !Array.isArray(payload.items)) return null
+  if (finiteNumberFromWire(payload.page) !== 1 || finiteNumberFromWire(payload.page_size) !== recentTopupsPageSize) return null
   const total = finiteNumberFromWire(payload.total)
   if (total === null || payload.items.length !== Math.min(total, recentTopupsPageSize)) return null
   const orders: StripeTopupCandidate[] = []
@@ -1908,16 +1909,21 @@ export function findNewStripeTopup(
   after: readonly StripeTopupCandidate[],
   expected: { userId: number; amount: number; url: string },
 ): string | null {
+  // 两次里编号和单号的对应关系变了，就说不准哪些是旧单。
+  const tradeNos = new Map(before.map(({ id, tradeNo }) => [id, tradeNo]))
+  const ids = new Map(before.map(({ id, tradeNo }) => [tradeNo, id]))
+  if (after.some(({ id, tradeNo }) => (tradeNos.get(id) ?? tradeNo) !== tradeNo || (ids.get(tradeNo) ?? id) !== id)) return null
   const latestId = Math.max(0, ...before.map(({ id }) => id))
-  const added = after.filter((order) => order.id > latestId
-    && (order.paymentProvider === 'stripe' || order.paymentMethod === 'stripe'))
+  const newer = after.filter((order) => order.id > latestId)
+  // 分不清渠道的那一行可能正是自己这笔，不能当别的渠道跳过去。
+  if (newer.some((order) => !order.paymentProvider && !order.paymentMethod)) return null
+  const added = newer.filter((order) => order.paymentProvider === 'stripe' || order.paymentMethod === 'stripe')
   if (added.length !== 1) return null
   const [order] = added
   if (order.paymentProvider !== 'stripe' || order.paymentMethod !== 'stripe') return null
   if (order.userId !== expected.userId || order.amount !== expected.amount || order.status !== 'pending') return null
-  // 查单用的搜索词最多 128 字，更长的单号打开了付款页也查不到结果。
-  if (order.tradeNo.length > 128 || before.some(({ tradeNo }) => tradeNo === order.tradeNo)) return null
-  if (order.tradeNo.startsWith('ref_')) return order.tradeNo
+  // 单号不完整，打开了付款页也查不到结果。ref_ 后面是 SHA-1，40 位十六进制。
+  if (/^ref_[0-9a-f]{40}$/u.test(order.tradeNo)) return order.tradeNo
   const session = /\/(cs_[A-Za-z0-9_]+)$/u.exec(new URL(expected.url).pathname)?.[1]
   if (!session) return null
   const derived = `stripe_${createHash('sha256').update(session).digest('hex').slice(0, 32)}`

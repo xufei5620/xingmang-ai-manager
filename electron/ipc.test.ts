@@ -8,7 +8,7 @@ import { mergeAppSettings, type AppSettings, type AppSettingsUpdate } from './ap
 import type { NativeConfigSaveResult } from './config-files'
 import type { ConnectionCheckResult } from './connection-check'
 import type { DiagnosticFixKind } from './diagnostic-fixes'
-import { NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
+import { createNewApiClient, NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import { ipcInvokeChannels, type AccountKeysPage } from './ipc-contract'
 import { ipcChannelPolicies } from './ipc-channel-policy'
@@ -10753,6 +10753,36 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       })).rejects.toThrow('请先到「我的订单」核对这笔充值')
       expect(paymentWindow.openUrl).not.toHaveBeenCalled()
       expect(paymentWindow.open).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['opens the order it can name', {}, {}, true],
+      ['stops at a new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another page', {}, { page: 2 }, false],
+      ['stops when a record changed its number', { id: 7 }, {}, false],
+    ])('runs a Stripe top-up through the real client and %s', async (_name, rowChange, pageChange, opens) => {
+      const row = (id: number) => ({
+        id, user_id: 42, amount: 10, money: 10, trade_no: `ref_${String(id).padStart(40, '0')}`, payment_method: 'stripe',
+        payment_provider: 'stripe', create_time: 1_700_000_000, complete_time: 0, status: 'pending',
+      })
+      const reply = (data: unknown) => new Response(JSON.stringify({ success: true, message: 'success', data }), {
+        headers: { 'content-type': 'application/json' },
+      })
+      const orders = (items: unknown[], change: object = {}) => reply({ page: 1, page_size: 100, total: items.length, items, ...change })
+      const answers = [
+        reply({ access_token: 'token', access_expires_at: '2099-01-01T00:00:00.000Z', user: { id: 42, username: 'tester', group: 'default', role: 1 } }),
+        orders([row(7)]), reply({ pay_link: 'https://checkout.stripe.com/c/pay/cs_test_1' }),
+        orders([{ ...row(8), ...rowChange }, ...('id' in rowChange ? [] : [row(7)])], pageChange),
+      ]
+      const client = createNewApiClient({ baseUrl: 'https://account.example.test', fetchImpl: async () => answers.shift()! })
+      await client.login({ username: 'tester', password: 'correct horse battery staple' })
+      const accountService = { ...accountServiceStub(), createTopupPayment: client.createTopupPayment }
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      const paying = electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), { amount: 10, paymentMethod: 'stripe' })
+      if (opens) await expect(paying).resolves.toMatchObject({ opened: true, tradeNo: row(8).trade_no })
+      else await expect(paying).rejects.toThrow('请先到「我的订单」核对这笔充值')
+      expect(answers).toEqual([])
+      expect(paymentWindow.openUrl).toHaveBeenCalledTimes(opens ? 1 : 0)
     })
 
     it.each([

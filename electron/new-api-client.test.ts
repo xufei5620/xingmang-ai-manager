@@ -2187,12 +2187,13 @@ describe('billing and subscription requests', () => {
   describe('Stripe top-ups', () => {
     const session = 'cs_test_a1B2'
     const derived = 'stripe_9cd6193cc517aef39d060e74b2b34b88'
+    const refNo = (id: number) => `ref_${String(id).padStart(40, '0')}`
     const wireOrder = (id: number, over: Record<string, unknown> = {}) => ({
-      id, user_id: 42, amount: 20, money: 20, trade_no: `ref_${id}`, payment_method: 'stripe', payment_provider: 'stripe',
+      id, user_id: 42, amount: 20, money: 20, trade_no: refNo(id), payment_method: 'stripe', payment_provider: 'stripe',
       create_time: 1_700_000_000, complete_time: 0, status: 'pending', ...over,
     })
-    const ordersPage = (items: unknown[], total: unknown = items.length) => jsonResponse({
-      success: true, message: '', data: { page: 1, page_size: 100, total, items },
+    const ordersPage = (items: unknown[], total: unknown = items.length, page: Record<string, unknown> = {}) => jsonResponse({
+      success: true, message: '', data: { page: 1, page_size: 100, total, items, ...page },
     })
     const linkResponse = () => jsonResponse({
       message: 'success', data: { pay_link: `https://checkout.stripe.com/c/pay/${session}#fid` },
@@ -2215,7 +2216,7 @@ describe('billing and subscription requests', () => {
         .mockResolvedValueOnce(ordersPage([wireOrder(9), wireOrder(8, { payment_method: 'alipay', payment_provider: 'epay' }), wireOrder(7)]))
       const beforeOrder = vi.fn()
       expect(await client.createTopupPayment(input, beforeOrder)).toMatchObject({
-        kind: 'url', url: `https://checkout.stripe.com/c/pay/${session}#fid`, tradeNo: 'ref_9',
+        kind: 'url', url: `https://checkout.stripe.com/c/pay/${session}#fid`, tradeNo: refNo(9),
       })
       expect(beforeOrder).toHaveBeenCalledTimes(1)
       expect(fetchImpl.mock.calls.map(([url]) => String(url).slice(testBaseUrl.length))).toEqual([
@@ -2232,7 +2233,7 @@ describe('billing and subscription requests', () => {
     it('compares only the newest page when the account has more orders', async () => {
       const older = Array.from({ length: 100 }, (_, index) => wireOrder(200 - index, { status: 'success' }))
       const { result } = await pay(ordersPage(older, 150), ordersPage([wireOrder(201), ...older.slice(0, 99)], 151))
-      expect(result.tradeNo).toBe('ref_201')
+      expect(result.tradeNo).toBe(refNo(201))
     })
 
     it.each([
@@ -2240,7 +2241,9 @@ describe('billing and subscription requests', () => {
       ['are missing rows', () => ordersPage([], 1)],
       ['have no total', () => ordersPage([wireOrder(7)], null)],
       ['contain a broken row', () => ordersPage([wireOrder(7, { trade_no: '' })])],
-      ['repeat a number', () => ordersPage([wireOrder(8, { trade_no: 'ref_7' }), wireOrder(7)])],
+      ['are another page', () => ordersPage([wireOrder(7)], 1, { page: 2 })],
+      ['are cut to another page size', () => ordersPage([wireOrder(7)], 1, { page_size: 10 })],
+      ['repeat a number', () => ordersPage([wireOrder(8, { trade_no: refNo(7) }), wireOrder(7)])],
     ])('never orders through any channel when the existing orders %s', async (_name, before) => {
       const fetchImpl = vi.fn<NewApiFetch>()
       const client = await authenticatedClient(fetchImpl)
@@ -2269,8 +2272,14 @@ describe('billing and subscription requests', () => {
       ['an order of someone else', () => ordersPage([wireOrder(8, { user_id: 42 + 1 }), wireOrder(7)])],
       ['an order without an owner', () => ordersPage([wireOrder(8, { user_id: undefined }), wireOrder(7)])],
       ['an order that is already paid', () => ordersPage([wireOrder(8, { status: 'success' }), wireOrder(7)])],
-      ['a number seen before', () => ordersPage([wireOrder(8, { trade_no: 'ref_7' })])],
+      ['a number seen before', () => ordersPage([wireOrder(8, { trade_no: refNo(7) })])],
+      ['an old order under a new record', () => ordersPage([wireOrder(9), wireOrder(8, { trade_no: refNo(7) })])],
+      ['an old record under a new number', () => ordersPage([wireOrder(9), wireOrder(7, { trade_no: refNo(8) })])],
+      ['a new row that names no channel', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: '' }), wireOrder(7)])],
+      ['another page', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page: 2 })],
+      ['another page size', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page_size: 10 })],
       ['a number too long to look up', () => ordersPage([wireOrder(8, { trade_no: `ref_${'8'.repeat(125)}` }), wireOrder(7)])],
+      ['a number that is cut short', () => ordersPage([wireOrder(8, { trade_no: refNo(8).slice(0, -1) }), wireOrder(7)])],
       ['an unknown kind of number', () => ordersPage([wireOrder(8, { trade_no: 'USR8' }), wireOrder(7)])],
       ['a failed read', () => failureResponse('busy', 500)],
     ])('does not guess the order when it finds %s', async (_name, after) => {
