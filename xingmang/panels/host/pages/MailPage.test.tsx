@@ -215,6 +215,7 @@ describe('mail controller', () => {
     const cases = [['INVALID_INPUT', { field: 'address' }], ['CREDENTIAL_REJECTED', { field: 'credential' }], ['MAILBOX_UNREACHABLE', {}], ['MAILBOX_ALREADY_CONNECTED', {}], ['RUN_IN_PROGRESS', {}]] as const
     for (const [code, field] of cases) {
       const fixture = createFixture({ connectMailbox: async () => fail(code, '连不上') })
+      await fixture.settle()
       expect(await fixture.controller.actions.connect(input), code).toEqual({ error: '连不上', ...field })
     }
   })
@@ -237,8 +238,14 @@ describe('mail controller', () => {
     finish(fail('CREDENTIAL_REJECTED', '授权码不正确'))
     await connecting
     expect(reopened.controller.getSnapshot().connecting).toBeNull()
-    expect(reopened.toasts).toEqual([{ text: '授权码不正确' }])
+    expect(reopened.controller.getSnapshot().connectionFailure).toBe('授权码不正确')
+    expect(other.controller.getSnapshot().connectionFailure).toBeNull()
+    expect(reopened.toasts).toEqual([])
     expect(other.toasts).toEqual([])
+    const retry = reopened.controller.actions.connect(input)
+    expect(reopened.controller.getSnapshot()).toMatchObject({ connecting: 'gmail', connectionFailure: null })
+    await retry
+    expect(reopened.controller.getSnapshot().connectionFailure).toBeNull()
   })
 
   it('ignores an older empty read when the first connection succeeds during a session renewal', async () => {
@@ -261,6 +268,20 @@ describe('mail controller', () => {
     expect(current.inputsOf('acceptAndStart')).toEqual([])
   })
 
+  it('keeps a reopened page locked if the reply and both reads are lost during renewal', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const input = { providerId: 'gmail', address: 'lin@gmail.com', credential: 'abcdefghijklmnop' } as const
+    const previous = createFixture({ connectMailbox: async () => { throw new Error('lost') } }, empty)
+    await previous.settle()
+    const connecting = previous.controller.actions.connect(input)
+    previous.stop()
+    const reopened = createFixture({ getState: async () => { throw new Error('lost') } }, empty, previous.memory)
+    await connecting
+    expect(reopened.controller.getSnapshot()).toMatchObject({ state: null, connecting: null })
+    expect((await reopened.controller.actions.connect(input)).error).toContain('重新读取')
+    expect(reopened.inputsOf('connectMailbox')).toEqual([])
+  })
+
   it('keeps the form locked through the recheck and offers a read, not another connection, if it fails', async () => {
     const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
     let finishRead: (reply: unknown) => void = () => undefined
@@ -280,6 +301,34 @@ describe('mail controller', () => {
     await fixture.settle()
     expect(fixture.controller.getSnapshot().state?.mailboxes).toEqual(mailState.mailboxes)
     expect(fixture.inputsOf('connectMailbox')).toHaveLength(1)
+  })
+
+  it('blocks another connection until a failed recheck confirms that the mailbox is still missing', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const getState = vi.fn<Handler>().mockResolvedValueOnce(ok(empty))
+      .mockRejectedValueOnce(new Error('lost')).mockResolvedValueOnce(fail('SERVER_ERROR', '未能读取'))
+      .mockResolvedValue(ok(empty))
+    const connectMailbox = vi.fn<Handler>().mockRejectedValueOnce(new Error('lost')).mockResolvedValue(fail('MAILBOX_UNREACHABLE', '连不上'))
+    const fixture = createFixture({ getState, connectMailbox }, empty)
+    const { controller } = fixture
+    await fixture.settle()
+    const first = controller.actions.connect({ providerId: 'gmail', address: 'lin@gmail.com', credential: 'abcdefghijklmnop' })
+    const next = { providerId: 'qq', address: '12345@qq.com', credential: 'ponmlkjihgfedcba' } as const
+    controller.show({ screen: 'setup', step: 'credential', providerId: next.providerId, from: 'setup' })
+    await first
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(controller.getSnapshot()).toMatchObject({ state: null, stateFailure: expect.stringContaining('未能读取') })
+      expect(controller.getSnapshot().unconfirmedSetup).toBe(empty)
+      expect((await controller.actions.connect(next)).error).toContain('重新读取')
+      controller.reloadState()
+      expect((await controller.actions.connect(next)).error).toContain('重新读取')
+      await fixture.settle()
+    }
+    expect(controller.getSnapshot()).toMatchObject({ state: empty, stateFailure: null, unconfirmedSetup: null, view: { providerId: 'qq' } })
+    expect(connectMailbox).toHaveBeenCalledTimes(1)
+    expect(await controller.actions.connect(next)).toEqual({ error: '连不上' })
+    expect(connectMailbox).toHaveBeenCalledTimes(2)
+    expect(fixture.inputsOf('acceptAndStart')).toEqual([])
   })
 
   it('rechecks an uncertain first connection without retrying or starting a report', async () => {

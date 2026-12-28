@@ -24,6 +24,9 @@ export interface MailPageMemory {
 export interface MailSnapshot {
   readonly state: MailAppState | null
   readonly stateFailure: string | null
+  /** 只让当前页保住原表单。未核实连接结果前，不能拿这份旧状态发起操作。 */
+  readonly unconfirmedSetup: MailAppState | null
+  readonly connectionFailure: string | null
   readonly connecting: MailProviderId | null
   readonly view: MailView
   readonly report: MailReport | null
@@ -89,6 +92,8 @@ export function createMailController(options: MailControllerOptions): MailContro
   let readingState: symbol | undefined
   let state: MailAppState | null = null
   let stateFailure: string | null = null
+  let unconfirmedSetup: MailAppState | null = null
+  let connectionFailure: string | null = null
   let reportFailure: { readonly id: string; readonly message: string } | null = null
   let bodyFailure: { readonly id: string; readonly message: string } | null = null
   /** 改设置一个接一个存，每次都带上刚存好的版本号。 */
@@ -109,7 +114,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     const reportId = shownReportId()
     const mailId = shownMailId()
     return {
-      state, stateFailure, view: memory.view, connecting: memory.connecting,
+      state, stateFailure, unconfirmedSetup, connectionFailure, view: memory.view, connecting: memory.connecting,
       report: reportId === null ? null : reports.get(reportId) ?? null,
       reportFailure: reportFailure?.id === reportId ? reportFailure?.message ?? null : null,
       body: mailId === null ? null : bodies.get(mailId) ?? null,
@@ -163,6 +168,8 @@ export function createMailController(options: MailControllerOptions): MailContro
     readingState = undefined
     state = next
     stateFailure = null
+    unconfirmedSetup = null
+    if (next.mailboxes.length) connectionFailure = null
     const listed = new Set(next.reports.map(({ reportId }) => reportId))
     for (const reportId of reports.keys()) if (!listed.has(reportId)) reports.delete(reportId)
     const { view } = memory
@@ -203,7 +210,10 @@ export function createMailController(options: MailControllerOptions): MailContro
     if (result.ok) takeState(result.data)
     else {
       // 连接可能已经成功。没读到新状态时只让客户重新读取，不让旧表单再连一次。
-      if (afterConnection && !state?.mailboxes.length) state = null
+      if (afterConnection && !state?.mailboxes.length) {
+        unconfirmedSetup = state
+        state = null
+      }
       stateFailure = result.error.customerMessage
       publish()
     }
@@ -212,8 +222,9 @@ export function createMailController(options: MailControllerOptions): MailContro
   const connectionPage = {
     recheck: () => readState(true),
     finish(failure?: string) {
+      // 旧表单的结果只在本页说明，不能排进全局提示队列，在下一次连接后才冒出来。
+      connectionFailure = state?.mailboxes.length || unconfirmedSetup ? null : failure ?? null
       publish()
-      if (failure && !state?.mailboxes.length) notify({ text: failure })
     },
   }
 
@@ -300,11 +311,18 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   const actions: MailActions = {
+    clearConnectionFailure() {
+      if (connectionFailure === null) return
+      connectionFailure = null
+      publish()
+    },
     async connect(input) {
       if (memory.connecting) return { error: '正在连接，请稍候' }
-      const first = state?.enabled === false && state.mailboxes.length === 0
+      if (!state) return { error: '请先重新读取邮箱状态' }
+      const first = !state.enabled && state.mailboxes.length === 0
       const form = memory.view
       if (first) {
+        connectionFailure = null
         memory.connecting = input.providerId
         publish()
       }

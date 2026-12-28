@@ -43,7 +43,9 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
     return () => { window.clearInterval(timer) }
   }, [])
 
-  const { state, stateFailure, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  const { state: confirmed, stateFailure, unconfirmedSetup, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  // 只有还在填的这一页需要保留。换人或离页照常卸载，两格内容始终只在表单自己手里。
+  const state = confirmed ?? (signedIn && view.screen === 'setup' && view.step === 'credential' ? unconfirmedSetup : null)
   if (!state) {
     // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
     if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>
@@ -52,7 +54,10 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
   }
   return (
     <MailApp
-      data={{ state, ...shown, now, disclosure: describeDisclosure }}
+      data={{
+        state, ...shown, now, disclosure: describeDisclosure,
+        connectionCheck: confirmed ? undefined : { failure: stateFailure, reload: controller.reloadState },
+      }}
       view={view}
       actions={controller.actions}
       replyWork={memory.replyWork}

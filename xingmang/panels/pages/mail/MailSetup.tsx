@@ -145,6 +145,8 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     if (pending.current === 'connecting') return
     pending.current = null
     setCredential(next)
+    setProblems(({ address: addressProblem }) => addressProblem === undefined ? {} : { address: addressProblem })
+    setFailure(undefined)
   }
 
   function finishAddress() {
@@ -164,7 +166,9 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   async function connect(event: FormEvent) {
     event.preventDefault()
     // 在地址框按回车也能提交，不一定先失焦。
-    if (pending.current === 'connecting' || data.connecting || !finishAddress()) return
+    if (pending.current === 'connecting' || data.connecting) return
+    if (data.connectionFailure) actions.clearConnectionFailure?.()
+    if (!finishAddress()) return
     // 左侧那四家只在第一次设置时有，见 MailColumn。从设置里添加的，返回后能选的是还没连上的那几家。
     const { enabled, mailboxes } = data.state
     const canGoBack = view.from === 'settings' && mailboxId === undefined && !mailboxes.some((mailbox) => mailbox.providerId === findMailOwner(address))
@@ -206,9 +210,14 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
     // 没读到也把光标放进去，客户按一下快捷键就能粘。
     input.focus()
     if (!text) return
-    setCredential(text.trim().slice(0, 64))
-    setProblems(({ address: addressProblem }) => addressProblem === undefined ? {} : { address: addressProblem })
-    setFailure(undefined)
+    changeCredential(text.trim().slice(0, 64))
+  }
+
+  // 只替换显示内容，确认未连上时恢复原来的两格，不把授权码放到跨页记忆里。
+  if (data.connectionCheck) {
+    const { failure, reload } = data.connectionCheck
+    return failure === null ? <div className="mail-empty" role="status"><p>正在读取</p></div>
+      : <div className="mail-empty" role="alert"><p>{failure}</p><Button onClick={reload}>重新读取</Button></div>
   }
 
   return (
@@ -340,8 +349,9 @@ export function MailSetup(props: MailSetupProps) {
   return (
     <ScrollArea>
       <div className="mail-setup">
-        <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
-        <Steps current={view.step} />
+        <div className="mail-setup-back">{canGoBack && !data.connectionCheck && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
+        {!data.connectionCheck && <Steps current={view.step} />}
+        {data.connectionFailure && <p className="mail-connect-error" role="status">上次连接未成功。{data.connectionFailure}</p>}
         {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} connecting={data.connecting} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
         {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
