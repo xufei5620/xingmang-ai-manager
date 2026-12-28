@@ -116,6 +116,8 @@ export interface InstallAntigravityCliOptions extends AntigravityNewInstallCheck
   fetchImpl?: typeof fetch
   signal?: AbortSignal
   onProgress?(progress: AntigravityCliDownloadProgress): void
+  /** 私有暂存文件已复核，即将原子替换。此后不再接受客户取消。 */
+  onInstallStarting?(): void
   /** 有这一项才先试存储桶；没走通时把原因交给它（只进运行日志，不上屏）。 */
   bucket?: { onFallback?(reason: string): void }
   /** 只包谷歌那一路（加速线路）。 */
@@ -420,6 +422,9 @@ async function placeVerifiedExecutable(
     }
     assertPlainSingleLinkFile(pending, 'Antigravity 命令行的暂存文件')
     if (await hashFile(pending, 'sha256') !== staged.sha256Hex) throw new Error(changedMessage)
+    options.signal?.throwIfAborted()
+    options.onInstallStarting?.()
+    options.signal?.throwIfAborted()
     try {
       await renameWithTransientRetry(pending, target.executablePath, assertDestinationReplaceable)
     } catch (error) {
