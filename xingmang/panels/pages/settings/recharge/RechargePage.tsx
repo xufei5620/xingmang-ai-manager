@@ -124,6 +124,7 @@ export function RechargePage(props: RechargePageProps) {
                     : <button type="button" className="other" disabled={paying} onClick={() => props.onChoose('custom')}>自定义金额</button>}
                 </div>
                 <MethodPicker options={methods} value={method?.id ?? null} disabled={paying} onChange={props.onSelectMethod} />
+                {method?.pricedOnPage && <p className="recharge-method-note">金额在付款页显示，确认后才扣款</p>}
               </div>
               <PayPanel
                 title="当前余额"

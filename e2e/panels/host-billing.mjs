@@ -401,9 +401,11 @@ export default function register({ check, open, visit }) {
     await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods, discounts: { 60: 0.8 } } })
     await option(page, '$60').click()
     await tier(page, '立即支付 ¥54').waitFor()
-    await settings(page).getByRole('radio', { name: '国际支付' }).or(tier(page, '国际支付')).first().click()
+    assert.equal(await settings(page).getByText('金额在付款页显示').count(), 0)
+    await settings(page).getByRole('radio', { name: '国际支付' }).click()
     const panel = settings(page).locator('.purchase-pay')
     await panel.getByText('以付款页为准').first().waitFor()
+    await settings(page).getByText('金额在付款页显示，确认后才扣款').waitFor()
     assert.doesNotMatch(await settings(page).locator('.recharge-amounts').innerText(), /¥|到账|送/)
     assert.doesNotMatch(await panel.innerText(), /¥|赠送/)
     const quoted = (await called(page, 'quote')).length

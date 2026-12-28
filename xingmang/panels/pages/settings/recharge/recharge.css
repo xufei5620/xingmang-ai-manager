@@ -42,3 +42,4 @@
 .redeem-done > b { font-size: 18px; margin-top: 12px; }
 .redeem-done > p { margin-bottom: 18px; max-width: 380px; line-height: 1.65; color: var(--ink-2); }
 .redeem-done > div { display: flex; align-items: center; gap: 8px; }
+.recharge-method-note { margin: 10px 0 0; font-size: 14px; line-height: 20px; color: var(--ink-2); }
