@@ -86,10 +86,10 @@ const installChannels: Readonly<Record<string, UsageInstallTarget>> = {
 }
 const cliTargets: ReadonlySet<string> = new Set(['claude', 'codex', 'grok'])
 /**
- * 只有这两条通道的第一个参数（装哪个工具的代号）会交到这里来，别的通道一个参数都不给（ipc.ts）：
+ * 只有下列安装通道的第一个参数（装哪个工具的代号）会交到这里来，别的通道一个参数都不给（ipc.ts）：
  * 登录、密钥、飞书凭据这些入参从构造上就碰不到统计。
  */
-export const usageArgumentChannels: ReadonlySet<string> = new Set(['cli:install', 'external-clients:install'])
+export const usageArgumentChannels: ReadonlySet<string> = new Set(['cli:install', 'external-clients:install', 'antigravity:install'])
 const externalTargets: ReadonlySet<string> = new Set(['claudeDesktop', 'workbuddy', 'opencode'])
 const paymentChannels: ReadonlySet<string> = new Set(['account:create-topup-payment', 'account:create-subscription-payment'])
 
@@ -598,7 +598,7 @@ export function createInstallFailureObserver(observe?: (operation: UsageOperatio
 
 export type UsageOperation = InstallEvent | {
   channel: string
-  /** 只有 usageArgumentChannels 那两条有，且只有第一个参数；其余通道都是空的。 */
+  /** 只有 usageArgumentChannels 中的通道传第一个参数，其余通道都是空的。 */
   args: readonly unknown[]
   durationMs: number
   failed: boolean
@@ -610,6 +610,10 @@ function installTarget(channel: string, args: readonly unknown[]): UsageInstallT
   const tool = args[0]
   if (channel === 'cli:install' && typeof tool === 'string' && cliTargets.has(tool)) return tool as UsageInstallTarget
   if (channel === 'external-clients:install' && typeof tool === 'string' && externalTargets.has(tool)) return tool as UsageInstallTarget
+  if (channel === 'antigravity:install') {
+    if (tool === 'cli') return 'antigravity'
+    if (tool === 'desktop') return 'antigravityDesktop'
+  }
   return null
 }
 

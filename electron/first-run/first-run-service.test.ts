@@ -386,6 +386,35 @@ describe('first run journey', () => {
     expect(world.attempts).toEqual([])
   })
 
+  it('keeps the last step of a background install without changing the selected tool', async () => {
+    const onInstallFailure = vi.fn()
+    const { world, service, state } = createWorld({ onInstallFailure })
+    await state()
+    const [first] = world.installs
+    await service.retryDefaultToolInstall({ providerId: 'codex' })
+    await settle()
+    first.progress({ phase: 'installing-tool', step: 'download' })
+    const error = new Error('read ECONNRESET')
+    first.done.reject(error)
+    await settle()
+    expect(onInstallFailure.mock.calls).toEqual([['dsh', error, 'download']])
+    expect((await state()).installState).toMatchObject({ providerId: 'codex', phase: 'checking' })
+  })
+
+  it.each(['queued', 'signed-out'] as const)('ignores a late background install error after it was stopped or the account changed (%s)', async (reason) => {
+    const onInstallFailure = vi.fn()
+    const { world, service, state, switchAccount } = createWorld({ onInstallFailure })
+    await state()
+    const [first] = world.installs
+    if (reason === 'queued') first.progress({ phase: 'queued', step: 'runtime' })
+    await service.retryDefaultToolInstall({ providerId: 'codex' })
+    if (reason === 'signed-out') await switchAccount(null, true)
+    else expect(first.signal.aborted).toBe(true)
+    first.done.reject(new Error('read ECONNRESET'))
+    await settle()
+    expect(onInstallFailure).not.toHaveBeenCalled()
+  })
+
   it('checks the billing source again when the customer sends once more', async () => {
     const { world, host, service, state, enqueue, finishInstall } = createWorld()
     world.balance = 0

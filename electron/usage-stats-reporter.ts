@@ -79,6 +79,7 @@ async function deliverOnce(
   pathName: string,
   options: UsageStatsReporterOptions,
   primary: boolean,
+  consent: AbortSignal,
 ): Promise<boolean> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? defaultTimeoutMs)
@@ -91,7 +92,7 @@ async function deliverOnce(
       // (I3); this request has no business carrying it anywhere.
       credentials: 'omit',
       cache: 'no-store',
-      signal: controller.signal,
+      signal: AbortSignal.any([controller.signal, consent]),
     })
     if (redirectStatuses.has(response.status)) return false
     if (response.url && !sameOrigin(response.url, origin)) return false
@@ -111,14 +112,16 @@ function sameOrigin(url: string, origin: string): boolean {
   }
 }
 
-async function deliver(pathName: string, options: UsageStatsReporterOptions): Promise<boolean> {
+async function deliver(pathName: string, options: UsageStatsReporterOptions, consent: AbortSignal): Promise<boolean> {
   for (const [index, origin] of usageStatsOrigins.entries()) {
+    if (consent.aborted || !options.isEnabled()) return false
     try {
-      if (await deliverOnce(origin, pathName, options, index === 0)) return true
+      if (await deliverOnce(origin, pathName, options, index === 0, consent)) return true
       // A response that does not count (a redirect, or the forward's 5xx) is
       // not a reason to send the same day's record a second way.
       return false
     } catch (error) {
+      if (consent.aborted) return false
       options.onSendFailure?.(error)
     }
   }
@@ -129,6 +132,9 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   if (!path.isAbsolute(options.filePath)) throw new Error('匿名使用统计记录必须使用绝对路径。')
   const now = options.now ?? (() => new Date())
   let cached: UsageStatsState | null = null
+  // Re-enabling never authorizes an earlier snapshot or lets a late response
+  // subtract counters collected under the new preference.
+  let consent = new AbortController()
   // 关掉开关后本机那份删过一次就不再删：每次定时检查都去删一个不存在的文件没有意义。
   let discarded = false
   let queue: Promise<unknown> = Promise.resolve()
@@ -163,19 +169,25 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
 
   // 客户关掉开关：攒着的计数和本机那份一起丢掉，不留到下次打开。
   function discard(): Promise<void> {
-    if (discarded) return Promise.resolve()
+    const previous = consent
+    consent = new AbortController()
+    previous.abort()
     return serial(async () => {
+      // 排在先前的写入之后判断。删除没成功时，下次仍要试。
+      if (discarded) return
       cached = emptyUsageStatsState()
-      discarded = true
       await removeSafeDataFile(options.filePath, storeLabel)
+      discarded = true
     }).catch((error: unknown) => { options.onLocalFailure?.(error) })
   }
 
   function record(event: UsageStatsEvent): void {
     if (stopped || !options.isEnabled()) return
+    const { signal } = consent
     void serial(async () => {
       const at = now().getTime()
       const state = withoutExpiredCounters(await load(), at)
+      if (signal.aborted) return
       await persist({ ...state, counters: addUsageEvent(state.counters, event), countersSince: state.countersSince ?? at })
     }).catch((error: unknown) => { options.onLocalFailure?.(error) })
   }
@@ -185,32 +197,35 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       await discard()
       return 'disabled'
     }
+    const { signal } = consent
     const day = usageStatsDay(now())
     const prepared = await serial(async () => {
       const state = withoutExpiredCounters(await load(), now().getTime())
-      if (state.lastSentDay === day) return null
+      if (signal.aborted || state.lastSentDay === day) return null
       const attempts = state.attemptDay === day ? state.attempts : 0
       if (attempts >= usageMaxAttemptsPerDay) return null
       // 先记下「今天又试了一次」再发：发到一半退出，下次打开也不会多试。
       await persist({ ...state, attemptDay: day, attempts: attempts + 1 })
       return state.counters
     })
+    if (signal.aborted) return 'disabled'
     if (!prepared) return 'skipped'
     const pathName = buildUsageStatsPath(day, await options.collect(), prepared)
     if (!pathName) return 'skipped'
-    // 收集现状要一会儿：这期间客户可能刚把开关关掉。
+    const delivered = await deliver(pathName, options, signal)
+    if (signal.aborted) return 'disabled'
     if (!options.isEnabled()) {
       await discard()
       return 'disabled'
     }
-    if (!await deliver(pathName, options)) return 'failed'
-    await serial(async () => {
-      if (!options.isEnabled()) return
+    if (!delivered) return 'failed'
+    return serial(async () => {
+      if (signal.aborted || !options.isEnabled()) return 'disabled'
       const state = await load()
       const counters = subtractUsageCounters(state.counters, prepared)
       await persist({ ...state, lastSentDay: day, counters, countersSince: Object.keys(counters).length ? state.countersSince : null })
+      return 'sent'
     })
-    return 'sent'
   }
 
   function schedule(delayMs: number): void {
@@ -234,6 +249,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     start() {
       if (running || stopped) return
       running = true
+      if (!options.isEnabled()) void discard()
       schedule(options.initialDelayMs ?? defaultInitialDelayMs)
     },
     stop() {

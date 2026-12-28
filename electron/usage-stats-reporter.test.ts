@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usageEventForOperation, usageMaxAttemptsPerDay, type UsageStatsSnapshot } from './usage-stats'
 import { createMainStallMonitor, createUsageStatsReporter, type UsageStatsReporterOptions } from './usage-stats-reporter'
@@ -240,6 +241,136 @@ describe('usage stats reporter', () => {
     })
     await expect(reporter.runOnce()).resolves.toBe('disabled')
     expect(fetch.calls).toHaveLength(0)
+  })
+
+  it('does not try the fallback when reporting is disabled during the primary request', async () => {
+    let enabled = true
+    const fetch = fakeFetch(() => {
+      enabled = false
+      return new TypeError('offline')
+    })
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled })
+    const result = await reporter.runOnce()
+    expect(fetch.calls).toHaveLength(1)
+    expect(result).toBe('disabled')
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it.each(['failure', 'success'])('ignores a late %s after reporting is turned off and back on', async (outcome) => {
+    let enabled = true
+    const onSendFailure = vi.fn()
+    const fetch = fakeFetch((_url, calls) => {
+      if (calls === 1) {
+        enabled = false
+        void reporter.discard()
+        enabled = true
+        reporter.record({ kind: 'hang', hang: 'stall' })
+        if (outcome === 'failure') return new TypeError('offline')
+      }
+      return new Response('', { status: 404 })
+    })
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled, onSendFailure })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    const result = await reporter.runOnce()
+    await reporter.idle()
+    expect(fetch.calls).toHaveLength(1)
+    expect(fetch.calls[0].init.signal?.aborted).toBe(true)
+    expect(result).toBe('disabled')
+    expect(onSendFailure).not.toHaveBeenCalled()
+    expect(readState(filePath)).toMatchObject({ lastSentDay: null, counters: { 'h~s': 1 } })
+    await expect(reporter.runOnce()).resolves.toBe('sent')
+    expect(pathOf(fetch.calls[1])).toContain('/h-s~1')
+  })
+
+  it('drops the old snapshot even if the switch is already back on when it arrives', async () => {
+    const fetch = fakeFetch()
+    let enabled = true
+    const { reporter, filePath } = reporterWith({
+      fetchImpl: fetch.fetchImpl,
+      isEnabled: () => enabled,
+      collect: async () => {
+        enabled = false
+        await reporter.discard()
+        enabled = true
+        return snapshot()
+      },
+    })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    const result = await reporter.runOnce()
+    expect(fetch.calls).toHaveLength(0)
+    expect(result).toBe('disabled')
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it('clears a queued record when reporting is enabled and immediately disabled again', async () => {
+    let enabled = false
+    const { reporter, filePath } = reporterWith({ fetchImpl: fakeFetch().fetchImpl, isEnabled: () => enabled })
+    await reporter.discard()
+    enabled = true
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    enabled = false
+    await reporter.discard()
+    await reporter.idle()
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it('keeps only records since the last opt-out across arbitrary switch changes', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { maxLength: 12 }), async (settings) => {
+      let enabled = false
+      let expected = 0
+      const { reporter, filePath } = reporterWith({ fetchImpl: fakeFetch().fetchImpl, isEnabled: () => enabled })
+      await reporter.discard()
+      for (const setting of settings) {
+        enabled = setting
+        if (!enabled) void reporter.discard()
+        reporter.record({ kind: 'hang', hang: 'stall' })
+        expected = enabled ? expected + 1 : 0
+      }
+      await reporter.idle()
+      if (expected) expect(readState(filePath).counters).toEqual({ 'h~s': expected })
+      else expect(fs.existsSync(filePath)).toBe(false)
+    }), { numRuns: 20 })
+  })
+
+  it('retries a failed deletion on the next disabled check', async () => {
+    let enabled = true
+    const onLocalFailure = vi.fn()
+    const { reporter, filePath } = reporterWith({ fetchImpl: fakeFetch().fetchImpl, isEnabled: () => enabled, onLocalFailure })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await reporter.idle()
+    enabled = false
+    const locked = new Error('busy')
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(locked)
+    try {
+      await reporter.discard()
+      expect(onLocalFailure).toHaveBeenCalledWith(locked)
+      expect(fs.existsSync(filePath)).toBe(true)
+      await expect(reporter.runOnce()).resolves.toBe('disabled')
+      expect(fs.existsSync(filePath)).toBe(false)
+    } finally {
+      remove.mockRestore()
+    }
+  })
+
+  it('cleans up a file left on disk at disabled startup before reporting can be re-enabled', async () => {
+    const fetch = fakeFetch()
+    const previous = reporterWith({ fetchImpl: fetch.fetchImpl })
+    previous.reporter.record({ kind: 'hang', hang: 'stall' })
+    await previous.reporter.idle()
+    previous.reporter.stop()
+    expect(fs.existsSync(previous.filePath)).toBe(true)
+    let enabled = false
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled })
+    reporter.start()
+    try {
+      enabled = true
+      await reporter.idle()
+      expect(fs.existsSync(filePath)).toBe(false)
+      await expect(reporter.runOnce()).resolves.toBe('sent')
+      expect(pathOf(fetch.calls[0])).toContain('/h-0')
+    } finally {
+      reporter.stop()
+    }
   })
 
   it('records nothing once stopped for quitting', async () => {
