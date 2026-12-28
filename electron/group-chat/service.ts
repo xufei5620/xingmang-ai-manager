@@ -5,6 +5,7 @@ import { readBoundedFile } from '../bounded-file'
 import { readDiskSpace } from '../disk-space'
 import type { ChatMessageAttachmentInput, UiDomainError } from '../native-chat/types'
 import { removeTree } from '../remove-tree'
+import { createWebFileResolver } from '../work-package'
 import {
   applyAdoption,
   DamagedJournalError,
@@ -1700,7 +1701,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       page,
       device,
       signal,
-      hasFile: (name) => files.has(name),
+      resolveFile: createWebFileResolver(files),
       async readFile(name) {
         const file = files.get(name)
         if (!file) throw new GroupChatError('VERSION_NOT_FOUND')

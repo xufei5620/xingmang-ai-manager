@@ -24,8 +24,9 @@ export interface PagePictureRequest {
   /** 打开哪一页，写在这一版里的相对位置。 */
   readonly page: string
   readonly device: PageDevice
+  /** 按这一版的清单找回原名，找不到或无法确定时返回 null。 */
+  resolveFile(relativePath: string): string | null
   /** 只会用清单里有的名字来问。读不出来就抛错，网页那边当成没有这个文件。 */
-  hasFile(relativePath: string): boolean
   readFile(relativePath: string): Promise<Buffer>
   readonly signal?: AbortSignal
 }
@@ -65,7 +66,7 @@ const contentSecurityPolicy = [
 ].join('; ')
 
 /** 网页要的地址对应这一版里的哪个文件。不是这一版里的返回 null。 */
-export function resolvePageFile(address: string, hasFile: (relativePath: string) => boolean): string | null {
+export function resolvePageFile(address: string, resolveFile: PagePictureRequest['resolveFile']): string | null {
   let relativePath: string
   try {
     const parsed = new URL(address)
@@ -75,7 +76,15 @@ export function resolvePageFile(address: string, hasFile: (relativePath: string)
     return null
   }
   const candidates = relativePath === '' || relativePath.endsWith('/') ? [`${relativePath}index.html`, `${relativePath}index.htm`] : [relativePath]
-  return candidates.find((candidate) => isSafeRelativePath(candidate) && hasFile(candidate)) ?? null
+  // 原本能精确找到 index.htm 时，不让大小写不同的 Index.HTML 抢在前面。
+  let fallback: string | null = null
+  for (const candidate of candidates) {
+    if (!isSafeRelativePath(candidate)) continue
+    const found = resolveFile(candidate)
+    if (found === candidate) return found
+    if (isSafeRelativePath(found)) fallback ??= found
+  }
+  return fallback
 }
 
 /** 除了这一版自己的文件，只许网页自己带的数据。 */
@@ -116,7 +125,7 @@ function isolatePage(target: Session, request: PagePictureRequest): void {
     // 后台脚本能自己拼网页出来，不给它拿到脚本。
     if (incoming.headers.has('service-worker')) return respond(404, null)
     if (incoming.method !== 'GET' && incoming.method !== 'HEAD') return respond(405, null)
-    const relativePath = resolvePageFile(incoming.url, request.hasFile)
+    const relativePath = resolvePageFile(incoming.url, request.resolveFile)
     const bytes = relativePath === null ? null : await request.readFile(relativePath).catch(() => null)
     if (relativePath === null || bytes === null) return respond(404, null)
     return respond(200, bytes, describePageFile(relativePath))

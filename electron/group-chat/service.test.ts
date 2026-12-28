@@ -4,9 +4,12 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
+import { resolvePageFile } from './page-picture'
 import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
 import type { StoredGroup } from './store'
 import type { GroupChatLease, GroupChatResult, GroupChatView } from './types'
+
+vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
 
 let root: string
 let port: FakeGroupChatPort
@@ -1180,7 +1183,7 @@ describe('page pictures', () => {
   it('hands over only the files of that version and draws each picture once', async () => {
     const draw = vi.fn<GroupChatServiceOptions['pictures']['draw']>(async (request) => {
       expect(request.page).toBe('index.html')
-      expect(['index.html', 'old.css', '../group.json', 'extra.js'].map(request.hasFile)).toEqual([true, true, false, false])
+      expect(['index.html', 'old.css', '../group.json', 'extra.js'].map(request.resolveFile)).toEqual(['index.html', 'old.css', null, null])
       expect(String(await request.readFile('index.html'))).toBe('<p>hi')
       expect(String(await request.readFile('old.css'))).toBe('body{}')
       await expect(request.readFile('../group.json')).rejects.toThrow()
@@ -1192,6 +1195,19 @@ describe('page pictures', () => {
     expect(second).toEqual(first)
     expect(draw).toHaveBeenCalledTimes(1)
     expect((await service.getPagePicture({ ...input, device: 'tv' })).ok).toBe(false)
+  })
+
+  it('resolves mixed-case references to the actual names in the base and version before reading', async () => {
+    const loaded: Array<[string | null, string | null]> = []
+    const input = await drawing({ 'index.html': '<img src="img/logo.png">', 'Img/Logo.PNG': 'logo' }, async (request) => {
+      for (const path of ['img/logo.png', 'OLD.CSS', 'other/logo.png']) {
+        const name = resolvePageFile(`https://version.invalid/${path}`, request.resolveFile)
+        loaded.push([name, name === null ? null : String(await request.readFile(name))])
+      }
+      return { bytes: Buffer.from('ok'), mimeType: 'image/webp', width: 1120, height: 800 }
+    })
+    data(await service.getPagePicture(input))
+    expect(loaded).toEqual([['Img/Logo.PNG', 'logo'], ['old.css', 'body{}'], [null, null]])
   })
 
   it('has no picture for results that are not a page, and tries again after a failure', async () => {
