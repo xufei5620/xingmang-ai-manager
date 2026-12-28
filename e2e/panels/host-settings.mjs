@@ -20,6 +20,15 @@ function installFakeBridge() {
   ]
   /** `setup.held` 里写的那个调用先不回话，等用例说放行。 */
   let release = () => undefined
+  // 只快进这一页的读取期限。等重试成功后再放行旧请求，确认它不能盖掉新的内容。
+  if (setup.stalledRead) {
+    const schedule = window.setTimeout.bind(window)
+    window.setTimeout = (callback, ms, ...args) => schedule(callback, ms === 15_000 ? 100 : ms, ...args)
+  }
+  const read = (name, result) => {
+    if (setup.stalledRead !== name) return result
+    return new Promise((resolve) => { release = () => resolve(fail('UNAVAILABLE', '旧的读取失败')) })
+  }
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
     if (setup.held === name) await new Promise((resolve) => { release = resolve })
@@ -65,7 +74,7 @@ function installFakeBridge() {
   window.xingmangUi = {
     account: {
       getSession: async () => ok(session()),
-      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
+      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : read('profile', ok(profile())),
       getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
       clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
@@ -175,7 +184,7 @@ function installFakeBridge() {
           subscribe: listen('closeWindow'),
         },
         settings: {
-          getSettings: async () => ok(snapshot),
+          getSettings: async () => read('settings', ok(snapshot)),
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
             if (setup.saveFails) return fail('SAVE_FAILED', '设置未能保存，请稍后重试。')
@@ -213,7 +222,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
+  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.stalledRead = undefined; setup.profileFails = false; setup.licensesFail = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -253,6 +262,23 @@ export default function register({ check, open, visit }) {
     await page.getByText('昵称已修改').waitFor()
     assert.deepEqual(await called(page, 'rename'), [[{ displayName: '新名字' }]])
   })
+
+  for (const stalledRead of ['profile', 'settings']) {
+    check(`a stalled ${stalledRead} read can be retried without a late failure taking over`, async (page) => {
+      await openSettings(page, { stalledRead }, stalledRead === 'profile' ? undefined : '通用设置')
+      await settings(page).getByRole('alert').filter({ hasText: '读取超时' }).waitFor()
+      await page.evaluate(() => window.fakeHost.reconnect())
+      await settings(page).getByRole('button', { name: '重试' }).click()
+      const ready = settings(page).getByText(stalledRead === 'profile' ? 'demo@example.com' : '关闭窗口时').first()
+      await ready.waitFor()
+      await page.evaluate(() => {
+        window.fakeHost.release()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await ready.isVisible(), true)
+      assert.equal(await settings(page).getByText('旧的读取失败').count(), 0)
+    })
+  }
 
   check('a profile that could not be read can be read again', async (page) => {
     await openSettings(page, { profileFails: true })

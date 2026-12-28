@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiSettings, UiSettingsSnapshot, UiUpdateSettingsInput } from '../../../../core/settings-contract'
+import { readResult } from '../../../pages/shared/read-result'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApis } from '../../bridge'
 import { settle, type Loaded } from '../use-loaded'
@@ -40,7 +41,7 @@ export function useSettings(service: UiDomainApis['settings'] | null, showToast:
       updated = true
       setStored({ status: 'ready', value: snapshot })
     })
-    void settle<UiSettingsSnapshot, string>(() => service.getSettings()).then((result) => {
+    void readResult<UiSettingsSnapshot>(() => service.getSettings()).then((result) => {
       if (mine !== generation.current || updated) return
       setStored(result.ok ? { status: 'ready', value: result.data } : { status: 'failed', message: result.error.customerMessage })
     })
@@ -62,7 +63,7 @@ export function useSettings(service: UiDomainApis['settings'] | null, showToast:
     setPending((current) => [...current, { id, input }])
     void settle<UiSettingsSnapshot, string>(() => service.updateSettings(input)).then(async (result) => {
       // 有一项没存成时，别的几项可能已经存下了，重新读一遍才知道现在是什么样。
-      const fresh: UiResult<UiSettingsSnapshot, string> = result.ok ? result : await settle<UiSettingsSnapshot, string>(() => service.getSettings())
+      const fresh: UiResult<UiSettingsSnapshot, string> = result.ok ? result : await readResult<UiSettingsSnapshot>(() => service.getSettings())
       setPending((current) => current.filter((entry) => entry.id !== id))
       if (mine !== generation.current) return
       if (fresh.ok) setStored({ status: 'ready', value: fresh.data })

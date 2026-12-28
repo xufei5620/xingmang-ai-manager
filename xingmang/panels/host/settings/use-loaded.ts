@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiActionHint, UiResult } from '../../../core/index'
+import { readResult } from '../../pages/shared/read-result'
 import { useLatestRequest } from '../latest-request'
 
 export type Loaded<T> =
@@ -34,7 +35,7 @@ export function useLoaded<T, TCode extends string>(
     const current = latest.begin()
     reconnect.current = retryOnReconnect && !afterReconnect ? 'reading' : 'idle'
     if (!quiet) setData({ status: 'loading' })
-    void settle(load).then((result) => {
+    void readResult(load).then((result) => {
       if (!current()) return
       const networkFailure = retryOnReconnect && !result.ok && result.error.code === 'NETWORK_ERROR' && result.error.retryable
       // 联网通知可能比上一次的失败先到。等结果确定再补读，避免两个请求并发。
