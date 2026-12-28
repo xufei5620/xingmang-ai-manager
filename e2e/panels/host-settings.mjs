@@ -137,7 +137,7 @@ function installFakeBridge() {
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
           openLogs: record('openLogs', async () => ok({ opened: true })),
-          readLicenses: record('readLicenses', async () => setup.licensesFail ? fail('UNAVAILABLE', '许可清单读取失败') : ok({ text: `开头\n${'='.repeat(80)}\nreact 19.2.8\nLicense: MIT\n\nCopyright (c) Meta Platforms` })),
+          readLicenses: record('readLicenses', async () => ok({ text: '许可清单' })),
           subscribe: listen('deviceData'),
         },
         access: {
@@ -213,7 +213,7 @@ function installFakeBridge() {
       }),
     },
   }
-  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false; setup.licensesFail = false } }
+  window.fakeHost = { release: () => release(), capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -817,16 +817,18 @@ export default function register({ check, open, visit }) {
     await toast.waitFor()
   })
 
-  check('the licences that came with the app are read when asked for, and can be read again', async (page) => {
-    await openSettings(page, { licensesFail: true }, '数据隐私')
+  check('privacy settings and search omit the bundled licenses even when the host can read them', async (page) => {
+    await openSettings(page, {}, '数据隐私')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: '查看运行日志' }).waitFor()
+    assert.equal(await panel.getByText('开源许可').count(), 0)
+    assert.equal(await panel.getByRole('button', { name: '查看开源许可' }).count(), 0)
+    const search = panel.getByPlaceholder('搜索设置')
+    await search.fill('开源许可')
+    await panel.getByText('没有相关设置').waitFor()
+    await search.fill('日志')
+    await panel.getByRole('button', { name: '数据隐私', exact: true }).waitFor()
     assert.equal((await called(page, 'readLicenses')).length, 0)
-    await settings(page).getByRole('button', { name: '查看开源许可' }).click()
-    const dialog = page.getByRole('dialog', { name: '开源许可' })
-    await dialog.getByText('许可清单读取失败').waitFor()
-    await page.evaluate(() => window.fakeHost.reconnect())
-    await dialog.getByRole('button', { name: '重试' }).click()
-    await dialog.getByRole('button', { name: /react 19\.2\.8/ }).click()
-    await dialog.getByText('Meta Platforms').waitFor()
   })
 
   check('backups that cannot be read are not called missing', async (page) => {

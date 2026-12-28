@@ -32,7 +32,7 @@ function measure() {
 
 const overlays = [
   ['首页4_账号菜单', '.xm-popover'], ['首页5_消息', '.xm-popover'], ['菜单_模型', '.xm-popover'], ['账号5_切换账号', '.xm-popover'],
-  ['提示条', '.xm-toast'], ['首页3_公告', '.xm-announcement'], ['设置_外观设置', '.xm-settings'], ['设置_数据隐私_开源许可', '.settings-license'],
+  ['提示条', '.xm-toast'], ['首页3_公告', '.xm-announcement'], ['设置_外观设置', '.xm-settings'], ['设置_数据隐私_用户协议', '.login-legal-dialog'],
   ['状况4_登录过期', '.xm-dialog'], ['灵感广场_详情', '.xm-dialog'], ['返回8_付款中关闭', '.xm-toast'],
 ]
 
