@@ -539,6 +539,8 @@ describe('ui-services bootstrap host', () => {
       chat.saveDraft({ owner: { siteId: 'xm', userId: 1 }, conversationId: null, text: '字' }),
       chat.listConversations(),
       chat.listProjects(),
+      chat.getConversationStatus(),
+      chat.markConversationRead({ conversationId: 'c1', answeredAt: null }),
       chat.getConversation({ conversationId: 'c1' }),
       chat.createConversation({ providerId: 'claude', billingSourceKind: 'xingmang-account' }),
       chat.updateConversationOptions({ conversationId: 'c1' }),
@@ -579,6 +581,28 @@ describe('ui-services bootstrap host', () => {
     expect(harness.relaunchApp).toHaveBeenCalledOnce()
 
     harness.host.dispose()
+  })
+
+  it('reports full screen independently of maximization and removes both listeners when detached', async () => {
+    const harness = createHostHarness(await makeTempUserDataDir(), '1.0', true)
+    let fullScreen = false
+    const win = Object.assign(harness.win, { isFullScreen: () => fullScreen })
+    harness.host.attachWindow(win as unknown as UiWindowTarget)
+    const events: UiWindowEvent[] = []
+    const service = harness.host.windowService!
+    service.subscribe(event => events.push(event))
+    fullScreen = true
+    win.emit('enter-full-screen')
+    expect(await service.getState()).toMatchObject({ data: { fullScreen: true, maximized: false } })
+    fullScreen = false
+    win.emit('leave-full-screen')
+    expect(events).toMatchObject([
+      { type: 'state-changed', state: { fullScreen: true } },
+      { type: 'state-changed', state: { fullScreen: false } },
+    ])
+    harness.host.dispose()
+    expect(win.listenerCount('enter-full-screen')).toBe(0)
+    expect(win.listenerCount('leave-full-screen')).toBe(0)
   })
 
   it('forwards all 9 billing lifecycle hooks, manages windowService, and disposes cleanly in 1.0 mode', async () => {
@@ -967,6 +991,7 @@ describe('quitting for an update that is called off', () => {
     const calls: string[] = []
     let environment!: UiDomainEnvironment
     let listProjects!: ChatBridgeService['listProjects']
+    let status!: ChatBridgeService['getConversationStatus']
     const who = (): string => String(environment.captureAccount()?.lease.userId ?? '没有人')
     const createDomains: typeof createUiDomainsHost = (given) => createUiDomainsHost({
       ...given,
@@ -997,6 +1022,7 @@ describe('quitting for an update that is called off', () => {
       createDomains,
       registerBridge(options) {
         listProjects = options.chat.listProjects
+        status = options.chat.getConversationStatus
         return () => {}
       },
       domains: { runtimeLog, readAccountLease: () => person, accountSessionReady: new Promise<void>(() => undefined) } as unknown as NonNullable<UiServicesHostOptions['domains']>,
@@ -1016,7 +1042,7 @@ describe('quitting for an update that is called off', () => {
       },
     })
     return {
-      host, calls, runtimeLog, listProjects,
+      host, calls, runtimeLog, listProjects, status,
       back: () => calls.filter((call) => call.startsWith('领域接着干活')),
       settle: () => new Promise((resolve) => { setTimeout(resolve, 20) }),
       slowChat() { holdChat = true },
@@ -1031,6 +1057,23 @@ describe('quitting for an update that is called off', () => {
       },
     }
   }
+
+  it('invalidates status queries before chat has stopped, including a switch back to the same login', async () => {
+    const app = await openApp()
+    try {
+      const pending = app.status()
+      app.beginSwitch()
+      expect(await app.status()).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+      app.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 1 })
+      expect(await pending).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(await app.status()).toMatchObject({ ok: true, data: { items: [] } })
+      app.beginSwitch()
+      app.finishSwitch(null)
+      expect(await app.status()).toMatchObject({ error: { code: 'UNAUTHENTICATED' } })
+    } finally {
+      app.host.dispose()
+    }
+  })
 
   it('invalidates sidebar reads immediately on switch, even before chat has stopped', async () => {
     const app = await openApp()

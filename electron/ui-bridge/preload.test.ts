@@ -115,6 +115,22 @@ describe('1.0 UI bridge sandbox preload', () => {
     ])
   })
 
+  it('forwards optional status filters and the exact answer seen by the reader', async () => {
+    const { api, invoke } = loadPreloadInSandbox()
+    const filters = { providerId: 'claude', query: ' 100%_ ' }
+    const read = { conversationId: 'conv-1', answeredAt: '2026-12-28T10:11:12.345Z' }
+    await api.chat.getConversationStatus()
+    await api.chat.getConversationStatus(filters)
+    await api.chat.markConversationRead(read)
+    await api.chat.markConversationRead({ conversationId: 'conv-2', answeredAt: null })
+    expect(invoke.mock.calls).toEqual([
+      ['xingmang-ui:chat.getConversationStatus'],
+      ['xingmang-ui:chat.getConversationStatus', filters],
+      ['xingmang-ui:chat.markConversationRead', read],
+      ['xingmang-ui:chat.markConversationRead', { conversationId: 'conv-2', answeredAt: null }],
+    ])
+  })
+
   it('forwards invoke calls cleanly without appending empty undefined arguments', async () => {
     const { api, invoke } = loadPreloadInSandbox()
     await api.window.getState()
