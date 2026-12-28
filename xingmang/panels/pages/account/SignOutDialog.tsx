@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import type { PendingSupportDraft } from '../../../core/close-window-contract'
+import { describeSupportLoss } from './SupportDraftWarning'
 import { FailureLine } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useSettingsAction, type SettingsActionResult } from '../settings/use-settings-action'
@@ -12,14 +14,16 @@ interface SignOutDialogProps {
   runningTaskCount: number
   /** 还没存上的画布，退出就没了。 */
   unsavedBoardCount?: number
+  supportDraft?: PendingSupportDraft
   onSignOut(): Promise<SettingsActionResult>
   onClose(): void
 }
 
-export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardCount = 0, onSignOut, onClose }: SignOutDialogProps) {
+export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardCount = 0, supportDraft, onSignOut, onClose }: SignOutDialogProps) {
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
   const lost = [
+    ...(supportDraft ? [describeSupportLoss(supportDraft, '退出登录')] : []),
     ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
     ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。`] : []),
   ]

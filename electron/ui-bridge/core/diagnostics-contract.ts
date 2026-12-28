@@ -1,8 +1,8 @@
 // 不要改这里。这一份抄自 xingmang/core/diagnostics-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
 import type { UiResult, UiUnsubscribe } from './common'
 
-// 帮助、检测修复、运行日志、联系客服共用的接口。都是这台电脑自己的事，没登录也能用。
-// 给界面的每一段文字，主进程都已经去掉密钥、个人目录和本机用户名。
+// 帮助、检测修复、运行日志、联系客服共用的接口。只有本机草稿要登录。
+// 诊断和日志由主进程去掉密钥、个人目录和本机用户名。草稿是当前客户自己写的原文。
 
 export type DiagnosticsCheckRun =
   /** 打开软件以后还没检测过。 */
@@ -86,6 +86,8 @@ export interface DiagnosticsSupportInfo {
   /** 复制的时候交回来：复制出去的就是界面上预览过的那一份。 */
   readonly reportId: string
   readonly report: string
+  /** 重新登录后主进程可能已清掉原图。这里只告诉界面是否还在。 */
+  readonly screenshotAvailable?: boolean
 }
 
 export interface DiagnosticsSupportContact {
@@ -101,6 +103,13 @@ export interface DiagnosticsScreenshot {
 }
 
 export type DiagnosticsSupportTopic = 'problem' | 'billing' | 'suggestion'
+
+/** 不存截图和报告。空文字表示清掉原来的存档。 */
+export interface DiagnosticsSupportDraft {
+  readonly topic: DiagnosticsSupportTopic
+  readonly text: string
+  readonly includeReport: boolean
+}
 
 export interface DiagnosticsCopySupportInput {
   readonly topic: DiagnosticsSupportTopic
@@ -146,9 +155,11 @@ export interface DiagnosticsDomainService {
   revealExport(input: { readonly exportId: string }): Promise<UiResult<{ readonly opened: true }, DiagnosticsErrorCode>>
   getServiceStatus(): Promise<UiResult<DiagnosticsServiceStatus, DiagnosticsErrorCode>>
   getSupportContact(): Promise<UiResult<DiagnosticsSupportContact, DiagnosticsErrorCode>>
+  getSupportDraft(): Promise<UiResult<DiagnosticsSupportDraft | null, DiagnosticsErrorCode>>
+  saveSupportDraft(input: DiagnosticsSupportDraft): Promise<UiResult<{ readonly saved: true }, DiagnosticsErrorCode>>
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
-  copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean }, DiagnosticsErrorCode>>
+  copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean; readonly screenshotMissing?: true }, DiagnosticsErrorCode>>
   /** 复制一条日志。内容由主进程写，跟导出的一样不带聊天内容。 */
   copyLog(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>
   copyText(input: { readonly text: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>

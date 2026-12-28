@@ -4,8 +4,416 @@ function focusIsInside(locator) {
   return locator.evaluate((element) => element.contains(document.activeElement))
 }
 
-export default function register({ check, open }) {
+// 正式入口配本地假主程序。只把文字交给页面外的临时存档，重开时没有原来的截图。
+function installSupportHost() {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED' } })) })
+  let session = {
+    authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 },
+    account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang', supportsSavedAccountSwitch: true },
+  }
+  const listeners = new Set()
+  window.switchSupportAccount = (userId) => {
+    const sessionRevision = session.sessionRevision + 1
+    session = { ...session, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { ...session.account, userId, displayName: '示例' + userId } }
+    for (const listener of listeners) listener({ type: 'session-changed', sessionRevision, session })
+  }
+  window.outgoing = []
+  window.unsaved = { boardCount: 0 }
+  window.accountCalls = []
+  window.expireSupport = () => {
+    for (const listener of listeners) listener({ type: 'session-expired', notice: null })
+  }
+  const closeListeners = new Set()
+  const closeWindow = {
+    subscribe: (listener) => { closeListeners.add(listener); return () => closeListeners.delete(listener) },
+    reportUnsaved: async (state) => {
+      if (window.refuseReport) return { ok: false, error: { code: 'EXPIRED' } }
+      window.unsaved = state
+      return ok({ noted: true })
+    },
+    confirmShown: async () => ok({ shown: true }),
+    answer: async () => ok({ accepted: true }),
+  }
+  window.askClose = () => {
+    for (const listener of closeListeners) listener({ type: 'close-asked', requestId: 'ask', runningTaskCount: 0, unsavedBoardCount: window.unsaved.boardCount, supportDraft: window.unsaved.supportDraft })
+  }
+  const diagnostics = service({
+    subscribe: quiet,
+    getSupportContact: async () => ok({ accountLines: [] }),
+    getServiceStatus: async () => ok({ maintenance: false }),
+    createSupportReport: async () => {
+      const screenshotAvailable = !!window.shotAvailable
+      if (window.slowReport) await new Promise((resolve) => { window.finishReport = resolve })
+      return ok({ reportId: 'current', report: '本次诊断', screenshotAvailable })
+    },
+    captureWindow: async () => {
+      if (window.slowCapture) await new Promise((resolve) => { window.finishCapture = resolve })
+      window.shotAvailable = true
+      return ok({ screenshotId: 'shot', dataUrl: document.createElement('canvas').toDataURL() })
+    },
+    getSupportDraft: async () => ok(await window.readDraft(session.lease.userId)),
+    saveSupportDraft: async (draft) => {
+      if (window.failSave) return { ok: false, error: { code: 'WRITE_FAILED' } }
+      await window.writeDraft(session.lease.userId, draft)
+      return ok({ saved: true })
+    },
+    copySupportMessage: async (message) => {
+      window.outgoing.push(message)
+      if (message.screenshotId && !window.shotAvailable) return ok({ screenshotIncluded: false, screenshotMissing: true })
+      return window.copyFails ? { ok: false, error: { customerMessage: '复制失败' } } : ok({ screenshotIncluded: !!message.screenshotId })
+    },
+    openLink: async (link) => { window.outgoing.push(link); return ok({ opened: true }) },
+  })
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({
+      getSession: async () => ok(session),
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+      listSavedAccounts: async () => ok([{ savedAccountId: 's8', username: 'other', displayName: '另一位', isCurrent: false, sessionExpired: false }]),
+      switchSavedAccount: async () => { window.accountCalls.push('switch'); return ok({ switched: true }) },
+      logout: async () => { window.accountCalls.push('logout'); return ok({ loggedOut: true }) },
+    }),
+    billing: service({ subscribe: quiet }), recovery: service({}),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: session.lease.userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+    domains: { list: async () => ok({ ready: ['diagnostics', 'closeWindow'], failed: [] }), forSession: () => ({ diagnostics: service({ ...diagnostics }), closeWindow }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
+
+  function checkDraft(name, run) {
+    check(name, async (shared) => {
+      await openPage('帮助与客服1_首页')
+      const origin = new URL(shared.url()).origin
+      const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+      const writes = []
+      const byAccount = new Map()
+      try {
+        await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+        await page.exposeFunction('readDraft', (owner) => byAccount.get(owner) ?? null)
+        await page.exposeFunction('writeDraft', (owner, value) => {
+          byAccount.set(owner, value.text ? value : null)
+          writes.push(value)
+        })
+        await page.addInitScript(installSupportHost)
+        const start = async () => {
+          await visit(page, '/xingmang/panels/host/index.html', '.composer')
+          await page.keyboard.press('F1')
+        }
+        const dialog = page.getByRole('dialog', { name: '联系客服' })
+        const text = dialog.getByRole('textbox', { name: '问题描述' })
+        const shot = dialog.getByRole('img', { name: '已附上的截图' })
+        const reopen = async () => {
+          await page.getByRole('button', { name: '提交问题' }).click()
+          await text.waitFor()
+        }
+        await start()
+        await reopen()
+        await run({ page, dialog, text, shot, reopen, start, writes })
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  checkDraft('support guards a screenshot across pages and stops asking after removal', async ({ page, dialog, text, shot, reopen }) => {
+    await text.fill('保存好的文字')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Control+n')
+    await page.locator('.composer').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0, supportDraft: 'screenshot' })
+    await page.evaluate(() => window.askClose())
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByText(/客服截图/).waitFor()
+    assert.doesNotMatch(await close.innerText(), /画布|个任务将停止/)
+    await close.getByRole('button', { name: '取消' }).click()
+    const menu = page.locator('.xm-sidebar button[aria-label="示例 的账号"]')
+    await menu.click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.getByText(/客服截图.*退出登录/).waitFor()
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+    await page.keyboard.press('Escape')
+    await menu.click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /另一位/ }).click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    await ask.getByText(/客服截图/).waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('F1')
+    await reopen()
+    await dialog.getByRole('button', { name: '移除截图' }).click()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0 })
+    await menu.click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.waitForFunction(() => window.accountCalls.includes('logout'))
+  })
+
+  checkDraft('support drops a missing screenshot on re-login without losing the edited text', async ({ page, dialog, text, shot }) => {
+    await text.fill('还要复制这句')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '切换账号' }).click()
+    const leave = page.getByRole('dialog', { name: '切换账号' })
+    await leave.getByText(/客服截图/).waitFor({ timeout: 5000 })
+    await leave.getByRole('button', { name: '取消' }).click()
+    await page.evaluate(() => { window.shotAvailable = false; window.switchSupportAccount(7) })
+    await relogin.waitFor({ state: 'detached' })
+    await page.getByText('截图没有保留，请重新截取', { exact: true }).waitFor()
+    assert.equal(await shot.count(), 0)
+    assert.equal(await text.inputValue(), '还要复制这句')
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByText('问题描述已复制').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.outgoing.map(({ text, screenshotId }) => [text, screenshotId])), [['还要复制这句', null]])
+  })
+
+  checkDraft('support explains what survives an expired login before switching accounts or resetting a password', async ({ page, dialog, text, shot }) => {
+    await text.fill('存好的问题描述')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'screenshot')
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    for (const [button, title] of [['切换账号', '切换账号'], ['忘记密码？', '继续登录']]) {
+      await relogin.getByRole('button', { name: button }).click()
+      const leave = page.getByRole('dialog', { name: title })
+      const message = await leave.innerText()
+      assert.match(message, /重新登录原账号.*已保存的文字/)
+      assert.match(message, /切换账号.*客服截图.*不会保留/)
+      assert.match(message, /客服截图.*重新截取/)
+      assert.doesNotMatch(message, /回到帮助|复制|未保存的文字/)
+      await leave.getByRole('button', { name: '取消' }).click()
+      await page.keyboard.press('Escape')
+      await relogin.waitFor()
+    }
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+  })
+
+  checkDraft('support distinguishes unsaved words from a missing image on the locked sign-in screen', async ({ page, dialog, text }) => {
+    await page.evaluate(() => { window.failSave = true })
+    await text.fill('没存下来的新编辑')
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'text')
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    const message = await relogin.innerText()
+    assert.match(message, /重新登录原账号/)
+    assert.match(message, /未保存的文字/)
+    assert.doesNotMatch(message, /截图|复制|未发送的内容会保留/)
+    await relogin.getByRole('button', { name: '切换账号' }).click()
+    const leave = page.getByRole('dialog', { name: '切换账号' })
+    assert.match(await leave.innerText(), /未保存的文字/)
+    await leave.getByRole('button', { name: '取消' }).click()
+    await page.evaluate(() => window.switchSupportAccount(7))
+    await relogin.waitFor({ state: 'detached' })
+    await dialog.waitFor()
+    assert.equal(await text.inputValue(), '没存下来的新编辑')
+  })
+
+  checkDraft('support warns about both unsaved words and the screenshot on the initial expired login dialog', async ({ page, dialog, text, shot }) => {
+    await page.evaluate(() => { window.failSave = true })
+    await text.fill('没存好的说明')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'both')
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    const message = await relogin.innerText()
+    assert.match(message, /重新登录原账号/)
+    assert.match(message, /未保存的文字/)
+    assert.match(message, /客服截图.*重新截取/)
+    assert.doesNotMatch(message, /复制|未发送的内容会保留/)
+  })
+
+  checkDraft('support keeps a new shot when an older report arrives and clears it only if missing at copy', async ({ page, dialog, text, shot, reopen }) => {
+    await page.keyboard.press('Escape')
+    await page.evaluate(() => { window.slowReport = true })
+    await reopen()
+    await page.waitForFunction(() => window.finishReport !== undefined)
+    await text.fill('新一句')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.finishReport())
+    await dialog.getByText('复制并联系客服').waitFor()
+    assert.equal(await shot.count(), 1)
+    await page.evaluate(() => { window.shotAvailable = false })
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByText('问题描述已复制').waitFor()
+    assert.match(await dialog.innerText(), /截图没有保留，请重新截取/)
+    assert.equal(await page.evaluate(() => window.outgoing.length), 1)
+    await dialog.getByText('返回修改').click()
+    assert.equal(await shot.count(), 0)
+    assert.equal(await text.inputValue(), '新一句')
+  })
+
+  checkDraft('support retries a failed tray report on focus without editing the draft again', async ({ page, dialog, shot }) => {
+    await page.evaluate(() => { window.refuseReport = true })
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0 })
+    await page.evaluate(() => { window.refuseReport = false; window.dispatchEvent(new Event('focus')) })
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0, supportDraft: 'screenshot' })
+  })
+
+  checkDraft('support keeps words and a screenshot after closing twice without new edits', async ({ page, dialog, text, shot, reopen }) => {
+    await text.fill('写到一半')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '继续编辑' }).click()
+    await dialog.getByRole('button', { name: '关闭' }).click()
+    await reopen()
+    assert.equal(await text.inputValue(), '写到一半')
+    assert.equal(await shot.count(), 1)
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+  })
+
+  checkDraft('support releases the tray only after the customer confirms sending the screenshot', async ({ page, dialog, text, shot, writes }) => {
+    await text.fill('保留到发送')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.switchSupportAccount(7))
+    await page.locator('.xm-sidebar button[aria-label="示例7 的账号"]').waitFor()
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByText('问题描述已复制').waitFor()
+    assert.equal(await page.evaluate(() => window.outgoing[0].screenshotId), 'shot')
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0, supportDraft: 'screenshot' })
+    await dialog.getByText('已发送，清空草稿').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0 })
+    assert.doesNotMatch(JSON.stringify(writes), /shot|data:image|本次诊断/)
+  })
+
+  checkDraft('support keeps even a screenshot alone when leaving help and returning', async ({ page, dialog, shot, reopen }) => {
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Control+n')
+    await page.locator('.composer').waitFor()
+    await page.keyboard.press('F1')
+    await reopen()
+    assert.equal(await shot.count(), 1)
+    await page.evaluate(() => window.askClose())
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    assert.match(await close.innerText(), /客服截图.*问题描述.*复制/)
+    await close.getByRole('button', { name: '取消' }).click()
+    await shot.waitFor()
+  })
+
+  checkDraft('support restores only the words and choices after restart and honors clearing', async ({ page, dialog, text, shot, reopen, start, writes }) => {
+    await text.fill('报价\n还没写完 ')
+    await dialog.getByRole('switch', { name: '附带诊断报告' }).click()
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await start()
+    await reopen()
+    assert.equal(await text.inputValue(), '报价\n还没写完 ')
+    assert.equal(await shot.count(), 0)
+    assert.equal(await dialog.getByRole('switch', { name: '附带诊断报告' }).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(writes.at(-1), { topic: 'problem', text: '报价\n还没写完 ', includeReport: false })
+    assert.doesNotMatch(JSON.stringify(writes), /shot|data:image|本次诊断/)
+    await text.fill('')
+    await page.keyboard.press('Escape')
+    await start()
+    await reopen()
+    assert.equal(await text.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+  })
+
+  checkDraft('support separates drafts on account changes while keeping the same login through renewal', async ({ page, text, dialog, shot, reopen }) => {
+    await text.fill('第一位客户')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.switchSupportAccount(7))
+    await page.locator('.xm-sidebar button[aria-label="示例7 的账号"]').waitFor()
+    assert.equal(await text.inputValue(), '第一位客户')
+    assert.equal(await shot.count(), 1)
+    async function changeAccount(userId) {
+      await page.evaluate((id) => window.switchSupportAccount(id), userId)
+      await page.locator('.composer').waitFor()
+      await page.keyboard.press('F1')
+      await reopen()
+    }
+    await changeAccount(8)
+    assert.equal(await text.inputValue(), '')
+    assert.equal(await shot.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0 })
+    await text.fill('第二位客户')
+    await changeAccount(7)
+    assert.equal(await text.inputValue(), '第一位客户')
+    assert.equal(await shot.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+  })
+
+  checkDraft('support adds a slow screenshot to the latest text even if typing continued during capture', async ({ page, text, dialog, shot, reopen }) => {
+    await page.evaluate(() => { window.slowCapture = true })
+    await text.fill('开头')
+    await dialog.getByText('截取当前页面').click()
+    await dialog.getByText('正在截取').waitFor()
+    await text.fill('开头和后半句')
+    await page.evaluate(() => window.finishCapture())
+    await shot.waitFor()
+    assert.equal(await text.inputValue(), '开头和后半句')
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await text.inputValue(), '开头和后半句')
+    assert.equal(await shot.count(), 1)
+  })
+
+  checkDraft('support reports a failed save and keeps the local edit across pages', async ({ page, text, reopen, start }) => {
+    await page.evaluate(() => { window.failSave = true })
+    await text.fill('留在内存')
+    await page.keyboard.press('Escape')
+    await page.getByText(/草稿未能保存到本机/).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0, supportDraft: 'text' })
+    await page.keyboard.press('Control+n')
+    await page.locator('.composer').waitFor()
+    await page.keyboard.press('F1')
+    await reopen()
+    assert.equal(await text.inputValue(), '留在内存')
+    await page.evaluate(() => { window.failSave = false })
+    await page.keyboard.press('Escape')
+    await page.getByText('内容已保留', { exact: true }).waitFor({ timeout: 3000 })
+    assert.deepEqual(await page.evaluate(() => window.unsaved), { boardCount: 0 })
+    await start()
+    await reopen()
+    assert.equal(await text.inputValue(), '留在内存')
+  })
+
+  checkDraft('support keeps an unconfirmed copy until the customer says it was sent', async ({ page, text, dialog, reopen, start }) => {
+    await text.fill('尚未发送')
+    await page.evaluate(() => { window.copyFails = true })
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByRole('alert').waitFor()
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await text.inputValue(), '尚未发送')
+    await page.evaluate(() => { window.copyFails = false })
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByText('问题描述已复制').waitFor()
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await text.inputValue(), '尚未发送')
+    await dialog.getByText('复制并联系客服').click()
+    await dialog.getByRole('button', { name: '已发送，清空草稿' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await start()
+    await reopen()
+    assert.equal(await text.inputValue(), '')
+  })
 
   check('app center, help, diagnosis and logs fit 960x560, 1100x700 and 1920x1080 without sideways scrolling', async (page) => {
     const scenarios = ['应用中心', '帮助与客服1_首页', '帮助与客服2_搜索问题', '帮助与客服3_解决步骤', '检测修复1_检测中', '检测修复2_需要处理', '运行日志', '帮助与客服_深色']
