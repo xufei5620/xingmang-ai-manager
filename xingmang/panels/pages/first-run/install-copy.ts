@@ -186,16 +186,18 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
       return { status: 'installing', stage: state.step ?? 'configure', percent }
     case 'needs-restart':
       return { status: 'restart' }
-    case 'failed':
+    case 'failed': {
+      // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
+      const failure = state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown']
+      // 首页按这个标记同时决定按钮文字和点击去向。提示直接重试的两种失败不用回原卡片。
+      const retryOnAgentsPage = state.retryPage === 'agents' && failure !== 'unknown' && failure !== 'damaged'
       return {
-        status: 'failed',
-        // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
-        failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
-        percent,
-        ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
+        status: 'failed', failure, percent,
+        ...(failure === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
-        ...(state.retryPage === 'agents' ? { onAgentsPage: true } : {}),
+        ...(retryOnAgentsPage ? { onAgentsPage: true } : {}),
       }
+    }
     case 'ready':
       return { status: 'ready' }
   }

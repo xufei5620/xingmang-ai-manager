@@ -94,6 +94,22 @@ describe('install wording', () => {
     expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title: 'DeepSeek 暂时无法连接', actions: [{ id: 'install', label: '重试' }] })
   })
 
+  it.each([
+    ['unknown', '安装未完成，请重试。', '安装未完成', '请重试。'],
+    [null, '', '安装未完成', '请重试。'],
+    ['integrity-or-trust', '', '安装文件不完整', '已清理，请重试。'],
+  ] as const)('retries a shared %s failure on the home page without navigating away', (failureKind, customerMessage, title, detail) => {
+    const view = readInstallView(installState({ phase: 'failed', failureKind, customerMessage, retryPage: 'agents', retryable: true }), true)
+    expect(describeInstall(view!, 'DeepSeek', 'windows')).toMatchObject({ title, detail, actions: [{ id: 'install', label: '重试' }] })
+    expect(view).not.toHaveProperty('onAgentsPage')
+  })
+
+  it('still directs a shared network failure to the tool card', () => {
+    const view = readInstallView(installState({ phase: 'failed', failureKind: 'network', retryPage: 'agents', retryable: true }), true)
+    expect(view).toMatchObject({ status: 'failed', onAgentsPage: true })
+    expect(describeInstall(view!, 'Codex', 'windows').actions).toEqual([{ id: 'install', label: '去安装' }])
+  })
+
   it('names what is still missing instead of blaming the service', () => {
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'MODEL_UNAVAILABLE' }), [])?.failure).toBe('model')
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' }), [])?.failure).toBe('permission')
