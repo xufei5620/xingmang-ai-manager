@@ -4,7 +4,7 @@ import { MAX_DRAFTS, type StoredHandover, type StoredMail, type StoredMailEdit, 
 import { finishReport, wasHandedOver } from './mail-run'
 
 export const REPORT_DAYS = 7
-const HANDOVER_DAYS = 60
+const MAX_HANDOVERS = 5_000
 export const emptyMailHistory: StoredMailHistory = { version: 1, handovers: [], edits: [] }
 
 function fingerprint(mail: StoredMail): string {
@@ -32,23 +32,36 @@ function completePending(edit: StoredMailEdit, mail: StoredMail): StoredMailEdit
 }
 
 export function trimHistory(history: StoredMailHistory, today: number): StoredMailHistory {
-  const handovers = history.handovers.filter(({ day }) => today - day < HANDOVER_DAYS)
+  // 按交接先后保留，不拿可能刚校过的系统时间判断哪封信已经可以再扣费。
+  const handovers = history.handovers.filter(({ status }) => status !== 'not-charged').slice(-MAX_HANDOVERS)
   const edits = history.edits.filter(({ day }) => today - day < REPORT_DAYS)
-  return handovers.length === history.handovers.length && edits.length === history.edits.length ? history : { version: 1, handovers, edits }
+  return handovers.length === history.handovers.length && edits.length === history.edits.length ? history : { ...history, handovers, edits }
+}
+
+export function mergeRecoveredHistory(original: StoredMailHistory, recovered: StoredMailHistory): StoredMailHistory {
+  const sent = new Map(original.handovers.map((entry) => [entry.mailId, entry]))
+  for (const entry of recovered.handovers) {
+    if (entry.status === 'not-charged') continue
+    sent.delete(entry.mailId)
+    sent.set(entry.mailId, entry)
+  }
+  const edits = new Map(original.edits.map((entry) => [entry.mailId, entry]))
+  for (const entry of recovered.edits) edits.set(entry.mailId, entry)
+  return { ...recovered, handovers: [...sent.values()], edits: [...edits.values()] }
 }
 
 /** 也处理回退旧版期间新分析的信。只补缺口，不因为换了一份汇报就重算保留期。 */
 export function importHistory(history: StoredMailHistory, newestFirst: readonly StoredReport[], today: number): StoredMailHistory {
-  const sent = new Map(history.handovers.map((entry) => [entry.mailId, entry]))
+  const sent = new Set(history.handovers.filter(({ status }) => status !== 'not-charged').map(({ mailId }) => mailId))
+  const missing = new Map<string, StoredHandover>()
   const edits = new Map(history.edits.map((entry) => [entry.mailId, entry]))
   let changed = false
   for (const report of newestFirst) {
     const day = localDay(new Date(report.rerunAt ?? report.createdAt))
     for (const mail of [...report.mails, ...report.filtered, ...report.rechecks ?? []]) {
       const { mailId, mailboxId } = mail
-      if (wasHandedOver(mail) && sent.get(mailId)?.status !== 'sent') {
-        sent.set(mailId, { mailId, mailboxId, day, status: 'sent' })
-        changed = true
+      if (wasHandedOver(mail) && !sent.has(mailId) && !missing.has(mailId)) {
+        missing.set(mailId, { mailId, mailboxId, day, status: 'sent' })
       }
       if (!('state' in mail)) continue
       const edit = edits.get(mailId)
@@ -60,18 +73,20 @@ export function importHistory(history: StoredMailHistory, newestFirst: readonly 
       }
     }
   }
-  return trimHistory(changed ? { version: 1, handovers: [...sent.values()], edits: [...edits.values()] } : history, today)
+  // 老汇报只补缺口，不能每次启动都把刚挤出去的编号又排到最新。
+  const kept = trimHistory(history, today)
+  const older = [...missing.values()].slice(0, MAX_HANDOVERS - kept.handovers.length).reverse()
+  if (!changed && !older.length) return kept
+  return trimHistory({ ...kept, handovers: [...older, ...kept.handovers], edits: [...edits.values()] }, today)
 }
 
-/** 拒绝的是本次请求，不能替上次结果不明的那次解除保护。 */
-export function recordHandover(history: StoredMailHistory, batch: readonly StoredMail[], today: number, status: 'sent' | 'not-charged'): StoredMailHistory {
+export function recordHandover(history: StoredMailHistory, batch: readonly StoredMail[], today: number): StoredMailHistory {
   const sent = new Map(history.handovers.map((entry) => [entry.mailId, entry]))
-  for (const mail of batch) {
-    if (status === 'not-charged' && wasHandedOver(mail)) continue
-    const { mailId, mailboxId } = mail
-    sent.set(mailId, { mailId, mailboxId, day: Math.max(today, sent.get(mailId)?.day ?? today), status })
+  for (const { mailId, mailboxId } of batch) {
+    sent.delete(mailId)
+    sent.set(mailId, { mailId, mailboxId, day: today, status: 'sent' })
   }
-  return { ...history, handovers: [...sent.values()] }
+  return { ...history, handovers: [...sent.values()].slice(-MAX_HANDOVERS) }
 }
 
 /** 主动断开会删掉这个邮箱的内容。只有明确重新连接后手动整理才可重新分析，续授权和断网不走这里。 */
@@ -97,10 +112,12 @@ export function applyEdit(mail: StoredMail, edit: StoredMailEdit | undefined): S
 /** 内容和过滤结果仍来自本轮收信。交接记录只会阻止自动发送，不会让被挡下的邮件进入候选。 */
 export function restoreHistory(report: StoredReport, history: StoredMailHistory, manual = false): StoredReport {
   const sent = new Set(history.handovers.filter(({ status }) => status === 'sent' || (!manual && status === 'disconnected')).map(({ mailId }) => mailId))
+  const uncertainUntil = !manual && history.recoveredAt ? Date.parse(history.recoveredAt) : Number.NEGATIVE_INFINITY
   const edits = new Map(history.edits.map((entry) => [entry.mailId, entry]))
   const mails = report.mails.map((item): StoredMail => {
     const mail = applyEdit(item, edits.get(item.mailId))
-    return sent.has(mail.mailId) && !wasHandedOver(mail) ? { ...mail, state: 'unknown' } : mail
+    const uncertain = Date.parse(mail.receivedAt) <= uncertainUntil
+    return (sent.has(mail.mailId) || uncertain) && !wasHandedOver(mail) ? { ...mail, state: 'unknown' } : mail
   })
   const filtered = report.filtered.map((mail) => sent.has(mail.mailId) ? { ...mail, wasSent: true as const } : mail)
   const rechecks = report.rechecks?.map((mail) => sent.has(mail.mailId) ? { ...mail, wasSent: true } : mail)

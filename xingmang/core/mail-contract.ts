@@ -283,6 +283,8 @@ export interface MailAppState {
   /** 客户点过“同意并开始”才会定时整理。 */
   readonly enabled: boolean
   readonly nextRunAt: string | null
+  /** 交接记录暂时无法核对时，说明手动整理的扣费风险。 */
+  readonly historyNotice?: string
   /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
   /** 存着的邮箱和过滤设置读不出来了，每日汇报停着：要重新连接、重新设过滤。以前的汇报没有删。 */

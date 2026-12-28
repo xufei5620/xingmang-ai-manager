@@ -257,7 +257,9 @@ const rules: readonly FactRule[] = [
   { kind: 'address', pattern: /[\u4e00-\u9fff]{2,16}(?:路|街|大道|巷|弄|胡同)\s*\d{1,5}\s*号?(?:[\u4e00-\u9fff\d -]{0,20}(?:室|楼|层|栋|单元))?/g, read: ([text]) => text.replace(/\s/g, '') },
   { kind: 'address', pattern: /\b\d{1,5}\s+(?:[a-z]+\s+){1,4}(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd)\b\.?/gi, read: ([text]) => text.toLowerCase().replace(/[\s.]+/g, ' ').trim() },
   { kind: 'date', pattern: /(\d{4})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*[日号]?/g, read: ([, year, month, day]) => `date:${Number(year)}:${Number(month)}:${Number(day)}` },
-  { kind: 'date', pattern: new RegExp(`(\\d{1,2}|${chineseNumber})\\s*月\\s*(\\d{1,2}|${chineseNumber})\\s*[日号]?`, 'g'), read: ([, month, day]) => `date::${readChineseNumber(month) ?? month}:${readChineseNumber(day) ?? day}` },
+  // 先取完整的数字串。只认中间两位会配到另一场约会，挖空时还会在两边各剩下数字。
+  { kind: 'date', pattern: new RegExp(`(?<!\\d)(\\d+|${chineseNumber})\\s*月\\s*(\\d+|${chineseNumber})\\s*[日号]?`, 'g'), read: ([, month, day]) =>
+    /^\d{3}/.test(month) || /^\d{3}/.test(day) ? `literal:${month}月${day}` : `date::${readChineseNumber(month) ?? month}:${readChineseNumber(day) ?? day}` },
   { kind: 'date', pattern: new RegExp(`\\b(${monthNames})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b`, 'gi'), read: ([, month, day, year = '']) => `date:${year}:${readEnglishMonth(month.toLowerCase())}:${Number(day)}` },
   { kind: 'date', pattern: new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthNames})\\b\\.?(?:,?\\s+(\\d{4}))?`, 'gi'), read: ([, day, month, year = '']) => `date:${year}:${readEnglishMonth(month.toLowerCase())}:${Number(day)}` },
   { kind: 'date', pattern: new RegExp(`(?<!\\d)(\\d{1,2}|${chineseNumber})\\s*[日号](?!内|之内|以内|楼|店|线)`, 'g'), read: ([, day]) => `date:::${readChineseNumber(day) ?? day}` },
@@ -347,6 +349,8 @@ interface Appointment {
 }
 
 const dayTypes: ReadonlySet<string> = new Set(['date', 'slash', 'weekday', 'day'])
+const MAX_APPOINTMENT_DAYS = 64
+const MAX_APPOINTMENT_CHECKS = 32_768
 // 只认紧挨着的：“周三有空，下午 3 点来”隔着别的话，说的是不是同一天在本机看不出来。
 const beforeClock = /^[\s（）()的]*(?:(?:at|from|by|before|after|around|about|until|till)\s+|大概|大约|约|当天|那天)?\s*$/i
 const afterClock = /^\s*[（(]?\s*(?:on\s+|this\s+)?$/i
@@ -360,13 +364,15 @@ function typeOf({ kind, value }: Fact): string {
 function findAppointments(text: string, facts: readonly Fact[]): readonly Appointment[] {
   /** 从这一个往前（往后）连着写的几天：“1 月 5 日（周三）”“周三、周五”。 */
   function collectDays(index: number, step: 1 | -1): readonly string[] {
-    const days: string[] = []
+    const days = new Set<string>()
     for (let at = index; facts[at] && dayTypes.has(typeOf(facts[at])); at += step) {
-      days.push(facts[at].value)
+      days.add(facts[at].value)
+      // 多留一个作超限标记。不能拿截断以后的半张表认定时间是对的。
+      if (days.size > MAX_APPOINTMENT_DAYS) break
       const [left, right] = step === 1 ? [facts[at], facts[at + 1]] : [facts[at - 1], facts[at]]
       if (!left || !right || !betweenDays.test(text.slice(left.end, right.start))) break
     }
-    return days
+    return [...days]
   }
 
   const appointments: Appointment[] = []
@@ -388,7 +394,8 @@ function findAppointments(text: string, facts: readonly Fact[]): readonly Appoin
     // 隔着逗号的说不准是哪边的：没有挨得更紧的，两边都算。
     const tight = [...(beforeClock.test(gapBefore) ? daysBefore : []), ...(afterClock.test(gapAfter) ? daysAfter : [])]
     const loose = [...(beforeClock.test(gapBefore.replace(/[,，]/g, '')) ? daysBefore : []), ...(afterClock.test(gapAfter.replace(/[,，]/g, '')) ? daysAfter : [])]
-    appointments.push({ clock, days: start?.days ?? (tight.length > 0 ? tight : loose), dayParts: parts })
+    const days = start?.days ?? [...new Set(tight.length > 0 ? tight : loose)]
+    appointments.push({ clock, days, dayParts: parts })
   }
   return appointments
 }
@@ -418,9 +425,13 @@ function collectKnownFacts(sources: readonly string[]): KnownFacts {
     if (type === 'day') dayParts.add(fields[1])
     if (type === 'clock' && fields[0]) for (const part of partsOfHour(Number(fields[0]))) dayParts.add(part)
   }
+  const appointments = new Map<string, Appointment>()
+  for (const { text, facts } of found) {
+    for (const appointment of findAppointments(text, facts)) appointments.set(appointmentKey(appointment), appointment)
+  }
   return {
     facts, dates, dayParts,
-    appointments: found.flatMap((source) => findAppointments(source.text, source.facts)),
+    appointments: [...appointments.values()],
     currencies: new Set(currencyClasses.filter(([, pattern]) => texts.some((text) => pattern.test(text))).map(([name]) => name)),
   }
 }
@@ -452,15 +463,45 @@ function matchesDay(draft: string, source: string): boolean {
   return type === sourceType && (type === 'day' ? wanted[0] === known[0] : wanted.every((part, index) => part === '' || known[index] === '' || part === known[index]))
 }
 
-/** 日子和几点信里都有，但凑成的是另一次约会：信里这个时间只跟别的日子写在一起。 */
-function isMixedUp({ clock, days }: Appointment, known: KnownFacts): boolean {
-  const [, ...wanted] = clock.value.split(':')
-  const same = known.appointments.filter((source) => matchesClock(wanted, source.clock.value.split(':').slice(1)))
-  return same.length > 0 && days.filter((day) => matchesDate(day, known)).some((day) => same.every((source) => {
-    // 信里写星期几、草稿写几号，本机对不出是不是同一天，不拦。
-    const comparable = source.days.filter((other) => other.split(':')[0] === day.split(':')[0])
-    return comparable.length > 0 && !comparable.some((other) => matchesDay(day, other))
-  }))
+function appointmentKey({ clock, days }: Appointment): string {
+  return [clock.value, ...days].join('|')
+}
+
+/** 一份草稿共用核对上限。重复出现的同一次约会只核对一次，但每个位置都要按结果留空。 */
+function findMixedTimes(appointments: readonly Appointment[], known: KnownFacts): ReadonlySet<Fact> {
+  const checked = new Map<string, boolean>()
+  const mixed = new Set<Fact>()
+  let remaining = MAX_APPOINTMENT_CHECKS
+
+  function isMixedUp({ clock, days }: Appointment): boolean {
+    if (days.length > MAX_APPOINTMENT_DAYS) return true
+    const [, ...wanted] = clock.value.split(':')
+    const same: Appointment[] = []
+    for (const source of known.appointments) {
+      if (--remaining < 0) return true
+      if (!matchesClock(wanted, source.clock.value.split(':').slice(1))) continue
+      if (source.days.length > MAX_APPOINTMENT_DAYS) return true
+      same.push(source)
+    }
+    return same.length > 0 && days.some((day) => matchesDate(day, known) && same.every((source) => {
+      remaining -= 1 + source.days.length
+      if (remaining < 0) return true
+      // 信里写星期几、草稿写几号，本机对不出是不是同一天，不拦。
+      const comparable = source.days.filter((other) => other.split(':')[0] === day.split(':')[0])
+      return comparable.length > 0 && !comparable.some((other) => matchesDay(day, other))
+    }))
+  }
+
+  for (const appointment of appointments) {
+    const key = appointmentKey(appointment)
+    const unknown = checked.get(key) ?? isMixedUp(appointment)
+    checked.set(key, unknown)
+    if (unknown) {
+      mixed.add(appointment.clock)
+      for (const part of appointment.dayParts) mixed.add(part)
+    }
+  }
+  return mixed
 }
 
 function matchesAmount(draft: Fact, source: Fact, currencies: ReadonlySet<string>): boolean {
@@ -517,7 +558,7 @@ function findBlanks(text: string, sources: readonly string[]): readonly Blank[] 
   const facts = findFacts(rest)
   if (facts.length > 0) {
     const known = collectKnownFacts(sources)
-    const mixedUp = new Set(findAppointments(rest, facts).filter((appointment) => isMixedUp(appointment, known)).flatMap(({ clock, dayParts }) => [clock, ...dayParts]))
+    const mixedUp = findMixedTimes(findAppointments(rest, facts), known)
     blanks.push(...facts.filter((fact) => mixedUp.has(fact) || !isKnown(fact, known)))
   }
   const merged: Blank[] = []

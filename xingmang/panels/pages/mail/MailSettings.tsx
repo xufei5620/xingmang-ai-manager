@@ -79,7 +79,7 @@ export function MailSettings({ data, actions, onView, notify }: MailSettingsProp
             </section>
             <section>
               <h2>每日更新时间</h2>
-              <div className="mail-card mail-time"><div><b aria-live="polite">{showTime(dailyTime)}</b><TimeStepper time={dailyTime} hideTime onStep={(minutes) => changeDailyTime((time) => stepDailyTime(time, minutes))} /></div><p>如电脑未开机，将在开机后补充生成</p></div>
+              <div className="mail-card mail-time"><div><b aria-live="polite">{showTime(dailyTime)}</b><TimeStepper time={dailyTime} hideTime onStep={(minutes) => changeDailyTime((time) => stepDailyTime(time, minutes))} /></div><p>{data.state.historyNotice ?? '如电脑未开机，将在开机后补充生成'}</p></div>
               <h2>分析模型</h2>
               <div className="mail-card mail-models" role="radiogroup" aria-label="分析模型">
                 {aiOptions.map(({ family, displayName, available, unavailableReason }) => (

@@ -192,6 +192,7 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
                 <h1 aria-live="polite">{headline}</h1>
                 {note && <p>{note}</p>}
               </div>
+              {state.historyNotice && <div className="mail-notice" role="status"><span>{state.historyNotice}</span></div>}
               {failed.map(({ mailboxId, providerId, health }) => report.date < today && health === 'ok' ? (
                 <div key={mailboxId} className="mail-notice" role="status">
                   <div><Icon name="check" size={21} /><div><b>{mailProviderNames[providerId]}当时连接失败</b><span>邮箱已重新连接。</span></div></div>

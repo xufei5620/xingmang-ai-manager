@@ -250,6 +250,27 @@ describe('buildDraftParts', () => {
     expect(draft).toEqual([{ kind: 'text', text }])
   })
 
+  it('checks repeated appointments once without mixing up the days', () => {
+    fc.assert(fc.property(fc.integer({ min: 40, max: 100 }), (count) => {
+      const source = '周一、周三、周五下午三点。'.repeat(count) + '周二下午四点。'
+      const draft = '周三下午三点。'.repeat(count) + '周二下午三点。'
+      const started = performance.now()
+      expect(show(draft, [source])).toBe('周三下午三点。'.repeat(count) + '周二[日期]。')
+      expect(performance.now() - started).toBeLessThan(1_000)
+    }), { numRuns: 6 })
+  })
+
+  it('leaves a time open when too many distinct days would have to be paired with it', () => {
+    const days = Array.from({ length: 90 }, (_, i) => `${1 + Math.floor(i / 28)}月${1 + i % 28}日`).join('、')
+    expect(show('1月1日下午三点见。', [days + '下午三点。'])).toBe('1月1日[日期]见。')
+    expect(show('周一下午三点见。', ['周一、'.repeat(200) + '周一下午三点。'])).toBe('周一下午三点见。')
+  })
+
+  it('does not use the middle of an oversized month or day as a matching appointment', () => {
+    expect(show('A100月121.', [])).toBe('A[日期].')
+    expect(show('1月12日下午三点', ['101月121日下午三点'])).toContain('[日期]')
+  })
+
   it('keeps a dense draft within the saved part limit without leaving unverified amounts', () => {
     const full = buildDraftParts('37元，'.repeat(250), [])
     expect(full).toHaveLength(500)

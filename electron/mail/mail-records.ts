@@ -146,6 +146,8 @@ export interface StoredMailEdit extends Pick<StoredMail, 'mailId' | 'mailboxId' 
 
 export interface StoredMailHistory {
   readonly version: 1
+  /** 独立记录读不懂后开始重建的时刻。当天跳过自动整理，之前的信以后也不能自动重发。 */
+  readonly recoveredAt?: string
   readonly handovers: readonly StoredHandover[]
   readonly edits: readonly StoredMailEdit[]
 }
@@ -388,7 +390,7 @@ export function parseMailHistory(value: unknown): StoredMailHistory | null {
       }
     })
     if (new Set(handovers.map(({ mailId }) => mailId)).size !== handovers.length || new Set(edits.map(({ mailId }) => mailId)).size !== edits.length) fail()
-    return { version: 1, handovers, edits }
+    return { version: 1, handovers, edits, ...(history.recoveredAt === undefined ? {} : { recoveredAt: moment(history.recoveredAt) }) }
   })
 }
 

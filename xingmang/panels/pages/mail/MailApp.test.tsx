@@ -39,6 +39,19 @@ describe('settleMailView', () => {
 })
 
 describe('MailApp', () => {
+  it('warns before manual analysis when the automatic run has been paused for today', () => {
+    const historyNotice = '今天已暂停自动整理。手动整理可能重复扣费。'
+    const state = { ...mailState, historyNotice }
+    const empty = draw(reportView, { state: { ...state, reports: [] }, report: null })
+    expect(empty).toContain(historyNotice)
+    expect(empty).not.toContain('首份汇报将于')
+    expect(empty).toContain('立即更新')
+    expect(draw(reportView, { state })).toContain(historyNotice)
+    expect(draw({ screen: 'settings' }, { state })).toContain(historyNotice)
+    expect(draw(reportView, { state: { ...state, enabled: false } })).toContain(historyNotice)
+    expect(draw()).not.toContain(historyNotice)
+  })
+
   it('shows neither the source nor the reply area for a mail nobody opened', () => {
     const html = draw()
     expect(html).toContain('23 封新邮件，3 封待回复')

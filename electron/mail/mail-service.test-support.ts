@@ -6,7 +6,7 @@ import type { MailAiFamily, MailEvent, MailProviderId, MailReminder, MailReport 
 import { createFakeMailbox, type FakeMail, type FakeMailbox } from './mailbox-server.test-support'
 import type { MailModelClient } from './mail-ai'
 import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage } from './mail-records'
-import { createMailService, type MailService } from './mail-service'
+import { createMailService, type MailService, type MailServiceOptions } from './mail-service'
 import { MailStoreError, type MailStore } from './mail-store'
 
 export type FakeRequestKind = 'digest' | 'draft' | 'translate'
@@ -142,6 +142,7 @@ export const leaseA: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision
 export const leaseB: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 
 export interface MailBenchOptions {
+  readonly createStore?: MailServiceOptions['createStore']
   readonly disk?: FakeDisk
   readonly now?: Date
   readonly servers?: Partial<Record<MailProviderId, FakeMailbox>>
@@ -278,7 +279,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     },
   }
   const service = createMailService({
-    createStore: (owner, isCurrent) => createDiskStore(disk, realmOwnerKey(owner), isCurrent, countUse),
+    createStore: options.createStore ?? ((owner, isCurrent) => createDiskStore(disk, realmOwnerKey(owner), isCurrent, countUse)),
     model: {
       listOptions(...values) {
         countUse()

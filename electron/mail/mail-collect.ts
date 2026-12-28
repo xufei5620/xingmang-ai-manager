@@ -97,6 +97,8 @@ export class InterruptedCollection extends MailConnectionError {
 export interface CollectMailboxOptions extends MailConnection {
   readonly mailbox: MailboxAccess
   readonly since: Date
+  /** 电脑刚开机、日期还没校准时，不能把此后几年的信都算作刚收到的。 */
+  readonly until?: Date
   readonly isKnown: (mailId: string) => boolean
   /** 本轮独立的副本。即使取信超时，也要知道下次该让哪封先试。 */
   readonly retryQueue?: Set<string>
@@ -152,7 +154,8 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
     for (const uid of uids) {
       if (!dates.has(uid) && !isKnown(createMailId(mailbox.mailboxId, session.uidValidity, uid))) undated += 1
     }
-    const recent = [...dates].filter(([, date]) => date.getTime() > since.getTime()).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
+    const until = options.until?.getTime() ?? Number.POSITIVE_INFINITY
+    const recent = [...dates].filter(([, date]) => date > since && date.getTime() <= until).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
     const knownIds: string[] = []
     const fresh = new Map<string, number>()
     for (const [uid, receivedAt] of recent) {

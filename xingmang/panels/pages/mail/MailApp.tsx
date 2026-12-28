@@ -35,7 +35,7 @@ function NoReport({ data, actions }: { data: MailData; actions: MailActions }) {
   const { state, reportFailure } = data
   if (reportFailure !== null) return <div className="mail-empty" role="alert"><p>{reportFailure}</p><Button onClick={actions.reloadReport}>重新读取</Button></div>
   if (state.reports.length > 0) return <div className="mail-empty" role="status"><p>正在读取汇报</p></div>
-  return <div className="mail-empty"><p>首份汇报将于 {showTime(state.settings.dailyTime)} 生成</p><Button disabled={state.runningReportId !== null} onClick={actions.runNow}>立即更新</Button></div>
+  return <div className="mail-empty"><p role="status">{state.historyNotice ?? `首份汇报将于 ${showTime(state.settings.dailyTime)} 生成`}</p><Button disabled={state.runningReportId !== null} onClick={actions.runNow}>立即更新</Button></div>
 }
 
 export function MailApp({ data, view: requested, actions, replyWork, back, onView, notify }: MailAppProps) {
