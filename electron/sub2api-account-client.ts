@@ -12,6 +12,8 @@ import { checkSub2ApiTransfer, sub2ApiBillingPlans } from './sub2api-billing-che
 export interface Sub2ApiAccountClientOptions {
   /** Required injection; no default production fetch and no renderer-provided base URL. */
   fetchImpl(input: string, init: RequestInit): Promise<Response>
+  /** 和星芒账号共用退出时等待续期写盘的逻辑。 */
+  runRefresh?<T>(refresh: () => Promise<T>): Promise<T>
   timeoutMs?: number
   maxResponseBytes?: number
   now?: () => number
@@ -498,11 +500,16 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
         candidate = parseRealmSavedAccount({ ...original, username: user.username })
       } catch (error) {
         if (!(error instanceof RealmAccountError) || error.code !== 'UNAUTHORIZED' || !original.credential.refreshToken) throw error
-        const refreshed = await request('/auth/refresh', 'POST', { refresh_token: original.credential.refreshToken }, null, signal)
-        candidate = parseRealmSavedAccount({ ...original, credential: tokens(refreshed) })
-        // Refresh tokens rotate on the server before /me is retried. Publish
-        // the replacement even if subsequent identity verification times out.
-        await onRotation?.(candidate)
+        const refreshToken = original.credential.refreshToken
+        const rotate = async () => {
+          const refreshed = await request('/auth/refresh', 'POST', { refresh_token: refreshToken }, null, signal)
+          const next = parseRealmSavedAccount({ ...original, credential: tokens(refreshed) })
+          // Refresh tokens rotate on the server before /me is retried. Publish
+          // the replacement even if subsequent identity verification times out.
+          await onRotation?.(next)
+          return next
+        }
+        candidate = await (options.runRefresh ? options.runRefresh(rotate) : rotate())
         const user = await me(candidate, signal)
         candidate = parseRealmSavedAccount({ ...candidate, username: user.username })
       }

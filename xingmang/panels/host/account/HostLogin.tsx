@@ -29,7 +29,7 @@ interface LoginStart {
   readonly savedAccounts: readonly LoginSavedAccount[]
 }
 
-async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, loginHint, pendingTwoFactor }: HostUiState, startAt: HostLoginProps['startAt'], signInAs: string | undefined): Promise<LoginStart> {
+async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, loginHint, loginMessage, pendingTwoFactor }: HostUiState, startAt: HostLoginProps['startAt'], signInAs: string | undefined): Promise<LoginStart> {
   if (signInAs !== undefined) {
     return { savedAccounts: [], initialState: { email: signInAs, rememberPassword: capabilities?.supportsRememberLogin ?? false } }
   }
@@ -52,7 +52,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
       savedPassword: useSaved,
       showSavedAccounts: savedAccounts.length > 0,
       rememberPassword: capabilities?.supportsRememberLogin ?? false,
-      error: refused,
+      error: refused ?? (loginMessage ? { message: loginMessage, highlightBox: false } : null),
       ...(startAt === 'forgot-password' ? { step: 'fp' as const, error: null } : {}),
       ...(pendingTwoFactor || startAt === 'code' ? { step: 'code' as const, error: null, codePurpose: '2fa' as const, initialFocus: 'c6' as const } : {}),
     },
