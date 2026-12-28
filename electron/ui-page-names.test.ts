@@ -261,7 +261,7 @@ const notInNewInterface: ReadonlyArray<readonly [files: readonly string[], names
   [['canvas-blank-project.ts', 'canvas-node-executors.ts', 'canvas-project-store.ts', 'canvas-run-engine.ts', 'canvas-window.ts'], '*', '经典界面的画布窗口'],
   [['connection-check.ts'], ['个人中心 › 密钥管理', '个人中心', '每个工具的额度上限', '重新写入密钥'], '写在 connectionStep 里，1.0 用它自己的那一句'],
   [['config-save-service.ts'], ['设置 › 备份迁移', '完成与出错通知', '运行时防止休眠'], '只有经典界面首页的“立即修复”会显示，1.0 里只进日志；1.0 也没有这两个开关'],
-  [['ipc/handlers/diagnostics.ts', 'ipc/handlers/runtime-logs.ts'], ['反馈与客服'], '经典界面检查页和反馈页的通道，1.0 不走'],
+  [['ipc/handlers/diagnostics.ts'], ['反馈与客服'], '经典界面检查页和反馈页的通道，1.0 不走'],
   [['ipc/handlers/runtime-logs.ts', 'runtime-log.ts'], ['打开日志文件夹'], '经典界面生成反馈报告时说，1.0 没成时说自己的那句'],
   [['runtime-log.ts'], ['反馈与客服'], '经典界面生成反馈报告时说，1.0 没成时说自己的那句'],
   [['window-presentation.ts'], ['反馈与客服'], '界面崩溃时经典界面弹的框，1.0 有自己的恢复办法'],
