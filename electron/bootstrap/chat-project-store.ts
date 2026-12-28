@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { readBoundedFile, readBoundedFileSync } from '../bounded-file'
 import { isRecord } from '../input-guards'
+import { ServiceFault } from '../native-chat/service-scope'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, writeAtomicSafeUtf8File } from '../safe-local-data'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -88,7 +89,9 @@ export function createChatProjectStore<T>(dataDirectory: string, decode: (value:
             }
           },
         })
-      } catch {
+      } catch (error) {
+        // Keep a domain rejection from the final ownership check distinct from an I/O failure.
+        if (error instanceof ServiceFault) throw error
         throw new Error('无法保存项目显示设置，请重新打开后再试。')
       }
       return draft

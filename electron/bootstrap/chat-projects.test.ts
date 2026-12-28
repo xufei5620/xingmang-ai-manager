@@ -85,6 +85,54 @@ describe('chat projects in the main window', () => {
     expect(take(await listProjects(claude)).items[1].displayName).toBe('app')
   })
 
+  it('keeps a restored project visible after pinning and removing just the new conversation', async () => {
+    const { store, root, updateProject, listProjects } = await fixture()
+    const folder = '/private/app'
+    await store.update(owner, draft => {
+      draft.conversations.push(conversation(1, 'codex', folder), conversation(2, 'claude', folder))
+    })
+    const { projectId } = take(await listProjects()).items[0]
+    const codex = { providerId: 'codex' }
+    const claude = { providerId: 'claude' }
+    for (const tool of [codex, claude]) take(await updateProject({ projectId, action: 'remove', ...tool }))
+    await store.update(owner, draft => { draft.conversations.push(conversation(3, 'codex', folder)) })
+    take(await updateProject({ projectId, action: 'pin', ...codex, pinned: true }))
+    expect(take(await listProjects(codex)).items).toMatchObject([{ pinned: true, conversationIds: ['chat-3', 'chat-1'] }])
+    await store.update(owner, draft => { draft.conversations.pop() })
+    const reopened = createChatProjects(store, () => owner, { dataDirectory: root })
+    expect(take(await reopened.listProjects(codex)).items).toMatchObject([{ projectId, pinned: true, conversationIds: ['chat-1'] }])
+    expect(take(await reopened.listProjects(claude)).items).toEqual([])
+    take(await reopened.updateProject({ projectId, action: 'pin', ...codex, pinned: false }))
+    expect(take(await listProjects()).items).toMatchObject([{ projectId, conversationIds: ['chat-1'] }])
+  })
+
+  it('retains unambiguous path-only preferences and links without writing during a read', async () => {
+    const { root, file, store, listProjects } = await fixture()
+    const first = conversation(1, 'codex', '/old/app')
+    const second = conversation(2, 'codex', '/new/app')
+    await store.update(owner, draft => { draft.conversations.push(first, second) })
+    const [alias, source] = take(await listProjects()).items
+    const settings = path.join(path.dirname(file), 'projects.json')
+    const old = JSON.stringify({ version: 1, siteId: owner.siteId, userId: owner.userId, projects: {
+      [source.projectId]: {
+        displayName: '原项目', linked: { ids: [alias.projectId], displayName: 'app' },
+        pinned: ['codex'], removed: { codex: ['chat-1', 'chat-2'] },
+      },
+    } })
+    await fs.writeFile(settings, old)
+    // The previous build keyed these same two indexed folders only by their paths.
+    await store.update(owner, draft => {
+      for (const record of draft.conversations) record.folderIdentity = '21:99'
+    })
+    const codex = { providerId: 'codex' }
+    const page = take(await listProjects(codex))
+    expect(page.items).toMatchObject([{ pinned: true, displayName: '原项目', conversationIds: ['chat-2', 'chat-1'] }])
+    expect(await fs.readFile(settings, 'utf8')).toBe(old)
+    const reopened = createChatProjects(store, () => owner, { dataDirectory: root })
+    take(await reopened.updateProject({ projectId: page.items[0].projectId, action: 'pin', ...codex, pinned: false }))
+    expect(take(await listProjects(codex)).items).toMatchObject([{ pinned: false, displayName: '原项目', conversationCount: 2 }])
+  })
+
   it('keeps project preferences private and falls back to the original groups on unreadable preferences', async () => {
     const { store, file, root, updateProject, listProjects } = await fixture()
     const other = { ...owner, siteId: 'api' as const }
@@ -143,6 +191,87 @@ describe('chat projects in the main window', () => {
     expect(records.find(item => item.conversationId === next.conversationId)?.projectPath).toBe(newPath)
     const settings = await fs.readFile(path.join(root, 'native-chat', 'v1', 'xm', 'user-314', 'projects.json'), 'utf8')
     expect(settings).not.toMatch(/xm-chat-flow|folderId|folderIdentity|projectPath/)
+  })
+
+  it('keeps a new folder at the old location separate from the moved project after restarting', async () => {
+    let chosen = ''
+    const { chat, store, root } = chatFixture({}, { chooseFolder: async () => chosen })
+    const open = () => createChatProjects(store, () => account, { dataDirectory: root, nativeChat: chat })
+    const projects = open()
+    const oldPath = path.join(root, 'demo')
+    const moved = path.join(root, 'moved')
+    async function create(folderId: string) {
+      return take(await chat.createConversation({ providerId: 'codex', projectFolderId: folderId, permissionMode: 'ask' })).conversationId
+    }
+    chosen = oldPath
+    await fs.mkdir(chosen)
+    const first = await create(take(await chat.selectProjectFolder()).folder!.folderId)
+    const codex = { providerId: 'codex' }
+    const { projectId } = take(await projects.listProjects()).items[0]
+    take(await projects.updateProject({ projectId, action: 'rename', displayName: '课程甲' }))
+    take(await projects.updateProject({ projectId, action: 'pin', ...codex, pinned: true }))
+    await fs.rename(oldPath, moved)
+    chosen = moved
+    const second = await create(take(await projects.reselectProjectFolder({ projectId })).folder!.folderId)
+    chosen = oldPath
+    await fs.mkdir(chosen)
+    const third = await create(take(await chat.selectProjectFolder()).folder!.folderId)
+    const original = await store.read(account)
+    const indexFile = path.join(root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json')
+    const bytes = await fs.readFile(indexFile)
+    const page = take(await open().listProjects(codex))
+    expect(page.items).toMatchObject([
+      { projectId, displayName: '课程甲', pinned: true, conversationCount: 2 },
+      { displayName: 'demo', pinned: false, conversationIds: [third] },
+    ])
+    expect(page.items[0].conversationIds).toEqual(expect.arrayContaining([first, second]))
+    take(await open().updateProject({ projectId, action: 'remove', ...codex }))
+    expect(take(await open().listProjects()).items).toEqual([page.items[1]])
+    expect(await store.read(account)).toEqual(original)
+    expect(await fs.readFile(indexFile)).toEqual(bytes)
+    const folder = take(await chat.selectProjectFolder()).folder!
+    const other = take(await chat.createConversation({ providerId: 'claude', projectFolderId: folder.folderId, permissionMode: 'ask' }))
+    expect(take(await open().listProjects({ providerId: 'claude' })).items).toMatchObject([
+      { projectId: page.items[1].projectId, displayName: 'demo', pinned: false, conversationIds: [other.conversationId] },
+    ])
+  })
+
+  it.each([['K', '\u212a'], ['\u0130', 'i\u0307']])('distinguishes different directory identities at %s and %s on Windows', async (one, two) => {
+    const read = async () => index(
+      { ...conversation(1, 'codex', path.win32.join('C:\\', one, 'demo')), folderIdentity: '10:80' },
+      { ...conversation(2, 'codex', path.win32.join('C:\\', two, 'demo')), folderIdentity: '11:80' },
+      { ...conversation(3, 'claude', 'c:/' + one + '/demo'), folderIdentity: '10:80' },
+    )
+    const { listProjects } = createChatProjects({ read }, () => owner)
+    expect(take(await listProjects()).items.map(item => item.conversationIds)).toEqual([['chat-3', 'chat-1'], ['chat-2']])
+  })
+
+  it.each([1, 2])('refuses to absorb a project created during folder check %i', async (during) => {
+    let chosen = ''
+    const { chat, store, root } = chatFixture({}, { chooseFolder: async () => chosen })
+    const projects = createChatProjects(store, () => account, { dataDirectory: root, nativeChat: chat })
+    chosen = path.join(root, 'one')
+    await fs.mkdir(chosen)
+    const first = take(await chat.selectProjectFolder()).folder!
+    take(await chat.createConversation({ providerId: 'codex', permissionMode: 'ask', projectFolderId: first.folderId }))
+    const { projectId } = take(await projects.listProjects()).items[0]
+    chosen = path.join(root, 'two')
+    await fs.mkdir(chosen)
+    const other = take(await chat.selectProjectFolder()).folder!
+    const inspect = chat.hosted.inspectFolder
+    let checks = 0
+    vi.spyOn(chat.hosted, 'inspectFolder').mockImplementation(async id => {
+      const result = await inspect(id)
+      if (++checks === during) {
+        take(await chat.createConversation({ providerId: 'claude', permissionMode: 'ask', projectFolderId: other.folderId }))
+      }
+      return result
+    })
+    expect(await projects.reselectProjectFolder({ projectId })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    const items = take(await projects.listProjects()).items
+    expect(items.map(item => item.displayName).sort()).toEqual(['one', 'two'])
+    const target = items.find(item => item.displayName === 'two')!
+    take(await projects.updateProject({ projectId: target.projectId, action: 'rename', displayName: '另一个项目' }))
   })
 
   it('rejects a folder replaced during the edit and never combines two existing projects', async () => {
@@ -212,9 +341,13 @@ describe('chat projects in the main window', () => {
     const { folder } = take(await chat.reselectProjectFolder({ projectId }))
     take(await chat.updateProject({ projectId, action: 'remove', providerId: 'codex' }))
     expect(take(await chat.listProjects()).items.map(item => item.projectId)).not.toContain(projectId)
-    take(await chat.createConversation({ providerId: 'codex', projectFolderId: folder!.folderId }))
+    const next = take(await chat.createConversation({ providerId: 'codex', projectFolderId: folder!.folderId }))
     expect(take(await chat.listProjects()).items.find(item => item.projectId === projectId))
       .toMatchObject({ displayName: '演示', conversationCount: 2, pinned: false })
+    take(await chat.updateProject({ projectId, action: 'pin', providerId: 'codex', pinned: true }))
+    take(await chat.removeConversation({ conversationId: next.conversationId }))
+    expect(take(await chat.listProjects({ providerId: 'codex' })).items[0])
+      .toMatchObject({ projectId, pinned: true, conversationIds: [created.conversationId] })
   })
 
   it('groups fresh grants for one folder across tools, without merging namesakes or returning private fields', async () => {

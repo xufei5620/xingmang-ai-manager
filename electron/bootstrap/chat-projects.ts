@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { lstatSync } from 'node:fs'
 import path from 'node:path'
 import { isRecord, isStringArray } from '../input-guards'
 import type { NativeChatService } from '../native-chat/service'
@@ -7,6 +8,7 @@ import { nativeChatIndexLimits } from '../native-chat/service-index'
 import type { IndexedConversation, NativeChatIndexStore } from '../native-chat/service-model'
 import { checkFields, createChatScope, reject, take, validId } from '../native-chat/service-scope'
 import { redactSecretPatterns } from '../redaction-patterns'
+import { findReparseComponent } from '../safe-local-data'
 import {
   applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, isChatProjectDisplayName,
   type ChatListProjectsInput, type ChatProjectPreference, type ChatUpdateProjectInput,
@@ -75,10 +77,13 @@ function decodePreferences(value: unknown): Preferences {
 // the list must also work with an unplugged drive and gives no file access.
 function projectIds(lease: UiAccountLease) {
   const ids = new Map<string | null, string>()
-  return (record: Pick<IndexedConversation, 'projectPath' | 'projectFolder'>) => {
+  return (record: Pick<IndexedConversation, 'projectPath' | 'projectFolder' | 'folderIdentity'>, pathOnly = false) => {
     const location = record.projectPath
-    const key = record.projectFolder.isDefaultWorkspace ? null
+    const directory = record.projectFolder.isDefaultWorkspace ? null
       : location.startsWith('/') ? path.posix.resolve(location) : path.win32.resolve(location).toLowerCase()
+    // Reusing a path after a move must not give the replacement the old
+    // project's settings. Older records have only the path to go by.
+    const key = directory && record.folderIdentity && !pathOnly ? directory + '\0' + record.folderIdentity : directory
     let id = ids.get(key)
     if (!id) {
       id = createHash('sha256').update(JSON.stringify([lease.siteId, lease.userId, key])).digest('hex')
@@ -86,6 +91,42 @@ function projectIds(lease: UiAccountLease) {
     }
     return id
   }
+}
+
+// Earlier preferences used just the path, even for records with a disk identity.
+// Only bind a name or alias when the full index agrees on one owner. A read
+// changes only its local copy. The next explicit edit saves the resolved IDs.
+function resolveOldProjectIds(settings: Preferences, records: readonly IndexedConversation[], identify: ReturnType<typeof projectIds>): void {
+  const known = new Set(Object.keys(settings))
+  if (!known.size) return
+  for (const item of Object.values(settings)) {
+    for (const id of item.linked?.ids ?? []) known.add(id)
+  }
+  const resolved = new Map<string, string | null>()
+  for (const record of records) {
+    const old = identify(record, true)
+    if (!known.has(old)) continue
+    const id = identify(record)
+    if (known.has(id) || (resolved.has(old) && resolved.get(old) !== id)) resolved.set(old, null)
+    else resolved.set(old, id)
+  }
+  if (!resolved.size) return
+  for (const [old, item] of Object.entries(settings)) {
+    if (item.linked) item.linked.ids = item.linked.ids.map(id => resolved.get(id) ?? id)
+    const next = resolved.get(old)
+    if (!next) continue
+    delete settings[old]
+    settings[next] = item
+  }
+}
+
+// Only for a fresh selection verified by the native service. Match the
+// lasting identity stored by service-folders, without consuming the grant.
+function selectedFolderIdentity(directory: string): string {
+  if (findReparseComponent(directory)) reject('PROJECT_FOLDER_NOT_FOUND')
+  const info = lstatSync(directory, { bigint: true })
+  if (!info.isDirectory() || info.isSymbolicLink() || !info.ino) reject('PROJECT_FOLDER_NOT_FOUND')
+  return [info.ino, info.birthtimeNs].join(':')
 }
 
 export function createChatProjects(
@@ -108,11 +149,13 @@ export function createChatProjects(
         if (providerId !== undefined) provider(providerId)
         if (!Number.isInteger(limit) || limit < 1 || limit > 200 || (cursor !== undefined && !validId(cursor))) reject('INVALID_INPUT')
         // The optional display settings cannot make the customer's conversations inaccessible.
-        const [{ conversations }, settings] = await Promise.all([
+        const [{ conversations }, settings = {}] = await Promise.all([
           store.read(lease), preferences?.read(lease).catch(() => ({})),
         ])
         scope.check(lease)
-        const page = buildChatProjectPage(conversations, { providerId, cursor, limit }, projectIds(lease), settings)
+        const identify = projectIds(lease)
+        resolveOldProjectIds(settings, conversations, identify)
+        const page = buildChatProjectPage(conversations, { providerId, cursor, limit }, identify, settings)
         return page ?? reject('INVALID_INPUT')
       })
     },
@@ -134,7 +177,9 @@ export function createChatProjects(
         const { conversations } = await store.read(lease)
         scope.check(lease)
         await preferences.update(lease, settings => {
-          const members = groupChatProjects(conversations, projectIds(lease), settings).get(input.projectId)
+          const identify = projectIds(lease)
+          resolveOldProjectIds(settings, conversations, identify)
+          const members = groupChatProjects(conversations, identify, settings).get(input.projectId)
           if (!members || !applyChatProjectUpdate(settings, members, input)) reject('INVALID_INPUT')
         }, () => scope.check(lease))
         return { updated: true as const }
@@ -149,8 +194,10 @@ export function createChatProjects(
         const identify = projectIds(lease)
         const before = await preferences.read(lease)
         scope.check(lease)
-        const original = groupChatProjects((await store.read(lease)).conversations, identify, before).get(projectId)
+        const initial = await store.read(lease)
         scope.check(lease)
+        resolveOldProjectIds(before, initial.conversations, identify)
+        const original = groupChatProjects(initial.conversations, identify, before).get(projectId)
         if (!original || original[0].projectFolder.isDefaultWorkspace) reject('INVALID_INPUT')
         // A fresh, unbound grant is for a future chat only. The native service
         // validates each path component and verifies the same directory again
@@ -161,20 +208,17 @@ export function createChatProjects(
         if (selection.canceled) return selection
         const folder = selection.folder
         if (!folder || folder.isDefaultWorkspace) reject('INVALID_INPUT')
-        const { conversations } = await store.read(lease)
-        scope.check(lease)
         const selected = take(await chat.hosted.inspectFolder(folder.folderId))
         scope.check(lease)
-        const target = identify(selected)
+        const folderIdentity = selectedFolderIdentity(selected.projectPath)
+        const target = identify({ ...selected, folderIdentity })
         await preferences.update(lease, settings => {
-          const groups = groupChatProjects(conversations, identify, settings)
-          const members = groups.get(projectId)
-          if (!members?.some(item => originalIds.has(item.conversationId))) reject('INVALID_INPUT')
+          resolveOldProjectIds(settings, initial.conversations, identify)
           const current = settings[projectId] ?? {}
           if (JSON.stringify(current.linked) !== JSON.stringify(before[projectId]?.linked)) reject('INVALID_INPUT', '项目文件夹已变化，请重新选择。')
           const ids = new Set(current.linked?.ids)
           if (target !== projectId && !ids.has(target)) {
-            if (groups.has(target) || settings[target] || Object.values(settings).some(item => item.linked?.ids.includes(target))) {
+            if (settings[target] || Object.values(settings).some(item => item.linked?.ids.includes(target))) {
               reject('INVALID_INPUT', '这个文件夹已属于另一个项目，请选择其他文件夹。')
             }
             ids.add(target)
@@ -183,7 +227,19 @@ export function createChatProjects(
         }, () => scope.check(lease), async () => {
           scope.check(lease)
           const verified = take(await chat.hosted.inspectFolder(folder.folderId))
-          if (verified.projectPath !== selected.projectPath) reject('PROJECT_FOLDER_NOT_FOUND')
+          scope.check(lease)
+          // A different grant can start a chat while either check is pending.
+          // Check the latest index against the links before this edit, on every retry.
+          const { conversations } = await store.read(lease)
+          scope.check(lease)
+          if (verified.projectPath !== selected.projectPath || selectedFolderIdentity(verified.projectPath) !== folderIdentity) {
+            reject('PROJECT_FOLDER_NOT_FOUND')
+          }
+          const groups = groupChatProjects(conversations, identify, before)
+          if (!groups.get(projectId)?.some(item => originalIds.has(item.conversationId))) reject('INVALID_INPUT')
+          if (target !== projectId && groups.has(target)) {
+            reject('INVALID_INPUT', '这个文件夹已属于另一个项目，请选择其他文件夹。')
+          }
         })
         return selection
       })
