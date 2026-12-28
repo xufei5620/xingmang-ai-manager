@@ -1,5 +1,5 @@
 import type { CompanionDetail, CompanionRunRecord } from '../../../core/companion-contract'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { isRepeatedClick } from '../../ui/deliberate-click'
@@ -26,6 +26,7 @@ interface BotDetailProps {
 function ResumeButton({ replacedPause, onResume }: { replacedPause: boolean; onResume(): ActionResult }) {
   const [pending, run] = usePending()
   const [readyAt, setReadyAt] = useState(replacedPause ? Infinity : -Infinity)
+  const pressedWhileSettling = useRef(false)
   useEffect(() => {
     if (!replacedPause) return
     // 和 useDeliberateClick 一样，画出来再等半秒。外观和鼠标共用一个时间点，卡住时排队的点击也按点下的时间算。
@@ -48,8 +49,12 @@ function ResumeButton({ replacedPause, onResume }: { replacedPause: boolean; onR
       title={settling ? '刚刚暂停，稍后可点击恢复' : undefined}
       disabled={pending}
       aria-busy={pending || undefined}
+      onPointerDown={(event) => {
+        // click 的时间是松手时。按住期间即使按钮亮起，这一次也不能恢复。
+        if (event.isPrimary && event.button === 0) pressedWhileSettling.current = event.timeStamp < readyAt
+      }}
       onClick={(event) => {
-        if (replacedPause && event.detail !== 0 && (isRepeatedClick(event) || event.timeStamp < readyAt)) return
+        if (replacedPause && event.detail !== 0 && (pressedWhileSettling.current || isRepeatedClick(event) || event.timeStamp < readyAt)) return
         run(onResume)
       }}
     ><Icon name="play" size={16} />恢复运行</Button>

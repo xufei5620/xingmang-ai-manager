@@ -2,11 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAiChatService } from '../ai-chat-service'
+import { AppSettingsStore } from '../app-settings'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
-import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
+import { ChatKeyQuotaExhaustedError, createChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { networkFailureMessages } from '../network-failure'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { createServiceContext } from '../system-service-context'
 import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
@@ -518,6 +520,62 @@ describe('stopping', () => {
 })
 
 describe('failures', () => {
+  it.each([
+    ['tidy', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
+    ['draft', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
+    ['tidy', '请求过于频繁', '请求未发出，请稍后重试'],
+  ] as const)('explains a first model list failure for a sub2api %s bot: %s', async (task, message, summary) => {
+    // 历史账号靠已有的聊天密钥列模型，这一步就可能遇到 429，还没交出生成请求。
+    const relayFetch = vi.fn(async () => Response.json({ error: { message: `${message} /private/notes` } }, { status: 429 }))
+    const store = new AppSettingsStore(path.join(kit.userData, 'settings.json'), kit.home)
+    const provisionCliKey = vi.fn(async () => { throw new Error('unexpected provisioning') })
+    const credentials = createChatCredentialCoordinator({
+      accountService: {
+        getActiveSiteId: () => 'solov-api',
+        getSessionState: () => ({ authenticated: true, account: { userId: 7, username: 'tester', group: null, role: null, quota: null, usedQuota: null } }),
+        listUsableGroups: async () => [{ name: 'other', description: '', ratio: 1 }],
+        listKeys: async () => ({ page: 1, pageSize: 10, total: 0, keys: [] }),
+        provisionCliKey,
+      },
+      keyStore: {
+        read: async () => [{ userId: 7, group: 'other', keyId: 1, keyName: 'xingmang-chat', key: 'fake' }],
+        captureRevision: () => 0, upsert: async () => false, remove: async () => undefined,
+      },
+      modelService: createServiceContext(store, { relayFetch, getRelaySiteId: () => 'solov-api' }),
+    })
+    const completeOnce = vi.fn(async () => { throw new Error('unexpected generation') })
+    kit.answer = createUnattendedModelClient({
+      chat: { completeOnce }, listGroups: credentials.listGroups,
+      listModels: async (group) => (await credentials.prepareGroup(group)).models,
+      currentAccount: () => ({ userId: 7, epoch: 1 }),
+    }).complete
+    // Bot 和草稿都在保存后通知页面，慢盘上也等到这次失败真的记下来。
+    const failureSaved = new Promise<void>((resolve) => {
+      const unsubscribe = service.subscribe((event) => {
+        if (event.type === 'companion-changed' && event.detail.currentRun?.outcome === 'failed'
+          || event.type === 'draft-changed' && event.draft.phase === 'failed') {
+          unsubscribe()
+          resolve()
+        }
+      })
+    })
+    if (task === 'tidy') {
+      kit.write('a.pdf')
+      const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+      unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+      await failureSaved
+      const failed = unwrap(await service.getCompanion({ companionId }))
+      expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    } else {
+      unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
+      await failureSaved
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ phase: 'failed', failureMessage: summary })
+    }
+    expect(relayFetch).toHaveBeenCalledTimes(1)
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(completeOnce).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['new-api', null, '', '请求未发出'],
     ['new-api', 403, 'token quota is not enough', 'AI 服务未接受请求'],
