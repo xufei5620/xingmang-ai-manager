@@ -85,4 +85,25 @@ export default function register({ check, open }) {
     assert.ok(await colors('邀请好友1_首页') > 0)
     assert.ok(await colors('邀请好友_深色') < 0)
   })
+
+  check('flying bots stay clear of the title bar buttons at the top of their flight', async (page) => {
+    await page.setViewportSize(compact)
+    await open('应用7_Bot_执行中', '.bots-overview .bots-bird.fly')
+    const birds = page.locator('.bots-overview .bots-bird.fly')
+    await birds.evaluateAll((nodes) => {
+      for (const bird of nodes) {
+        for (const flight of bird.getAnimations()) {
+          flight.pause()
+          flight.currentTime = flight.effect.getTiming().duration / 2
+        }
+      }
+    })
+    for (const bird of await birds.all()) {
+      const box = await bird.boundingBox()
+      for (const target of ['.xm-window-controls', '.bots-create']) {
+        const button = await page.locator(target).boundingBox()
+        assert.ok(box.x + box.width <= button.x || box.x >= button.x + button.width || box.y >= button.y + button.height, target)
+      }
+    }
+  })
 }
