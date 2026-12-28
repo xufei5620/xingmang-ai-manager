@@ -2,7 +2,9 @@
 # 应「整条发版搬上 GitHub」的要求添加）。
 #
 # 与 package-for-testing.yml 的分工：那条出的是给发布者自己装机验收的包，产物只
-# 躺在 Actions artifact 里；这条把包送到客户会更新到的地方。
+# 躺在 Actions artifact 里；这条默认把包送到客户会更新到的地方。
+# 勾选 archive_only 时只预存双站 Windows、Mac 回退档案。archive 和 publish 互斥，
+# 两者用同一套下载、签名和检查步骤，只有 publish 能切换根清单、触发镜像同步。
 #
 # ## 为什么这条工作流可以自动上传，而 release-build.yml 明说不行
 #
@@ -28,16 +30,14 @@
 # runner 现场生成的一次性身份（见 package-for-testing.yml）**绝不能**进更新源：老用户的
 # 机器不认它会拒绝更新，新装用户拿到的又是一个没人认得的发布者。本工作流不走那条路径。
 #
-# ## 两个站，两套包（0.2.27 起）
+# ## 各站独立发布
 #
-# yoyo 2026-12-03 选「两包」：每一版 Windows 和 macOS 都出两套。星芒站那套跟原来一样；历史站那套
-# （XINGMANG_PACKAGE_SITE=api）打开默认历史账号，读它自己的更新目录 xingmang-manager-api/。两套的
+# scripts/release-sites.cjs 随代码评审，1.0 只发星芒站。未选中的站不出包，上传前后核对它的
+# 两份清单和状态文件没有变化。历史站（XINGMANG_PACKAGE_SITE=api）使用 xingmang-manager-api/。
 # 安装文件同名，所以各进各的目录，各有一份清单、一份 service-status.json（撤回、放量、最低版本各管各的）。
 #
-# 批准次数不变，还是上面那两次：Windows 两套是同一个出包作业的两条腿，不读 secret、不挂环境；Mac 两套
-# 在同一个 macos-build 作业里先后出（另开一个挂 release 环境的作业就得多批一次）；上传还是一个 publish
-# 作业，按站各做一遍。顺序照旧「先安装包 → 逐字节核对 → 放量 → 最后换清单」，每一步两个站都过了才进
-# 下一步，所以一个站停下时另一个站的客户也还看不到新版本。Linux 还没有历史站那套
+# 批准次数仍为两次。一起发布时 Windows 并行出包，Mac 在同一个作业依次出包。
+# 先传所选站的安装包，逐字节核对后写放量，最后换清单。Linux 还没有历史站那套
 # （electron-builder.config.cjs 不让出），只进星芒站的目录。
 #
 # 两套包只靠出包那一步的一个环境变量分开，产物校验照同一个变量算期望值：少写一行就出成两套星芒站
@@ -45,8 +45,7 @@
 # 上传前再逐个比一遍两套安装文件的 SHA-512（scripts/publish-guard.cjs 的 --other-site），有一个一样就不传。
 #
 # GitHub 发布页和 Sentry 对照表还只认星芒站那套：两套文件同名，发布页挂不下两份；两套的 JS 是同一份
-# 源码同样编出来的，对照表一份就够。COS 同步（教程页的国内下载）两套都传，各进各的目录、各写各的
-# 清单（cos-sync、cos-sync-api 两个作业）。出处证明两套都签。
+# 源码同样编出来的，对照表一份就够。COS 和出处证明只处理本次实际发布的站。
 #
 # ## Linux：先出包，开关打开才对外发
 #
@@ -128,6 +127,10 @@ on:
           - '50: 先推给一半电脑'
           - '0: 先不自动推，只给自己点「检查更新」的人'
           - '100: 全部放开（只给快修：客户正卡着、要强制更新的）'
+      archive_only:
+        description: '只存档，不推给客户（平台请选择 both，忽略上面的放量比例）'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -151,6 +154,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    outputs:
+      sites: ${{ steps.targets.outputs.sites }}
+      xm: ${{ steps.targets.outputs.xm }}
+      api: ${{ steps.targets.outputs.api }}
+      windows_matrix: ${{ steps.targets.outputs.windows_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,12 +168,21 @@ jobs:
         with:
           node-version: 22
 
+      - name: Select release sites from the checked-out version
+        id: targets
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
+        run: node scripts/release-sites.cjs >> "$GITHUB_OUTPUT"
+
       - name: Decide what to do with the release tag
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           CONFIRM_VERSION: ${{ inputs.confirm_version }}
           PLATFORMS: ${{ inputs.platforms }}
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
+          SITES: ${{ steps.targets.outputs.sites }}
           PUBLISH_LINUX: ${{ vars.XINGMANG_PUBLISH_LINUX }}
           # 代码里的 Linux 暂停（LINUX_PUBLISH_HOLD）：在这里加一行非空的值，仓库变量开着也不许这次
           # 带 Linux 对外发。代码只能把 Linux 关上、打不开它（打开仍只认仓库变量）。2026-11-09 yoyo
@@ -174,6 +191,14 @@ jobs:
           SHIPPED_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          case "$SITES" in
+            xm|api|'xm api') ;;
+            *) echo '::error::没有有效的发布站点'; exit 1 ;;
+          esac
+          if [ "${ARCHIVE_ONLY:-}" = true ] && { [ "$PLATFORMS" != both ] || [ "$SITES" != 'xm api' ]; }; then
+            echo '::error::只存档需要两个站的 Windows 和 macOS 四份清单，请选 both'
+            exit 1
+          fi
           # 只选 linux 而 Linux 开关没开：publish 作业整个跳过，这次什么都不对外发，也就
           # 不占 tag。开关照 GitHub 表达式的规矩不分大小写。
           publish_linux=$(printf '%s' "$PUBLISH_LINUX" | tr '[:upper:]' '[:lower:]')
@@ -185,7 +210,7 @@ jobs:
           # Linux 暂停期间开关却开着、这次又选了 Linux：publish 的 if 和下载那一步直接读仓库变量，
           # 这里改不了它们，只能在占 tag、出包之前停下。选 both 重新触发就只发 Windows 与 macOS，
           # 开关关着时选 all 也照常（Linux 只出包、不上传）。
-          if [ -n "${LINUX_PUBLISH_HOLD:-}" ] && [ "$publish_linux" = 'true' ] \
+          if [ "$SITES" != api ] && [ -n "${LINUX_PUBLISH_HOLD:-}" ] && [ "$publish_linux" = 'true' ] \
             && { [ "$PLATFORMS" = 'all' ] || [ "$PLATFORMS" = 'linux' ]; }; then
             echo "::error::Linux 暂停对外发（$LINUX_PUBLISH_HOLD），可仓库变量 XINGMANG_PUBLISH_LINUX 还开着、这次又选了 $PLATFORMS；什么都没动。选 both 重新触发（只发 Windows 与 macOS），或者先删掉这个变量"
             exit 1
@@ -238,7 +263,8 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           release_exists=false
-          if [ -n "$existing" ] && [ "$existing" != "$SHIPPED_SHA" ]; then
+          # tag 不见了也要查 Release，不能把发过的版本重新占到另一个提交上。
+          if [ "$existing" != "$SHIPPED_SHA" ]; then
             # 列表没有这个版本时回空，和「查不了」分得开。这个作业有写权限，草稿也看得见：
             # 草稿只会出现在上过更新源之后的收尾那一步，算「发过」。
             if ! releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name'); then
@@ -254,7 +280,7 @@ jobs:
             local base=$1 directory=$2 where=$3 manifest code
             mkdir -p "$directory"
             for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 60 --output "$directory/$manifest" \
+              code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$directory/$manifest" \
                 --write-out '%{http_code}' "$base/$manifest")
               case "$code" in
                 200) ;;
@@ -262,7 +288,7 @@ jobs:
                 *) echo "::error::读取${where}线上 $manifest 失败（HTTP $code），确认不了这个版本有没有发过；什么都没动"; exit 1 ;;
               esac
             done
-            code=$(curl --silent --show-error --max-time 30 --output "$directory/service-status.json" \
+            code=$(curl --silent --show-error --max-time 30 --max-filesize 16384 --output "$directory/service-status.json" \
               --write-out '%{http_code}' "$base/service-status.json")
             case "$code" in
               200) ;;
@@ -270,25 +296,30 @@ jobs:
               *) echo "::error::读取${where}线上 service-status.json 失败（HTTP $code），确认不了这个版本有没有被撤回；什么都没动"; exit 1 ;;
             esac
           }
-          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          live="$RUNNER_TEMP/release-tag-live"
-          read_feed "${base%/}" "$live" ''
-          status_file=''
-          if [ -f "$live/service-status.json" ]; then status_file="$live/service-status.json"; fi
-          # 历史站那套（开头「两个站，两套包」）在它自己的目录里：这一版在那边撤回过、清单已经更高或者已经是它，
-          # 一样停下。只出 Linux 时没有历史站那套，不看它。
-          if [ "$PLATFORMS" = 'linux' ]; then
-            plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
-              --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file")
-          else
-            api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
-            api_live="$RUNNER_TEMP/release-tag-live-api"
-            read_feed "${api_base%/}" "$api_live" '历史站'
-            api_status_file=''
-            if [ -f "$api_live/service-status.json" ]; then api_status_file="$api_live/service-status.json"; fi
-            plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
-              --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file" \
-              --api-live-dir "$api_live" --api-status "$api_status_file")
+          # tag 是两站共用的。单发时也读另一站，只有所选站参与本次升级的版本高低判断。
+          feeds=()
+          for site in xm api; do
+            case "$site" in
+              xm) where=''; flag='' ;;
+              api) where=历史站; flag='api-' ;;
+            esac
+            base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, process.argv[1])" "$site")
+            live="$RUNNER_TEMP/release-tag-live-$site"
+            read_feed "${base%/}" "$live" "$where"
+            feeds+=("--${flag}live-dir" "$live")
+            if [ -f "$live/service-status.json" ]; then feeds+=("--${flag}status" "$live/service-status.json"); fi
+          done
+          plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
+            --tag-target "$existing" --release-exists "$release_exists" --sites "$SITES" "${feeds[@]}")
+          # 仍检查两站已发版本和撤回名单。存档不建、不挪 tag，也不展示放量计划。
+          if [ "${ARCHIVE_ONLY:-}" = true ]; then
+            if [ -n "$existing" ] && [ "$existing" != "$SHIPPED_SHA" ]; then
+              echo "::error::$tag 已指向其他提交，不能存档"
+              exit 1
+            fi
+            echo "### $version 只存档，不推给客户（Windows 和 macOS 两站，不改放量）" >> "$GITHUB_STEP_SUMMARY"
+            echo 'action=none' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           printf '%s\n' "$plan"
           printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
@@ -447,16 +478,10 @@ jobs:
     # 这个作业不读任何 secret，也不挂 environment：它只是出包。凭据集中在 publish
     # 作业里，那里才有需要保护的东西。
     timeout-minutes: 120
-    # 两个站各出一套（开头「两个站，两套包」），两条腿同时跑。一条红了另一条也停：只有一个站的
-    # Windows 包，这一版就不该往外发，publish 要的是整个作业成功。
+    # 只为这版要发的站开作业。同发两站时，任何一站失败都会挡住发布。
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - site: xm
-            artifact: windows-release
-          - site: api
-            artifact: windows-release-api
+      matrix: ${{ fromJSON(needs.release-tag.outputs.windows_matrix) }}
     name: windows-build (${{ matrix.site }})
     outputs:
       version: ${{ steps.metadata.outputs.version }}
@@ -505,6 +530,8 @@ jobs:
       # 老客户升级以后也用不上，先停下，让发版的人跑一次 acceleration-nodes。只读客户端也在读的公开文件，
       # 不用任何凭据；读不到也停下（#493）。脚本用编译好的客户端代码校验，所以排在编译之后。
       - name: Refuse a bundle the live online acceleration nodes would override
+        env:
+          XINGMANG_PACKAGE_SITE: ${{ matrix.site }}
         run: node scripts/acceleration-nodes.cjs check --summary "$env:GITHUB_STEP_SUMMARY"
 
       - name: Prepare the private acceleration bundle
@@ -803,7 +830,13 @@ jobs:
 
       # 同 windows-build（#1359）：只发 Mac 时只有这里拦得住。
       - name: Refuse a bundle the live online acceleration nodes would override
-        run: node scripts/acceleration-nodes.cjs check --summary "$GITHUB_STEP_SUMMARY"
+        env:
+          SITES: ${{ needs.release-tag.outputs.sites }}
+        run: |
+          set -euo pipefail
+          for site in $SITES; do
+            XINGMANG_PACKAGE_SITE="$site" node scripts/acceleration-nodes.cjs check --summary "$GITHUB_STEP_SUMMARY"
+          done
 
       # 两个架构各准备一份：Mac 的资源清单里记着架构，内核也是按架构的 Mach-O，
       # 混用会被打包前的校验直接拒掉。
@@ -825,6 +858,7 @@ jobs:
         run: node scripts/macos-release-keychain.cjs --import --state "$SIGNING_STATE"
 
       - name: Build and verify the macOS packages with the published identity
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         # 签名预检会把这张证书的 SHA-256 跟 scripts/macos-published-signing-identity.cjs
         # 里登记的已发布身份对账，对不上直接失败 —— 换证书就是全部已装 Mac 客户静默
         # 失去自动更新，这一关是专门用来挡住它的。
@@ -837,6 +871,7 @@ jobs:
         run: npm run dist:mac:free -- --acceleration-arm64 "$ACCELERATION_ARM64" --acceleration-x64 "$ACCELERATION_X64"
 
       - name: Launch the packaged macOS app and require it to stay alive
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         # 2026-09-19 那份每一项产物校验都绿的包，装上去一启动就被 dyld 杀掉。读产物
         # 的检查看不见这件事，只有真的把它跑起来才看得见。
         timeout-minutes: 6
@@ -857,6 +892,7 @@ jobs:
           fi
 
       - name: Launch the Intel package through Rosetta and require it to stay alive
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         timeout-minutes: 6
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
@@ -866,6 +902,7 @@ jobs:
       # 门禁从头再跑一遍，出到另一个目录，两套不会混。XINGMANG_PACKAGE_SITE 只认精确的 xm 或 api，拼错了
       # 出包脚本直接拒绝，不会悄悄出成星芒站的。
       - name: Build and verify the history-site macOS packages with the published identity
+        if: ${{ needs.release-tag.outputs.api == 'true' }}
         timeout-minutes: 75
         env:
           CSC_NAME: ${{ secrets.CSC_NAME }}
@@ -877,12 +914,14 @@ jobs:
         run: npm run dist:mac:free -- --acceleration-arm64 "$ACCELERATION_ARM64" --acceleration-x64 "$ACCELERATION_X64"
 
       - name: Launch the packaged history-site macOS app and require it to stay alive
+        if: ${{ needs.release-tag.outputs.api == 'true' }}
         timeout-minutes: 6
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: node e2e/macos-launch-smoke.mjs "release-free-api-$PACKAGE_VERSION"
 
       - name: Launch the history-site Intel package through Rosetta and require it to stay alive
+        if: ${{ needs.release-tag.outputs.api == 'true' }}
         timeout-minutes: 6
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
@@ -890,14 +929,15 @@ jobs:
 
       # 两套都出完、启动过了，拆开各自要发出去的 zip（自动更新装的就是它，跟 dmg 里是同一个 .app）看一眼：
       # 更新地址和包里写的站都得是这一套的站。出包那一步只靠 XINGMANG_PACKAGE_SITE 分站，产物校验也照它算
-      # 期望值，它没传到时校验照样全绿（开头「两个站，两套包」）。
+      # 期望值，它没传到时校验照样全绿。
       - name: Confirm each set of macOS packages belongs to its own site
         env:
+          SITES: ${{ needs.release-tag.outputs.sites }}
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          for site in xm api; do
+          for site in $SITES; do
             if [ "$site" = api ]; then directory="release-free-api-$PACKAGE_VERSION"; else directory="release-free-$PACKAGE_VERSION"; fi
             checked=0
             for zip in "$directory"/*.zip; do
@@ -930,6 +970,7 @@ jobs:
           fi
 
       - name: Print artifact checksums
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: cat "release-free-$PACKAGE_VERSION/SHA256SUMS"
@@ -937,11 +978,13 @@ jobs:
       # 单独一步：两套文件同名，混在上面那一步里，发布者照 docs/RELEASING.md 把那一步的输出交给 dl:publish
       # 核对时，同一个名字会有两个 SHA-256。
       - name: Print the history-site artifact checksums
+        if: ${{ needs.release-tag.outputs.api == 'true' }}
         env:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: cat "release-free-api-$PACKAGE_VERSION/SHA256SUMS"
 
       - name: Upload the macOS release artifacts for the publish job
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-release-${{ steps.metadata.outputs.version }}
@@ -954,6 +997,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload the history-site macOS release artifacts for the publish job
+        if: ${{ needs.release-tag.outputs.api == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-release-api-${{ steps.metadata.outputs.version }}
@@ -967,6 +1011,7 @@ jobs:
 
       # 两个架构的包是同一次编译出来的，对照表只有一份（sentry-sourcemaps 传给两个 dist）。
       - name: Upload the source maps for the Sentry job
+        if: ${{ needs.release-tag.outputs.xm == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sourcemaps-macos-${{ steps.metadata.outputs.version }}
@@ -990,7 +1035,7 @@ jobs:
   # 那一步最多吃掉的 13 分钟和测试往后的增长，只有真卡住时才用得上。
   linux-checks:
     needs: release-tag
-    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'linux' }}
+    if: ${{ needs.release-tag.outputs.xm == 'true' && (inputs.platforms == 'all' || inputs.platforms == 'linux') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -1050,7 +1095,7 @@ jobs:
   # 不装 Electron：夹具套件只起 Chromium，ci-ensure-electron-binary.test.cjs 管着。
   linux-renderer-v2-browser:
     needs: release-tag
-    if: ${{ inputs.platforms == 'all' || inputs.platforms == 'linux' }}
+    if: ${{ needs.release-tag.outputs.xm == 'true' && (inputs.platforms == 'all' || inputs.platforms == 'linux') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -1234,12 +1279,13 @@ jobs:
     # GitHub 比较字符串不分大小写，TRUE、True 也算打开。
     if: >-
       ${{ !cancelled()
+      && !inputs.archive_only
       && needs.release-tag.result == 'success'
       && ((inputs.platforms != 'all' && inputs.platforms != 'both' && inputs.platforms != 'windows')
         || needs.windows-build.result == 'success')
       && ((inputs.platforms != 'all' && inputs.platforms != 'both' && inputs.platforms != 'macos')
         || needs.macos-build.result == 'success')
-      && (vars.XINGMANG_PUBLISH_LINUX != 'true'
+      && (needs.release-tag.outputs.xm == 'false' || vars.XINGMANG_PUBLISH_LINUX != 'true'
         || (inputs.platforms != 'all' && inputs.platforms != 'linux')
         || needs.linux-build.result == 'success')
       && (needs.windows-build.result == 'success' || needs.macos-build.result == 'success'
@@ -1262,6 +1308,8 @@ jobs:
       contents: write
     timeout-minutes: 60
     outputs:
+      xm: ${{ needs.release-tag.outputs.xm }}
+      api: ${{ needs.release-tag.outputs.api }}
       # 这次实际发没发 Linux。cos-sync 照它决定同不同步 Linux：cos-sync 可能排队几个小时，
       # 重跑时更可能已经过了好几天，到那时再看 XINGMANG_PUBLISH_LINUX，开关一变就会把这次
       # 没发的 Linux 包同步出去。
@@ -1278,16 +1326,20 @@ jobs:
       # 「Resolve the address clients will actually fetch from」那一步核。
       API_OBJECT_PREFIX: xingmang-manager-api
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &release-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - &release-node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci --registry=https://registry.npmjs.org/
+      - &release-dependencies
+        run: npm ci --registry=https://registry.npmjs.org/
 
-      - name: Fail early when the R2 credentials are not configured
+      - &check-storage
+        name: Fail early when the R2 credentials are not configured
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -1304,14 +1356,16 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.windows-build.result == 'success' }}
+      - &windows-xm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.windows-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         with:
           name: windows-release-${{ needs.windows-build.outputs.version }}
           path: release-artifacts
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.macos-build.result == 'success' }}
+      - &macos-xm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         with:
           name: macos-release-${{ needs.macos-build.outputs.version }}
           path: release-artifacts
@@ -1320,26 +1374,69 @@ jobs:
       # 清单和 Release 附件都只按 release-artifacts 里实际有什么来做。
       - id: linux-artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}
+        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         with:
           pattern: linux-release-*-${{ needs.linux-build.outputs.version }}
           merge-multiple: true
           path: release-artifacts
 
-      # 历史站那套：Windows、macOS 出包作业每次都出两套，历史站那套下到 release-artifacts-api，下面
-      # 每一步按站各做一遍、传进它自己的目录。Linux 只出星芒站那套。排在 Linux 后面：前三次下载
-      # 照旧是星芒站那套，cos-sync 同步的就是这三份；这两份由 cos-sync-api 另传进 COS 的历史站目录。
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.windows-build.result == 'success' }}
+      # 历史站有独立的产物目录，不能把同名安装包下到星芒站那套里面。
+      - &windows-api
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.windows-build.result == 'success' && needs.release-tag.outputs.api == 'true' }}
         with:
           name: windows-release-api-${{ needs.windows-build.outputs.version }}
           path: release-artifacts-api
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.macos-build.result == 'success' }}
+      - &macos-api
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.api == 'true' }}
         with:
           name: macos-release-api-${{ needs.macos-build.outputs.version }}
           path: release-artifacts-api
+
+      - &resolve-feed
+        name: Resolve the address clients will actually fetch from
+        id: feed
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
+          SITES: ${{ needs.release-tag.outputs.sites }}
+        run: |
+          set -euo pipefail
+          # 签名前重读这一提交的范围。不能用「目录里有什么」决定这次发什么。
+          expected=$(node -p "require('./scripts/release-sites.cjs').buildReleasePlan(require('./package.json').version, process.env.PLATFORMS, process.env.ARCHIVE_ONLY === 'true').sites")
+          if [ "$SITES" != "$expected" ]; then
+            echo '::error::出包站点与仓库的发布范围不一致，线上什么都没改'
+            exit 1
+          fi
+          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
+          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+          base=${base%/}
+          api_base=${api_base%/}
+          if [ "${base##*/}" != "$OBJECT_PREFIX" ] || [ "${api_base##*/}" != "$API_OBJECT_PREFIX" ]; then
+            echo "::error::更新目录（$base、$api_base）和上传用的前缀（$OBJECT_PREFIX、$API_OBJECT_PREFIX）对不上，线上什么都没改"
+            exit 1
+          fi
+          for site in xm api; do
+            case "$site" in xm) dir=release-artifacts; label=星芒站 ;; api) dir=release-artifacts-api; label=历史站 ;; esac
+            if [[ " $SITES " != *" $site "* ]]; then
+              [ ! -e "$dir" ] || { echo "::error::不该出现${label}的产物，线上什么都没改"; exit 1; }
+              continue
+            fi
+            for manifest in latest.yml latest-mac.yml; do
+              case "$PLATFORMS/$manifest" in
+                linux/*|windows/latest-mac.yml|macos/latest.yml)
+                  [ ! -e "$dir/$manifest" ] || { echo "::error::${label}多了 $manifest，线上什么都没改"; exit 1; } ;;
+                *) [ -s "$dir/$manifest" ] || { echo "::error::${label}缺少 $manifest，线上什么都没改"; exit 1; } ;;
+              esac
+            done
+          done
+          {
+            echo "base=$base"
+            echo "api_base=$api_base"
+            echo "sites=$SITES"
+          } >> "$GITHUB_OUTPUT"
 
       # 往更新目录写任何东西之前，先给 Windows 清单签名（更新包签名，见
       # electron/update-package-signature.ts）。Windows 安装包没有 Authenticode 签名，
@@ -1348,35 +1445,49 @@ jobs:
       # 放在同版本检查之前：重跑同一次发布时签出的字节一模一样（Ed25519 是确定性的），
       # 检查照样认得出是同一批文件。脚本会先确认这把私钥对得上客户端内置的公钥。
       # Mac 在分架构合并、改成发行文件名后另签。0.2.28 客户端仍按原生证书验包。
-      # 两个站的 latest.yml 都签：两套包内置的是同一把公钥，历史站那套缺签名一样拒装。
+      # 本次发布的各站 latest.yml 都签：两套包内置的是同一把公钥，历史站那套缺签名一样拒装。
       # 每一项签两个：老格式的给 0.2.26 及更早的客户端，带站名的给 0.2.27 起的客户端（只认签着
       # 自己那一站的）。两套包同版本、同文件名、同一把钥匙，--site 不能写反：写反了那一站的新客户端全体拒装。
-      - name: Sign the Windows update manifest
+      - &sign-windows
+        name: Sign the Windows update manifest
         if: ${{ needs.windows-build.result == 'success' }}
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest.yml" --site xm
-          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest.yml" --site api
+          if [[ " $SITES " == *' xm '* ]]; then
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest.yml" --site xm
+          fi
+          if [[ " $SITES " == *' api '* ]]; then
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest.yml" --site api
+          fi
 
-      - name: Sign the macOS update manifests
+      - &sign-macos
+        name: Sign the macOS update manifests
         if: ${{ needs.macos-build.result == 'success' }}
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest-mac.yml" --site xm
-          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest-mac.yml" --site api
+          if [[ " $SITES " == *' xm '* ]]; then
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest-mac.yml" --site xm
+          fi
+          if [[ " $SITES " == *' api '* ]]; then
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest-mac.yml" --site api
+          fi
 
       # 对最终 YAML 逐站验双签并记录整份文件的 SHA-256，覆盖未纳入签名的系统下限等字段。
-      - name: Verify the merged macOS update manifests
+      - &verify-macos
+        name: Verify the merged macOS update manifests
         id: mac-verified
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           MACOS_BUILT: ${{ needs.macos-build.result == 'success' }}
         run: |
           set -euo pipefail
-          for site in xm api; do
+          for site in $SITES; do
             case "$site" in xm) dir=release-artifacts ;; api) dir=release-artifacts-api ;; esac
             if [ "$MACOS_BUILT" != true ]; then
               [ ! -e "$dir/latest-mac.yml" ] || { echo "::error::出现未经发布签名的 Mac 清单"; exit 1; }
@@ -1413,40 +1524,35 @@ jobs:
             sha256sum "$directory"/*
           done
 
-      - name: Resolve the address clients will actually fetch from
-        id: feed
-        # 更新地址随版本迁移过一次（update-release-utils.cjs 的 resolveUpdateUrlForVersion），
-        # 在这里抄一份字面量就等于埋下「下次迁移后复核的是旧地址」。
-        #
-        # sites 是这次要发的站，下面每一步按它挨个做：Windows 或 macOS 出了包就是两个站（出包作业
-        # 每次都出两套），只发 Linux 时只有星芒站。两个目录也核一遍跟上传用的前缀对得上：对不上
-        # 就是一边改了另一边没改，传上去的东西客户读不到。
+      # 这一步也要早于补建 tag。只存档必定选中两站，没有未选站需要读。
+      # 维护页也可能两次都回 HTTP 200。两次都先解析，比较用原始字节，不打印文件内容。
+      - &snapshot-excluded
+        name: Snapshot the excluded feed before the first upload
+        id: protected
         env:
-          BOTH_SITES: ${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}
-        run: |
+          SITES: ${{ steps.feed.outputs.sites }}
+          PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          PHASE: before
+        run: &check-excluded-feed |
           set -euo pipefail
-          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
-          base=${base%/}
-          api_base=${api_base%/}
-          if [ "${base##*/}" != "$OBJECT_PREFIX" ] || [ "${api_base##*/}" != "$API_OBJECT_PREFIX" ]; then
-            echo "::error::更新目录（$base、$api_base）和上传用的前缀（$OBJECT_PREFIX、$API_OBJECT_PREFIX）对不上，线上什么都没改"
-            exit 1
-          fi
-          if [ "$BOTH_SITES" = true ]; then
-            if [ ! -f release-artifacts-api/latest.yml ] && [ ! -f release-artifacts-api/latest-mac.yml ]; then
-              echo "::error::这次出了 Windows 或 macOS 的包，却没有历史站那套，线上什么都没改"
-              exit 1
+          case "$SITES" in
+            xm) base=$API_PUBLIC_BASE; site=api ;;
+            api) base=$PUBLIC_BASE; site=xm ;;
+            'xm api') exit 0 ;;
+            *) echo '::error::没有有效的发布站点'; exit 1 ;;
+          esac
+          for name in latest.yml latest-mac.yml service-status.json; do
+            file="$RUNNER_TEMP/excluded-$site-$PHASE-$name"
+            code=$(curl --silent --show-error --max-time 60 --max-filesize 4194304 --output "$file" --write-out '%{http_code}' "$base/$name")
+            if [ "$code" != 200 ] || [ ! -s "$file" ]; then
+              echo "::error::无法读取未发布站点 $site 的 $name（HTTP $code），不能确认原件"; exit 1
             fi
-            sites='xm api'
-          else
-            sites='xm'
-          fi
-          {
-            echo "base=$base"
-            echo "api_base=$api_base"
-            echo "sites=$sites"
-          } >> "$GITHUB_OUTPUT"
+            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name"
+            if [ "$PHASE" = after ] && ! cmp -s "$RUNNER_TEMP/excluded-$site-before-$name" "$file"; then
+              echo "::error::未发布站点 $site 的 $name 内容发生变化，请立即核对"; exit 1
+            fi
+          done
 
       # 第零步：往更新目录写任何东西之前，确认这一版可以发（#493）。放在上传前而不是
       # 收尾：只发 Mac 时原来要到最后打 tag 才发现版本号撞车，线上的 Mac 包那时已经被
@@ -1466,8 +1572,10 @@ jobs:
       # 两套包要发的平台得一样（星芒站有 latest-mac.yml、历史站没有，就是历史站那套漏下了）；历史站的
       # 每份清单都和星芒站同名的那份比一遍（publish-guard.cjs 的 --other-site），引用的安装文件有一个
       # 字节不差就停下，那是两套出成了同一套。
-      - name: Refuse to overwrite a version that already shipped
+      - &guard-release
+        name: Refuse to overwrite a version that already shipped
         env:
+          ARCHIVE_ONLY: ${{ inputs.archive_only }}
           GH_TOKEN: ${{ github.token }}
           SHIPPED_SHA: ${{ github.sha }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
@@ -1511,23 +1619,20 @@ jobs:
             exit 1
           fi
           # 两套包要发的平台一样：Windows、macOS 两个站都有，Linux 只有星芒站。
-          case " $SITES " in
-            *' api '*)
-              for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-                if [ -f "release-artifacts-api/$manifest" ]; then
-                  case "$manifest" in
-                    latest-linux*) echo "::error::历史站那套里有 $manifest，Linux 只发星芒站那套，线上什么都没改"; exit 1 ;;
-                  esac
-                  [ -f "release-artifacts/$manifest" ] || { echo "::error::历史站那套有 $manifest、星芒站那套没有，两个站要一起发，线上什么都没改"; exit 1; }
-                else
-                  case "$manifest" in
-                    latest-linux*) ;;
-                    *) [ ! -f "release-artifacts/$manifest" ] || { echo "::error::星芒站那套有 $manifest、历史站那套没有，两个站要一起发，线上什么都没改"; exit 1; } ;;
-                  esac
+          if [[ " $SITES " == *' api '* ]]; then
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              if [ -f "release-artifacts-api/$manifest" ]; then
+                case "$manifest" in
+                  latest-linux*) echo "::error::历史站那套里有 $manifest，Linux 只发星芒站那套，线上什么都没改"; exit 1 ;;
+                esac
+                if [ "$SITES" = 'xm api' ] && [ ! -f "release-artifacts/$manifest" ]; then
+                  echo "::error::历史站那套有 $manifest、星芒站那套没有，两个站要一起发，线上什么都没改"; exit 1
                 fi
-              done
-              ;;
-          esac
+              elif [ "$SITES" = 'xm api' ] && [[ "$manifest" != latest-linux* ]] && [ -f "release-artifacts/$manifest" ]; then
+                echo "::error::星芒站那套有 $manifest、历史站那套没有，两个站要一起发，线上什么都没改"; exit 1
+              fi
+            done
+          fi
           # 不用数组传参：macOS 自带的 bash 3.2 在 set -u 下把空数组当成未定义变量。可选的参数用
           # ${x:+…}，没有值时整个不出现。
           for site in $SITES; do
@@ -1556,7 +1661,7 @@ jobs:
                 *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），确认不了会不会覆盖已发布的版本，线上什么都没改"; exit 1 ;;
               esac
               other=''
-              if [ "$site" = api ]; then other="release-artifacts/$manifest"; fi
+              if [ "$site" = api ] && [ "$SITES" = 'xm api' ]; then other="release-artifacts/$manifest"; fi
               node scripts/publish-guard.cjs --site "$site" --local "$dir/$manifest" --name "$manifest" \
                 ${live:+--live "$live"} ${status_file:+--status "$status_file"} ${other:+--other-site "$other"}
               checked=$((checked + 1))
@@ -1567,7 +1672,7 @@ jobs:
             fi
           done
           # 都过了才补建 tag：停在上面的，不该把别人删掉的 tag 又建回来。
-          if [ -z "$existing" ]; then
+          if [ -z "$existing" ] && [ "${ARCHIVE_ONLY:-}" != true ]; then
             if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f "ref=refs/tags/$tag" -f "sha=$SHIPPED_SHA" --silent; then
               echo "::error::$tag 不在了，这个令牌也补建不了（多半是出包之后 main 改过工作流文件），线上什么都没改。请用有 workflow 权限的账号把 $tag 建在 $SHIPPED_SHA 上（gh api --method POST repos/$GITHUB_REPOSITORY/git/refs -f ref=refs/tags/$tag -f sha=$SHIPPED_SHA），再用 Re-run failed jobs 重跑；或者从最新的 main 重新触发"
@@ -1696,7 +1801,7 @@ jobs:
               200) ;;
               404)
                 rm -f "$current"
-                if [ "$site" = api ] && [ -f "$RUNNER_TEMP/rollout-current.json" ]; then
+                if [ "$site" = api ] && [ "$SITES" = 'xm api' ] && [ -f "$RUNNER_TEMP/rollout-current.json" ]; then
                   seed="$RUNNER_TEMP/rollout-current.json"
                   echo "${label}线上还没有 service-status.json，照星芒站线上那份抄一份"
                 else
@@ -1718,10 +1823,16 @@ jobs:
       - name: Sign the release guard before it goes up
         if: ${{ steps.rollout.outputs.write == 'true' }}
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          for file in "$RUNNER_TEMP/rollout-status.json" "$RUNNER_TEMP/rollout-status-api.json"; do
+          for site in $SITES; do
+            case "$site" in
+              xm) file="$RUNNER_TEMP/rollout-status.json" ;;
+              api) file="$RUNNER_TEMP/rollout-status-api.json" ;;
+              *) exit 1 ;;
+            esac
             [ -f "$file" ] || continue
             node scripts/service-status-signature.cjs sign --file "$file"
           done
@@ -1858,42 +1969,48 @@ jobs:
         # 重新下载远端 latest.yml 和安装程序、重算 SHA-512、确认 blockmap 可访问。
         # 这一步失败就意味着线上处于半发布状态，必须立刻按 RELEASING.md 第 8 节
         # 恢复旧的清单。
-        if: ${{ needs.windows-build.result == 'success' }}
+        if: ${{ needs.windows-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         run: npm run update:verify-feed -- --platform=windows --site=xm
 
       - name: Re-verify the published history-site Windows update feed end to end
-        if: ${{ needs.windows-build.result == 'success' }}
+        if: ${{ needs.windows-build.result == 'success' && needs.release-tag.outputs.api == 'true' }}
         run: npm run update:verify-feed -- --platform=windows --site=api
 
       - name: Re-verify the publisher signature on the live Windows manifest
         # 线上那份必须就是签过名的那份：少了签名，新客户端会全部拒装这一版。两个站都查。
         if: ${{ needs.windows-build.result == 'success' }}
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
           API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-latest.yml" "$PUBLIC_BASE/latest.yml"
-          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-latest.yml" --site xm
-          curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-api-latest.yml" "$API_PUBLIC_BASE/latest.yml"
-          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-api-latest.yml" --site api
+          if [[ " $SITES " == *' xm '* ]]; then
+            curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-latest.yml" "$PUBLIC_BASE/latest.yml"
+            node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-latest.yml" --site xm
+          fi
+          if [[ " $SITES " == *' api '* ]]; then
+            curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-api-latest.yml" "$API_PUBLIC_BASE/latest.yml"
+            node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-api-latest.yml" --site api
+          fi
 
       - name: Re-verify the published macOS update feed end to end
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         run: npm run update:verify-feed -- --platform=macos --site=xm
 
       - name: Re-verify the published history-site macOS update feed end to end
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.api == 'true' }}
         run: npm run update:verify-feed -- --platform=macos --site=api
 
       - name: Re-verify the publisher signatures on the live macOS manifests
         if: ${{ needs.macos-build.result == 'success' }}
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
         run: |
           set -euo pipefail
-          for site in xm api; do
+          for site in $SITES; do
             case "$site" in xm) digest=$XM_MAC_SHA256 ;; api) digest=$API_MAC_SHA256 ;; esac
             bash scripts/read-macos-manifest.sh "$site" live "$digest"
           done
@@ -1901,12 +2018,12 @@ jobs:
       - name: Re-verify the published Linux update feed end to end
         # 两个架构一起查：同一次发布、同一次回滚，只查一个的话另一个架构的客户拿到
         # 半发布的清单要等他们点更新才暴露。
-        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}
+        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         run: npm run update:verify-feed -- --platform=linux --site=xm
 
       - name: Re-verify the publisher signature on the live Linux manifests
         # 和 Windows 那一步一样：线上少了签名，所有 Linux 客户端都会拒装这一版。
-        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}
+        if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         env:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
         run: |
@@ -1916,8 +2033,19 @@ jobs:
             node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-$manifest" --site xm
           done
 
+      - name: Compare the excluded feed byte for byte even after an interrupted publish
+        id: protected-check
+        if: ${{ always() && steps.protected.outcome == 'success' }}
+        env:
+          SITES: ${{ steps.feed.outputs.sites }}
+          PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          PHASE: after
+        run: *check-excluded-feed
+
       - name: Tag the commit that shipped and create the GitHub Release
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           GH_TOKEN: ${{ github.token }}
           SHIPPED_SHA: ${{ github.sha }}
         run: |
@@ -1971,6 +2099,8 @@ jobs:
             echo "::error::$tag 已存在且指向 $existing，与本次出包的 $SHIPPED_SHA 不一致"
             exit 1
           fi
+          # 两站共用 tag，发布页和手动导入 COS 只接受星芒站的安装包。
+          if [ "$SITES" = api ]; then exit 0; fi
           # release-notes.md 里是从 0.1.x 起的全部历史，Release 正文只要这一版那一节。
           node scripts/extract-release-notes.cjs --version "$PACKAGE_VERSION" --output "$RUNNER_TEMP/release-section.md"
           shopt -s nullglob
@@ -2032,6 +2162,49 @@ jobs:
               "${assets[@]}"
           fi
 
+  # 单独列出允许存档的步骤。publish 被跳过时，它后面的 COS、出处证明、Sentry
+  # 都不会跑。仍需两次批准，写入期间仍与发布和回滚互斥。
+  archive:
+    needs: [release-tag, windows-build, macos-build]
+    if: ${{ inputs.archive_only && inputs.platforms == 'both' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    concurrency:
+      group: update-feed
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      PACKAGE_VERSION: ${{ inputs.confirm_version }}
+      OBJECT_PREFIX: xingmang-manager
+      API_OBJECT_PREFIX: xingmang-manager-api
+    steps:
+      - *release-checkout
+      - *release-node
+      - *release-dependencies
+      - *check-storage
+      - *windows-xm
+      - *macos-xm
+      - *windows-api
+      - *macos-api
+      - *resolve-feed
+      - *sign-windows
+      - *sign-macos
+      - *verify-macos
+      - *snapshot-excluded
+      - *guard-release
+      - name: Archive and verify both sites without switching the feeds
+        env:
+          XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: node scripts/release-archive.cjs
+
   # 发布成功后把这一批包同步到腾讯云 COS，教程页的国内下载按钮读的就是它。
   #
   # 单独成一个作业，不接在 publish 末尾（2026-10-04）：GitHub 的机器往 COS 上海只能
@@ -2049,7 +2222,7 @@ jobs:
     needs: [publish, windows-build, macos-build, linux-build]
     # 只认 publish 成功：那一下 Approve 放行的就是这一版。被跳过的出包作业不能把它也
     # 带着跳过，所以和 publish 一样写 !cancelled()。
-    if: ${{ !cancelled() && needs.publish.result == 'success' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.xm == 'true' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}
     # 和手动导入（sync-published-manager-cos）共用一个组，两边都会改 xingmang/latest.json。
     # 不进 update-feed：这里不碰 R2，一传几个小时也不该挡住回滚和维护开关。
     concurrency:
@@ -2127,7 +2300,7 @@ jobs:
   # 只发 Linux 时没有东西可传。下载的两份和 publish 下的历史站那两份一字不差。
   cos-sync-api:
     needs: [publish, windows-build, macos-build, linux-build]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' && (needs.windows-build.result == 'success' || needs.macos-build.result == 'success') }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.api == 'true' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' && (needs.windows-build.result == 'success' || needs.macos-build.result == 'success') }}
     concurrency:
       group: cos-manager-publish-api
       cancel-in-progress: false
@@ -2207,13 +2380,13 @@ jobs:
       attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.windows-build.result == 'success' }}
+        if: ${{ needs.windows-build.result == 'success' && needs.publish.outputs.xm == 'true' }}
         with:
           name: windows-release-${{ needs.windows-build.outputs.version }}
           path: release-artifacts
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.xm == 'true' }}
         with:
           name: macos-release-${{ needs.macos-build.outputs.version }}
           path: release-artifacts
@@ -2228,13 +2401,13 @@ jobs:
       # 历史站那套（0.2.27 起）：publish 照样传、照样逐字节复核过，出处证明也签。和 publish 一样排在
       # 前三次下载后面。
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.windows-build.result == 'success' }}
+        if: ${{ needs.windows-build.result == 'success' && needs.publish.outputs.api == 'true' }}
         with:
           name: windows-release-api-${{ needs.windows-build.outputs.version }}
           path: release-artifacts-api
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.api == 'true' }}
         with:
           name: macos-release-api-${{ needs.macos-build.outputs.version }}
           path: release-artifacts-api
@@ -2246,18 +2419,16 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           files=(release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.deb)
-          if [ "${#files[@]}" -eq 0 ]; then
+          api_files=(release-artifacts-api/*Setup.exe release-artifacts-api/*.dmg release-artifacts-api/*.zip)
+          if [ "${#files[@]}" -eq 0 ] && [ "${#api_files[@]}" -eq 0 ]; then
             echo "::error::产物里没有任何安装包，签不了出处证明。更新源和发布页不受影响"
             exit 1
           fi
-          sha256sum "${files[@]}"
-          api_files=(release-artifacts-api/*Setup.exe release-artifacts-api/*.dmg release-artifacts-api/*.zip)
-          if [ "${#api_files[@]}" -gt 0 ]; then
-            echo "== 历史站那套"
-            sha256sum "${api_files[@]}"
-          fi
+          if [ "${#files[@]}" -gt 0 ]; then sha256sum "${files[@]}"; fi
+          if [ "${#api_files[@]}" -gt 0 ]; then sha256sum "${api_files[@]}"; fi
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ needs.publish.outputs.xm == 'true' }}
         with:
           subject-path: |
             release-artifacts/*Setup.exe
@@ -2268,7 +2439,7 @@ jobs:
       # 两套包的安装文件同名、字节不同，分开签两份证明：一份证明里两个同名的不同文件，查证明时说不清
       # 哪个对哪个。只发 Linux 时没有历史站那套，这一步跳过。
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        if: ${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}
+        if: ${{ needs.publish.outputs.api == 'true' && (needs.windows-build.result == 'success' || needs.macos-build.result == 'success') }}
         with:
           subject-path: |
             release-artifacts-api/*Setup.exe
@@ -2290,7 +2461,7 @@ jobs:
   sentry-sourcemaps:
     needs: [publish, windows-build, macos-build, linux-build]
     # 和 attest 一样写 !cancelled()：只发一个平台时被跳过的出包作业不能把它也带着跳过。
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.xm == 'true' }}
     runs-on: ubuntu-latest
     environment: sentry
     timeout-minutes: 30
