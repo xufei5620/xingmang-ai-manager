@@ -182,7 +182,7 @@ export interface AutomationDomainService {
   startOver(): Reply<AutomationOverview>
   createTask(input: { readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
   updateTask(input: { readonly taskId: string; readonly revision: number; readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
-  /** 停用时正在跑的也停下。 */
+  /** 停用后不再发起新请求，已发出的这次照常完成。要停止本次用 stopRun。 */
   setEnabled(input: { readonly taskId: string; readonly enabled: boolean }): Reply<AutomationTaskView>
   removeTask(input: { readonly taskId: string }): Reply<null>
   /** 撤销刚才的删除。 */

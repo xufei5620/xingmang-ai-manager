@@ -404,7 +404,7 @@ export function createBotSession(options: BotSessionOptions) {
     if (entry.active || waiting !== null) {
       const { schedule, after } = entry.bot
       const [outcome, summary] = entry.active ? ['skipped-still-running', '上次任务未完成，已跳过'] as const : ['skipped-awaiting-customer', waiting!] as const
-      await update(entry, (bot) => bot.schedule !== schedule || bot.after !== after ? bot : ({
+      await update(entry, (bot) => bot.paused || bot.schedule !== schedule || bot.after !== after ? bot : ({
         ...bot, after: due.slot,
         history: pushHistory(bot, { runId: randomUUID(), companionId: bot.botId, outcome, scheduledFor: due.scheduledFor.toISOString(), startedAt: null, summary }, now().getTime()),
       }))
@@ -595,15 +595,12 @@ export function createBotSession(options: BotSessionOptions) {
         ? { ...bot, run: null, draft: { ...bot.draft, revision: bot.draft.revision + 1, phase: bot.result ? 'reviewing' : 'configuring', failedAt: null, failureMessage: null } }
         : bot)
     },
-    async pause(botId: string): Promise<void> {
-      const entry = find(botId)
-      await halt(entry)
-      await update(entry, (bot) => ({ ...endUnlessStopped(bot), paused: true }))
-    },
+    /** 只撤掉下次定时。已经领到的这一次连同排队、提问和文件操作都由「停止」单独处理。 */
+    pause: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: true })),
     resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, ...rearmed(bot) })),
     /** 停在问题上的，把问题重新摆出来，不请求模型。 */
     reopenQuestion: (botId: string) => update(find(botId), (bot) => bot.question && bot.run
-      ? { ...bot, paused: false, stopReason: null, stopDetail: null, last: describeRun(bot, bot.run, 'awaiting-answer', '待回答') }
+      ? { ...bot, stopReason: null, stopDetail: null, last: describeRun(bot, bot.run, 'awaiting-answer', '待回答') }
       : bot),
     startMoves: (botId: string) => startMoves(find(botId)),
     startRestore: (botId: string) => startRestore(find(botId)),

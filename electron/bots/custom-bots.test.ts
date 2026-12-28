@@ -690,6 +690,28 @@ describe('asking the customer', () => {
     return until(read(companionId), ({ state }) => state === 'awaiting-answer')
   }
 
+  it('keeps a question available and the schedule paused through stopping, reopening and answering', async () => {
+    const { companionId, question: prompt } = await asked()
+    const before = kit.requests.length
+    const waiting = { state: 'awaiting-answer', schedulePaused: true, stopReason: null, nextRunAt: null, question: { requestId: prompt!.requestId } }
+    expect(unwrap(await service.pause({ companionId }))).toMatchObject(waiting)
+    await service.dispose()
+    service = start()
+    await service.start()
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)())).toMatchObject({ ...waiting, questionRestored: true })
+    expect(unwrap(await service.getOverview()).companions[0]).toMatchObject({ needsCustomer: true, quickQuestion: { requestId: prompt!.requestId } })
+    expect(unwrap(await service.stopRun({ companionId }))).toMatchObject({ state: 'stopped', stopReason: 'customer', schedulePaused: true })
+    expect(unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))).toMatchObject(waiting)
+    expect(kit.requests).toHaveLength(before)
+    answers(result())
+    unwrap(await service.answerQuestion({ companionId, clientRequestId: requestId(), requestId: prompt!.requestId, answers: { question: ['计入'] } }))
+    const done = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(done).toMatchObject({ state: 'paused', nextRunAt: null, question: null, currentRun: { outcome: 'completed' }, result: { kind: 'custom' } })
+    await kit.clock.advance(day)
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
   it('waits past the next run and a restart, then goes on with the material of that day', async () => {
     const { companionId, question: prompt } = await asked()
     expect(unwrap(await service.getOverview()).companions[0]).toMatchObject({ statusLabel: '待回答', quickQuestion: { requestId: prompt!.requestId } })

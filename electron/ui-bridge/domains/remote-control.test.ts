@@ -45,6 +45,17 @@ describe('remote control domain', () => {
     for (const channel of ['wecom', '__proto__', 'Feishu', '']) expect(() => parse('disconnect', { channel })).toThrow()
   })
 
+  it('accepts a bounded task confirmation only when switching a phone channel off', () => {
+    const off = { channel: 'weixin', enabled: false }
+    const confirmed = { ...off, confirmedTaskId: '_task-1' }
+    expect(parse('setEnabled', off)).toEqual(off)
+    expect(parse('setEnabled', confirmed)).toEqual(confirmed)
+    expect(() => parse('setEnabled', { ...confirmed, enabled: true })).toThrow()
+    for (const confirmedTaskId of [true, {}, null, '', 'a\nb', 'x'.repeat(129)]) {
+      expect(() => parse('setEnabled', { ...off, confirmedTaskId })).toThrow()
+    }
+  })
+
   it('needs at least one preference, and only booleans', () => {
     expect(() => parse('updatePreferences', {})).toThrow()
     expect(() => parse('updatePreferences', { viewOnly: 'true' })).toThrow()

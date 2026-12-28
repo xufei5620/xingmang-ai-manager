@@ -741,9 +741,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
     runNow: (input) => act(input, async (session, botId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
-      const state = resolveState(session.find(botId).bot, null)
-      if (state === 'setup-required') throw invalid('请先完成设置')
-      if (state === 'paused') throw invalid('请先恢复运行')
+      const { bot } = session.find(botId)
+      if (resolveState(bot, null) === 'setup-required') throw invalid('请先完成设置')
+      if (bot.paused) throw invalid('请先恢复运行')
       await session.start(botId, requestId, 'run')
     }),
     continueRun: (input) => act(input, async (session, botId, fields) => {
@@ -754,7 +754,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         return
       }
       if (bot.stopReason === null && !bot.requests.some(({ id }) => id === requestId)) throw invalid('没有可以继续的任务')
-      await session.start(botId, requestId, 'continue', { resume: true, change: (bot) => ({ ...bot, paused: false }) })
+      await session.start(botId, requestId, 'continue', { resume: true })
     }),
     stopRun: (input) => act(input, (session, botId) => session.stop(botId)),
     pause: (input) => act(input, (session, botId) => session.pause(botId)),
@@ -789,7 +789,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         change(latest) {
           if (latest.question?.requestId !== questionId) return latest
           const answered = appendAnswer(latest, readAnswer(latest.question.items[0]!, fields))
-          return { ...(remember === null ? answered : addMemory(answered, remember)), paused: false }
+          return remember === null ? answered : addMemory(answered, remember)
         },
       })
     }),

@@ -68,9 +68,9 @@ export interface HeaderActions {
   readonly resume: boolean
 }
 
-export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
+export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'schedulePaused' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
   if (bot.state === 'setup-required') return { run: false, pause: false, resume: false }
-  if (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer')) return { run: false, pause: false, resume: true }
+  if (bot.schedulePaused || (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer'))) return { run: false, pause: false, resume: true }
   const tone = resolveTone(bot)
   if (tone === 'failed') return { run: false, pause: false, resume: false }
   const blocked = tone === 'running' || bot.state === 'paused' || bot.state === 'awaiting-answer' || bot.state === 'awaiting-confirmation' || bot.newFiles.length > 0

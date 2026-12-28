@@ -302,6 +302,78 @@ describe('automation service', () => {
     expect(fixture.conversations.opened).toHaveLength(0)
   })
 
+  it('keeps the current run and its result when disabling the schedule, including after a restart', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [run] = (await fixture.overview()).runs
+    expect(run.status).toBe('running')
+    expect(await fixture.service.setEnabled({ taskId, enabled: false })).toMatchObject({ ok: true, data: { enabled: false, nextRunAt: null } })
+    expect(fixture.conversations.stopped).toEqual([])
+    expect((await fixture.overview()).runs).toMatchObject([{ runId: run.runId, status: 'running' }])
+    fixture.conversations.emit(run.conversationId!, { type: 'completed', text: '报表已生成', costLabel: '本次用量' })
+    await fixture.settle()
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 28, 10, 0))
+    expect(await fixture.overview()).toMatchObject({
+      tasks: [{ taskId, enabled: false, nextRunAt: null }],
+      runs: [{ runId: run.runId, status: 'completed', summary: '报表已生成', costLabel: '本次用量', requestCount: 1 }],
+    })
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('keeps a question actionable and does not rearm the schedule when the customer replies', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ conversationId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    await fixture.settle()
+    await fixture.service.setEnabled({ taskId, enabled: false })
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'awaiting-answer', pendingRequestId: 'q1' }])
+    fixture.conversations.emit(conversationId, { type: 'resolved' })
+    fixture.conversations.emit(conversationId, { type: 'completed', text: '报表已更新' })
+    await fixture.advanceTo(new Date(2026, 11, 27, 10, 0))
+    expect(await fixture.overview()).toMatchObject({
+      tasks: [{ enabled: false, nextRunAt: null }],
+      runs: [{ status: 'completed', summary: '报表已更新' }],
+    })
+    expect(fixture.conversations.stopped).toEqual([])
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('allows a separate stop of a running trial while its schedule stays disabled', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.service.tryTask({ taskId, draft, clientRequestId: requestId(1) })
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'running', trigger: 'trial' })
+    await fixture.service.setEnabled({ taskId, enabled: false })
+    expect(fixture.conversations.stopped).toEqual([])
+    expect(await fixture.service.stopRun({ runId: run.runId })).toMatchObject({ ok: true, data: { status: 'stopped' } })
+    expect(fixture.conversations.stopped).toEqual([run.conversationId])
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect((await fixture.overview()).tasks[0].enabled).toBe(false)
+  })
+
+  it('does not interrupt an outgoing request or send twice when the schedule is toggled back on', async () => {
+    const { fixture, taskId } = await createWithTask()
+    let accept = () => {}
+    fixture.conversations.behavior.send = () => new Promise((resolve) => { accept = () => resolve({ outcome: 'accepted' }) })
+    await fixture.advanceTo(nine)
+    const [{ conversationId }] = fixture.conversations.sent
+    const disabling = fixture.service.setEnabled({ taskId, enabled: false })
+    await fixture.settle()
+    accept()
+    expect(await disabling).toMatchObject({ ok: true })
+    await fixture.service.setEnabled({ taskId, enabled: true })
+    expect(fixture.conversations.stopped).toEqual([])
+    fixture.conversations.emit(conversationId, { type: 'completed', text: '做完了' })
+    expect((await fixture.overview()).runs).toMatchObject([{ status: 'completed', summary: '做完了' }])
+    expect(fixture.conversations.sent).toHaveLength(1)
+    fixture.conversations.behavior.send = async () => ({ outcome: 'accepted' })
+    await fixture.advanceTo(new Date(2026, 11, 27, 9, 0))
+    expect(fixture.conversations.sent).toHaveLength(2)
+  })
+
   it('turns off and deletes even when the older save cannot be brought up to date', async () => {
     const { fixture, taskId } = await createWithTask()
     expect(await fixture.service.setEnabled({ taskId, enabled: true })).toMatchObject({ ok: true })
