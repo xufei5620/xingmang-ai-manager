@@ -1,5 +1,5 @@
 import type {
-  MailAppState, MailBody, MailDomainService, MailRef, MailReminder, MailReport, MailSettingsChange,
+  MailAppState, MailBody, MailDomainService, MailProviderId, MailRef, MailReminder, MailReport, MailSettingsChange,
 } from '../../../core/mail-contract'
 import { describeDay } from '../../pages/mail/mail-view'
 import { createReplyWorkStore, type ReplyWorkStore } from '../../pages/mail/reply-work'
@@ -13,11 +13,18 @@ export type MailApi = UiDomainApi<MailDomainService>
 export interface MailPageMemory {
   view: MailView
   readonly replyWork: ReplyWorkStore
+  /** 首次连接跨页、跨登录续期。只记哪家在等，不存邮箱地址和授权码。 */
+  connecting: MailProviderId | null
+  connectionPage?: {
+    recheck(): Promise<void>
+    finish(failure?: string): void
+  }
 }
 
 export interface MailSnapshot {
   readonly state: MailAppState | null
   readonly stateFailure: string | null
+  readonly connecting: MailProviderId | null
   readonly view: MailView
   readonly report: MailReport | null
   readonly reportFailure: string | null
@@ -57,7 +64,7 @@ const lostStart = '未能确认是否已开始，请先查看汇报'
 const lostAnswer = '未收到结果，可能已扣费。再次点击将重新发送并扣费。'
 
 export function createMailPageMemory(): MailPageMemory {
-  return { view: latestView, replyWork: createReplyWorkStore() }
+  return { view: latestView, replyWork: createReplyWorkStore(), connecting: null }
 }
 
 async function settle<T>(call: Promise<Reply<T>>, fallback = lostReply): Promise<Reply<T>> {
@@ -79,7 +86,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   const bodies = new Map<string, MailBody>()
   const reading = new Set<string>()
   let isRunning = false
-  let hasHeardState = false
+  let readingState: symbol | undefined
   let state: MailAppState | null = null
   let stateFailure: string | null = null
   let reportFailure: { readonly id: string; readonly message: string } | null = null
@@ -102,7 +109,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     const reportId = shownReportId()
     const mailId = shownMailId()
     return {
-      state, stateFailure, view: memory.view,
+      state, stateFailure, view: memory.view, connecting: memory.connecting,
       report: reportId === null ? null : reports.get(reportId) ?? null,
       reportFailure: reportFailure?.id === reportId ? reportFailure?.message ?? null : null,
       body: mailId === null ? null : bodies.get(mailId) ?? null,
@@ -153,6 +160,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function takeState(next: MailAppState): void {
+    readingState = undefined
     state = next
     stateFailure = null
     const listed = new Set(next.reports.map(({ reportId }) => reportId))
@@ -185,15 +193,28 @@ export function createMailController(options: MailControllerOptions): MailContro
     else notify({ text: `${text}。原汇报已清理，请到邮箱中查看` })
   }
 
-  async function readState(): Promise<void> {
-    hasHeardState = false
+  async function readState(afterConnection = false): Promise<void> {
+    // 进页面时的读取可能比连接后的重读更晚回来，不能把已连接的邮箱盖掉。
+    const request = Symbol()
+    readingState = request
     const result = await settle(api.getState(), '未能读取，请重试')
-    if (!isRunning || hasHeardState) return
+    if (!isRunning || readingState !== request) return
+    readingState = undefined
     if (result.ok) takeState(result.data)
     else {
+      // 连接可能已经成功。没读到新状态时只让客户重新读取，不让旧表单再连一次。
+      if (afterConnection && !state?.mailboxes.length) state = null
       stateFailure = result.error.customerMessage
       publish()
     }
+  }
+
+  const connectionPage = {
+    recheck: () => readState(true),
+    finish(failure?: string) {
+      publish()
+      if (failure && !state?.mailboxes.length) notify({ text: failure })
+    },
   }
 
   function show(view: MailView): void {
@@ -280,12 +301,26 @@ export function createMailController(options: MailControllerOptions): MailContro
 
   const actions: MailActions = {
     async connect(input) {
+      if (memory.connecting) return { error: '正在连接，请稍候' }
+      const first = state?.enabled === false && state.mailboxes.length === 0
+      const form = memory.view
+      if (first) {
+        memory.connecting = input.providerId
+        publish()
+      }
       const result = await settle(api.connectMailbox(input))
+      if (first) {
+        // 旧表单已经离开时，交给同一账号当前打开的页面重读。失败也不要标红后来填的内容。
+        if (result.ok || result.isLost || result.error.code === 'MAILBOX_ALREADY_CONNECTED') await memory.connectionPage?.recheck()
+        memory.connecting = null
+        const failure = !result.ok && (!isRunning || memory.view !== form) ? result.error.customerMessage : undefined
+        memory.connectionPage?.finish(failure)
+      }
       if (!result.ok) {
         const { code, customerMessage } = result.error
         return { error: customerMessage, ...(code === 'INVALID_INPUT' ? { field: 'address' } : code === 'CREDENTIAL_REJECTED' ? { field: 'credential' } : {}) }
       }
-      if (isRunning) await readState()
+      if (!first && isRunning) await readState()
       return { data: null }
     },
     async disconnect(mailboxId) {
@@ -388,10 +423,10 @@ export function createMailController(options: MailControllerOptions): MailContro
     },
     start() {
       isRunning = true
+      memory.connectionPage = connectionPage
       const unsubscribe = api.subscribe((event) => {
         if (!isRunning) return
         if (event.type === 'state') {
-          hasHeardState = true
           takeState(event.state)
         } else if (event.type === 'report') takeReport(event.report)
         else remind(event.reminder)
@@ -399,6 +434,8 @@ export function createMailController(options: MailControllerOptions): MailContro
       void readState()
       return () => {
         isRunning = false
+        readingState = undefined
+        if (memory.connectionPage === connectionPage) delete memory.connectionPage
         unsubscribe()
       }
     },

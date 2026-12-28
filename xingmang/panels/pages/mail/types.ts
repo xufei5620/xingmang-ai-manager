@@ -49,6 +49,7 @@ export interface MailActions {
 
 export interface MailData {
   readonly state: MailAppState
+  readonly connecting?: MailProviderId | null
   /** 正在看的那份汇报，还没读到是 null。 */
   readonly report: MailReport | null
   /** 没读到的原因，能直接给客户看；还在读是 null。 */

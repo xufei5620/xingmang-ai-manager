@@ -405,6 +405,109 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  async function beginConnection(page, address, credential) {
+    await address.fill('lin@gmail.com')
+    await credential.fill('abcdefghijklmnop')
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+  }
+
+  async function expectPrivacy(page) {
+    await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '同意并开始' }).isVisible(), true)
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+    assert.deepEqual(await page.evaluate(() => [...new Set(window.mailCalls)].sort()), ['connectMailbox', 'getState', 'subscribe'])
+  }
+
+  checkGmail('first mailbox setup resumes at privacy when the connection finished on the home page', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await address.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.finishConnection(true))
+    await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+    await page.locator('.mail-steps').waitFor()
+    assert.equal(await page.locator('.mail-steps [aria-current]').textContent(), '3隐私过滤')
+    await expectPrivacy(page)
+  })
+
+  checkGmail('first mailbox setup follows the connection after going back to the provider list', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.locator('.mail-setup-back').getByRole('button', { name: '返回' }).click()
+    await page.locator('.mail-providers').waitFor()
+    assert.equal(await page.getByText('正在连接 Gmail', { exact: true }).isVisible(), true)
+    await page.evaluate(() => window.finishConnection(true))
+    await expectPrivacy(page)
+  })
+
+  checkGmail('first mailbox setup never shows another customer a pending connection or its late failure', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    const sidebar = page.locator('.xm-sidebar')
+    await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+    await address.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.signInAs(8, 2))
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+    assert.equal(await credential.inputValue(), '')
+    assert.equal(await address.inputValue(), '')
+    await address.fill('mei@gmail.com')
+    await page.evaluate(() => window.finishConnection(false))
+    await credential.fill('ponmlkjihgfedcba')
+    assert.equal(await address.inputValue(), 'mei@gmail.com')
+    assert.equal(await page.getByRole('button', { name: '连接', exact: true }).isEnabled(), true)
+    assert.equal(await page.getByText('授权码不正确').count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+  })
+
+  for (const path of ['switching providers twice', 'renewing the session', 'returning from home']) {
+    checkGmail(`first mailbox setup cannot submit again after ${path}`, async (page, address, credential) => {
+      await beginConnection(page, address, credential)
+      if (path === 'switching providers twice') {
+        const column = page.locator('.xm-column')
+        await column.getByRole('button', { name: 'QQ 邮箱' }).click()
+        await page.getByPlaceholder('16 位授权码').waitFor()
+        await column.getByRole('button', { name: 'Gmail' }).click()
+      } else if (path === 'renewing the session') {
+        const reads = await page.evaluate(() => window.mailCalls.filter((call) => call === 'getState').length)
+        await page.evaluate(() => window.signInAs(7, 2))
+        await page.waitForFunction((before) => window.mailCalls.filter((call) => call === 'getState').length > before, reads)
+      } else {
+        await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+        await address.waitFor({ state: 'detached' })
+        await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
+      }
+      await credential.waitFor()
+      assert.equal(await credential.inputValue(), '')
+      const submit = page.locator('.mail-connect button[type=submit]')
+      assert.equal(await submit.isDisabled(), true)
+      assert.match(await submit.textContent(), /正在连接 Gmail/)
+      await address.fill('mei@gmail.com')
+      await credential.fill('ponmlkjihgfedcba')
+      await page.locator('.mail-connect').evaluate((form) => form.requestSubmit())
+      assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+      await page.evaluate(() => window.finishConnection(true))
+      await expectPrivacy(page)
+    })
+  }
+
+  checkGmail('first mailbox setup keeps later input and allows a retry after a detached form fails', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.locator('.xm-column').getByRole('button', { name: 'QQ 邮箱' }).click()
+    const code = page.getByPlaceholder('16 位授权码')
+    await address.fill('12345@qq.com')
+    await code.fill('ponmlkjihgfedcba')
+    assert.equal(await page.locator('.mail-connect button[type=submit]').isDisabled(), true)
+    await page.evaluate(() => window.finishConnection(false))
+    const retry = page.getByRole('button', { name: '连接', exact: true })
+    await retry.waitFor()
+    assert.equal(await address.inputValue(), '12345@qq.com')
+    assert.equal(await code.inputValue(), 'ponmlkjihgfedcba')
+    assert.equal(await page.locator('.mail-connect [role=alert]').count(), 0)
+    await retry.click()
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com', 'qq 12345@qq.com'])
+    await page.evaluate(() => window.finishConnection(true))
+    await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
+  })
+
   for (const method of ['key by key', 'in one go']) {
     checkGmail(`Gmail keeps a code entered before the first address ${method} and clears it for another mailbox`, async (page, address, credential) => {
       await credential.fill('abcdefghijklmnop')
