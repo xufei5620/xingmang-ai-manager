@@ -286,7 +286,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     await payments.begin(lease, tradeNo, checkout.expiresAt ?? null, draft, async current => {
       if (writing) rejectBilling('BACKEND_GUARD_BLOCKED')
       const token = writing = {}
-      try { await present(current, tradeNo, open) } finally { if (writing === token) writing = null }
+      // 只有真正尝试开窗后才可能记为「未确认」，被别的写操作拦下时保留原状态。
+      try { await presentTracked(current, tradeNo, open) } finally { if (writing === token) writing = null }
     })
   }
   async function presentTracked<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {

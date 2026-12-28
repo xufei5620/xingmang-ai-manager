@@ -30,6 +30,7 @@ interface Tracked {
   stage: Stage
   /** 回到同一单付款页的办法，只在内存里：里面有付款地址和表单，不落盘、不过界。 */
   reopen: ((lease: BillingLease) => Promise<unknown>) | null
+  reopening?: { revision: number; result: Promise<Snapshot> }
   timer: ReturnType<typeof setTimeout> | null
 }
 
@@ -357,21 +358,23 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       reopen: (input: unknown) => scope.run(async lease => {
         const target = requireTracked(lease, input)
         if (settled(target.stage)) return snapshot(target)
-        if (await ask(target, lease)) return snapshot(target)
-        if (!payable(target.stage)) return snapshot(target)
-        if (tracked !== target || !target.reopen || !snapshot(target).canReopen) return rejectReopen()
-        try {
+        // 在查单之前就合并连点，直到开窗结束。同一人重新登录后不能接上旧请求。
+        if (target.reopening?.revision === lease.sessionRevision) return target.reopening.result
+        const result = Promise.resolve().then(async () => {
+          scope.check(lease)
+          if (settled(target.stage) || await ask(target, lease) || !payable(target.stage)) return snapshot(target)
+          if (tracked !== target || !target.reopen || !snapshot(target).canReopen) return rejectReopen()
           await target.reopen(lease)
-        } catch (error) {
-          // 旧窗口已经收掉、新窗口没打开：这一单还在，接着写「未确认」。
-          if (scope.active(lease)) move(target, 'unconfirmed', lease)
-          throw error
+          scope.check(lease)
+          // 又打开付款页了，客户看过的是上一次；这一次没有结果之前不能再下新的。
+          setAcknowledged(target, lease, false)
+          move(target, 'waiting', lease)
+          return snapshot(target)
+        })
+        target.reopening = { revision: lease.sessionRevision, result }
+        try { return await result } finally {
+          if (target.reopening?.result === result) delete target.reopening
         }
-        scope.check(lease)
-        // 又打开付款页了，客户看过的是上一次；这一次没有结果之前不能再下新的。
-        setAcknowledged(target, lease, false)
-        move(target, 'waiting', lease)
-        return snapshot(target)
       }),
       acknowledge: (input: unknown) => scope.run(async lease => {
         const target = requireTracked(lease, input)

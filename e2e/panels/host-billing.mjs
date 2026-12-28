@@ -472,6 +472,24 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'buyWithBalance')).length, 0)
   })
 
+  check('same-frame requests to continue payment only reopen the original order once', async (page) => {
+    await openRecharge(page, { hold: 'reopen' })
+    await tier(page, '$20').click()
+    await tier(page, '立即支付 ¥18').click()
+    await payDialog(page).getByRole('button', { name: '取消' }).click()
+    await page.evaluate(() => window.fakeHost.orders.unshift({ ...window.fakeHost.orders[0], id: 10, tradeNo: 'USR1', status: 'pending', completedAt: null }))
+    await push(page, { stage: 'confirming', canReopen: true })
+    await tier(page, '订单发票').click()
+    const resume = tier(page, '继续支付')
+    await resume.evaluate((button) => { button.click(); button.click() })
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await resume.click()
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }]])
+    await page.evaluate(() => window.fakeHost.release())
+    await payDialog(page).waitFor()
+    assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
   check('an order continued from the orders page is shown again and never paid twice', async (page) => {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '$20', exact: true }).click()

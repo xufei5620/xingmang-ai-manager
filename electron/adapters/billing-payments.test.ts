@@ -149,6 +149,94 @@ describe('billing payments', () => {
     f.adapter.dispose()
   })
 
+  it('shares the status check and window open for concurrent reopens without reporting an unconfirmed payment', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let opened: () => void = () => undefined
+    f.window.openUrl.mockReturnValueOnce(new Promise<void>(resolve => { opened = resolve }))
+    const requests = [f.payments.reopen(input), f.payments.reopen(input)]
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    requests.push(f.payments.reopen(input))
+    opened()
+    const results = await Promise.all(requests)
+    expect(f.events.map(event => event.payment?.stage)).toEqual(['waiting', 'confirming', 'waiting'])
+    for (const result of results) expect(result).toMatchObject({ ok: true, data: { stage: 'waiting', tradeNo: input.tradeNo } })
+    expect(f.readStatus).toHaveBeenCalledTimes(1)
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+    f.adapter.dispose()
+  })
+
+  it('preserves the order when another write blocks reopening and lets the customer retry', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let finish: () => void = () => undefined
+    f.client.redeemTopupCode.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ quotaAdded: 1 }) }))
+    const redeeming = f.adapter.service.topup.redeemTopupCode({ code: 'example' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(await currentStage(f.payments)).toBe('confirming')
+    expect(f.window.openUrl).toHaveBeenCalledTimes(1)
+    finish()
+    expect(await redeeming).toMatchObject({ ok: true })
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    f.adapter.dispose()
+  })
+
+  it('marks a real reopening failure as unconfirmed and allows another attempt', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    f.window.openUrl.mockRejectedValueOnce(new Error('load failed'))
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    expect(await currentStage(f.payments)).toBe('unconfirmed')
+    expect(await f.payments.reopen(input)).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    f.adapter.dispose()
+  })
+
+  it('does not share an in-flight reopen with a new login by the same customer', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    let answer: (status: PaymentOrderProgress) => void = () => undefined
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    const first = f.payments.reopen(input)
+    await vi.advanceTimersByTimeAsync(0)
+    f.state.revision += 1
+    f.adapter.onSessionChanged()
+    const second = f.payments.reopen(input)
+    answer('success')
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await second).toMatchObject({ ok: true, data: { stage: 'waiting' } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
+  it('does not reopen a superseded order after a late status check', async () => {
+    const f = fixture()
+    await f.pay()
+    f.closeWindow('order-1')
+    const input = { tradeNo: 'order-1' }
+    await f.payments.acknowledge(input)
+    let answer: (status: PaymentOrderProgress) => void = () => undefined
+    f.readStatus.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    const first = f.payments.reopen(input)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await f.pay()).toMatchObject({ ok: true, data: { tradeNo: 'order-2' } })
+    answer('pending')
+    expect(await first).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { tradeNo: 'order-2', stage: 'waiting' } })
+    expect(f.window.openUrl).toHaveBeenCalledTimes(2)
+    f.adapter.dispose()
+  })
+
   it('does not reopen or report failure when the result cannot be read', async () => {
     const f = fixture()
     await f.pay()
