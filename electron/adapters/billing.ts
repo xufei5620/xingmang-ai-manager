@@ -43,6 +43,7 @@ export interface BillingAdapterOptions extends BillingReadObservers {
   assertReady(): void
   accountWork: Pick<AccountWorkGate, 'run'>
   paymentWindow: BillingPaymentWindow & Pick<PaymentWindowController, 'close' | 'isOpen'>
+    & Partial<Pick<PaymentWindowController, 'hasPendingQrCheck'>>
   invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
   hiddenPaymentMethods?(): Promise<readonly string[]>
   parent?(): BrowserWindow | undefined
@@ -247,7 +248,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   let windowOwner: object | null = null
   function mutate<T>(work: (lease: BillingLease) => Promise<T>, checkout = false) {
     return run(async lease => {
-      if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen()))) {
+      // 码已到期也可能已付款。不能让新订单顶掉这次还在途的查单。
+      if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen() || paymentWindow.hasPendingQrCheck?.()))) {
         rejectBilling('BACKEND_GUARD_BLOCKED')
       }
       const token = writing = {}

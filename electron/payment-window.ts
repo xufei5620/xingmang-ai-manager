@@ -43,6 +43,8 @@ export const paymentFollowUpMaxMs = 15 * 60_000
 
 export type PaymentWindowTerminalStatus = 'success' | 'expired' | 'failed' | 'closed' | 'unconfirmed'
 
+type PaymentOrderQuery = ReturnType<PaymentOrderStatusReader>
+
 export interface PaymentWindowTerminalEvent {
   status: PaymentWindowTerminalStatus
   tradeNo: string | null
@@ -159,6 +161,8 @@ export interface PaymentWindowController {
    */
   resume(owner: string | null): void
   isOpen(): boolean
+  /** 付款码已收起，但到期前发出的那次查单还没有回话。 */
+  hasPendingQrCheck(): boolean
 }
 
 interface PaymentQrOrder {
@@ -512,7 +516,7 @@ export function createPaymentWindowController(
   let followUpTimer: NodeJS.Timeout | null = null
   let followUpGeneration = 0
   // 后台正在确认的那一笔。换账号叫停时记下来，没换成就从原来的起点接着算时限。
-  let followUpOrder: { tradeNo: string; startedAt: number } | null = null
+  let followUpOrder: { tradeNo: string; startedAt: number; pendingQrCheck: boolean } | null = null
   // 当前窗口的订单号。没有查询器的也记着：换账号没换成时补报「已关闭」要带上它。
   let paymentTradeNo: string | null = null
   let suspended: SuspendedPayment | null = null
@@ -543,18 +547,17 @@ export function createPaymentWindowController(
   /** Keeps asking the authenticated account backend after the window is gone.
    * Same trust rule as the in-window monitor: only the backend's order status
    * may report success, and STALE ownership ends the follow-up silently. */
-  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader, startedAt = Date.now()): void {
+  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader, startedAt: number, qrCheck?: PaymentOrderQuery): void {
     stopFollowUp()
     const generation = followUpGeneration
-    followUpOrder = { tradeNo, startedAt }
+    const order = followUpOrder = { tradeNo, startedAt, pendingQrCheck: !!qrCheck }
     const isCurrent = () => generation === followUpGeneration
     const finish = (status: PaymentWindowTerminalStatus | null) => {
-      followUpTimer = null
-      followUpGeneration += 1
-      followUpOrder = null
+      stopFollowUp()
       if (status) emit({ status, tradeNo }, true)
     }
     const schedule = () => {
+      if (followUpTimer) clearTimeout(followUpTimer)
       const delay = paymentFollowUpDelayMs(Date.now() - startedAt)
       if (delay === null) {
         finish('unconfirmed')
@@ -563,11 +566,10 @@ export function createPaymentWindowController(
       followUpTimer = setTimeout(() => void check(), delay)
       followUpTimer.unref?.()
     }
-    const check = async () => {
+    const check = async (inFlight?: PaymentOrderQuery) => {
       if (!isCurrent()) return
-      followUpTimer = null
       try {
-        const status = await reader()
+        const status = await (inFlight ?? reader())
         if (!isCurrent()) return
         if (status === 'success' || status === 'failed' || status === 'expired') {
           finish(status)
@@ -581,17 +583,24 @@ export function createPaymentWindowController(
         }
         // 断网、服务端一时出错：下一轮再问，绝不当成到账。
       }
+      order.pendingQrCheck = false
       schedule()
     }
-    schedule()
+    // 到期只让二维码失效。接过这次已绑定登录和单号的查询，仍由同一轮后台确认决定是否接收结果。
+    if (qrCheck) {
+      // 原查询一直不返回也不能无限期挡住下一单。
+      followUpTimer = setTimeout(() => finish('unconfirmed'), paymentFollowUpMaxMs)
+      followUpTimer.unref?.()
+      void check(qrCheck)
+    } else schedule()
   }
 
   /** 窗口关了，账号后端却还没说这笔订单的结果：订单还在，能确认就接着确认。
    * 客户自己关窗走这里；到了时限、付款页显示结束而自己关窗的也走这里（带 autoClosed）。 */
   function reportClosed(order: { tradeNo: string; reader: PaymentOrderStatusReader } | null, tradeNo: string | null,
-    autoClosed?: PaymentWindowAutoCloseReason): void {
+    autoClosed?: PaymentWindowAutoCloseReason, qrCheck?: PaymentOrderQuery): void {
     if (order) {
-      startFollowUp(order.tradeNo, order.reader)
+      startFollowUp(order.tradeNo, order.reader, Date.now(), qrCheck)
       emit({ status: 'closed', tradeNo, confirming: true }, false, autoClosed)
     } else {
       emit({ status: 'closed', tradeNo }, false, autoClosed)
@@ -698,9 +707,11 @@ export function createPaymentWindowController(
     // 第 10 分钟以后才在手机上输完密码，或者付款页先显示「交易已关闭」、支付商的到账通知晚一步到，
     // 钱都已经扣了。以前这里直接报「支付已超时，不会再扣钱」并且不再查，晚到的钱就没人管。
     // 现在照客户自己关窗那样处理：关窗，接着在后台确认这笔订单。
+    let orderQueryInFlight: PaymentOrderQuery | undefined
     const closeAndKeepConfirming = (reason: PaymentWindowAutoCloseReason) => {
       const order = activeOrder?.window === window ? activeOrder : null
-      if (closeWindow()) reportClosed(order, tradeNo, reason)
+      const qrCheck = reason === 'time-limit' && Date.now() >= qrDeadline ? orderQueryInFlight : undefined
+      if (closeWindow()) reportClosed(order, tradeNo, reason, qrCheck)
     }
     let endPageWait = () => {}
     const committedOrExpired = new Promise<void>((resolve) => { endPageWait = resolve })
@@ -779,7 +790,6 @@ export function createPaymentWindowController(
       const openedAt = Date.now()
       const deadline = Math.min(openedAt + paymentWindowMaxLifetimeMs, qrDeadline)
       let inspectionInFlight = false
-      let orderQueryInFlight = false
       let terminalDetectionArmed = false
       // 只有账号后端查到的订单结果走这里：到账、失败、过期都由它说了算。
       const finish = (status: PaymentWindowTerminalStatus) => {
@@ -814,9 +824,9 @@ export function createPaymentWindowController(
       }
       const inspectOrder = async () => {
         if (!isCurrent() || orderQueryInFlight || !orderStatusReader) return
-        orderQueryInFlight = true
         try {
-          const status = await orderStatusReader()
+          orderQueryInFlight = orderStatusReader()
+          const status = await orderQueryInFlight
           if (!isCurrent()) return
           // A provider page cannot establish payment success. Only the
           // authenticated account backend may report that this order settled.
@@ -830,7 +840,7 @@ export function createPaymentWindowController(
           // A transient account/network error leaves the next bounded tick
           // free to retry; it must never be translated into payment success.
         } finally {
-          orderQueryInFlight = false
+          orderQueryInFlight = undefined
         }
       }
       monitorTimer = setInterval(() => void inspect(), paymentWindowMonitorIntervalMs)
@@ -932,6 +942,9 @@ export function createPaymentWindowController(
     },
     isOpen() {
       return Boolean(paymentWindow && !paymentWindow.isDestroyed())
+    },
+    hasPendingQrCheck() {
+      return followUpOrder?.pendingQrCheck === true
     },
   }
 }
