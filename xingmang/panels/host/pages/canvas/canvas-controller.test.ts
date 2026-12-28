@@ -4,7 +4,7 @@ import type {
 } from '../../../../core/canvas-contract'
 import { uiErr, uiOk, type UiResult } from '../../../../core/common'
 import { restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
-import { addNodes, createNode, removeNodes } from '../../../pages/canvas/board/board-model'
+import { addNodes, createNode, removeNodes, savedDocument } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
 import { createCanvasController, needsFolder, type CanvasControllerOptions } from './canvas-controller'
@@ -658,7 +658,7 @@ describe('canvas controller, another copy the page was never told about', () => 
     await settleWork()
     add(controller, 'a')
     await settleWork()
-    const backup = { ...fake.projects.get(projectId)!, document: addNodes({ nodes: [], edges: [] }, [text('备份里画的')], []) }
+    const backup = { ...fake.projects.get(projectId)!, document: savedDocument({ nodes: [text('备份里画的')], edges: [] }) }
     const { openProject, saveProject } = fake.service
     const [read, save] = [openProject.getMockImplementation()!, saveProject.getMockImplementation()!]
     const gone = async () => uiErr('FOLDER_NOT_READY', '素材文件夹还不能用')
@@ -1185,6 +1185,71 @@ describe('canvas controller, paid work on a board', () => {
     next.board.open(other)
     expect(next.getState().board?.prompt).toBe('另一张')
     expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('keeps a queued board node cancellable across reopening without changing the saved format', async () => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const [{ turnId, outputs: [{ outputId }] }] = fake.turns
+    const { id } = nodes()[0]
+    fake.settle(turnId, { status: 'queued' })
+    expect(nodes()[0].state).toBe('queued')
+    await controller.saveAll()
+    expect(fake.snapshot(projectId).document.nodes[0]).toMatchObject({ state: 'running', operationId: outputId })
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.history.present.nodes[0].state).toBe('queued')
+    fake.service.stopTurn.mockImplementationOnce(async () => uiOk(fake.settle(turnId, { status: 'failed', charge: 'not-charged', cancelled: true })))
+    await Promise.all([next.board.cancelNode(id), next.board.cancelNode(id)])
+    expect(fake.service.stopTurn).toHaveBeenCalledExactlyOnceWith({ turnId, projectId, outputId })
+    expect(next.getState().board?.history.present.nodes[0].state).toBe('cancelled')
+    await next.saveAll()
+    expect(fake.snapshot(projectId).document.nodes[0].state).toBe('failed')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let a late cancellation reply replace a submitted board picture or a sibling', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    await controller.board.generate(draw)
+    const [{ turnId }] = fake.turns
+    const waiting = fake.settle(turnId, { status: 'queued' })
+    fake.service.stopTurn.mockImplementationOnce(async () => {
+      fake.settle(turnId, { status: 'running' })
+      fake.settle(turnId, { status: 'done', assetId: 'sibling' }, 1)
+      return uiOk(waiting)
+    })
+    await controller.board.cancelNode(nodes()[0].id)
+    await controller.board.cancelNode(nodes()[0].id)
+    expect(fake.service.stopTurn).toHaveBeenCalledTimes(1)
+    expect(nodes()[0].state).toBe('running')
+    expect(nodes()[1].assetId).toBe('sibling')
+  })
+
+  it('warns when a queued picture was already submitted by the time cancellation reached the host', async () => {
+    const { fake, controller, nodes, texts } = await openWithBoard()
+    await controller.board.generate(draw)
+    const [{ turnId }] = fake.turns
+    fake.settle(turnId, { status: 'queued' })
+    fake.service.stopTurn.mockImplementationOnce(async () => uiOk(fake.settle(turnId, { status: 'running' })))
+    await controller.board.cancelNode(nodes()[0].id)
+    expect(nodes()[0].state).toBe('running')
+    expect(texts()).toContain('这张图片已提交，没能取消。做好后会扣费，可在「我的素材」里查看。')
+  })
+
+  it('lets the customer try again after an unanswered cancellation without claiming a refund', async () => {
+    const { fake, controller, nodes, texts } = await openWithBoard()
+    await controller.board.generate(draw)
+    const [{ turnId }] = fake.turns
+    fake.settle(turnId, { status: 'queued' })
+    fake.service.stopTurn.mockRejectedValueOnce(new Error('no answer'))
+    await controller.board.cancelNode(nodes()[0].id)
+    expect(nodes()[0].state).toBe('queued')
+    expect(texts()).toContain('未能确认是否取消，图片仍可能生成并扣费。请先核对结果。')
+    fake.service.stopTurn.mockImplementationOnce(async () => uiOk(fake.settle(turnId, { status: 'failed', charge: 'not-charged', cancelled: true })))
+    await controller.board.cancelNode(nodes()[0].id)
+    expect(nodes()[0].state).toBe('cancelled')
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
   it('keeps the prompt while a board generation is running or fails and clears it only on success', async () => {
@@ -1851,12 +1916,14 @@ describe('canvas controller, paid work on a board', () => {
         return listed()
       })
       expect(nodes()[0].state).toBe('running')
+      expect(nodes()[0].awaitingTurn).toBe(true)
       await controller.board.generate(again)
       expect(fake.service.generateImages).not.toHaveBeenCalled()
       expect(controller.getState().unresolved).toBe(true)
       controller.answerUnresolved(false)
       finish()
       await settleWork()
+      expect(nodes()[0].awaitingTurn).toBeUndefined()
       await controller.board.generate(again)
       expect(controller.getState().unresolved).toBe(false)
       expect(fake.service.generateImages).toHaveBeenCalledOnce()
@@ -2267,6 +2334,24 @@ describe('canvas controller, single pages', () => {
     await controller.kit.check(outputId)
     expect(fake.service.checkOutput).toHaveBeenLastCalledWith({ turnId: fake.turns[0].turnId, outputId })
     expect(texts()).toEqual(['找到了，这张图片在「我的素材」里'])
+  })
+
+  it('targets just the queued kit output and ignores late answers for other pictures', async () => {
+    const { fake, controller } = await open()
+    await controller.kit.pick('product')
+    await controller.kit.generate(['main', 'poster'])
+    const [{ turnId, outputs }] = fake.turns
+    const waiting = fake.settle(turnId, { status: 'queued' }, 1)
+    const { outputId } = outputs[1]
+    fake.service.stopTurn.mockImplementationOnce(async () => {
+      fake.settle(turnId, { status: 'done', assetId: 'first' })
+      return uiOk({ ...waiting, outputs: [outputs[0], { ...outputs[1], status: 'failed', charge: 'not-charged', cancelled: true }] })
+    })
+    await controller.kit.cancel(outputs[0].outputId)
+    await controller.kit.cancel(outputId)
+    expect(fake.service.stopTurn).toHaveBeenCalledExactlyOnceWith({ turnId, outputId })
+    expect(controller.getState().turns.kit[0].outputs).toMatchObject([{ status: 'done', assetId: 'first' }, { status: 'failed', cancelled: true }])
+    expect(fake.service.generateKit).toHaveBeenCalledTimes(1)
   })
 
   it('shows the newest picture of each kind for the chosen product', async () => {

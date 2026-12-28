@@ -209,6 +209,17 @@ function installFakeBridge() {
     ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+    stopTurn: record('stopTurn', async ({ turnId, projectId, outputId }) => {
+      const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
+      if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
+      const outputs = target.outputs.map((output) => output.outputId === outputId && output.status === 'queued'
+        ? { ...output, status: 'failed', charge: 'not-charged', cancelled: true }
+        : output)
+      const updated = { ...target, outputs }
+      change({ paid: { ...disk.paid, turns: disk.paid.turns.map((turn) => turn === target ? updated : turn) } })
+      emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn: updated })
+      return ok(updated)
+    }),
   }
   if (disk.paid) {
     const { forSession } = window.xingmangUi.domains
@@ -699,6 +710,51 @@ export default function register({ check, open, visit }) {
     }
     throw new Error('the machine was never quick enough to click within a second')
   }
+
+  function queuedWork() {
+    const disk = unclearWork()
+    for (const node of disk.projects[0].document.nodes) node.state = 'running'
+    const [board, kit] = disk.paid.turns
+    board.outputs = [{ outputId: 'o1', status: 'queued' }, { outputId: 'o2', status: 'running' }]
+    kit.outputs = [{ outputId: 'o3', status: 'queued', kitItem: 'main' }, { outputId: 'o6', status: 'running', kitItem: 'banner' }]
+    return disk
+  }
+
+  for (const place of ['board', 'kit']) {
+    check(`cancelling a queued ${place} picture never resubmits it or stops the running one`, async (page) => {
+      await openHost(page, queuedWork())
+      await openCanvas(page)
+      if (place === 'board') await cards(page).first().click()
+      else await page.locator('.xm-column').getByRole('button', { name: '商品套图' }).click()
+      const cancel = page.getByRole('button', { name: '取消排队' })
+      await cancel.waitFor()
+      const submitted = page.getByText('已提交，做好后扣费')
+      await submitted.waitFor()
+      await cancel.click()
+      await page.getByText('已取消，未扣费').waitFor()
+      const again = page.getByRole('button', { name: '重新生成', exact: true })
+      assert.equal(await again.getAttribute('aria-disabled'), 'true')
+      await page.mouse.click(...await centerOf(again))
+      assert.deepEqual(await called(page, 'stopTurn'), [[place === 'board' ? { projectId: 'b1', turnId: 't1', outputId: 'o1' } : { turnId: 't2', outputId: 'o3' }]])
+      assert.equal(await cancel.count(), 0)
+      assert.equal(await submitted.count(), 1)
+      assert.equal((await called(page, place === 'board' ? 'generateImages' : 'generateKit')).length, 0)
+    })
+  }
+
+  check('deleting a queued board node cancels its picture and undo never queues it again', async (page) => {
+    await openHost(page, queuedWork())
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    await left.getByText('排队中').click()
+    await page.keyboard.press('Delete')
+    await left.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'stopTurn'), [[{ projectId: 'b1', turnId: 't1', outputId: 'o1' }]])
+    await page.keyboard.press('Control+z')
+    await left.getByText('已取消，未扣费').waitFor()
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
 
   check('double clicking a retry on the board never pays, even with the paid button right under the mouse', async (page) => {
     await withinOneSecond(async () => {

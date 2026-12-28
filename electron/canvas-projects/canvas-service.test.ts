@@ -196,6 +196,36 @@ describe('canvas service: generating pictures', () => {
     expect(dataOf(await service.listTurns({ place: 'image' }))[0].outputs.map(({ status }) => status)).toEqual(['done', 'done', 'done', 'done'])
   })
 
+  it.each(['board', 'kit'] as const)('cancels just one queued %s picture without sending it or stopping its siblings', async (place) => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const gate = hold<Response>()
+    const picture = await solidPng(40, 20)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    dataOf(await service.generateImages(draw({ count: 3 })))
+    const turn = place === 'board'
+      ? dataOf(await service.generateImages(draw({ projectId: dataOf(await service.createProject({})).projectId, count: 3 })))
+      : dataOf(await service.generateKit({
+        clientRequestId: randomUUID(), modelId: 'gpt-image-2', items: ['main', 'poster', 'banner'],
+        productAssetId: dataOf(await service.importPictureBytes({ name: '杯子', bytes: picture })).assetId,
+      }))
+    const { turnId, projectId, outputs } = turn
+    const target = { turnId, projectId, outputId: outputs[1].outputId }
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    const foreign = await service.stopTurn({ ...target, outputId: missing })
+    const stopped = dataOf(await service.stopTurn(target))
+    const started = dataOf(await service.stopTurn({ ...target, outputId: outputs[0].outputId }))
+    gate.release(relayAnswer({ data: [{ b64_json: picture.toString('base64') }] }))
+    await fixture.idle(host)
+    const [result] = dataOf(await service.listTurns({ place, projectId }))
+    expect(fixture.relay).toHaveBeenCalledTimes(5)
+    expect(outputs.map(({ status }) => status)).toEqual(['running', 'queued', 'queued'])
+    expect(foreign).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(started.outputs[0].status).toBe('running')
+    expect(stopped.outputs[1]).toMatchObject({ status: 'failed', charge: 'not-charged', cancelled: true })
+    expect(result.outputs).toMatchObject([{ status: 'done' }, { status: 'failed', charge: 'not-charged', cancelled: true }, { status: 'done' }])
+  })
+
   it('drops the answer from the screen when the account changed while it was on its way', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

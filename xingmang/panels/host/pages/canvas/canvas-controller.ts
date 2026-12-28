@@ -635,6 +635,38 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return { ok: false, error: { code, customerMessage, retryable: false } }
   }
 
+  const cancelling = new Set<string>()
+
+  /** 一格对应一张，套图和画板同一轮里可能还有别的图在排队。 */
+  async function cancelQueued(turn: CanvasTurn, outputId: string, board?: BoardSession): Promise<void> {
+    const { turnId, projectId } = turn
+    if (cancelling.has(outputId) || !turn.outputs.some((output) => output.outputId === outputId && output.status === 'queued')) return
+    cancelling.add(outputId)
+    const asked = api
+    const latestOutput = () => findOutput(board ? board.turns() : state.turns.kit, outputId)
+    try {
+      await load((current) => current.stopTurn({ turnId, outputId, ...(projectId ? { projectId } : {}) }), (reply) => {
+        // 等待时同轮也会来进度和成图。只补仍在排队的那一张，不能整轮换回旧状态。
+        const latest = latestOutput()
+        const result = reply.outputs.find((output) => output.outputId === outputId)
+        if (!latest || latest.turn.turnId !== turnId || latest.output.status !== 'queued' || !result || result.status === 'queued') return
+        const updated = { ...latest.turn, outputs: latest.turn.outputs.map((output) => output === latest.output ? result : output) }
+        if (board) board.applyTurn(updated)
+        else set({ turns: { ...state.turns, kit: putTurn(state.turns.kit, updated) } })
+      }, true)
+      if (asked !== api) return
+      // 删除节点时也会请求取消。这时即使已经从画板上拿掉了，也要告诉客户是否赶上了。
+      const output = latestOutput()?.output
+      if (output?.status === 'running' || output?.status === 'done') {
+        notify({ text: '这张图片已提交，没能取消。做好后会扣费，可在「我的素材」里查看。' })
+      } else if (!output || output.status === 'queued' || output.status === 'unconfirmed') {
+        notify({ text: '未能确认是否取消，图片仍可能生成并扣费。请先核对结果。' })
+      }
+    } finally {
+      cancelling.delete(outputId)
+    }
+  }
+
   const board = {
     create: newBoard,
     open: (id: string) => void openBoard(id),
@@ -714,7 +746,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       // 写着正在做、记录却不在手上的（还在读、没读出来）也不知道扣没扣过，一样先问。真在做的不拦，客户可能就是想多要一张。
       const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
       const earlier = target ? current.findTurn(target.id) : null
-      const unclear = target?.state === 'unconfirmed' || (target?.state === 'running' && !earlier)
+      const unclear = target?.state === 'unconfirmed' || ((target?.state === 'queued' || target?.state === 'running') && !earlier)
       let retryOutputId = unclear ? earlier?.outputId : undefined
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
@@ -749,6 +781,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         },
         current.acceptTurn,
       )
+    },
+    async cancelNode(nodeId: string) {
+      const current = session
+      const found = current?.findTurn(nodeId)
+      if (current && found?.turn.projectId) await cancelQueued(found.turn, found.outputId, current)
     },
     async retryNode(nodeId: string) {
       const current = session
@@ -1140,6 +1177,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       }), acceptTurn('kit'))
     },
     edit: (outputId: string) => editAsset(kitAsset(outputId)),
+    async cancel(outputId: string) {
+      const found = findOutput(state.turns.kit, outputId)
+      if (found) await cancelQueued(found.turn, outputId)
+    },
     download: (outputId: string) => download(only(kitAsset(outputId))),
     downloadAll: () => download(finishedKit()),
     addToBoard: () => addToBoard(finishedKit()),

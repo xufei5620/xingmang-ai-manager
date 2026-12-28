@@ -5,6 +5,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../../../ui/use-submit-once'
+import { CancelledPicture } from '../OutputTile'
 import { VideoPlayer } from '../VideoPlayer'
 import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
@@ -15,13 +16,21 @@ export interface BoardNodeHandlers {
   onText(id: string, text: string, height: number): void
   onEditEnd(): void
   onRetry(id: string): void
+  onCancel(id: string): void
   onCheck(id: string): void
   blocked: boolean
 }
 
-function NodeState({ node, blocked, onRetry, onCheck }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onCheck'> & { node: BoardNode }) {
+function NodeState({ node, blocked, onRetry, onCheck, onCancel }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onCheck' | 'onCancel'> & { node: BoardNode }) {
   const once = useSubmitOnce()
-  if (node.state === 'running') return <span className="canvas-node-state running" role="status" aria-label="正在生成"><Icon name="loader-circle" size={26} /></span>
+  if (node.awaitingTurn) return <span className="canvas-node-state" role="status">正在核对生成状态</span>
+  if (node.state === 'queued') {
+    return <span className="canvas-node-state" role="status"><b>排队中</b><Button small data-board-control title="取消排队不扣费" onClick={() => once(() => onCancel(node.id))}>取消排队</Button></span>
+  }
+  if (node.state === 'running') return <span className="canvas-node-state running" role="status"><Icon name="loader-circle" size={22} /><span>已提交，做好后扣费</span></span>
+  if (node.state === 'cancelled') {
+    return <span className="canvas-node-state" role="status"><CancelledPicture blocked={blocked} onRetry={() => onRetry(node.id)} /></span>
+  }
   if (node.state === 'failed') {
     return <span className="canvas-node-state problem"><b>生成失败</b><small>{chargeLabel(node.charge ?? 'unknown')}</small><Button small data-board-control title={spendTitle('重做这一张')} disabled={blocked} onClick={() => once(() => onRetry(node.id))}>重试</Button></span>
   }

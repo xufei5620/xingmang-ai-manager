@@ -97,6 +97,7 @@ export type GenerationOutput =
   | { id: string; status: 'done'; url: string; position?: string }
   | { id: string; status: 'running'; percent?: number; remainingSeconds?: number }
   | { id: string; status: 'queued'; ahead?: number }
+  | { id: string; status: 'cancelled' }
   /** `message` 是主程序写好的一句话：为什么没成。 */
   | { id: string; status: 'failed'; charge: ChargeState; message?: string }
   | { id: string; status: 'rejected'; charge: ChargeState; message?: string }

@@ -25,6 +25,7 @@ interface ProductKitPageProps {
   submitting?: boolean
   onPickPicture(slot: 'product' | 'style'): void
   onGenerate(items: ReadonlyArray<KitItemId>): void
+  onCancel(outputId: string): void
   onEdit(outputId: string): void
   onDownload(outputId: string): void
   onAddToBoard(): void
@@ -43,7 +44,7 @@ function KitPicture({ title, url, onPick }: { title: string; url: string | undef
   )
 }
 
-export function ProductKitPage({ productUrl, styleUrl, items, options, submitting, onPickPicture, onGenerate, onEdit, onDownload, onAddToBoard, onDownloadAll, onCheck }: ProductKitPageProps) {
+export function ProductKitPage({ productUrl, styleUrl, items, options, submitting, onPickPicture, onGenerate, onCancel, onEdit, onDownload, onAddToBoard, onDownloadAll, onCheck }: ProductKitPageProps) {
   const once = useSubmitOnce(submitting)
   const [chosen, setChosen] = useState<ReadonlySet<KitItemId>>(new Set(['main', 'poster', 'banner']))
   function toggle(id: KitItemId) {
@@ -98,7 +99,8 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
                         { icon: 'refresh-cw', label: '重新生成', title: spendTitle(`重新生成${label}`), disabled: options.block !== undefined || waiting, onClick: () => once(() => onGenerate([id])) },
                         { icon: 'download', label: '下载', onClick: () => onDownload(output.id) },
                       ]}
-                      blocked={options.block !== undefined}
+                      blocked={options.block !== undefined || Boolean(submitting) || waiting}
+                      onCancel={() => onCancel(output.id)}
                       onRetry={() => onGenerate([id])}
                       editLabel={styleUrl ? '更换参考风格' : '更换商品图'}
                       onEditPrompt={() => onPickPicture(styleUrl ? 'style' : 'product')}

@@ -32,11 +32,23 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   const props: CanvasBoardProps = {
     platform: 'windows', clipboard: { current: null }, name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
     assistant: { prompts: samplePrompts, onFavorite: nothing }, onSavePrompt: nothing,
-    onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
+    onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onCancelNode: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
     onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
   }
   return draw(<CanvasBoard {...props} />)
 }
+it('offers free cancellation only for queued pictures on the board and in a product kit', () => {
+  for (const status of ['queued', 'running'] as const) {
+    const board = drawBoard({ onCancelNode: nothing }, [{ ...picture, assetId: undefined, previewUrl: undefined, state: status, operationId: 'o' }])
+    const kit = draw(<ProductKitPage {...sampleKit} items={[{ id: 'main', output: { id: 'o', status } }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} onCancel={nothing} />)
+    for (const html of [board, kit]) {
+      expect(html).toContain(status === 'queued' ? '排队中' : '已提交，做好后扣费')
+      expect(Boolean(button(html, '取消排队'))).toBe(status === 'queued')
+      expect(html).not.toContain('>停止<')
+    }
+  }
+})
+
 it('says on a picture without an image where it is, and nothing once it is there', () => {
   const lost: BoardNode = { ...picture, previewUrl: undefined, pictureProblem: 'elsewhere' }
   expect(drawBoard({}, [lost])).toMatch(/图片在原来的素材文件夹里.*那块硬盘接回来后自动显示/)
@@ -122,7 +134,7 @@ describe('canvas money wording', () => {
   it('turns every paid button off and says why when offline or out of money', () => {
     for (const [block, reason] of [['offline', '网络已断开'], ['insufficient-balance', '余额不足'], ['folder-not-ready', '素材文件夹']] as const) {
       const stopped = { ...options, block }
-      const kit = draw(<ProductKitPage {...sampleKit} items={[]} options={stopped} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+      const kit = draw(<ProductKitPage {...sampleKit} items={[]} options={stopped} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} onCancel={nothing} />)
       for (const [html, label] of [[drawBoard({ options: stopped }), '生成'], [drawEdit({ options: stopped, start: { tool: 'angle' } }), '生成'], [kit, '生成套图'], [drawTurn({ id: '1', status: 'failed', charge: 'unknown' }, { block }), '重试']] as const) {
         expect(html).toContain(reason)
         expect(button(html, label)).toContain('disabled=""')
@@ -183,7 +195,7 @@ describe('canvas pictures shown as they are', () => {
 
   it('offers a way out of a refused picture that really exists on that page', () => {
     const refused: GenerationOutput = { id: '1', status: 'rejected', charge: 'not-charged' }
-    const kit = (styleUrl: string | undefined) => draw(<ProductKitPage {...sampleKit} styleUrl={styleUrl} items={[{ id: 'main', output: refused }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    const kit = (styleUrl: string | undefined) => draw(<ProductKitPage {...sampleKit} styleUrl={styleUrl} items={[{ id: 'main', output: refused }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} onCancel={nothing} />)
     expect(button(kit('style.webp'), '更换参考风格')).not.toBe('')
     expect(button(kit(undefined), '更换商品图')).not.toBe('')
     expect(kit('style.webp')).not.toContain('修改描述')
@@ -193,7 +205,7 @@ describe('canvas pictures shown as they are', () => {
   })
 
   it('keeps an earlier kit picture that is still unclear within reach', () => {
-    const html = draw(<ProductKitPage {...sampleKit} items={[{ id: 'main', output: { id: 'new', status: 'done', url: 'a.webp' }, earlierIds: ['old'] }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} />)
+    const html = draw(<ProductKitPage {...sampleKit} items={[{ id: 'main', output: { id: 'new', status: 'done', url: 'a.webp' }, earlierIds: ['old'] }]} options={options} onPickPicture={nothing} onGenerate={nothing} onEdit={nothing} onDownload={nothing} onAddToBoard={nothing} onDownloadAll={nothing} onCheck={nothing} onCancel={nothing} />)
     expect(html).toContain('之前有 1 张没拿到')
     expect(html).toContain('可能已扣费，查询不会再扣')
     expect(button(html, '查询结果')).not.toBe('')

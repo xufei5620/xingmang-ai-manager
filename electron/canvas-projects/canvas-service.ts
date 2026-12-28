@@ -710,9 +710,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
         }]
       })
     }),
-    stopTurn: ({ turnId, projectId }) => write('stop', async (account) => {
+    stopTurn: ({ turnId, projectId, outputId }) => write('stop', async (account) => {
       const board = projectId ?? null
-      return generation.stop(account, turnId, await generation.findPlace(account, turnId, board), board)
+      return generation.stop(account, turnId, await generation.findPlace(account, turnId, board), board, outputId)
     }),
     checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
       const board = projectId ?? null

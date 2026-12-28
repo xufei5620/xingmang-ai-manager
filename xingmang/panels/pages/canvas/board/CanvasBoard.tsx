@@ -77,6 +77,7 @@ export interface CanvasBoardProps {
   /** 点了就算，外面要给一个“撤销”。 */
   onDelete(): void
   onGenerate(request: BoardGenerateRequest): void
+  onCancelNode(nodeId: string): void
   /** 只重做这一格，会再扣一次费。 */
   onRetryNode(nodeId: string): void
   /** 只去查已经发出去的那一次，不再发。 */
@@ -292,8 +293,11 @@ export function CanvasBoard(props: CanvasBoardProps) {
 
   function removeSelected() {
     if (selected.size === 0) return
+    if (existing.some((node) => node.awaitingTurn)) return onNotify({ text: '正在核对生成状态，请稍后再删除。' })
     const removed = new Set(existing.map(({ id }) => id))
     const paid = existing.some(({ state }) => state === 'running' || state === 'unconfirmed')
+    // 先按原格找到生成编号。删掉以后即使撤销，也只能拿回格子，不能重新花钱生成。
+    for (const node of existing) if (node.state === 'queued') props.onCancelNode(node.id)
     edit((current) => removeNodes(current, selected))
     select(nothing)
     if (removed.size > 0) onNotify({ text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除', actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
@@ -614,6 +618,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
           onText={setText}
           onEditEnd={endEditing}
           onRetry={onRetryNode}
+          onCancel={props.onCancelNode}
           onCheck={onCheckNode}
           blocked={options.block !== undefined}
         />

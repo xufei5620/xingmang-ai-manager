@@ -1,7 +1,7 @@
 import type { CanvasBoardDocument, CanvasOutput, CanvasProjectSnapshot, CanvasTurn } from '../../../../core/canvas-contract'
 import type { SaveProblem } from '../../../pages/canvas/board/BoardHeader'
 import { addGenerated, applyResult, record, startHistory, type BoardHistory, type NodeResult } from '../../../pages/canvas/board/board-history'
-import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
+import { countFitting, emptyBoard, maximumNodes, placePictures, savedDocument, savedNodeState, scaledHeight, type BoardNode, type NewPicture, type PicturePlacement } from '../../../pages/canvas/board/board-model'
 import { ask, besideContent, findOperationNode, findOutput, isSameDocument, putTurn, toBoardDocument, toNodeResult, type CanvasApi } from './canvas-mapping'
 
 const saveDelay = 800
@@ -291,10 +291,15 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   }
 
   function applyTo(node: BoardNode, result: NodeResult): void {
+    if (node.awaitingTurn) result = { ...result, awaitingTurn: undefined }
     const changed = (Object.keys(result) as (keyof NodeResult)[]).filter((key) => node[key] !== result[key])
     if (changed.length === 0) return
     // 扣没扣费、是不是只差存盘不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
-    update((history) => applyResult(history, node.id, result), changed.some((key) => key !== 'charge' && key !== 'unsaved'))
+    const stored = changed.some((key) => {
+      if (key === 'state') return savedNodeState(node.state) !== savedNodeState(result.state)
+      return key !== 'charge' && key !== 'unsaved' && key !== 'awaitingTurn'
+    })
+    update((history) => applyResult(history, node.id, result), stored)
     if (result.assetId !== undefined) void fitPicture(node.id, result.assetId)
   }
 
@@ -447,7 +452,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。也按没查清算，再做之前会先问客户。
       for (const node of snapshot.history.present.nodes) {
         const retrying = node.operationId && waitingForRetry(node.operationId)
-        if (retrying || (node.state === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId)))) {
+        if (retrying || (savedNodeState(node.state) === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId)))) {
           applyTo(node, { state: 'unconfirmed', charge: undefined, unsaved: undefined })
         }
       }

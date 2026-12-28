@@ -161,6 +161,7 @@ export function describeOutput(
     if (stored.settled && !stored.ending) return { ...base, status: 'failed', charge: 'unknown', customerMessage: outputMessages.recordMissing }
     return {
       ...base, status: 'failed', charge: 'not-charged',
+      ...(stored.ending === 'stopped' ? { cancelled: true } : {}),
       customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
     }
   }

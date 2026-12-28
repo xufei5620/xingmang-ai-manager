@@ -64,6 +64,7 @@ interface Live {
   readonly operationId: string
   readonly controller: AbortController
   state: 'queued' | 'running'
+  done?: Promise<void>
 }
 
 /** 扣费记在哪个编号下面，要发的几张就怎么编号。只算编号，不读盘、不发请求。 */
@@ -405,7 +406,11 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   /** 轮到了才返回；排队时停掉就回 false。 */
   function takeTurn(entry: Live): Promise<boolean> {
     return new Promise((resolve) => {
-      const item = { outputId: entry.outputId, start: () => resolve(true) }
+      // 一拿到名额就不能再取消。等 await 以后才改，登记时交回的第一份状态会误报为排队中。
+      const item = { outputId: entry.outputId, start() {
+        entry.state = 'running'
+        resolve(true)
+      } }
       waiting.push(item)
       entry.controller.signal.addEventListener('abort', () => {
         const index = waiting.indexOf(item)
@@ -447,7 +452,6 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       running -= 1
       next()
     } else {
-      entry.state = 'running'
       void announce(account, turn)
       try {
         const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
@@ -531,9 +535,10 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     // 先存这一条再发。存不上就停在这里，什么都没发。
     await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored))
     if (!account.isCurrent()) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
-    for (const { outputId, operationId } of outputs) live.set(outputId, { outputId, operationId, controller: new AbortController(), state: 'queued' })
     for (const output of outputs) {
-      void run(account, stored, output, startNew).catch((error: unknown) => {
+      const entry: Live = { outputId: output.outputId, operationId: output.operationId, controller: new AbortController(), state: 'queued' }
+      live.set(output.outputId, entry)
+      entry.done = run(account, stored, output, startNew).catch((error: unknown) => {
         live.delete(output.outputId)
         options.log?.('canvas.generate.failed', error)
       })
@@ -605,13 +610,24 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     },
 
     /** 只停还没发出去的。发出去的钱已经扣了，照样收完。 */
-    async stop(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
-      const shown = await refresh(account, turnId, place, projectId)
-      for (const { outputId } of shown.outputs) {
-        const entry = live.get(outputId)
-        if (entry?.state === 'queued') entry.controller.abort()
+    async stop(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null, targetId?: string): Promise<CanvasTurn> {
+      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const turn = turns.find((item) => item.turnId === turnId)
+      if (!turn || (targetId !== undefined && !turn.outputs.some(({ outputId }) => outputId === targetId))) {
+        throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
       }
-      return shown
+      account.folder.assertCurrent()
+      const stopped = []
+      for (const { outputId } of turn.outputs) {
+        if (targetId !== undefined && outputId !== targetId) continue
+        const entry = live.get(outputId)
+        if (entry?.state !== 'queued') continue
+        entry.controller.abort()
+        stopped.push(entry.done)
+      }
+      // 只等刚撤出队列的这几张记下结果，不能拿取消前的旧快照盖回去，也不等已提交的图。
+      await Promise.all(stopped)
+      return refresh(account, turnId, place, projectId)
     },
 
     async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
