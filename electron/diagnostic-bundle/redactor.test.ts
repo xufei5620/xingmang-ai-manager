@@ -74,6 +74,26 @@ describe('outgoing diagnostic text', () => {
     expect(redactor.text('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')).toBe('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')
   })
 
+  it('removes only the other package references, including nested fields and escaped log values', () => {
+    const scrub = createBundleRedactor({ ...context, packageSite: 'xm' })
+    const own = '星芒账号 https://xm.solov.cc https://xm-direct.solov.cc https://invoice-xm.solov.cc/orders'
+    const otherHosts = 'https://my-api.solov.cc https://api.solov.cc.example.org https://third.example/v1'
+    expect(scrub.text(own + ' ' + otherHosts)).toBe(own + ' ' + otherHosts)
+    for (const raw of ['历史账号', '历史站', '老站', 'https://api.solov.cc/', 'API-DIRECT.solov.cc:443', 'https://invoice-api.solov.cc/orders', encodeURIComponent('历史账号')]) {
+      expect(scrub.isClean(raw)).toBe(false)
+      const text = JSON.stringify(scrub.value({ [raw]: { endpoint: raw } }))
+      expect(text).not.toContain(raw)
+      expect(scrub.isClean(text)).toBe(true)
+    }
+  })
+
+  it('masks addresses and paths before replacing a domain or label inside them', () => {
+    const scrub = createBundleRedactor({ ...context, packageSite: 'xm' })
+    const shown = scrub.text('联系 fixtureName@api.solov.cc 目录 C:\\Users\\历史账号\\Documents\\fixtureFile.txt')
+    expect(shown).not.toMatch(/fixtureName|fixtureFile|历史账号|api\.solov\.cc/)
+    expect(scrub.isClean(shown)).toBe(true)
+  })
+
   it('keeps adjacent labelled paths and repeated formatting stable', () => {
     expect(redactor.isClean(JSON.stringify({ input: '\n:\\:' }))).toBe(true)
     const first = redactor.text('/home/ExamplePerson/.claude/settings.json /home/ExamplePerson/.codex/config.toml')

@@ -306,6 +306,28 @@ describe('diagnostics domain', () => {
     expect(content).not.toMatch(/Alice|sk-test|第 1 条/)
   })
 
+  it.each([
+    ['xm', '历史账号 历史站 老站 https://API-DIRECT.solov.cc/v1', '星芒账号', /历史账号|历史站|老站|api(?:-direct)?\.solov\.cc/i],
+    ['api', '星芒账号', '历史账号', /星芒账号/],
+  ] as const)('uses the %s package identity for old logs and support reports before sign-in', async (packageSite, other, own, forbidden) => {
+    const entry = logEntry('4', { source: 'network', message: '连接失败 ' + other + ' ' + own, detail: { endpoint: other } })
+    const fixture = createFixture({ packageSite, readLogs: async () => [entry], buildFeedbackReport: async () => entry.message }, null)
+    const logs = await fixture.service.listLogs()
+    const info = await fixture.service.createSupportReport()
+    if (!logs.ok || !info.ok) throw new Error('missing logs or report')
+    expect(await fixture.service.copyLog({ entryId: entry.id })).toMatchObject({ ok: true })
+    expect(await fixture.service.exportLogs({ entryIds: [entry.id] })).toMatchObject({ ok: true })
+    const [name] = fs.readdirSync(fixture.downloads)
+    const exported = fs.readFileSync(path.join(fixture.downloads, name), 'utf8')
+    expect(vi.mocked(fixture.support.copy).mock.calls[0][0]).toBe(exported.trim())
+    for (const shown of [JSON.stringify(logs.data), info.data.report, exported]) {
+      expect(shown).not.toMatch(forbidden)
+      expect(shown).toContain(own)
+      expect(shown).toContain('连接失败')
+    }
+    expect(entry.message).toContain(other)
+  })
+
   it('exports, copies and reports chat logs without what the customer wrote, while the page still shows it', async () => {
     const fixture = createFixture({ readLogs: async () => [chatEntry] })
     expect(JSON.stringify(await fixture.service.listLogs())).toContain('客户写的原话')

@@ -169,6 +169,19 @@ describe('summarizeRuntimeLogFile', () => {
 })
 
 describe('RuntimeLogStore', () => {
+  it('keeps the old log file intact while hiding the other package in classic feedback', async () => {
+    const store = createStore()
+    const old = JSON.stringify({
+      id: 'old', timestamp: '2026-12-25T01:23:45.000Z', source: 'account', event: 'retry', level: 'warn',
+      message: '旧记录重试失败 历史账号', detail: { endpoint: 'https://api.solov.cc/' },
+    }) + '\n'
+    fs.writeFileSync(store.filePath, old)
+    const report = await store.feedbackReport()
+    expect(report).toContain('旧记录重试失败')
+    expect(report).not.toMatch(/历史账号|api\.solov\.cc/)
+    expect(fs.readFileSync(store.filePath, 'utf8')).toBe(old)
+  })
+
   it('never turns binary content into a list of bytes on disk or in a report', async () => {
     const store = createStore()
     store.log('info', 'service', 'step', '收到附件', {

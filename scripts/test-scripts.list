@@ -87,6 +87,7 @@ scripts/verify-release-artifacts.test.cjs
 scripts/verify-release-environment.test.cjs
 scripts/verify-renderer-boundary.test.cjs
 scripts/verify-renderer-style.test.cjs
+scripts/verify-single-site-wording.test.cjs
 scripts/verify-toolchains.test.cjs
 scripts/verify-vendor-licenses.test.cjs
 scripts/windows-acceleration-recovery.test.cjs
