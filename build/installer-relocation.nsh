@@ -95,7 +95,8 @@ Function xingmangFinishRelocation
   Call xingmangRemoveEmptyDirectory
 FunctionEnd
 
-# $R0 是完整路径，$R2 是预期类型（16 空目录，0 快捷方式，app 主程序）。
+# $R0 是完整路径，$R2 是预期类型（16 空目录，0 换目录的快捷方式，app 主程序，
+# publicMenu 只读的公共入口，userMenu 待核对的用户入口）。
 # $R1 返回句柄或 -1。路径最后一段不跟链接，前面的联接靠最终路径比对拦住。
 # 只用同一个句柄读写或删空目录，检查过以后不再按名字打开。
 Function xingmangOpenRelocationPath
@@ -115,6 +116,14 @@ Function xingmangOpenRelocationPath
     System::Call 'kernel32::CreateFileW(w R0, i 0x10080, i 3, p 0, i 3, i 0x2200000, p 0) p .R1'
   ${ElseIf} $R2 == "app"
     System::Call 'kernel32::CreateFileW(w R0, i 0x80, i 3, p 0, i 3, i 0x200000, p 0) p .R1'
+    StrCpy $R2 0
+  ${ElseIf} $R2 == "publicMenu"
+    # 直到收完用户入口才释放，不允许中途改写或移走公共入口。
+    System::Call 'kernel32::CreateFileW(w R0, i 0x80000000, i 1, p 0, i 3, i 0x200000, p 0) p .R1'
+    StrCpy $R2 0
+  ${ElseIf} $R2 == "userMenu"
+    # GENERIC_READ | DELETE。只在这个独占句柄上核对和删除，不按路径重新打开。
+    System::Call 'kernel32::CreateFileW(w R0, i 0x80010000, i 0, p 0, i 3, i 0x200000, p 0) p .R1'
     StrCpy $R2 0
   ${Else}
     # OPEN_EXISTING + 独占：不存在就跳过，不能复活用户删过的图标。
@@ -228,18 +237,25 @@ FunctionEnd
 # $R0–$R6：目标、参数、AppUserModelID、说明、工作目录、图标路径和索引。
 # 应用自己的入口带 AppUserModelID；旧安装程序补建的没有，必须同时符合当时的完整写法。
 Function xingmangIsManagedUserShortcut
+  StrCpy $8 $xingmangPreviousExe
+  StrCpy $9 $xingmangPreviousDirectory
+  Call xingmangMatchShortcut
+FunctionEnd
+
+# 换目录时核对旧位置，去重时核对本次安装的位置。$8 是目标，$9 是工作目录。
+Function xingmangMatchShortcut
   StrCpy $R7 0
-  ${If} $R0 != $xingmangPreviousExe
+  ${If} $R0 != $8
   ${OrIf} $R1 != ""
   ${OrIf} $R6 != "0"
     Return
   ${EndIf}
   ${If} $R4 != ""
-  ${AndIf} $R4 != $xingmangPreviousDirectory
+  ${AndIf} $R4 != $9
     Return
   ${EndIf}
   ${If} $R5 != ""
-  ${AndIf} $R5 != $xingmangPreviousExe
+  ${AndIf} $R5 != $8
     Return
   ${EndIf}
   ${If} $R2 == "${APP_ID}"
@@ -247,16 +263,16 @@ Function xingmangIsManagedUserShortcut
   !ifdef APP_DESCRIPTION
   ${ElseIf} $R2 == ""
   ${AndIf} $R3 == "${APP_DESCRIPTION}"
-  ${AndIf} $R4 == $xingmangPreviousDirectory
-  ${AndIf} $R5 == $xingmangPreviousExe
+  ${AndIf} $R4 == $9
+  ${AndIf} $R5 == $8
     StrCpy $R7 1
   !endif
   ${EndIf}
 FunctionEnd
 
 # $5 是已经从内存载入的 IShellLink。只问原始路径（SLGP_RAWPATH），不调用 Resolve，
-# 不跟踪丢失的旧目标。保存同一个对象，保留通知注册等附加属性。
-Function xingmangUpdateShellLink
+# 不跟踪丢失的旧目标。全部字段读完才把 $R9 置为 1。
+Function xingmangReadShellLink
   StrCpy $R9 0
   ${IUnknown::QueryInterface} $5 '("${IID_IPropertyStore}",.r8).R7'
   ${If} $R7 <> 0
@@ -299,6 +315,16 @@ Function xingmangUpdateShellLink
   ${If} $R7 <> 0
     Return
   ${EndIf}
+  StrCpy $R9 1
+FunctionEnd
+
+# 保存同一个对象，保留通知注册等附加属性。
+Function xingmangUpdateShellLink
+  Call xingmangReadShellLink
+  ${If} $R9 = 0
+    Return
+  ${EndIf}
+  StrCpy $R9 0
   Call xingmangIsManagedUserShortcut
   ${If} $R7 != 1
     Return
@@ -319,19 +345,55 @@ Function xingmangUpdateShellLink
   ${EndIf}
 FunctionEnd
 
+# 只从已核对的句柄读取。$2 为 0 表示失败；成功后由调用方释放原始字节 $2、
+# IShellLink $5 和 IPersistStream $6。换目录写失败时还要用到原始字节。
+Function xingmangLoadShortcut
+  StrCpy $2 0
+  ${If} $R5 <> 0
+  ${OrIf} $R4 <= 0
+  ${OrIf} $R4 > 65536
+    Return
+  ${EndIf}
+  StrCpy $0 $R4
+  System::Alloc $0
+  Pop $2
+  ${If} $2 = 0
+    Return
+  ${EndIf}
+  System::Call 'kernel32::ReadFile(p R1, p r2, i r0, *i .R5, p 0) i .R4'
+  ${If} $R4 <> 0
+  ${AndIf} $R5 = $0
+    System::Call 'ole32::CoCreateInstance(g "${CLSID_ShellLink}", p 0, i 1, g "${IID_IShellLinkW}", *p .r5) i .R7'
+    ${If} $R7 = 0
+      ${IUnknown::QueryInterface} $5 '("{00000109-0000-0000-C000-000000000046}",.r6).R7'
+      ${If} $R7 = 0
+        System::Call 'shlwapi::SHCreateMemStream(p r2, i r0) p .r7'
+        ${If} $7 <> 0
+          System::Call '$6->5(p r7) i .R7'
+          ${IUnknown::Release} $7 ""
+          ${If} $R7 = 0
+            Return
+          ${EndIf}
+        ${EndIf}
+        ${IUnknown::Release} $6 ""
+      ${EndIf}
+      ${IUnknown::Release} $5 ""
+    ${EndIf}
+  ${EndIf}
+  System::Free $2
+  StrCpy $2 0
+FunctionEnd
+
+Function xingmangReleaseShortcut
+  ${IUnknown::Release} $6 ""
+  ${IUnknown::Release} $5 ""
+  System::Free $2
+FunctionEnd
+
 # $6 是 IPersistStream，$7 是 IStream。先在内存生成完整的新图标，任何一步失败都不碰原件。
 # COM.nsh 没有这两个接口的声明。IPersistStream 的 5/6 是 Load/Save，
 # IStream 的 3/5 是 Read/Seek。$3 返回新数据地址（失败为 0），$4 是字节数。
 Function xingmangEncodeUserShortcut
-  System::Call 'shlwapi::SHCreateMemStream(p r2, i r0) p .r7'
-  ${If} $7 = 0
-    Return
-  ${EndIf}
-  System::Call '$6->5(p r7) i .R7'
-  ${IUnknown::Release} $7 ""
-  ${If} $R7 <> 0
-    Return
-  ${EndIf}
   Call xingmangUpdateShellLink
   ${If} $R9 = 0
     Return
@@ -389,46 +451,142 @@ Function xingmangRetargetUserShortcut
   StrCpy $R2 0
   Call xingmangOpenRelocationPath
   ${If} $R1 <> -1
-    ${If} $R5 = 0
-    ${AndIf} $R4 > 0
-    ${AndIf} $R4 <= 65536
-      StrCpy $0 $R4
-      System::Alloc $0
-      Pop $2
-      ${If} $2 <> 0
-        System::Call 'kernel32::ReadFile(p R1, p r2, i r0, *i .R5, p 0) i .R4'
-        ${If} $R4 <> 0
-        ${AndIf} $R5 = $0
-          Push $R1
-          StrCpy $3 0
-          System::Call 'ole32::CoCreateInstance(g "${CLSID_ShellLink}", p 0, i 1, g "${IID_IShellLinkW}", *p .r5) i .R7'
-          ${If} $R7 = 0
-            ${IUnknown::QueryInterface} $5 '("{00000109-0000-0000-C000-000000000046}",.r6).R7'
-            ${If} $R7 = 0
-              Call xingmangEncodeUserShortcut
-              ${IUnknown::Release} $6 ""
-            ${EndIf}
-            ${IUnknown::Release} $5 ""
-          ${EndIf}
-          Pop $R1
-          ${If} $3 <> 0
-            StrCpy $R2 $3
-            StrCpy $R3 $4
-            Call xingmangWriteShortcutBytes
-            ${If} $R4 = 0
-              # 短写或截断失败时，仍经独占句柄把最初读到的原件写回。
-              StrCpy $R2 $2
-              StrCpy $R3 $0
-              Call xingmangWriteShortcutBytes
-            ${EndIf}
-            System::Free $3
-          ${EndIf}
+    Call xingmangLoadShortcut
+    ${If} $2 <> 0
+      Push $R1
+      StrCpy $3 0
+      Call xingmangEncodeUserShortcut
+      Pop $R1
+      ${If} $3 <> 0
+        StrCpy $R2 $3
+        StrCpy $R3 $4
+        Call xingmangWriteShortcutBytes
+        ${If} $R4 = 0
+          # 短写或截断失败时，仍经独占句柄把最初读到的原件写回。
+          StrCpy $R2 $2
+          StrCpy $R3 $0
+          Call xingmangWriteShortcutBytes
         ${EndIf}
-        System::Free $2
+        System::Free $3
       ${EndIf}
+      Call xingmangReleaseShortcut
     ${EndIf}
     System::Call 'kernel32::CloseHandle(p R1)'
   ${EndIf}
   System::Call 'kernel32::CloseHandle(p r1)'
 FunctionEnd
+
+!ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+# 去重比改目标更谨慎，用户设过快捷键、启动方式或兼容选项的也保留。
+Function xingmangReadDefaultMenuLink
+  ${IUnknown::QueryInterface} $5 '("${IID_IShellLinkDataList}",.r8).R7'
+  ${If} $R7 <> 0
+    Return
+  ${EndIf}
+  ${IShellLinkDataList::GetFlags} $8 '(.R2).R7'
+  ${IUnknown::Release} $8 ""
+  IntOp $R3 ${SLDF_RUNAS_USER} | ${SLDF_RUN_WITH_SHIMLAYER}
+  IntOp $R2 $R2 & $R3
+  ${If} $R7 <> 0
+  ${OrIf} $R2 <> 0
+    Return
+  ${EndIf}
+  ${IShellLink::GetHotkey} $5 '(.R0).R7'
+  ${IShellLink::GetShowCmd} $5 '(.R1).R8'
+  ${If} $R7 = 0
+  ${AndIf} $R8 = 0
+  ${AndIf} $R0 = 0
+  ${AndIf} $R1 = 1
+    Call xingmangReadShellLink
+  ${EndIf}
+FunctionEnd
+
+Function xingmangReadMenuShortcut
+  StrCpy $R9 0
+  Call xingmangLoadShortcut
+  ${If} $2 <> 0
+    Call xingmangReadDefaultMenuLink
+    Call xingmangReleaseShortcut
+  ${EndIf}
+FunctionEnd
+
+# $R0 是默认入口的完整路径。只有内容也与当前安装匹配才交回句柄。
+Function xingmangOpenMenuShortcut
+  Call xingmangOpenRelocationPath
+  ${If} $R1 = -1
+    Return
+  ${EndIf}
+  Push $R1
+  Call xingmangReadMenuShortcut
+  StrCpy $R7 0
+  ${If} $R9 == "1"
+    ${If} $R3 == ""
+    !ifdef APP_DESCRIPTION
+    ${OrIf} $R3 == "${APP_DESCRIPTION}"
+    !endif
+      StrCpy $8 $appExe
+      StrCpy $9 $INSTDIR
+      Call xingmangMatchShortcut
+    ${EndIf}
+  ${EndIf}
+  Pop $R1
+  ${If} $R7 != "1"
+    System::Call 'kernel32::CloseHandle(p R1)'
+    StrCpy $R1 -1
+  ${EndIf}
+FunctionEnd
+
+# $9 是模板在 all 上下文算出的公共入口。先锁住程序和可用的公共入口，
+# 再检查当前桌面用户的默认同名入口。任何一步拿不准都保留原件。
+Function xingmangRemoveDuplicateStartMenu
+  ${If} $installMode != "all"
+    Return
+  ${EndIf}
+  Call xingmangInstallerIsDesktopUser
+  ${If} $R0 != "1"
+    Return
+  ${EndIf}
+  StrCpy $R0 $appExe
+  StrCpy $R2 "app"
+  Call xingmangOpenRelocationPath
+  ${If} $R1 = -1
+    Return
+  ${EndIf}
+  # 安装中断后遗留的空文件不能证明公共入口有可用的目标。
+  ${If} $R5 = 0
+  ${AndIf} $R4 = 0
+    System::Call 'kernel32::CloseHandle(p R1)'
+    Return
+  ${EndIf}
+  StrCpy $1 $R1
+  StrCpy $R0 $9
+  StrCpy $R2 "publicMenu"
+  Call xingmangOpenMenuShortcut
+  ${If} $R1 <> -1
+    StrCpy $3 $R1
+    # CSIDL_PROGRAMS | CSIDL_FLAG_DONT_VERIFY，SHGFP_TYPE_DEFAULT。
+    # 不跟随重定向的用户菜单，更不枚举桌面、固定项或其他账号的目录。
+    SetShellVarContext current
+    System::Call 'shell32::SHGetFolderPathW(p 0, i 0x4002, p 0, i 1, w .R0) i .R1'
+    ${If} $R1 = 0
+    ${AndIf} $R0 != ""
+    ${AndIf} $R0 == $SMPROGRAMS
+      !ifdef MENU_FILENAME
+        StrCpy $R0 "$R0\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
+      !else
+        StrCpy $R0 "$R0\${SHORTCUT_NAME}.lnk"
+      !endif
+      StrCpy $R2 "userMenu"
+      Call xingmangOpenMenuShortcut
+      ${If} $R1 <> -1
+        System::Call 'kernel32::SetFileInformationByHandle(p R1, i 4, *i 1, i 4) i'
+        System::Call 'kernel32::CloseHandle(p R1)'
+      ${EndIf}
+    ${EndIf}
+    !insertmacro xingmangRestoreShellVarContext
+    System::Call 'kernel32::CloseHandle(p r3)'
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p r1)'
+FunctionEnd
+!endif
 !endif

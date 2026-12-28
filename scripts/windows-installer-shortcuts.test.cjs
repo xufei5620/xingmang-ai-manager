@@ -77,6 +77,36 @@ test('the fallback never deletes a shortcut the user already has', () => {
   }
 })
 
+test('both interactive and silent installs check for a duplicate only after the menu fallback', () => {
+  const body = readCustomInclude().match(/^!macro customInstall$([\s\S]*?)^!macroend$/m)[1]
+  const interactive = body.match(/\$\{IfNot\} \$\{isUpdated\}[\s\S]*?\n  \$\{EndIf\}\n/)[0]
+  assert.match(interactive, /xingmangCreateShortcutIfMissing "\$newStartMenuLink"/)
+  const after = body.slice(body.indexOf(interactive) + interactive.length)
+  const allUsers = preprocessorBlock(after, '!ifdef INSTALL_MODE_PER_ALL_USERS')
+  const menu = preprocessorBlock(allUsers, '!ifndef DO_NOT_CREATE_START_MENU_SHORTCUT')
+  assert.match(menu, /System::Store "S"\s+StrCpy \$9 \$newStartMenuLink\s+Call xingmangRemoveDuplicateStartMenu\s+System::Store "L"/)
+  assert.equal(body.match(/Call xingmangRemoveDuplicateStartMenu/g).length, 1)
+})
+
+test('menu deduplication inspects both links and deletes only by the checked exclusive handle', () => {
+  const source = fs.readFileSync(path.join(buildResourcesDirectory, 'installer-relocation.nsh'), 'utf8')
+  const open = functionCode(source, 'xingmangOpenRelocationPath')
+  assert.match(open, /"publicMenu"\s+System::Call 'kernel32::CreateFileW\(w R0, i 0x80000000, i 1, p 0, i 3, i 0x200000, p 0\) p \.R1'/)
+  assert.match(open, /"userMenu"\s+System::Call 'kernel32::CreateFileW\(w R0, i 0x80010000, i 0, p 0, i 3, i 0x200000, p 0\) p \.R1'/)
+  const check = functionCode(source, 'xingmangOpenMenuShortcut')
+  assert.match(check, /Call xingmangOpenRelocationPath[\s\S]*Push \$R1\s+Call xingmangReadMenuShortcut[\s\S]*Call xingmangMatchShortcut[\s\S]*Pop \$R1/)
+  const read = functionCode(source, 'xingmangReadMenuShortcut')
+  assert.match(read, /Call xingmangLoadShortcut[\s\S]*Call xingmangReadDefaultMenuLink[\s\S]*Call xingmangReleaseShortcut/)
+  const defaults = functionCode(source, 'xingmangReadDefaultMenuLink')
+  assert.match(defaults, /IShellLinkDataList::GetFlags[\s\S]*SLDF_RUNAS_USER[\s\S]*SLDF_RUN_WITH_SHIMLAYER/)
+  assert.match(defaults, /GetHotkey[\s\S]*GetShowCmd[\s\S]*Call xingmangReadShellLink/)
+  const cleanup = functionCode(source, 'xingmangRemoveDuplicateStartMenu')
+  assert.doesNotMatch(cleanup, /\$DESKTOP|WinShell::|FindFirst|Delete |RMDir /)
+  assert.match(cleanup, /SHGetFolderPathW\(p 0, i 0x4002, p 0, i 1,[\s\S]*\$R0 == \$SMPROGRAMS/)
+  assert.equal(cleanup.match(/SetFileInformationByHandle/g).length, 1)
+  assert.match(cleanup, /"userMenu"\s+Call xingmangOpenMenuShortcut\s+\$\{If\} \$R1 <> -1\s+System::Call 'kernel32::SetFileInformationByHandle\(p R1, i 4, \*i 1, i 4\) i'\s+System::Call 'kernel32::CloseHandle\(p R1\)'/)
+})
+
 test('an updater-driven silent install never resurrects a deleted shortcut', () => {
   const contents = readCustomInclude()
   const body = contents.slice(contents.indexOf('!macro customInstall'))
