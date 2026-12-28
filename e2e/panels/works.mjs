@@ -11,7 +11,9 @@ export default function register({ check, open }) {
       assert.equal(Math.round(main.y + main.height - frame.y - frame.height), 18)
       assert.equal(main.x < 80, true)
       const edit = await page.getByRole('button', { name: '继续编辑' }).boundingBox()
-      assert.equal(edit.x + edit.width < viewport.width - 100, true)
+      // 窗口按钮在最上面单独一条里，页面自己的按钮要整个在它下面。
+      const strip = await page.locator('.xm-topbar').boundingBox()
+      assert.equal(edit.y >= strip.y + strip.height, true)
     }
   })
 }

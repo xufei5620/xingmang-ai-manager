@@ -34,8 +34,8 @@ describe('top bar', () => {
   })
 
   it('shows one line of news with its whole title on hover and its own way to close it', () => {
-    const html = render({ news: <TopBarNews title="元旦充值满赠" onOpen={doNothing} onClose={doNothing} /> })
-    expect(html).toContain('title="元旦充值满赠"')
+    const html = render({ news: <TopBarNews title="系统维护通知" onOpen={doNothing} onClose={doNothing} /> })
+    expect(html).toContain('title="系统维护通知"')
     expect(html).toContain('aria-label="关闭这条公告"')
     expect(render({})).not.toContain('xm-topbar-news')
   })

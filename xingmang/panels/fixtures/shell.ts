@@ -35,7 +35,7 @@ export const announcement: Announcement = {
 }
 
 /** 窗口顶上那一行公告。 */
-export const sampleNews = '元旦充值满 $50 送 $10，1 月 3 日截止'
+export const sampleNews = '系统维护：1 月 3 日 02:00 至 04:00 暂停服务'
 
 export const searchEntries: ReadonlyArray<SearchEntry> = [
   ...pageSearchEntries,

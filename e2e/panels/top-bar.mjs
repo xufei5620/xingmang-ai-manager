@@ -21,7 +21,7 @@ export default function register({ check, open, visit }) {
       const short = await boxOf(news)
       // 短的那种居中，对着主面板的中间。
       if (width > 1000) assert.ok(Math.abs((short.left + short.right) / 2 - (main.left + main.right + 8) / 2) < 6, JSON.stringify({ short, main }))
-      await news.locator('.text > span').evaluate((element) => { element.textContent = '元旦期间充值满五十美元赠送十美元，活动到一月三日截止，'.repeat(6) })
+      await news.locator('.text > span').evaluate((element) => { element.textContent = '系统维护期间部分功能暂停使用，恢复以后不用重新登录，'.repeat(6) })
       const [bar, long, bell, controls] = await Promise.all(['.xm-topbar', '.xm-topbar-news', '.xm-topbar-bell', '.xm-topbar .xm-window-controls'].map((selector) => boxOf(page.locator(selector))))
       const measured = JSON.stringify({ bar, long, bell, controls, main })
       assert.ok(long.left >= bar.left && long.right <= bell.left && bell.right <= controls.left && controls.right <= width, measured)
@@ -89,11 +89,11 @@ export default function register({ check, open, visit }) {
 
   check('an announcement can be read from the top bar, and is gone from it afterwards', async (page) => {
     await openHost(page)
-    await announce(page, '元旦充值满赠')
-    await news(page).getByRole('button', { name: '元旦充值满赠' }).click()
+    await announce(page, '系统维护通知')
+    await news(page).getByRole('button', { name: '系统维护通知' }).click()
     const dialog = page.getByRole('dialog')
     await dialog.getByText('活动到 1 月 3 日截止。').waitFor()
-    assert.deepEqual(await opened(page), ['元旦充值满赠'])
+    assert.deepEqual(await opened(page), ['系统维护通知'])
     await dialog.getByRole('button', { name: '知道了' }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.equal(await news(page).count(), 0)
