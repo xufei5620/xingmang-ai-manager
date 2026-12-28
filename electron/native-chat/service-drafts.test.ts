@@ -279,6 +279,36 @@ describe('the files with unsent words', () => {
       expect(await restart()).toEqual([{ conversationId: null, text: newer }])
     })
 
+    it.each([false, true])('count the entire second file in the UTF-8 read budget and keep the last readable copy (another draft: %s)', async (another) => {
+      const drafts = createNativeChatDrafts(root)
+      const other = { conversationId: null, text: '首页' }
+      const name = 'talk-talk-1.json'
+      if (another) await drafts.save(owner, other)
+      await drafts.save(owner, { conversationId: 'talk-1', text: older })
+      const release = hold([name])
+      const item = { modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '字'.repeat(199_000) }
+      const last = { ...item, retryText: '' }
+      const draft = { conversationId: 'talk-1', text: '', heldQuestions: [...Array(14).fill(item), last] }
+      const room = 8 * 1024 * 1024 - (another ? statSync(path.join(folderOf(owner), 'home.json')).size : 0)
+      const left = room - Buffer.byteLength(JSON.stringify({ version: 1, draft, instead: '0'.repeat(64) })) - 1
+      last.retryText = 'x'.repeat(left)
+      expect(await drafts.save(owner, draft)).toEqual({ kept: true })
+      const aside = path.join(folderOf(owner), 'after-' + name)
+      expect(statSync(aside).size).toBe(room)
+      const recoveredLength = async () => (await restart()).find(row => row.conversationId === draft.conversationId)?.heldQuestions?.at(-1)?.retryText.length
+      expect(await recoveredLength()).toBe(left)
+
+      last.retryText += 'x'
+      expect(await drafts.save(owner, draft)).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
+      expect(statSync(aside).size).toBe(room)
+      expect(await recoveredLength()).toBe(left)
+      if (!another) expect(await drafts.save(owner, other)).toEqual({ kept: false, problem: 'no-room' })
+      release()
+      await drafts.flush()
+      if (!another) expect(await drafts.save(owner, other)).toEqual({ kept: true })
+      expect(await recoveredLength()).toBe(left + 1)
+    })
+
     it('are said not to be kept without a reason when nothing at all may be put into the folder', async () => {
       const drafts = createNativeChatDrafts(root)
       await drafts.save(owner, { conversationId: null, text: older })

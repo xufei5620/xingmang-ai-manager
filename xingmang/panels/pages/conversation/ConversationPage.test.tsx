@@ -31,7 +31,7 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
-  it('keeps the occupied message visible without fork or retry buttons inside a code cell', () => {
+  it('offers only retry for an occupied code cell and no action while it is busy', () => {
     const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'CONVERSATION_IN_USE' } } as const
     const back = { label: '历史对话', onBack: () => undefined }
     const draw = (standalone: boolean) => renderToStaticMarkup(<ConversationPreview scenario={{ outgoing }} openFeatures={allFeatures} back={standalone ? back : undefined} onNotify={() => undefined} />)
@@ -42,7 +42,12 @@ describe('the conversation page', () => {
     const cell = draw(false)
     expect(cell).toContain('保留这句')
     expect(cell).toContain('这段对话正在 Codex 里打开着')
-    expect(cell).not.toMatch(/新开一条|重试|重新发送|CONVERSATION_IN_USE/)
+    expect(cell).toContain('完全退出 Codex 后可以重试')
+    expect(cell).toContain('>重试</')
+    expect(cell).not.toMatch(/新开一条|重新发送|CONVERSATION_IN_USE/)
+    const busy = renderToStaticMarkup(<ConversationPreview scenario={{ outgoing, detail: { runState: 'running' } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    expect(busy).toContain('这段对话正在 Codex 里打开着')
+    expect(busy).not.toMatch(/新开一条|重试|重新发送|CONVERSATION_IN_USE/)
   })
 
   it('puts the approval where the input was, and offers no way to allow an incomplete one', () => {

@@ -3,6 +3,7 @@ import type { ChatConversationDetail, ChatErrorCode, ChatPlanDecision } from '..
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { pasteFiles } from '../home/Composer'
 import { ApprovalCard, PlanCard } from './ApprovalCard'
 import { AssistantRow, UserBubble, type BubbleAttachment } from './Bubbles'
 import { ConversationComposer, type ConversationComposerMenu, type ConversationComposerProps } from './ConversationComposer'
@@ -40,6 +41,8 @@ export interface OutgoingMessage {
 interface RetryControls {
   missing?: string
   onReselect?(): void
+  onPasteImage?(): void
+  onReplaceImage?(): void
   onChangeModel?(): void
   onDismiss(): void
 }
@@ -69,7 +72,7 @@ export interface ConversationPageProps extends StopProgress {
   composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'textareaRef' | 'menu' | 'onMenuChange' | 'usageExcludesSubagents'>
   outgoing?: OutgoingMessage
   retry?: RetryControls
-  heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; retry?: RetryControls; onResend?(): void }>
+  heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; retry?: RetryControls; onResend?(): void; onRemove?(): void }>
   forking?: boolean
   earlier: 'idle' | 'loading' | 'failed'
   compacting?: boolean
@@ -127,7 +130,7 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
 
 function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
   return (
-    <div className="conversation-unsent conversation-retry" role="status">
+    <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled ? undefined : retry.onPasteImage)}>
       {retry.onChangeModel ? (
         <>
           <span>这个模型看不了图片</span>
@@ -137,6 +140,8 @@ function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onRese
         <>
           {retry.missing && <span>{retry.missing}</span>}
           {retry.onReselect && <Button variant="quiet" disabled={disabled} onClick={retry.onReselect}>重新选择附件</Button>}
+          {retry.onPasteImage && <Button variant="quiet" disabled={disabled} onClick={retry.onPasteImage}>粘贴图片</Button>}
+          {retry.onReplaceImage && <Button variant="quiet" disabled={disabled} onClick={retry.onReplaceImage}>选择其他图片</Button>}
           {onResend && !retry.onReselect && <><span>未发送</span><Button variant="quiet" disabled={disabled} onClick={onResend}>重新发送</Button></>}
         </>
       )}
@@ -156,7 +161,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, onR
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -206,7 +211,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const request = detail?.pendingRequest ?? undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
-  const canFork = props.header !== undefined && detail?.providerId === 'codex' && !props.forking && !running && !request
+  const canFork = props.header !== undefined && detail?.providerId === 'codex'
   const retryDisabled = running || !!props.forking || !!request
   function withModelMenu(retry: RetryControls): RetryControls {
     return retry.onChangeModel ? { ...retry, onChangeModel() { retry.onChangeModel?.(); setMenu('model') } } : retry
@@ -311,11 +316,14 @@ export function ConversationPage(props: ConversationPageProps) {
           )
         })}
         {detail && props.compacting && <div className="conversation-earlier"><Shimmer>正在压缩上下文</Shimmer></div>}
-        {detail && props.heldQuestions?.map(({ text, attachments, retry, onResend }, index) => (
+        {detail && props.heldQuestions?.map(({ text, attachments, retry, onResend, onRemove }, index) => (
           <div key={index} className="conversation-turn">
             <UserBubble text={text} attachments={attachments} note={retry
               ? <RetryNote retry={retry} disabled={retryDisabled} onResend={onResend} />
-              : <div className="conversation-unsent">未发送<Button variant="quiet" onClick={() => actions.onCopy(text, 'text')}>复制</Button></div>} />
+              : <div className="conversation-unsent">
+                  未发送<Button variant="quiet" onClick={() => actions.onCopy(text, 'text')}>复制</Button>
+                  {onRemove && <Button variant="quiet" disabled={retryDisabled} onClick={onRemove}>移除</Button>}
+                </div>} />
           </div>
         ))}
         {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} disabled={retryDisabled} retry={props.retry && withModelMenu(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}

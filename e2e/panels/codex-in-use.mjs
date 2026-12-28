@@ -20,7 +20,7 @@ function installChat(mode) {
   }))
   const state = window.busyChat = { sends: [], copies: [], next: null }
   const listeners = new Set()
-  const keepOriginal = mode === 'late-draft' || mode === 'reopen-file'
+  const keepOriginal = ['late-draft', 'reopen-file', 'coding', 'screenshot'].includes(mode)
   const savedOriginal = keepOriginal && sessionStorage.getItem('originalDraft')
   let fileNumber = 0
   if (mode === 'retry-image') {
@@ -59,18 +59,27 @@ function installChat(mode) {
       }
       return ok(state.next)
     },
-    async selectAttachments() {
+    async selectAttachments({ source }) {
+      if (mode === 'screenshot') {
+        const name = source === 'paste' ? '截图' : '替换.png'
+        return ok({ added: [{ attachmentId: 'picture-' + source, kind: 'image', name, mimeType: 'image/png', sizeBytes: 10 }] })
+      }
+      if (mode === 'coding' && savedOriginal && fileNumber === 0) {
+        fileNumber += 1
+        return ok({ canceled: true, added: [] })
+      }
       if (mode === 'retry-image') return ok({ added: [{ attachmentId: 'picture', kind: 'image', name: '示意图.png', mimeType: 'image/png', sizeBytes: 10 }] })
       const attachmentId = savedOriginal ? ['next-file', 'original-file'][fileNumber++] : 'file1'
       return ok({ added: [{ attachmentId, kind: 'text', name: '清单.txt', sizeBytes: 10 }] })
     },
     async sendMessage(input) {
       state.sends.push(input)
+      if (mode === 'screenshot' && savedOriginal) return fail('SEND_UNCONFIRMED', '请先核对对话内容')
       if ((mode === 'retry-model' || mode === 'retry-image') && state.sends.length === 1) {
         const snapshot = await replacement()
         for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
       }
-      const released = (mode === 'reopen-file' && savedOriginal)
+      const released = (['reopen-file', 'coding'].includes(mode) && savedOriginal)
         || (['retry', 'retry-model', 'retry-image'].includes(mode) && state.sends.length > 1)
       if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
       const { createFakeMessage } = await setup
@@ -90,15 +99,73 @@ function installChat(mode) {
       return ok({ forked: true, originalConversationId: 'original', originalUnchanged: true, forkedSessionRef: 'copy' })
     },
   })
+  const time = '2026-12-28T00:00:00Z'
+  const coding = partial({
+    subscribe: quiet,
+    getWorkspace: async () => ok({ tasks: [], projects: [{
+      projectId: 'project', name: '资料', folderLabel: '资料', lastUsedAt: time, layout: null,
+      conversations: [{ conversationId: 'original', title: '当前记录', providerId: 'codex', state: 'idle', createdAt: time, updatedAt: time }],
+    }] }),
+    openConversation: async () => ok({ resumed: true }),
+    saveLayout: async () => ok({ saved: true }),
+  })
   window.xingmangUi = {
     account: partial({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
     window: partial({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
     billing: partial({ subscribe: quiet }), recovery: partial({}), chat,
-    domains: { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
+    domains: mode === 'coding'
+      ? { list: async () => ok({ ready: ['coding'], failed: [] }), forSession: () => ({ coding }) }
+      : { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
   }
 }
 
 export default function register({ check, visit }) {
+  check('Codex busy recovery: a coding cell can retry, reselect after restart and send just once', async shared => {
+    const page = await shared.context().browser().newPage({ viewport: { width: 1280, height: 800 } })
+    try {
+      await page.addInitScript(installChat, 'coding')
+      const button = name => page.getByRole('button', { name, exact: true })
+      const editor = page.locator('.code-window textarea')
+      const open = async () => {
+        await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+        await page.getByRole('button', { name: '智能编程' }).first().click()
+        await editor.waitFor()
+      }
+      await open()
+      await button('添加内容').click()
+      await page.getByRole('menuitem', { name: /^上传/ }).click()
+      await button('移除 清单.txt').waitFor()
+      await editor.fill('请整理清单')
+      await editor.press('Enter')
+      await page.getByText('这段对话正在 Codex 里打开着').waitFor()
+      assert.equal(await button('新开一条接着聊').count(), 0)
+      assert.equal(await page.getByText('完全退出 Codex 后可以重试', { exact: true }).count(), 1)
+      await button('重试').click()
+      await page.waitForFunction(() => window.busyChat.sends.length === 2)
+      const attempts = await page.evaluate(() => window.busyChat.sends)
+      assert.deepEqual(attempts[1], attempts[0])
+      await page.getByText('这段对话正在 Codex 里打开着').waitFor()
+      await editor.fill('下一句')
+      await open()
+      await page.getByText('请整理清单', { exact: true }).waitFor()
+      const choose = button('重新选择附件')
+      assert.equal(await choose.count(), 1)
+      await choose.click()
+      assert.equal(await button('重新发送').count(), 0)
+      await choose.click()
+      await button('重新发送').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.busyChat.sends), [])
+      await button('重新发送').evaluate(button => { button.click(); button.click() })
+      await page.getByText('已经收到').waitFor()
+      const { sends, copies } = await page.evaluate(() => window.busyChat)
+      assert.deepEqual(sends.map(input => [input.text, input.attachments.map(file => file.attachmentId)]), [['请整理清单', ['original-file']]])
+      assert.deepEqual(copies, [])
+      assert.equal(await editor.inputValue(), '下一句')
+    } finally {
+      await page.close()
+    }
+  })
+
   function recovery(mode, name, run) {
     check('Codex busy recovery: ' + name, async shared => {
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
@@ -124,19 +191,59 @@ export default function register({ check, visit }) {
           await page.getByText('这段对话正在 Codex 里打开着').waitFor()
         }
         await open()
-        if (mode !== 'late-draft') await upload()
+        if (mode === 'screenshot') {
+          await editor.evaluate(input => {
+            const clipboardData = new DataTransfer()
+            clipboardData.items.add(new File([], '截图.png', { type: 'image/png' }))
+            input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+          })
+          await button('移除 截图').waitFor()
+        } else if (mode !== 'late-draft') await upload()
         await blocked('请整理原始材料')
         await editor.fill('另一份草稿')
         if (mode !== 'retry-image') {
           await page.reload()
           await open()
         }
-        await run({ page, button, editor, sends, upload, blocked })
+        await run({ page, button, editor, sends, upload, blocked, open })
       } finally {
         await page.close()
       }
     })
   }
+
+  recovery('screenshot', 'pastes onto the original card and removes a dismissed question without losing the draft', async ({ page, button, editor, sends }) => {
+    await button('重新选择附件').waitFor()
+    assert.equal(await button('粘贴图片').count(), 1)
+    assert.equal(await button('选择其他图片').count(), 1)
+    await button('粘贴图片').click()
+    await button('重新发送').waitFor()
+    assert.equal(await button('移除 截图').count(), 0)
+    await button('不重试了').click()
+    await button('复制').waitFor()
+    await button('移除').click()
+    assert.equal(await page.getByText('请整理原始材料', { exact: true }).count(), 0)
+    assert.equal(await editor.inputValue(), '另一份草稿')
+    assert.deepEqual(await sends(), [])
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('originalDraft')).heldQuestions ?? []), [])
+  })
+
+  recovery('screenshot', 'requires an explicit resend after replacing a screenshot and retains a missing receipt', async ({ page, button, editor, sends, open }) => {
+    await button('选择其他图片').click()
+    await page.getByText('替换.png', { exact: true }).waitFor()
+    assert.deepEqual(await sends(), [])
+    await button('重新发送').click()
+    await page.getByText('发送结果未确认').waitFor()
+    assert.deepEqual((await sends()).map(input => input.attachments.map(file => file.name)), [['替换.png']])
+    await page.reload()
+    await open()
+    await page.getByText('发送结果未确认').waitFor()
+    assert.equal(await page.getByText('替换.png（未保留）', { exact: true }).count(), 1)
+    assert.equal(await button('重新发送').count(), 0)
+    assert.equal(await button('重试').count(), 0)
+    assert.equal(await editor.inputValue(), '另一份草稿')
+    assert.deepEqual(await sends(), [])
+  })
 
   recovery('late-draft', 'keeps both blocked questions when an earlier draft arrives late', async ({ page, editor, sends, blocked }) => {
     await blocked('再列一份提纲')

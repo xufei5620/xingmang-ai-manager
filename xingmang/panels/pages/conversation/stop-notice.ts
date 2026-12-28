@@ -18,7 +18,7 @@ export interface StopCause {
   customerMessage?: string
   /** 主程序退回来的那一句：没有交出去过。 */
   unsent?: boolean
-  /** 只有独立对话页能换到新对话，嵌在别处的一格仍要留在原处。 */
+  /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
   canFork?: boolean
   hasProgress: boolean
   requestSent?: boolean
@@ -56,9 +56,10 @@ function describeCause(cause: StopCause): StopNotice {
   switch (cause.code ?? (cause.reason && codesByReason[cause.reason])) {
     case 'CONVERSATION_IN_USE': {
       const notice = { tone: 'warning', icon: 'circle-pause', title: '这段对话正在 Codex 里打开着' } as const
-      return cause.canFork && cause.unsent && !hasProgress && !cause.requestSent
+      if (!cause.unsent || hasProgress || cause.requestSent || cause.canFork === undefined) return { ...notice, actions: [] }
+      return cause.canFork
         ? { ...notice, detail: '完全退出 Codex 后可以重试，也可以接着这些内容新开一条', actions: actions('fork', 'retry') }
-        : { ...notice, actions: [] }
+        : { ...notice, detail: '完全退出 Codex 后可以重试', actions: actions('retry') }
     }
     case 'PROVIDER_RESPONSE_FAILED':
     case 'PROVIDER_UNAVAILABLE':

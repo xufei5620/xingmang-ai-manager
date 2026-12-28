@@ -185,7 +185,13 @@ export function toComposerAttachment({ attachmentId, name, kind }: ChatMessageAt
 function restoredMessage({ unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation }: ChatDraft): Partial<OpenConversation> {
   const choice = continuation && choiceOf(continuation)
   if (unconfirmedText) return {
-    outgoing: { text: unconfirmedText, attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } },
+    outgoing: {
+      text: unconfirmedText, status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' },
+      // 只能显示上次的文件名，不能当成仍可发送的附件。
+      attachments: (unconfirmedExtras ?? []).filter(extra => extra.kind === 'attachment').map((extra, index) => ({
+        key: 'missing-' + index, icon: isMissingImage(extra) ? 'image' : iconForFile(extra.name), name: extra.name + '（未保留）',
+      })),
+    },
     outgoingMissing: unconfirmedExtras, outgoingRepeats: unconfirmedRepeats, retryChoice: choice,
   }
   if (continuation?.retryText) return {
@@ -204,6 +210,36 @@ export function canHoldQuestion(view: OpenConversation): boolean {
 export function retryImageConflict(view: OpenConversation, provider: ComposerProvider): boolean {
   return provider.models.some(model => model.id === view.retryChoice?.modelId && !model.acceptsImages)
     && !!view.outgoingAttachments?.some(file => file.kind === 'image')
+}
+
+/** 旧草稿只存显示名。剪贴板图片统一叫“截图”，没有扩展名。 */
+export function isMissingImage(extra: DraftExtras[number]): boolean {
+  return extra.kind === 'attachment' && (extra.name === '截图' || iconForFile(extra.name) === 'image')
+}
+
+/** 只有明确选了粘贴或替换才允许图片改名。一次贴一张时，其余附件仍要补齐。 */
+function matchRetryFiles(missing: DraftExtras, added: readonly ChatMessageAttachmentInput[], replacingImages: boolean) {
+  if (replacingImages) {
+    if (added.some(file => file.kind !== 'image')) return
+    let remaining = added.length
+    const left = missing.filter(extra => {
+      if (!remaining || !isMissingImage(extra)) return true
+      remaining -= 1
+      return false
+    })
+    if (remaining === 0) return { files: added, left }
+    return
+  }
+  // 普通重选必须一次选齐。每个名字只抵一个位置，按原来的顺序交给工具。
+  const available = toExtras(added, []).map(({ name }, index) => ({ name, file: added[index] }))
+  const files: ChatMessageAttachmentInput[] = []
+  for (const extra of missing) {
+    if (extra.kind !== 'attachment') continue
+    const index = available.findIndex(file => file.name === extra.name)
+    if (index < 0) return
+    files.push(available.splice(index, 1)[0].file)
+  }
+  if (!available.length) return { files, left: missing.filter(extra => extra.kind !== 'attachment') }
 }
 
 /** 客户最后连着说了几遍这句话。“继续”这样的短句常常会连着说。 */
@@ -530,13 +566,17 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 重新读到对话以后：那一句已经在里面了就收掉；不在，就写“未发送”，再点还用原来的编号。 */
-  function settleOutgoing({ outgoing, outgoingRepeats = 0, retryChoice }: Pick<OpenConversation, 'outgoing' | 'outgoingRepeats' | 'retryChoice'>, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+  function settleOutgoing(view: OpenConversation, detail: ChatConversationDetail, id: string): OutgoingMessage | undefined {
+    const { outgoing, outgoingRepeats = 0, retryChoice } = view
     if (!outgoing || inFlight.has(id)) return outgoing
-    // 重开后已知没发出的这一句没有本次请求编号，不能拿以前说过的同一句当回执。
-    if (retryChoice && outgoing.status.kind === 'unsent' && !askedBefore.has(id)) return outgoing
+    // 已知没发出去的原句没有回执。重试后重新载入的历史可能换了编号，还要确实多问了一次。
+    if (canHoldQuestion(view)) return outgoing
     const last = lastAsked(detail)
-    // 上次打开时交出去的，那时候的编号现在对不上了。
-    const arrived = askedBefore.has(id) ? last?.content === outgoing.text && last.messageId !== askedBefore.get(id) : countRepeats(detail, outgoing.text) > outgoingRepeats
+    const sameSession = askedBefore.has(id)
+    const checkRepeats = !sameSession || !!retryChoice
+    const arrived = last?.content === outgoing.text
+      && (!sameSession || last.messageId !== askedBefore.get(id))
+      && (!checkRepeats || countRepeats(detail, outgoing.text) > outgoingRepeats)
     if (arrived) {
       ledgers.delete(id)
       return undefined
@@ -598,7 +638,7 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function holdQuestion(id: string, view: OpenConversation, dismissed = false): ChatHeldQuestion | undefined {
     if (!view.outgoing || !view.retryChoice || !canHoldQuestion(view)) return
-    const extras = joinExtras(view.outgoingMissing ?? noExtras, toExtras(view.outgoingAttachments ?? [], view.outgoingSkills ?? []))
+    const extras = [...view.outgoingMissing ?? noExtras, ...toExtras(view.outgoingAttachments ?? [], view.outgoingSkills ?? [])]
     const item: ChatHeldQuestion = {
       ...choiceOf(view.retryChoice), retryText: view.outgoing.text,
       ...(dismissed ? { dismissed: true } : extras.length ? { retryExtras: extras } : {}),
@@ -690,18 +730,19 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 名字只能核对客户从这条消息重新选过的文件，不能证明输入框里的同名文件属于它。 */
-  async function reselectRetryAttachments(id: string, item?: ChatHeldQuestion) {
+  async function reselectRetryAttachments(id: string, item?: ChatHeldQuestion, source: 'dialog' | 'paste' | 'replace-image' = 'dialog') {
     if (picking.has(id)) return
     const view = item ? selectHeld(id, item) : conversation(id)
     if (!view?.detail || !view.outgoing || !canHoldQuestion(view) || inFlight.has(id) || isBusy(view)) return
     const { outgoing, detail } = view
     const missing = view.outgoingMissing ?? noExtras
-    const names = missing.filter(extra => extra.kind === 'attachment').map(extra => extra.name)
-    if (!names.length) return
+    const replacing = source !== 'dialog'
+    if (replacing ? !missing.some(isMissingImage) : !missing.some(extra => extra.kind === 'attachment')) return
     const started = generation
     picking.add(id)
     const result = await ask(() => chat.selectAttachments({
-      source: 'dialog', providerId: detail.providerId, conversationId: id,
+      source: source === 'paste' ? 'paste' : 'dialog', providerId: detail.providerId, conversationId: id,
+      ...(replacing && { allowedKinds: ['image'] as const }),
       existingAttachmentIds: (view.outgoingAttachments ?? []).map(file => file.attachmentId),
     }))
     if (generation !== started) return
@@ -711,27 +752,19 @@ export function createChatSession(options: ChatSessionOptions) {
     if (!result.ok) return applies ? notify(result.error.customerMessage) : undefined
     const { added, canceled } = result.data
     if (canceled || !added.length) return
-    // 每个名字只抵一个位置。多选、少选、选错、回话晚到都不能带走下一句的附件。
-    const available = toExtras(added, []).map(extra => extra.name)
-    const ordered: ChatMessageAttachmentInput[] = []
-    const files = [...added]
-    for (const name of names) {
-      const index = available.indexOf(name)
-      if (index < 0) break
-      available.splice(index, 1)
-      ordered.push(...files.splice(index, 1))
-    }
-    const belongsToDraft = (attachmentId: string) => current?.attachments.some(file => file.attachmentId === attachmentId)
-    if (!applies || ordered.length !== names.length || files.length || added.some(file => belongsToDraft(file.attachmentId))) {
-      for (const { attachmentId } of added) {
-        if (!belongsToDraft(attachmentId)) void ask(() => chat.removeAttachment({ conversationId: id, attachmentId }))
+    const matched = matchRetryFiles(missing, added, replacing)
+    const existing = new Set([...current?.attachments ?? [], ...current?.outgoingAttachments ?? []].map(file => file.attachmentId))
+    const ids = new Set(added.map(file => file.attachmentId))
+    if (!applies || !matched || ids.size !== added.length || added.some(file => existing.has(file.attachmentId))) {
+      for (const attachmentId of ids) {
+        if (!existing.has(attachmentId)) void ask(() => chat.removeAttachment({ conversationId: id, attachmentId }))
       }
-      if (applies) notify('请一次选齐原消息需要的附件，名称和数量都要相符')
+      if (applies) notify(replacing ? '请只选图片，数量不要超过原消息缺少的图片数' : '请一次选齐原消息需要的附件，名称和数量都要相符')
       return
     }
-    const attachments = [...view.outgoingAttachments ?? [], ...ordered]
+    const attachments = [...view.outgoingAttachments ?? [], ...matched.files]
     patch(id, latest => ({
-      ...latest, outgoingMissing: missing.filter(extra => extra.kind !== 'attachment'), outgoingAttachments: attachments,
+      ...latest, outgoingMissing: matched.left, outgoingAttachments: attachments,
       outgoing: { ...outgoing, attachments: toBubbles(attachments, view.outgoingSkills ?? []) },
     }))
   }
@@ -864,10 +897,10 @@ export function createChatSession(options: ChatSessionOptions) {
       fast: Boolean(choice.fastMode),
       planMode: choice.interactionMode === 'plan',
     }, options.createId)
-    // 同一个编号再发一次时，记着的还是头一次发之前那一条。
-    const sameNumber = ledgers.get(id)?.clientRequestId === ledger.clientRequestId
-    if (!sameNumber) askedBefore.set(id, lastAsked(view.detail)?.messageId)
-    const outgoingRepeats = sameNumber ? view.outgoingRepeats : countRepeats(view.detail, text)
+    // 被挡下的原句仍用同一请求号防重，但可能已让位给另一句，核对回执要从本次重试前算起。
+    const keepBaseline = ledgers.get(id)?.clientRequestId === ledger.clientRequestId && askedBefore.has(id) && !canHoldQuestion(view)
+    if (!keepBaseline) askedBefore.set(id, lastAsked(view.detail)?.messageId)
+    const outgoingRepeats = keepBaseline ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
     const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent(view, text, attachments, skills)
@@ -1343,6 +1376,14 @@ export function createChatSession(options: ChatSessionOptions) {
 
     dismissRetry,
     reselectRetryAttachments,
+
+    removeDismissed(id: string, item: ChatHeldQuestion) {
+      patch(id, current => {
+        if (!item.dismissed || !current.heldQuestions?.includes(item)) return current
+        const heldQuestions = current.heldQuestions.filter(other => other !== item)
+        return { ...current, heldQuestions: heldQuestions.length ? heldQuestions : undefined }
+      })
+    },
 
     heldMissing(item: ChatHeldQuestion) {
       return heldDetails.has(item) ? heldDetails.get(item)?.missing : item.retryExtras

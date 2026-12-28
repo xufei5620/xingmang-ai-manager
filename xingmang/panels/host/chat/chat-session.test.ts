@@ -190,6 +190,29 @@ describe('words that were not sent', () => {
     expect(reopened.sent.map(input => input.text)).toEqual(['新草稿'])
   })
 
+  it('removes only the dismissed copy and releases its saved slot even when the text repeats', async () => {
+    const id = 'talk-1'
+    const question = { ...emptyChoice, retryText: '继续' }
+    const dismissed = { ...question, dismissed: true }
+    const { session, stored, handed, view, sent } = await openWithDrafts([{
+      conversationId: id, text: '下一句', heldQuestions: [question, dismissed, { ...dismissed }],
+    }])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    const [active, first, second] = view(id)!.heldQuestions!
+    session.removeDismissed(id, active)
+    session.removeDismissed(id, first)
+    session.removeDismissed(id, first)
+    expect(view(id)?.heldQuestions).toEqual([active, second])
+    expect(view(id)?.heldQuestions?.[1]).toBe(second)
+    expect(handed.at(-1)).toEqual({ conversationId: id, text: '下一句', heldQuestions: [active, second] })
+    session.dismissRetry(id, active)
+    for (const item of view(id)!.heldQuestions!) session.removeDismissed(id, item)
+    expect(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+    expect(sent).toEqual([])
+  })
+
   it('warns if a full question list cannot be saved and keeps the words in memory', async () => {
     const id = 'talk-1'
     const question = { ...emptyChoice, retryText: '旧问题' }
@@ -1680,6 +1703,128 @@ describe('attachments', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0]).toMatchObject({ text: '看图', permissionMode: 'auto', reasoningEffort: 'high', attachments: [added] })
     expect(view('talk-1')).toMatchObject({ text: '接下来要做的事', attachments: [other] })
+  })
+
+  it('checks new receipts for a held retry with the same words, even after reopening', async () => {
+    const id = 'talk-1'
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const saved: ChatDraft[] = []
+    const { session, stored, sent, sendMessage, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: [] }),
+      saveDraft: async ({ owner: _owner, ...draft }) => {
+        saved.push(draft)
+        return uiOk({ kept: true })
+      },
+    })
+    const history = (count: number) => createFakeConversation(id, {
+      messages: Array.from({ length: count }, (_, index) => createFakeMessage('user-' + index, 'turn-' + index, 'user', '继续')),
+    })
+    stored.set(id, history(1))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'paste')
+    for (const text of ['继续', '再总结一下']) {
+      sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+      session.setText(id, text)
+      session.send(id)
+      await settle()
+    }
+    sendMessage.mockResolvedValueOnce(uiErr('SEND_UNCONFIRMED', '请先核对'))
+    session.retryHeld(id, view(id)!.heldQuestions![0])
+    await settle()
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toEqual(sent[0])
+    expect(view(id)?.outgoing?.status).toMatchObject({ code: 'SEND_UNCONFIRMED' })
+    const draft = saved.at(-1)!
+    expect(draft).toMatchObject({
+      unconfirmedText: '继续', unconfirmedRepeats: 1, unconfirmedExtras: [{ kind: 'attachment', name: '截图' }],
+      heldQuestions: [{ retryText: '再总结一下' }],
+    })
+    const reopened = await openWithPicture({ listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: [draft] }) })
+    reopened.stored.set(id, history(1))
+    reopened.session.open(id)
+    await settle()
+    expect(reopened.view(id)?.outgoing?.status).toMatchObject({ code: 'SEND_UNCONFIRMED' })
+    expect(reopened.view(id)?.outgoingMissing).toEqual(draft.unconfirmedExtras)
+    expect(reopened.view(id)?.outgoing?.attachments).toMatchObject([{ name: '截图（未保留）' }])
+    expect(reopened.view(id)?.outgoingAttachments).toBeUndefined()
+    reopened.stored.set(id, history(2))
+    await reopened.session.reload(id)
+    expect(reopened.view(id)?.outgoing).toBeUndefined()
+    expect(reopened.sent).toEqual([])
+  })
+
+  it.each(['paste', 'replace-image'] as const)('restores a screenshot explicitly via %s without sending or taking the next file', async source => {
+    const id = 'talk-1'
+    const other = { ...picture, attachmentId: 'next' }
+    const replacement = { ...picture, attachmentId: 'new', name: '另存的截图.png' }
+    const picks = [[other], [replacement]]
+    const sources: string[] = []
+    const { session, stored, view, sent } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', heldQuestions: [{
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '原话', retryExtras: [{ kind: 'attachment', name: '截图' }],
+        }],
+      }] }),
+      selectAttachments: async input => {
+        sources.push(input?.source ?? 'dialog')
+        return uiOk({ canceled: false, added: picks.shift() ?? [], limits })
+      },
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    await session.reselectRetryAttachments(id, view(id)!.heldQuestions![0], source)
+    expect(sources).toEqual(['dialog', source === 'paste' ? 'paste' : 'dialog'])
+    expect(sent).toEqual([])
+    expect(view(id)).toMatchObject({ text: '下一句', attachments: [other], outgoingAttachments: [replacement] })
+    session.resend(id)
+    session.resend(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ text: '原话', permissionMode: 'ask', attachments: [replacement] })
+  })
+
+  it('keeps every screenshot slot when pasting one at a time and still requires the original document', async () => {
+    const id = 'talk-1'
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const screenshot = { kind: 'attachment', name: '截图' } as const
+    const document = { kind: 'attachment', name: '说明.txt' } as const
+    const retry = { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '比较两张图' } as const
+    const drafts: ChatDraft[] = []
+    const picks = [
+      [{ ...picture, attachmentId: 'wrong', kind: 'text' as const }],
+      [picture],
+      [{ ...picture, attachmentId: 'second' }],
+      [{ ...picture, attachmentId: 'unrelated', name: '别的.txt', kind: 'text' as const }],
+      [{ ...picture, attachmentId: 'report', name: document.name, kind: 'text' as const }],
+    ]
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '', continuation: { ...retry, retryExtras: [screenshot, screenshot, document] },
+      }] }),
+      saveDraft: async ({ owner: _owner, ...draft }) => {
+        drafts.push(draft)
+        return uiOk({ kept: true })
+      },
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id, undefined, 'paste')
+    expect(view(id)?.outgoingMissing).toEqual([screenshot, screenshot, document])
+    await session.reselectRetryAttachments(id, undefined, 'paste')
+    expect(view(id)?.outgoingMissing).toEqual([screenshot, document])
+    expect(drafts.at(-1)?.continuation?.retryExtras?.filter(item => item.name === '截图')).toHaveLength(2)
+    await session.reselectRetryAttachments(id, undefined, 'paste')
+    await session.reselectRetryAttachments(id)
+    session.resend(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.outgoingMissing).toEqual([document])
+    await session.reselectRetryAttachments(id)
+    session.resend(id)
+    expect(sent[0]?.attachments?.map(file => file.attachmentId)).toEqual(['file-1', 'second', 'report'])
   })
 
   it('does not guess between two files with the same name when retrying a restored question', async () => {

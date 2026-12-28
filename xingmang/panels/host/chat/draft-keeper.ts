@@ -59,7 +59,8 @@ function wordsOf({ text, attachments, skills, missing = noExtras, outgoing, outg
   const held = heldQuestions?.length ? { heldQuestions } : {}
   const typed = { ...toWords(text, extras), ...held }
   if (!outgoing) return forkDraft && choice && text.trim() ? { ...typed, continuation: choice } : typed
-  const outgoingExtras = joinExtras(outgoingMissing, toExtras(outgoingAttachments, outgoingSkills))
+  // 补了一张截图后，另一张没补的也叫“截图”。每个位置都要保留。
+  const outgoingExtras = [...outgoingMissing, ...toExtras(outgoingAttachments, outgoingSkills)]
   const { kind } = outgoing.status
   if (kind === 'sending' || (kind === 'blocked' && outgoing.status.code === 'SEND_UNCONFIRMED')) {
     return {

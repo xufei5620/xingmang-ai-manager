@@ -83,6 +83,8 @@ interface Slot {
   written: string | null | undefined
   /** Undefined without a second file. */
   aside: Aside | undefined
+  /** Read budget reserved for the second file while it counts or is being written. */
+  asideBytes?: number
   /** What a restart would find was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
   /** Why the last write came to nothing, as far as that is known. */
@@ -97,6 +99,17 @@ interface Slot {
 }
 
 type Shelf = Map<string | null, Slot>
+
+function roomFor(shelf: Shelf, slot: Slot): { bytes: number, drafts: number } {
+  let bytes = maximumBytes
+  let drafts = maximumDrafts
+  for (const other of shelf.values()) {
+    if (other === slot || !other.entry) continue
+    bytes -= Math.max(other.entry.bytes, other.asideBytes ?? 0)
+    drafts -= 1
+  }
+  return { bytes, drafts }
+}
 
 /** What it was and what the customer calls it. Where it is must not be in here. */
 function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
@@ -326,6 +339,7 @@ async function store(file: string, content: string | null, attempts = removeAtte
 async function dropAside(slot: Slot): Promise<void> {
   if (slot.aside) await store(asideOf(slot.file), null)
   slot.aside = undefined
+  slot.asideBytes = undefined
 }
 
 function asideHasWords({ aside }: Slot): boolean {
@@ -361,15 +375,23 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
 }
 
 /** Another program holds on to words that were sent, or that have been changed since. Until it lets go, a second file says what is true instead of exactly that content. */
-async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
+async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): Promise<'too-large' | void> {
   const content = contentOf({ entry })
   const { written } = slot
   if (written === undefined || (counts(slot) && slot.aside?.content === content)) return
   const instead = written === null ? '' : digest(written)
+  const file = `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`
+  const bytes = Buffer.byteLength(file)
+  if (entry && bytes > limit) return 'too-large'
+  // Other conversations can be saved while the atomic write is in progress.
+  const previous = slot.asideBytes
+  slot.asideBytes = Math.max(previous ?? 0, bytes)
   try {
-    await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`)
+    await store(asideOf(slot.file), file)
     slot.aside = { content, instead }
+    slot.asideBytes = entry ? bytes : undefined
   } catch (error) {
+    slot.asideBytes = previous
     noteCause(slot, error)
     // Neither works. It is tried again like any other write.
   }
@@ -378,7 +400,8 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
   const content = await readFile(slot.file, limit)
-  const beside = slot.aside ? parseFile(await readFile(asideOf(slot.file), limit)) : null
+  const second = slot.aside ? await readFile(asideOf(slot.file), limit) : null
+  const beside = parseFile(second)
   const unpack = (value: unknown) => {
     const draft = parseDraft(value)
     return draft?.conversationId === slot.conversationId ? pack(draft) : null
@@ -390,6 +413,7 @@ async function fill(slot: Slot, limit: number): Promise<void> {
     slot.aside = { content: contentOf({ entry }), instead: typeof beside?.instead === 'string' ? beside.instead : '' }
     if (beside && (content === null || slot.aside.instead === digest(content))) {
       slot.entry = entry
+      slot.asideBytes = entry && second ? Buffer.byteLength(second) : undefined
       slot.written = content
       return
     }
@@ -435,8 +459,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
 
   /** False while the words of last time cannot be read. */
   function ready(shelf: Shelf, slot: Slot): Promise<boolean> {
-    const used = [...shelf.values()].reduce((sum, { entry }) => sum + (entry?.bytes ?? 0), 0)
-    slot.filling ??= fill(slot, Math.max(1, maximumBytes - used)).then(() => {
+    slot.filling ??= fill(slot, Math.max(1, roomFor(shelf, slot).bytes)).then(() => {
       // Something is left to be tidied up beside it.
       if (slot.aside) schedule(shelf, slot, settledDelay)
       return true
@@ -466,13 +489,13 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
       let done = mayGo && ((content === null && slot.written === undefined && !settled) || await put(slot, content))
       if (!done && mayGo && foundIn(slot) !== content && slot.written !== content) {
-        await putAside(slot, entry)
+        const aside = await putAside(slot, entry, roomFor(shelf, slot).bytes)
         // Taking the old words away needs no room on the disk, and makes some. The new ones are safe beside them, if they fit there.
         // While somebody types this comes round every second, and a file that is held has just refused five times.
         // Where there is room, clearing first would only open a gap in which neither the old ones nor the new ones are there.
         const emptied = content !== null && foundIn(slot) === content
           ? await store(slot.file, null, settled ? removeAttempts : 1).then(() => { slot.written = null; return true }, () => false)
-          : settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
+          : aside !== 'too-large' && settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
         if (emptied) done = await put(slot, content)
       }
       if (settled && foundIn(slot) !== content) slot.settled = true
@@ -530,8 +553,8 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
       const next = draft.text.trim() || draft.unconfirmedText || draft.continuation?.retryText || draft.heldQuestions?.length ? pack(draft) : null
-      const others = [...shelf.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
-      const fits = !next || (others.length < maximumDrafts && others.reduce((sum, bytes) => sum + bytes, next.bytes) <= maximumBytes)
+      const room = roomFor(shelf, slot)
+      const fits = !next || (room.drafts > 0 && next.bytes <= room.bytes)
       const settles = !next || !fits || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
         || next.draft.continuation?.retryText !== slot.entry?.draft.continuation?.retryText
         || !isDeepStrictEqual(next.draft.heldQuestions, slot.entry?.draft.heldQuestions)

@@ -5,7 +5,7 @@ import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
-import { canHoldQuestion, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -62,9 +62,12 @@ function ConversationVisit(props: HostConversationProps) {
 
   function retryControls(item?: ChatHeldQuestion) {
     const missing = (item ? chat.heldMissing(item) : view?.outgoingMissing) ?? []
+    const needsImage = missing.some(isMissingImage)
     return {
       missing: describeMissing(missing),
       onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
+      onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
+      onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
       onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
@@ -96,11 +99,12 @@ function ConversationVisit(props: HostConversationProps) {
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
-      retry={props.back && view && canHoldQuestion(view) ? retryControls() : undefined}
+      retry={view && canHoldQuestion(view) ? retryControls() : undefined}
       heldQuestions={view?.heldQuestions?.map(item => ({
         text: item.retryText,
         attachments: chat.heldAttachments(item),
-        retry: !item.dismissed && props.back ? retryControls(item) : undefined,
+        retry: item.dismissed ? undefined : retryControls(item),
+        onRemove: item.dismissed ? () => chat.removeDismissed(id, item) : undefined,
         onResend: () => submitOnce(() => chat.retryHeld(id, item)),
       }))}
       forking={view?.forking}
