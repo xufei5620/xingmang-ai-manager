@@ -86,6 +86,33 @@ describe('native chat catalog', () => {
     expect(JSON.stringify(result)).not.toContain('local-only')
   })
 
+  it.each([
+    ['deepseek-v4-flash', 'deepseek-flash'],
+    ['deepseek-flash', 'deepseek-v4-flash'],
+  ])('resolves a stored %s to the offered %s without falling back to Pro', async (saved, offered) => {
+    const { service, index, readOptions, listAccountModels } = fixture()
+    const pro = 'deepseek-v4-pro'
+    const input = { providerId: 'dsh' }
+    const base = { ...preferences, modelId: saved, interactionMode: null }
+    index.defaults.dsh = base
+    readOptions.mockImplementation(async (_lease, provider) => {
+      const raw = capabilities(provider)
+      const models = [{ ...raw.models[0], id: pro }, { ...raw.models[1], id: offered }]
+      return { ok: true, data: { ...raw, models, defaultModelId: pro } }
+    })
+    listAccountModels.mockResolvedValue([pro, offered])
+    expect(await service.getDefaults(input)).toMatchObject({ data: { modelId: offered, missingNotices: [] } })
+    for (const changes of [input, { ...input, modelId: saved }]) {
+      expect(await service.resolve(firstLease, 'dsh', base, changes)).toMatchObject({
+        ok: true, data: { selectedModelId: offered, selectedReasoningEffort: 'low', selectedPermissionMode: 'ask' },
+      })
+    }
+    expect(index.defaults.dsh?.modelId).toBe(saved)
+    expect(await service.resolve(firstLease, 'codex', base, codex)).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(await service.resolve(firstLease, 'dsh', base, { ...input, modelId: saved + '-other' }))
+      .toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+  })
+
   it('never grants an implicit permission, even when a native tool advertises full access', async () => {
     const { service, index } = fixture()
     expect(await service.getDefaults(codex)).toMatchObject({ ok: true, data: { permissionMode: null } })

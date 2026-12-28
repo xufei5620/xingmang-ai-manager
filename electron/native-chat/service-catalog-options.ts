@@ -1,3 +1,4 @@
+import { resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import { redactSecretPatterns } from '../redaction-patterns'
 import type {
   ChatAttachmentLimits,
@@ -174,9 +175,12 @@ export function resolvePreferences(
     if (execute || changes[field === 'model' ? 'modelId' : field] !== undefined) throw new CatalogFault(code)
     missingNotices.push({ field, previousValue: safeText(previousValue) ? previousValue : '原选项', fallbackValue, customerMessage })
   }
-  const model = provider.models.find((entry) => entry.id === saved.modelId) ?? provider.models.find((entry) => entry.isDefault)
+  const requested = provider.id === 'dsh' && saved.modelId !== null
+    ? resolveOfferedDeepSeekModel(saved.modelId, provider.models.map((entry) => entry.id))
+    : saved.modelId
+  const model = provider.models.find((entry) => entry.id === requested) ?? provider.models.find((entry) => entry.isDefault)
   if (!model) throw new CatalogFault('MODEL_UNAVAILABLE')
-  if (saved.modelId !== null && saved.modelId !== model.id) {
+  if (saved.modelId !== null && requested !== model.id) {
     missing('model', saved.modelId, model.id, 'MODEL_UNAVAILABLE', '原默认模型已不可用，当前显示工具的可用默认模型。')
   }
   const effort = model.reasoningEfforts?.find((entry) => entry.id === saved.reasoningEffort)?.id ?? model.defaultReasoningEffort ?? null

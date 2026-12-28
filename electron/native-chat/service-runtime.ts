@@ -1,6 +1,6 @@
 import type { ProviderId } from '../catalog'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
-import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
+import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog, resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { deepSeekCodexModels } from '../deepseek-platform'
 import { isManagedCliGroupName } from '../managed-cli-groups'
@@ -254,7 +254,10 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
               const offered = await deps.listAccountModels(lease, 'dsh')
               assertCurrent()
               deepSeekModels ??= deepSeekCapabilities(deps.bundledDeepSeekCodexModelCatalogPath)
-              const models = deepSeekModels.filter(({ id }) => offered.includes(id))
+              const models = deepSeekModels.flatMap((model) => {
+                const id = resolveOfferedDeepSeekModel(model.id, offered)
+                return id ? [{ ...model, id }] : []
+              })
               if (purpose === 'session' && !models.length) throw runtimeError('MODEL_UNAVAILABLE')
               return {
                 providerId: 'xingmang-deepseek', models,

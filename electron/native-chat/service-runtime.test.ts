@@ -188,6 +188,61 @@ describe('native chat runtime', () => {
     await session.runtime.adapter.close()
   })
 
+  it('forwards the offered legacy Flash name through the local gateway without changing the model in the request', async () => {
+    const f = fixture('dsh')
+    const legacyId = 'deepseek-v4-flash'
+    f.listAccountModels.mockResolvedValue([legacyId])
+    f.resolveCredential.mockResolvedValue({ ...f.credential, models: [legacyId] })
+    const options = await f.runtime.adapter.readOptions()
+    expect(options.models).toMatchObject([{ id: legacyId, supportsImages: true }])
+    const modelId = options.models[0].id
+    const runtime = await f.deepseek!.resolveRuntime({ purpose: 'session' })
+    expect(runtime.models).toMatchObject([{ id: modelId, supportsImages: true }])
+    const turnGate = createLoopbackTurnGate()
+    const gateway = await startDeepSeekLoopbackGateway({
+      turnGate, allowedModels: [modelId],
+      resolveUpstream: () => f.deepseek!.resolveUpstream({ purpose: 'request', modelId }),
+    })
+    try {
+      await f.runtime.beginTurn({ ...f.turn, modelId })
+      turnGate.openTurn(f.turn.requestId)
+      gateway.setExpectedModel(modelId)
+      f.fetchImpl.mockImplementation(async () => Response.json({ id: 'ok' }))
+      const response = await fetch(gateway.baseUrl + '/chat/completions', {
+        method: 'POST', headers: { authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: modelId, messages: [{ role: 'user', content: 'hi' }] }),
+        redirect: 'error', signal: AbortSignal.timeout(5000),
+      })
+      expect(response.status).toBe(200)
+      expect(f.fetchImpl).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(String(f.fetchImpl.mock.calls[0][1]?.body)).model).toBe(legacyId)
+      await expect(f.resolve()).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    } finally {
+      f.runtime.endTurn(f.turn.requestId)
+      await gateway.close()
+      await f.runtime.adapter.close()
+    }
+  })
+
+  it('shares verified Flash capabilities but picks the current site spelling on each lookup', async () => {
+    const f = fixture('dsh', xm, 'conv-1', 'fixture-catalog')
+    const oldId = 'deepseek-v4-flash'
+    const id = 'deepseek-flash'
+    vi.mocked(readBundledCodexModelCatalog).mockReturnValueOnce({
+      models: [{
+        slug: id, input_modalities: ['text'], context_window: 600,
+        supported_reasoning_levels: [{ effort: 'high' }], default_reasoning_level: 'high',
+      }], rejected: [],
+    })
+    f.listAccountModels.mockResolvedValueOnce([oldId]).mockResolvedValueOnce([oldId, id])
+    expect((await f.runtime.adapter.readOptions()).models).toMatchObject([
+      { id: oldId, supportsImages: false, contextWindowTokens: 600, defaultReasoningEffort: 'high' },
+    ])
+    expect((await f.runtime.adapter.readOptions()).models).toMatchObject([{ id, supportsImages: false }])
+    expect(f.resolveCredential).not.toHaveBeenCalled()
+    await f.runtime.adapter.close()
+  })
+
   it('uses only verified bundled DeepSeek capabilities for offered models and stays conservative on missing data', async () => {
     const read = vi.mocked(readBundledCodexModelCatalog)
     read.mockReturnValueOnce({
