@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import * as TOML from '@iarna/toml'
 import type { ActiveProviderId } from '../catalog'
 import { isCodexAuthBroken } from '../cli-config-health'
 import { isCodexConfigBroken } from '../codex-config-syntax'
 import type { ProviderConfigRoots } from '../codex-home'
-import { classifyCodexAuthProfile } from '../config-files'
+import { classifyCodexAuthProfile, codexLegacyProfileSelected } from '../config-files'
 import { providerConfigPaths, requireRawConfigBytes } from '../config-files-context'
 import { isRecord } from '../input-guards'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
@@ -13,8 +14,8 @@ type Status = 'current' | 'outdated' | 'unknown'
 type Launch = number | 'stopped' | null | undefined
 
 interface History {
-  // 旧版 fingerprint 只涵盖挑出的几个字段，不能拿来和原文摘要比较。
-  rawFingerprint: string
+  // 旧版 fingerprint 和 rawFingerprint 的取值范围都不同，首次读取时只重建基线。
+  effectiveFingerprint: string
   lastSeen: number
   // 只知道变化发生在最后一次看见旧值和第一次看见新值之间。oldAt 为 0 表示只有基线。
   oldAt: number
@@ -25,14 +26,35 @@ const label = 'Codex 设置变化记录'
 
 export interface ToolSettingsReading {
   fingerprint: string
+  effectiveFingerprint?: string
   start: number
   end: number
 }
 
-function incompleteLogin(auth: Buffer): boolean {
-  if (isCodexAuthBroken(auth)) return true
-  const value: unknown = JSON.parse(auth.toString('utf8'))
-  return !isRecord(value) || (classifyCodexAuthProfile(value) === 'empty' && (value.auth_mode != null || value.tokens != null))
+// Codex 自己会记下信任的项目、续登录。只比较选中的连接及实际凭据，认不准时不更新 Mac 的历史。
+function effectiveCodexFingerprint(config: Record<string, unknown>, auth: Record<string, unknown>): string | undefined {
+  if (codexLegacyProfileSelected(config) || (config.cli_auth_credentials_store !== undefined && config.cli_auth_credentials_store !== 'file')) return
+  const kind = classifyCodexAuthProfile(auth)
+  const mode = kind === 'mixed' ? auth.auth_mode ?? 'apikey' : kind
+  if (auth.auth_mode != null && auth.auth_mode !== mode) return
+  if (mode !== 'empty' && mode !== 'apikey' && mode !== 'chatgpt') return
+  if (config.forced_login_method !== undefined && config.forced_login_method !== (mode === 'apikey' ? 'api' : 'chatgpt')) return
+
+  const name = config.model_provider ?? 'openai'
+  const providers = config.model_providers ?? {}
+  if (typeof name !== 'string' || !name || name.trim() !== name || !isRecord(providers)) return
+  const entry = Object.hasOwn(providers, name) ? providers[name] : undefined
+  if (name === 'openai' ? entry !== undefined : !isRecord(entry)) return
+  const active = isRecord(entry) ? entry : {}
+  if (['auth', 'gateway_oauth', 'aws', 'http_headers', 'env_http_headers', 'query_params'].some(key => active[key] !== undefined)) return
+  const address = name === 'openai' ? config.openai_base_url : active.base_url
+  const { env_key: env, experimental_bearer_token: bearer, requires_openai_auth: requiresAuth } = active
+  const reviewModel = config.review_model ?? config.model
+  if ([address, config.model, reviewModel, env, bearer].some(value => value !== undefined && (typeof value !== 'string' || !value.trim()))) return
+  if (requiresAuth !== undefined && typeof requiresAuth !== 'boolean') return
+  if (env && bearer) return
+  const credentials = env || bearer ? { env, bearer } : { mode, key: mode === 'apikey' ? auth.OPENAI_API_KEY : null }
+  return createHash('sha256').update(JSON.stringify([name, address, config.model, reviewModel, requiresAuth === true, credentials])).digest('hex')
 }
 
 /** 只让摘要离开这里。长度分隔每份原文，缺文件和空文件也不同。 */
@@ -40,14 +62,23 @@ export function readToolSettings(provider: ActiveProviderId, roots: ProviderConf
   try {
     const start = now()
     const files = providerConfigPaths(provider, roots).map(file => requireRawConfigBytes(file, '工具设置'))
-    // 读到损坏或写了一半的配置不能据此拦住打开。除此以外不推断哪些字段会生效。
-    if (provider === 'codex' && ((files[0] && isCodexConfigBroken(files[0])) || (files[1] && incompleteLogin(files[1])))) return null
+    let effectiveFingerprint: string | undefined
+    if (provider === 'codex') {
+      const [settings, login] = files
+      let parsed: Record<string, unknown> | undefined = settings ? undefined : {}
+      // 复用语法检查的解析结果。遇到当前解析器不懂的新版 TOML，也不能拿原文变化拦住打开。
+      if (settings && isCodexConfigBroken(settings, text => { parsed = TOML.parse(text) })) return null
+      if (login && isCodexAuthBroken(login)) return null
+      const auth: unknown = login ? JSON.parse(login.toString('utf8')) : {}
+      if (!isRecord(auth) || (classifyCodexAuthProfile(auth) === 'empty' && (auth.auth_mode != null || auth.tokens != null))) return null
+      if (parsed) effectiveFingerprint = effectiveCodexFingerprint(parsed, auth)
+    }
     const hash = createHash('sha256')
     for (const file of files) {
       hash.update(`${file?.length ?? -1}:`)
       if (file) hash.update(file)
     }
-    return { fingerprint: hash.digest('hex'), start, end: now() }
+    return { fingerprint: hash.digest('hex'), effectiveFingerprint, start, end: now() }
   } catch {
     return null
   }
@@ -65,10 +96,10 @@ function readHistory(text: string): History | null {
     return null
   }
   if (!isRecord(value)) return null
-  const { rawFingerprint, lastSeen, oldAt, newAt } = value
-  if (typeof rawFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(rawFingerprint) || !validTime(lastSeen)) return null
+  const { effectiveFingerprint, lastSeen, oldAt, newAt } = value
+  if (typeof effectiveFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(effectiveFingerprint) || !validTime(lastSeen)) return null
   if ((oldAt !== 0 && !validTime(oldAt)) || !validTime(newAt) || oldAt > newAt || oldAt > lastSeen) return null
-  return { rawFingerprint, lastSeen, oldAt, newAt }
+  return { effectiveFingerprint, lastSeen, oldAt, newAt }
 }
 
 async function record(file: string, digest: string, start: number, end: number, launched: Launch): Promise<Status> {
@@ -76,9 +107,9 @@ async function record(file: string, digest: string, start: number, end: number, 
   const previous = text === null ? null : readHistory(text)
   // 时钟回拨后，原来的先后关系不再可信。重新建立基线，不能等时钟追上来又拦住重开的进程。
   const reset = text !== null && (!previous || start < Math.max(previous.lastSeen, previous.newAt))
-  const history: History = { rawFingerprint: digest, lastSeen: start, oldAt: 0, newAt: end }
+  const history: History = { effectiveFingerprint: digest, lastSeen: start, oldAt: 0, newAt: end }
   if (previous && !reset && launched !== 'stopped') {
-    const same = previous.rawFingerprint === digest
+    const same = previous.effectiveFingerprint === digest
     history.oldAt = same ? previous.oldAt : previous.lastSeen
     history.newAt = same ? previous.newAt : end
   }
@@ -100,8 +131,8 @@ export function createMacCodexSettings(userDataDirectory: string, roots: Provide
   return async (started?: number | 'stopped' | null, reading = readToolSettings('codex', roots, now)): Promise<Status> => {
     const fallback = started === 'stopped' ? 'current' : 'unknown'
     try {
-      if (!path.isAbsolute(userDataDirectory) || !reading) return fallback
-      const { start, end, fingerprint: digest } = reading
+      if (!path.isAbsolute(userDataDirectory) || !reading?.effectiveFingerprint) return fallback
+      const { start, end, effectiveFingerprint: digest } = reading
       if (!validTime(start) || !validTime(end) || end < start) return fallback
       const file = path.join(userDataDirectory, 'mac-codex-settings.json')
       pending = pending.then(() => record(file, digest, start, end, started)).catch(() => fallback)

@@ -672,13 +672,128 @@ describe('agents service', () => {
       expect(launch).toHaveBeenCalledTimes(3)
     })
 
+    it.each(['project trust', 'official token refresh'])('activates the same Mac window after Codex updates %s', async edit => {
+      const settings = macSettings()
+      const auth = path.join(path.dirname(settings.file), 'auth.json')
+      const login = (revision: number) => fs.writeFileSync(auth, JSON.stringify({
+        auth_mode: 'chatgpt', tokens: { id_token: 'mock-' + revision, access_token: 'mock-' + revision },
+      }))
+      login(1)
+      await settings.observe()
+      settings.advance()
+      const launch = vi.fn<Handler>()
+      const app = createFixture({ 'desktop:launch-codex': launch }, undefined, {
+        platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe,
+        macCodexLaunchTime: async () => changedAt, now: settings.now,
+      })
+      await app.ready()
+      await openDesktop(app)
+      settings.advance()
+      if (edit === 'project trust') fs.appendFileSync(settings.file, '\n[projects."/work/project"]\ntrust_level = "trusted"\n')
+      else login(2)
+      await openDesktop(app)
+      expect(launch.mock.calls.map(([args]) => args)).toEqual([['open'], ['open']])
+      expect(app.notices()).toEqual(['已打开 Codex 桌面端', '已打开 Codex 桌面端'])
+    })
+
+    it.each(['Xingmang', 'system'])('does not ask a window opened by %s after saving to quit when the running check arrives late', async via => {
+      const settings = macSettings()
+      const checking = deferred<void>()
+      const running = deferred<void>()
+      let started: number | 'stopped' = 'stopped'
+      const launch = vi.fn(() => { started = settings.now() })
+      const app = createFixture({
+        'account:configure-managed-clis': () => {
+          fs.writeFileSync(settings.file, 'model = "model-b"\n')
+          return { configured: ['codex'], failed: [] }
+        },
+        'tools:inspect-running': async () => {
+          checking.resolve()
+          await running.promise
+          return { running: [], unknown: [], codexDesktopRunning: true }
+        },
+        'desktop:launch-codex': launch,
+      }, undefined, {
+        platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe,
+        macCodexLaunchTime: async () => started, now: settings.now,
+      })
+      app.installed.add('codex')
+      app.installed.add('codex-desktop')
+      await app.ready()
+      await app.service.setModel({ toolId: 'codex', modelId: 'model-b' })
+      await checking.promise
+      settings.advance()
+      if (via === 'Xingmang') await openDesktop(app)
+      else started = settings.now()
+      settings.advance()
+      const done = nextNotice(app)
+      running.resolve()
+      await done
+      const notice = app.events.find(event => event.type === 'notice' && event.action === 'change')
+      expect(notice).toMatchObject({ tone: 'success', message: '默认模型已更改' })
+      expect(notice).not.toHaveProperty('restartHint')
+      await openDesktop(app)
+      expect(app.notices().at(-1)).toBe('已打开 Codex 桌面端')
+      expect(launch).toHaveBeenCalledTimes(via === 'Xingmang' ? 2 : 1)
+    })
+
+    it('gives conditional advice when the Mac launch falls inside the write interval', async () => {
+      const settings = macSettings()
+      const launch = vi.fn<Handler>()
+      const app = createFixture({
+        'models:list': () => ['gpt-x'],
+        'config:save': () => {
+          settings.advance()
+          fs.writeFileSync(settings.file, 'model = "model-b"\n')
+        },
+        'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: true }),
+        'desktop:launch-codex': launch,
+      }, undefined, {
+        platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe,
+        macCodexLaunchTime: async () => changedAt + 1, now: settings.now,
+      })
+      app.installed.add('codex-desktop')
+      await app.ready()
+      const result = await app.service.saveOwnKey({ ...desktop, ownApiKey: 'fixture-only' })
+      expect(result).toMatchObject({ data: { restartHint: expect.stringMatching(/^如果 Codex.*⌘Q/) } })
+      await openDesktop(app)
+      expect(launch).toHaveBeenCalledOnce()
+      expect(app.notices().at(-1)).toMatch(/已打开.*如果 Codex.*⌘Q/)
+    })
+
+    it('drops advice if the account changes during the final Mac settings check', async () => {
+      const settings = macSettings()
+      const checking = deferred<void>()
+      const checked = deferred<'outdated'>()
+      const app = createFixture({
+        'models:list': () => ['gpt-x'],
+        'config:save': () => fs.writeFileSync(settings.file, 'model = "model-b"\n'),
+        'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: true }),
+      }, undefined, {
+        platform: 'darwin', readSettings: settings.readSettings, now: settings.now,
+        macCodexLaunchTime: async () => changedAt - 1,
+        macCodexSettings: async (started, reading) => {
+          if (typeof started !== 'number') return settings.observe(started, reading)
+          checking.resolve()
+          return checked.promise
+        },
+      })
+      app.installed.add('codex-desktop')
+      await app.ready()
+      const saving = app.service.saveOwnKey({ ...desktop, ownApiKey: 'fixture-only' })
+      await checking.promise
+      app.switchUser()
+      checked.resolve('outdated')
+      expect(await saving).toEqual({ ok: true, data: { accepted: true } })
+    })
+
     it('keeps an exit reminder across an identical resave until the previous window exits', async () => {
       const settings = macSettings()
       const started = vi.fn<() => Promise<number | 'stopped' | null>>(async () => changedAt - 1)
       const launch = vi.fn<Handler>()
       const app = createFixture({
         'models:list': () => ['gpt-x'],
-        'config:save': () => fs.writeFileSync(settings.file, 'model = "model-a"\n# saved\n'),
+        'config:save': () => fs.writeFileSync(settings.file, 'model = "model-b"\n'),
         'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: true }),
         'desktop:launch-codex': launch,
       }, undefined, { platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe, macCodexLaunchTime: started, now: settings.now })
@@ -721,6 +836,7 @@ describe('agents service', () => {
       const switchAccount = vi.fn(change)
       const app = createFixture({ 'config:switch-account-source': switchAccount }, undefined, {
         platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe, now: settings.now,
+        macCodexLaunchTime: async () => changedAt - 1,
       })
       app.config.providers.codex.configurationOwnership = 'manual'
       app.installed.add('codex-desktop')
@@ -737,6 +853,38 @@ describe('agents service', () => {
       expect(notice).toMatchObject({ action: 'change', sessionRevision: 1 })
       if (scenario === 'unchanged') expect(notice?.restartHint).toBeUndefined()
       else expect(notice?.restartHint).toContain('⌘Q')
+    })
+
+    it.each(['EPERM', '/tmp/fixture', '文件被占用'.repeat(40)])('keeps manual recovery instructions after a failed switch and restore (%#)', async reason => {
+      const settings = macSettings()
+      const restoreBackup = vi.fn(() => { throw new Error(reason) })
+      const app = createFixture({
+        'config:switch-account-source': () => switchAccountSource({
+          wasOfficial: () => true, createBackup: () => ({ id: 'fixture' }), restoreBackup,
+          writeAccountConfig: async () => fs.writeFileSync(settings.file, 'model = "model-b"\n'),
+          writeOfficialConfig: async () => {}, setOfficialPreference: async () => {},
+          restoreOfficialCredentials: async () => {}, officialLoginPresent: () => true,
+          checkConnection: async () => ({
+            provider: 'codex', siteId: 'solov', ok: false, layer: 'credential', status: 401, endpoint: null,
+            model: null, detail: null, durationMs: 1, checkedAt: '2026-12-28T00:00:00.000Z',
+            summary: '密钥不可用', nextStep: '请重新登录',
+          }),
+        }, 'codex', 'account'),
+      })
+      app.config.providers.codex.configurationOwnership = 'manual'
+      app.installed.add('codex-desktop')
+      await app.ready()
+      const done = nextNotice(app)
+      await app.service.setSource({ ...desktop, source: 'account' })
+      await done
+      expect(restoreBackup).toHaveBeenCalledWith('fixture')
+      expect(fs.readFileSync(settings.file, 'utf8')).toContain('model-b')
+      expect(app.events).toContainEqual(expect.objectContaining({
+        action: 'change', sessionRevision: 1, tone: 'problem',
+        message: expect.stringMatching(/自动恢复.*未完成.*查看备份.*切换前/),
+      }))
+      expect(app.notices()[0]).not.toContain(reason)
+      expect(app.notices()[0]).not.toContain('仍使用原来的账号')
     })
 
     it('scopes a failed switch to the initiating login just like a successful one', async () => {
@@ -854,6 +1002,7 @@ describe('agents service', () => {
 
     async function changed(platform: 'win32' | 'darwin', change: 'model' | 'source', running: boolean | null = true) {
       const settings = macSettings()
+      if (change === 'source') fs.writeFileSync(settings.file, 'model = "model-a"\nmodel_provider = "Example"\n[model_providers.Example]\nbase_url = "https://one.invalid/v1"\n')
       const observe = vi.fn(settings.observe)
       const report = { running: ['codex'], unknown: [], codexDesktopRunning: running, canRestartCodexDesktop: platform === 'win32' }
       const launch = vi.fn<Handler>()
@@ -885,6 +1034,10 @@ describe('agents service', () => {
       expect(result.ok).toBe(true)
       await completed
       expect(app.notices()).toHaveLength(1)
+      // 保存后的核对和每次点开各查一次。后面的用例单独计「打开原版」。
+      expect(startedAt).toHaveBeenCalledTimes(platform === 'darwin' && running ? 1 : 0)
+      startedAt.mockClear()
+      inspect.mockClear()
       settings.advance()
       const snapshot = await app.service.getSnapshot()
       const restart = (id: AgentToolId) => snapshot.ok && snapshot.data.tools.find((tool) => tool.id === id)?.needsRestart

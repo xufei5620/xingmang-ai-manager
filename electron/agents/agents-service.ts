@@ -1,7 +1,7 @@
 // AI 智能体页在主进程这一半：看九个工具装没装，装、更新、卸载、打开、换账号来源和型号。
 // 活都在后台做，界面关了、换页了照样做完；真正动手的都是现成的服务，排队、备份、退回也在那边。
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
-import { restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
+import { AccountSourceRollbackError, restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
@@ -579,7 +579,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const macCodex = provider === 'codex' && deps.platform === 'darwin'
     if (macCodex) await inspectMacCodexSettings(result?.runningTools?.codexDesktopRunning === false ? 'stopped' : undefined, after)
     // 原样重存不提示，也不撤销上一次确实改过、还在等原版退出的记号。
-    if (before && after && before.fingerprint === after.fingerprint) return
+    if (before && after && (before.fingerprint === after.fingerprint
+      || (macCodex && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint))) return
     if (!isCurrent()) return
     const report = result?.runningTools ?? await inspectRunning(provider)
     if (!isCurrent()) return
@@ -590,8 +591,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (report?.running.includes(provider)) needsRestart.add(provider)
     if (macCodex) {
       const cli = result?.target && report ? describeRunningTools({ ...report, codexDesktopRunning: false }, result.target) : ''
-      const desktop = report?.codexDesktopRunning === false ? ''
-        : report?.codexDesktopRunning && before && after ? quitMacCodex : macRestartHint
+      let desktop = report?.codexDesktopRunning === false ? '' : macRestartHint
+      // 等运行检查的这段时间里，客户可能刚用新设置打开了桌面端。与「打开原版」按同一份记录判断。
+      if (report?.codexDesktopRunning && before?.effectiveFingerprint && after?.effectiveFingerprint) {
+        const started = await deps.macCodexLaunchTime().catch(() => null)
+        if (!isCurrent()) return
+        const status = await inspectMacCodexSettings(started)
+        if (!isCurrent()) return
+        if (status === 'current') desktop = ''
+        if (status === 'outdated') desktop = quitMacCodex
+      }
       return cli + desktop || undefined
     }
     if (provider === 'codex' && offersCodexDesktopRestart(report)) needsRestart.add('codex-desktop')
@@ -651,7 +660,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.change-failed', error, { tool: id })
         if (account.isCurrent()) await refresh(partsFor(id))
-        if (account.isCurrent()) notify(id, 'problem', customerSentence(error, fallback), origin)
+        const message = error instanceof AccountSourceRollbackError
+          ? '账号切换未完成，自动恢复也未完成。请在「设置 › 数据隐私」中点「查看备份」，恢复切换前的配置。'
+          : customerSentence(error, fallback)
+        if (account.isCurrent()) notify(id, 'problem', message, origin)
       } finally {
         changing.delete(key)
         // 没改成时界面上那个选中的也要跳回原来的。
@@ -1009,7 +1021,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async setSource({ toolId, source }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       if (currentSource(toolId, facts) === source) return accepted
-      return change(toolId, '账号未能切换，仍使用原来的账号。', () => changeSource(toolId, source))
+      return change(toolId, '账号未能切换，请重新检查账号来源。', () => changeSource(toolId, source))
     },
     async saveOwnKey({ toolId, ownApiKey }) {
       const provider = configProvider(toolId)
@@ -1034,7 +1046,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async setModel({ toolId, modelId }) {
       const provider = configProvider(toolId)
       if (!provider || currentSource(toolId, facts) !== 'account') return refused('NOT_SUPPORTED', '使用官方账号或其他密钥时，请在工具中选择模型。')
-      return change(toolId, '默认模型未能更改，仍使用原来的模型。', async () => {
+      return change(toolId, '默认模型未能更改，请重新检查模型设置。', async () => {
         // 只换型号：密钥沿用配置里那把，只认当前账号写的、之后没人动过的配置。
         const outcome = await deps.operations.run('account:configure-managed-clis', [{
           providers: [provider], preferredModels: { [provider]: modelId }, keepKeys: [provider],
