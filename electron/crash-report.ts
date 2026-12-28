@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { isRecord } from './input-guards'
+import { installReasonCodes, installStepCodes, installTargetCodes } from './install-failure-codes'
+import { problemPlans, problemReasonCodes } from './problem-reports/codes'
+import type { ProblemChange, ProblemCheckResult, ProblemCode, ProblemCount, ProblemReport } from './problem-reports/types'
 import {
   SECRET_FIELD_NAME,
   escapedQuoteMark,
@@ -329,6 +333,10 @@ export function buildCrashReportEvent(
  * request item — the payload is exactly the event built above.
  */
 export function buildCrashReportEnvelope(event: CrashReportEvent, sentAt: Date): string {
+  return serializeEnvelope(event, sentAt)
+}
+
+function serializeEnvelope(event: { event_id: string }, sentAt: Date): string {
   const payload = JSON.stringify(event)
   const header = JSON.stringify({ event_id: event.event_id, sent_at: sentAt.toISOString() })
   const itemHeader = JSON.stringify({
@@ -337,6 +345,77 @@ export function buildCrashReportEnvelope(event: CrashReportEvent, sentAt: Date):
     length: Buffer.byteLength(payload, 'utf8'),
   })
   return `${header}\n${itemHeader}\n${payload}\n`
+}
+
+const reportTools = new Set<string>(Object.values(installTargetCodes))
+reportTools.delete(installTargetCodes.opencode)
+const reportSteps = new Set<string>(Object.values(installStepCodes))
+const installReasons = new Set<string>(Object.values(installReasonCodes))
+installReasons.delete(installReasonCodes.cancelled)
+const reportReasons = new Set<string>(Object.values(problemReasonCodes))
+const reportPlans = new Map<string, readonly string[]>(Object.values(problemPlans).map(({ code, checks }) => [code, checks]))
+
+export function isProblemCode(value: unknown): value is ProblemCode {
+  if (typeof value !== 'string' || value.length > 16) return false
+  const parts = value.split('-')
+  const [kind, tool, stepOrReason, reason] = parts
+  if (kind === problemPlans.install.code || kind === problemPlans.toolUpdate.code) {
+    return parts.length === 4 && reportTools.has(tool) && reportSteps.has(stepOrReason) && installReasons.has(reason)
+  }
+  return parts.length === 3 && reportPlans.has(kind) && (tool === 'app' || reportTools.has(tool)) && reportReasons.has(stepOrReason)
+}
+
+export function validReportDay(day: unknown): day is string {
+  if (typeof day !== 'string' || !/^[0-9]{8}$/.test(day) || day.startsWith('0000')) return false
+  const iso = day.slice(0, 4) + '-' + day.slice(4, 6) + '-' + day.slice(6)
+  const time = Date.parse(iso)
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === iso
+}
+
+// Treat persisted reports exactly like external input. Never spread a source
+// record or let a diagnostic string, a getter or a toJSON hook reach the wire.
+export function parseProblemCount(value: unknown): ProblemCount | null {
+  if (!isRecord(value)) return null
+  const { schema, day, version, os, code, count } = value
+  if (schema !== 1 || count !== 1 || !validReportDay(day) || !isProblemCode(code)) return null
+  if (typeof version !== 'string' || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version)) return null
+  if (os !== 'windows' && os !== 'macos' && os !== 'linux') return null
+  return { schema, day, version, os, code, count }
+}
+
+export function parseProblemReport(value: unknown): ProblemReport | null {
+  const count = parseProblemCount(value)
+  if (!count || !isRecord(value)) return null
+  const { checks, changes } = value
+  if (!isRecord(checks) || !Array.isArray(changes) || changes.length > 5) return null
+  const allowed = reportPlans.get(count.code.slice(0, 3))!
+  const results: Record<string, ProblemCheckResult> = {}
+  for (const [name, result] of Object.entries(checks)) {
+    if (!allowed.includes(name) || (result !== 'ok' && result !== 'bad' && result !== 'na' && result !== 'time')) return null
+    results[name] = result
+  }
+  const fields: ProblemChange[] = []
+  for (const field of changes) {
+    if (field !== 'version' && field !== 'location' && field !== 'language' && field !== 'endpoint' && field !== 'store') return null
+    if (fields.includes(field)) return null
+    fields.push(field)
+  }
+  return { ...count, checks: results, changes: fields }
+}
+
+export function problemCountToken(value: ProblemCount): string {
+  const count = parseProblemCount(value)
+  if (!count) throw new Error('问题计数格式无效。')
+  return [count.schema, count.day, count.version, count.os, count.code, count.count].join('~')
+}
+
+/** 单独构造这一类事件，不能带上普通崩溃报告的堆栈、环境或上下文。 */
+export function buildProblemReportEnvelope(value: unknown, sentAt: Date): string | null {
+  const problem = parseProblemReport(value)
+  const timestamp = Math.floor(sentAt.getTime() / 1000)
+  if (!problem || !Number.isInteger(timestamp) || timestamp < 1_000_000_000 || timestamp > 9_999_999_999) return null
+  const event = { event_id: randomUUID().replaceAll('-', ''), timestamp, message: problem.code, extra: { problem } }
+  return Buffer.byteLength(JSON.stringify(event), 'utf8') <= 2048 ? serializeEnvelope(event, sentAt) : null
 }
 
 /**

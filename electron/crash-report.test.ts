@@ -1,7 +1,11 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   buildCrashReportEnvelope,
   buildCrashReportEvent,
+  buildProblemReportEnvelope,
+  parseProblemReport,
+  problemCountToken,
   crashReportDist,
   crashReportDsn,
   crashReportEnvironmentName,
@@ -30,6 +34,47 @@ const runtime: CrashReportEnvironment = {
 }
 
 const fixedNow = new Date('2026-09-19T04:00:00.000Z')
+
+describe('problem report wire format', () => {
+  const report = {
+    schema: 1, day: '20260919', version: '0.9.58', os: 'windows', code: 'P01-cx-dl-cut', count: 1,
+    checks: { tool: 'bad', os: 'ok', disk: 'na', runtime: 'time' }, changes: ['location', 'version'],
+  } as const
+
+  it('rebuilds both payloads from closed values even with arbitrary diagnostics attached', () => {
+    fc.assert(fc.property(fc.string({ unit: 'binary' }), (noise) => {
+      const raw = { ...report, error: noise, user: noise, path: noise, email: noise, key: noise, toJSON: () => noise }
+      const wire = buildProblemReportEnvelope(raw, fixedNow)!
+      const [header, item, payload, tail] = wire.split('\n')
+      expect(tail).toBe('')
+      const event = JSON.parse(payload)
+      expect(event).toEqual({
+        event_id: expect.stringMatching(/^[a-f0-9]{32}$/), timestamp: Math.floor(fixedNow.getTime() / 1000),
+        message: report.code, extra: { problem: report },
+      })
+      expect(JSON.parse(header)).toEqual({ event_id: event.event_id, sent_at: fixedNow.toISOString() })
+      expect(JSON.parse(item)).toEqual({ type: 'event', content_type: 'application/json', length: Buffer.byteLength(payload) })
+      expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(2048)
+      expect(problemCountToken(raw)).toBe('1~20260919~0.9.58~windows~P01-cx-dl-cut~1')
+      for (const key of ['day', 'os', 'version', 'code', 'checks', 'changes']) {
+        expect(buildProblemReportEnvelope({ ...report, [key]: '/' + noise }, fixedNow)).toBeNull()
+      }
+    }))
+  })
+
+  it('refuses invalid dates, unregistered combinations, extra checks and duplicate changes', () => {
+    for (const patch of [
+      { schema: 2 }, { count: 2 }, { day: '20260229' }, { day: '20261301' }, { version: '1.2.3-local' },
+      { code: 'P01-oc-dl-cut' }, { code: 'P01-cx-dl-cancel' }, { code: 'P02-cx-xx-cut' },
+      { code: 'P02-app-dl-cut' }, { code: 'P01-cx-dl-auth' }, { code: 'P03-cx-dl-cut' },
+      { code: 'P03-cx-miss', checks: { network: 'ok' } }, { code: 'P03-oc-miss' },
+      { code: 'P03-cx-miss\n' }, { checks: { os: 'yes' } }, { changes: ['version', 'version'] },
+      { changes: ['store', 'private'] }, { changes: new Array(2) }, { checks: [] },
+    ]) expect(parseProblemReport({ ...report, ...patch })).toBeNull()
+    expect(parseProblemReport({ ...report, day: '20240229', code: 'P05-app-auth', checks: { auth: 'bad' } })).toBeTruthy()
+    expect(buildProblemReportEnvelope(report, new Date(NaN))).toBeNull()
+  })
+})
 
 describe('redactCrashText', () => {
   it('replaces the reporting machine home directory in every spelling', () => {

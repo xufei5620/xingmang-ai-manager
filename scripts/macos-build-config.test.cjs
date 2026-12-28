@@ -44,6 +44,9 @@ function loadConfig({
   updateDev = false,
   unsignedRelease = false,
   testingBuild = false,
+  packageUi,
+  ciBuild,
+  deliveryBuild = false,
   updateUrl,
 } = {}) {
   const result = spawnSync(process.execPath, ['-e', `
@@ -73,12 +76,31 @@ function loadConfig({
       XINGMANG_UPDATE_DEV: updateDev ? '1' : '0',
       XINGMANG_UNSIGNED_RELEASE: unsignedRelease ? '1' : '0',
       XINGMANG_TESTING_BUILD: testingBuild ? '1' : '0',
+      XINGMANG_DELIVERY_BUILD: deliveryBuild ? '1' : '0',
+      ...(packageUi === undefined ? {} : { XINGMANG_UI: packageUi }),
+      ...(ciBuild === undefined ? {} : { CI: String(ciBuild), GITHUB_WORKFLOW_REF: '' }),
       XINGMANG_UPDATE_URL: updateUrl || '',
     },
   })
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout)
 }
+
+test('marks only 1.0 distribution builds for problem reports', () => {
+  const delivery = { packageUi: '1.0', unsignedRelease: true, ciBuild: false, deliveryBuild: true }
+  assert.equal(loadConfig(delivery).extraMetadata.xingmangProblemReports, true)
+  const published = loadSiteConfig({
+    XINGMANG_UI: '1.0', XINGMANG_UNSIGNED_RELEASE: '1', CI: 'true',
+    GITHUB_WORKFLOW_REF: 'xufei5620/xingmang-ai-manager/.github/workflows/publish-release.yml@refs/heads/main',
+  })
+  assert.equal(published.status, 0, published.stderr)
+  assert.equal(JSON.parse(published.stdout).extraMetadata.xingmangProblemReports, true)
+  assert.equal(loadConfig({ ...delivery, unsignedRelease: false, freeReleaseMode: true, signingIdentity: 'XingMang Free Update Identity' }).extraMetadata.xingmangProblemReports, true)
+  for (const options of [
+    { ...delivery, testingBuild: true }, { ...delivery, updateDev: true },
+    { ...delivery, ciBuild: true }, { ...delivery, deliveryBuild: false }, { ...delivery, localBuildMode: true }, { ...delivery, packageUi: '' }, {},
+  ]) assert.equal(Object.hasOwn(loadConfig(options).extraMetadata, 'xingmangProblemReports'), false)
+})
 
 function runBeforePack({ electronPlatformName, releaseMode = false, freeReleaseMode = false, signingIdentity }) {
   return spawnSync(process.execPath, ['-e', `
@@ -365,7 +387,7 @@ function loadSiteConfig(overrides) {
   `], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...cleanBuildEnvironment(), CSC_IDENTITY_AUTO_DISCOVERY: 'false', ...overrides },
+    env: { ...cleanBuildEnvironment(), XINGMANG_DELIVERY_BUILD: '0', GITHUB_WORKFLOW_REF: '', CSC_IDENTITY_AUTO_DISCOVERY: 'false', ...overrides },
   })
 }
 

@@ -132,6 +132,12 @@ if (testingBuildMarker === '1' && freeMacReleaseMode && !ephemeralMacSigningMode
   throw new Error('XINGMANG_TESTING_BUILD=1 不能用于 macOS 免费发布通道：macOS 测试包只由一次性身份签名出')
 }
 const testingBuildMode = updateEnabledMode && (ephemeralMacSigningMode || testingBuildMarker === '1')
+// 0.9.x 也可能交给客户试用，版本号不能区分交付包和装机测试。只有发布构建能写这个标记。
+const deliveryBuild = process.env.CI === 'true'
+  ? process.env.GITHUB_WORKFLOW_REF?.startsWith('xufei5620/xingmang-ai-manager/.github/workflows/publish-release.yml@')
+  : process.env.XINGMANG_DELIVERY_BUILD === '1'
+const problemReports = packageUi === '1.0' && updateEnabledMode && deliveryBuild
+  && !testingBuildMode && !releaseRehearsalMode && process.env.XINGMANG_UPDATE_DEV !== '1'
 
 // XINGMANG_RELEASE=1 is the Windows Authenticode channel: the only release
 // workflow runs on windows-latest, and run-release-build.cjs verifies
@@ -291,6 +297,7 @@ module.exports = {
     // Files crash reports under Sentry's `testing` environment instead of
     // `production` (crash-report.ts crashReportEnvironmentName, R4).
     xingmangTestingBuild: testingBuildMode,
+    ...(problemReports ? { xingmangProblemReports: true } : {}),
     // The main process reads this to know that electron-updater will skip its
     // installer signature check (no publisherName below), and switches the
     // updater to user-confirmed download/install plus its own SHA-512 check.
