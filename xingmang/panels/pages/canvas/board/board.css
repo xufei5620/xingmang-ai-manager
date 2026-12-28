@@ -33,7 +33,7 @@ textarea.canvas-node-text { resize: none; user-select: text; cursor: text; }
 .canvas-node-audio { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 9px; font-size: 14px; color: var(--ink-2); }
 
 /* 连线的口子平时收着，鼠标移上来才出现 */
-.canvas-port { position: absolute; right: -11px; top: calc(50% + 12.5px); width: 22px; height: 22px; margin-top: -11px; border-radius: 50%; cursor: crosshair; }
+.canvas-port { position: absolute; right: -11px; top: calc(50% + 12.5px); width: 22px; height: 22px; margin-top: -11px; border-radius: 50%; cursor: crosshair; scale: var(--canvas-port-scale, 1); }
 .canvas-port::after { content: ''; position: absolute; inset: 5px; border-radius: 50%; background: var(--card); box-shadow: 0 0 0 2px #4a86d8; opacity: 0; transition: opacity .12s; }
 .canvas-node:hover .canvas-port::after { opacity: 1; }
 .canvas-resize { position: absolute; right: -8px; bottom: -8px; width: 18px; height: 18px; cursor: nwse-resize; }
