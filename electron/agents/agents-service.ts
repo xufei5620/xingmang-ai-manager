@@ -390,7 +390,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void) => Promise<void | 'delegated'>): void {
     const { target } = agentTools[id]
     if (target.kind === 'cli') delegated.stop(target.provider)
-    const cancellable = task !== 'uninstall' && target.kind !== 'antigravity'
+    const cancellable = task !== 'uninstall'
     tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
     aborts.set(id, new AbortController())
     // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
@@ -469,10 +469,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const progress = progressTarget(id)
     // 点击安装时已经显示可取消。远程开关、账号检查通过之前，取消只属于本次任务。
     // 更新可能要先卸后装，沿用安装器原有的取消边界。
-    if (task === 'install' && target.kind !== 'deepseek' && target.kind !== 'antigravity') {
+    if (target.kind === 'antigravity' || (task === 'install' && target.kind !== 'deepseek')) {
       const controller = aborts.get(id)
       onInstallReady(progress, () => {
         if (!controller || controller.signal.aborted || aborts.get(id) !== controller) throw new InstallCancelledError()
+        if (target.kind === 'antigravity') return controller.signal
         aborts.delete(id)
       })
     }
@@ -851,11 +852,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const stopped = { cancelled: true, reason: null }
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
-    if (!task.cancellable) return { cancelled: false, reason: null }
+    // Antigravity 写程序要一阵子，不能说「即将完成」；别的工具到这一步只差核对装没装上。
+    if (!task.cancellable) return { cancelled: false, reason: target.kind === 'antigravity' && task.step === 'install' ? '正在安装，请稍等。' : null }
     const owner = aborts.get(toolId)
     let outcome: InstallCancellationOutcome
-    if (target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
-      owner?.abort()
+    if (target.kind === 'antigravity' || target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
+      owner?.abort(target.kind === 'antigravity' ? new InstallCancelledError() : undefined)
       outcome = stopped
     } else {
       outcome = await (target.kind === 'cli' ? deps.operations.run('cli:cancel-install', [target.provider], silent)
@@ -911,14 +913,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async install({ toolIds }) {
       const idle = toolIds.filter((id) => !isBusy(id))
+      // WorkBuddy 只认客户自己装好的程序。即使旧页面或批量请求带上它，也不能进队再报失败。
+      const manual = facts.externals?.some((tool) => tool.tool === 'workbuddy' && !tool.installed && tool.installSupported === false)
       // 装着的不重装；没检测出来的也不装，免得在客户那份旁边又放一份。
       // 重新安装没做完时原来那份还在，点“重试”要接着重装。
       const missing = idle.filter((id) => {
+        if (id === 'workbuddy' && manual) return false
         const { kind } = detectedStatus(id, facts)
         const task = tasks.get(id)
         return kind === 'not-installed' || (kind === 'installed' && task?.kind === 'failed' && task.task === 'install')
       })
       if (missing.length === 0) {
+        if (manual && idle.includes('workbuddy')) return refused('NOT_SUPPORTED', '请自行安装 WorkBuddy，装好后点「重新检测」。')
         return idle.length === 0
           ? accepted
           : refused('NOT_SUPPORTED', idle.some((id) => detectedStatus(id, facts).kind === 'checking') ? '正在检测工具，请稍后再试。' : '所选工具已安装，或未能确认安装状态。', true)

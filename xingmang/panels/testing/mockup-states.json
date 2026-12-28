@@ -1455,6 +1455,14 @@
     "page": "set-pay",
     "script": "S.amt=\"自定义金额\";S.am2=\"80\""
   },
+  "设置_余额充值_正在获取金额": {
+    "page": "set-pay",
+    "script": "S.amt=\"自定义金额\";S.am2=\"80\""
+  },
+  "设置_余额充值_获取失败": {
+    "page": "set-pay",
+    "script": "S.amt=\"自定义金额\";S.am2=\"80\""
+  },
   "设置_订阅套餐_1未订阅": {
     "page": "home",
     "script": "to('set-sub')"

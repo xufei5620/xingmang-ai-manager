@@ -77,7 +77,7 @@ async function installFakeHost(platform) {
     firstRunEvents.emit({ type: 'account-scope-reset' })
     return inOwnTask()
   }
-  world.addDesktop = () => { desktopTools.push(['codex-desktop', 'codex-desktop']) }
+  world.addDesktop = (id = 'codex-desktop') => { desktopTools.push([id, id]) }
   world.replaceKey = () => { ownKeySources.add('codex-desktop') }
   world.agentListeners = agentEvents.size
   world.accountListeners = accountEvents.size
@@ -143,6 +143,11 @@ async function installFakeHost(platform) {
           agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
           resolve(ok({ accepted: true, restartHint }))
         }
+      }),
+      recheck: record('agents.recheck'),
+      cancelInstall: record('agents.cancelInstall', async ({ toolId }) => {
+        await world.showAgent(toolId, { kind: 'not-installed' })
+        return ok({ accepted: true })
       }),
     }),
     settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
@@ -211,6 +216,77 @@ export default function register({ check, open, visit }) {
       return width > 0 && (left < edge.left - 1 || right > edge.right + 1 || (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX === 'hidden'))
     }).map((node) => node.outerHTML.slice(0, 90))
   })
+
+  check('WorkBuddy setup can be cancelled or rechecked without a failed installation or retry', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.addDesktop('workbuddy'))
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'WorkBuddy', exact: true })
+    const install = card.getByRole('button', { name: '安装', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'WorkBuddy', exact: true })
+    await install.click()
+    await dialog.getByText('请自行安装 WorkBuddy').waitFor({ timeout: 3000 })
+    assert.deepEqual(await findCut(dialog.locator('.agents-dialog-foot')), [])
+    await shoot(page, 'workbuddy-manual-install')
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await install.click()
+    await dialog.getByRole('button', { name: '重新检测' }).click()
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await install.waitFor()
+    assert.doesNotMatch(await card.innerText(), /安装未完成|重试/)
+    await page.getByRole('button', { name: '全部安装', exact: true }).click()
+    const sent = (await calls(page)).filter(([name]) => name.startsWith('agents.'))
+    assert.deepEqual(sent.map(([name]) => name), ['agents.recheck', 'agents.install'])
+    assert.deepEqual(sent[1][1].toolIds, ['codex', 'claude'])
+    await page.evaluate(() => window.world.showAgent('workbuddy', { kind: 'installed', version: '1.0.0', updateVersion: null }))
+    await card.getByRole('button', { name: '打开', exact: true }).click()
+    assert.deepEqual((await calls(page)).slice(-1), [['launch', { toolId: 'workbuddy' }]])
+  }))
+
+  check('desktop and Antigravity cards cancel downloads but not the system installer', (shared) => withHost(shared, async (page) => {
+    const sizes = [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]
+    const ids = ['codex-desktop', 'claude-desktop', 'antigravity-desktop', 'antigravity']
+    await page.evaluate((tools) => {
+      for (const id of tools) window.world.addDesktop(id)
+      return Promise.all(tools.map((id) => window.world.showAgent(id, {
+        kind: 'running', task: 'install', step: id === 'claude-desktop' ? 'official-download' : 'download', percent: 25, cancellable: true,
+      })))
+    }, ids)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    // 最宽的窗口会排成四列，单张卡反而最窄。下载和交给系统后的两种文案都要放得下。
+    async function checkCards(installing) {
+      for (const size of sizes) {
+        await resize(page, size)
+        for (const id of ids) {
+          const card = page.locator(`article[data-tool="${id}"]`)
+          const download = id === 'claude-desktop' ? '正在从官网下载 25%' : '正在下载 25%'
+          await card.getByText(installing ? '正在安装，请稍等' : download, { exact: true }).waitFor()
+          assert.deepEqual(await findCut(card), [], `${size.width} 宽时 ${id} 放不下`)
+        }
+      }
+    }
+    await checkCards(false)
+    for (const id of ids) {
+      const card = page.locator(`article[data-tool="${id}"]`)
+      const cancel = card.getByRole('button', { name: /^取消安装 / })
+      await cancel.click()
+      await card.getByRole('button', { name: '安装', exact: true }).waitFor()
+      assert.doesNotMatch(await card.innerText(), /安装未完成|重试/)
+      await page.evaluate((tool) => window.world.showAgent(tool, { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: false }), id)
+      await card.getByText('正在安装，请稍等').waitFor({ timeout: 3000 })
+      assert.equal(await cancel.count(), 0)
+    }
+    await checkCards(true)
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'agents.cancelInstall').map(([, args]) => args.toolId), ids)
+    await shoot(page, 'desktop-install-handoff')
+    await page.evaluate(() => window.world.showAgent('antigravity', { kind: 'not-installed' }))
+    await page.getByRole('button', { name: '管理 Antigravity', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Antigravity', exact: true })
+    await page.evaluate(() => window.world.showAgent('antigravity', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: false }))
+    await dialog.locator('.agents-installing-title').getByText('正在安装，请稍等').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '取消安装' }).count(), 0)
+  }))
 
   check('picking a tool that is not installed says so and offers to install it right there', (shared) => withHost(shared, async (page) => {
     await page.getByRole('textbox').first().fill('帮我整理订单')

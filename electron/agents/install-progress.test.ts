@@ -8,6 +8,16 @@ import { customerSentence, describeInstallFailure, keepForward, progressChange }
 const codex = { kind: 'cli', provider: 'codex' } as const
 
 describe('install progress', () => {
+  it('hides cancellation through the system download and restores it for the official fallback', () => {
+    const target = { kind: 'external', tool: 'claudeDesktop' } as const
+    const change = (cancellable: boolean, percent: number | null) => progressChange(target, 'external-clients:install-progress', {
+      tool: target.tool, phase: 'downloading', switchedToOfficial: percent !== null, percent, cancellable,
+    })
+    expect(change(false, null)).toEqual({ kind: 'running', step: 'install', percent: null, cancellable: false })
+    expect(keepForward('install', change(true, 0)!)).toMatchObject({ step: 'official-download', percent: 0, cancellable: true })
+    expect(keepForward('install', change(true, 42)!)).toMatchObject({ step: 'official-download', percent: 42, cancellable: true })
+  })
+
   it('reports real Claude Desktop fallback progress only on the official download', () => {
     const target = { kind: 'external', tool: 'claudeDesktop' } as const
     const afterSwitch = (percent: number | null, switchedToOfficial = true) => keepForward('install', progressChange(
@@ -25,7 +35,9 @@ describe('install progress', () => {
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'download', message: '' })).toEqual({ kind: 'running', step: 'download', percent: null })
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'verify', message: '' })).toMatchObject({ step: 'install' })
     expect(progressChange({ kind: 'codex-desktop' }, 'desktop:codex-install-progress', { phase: 'installing', percent: 80 })).toMatchObject({ step: 'install', cancellable: false })
-    expect(progressChange({ kind: 'antigravity', target: 'cli' }, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toMatchObject({ percent: 5, cancellable: false })
+    const agy = { kind: 'antigravity', target: 'cli' } as const
+    expect(progressChange(agy, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toEqual({ kind: 'running', step: 'download', percent: 5 })
+    expect(progressChange(agy, 'antigravity:install-progress', { target: 'cli', phase: 'installing' })).toMatchObject({ step: 'install', cancellable: false })
   })
 
   // 真的 Codex 安装就是这个顺序：查版本、装运行环境、下载、写入，第一个源不行时再换源下载一遍。

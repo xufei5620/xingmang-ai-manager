@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { App, BrowserWindow, IpcMain, NativeTheme } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
@@ -16,6 +18,8 @@ import { uiBridgeEventChannels, uiBridgeInvokeChannels, type ChatBridgeService, 
 import { exampleDomain } from '../ui-bridge/domains/example.test-support'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
+import { createWindowLifecycle, type WindowLifecycle } from '../window-lifecycle'
+import { parseWiringFile, startupCallback } from './main-source.test-support'
 import { createUiChatHost } from './ui-chat'
 import { createUiDomainsHost } from './ui-domains/host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './ui-domains/types'
@@ -226,6 +230,29 @@ function createHostHarness(userDataDirectory: string, activeUi: 'classic' | '1.0
   }
 }
 
+// 直接让 relaunchApp 抛错会绕过主进程对退出结果的判断。只取启动时接上的两个回调，
+// 不加载会启动 Electron 的 main.ts。
+function trialRelaunchFromMain(lifecycle: WindowLifecycle) {
+  const { source } = parseWiringFile(path.join(__dirname, '..', 'main.ts'))
+  let request = ''
+  let relaunch = ''
+  function visit(node: ts.Node): void {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && node.left.getText(source) === 'requestRelaunch') request = node.right.getText(source)
+    if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'relaunchApp'
+      && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression.getText(source) === 'createUiServicesHost') {
+      relaunch = node.initializer.getText(source)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(startupCallback(source))
+  if (!request || !relaunch) throw new Error('找不到主进程的界面重开回调')
+  const context = { lifecycle, relaunchRequested: false, runtimeLog: { log: vi.fn() } }
+  const requestRelaunch = runInNewContext(request, context)
+  const relaunchApp: UiServicesHostOptions['relaunchApp'] = runInNewContext(relaunch, { requestRelaunch })
+  return { relaunchApp, requested: () => context.relaunchRequested }
+}
+
 describe('ui-services bootstrap host', () => {
   it('resolves renderer root, preload path, custom window buttons, and trial switch rules', async () => {
     const dir = await makeTempUserDataDir()
@@ -345,6 +372,43 @@ describe('ui-services bootstrap host', () => {
     await expect(hostFailed.switchTrialUi()).rejects.toThrow('relaunch blocked')
     expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
     hostFailed.dispose()
+  })
+
+  it('distinguishes a failed system relaunch from a cancelled trial switch and permits one retry', async () => {
+    const dir = await makeTempUserDataDir()
+    await writeUiTrialPreference(dir, '1.0')
+    const app = { relaunch: vi.fn().mockImplementationOnce(() => { throw new Error('system relaunch failed') }) }
+    const onError = vi.fn()
+    const lifecycle = createWindowLifecycle({
+      readPreference: () => 'quit', trayAvailable: () => true, requestCloseDecision: async () => 'quit',
+      confirmQuit: vi.fn<() => 'cancel' | 'quit'>(() => 'quit').mockReturnValueOnce('cancel'),
+      prepareToQuit: async () => {}, flushWindowState: async () => {},
+      show: vi.fn(), hide: vi.fn(), onError,
+      quit: () => { if (wiring.requested()) app.relaunch() },
+    })
+    const wiring = trialRelaunchFromMain(lifecycle)
+    const { host } = createHostHarness(dir, '1.0', true, { relaunchApp: wiring.relaunchApp })
+    try {
+      await expect(host.switchTrialUi()).resolves.toBe(false)
+      expect(onError).not.toHaveBeenCalled()
+      expect(app.relaunch).not.toHaveBeenCalled()
+      expect(wiring.requested()).toBe(false)
+      expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+
+      await expect(host.switchTrialUi()).rejects.toThrow('未能重新打开')
+      expect(onError).toHaveBeenCalledExactlyOnceWith(new Error('system relaunch failed'))
+      expect(app.relaunch).toHaveBeenCalledOnce()
+      expect(wiring.requested()).toBe(false)
+      expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
+
+      app.relaunch.mockClear()
+      await expect(host.switchTrialUi()).resolves.toBe(true)
+      expect(app.relaunch).toHaveBeenCalledOnce()
+      expect(readUiTrialPreferenceSync(dir)).toBe('classic')
+    } finally {
+      host.dispose()
+      lifecycle.dispose()
+    }
   })
 
   it('joins a second tray click to the switch already waiting for its confirmation (2691-10)', async () => {
@@ -562,6 +626,36 @@ describe('ui-services bootstrap host', () => {
       if (!res.ok) expect(res.error.code).toBe('UNSUPPORTED')
     }
     expect(() => chat.subscribe(() => {})()).not.toThrow()
+  })
+
+  it('switches a signed-out testing build back and forth without replacing user data or settings', async () => {
+    const dir = await makeTempUserDataDir()
+    const settings = path.join(dir, 'settings.json')
+    const draft = path.join(dir, 'draft.txt')
+    await fs.writeFile(settings, '{"theme":"dark"}')
+    await fs.writeFile(draft, '先前保存的内容')
+    const build = {
+      isPackaged: true,
+      metadata: { xingmangUi: '1.0', xingmangTestingBuild: true },
+      userDataDirectory: dir,
+      appRootDirectory: dir,
+      mainDirectory: path.join(dir, 'dist-electron'),
+    }
+    for (const [from, to] of [['1.0', 'classic'], ['classic', '1.0']] as const) {
+      const uiShell = resolveUiShellSelection(build)
+      expect(uiShell.activeUi).toBe(from)
+      expect(uiShell.trayUiSwitch?.targetUi).toBe(to)
+      const harness = createHostHarness(dir, from, true, { uiShell })
+      try {
+        expect(await harness.host.switchTrialUi()).toBe(true)
+        expect(harness.relaunchApp).toHaveBeenCalledOnce()
+        expect(resolveUiShellSelection(build).activeUi).toBe(to)
+        expect(await fs.readFile(settings, 'utf8')).toBe('{"theme":"dark"}')
+        expect(await fs.readFile(draft, 'utf8')).toBe('先前保存的内容')
+      } finally {
+        harness.host.dispose()
+      }
+    }
   })
 
   it('registers nothing in classic mode while still allowing trial UI switch back to 1.0', async () => {

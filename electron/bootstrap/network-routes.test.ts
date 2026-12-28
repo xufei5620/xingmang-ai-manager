@@ -100,6 +100,20 @@ describe('network routes', () => {
     expect(globalFetch).not.toHaveBeenCalled()
   })
 
+  it('sends a chat message on the session only when it cannot connect directly, without the cookies of the session', async () => {
+    const globalFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('direct'))
+    const { routes, sessionFetch } = create({}, async () => new Response('session'))
+    const url = 'https://xm.solov.cc/v1/messages'
+    function chatRequests() {
+      return sessionFetch.mock.calls.filter(([input]) => String(input) === url)
+    }
+    expect(await (await routes.chatFetch(url, { method: 'POST', body: 'hi' })).text()).toBe('direct')
+    expect(chatRequests()).toHaveLength(0)
+    globalFetch.mockRejectedValueOnce(new TypeError('fetch failed', { cause: Object.assign(new Error('no'), { code: 'ENOTFOUND' }) }))
+    expect(await (await routes.chatFetch(url, { method: 'POST', body: 'hi' })).text()).toBe('session')
+    expect(chatRequests()).toEqual([[url, { method: 'POST', body: 'hi', credentials: 'omit' }]])
+  })
+
   it('hands a route change to the main window event handler only', () => {
     const onRelayRouteChanged = vi.fn()
     const onProxyBypassEnded = vi.fn()

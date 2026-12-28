@@ -8,8 +8,13 @@ import { parseDayText } from './mail-dates'
 import type { MailBlockReason, MailSensitivity } from './mail-rules'
 import { isMailProviderId, normalizeMailAddress } from './providers'
 
+/** 只存本机的邮件编号，限制连续手动更新时在设置文件里占用的空间。 */
+export const MAX_RETRY_IDS = 5_000
+
 export interface StoredMailbox {
   readonly mailboxId: string
+  /** 邮箱编号用于认出同一封信。另记这次连接，避免断开前的文件在重连后又显示出来。 */
+  readonly connectionId?: string
   readonly providerId: MailProviderId
   readonly address: string
   /** 只跟着整份加密文件走，不进日志，也没有任何方法把它返回去（I3）。 */
@@ -19,6 +24,8 @@ export interface StoredMailbox {
   readonly receivedUntil: string | null
   /** 上一次没连上，或者没收完：从什么时候起的信还没收到。下次从这里接着看，全收完了才去掉。 */
   readonly missedSince?: string
+  /** 信头或正文没收到的，先试过的排在前面。 */
+  readonly retryMailIds?: readonly string[]
   /** 从什么时候起要客户处理的。同一次连不上只算一次，连上了就去掉。 */
   readonly failingSince?: string
   /** 最近 30 天来信的人，只在本机数，不发给 AI。 */
@@ -45,6 +52,8 @@ export interface StoredProfile {
   /** 定时用的两项，原样存、原样还给 electron/automations/scheduler.ts。 */
   readonly after: LocalSlot | null
   readonly before?: LocalSlot
+  /** 登录过期后即使先退出软件，也只从重新登录以后的时间点开始收。 */
+  readonly skipCatchUp?: boolean
   /** 领了号、信还没收到的那一次。没碰过 AI，重开软件、网络恢复以后可以再收。 */
   readonly owed: string | null
   readonly mailboxes: readonly StoredMailbox[]
@@ -118,8 +127,42 @@ export interface StoredFilteredMail {
   readonly wasSent?: true
 }
 
+/** 规则变化后需要重读，但还没读到。不能再当作已收，也不能忘掉可能已经扣过费。 */
+export interface StoredRecheck {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly wasSent: boolean
+}
+
+/** 只留编号和日期，不随七天的汇报轮换。明确未扣费和客户主动断开都另记，不删交接凭据。 */
+export interface StoredHandover {
+  readonly mailId: string
+  readonly mailboxId: string
+  readonly day: number
+  readonly status: 'sent' | 'not-charged' | 'disconnected'
+}
+
+/** 不复制原信。只有同一份内容才能沿用以前的回信、翻译和未决请求。 */
+export interface StoredMailEdit extends Pick<StoredMail, 'mailId' | 'mailboxId' | 'done' | 'bucketOverride' | 'important' | 'drafts' | 'translation' | 'pendingRequests'> {
+  readonly connectionId?: string
+  readonly day: number
+  readonly fingerprint: string
+}
+
+export interface StoredMailHistory {
+  readonly version: 1
+  /** 独立记录读不懂后开始重建的时刻。当天跳过自动整理，之前的信以后也不能自动重发。 */
+  readonly recoveredAt?: string
+  /** 重建以前最后一次收信。只记一次，不能被重建之后的新汇报推向未来。 */
+  readonly collectedBeforeRecovery?: string
+  readonly handovers: readonly StoredHandover[]
+  readonly edits: readonly StoredMailEdit[]
+}
+
 export interface StoredReport {
   readonly reportId: string
+  /** 开始收信时的连接。旧版邮箱没有连接编号，按原来的邮箱编号核对。 */
+  readonly connectionIds?: readonly string[]
   readonly date: string
   readonly createdAt: string
   /** 客户点「重新分析」的时间，点一次换一次。 */
@@ -127,8 +170,11 @@ export interface StoredReport {
   readonly status: MailReportStatus
   readonly mails: readonly StoredMail[]
   readonly filtered: readonly StoredFilteredMail[]
+  readonly rechecks?: readonly StoredRecheck[]
   /** 每个邮箱还有几封没读，键是邮箱编号。 */
   readonly skipped: Readonly<Record<string, number>>
+  /** 没读的里面，收信日期还不能确定的数量。旧汇报没有这一项。 */
+  readonly undated?: Readonly<Record<string, number>>
   readonly failedMailboxIds: readonly string[]
   readonly lateGeneratedAt: string | null
   readonly aiFamily: MailAiFamily | null
@@ -137,6 +183,7 @@ export interface StoredReport {
 /** 跟汇报分开存：汇报七天就清，提醒要活到期限前一天。 */
 export interface StoredReminder {
   readonly mailId: string
+  readonly connectionId?: string
   readonly mailboxId: string
   readonly dueDate: string
   readonly summary: string
@@ -199,6 +246,10 @@ function identifier(value: unknown): string {
   return isMailRecordId(value) ? value : fail()
 }
 
+function readConnection(value: unknown): { connectionId?: string } {
+  return value === undefined ? {} : { connectionId: identifier(value) }
+}
+
 function moment(value: unknown): string {
   const written = text(value, 40)
   return Number.isNaN(Date.parse(written)) ? fail() : written
@@ -227,15 +278,17 @@ function parse<T>(read: () => T): T | null {
 }
 
 function readMailbox(value: unknown): StoredMailbox {
-  const { mailboxId, providerId, address, credential, health, receivedUntil, missedSince, failingSince, senders } = record(value)
+  const { mailboxId, connectionId, providerId, address, credential, health, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
   return {
     mailboxId: identifier(mailboxId),
+    ...readConnection(connectionId),
     providerId: isMailProviderId(providerId) ? providerId : fail(),
     address: normalizeMailAddress(text(address, 254)) ?? fail(),
     credential: text(credential, 64),
     health: oneOf(health, healths),
     receivedUntil: optional(receivedUntil, moment),
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
+    ...(retryMailIds === undefined ? {} : { retryMailIds: list(retryMailIds, MAX_RETRY_IDS, identifier) }),
     ...(failingSince === undefined ? {} : { failingSince: moment(failingSince) }),
     senders: list(senders, 500, (item) => {
       const sender = record(item)
@@ -268,6 +321,7 @@ export function parseMailProfile(value: unknown): StoredProfile | null {
       enabled: flag(profile.enabled),
       after: optional(profile.after, slot),
       ...(before === undefined ? {} : { before: slot(before) }),
+      ...(profile.skipCatchUp === undefined ? {} : { skipCatchUp: flag(profile.skipCatchUp) }),
       owed: optional(profile.owed, moment),
       mailboxes: list(profile.mailboxes, MAIL_LIMITS.maxMailboxes, readMailbox),
       ...(former === undefined ? {} : { former: list(former, 100, identifier) }),
@@ -322,6 +376,44 @@ function readTranslation(value: unknown): MailTranslation {
   }
 }
 
+function readEdits(mail: Record<string, unknown>) {
+  return {
+    done: flag(mail.done),
+    bucketOverride: optional(mail.bucketOverride, (bucket) => oneOf(bucket, buckets)),
+    important: flag(mail.important),
+    drafts: list(mail.drafts, MAX_DRAFTS, readDraft),
+    translation: optional(mail.translation, readTranslation),
+    pendingRequests: list(mail.pendingRequests, 50, (key) => text(key, 300)),
+  }
+}
+
+export function parseMailHistory(value: unknown): StoredMailHistory | null {
+  return parse(() => {
+    const history = record(value)
+    if (history.version !== 1) fail()
+    const handovers = list(history.handovers, 300_000, (item): StoredHandover => {
+      const entry = record(item)
+      return {
+        mailId: identifier(entry.mailId), mailboxId: identifier(entry.mailboxId), day: count(entry.day),
+        status: oneOf(entry.status, ['sent', 'not-charged', 'disconnected'] as const),
+      }
+    })
+    const edits = list(history.edits, 35_000, (item): StoredMailEdit => {
+      const entry = record(item)
+      return {
+        mailId: identifier(entry.mailId), mailboxId: identifier(entry.mailboxId), day: count(entry.day),
+        fingerprint: identifier(entry.fingerprint), ...readConnection(entry.connectionId), ...readEdits(entry),
+      }
+    })
+    if (new Set(handovers.map(({ mailId }) => mailId)).size !== handovers.length || new Set(edits.map(({ mailId }) => mailId)).size !== edits.length) fail()
+    return {
+      version: 1, handovers, edits,
+      ...(history.recoveredAt === undefined ? {} : { recoveredAt: moment(history.recoveredAt) }),
+      ...(history.collectedBeforeRecovery === undefined ? {} : { collectedBeforeRecovery: moment(history.collectedBeforeRecovery) }),
+    }
+  })
+}
+
 function readMail(value: unknown): StoredMail {
   const mail = record(value)
   return {
@@ -342,36 +434,69 @@ function readMail(value: unknown): StoredMail {
     impersonation: optional(mail.impersonation, (note) => text(note, 200)),
     state: oneOf(mail.state, states),
     conclusion: optional(mail.conclusion, readConclusion),
-    done: flag(mail.done),
-    bucketOverride: optional(mail.bucketOverride, (bucket) => oneOf(bucket, buckets)),
-    important: flag(mail.important),
-    drafts: list(mail.drafts, MAX_DRAFTS, readDraft),
-    translation: optional(mail.translation, readTranslation),
-    pendingRequests: list(mail.pendingRequests, 50, (key) => text(key, 300)),
+    ...readEdits(mail),
   }
 }
 
 export const MAX_DRAFTS = 20
 
+function readMailboxCounts(value: unknown): Record<string, number> {
+  return Object.fromEntries(Object.entries(record(value)).slice(0, 100).map(([mailboxId, amount]) => [identifier(mailboxId), count(amount)]))
+}
+
+// 早于 rechecks 的版本只认识 filtered。真实规则是十六进制摘要，这个保留值永远不会命中，
+// 旧版会重新下载、核对过滤规则，但仍认得 wasSent。新版读回不能把同一封又算成被过滤。
+const pendingRules = 'pending-recheck'
+
+export function reportForStorage(report: StoredReport): StoredReport {
+  const markers = report.rechecks?.filter(({ wasSent }) => wasSent)
+  if (!markers?.length) return report
+  return {
+    ...report,
+    filtered: [...report.filtered, ...markers.map(({ mailId, mailboxId }): StoredFilteredMail => ({
+      mailId, mailboxId, reason: 'custom', customRules: pendingRules, wasSent: true,
+    }))],
+  }
+}
+
 export function parseMailReport(value: unknown): StoredReport | null {
   return parse(() => {
     const report = record(value)
+    const skipped = readMailboxCounts(report.skipped)
+    const undated = report.undated === undefined ? undefined : readMailboxCounts(report.undated)
+    if (undated && Object.entries(undated).some(([id, amount]) => !Object.hasOwn(skipped, id) || amount > skipped[id])) fail()
+    const rechecks = new Map<string, StoredRecheck>()
+    for (const entry of list(report.rechecks === undefined ? [] : report.rechecks, 25_000, record)) {
+      const mailId = identifier(entry.mailId)
+      rechecks.set(mailId, { mailId, mailboxId: identifier(entry.mailboxId), wasSent: flag(entry.wasSent) })
+    }
+    const filtered: StoredFilteredMail[] = []
+    for (const mail of list(report.filtered, 20_000, record)) {
+      const mailId = identifier(mail.mailId)
+      const mailboxId = identifier(mail.mailboxId)
+      if (mail.reason === 'custom' && mail.customRules === pendingRules && mail.wasSent === true) {
+        rechecks.set(mailId, { mailId, mailboxId, wasSent: true })
+      } else {
+        filtered.push({
+          mailId, mailboxId, reason: oneOf(mail.reason, blockReasons),
+          ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
+          ...(mail.wasSent === true ? { wasSent: true as const } : {}),
+        })
+      }
+    }
+    if (rechecks.size > 25_000) fail()
     return {
       reportId: identifier(report.reportId),
+      ...(report.connectionIds === undefined ? {} : { connectionIds: list(report.connectionIds, MAIL_LIMITS.maxMailboxes, identifier) }),
       date: day(report.date),
       createdAt: moment(report.createdAt),
       ...(report.rerunAt === undefined ? {} : { rerunAt: moment(report.rerunAt) }),
       status: oneOf(report.status, statuses),
       mails: list(report.mails, 5_000, readMail),
-      filtered: list(report.filtered, 20_000, (item) => {
-        const mail = record(item)
-        return {
-          mailId: identifier(mail.mailId), mailboxId: identifier(mail.mailboxId), reason: oneOf(mail.reason, blockReasons),
-          ...(mail.customRules === undefined ? {} : { customRules: identifier(mail.customRules) }),
-          ...(mail.wasSent === true ? { wasSent: true as const } : {}),
-        }
-      }),
-      skipped: Object.fromEntries(Object.entries(record(report.skipped)).slice(0, 100).map(([mailboxId, skipped]) => [identifier(mailboxId), count(skipped)])),
+      filtered,
+      ...(report.rechecks !== undefined || rechecks.size ? { rechecks: [...rechecks.values()] } : {}),
+      skipped,
+      ...(undated && { undated }),
       failedMailboxIds: list(report.failedMailboxIds, 100, identifier),
       lateGeneratedAt: optional(report.lateGeneratedAt, moment),
       aiFamily: optional(report.aiFamily, (family) => oneOf(family, mailAiFamilies)),
@@ -382,6 +507,6 @@ export function parseMailReport(value: unknown): StoredReport | null {
 export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
   return parse(() => list(record(value).reminders, 1_000, (item) => {
     const reminder = record(item)
-    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
+    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
   }))
 }

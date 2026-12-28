@@ -116,6 +116,19 @@ describe('window chrome per renderer', () => {
 })
 
 describe('macOS application menu', () => {
+  it.each(['切回经典界面', '切回 1.0 新界面'])('offers %s directly without a tray icon or an account', (label) => {
+    const onSwitch = vi.fn()
+    const navigate = vi.fn()
+    const menu = buildMacApplicationMenuTemplate('星芒AI管理工具', navigate, vi.fn(), { label, onSwitch })[0].submenu
+    const items = Array.isArray(menu) ? menu : []
+    const switches = items.filter((item) => item.label === label)
+    expect(switches).toHaveLength(1)
+    expect(switches[0].enabled).not.toBe(false)
+    ;(switches[0].click as () => void)()
+    expect(onSwitch).toHaveBeenCalledOnce()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
   it('contains standard App, Edit, View and Window role groups', () => {
     const template = buildMacApplicationMenuTemplate('星芒AI管理工具', vi.fn(), vi.fn())
 

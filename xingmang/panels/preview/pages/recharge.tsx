@@ -6,11 +6,13 @@ import { PaymentDialog } from '../../pages/settings/purchase/PaymentDialog'
 import { describeKeptOrder, type PaymentRecord, type PaymentStage } from '../../pages/settings/purchase/payment-view'
 import { RechargeCodeDialog } from '../../pages/settings/recharge/RechargeCodeDialog'
 import { RechargePage, type RechargeData } from '../../pages/settings/recharge/RechargePage'
-import { resolveTopupAmount, type AmountChoice, type TopupMethod } from '../../pages/settings/recharge/recharge-view'
+import { resolveTopupAmount, type AmountChoice, type TopupMethod, type TopupQuote } from '../../pages/settings/recharge/recharge-view'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
 
 interface RechargeLook {
+  /** 应付金额读到哪一步。缺省是读到了。 */
+  price?: TopupQuote['status']
   choice?: AmountChoice
   customAmount?: string
   stage?: PaymentStage
@@ -22,9 +24,27 @@ const methods: ReadonlyArray<TopupMethod> = [
   { id: 'wxpay', label: '微信支付', mark: 'wechat', minimum: 1 },
 ]
 
+/** 到账多少、付多少，成套给。数是编的，跟任何站点的活动无关。 */
+const offers: ReadonlyArray<readonly [credited: number, payable: number]> = [[30, 30], [63, 60], [100, 90], [315, 270], [540, 450]]
+
+function payableOf(credited: number): number {
+  return offers.find(([amount]) => amount === credited)?.[1] ?? credited
+}
+
+function quoteOf(credited: number, status: TopupQuote['status'] = 'ready'): TopupQuote {
+  const payable = payableOf(credited)
+  const known = { credited, bonus: credited > payable ? credited - payable : null }
+  return status === 'ready' ? { status, payable, ...known } : { status, ...known }
+}
+
+function tiersOf(status?: TopupQuote['status']): ReadonlyMap<number, TopupQuote> {
+  return new Map(offers.map(([credited]) => [credited, quoteOf(credited, status)]))
+}
+
 const data: Extract<RechargeData, { status: 'ready' }> = {
   status: 'ready',
-  amounts: [20, 50, 100, 200, 500],
+  amounts: offers.map(([credited]) => credited),
+  tiers: tiersOf(),
   minimum: 1,
   methods,
   supportsCodes: true,
@@ -98,15 +118,15 @@ function RechargePreview({ look, context }: { look: RechargeLook; context: Previ
     stage,
     method: method?.mark ?? 'other',
     methodLabel: method?.label ?? '',
-    payable: amount ?? 0,
+    payable: payableOf(amount ?? 0),
     payableCurrency: 'CNY',
     tradeNo: sampleTradeNo,
-    purpose: { kind: 'topup', credited: amount ?? 0, currency: 'USD', newBalance: balance },
+    purpose: { kind: 'topup', credited: amount ?? 0, bonus: (amount ?? 0) - payableOf(amount ?? 0), currency: 'USD', newBalance: balance },
   }
   return (
     <>
       <RechargePage
-        data={newOrder ? { ...data, recentOrders: [newOrder, ...data.recentOrders] } : data}
+        data={{ ...data, tiers: tiersOf(look.price), recentOrders: newOrder ? [newOrder, ...data.recentOrders] : data.recentOrders }}
         today={billingToday}
         amountCurrency="USD"
         balance={balance}
@@ -114,7 +134,7 @@ function RechargePreview({ look, context }: { look: RechargeLook; context: Previ
         choice={choice}
         customAmount={customAmount}
         methodId={methodId}
-        quote={{ status: 'ready', payable: amount ?? 0, credited: amount ?? 0 }}
+        quote={quoteOf(amount ?? 0, look.price)}
         paying={false}
         onChoose={setChoice}
         onCustomAmountChange={setCustomAmount}
@@ -169,6 +189,8 @@ export default definePreviewPage<RechargeLook>({
   scenarios: {
     设置_余额充值: { scene: monday },
     设置_余额充值_自定义金额: { scene: monday, data: { choice: 'custom', customAmount: '80' } },
+    设置_余额充值_正在获取金额: { scene: monday, data: { price: 'loading' } },
+    设置_余额充值_获取失败: { scene: monday, data: { price: 'failed' } },
     付款1_等待支付: { scene: monday, data: { stage: 'waiting' } },
     付款2_支付成功: { scene: monday, account: rechargedAccount, data: { stage: 'success' } },
     付款3_未到账: { scene: monday, data: { stage: 'unconfirmed' } },

@@ -104,6 +104,14 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
   events: 'account',
   methods: {
     getOverview: { log: 'quiet-success', input: 'none' },
+    getRequestDraft: { log: 'secret', input: 'none' },
+    saveRequestDraft: {
+      log: 'secret',
+      input(value): Input<'saveRequestDraft'> {
+        const { text } = requirePlainObject(value, ['text'])
+        return { text: readText(text, '任务描述', COMPANION_LIMITS.maxRequestLength) }
+      },
+    },
     getCompanion: { log: 'quiet-success', input: readBot },
     addPreset: {
       log: 'normal',

@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
-import { openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { MailConnectionError, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
 import { toFilteredMail } from './mail-run'
 import { cleanHtmlText, cleanPlainText, detectForeignLanguage, maskLinks, MAX_MAIL_TEXT } from './mail-text'
-import { decodeMailPart, parseMailHeader, trimToLength, type MailSender } from './mime-decode'
+import { parseMailHeader, trimToLength, tryDecodeMailPart, type MailSender } from './mime-decode'
 import { mailLoginNames, mailProviders, resolveMailHost } from './providers'
 
 /** 每个邮箱一次最多读这么多封新信，再多的记个数。 */
@@ -19,7 +19,7 @@ const MAX_MISSED_DAYS = 6
 const HOUR_MS = 3_600_000
 const MAX_SUBJECT = 300
 
-export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential'>
+export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential' | 'missedSince'>
 
 export interface MailConnection {
   readonly signal: AbortSignal
@@ -82,14 +82,26 @@ export interface ReceivedMail {
 export interface MailboxCollection {
   /** 时间范围内、以前已经整理过的，没有重新下载。 */
   readonly knownIds: readonly string[]
-  /** 时间范围内还没收的。 */
+  /** 本次还没收到的总数，含待核对收信日期的。 */
   readonly skipped: number
+  readonly undated?: number
+}
+
+/** 连接断了仍要报错，但已经逐封核对完的信和还欠的数量不能一起丢掉。 */
+export class InterruptedCollection extends MailConnectionError {
+  constructor(readonly partial: MailboxCollection) {
+    super('unreachable')
+  }
 }
 
 export interface CollectMailboxOptions extends MailConnection {
   readonly mailbox: MailboxAccess
   readonly since: Date
+  /** 电脑刚开机、日期还没校准时，不能把此后几年的信都算作刚收到的。 */
+  readonly until?: Date
   readonly isKnown: (mailId: string) => boolean
+  /** 本轮独立的副本。即使取信超时，也要知道下次该让哪封先试。 */
+  readonly retryQueue?: Set<string>
   /** 前几天的汇报里已经有了：往回翻时又看到，不下载，也不再列一遍。 */
   readonly isPast?: (mailId: string, receivedAt: Date) => boolean
   readonly onMail: (mail: ReceivedMail) => void
@@ -97,15 +109,37 @@ export interface CollectMailboxOptions extends MailConnection {
   readonly timeUp?: AbortSignal
 }
 
-async function readText(session: ReadOnlyMailSession, { uid, parts }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean }> {
-  for (const part of parts) {
-    const { bytes, truncated } = await session.fetchText(uid, part)
-    const decoded = decodeMailPart(bytes, part)
-    const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
-    // 有的信纯文字那份是空的，字都在网页那份里。
-    if (cleaned.text) return { ...cleaned, truncated }
+/** 初次取最新的。补收时先让最早会过期的信轮到，另一半按上次尝试的先后重试，空位互补。 */
+function chooseMail(fresh: ReadonlyMap<string, number>, retryQueue: Set<string>, catchingUp: boolean): number[] {
+  const retries: number[] = []
+  for (const id of retryQueue) {
+    const uid = fresh.get(id)
+    if (uid === undefined) retryQueue.delete(id)
+    else retries.push(uid)
   }
-  return { text: '', linkCount: 0, truncated: false }
+  const untried: number[] = []
+  for (const [id, uid] of fresh) if (!retryQueue.has(id)) untried.push(uid)
+  if (catchingUp) untried.reverse()
+  const first = untried.slice(0, Math.max(MAX_NEW_MAILS / 2, MAX_NEW_MAILS - retries.length))
+  return [...first, ...retries.slice(0, MAX_NEW_MAILS - first.length)]
+}
+
+async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteStructure }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean } | null> {
+  let missing = incompleteStructure === true
+  for (const part of parts) {
+    const body = await session.fetchText(uid, part)
+    const decoded = body && tryDecodeMailPart(body.bytes, part, body.truncated)
+    if (!body || decoded === null) {
+      missing = true
+      continue
+    }
+    const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
+    // 同一种格式也可能有多份。只取到开头的空白时，后面仍可能有字。
+    if (cleaned.text) return { ...cleaned, truncated: body.truncated }
+    if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded)) missing = true
+  }
+  // 备用那份也空时，不能用它证明没拿到的正文是空的。只有附件的信照旧收下。
+  return missing ? null : { text: '', linkCount: 0, truncated: false }
 }
 
 export async function collectMailbox(options: CollectMailboxOptions): Promise<MailboxCollection> {
@@ -115,34 +149,62 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
     // SINCE 只看日期，还是服务器那边的日期，先多要一天，再按收到的时间细分。
     const uids = await session.searchSince(new Date(since.getTime() - DAY_MS))
     const dates = uids.length > 0 ? await session.fetchDates(uids) : new Map<number, Date>()
-    const recent = [...dates].filter(([, date]) => date.getTime() > since.getTime()).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
+    // 搜索多要了一天，缺日期的可能在范围外。只记数量，下次拿到日期再决定要不要收。
+    let undated = 0
+    for (const uid of uids) {
+      if (!dates.has(uid) && !isKnown(createMailId(mailbox.mailboxId, session.uidValidity, uid))) undated += 1
+    }
+    const until = options.until?.getTime() ?? Number.POSITIVE_INFINITY
+    const recent = [...dates].filter(([, date]) => date > since && date.getTime() <= until).sort((left, right) => right[1].getTime() - left[1].getTime() || right[0] - left[0])
     const knownIds: string[] = []
-    const fresh: number[] = []
+    const fresh = new Map<string, number>()
     for (const [uid, receivedAt] of recent) {
       const mailId = createMailId(mailbox.mailboxId, session.uidValidity, uid)
       if (isPast?.(mailId, receivedAt)) continue
       if (isKnown(mailId)) knownIds.push(mailId)
-      else fresh.push(uid)
+      else fresh.set(mailId, uid)
     }
-    const wanted = fresh.slice(0, MAX_NEW_MAILS)
+    const retryQueue = options.retryQueue ?? new Set<string>()
+    const wanted = chooseMail(fresh, retryQueue, mailbox.missedSince !== undefined)
+    function markAttempt(uid: number): string {
+      const mailId = createMailId(mailbox.mailboxId, session.uidValidity, uid)
+      retryQueue.delete(mailId)
+      retryQueue.add(mailId)
+      return mailId
+    }
     let downloaded = 0
+    function counts(): MailboxCollection {
+      return { knownIds, skipped: fresh.size - downloaded + undated, ...(undated ? { undated } : {}) }
+    }
     try {
       for (let start = 0; start < wanted.length; start += HEADER_BATCH) {
-        for (const header of await session.fetchHeaders(wanted.slice(start, start + HEADER_BATCH))) {
-          const receivedAt = dates.get(header.uid)
-          if (!receivedAt) continue
+        const batch = wanted.slice(start, start + HEADER_BATCH)
+        const headers = await session.fetchHeaders(batch).catch((error: unknown) => {
+          for (const uid of batch) markAttempt(uid)
+          throw error
+        })
+        // 信头是整批拿的，正文却要逐封取。前一封超时时，后面还没试的不能跟着排到队尾。
+        const byUid = new Map(headers.map((header) => [header.uid, header]))
+        for (const uid of batch) {
+          const mailId = markAttempt(uid)
+          const header = byUid.get(uid)
+          const receivedAt = dates.get(uid)
+          if (!header || !receivedAt) continue
           const { sender, subject } = parseMailHeader(header.header)
           const title = maskLinks(subject)
-          const { text, linkCount, truncated } = await readText(session, header)
-          onMail({ mailId: createMailId(mailbox.mailboxId, session.uidValidity, header.uid), sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
+          const body = await readText(session, header)
+          if (!body) continue
+          const { text, linkCount, truncated } = body
+          onMail({ mailId, sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
+          retryQueue.delete(mailId)
           downloaded += 1
         }
       }
     } catch (error) {
-      if (downloaded === 0 || !timeUp?.aborted || signal.aborted) throw error
-      return { knownIds, skipped: fresh.length - downloaded }
+      if (signal.aborted || !(error instanceof MailConnectionError) || error.failure !== 'unreachable') throw error
+      if (downloaded === 0 || !timeUp?.aborted) throw new InterruptedCollection(counts())
     }
-    return { knownIds, skipped: fresh.length - wanted.length }
+    return counts()
   } finally {
     session.close()
   }

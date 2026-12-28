@@ -9,6 +9,7 @@ import { resolveTopupAmount, type AmountChoice, type TopupQuote } from '../../..
 import { formatMoney } from '../../../pages/settings/records/money'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
+import { useKnownPrices } from './known-prices'
 import { accountCurrency, resolveTopupCurrency, toTopupMethods, toTopupQuote } from './mapping'
 import { readRecentOrders, toOrderRecords } from './orders-source'
 import { useToday } from './today'
@@ -46,9 +47,13 @@ interface CodeState {
 
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
-/** 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。 */
-function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupInfo | null) {
-  const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, number | 'failed'> }>({ info: initial, prices: new Map() })
+/**
+ * 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。
+ * `known` 是上次来这一页读到的，先照着显示，再逐个核对；付款前本来就会再核一次，不会照旧数下单。
+ */
+function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupInfo | null, known: ReadonlyMap<number, number>) {
+  const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, number | 'failed'> }>({ info: initial, prices: known })
+  const unchecked = new Set(known.keys())
   let tail = Promise.resolve()
 
   function setPrice(amount: number, price: number | 'failed' | undefined) {
@@ -60,6 +65,9 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
     })
   }
 
+  function isChecked(amount: number) {
+    return store.getState().prices.has(amount) && !unchecked.has(amount)
+  }
   function enqueue<T>(request: () => Promise<T>) {
     const result = tail.then(request)
     tail = result.then(() => undefined, () => undefined)
@@ -69,24 +77,35 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
     const answer = await settle(() => billing.topup.quoteTopupAmount({ amount }))
     if (!current()) return null
     const value = answer.ok && answer.data.amount === amount ? answer.data.payableAmount : null
-    if (value !== null && Number.isFinite(value) && value >= 0.01) return value
-    setPrice(amount, 'failed')
+    if (value !== null && Number.isFinite(value) && value >= 0.01) {
+      unchecked.delete(amount)
+      return value
+    }
+    // 没核对成就接着显示上次的，跟第一次就没读到不一样。
+    if (!unchecked.has(amount) || !store.getState().prices.has(amount)) setPrice(amount, 'failed')
     return null
   }
   function read(amount: number, current: () => boolean) {
     return enqueue(async () => {
-      if (!current() || store.getState().prices.has(amount)) return
+      if (!current() || isChecked(amount)) return
       const price = await fetchPrice(amount, current)
       if (current() && price !== null) setPrice(amount, price)
     })
   }
-  return { store, read, setPrice, enqueue, fetchPrice }
+  return { store, read, setPrice, isChecked, enqueue, fetchPrice }
 }
 
 function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | null, siteId: BillingCapabilities['siteId'] | null, amount: number | null, custom: boolean) {
   const latest = useLatestRequest()
-  const queue = useMemo(() => createQuoteQueue(billing, initial), [billing, initial])
+  const knownPrices = useKnownPrices()
+  const queue = useMemo(() => {
+    const known = knownPrices.current
+    return createQuoteQueue(billing, initial, initial && known?.offer === JSON.stringify(initial) ? known.prices : new Map())
+  }, [billing, initial, knownPrices])
   const { info, prices } = useSyncExternalStore(queue.store.subscribe, queue.store.getState, queue.store.getState)
+  useEffect(() => {
+    if (info) knownPrices.current = { offer: JSON.stringify(info), prices: new Map([...prices].flatMap(([value, price]) => price === 'failed' ? [] : [[value, price]])) }
+  }, [info, prices, knownPrices])
   const methods = useMemo(() => info ? toTopupMethods(info) : [], [info])
   // 报价不分渠道，但所有渠道都不收的金额（包括没有渠道时）不用问。
   const minimum = Math.max(info?.minTopup ?? 0, Math.min(...methods.map((method) => method.minimum)))
@@ -104,7 +123,7 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
     return latest.invalidate
   }, [amounts, minimum, queue, latest])
   useEffect(() => {
-    if (amount === null || amount < minimum || queue.store.getState().prices.has(amount)) return
+    if (amount === null || amount < minimum || queue.isChecked(amount)) return
     const current = latest.capture()
     if (!custom) {
       void queue.read(amount, current)

@@ -39,12 +39,12 @@ import { createChatHistoryFlush } from './chat-history-flush'
 import { createManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
-import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
+import { calculateUiZoom, mainWindowMinimumSize, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
-import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
+import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
@@ -243,6 +243,7 @@ import {
   titleBarOverlayHeight,
   v1WindowChrome,
   windowIconFileName,
+  type MacMenuUiSwitch,
 } from './window-presentation'
 import { uiPageNames } from './ui-page-names'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
@@ -430,8 +431,8 @@ function windowForContents(contents: WebContents): BrowserWindow {
 
 function setWindowMode(contents: WebContents, _mode: AppWindowMode): void {
   const target = windowForContents(contents)
-  const workArea = screen.getDisplayMatching(target.getBounds()).workAreaSize
-  target.setMinimumSize(Math.min(960, workArea.width), Math.min(560, workArea.height))
+  const minimum = mainWindowMinimumSize(screen.getDisplayMatching(target.getBounds()).workAreaSize)
+  target.setMinimumSize(minimum.width, minimum.height)
   windowPreferenceAppliers.get(contents)?.()
 }
 
@@ -451,13 +452,26 @@ function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButt
   windowPreferenceAppliers.get(contents)?.()
 }
 
-function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogStore): void {
+function recoverWindowPlacement(
+  window: BrowserWindow,
+  runtimeLog: RuntimeLogStore,
+  systemService: Pick<SystemService, 'readStoredConfig'>,
+  mainUi?: UiShellSelection,
+): void {
   try {
-    const moved = recoverOffscreenWindow(window, screen)
+    const controls = mainUi && {
+      platform: process.platform,
+      customWindowButtons: mainUi.customWindowButtons,
+      zoom: window.webContents.getZoomFactor(),
+      readUiScale: () => systemService.readStoredConfig().uiScale,
+    }
+    const moved = recoverOffscreenWindow(window, screen, controls)
     if (moved) {
-      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '窗口不在任何一块屏幕上，已挪回主屏', { bounds: moved })
+      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '已按屏幕可用区域调整窗口位置或大小', { bounds: moved })
       return
     }
+    // 主窗口已按按钮位置和工作区高度处理；其他窗口照旧按整窗大小收回。
+    if (controls) return
     const fitted = fitOversizedWindow(window, screen)
     if (fitted) runtimeLog.log('info', 'window', 'window.fitted-to-display', '窗口比所在屏幕的可用区域大，已收进这块屏', { bounds: fitted })
   } catch (error) {
@@ -475,7 +489,11 @@ function createWindow(
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
   const initialAppearance = resolveInitialWindowAppearance(stored.theme)
-  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id)
+  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id, {
+    platform: process.platform,
+    customWindowButtons: uiShell.customWindowButtons,
+    zoom: calculateUiZoom(stored.windowState?.bounds?.width ?? 0, stored.uiScale),
+  })
   const palette = resolveWindowPalette(initialAppearance.theme, initialAppearance.highContrast)
   const windowIcon = path.join(app.getAppPath(), 'assets', 'brand', 'v3', windowIconFileName(process.platform))
   const window = new BrowserWindow({
@@ -499,6 +517,8 @@ function createWindow(
     },
   })
 
+  rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)
+
   // Electron 默认没有右键菜单，客户手动复制、粘贴只能靠这个。
   attachEditContextMenu(window.webContents, {
     popup: (template) => { Menu.buildFromTemplate(template).popup({ window }) },
@@ -518,12 +538,7 @@ function createWindow(
     if (placement.maximized) window.maximize()
     window.show()
   })
-  // 上面的 placement 只在创建时算一次，之后显示器还会变。托盘、第二个实例、
-  // 通知、任务栏还原，所有把窗口带出来的入口最后都走到 show 或 restore，挂在这里
-  // 一条都漏不掉。等这一轮事件走完再看，那时窗口的状态和位置才是最终的。
-  const recoverOnReveal = () => { setImmediate(() => recoverWindowPlacement(window, runtimeLog)) }
-  window.on('show', recoverOnReveal)
-  window.on('restore', recoverOnReveal)
+  watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))
   const applyPreferences = () => {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return
     const current = systemService.readStoredConfig()
@@ -535,7 +550,7 @@ function createWindow(
   let boundsTimer: ReturnType<typeof setTimeout> | undefined
   const saveWindowState = async () => {
     if (window.isDestroyed() || window.isMinimized() || window.isFullScreen()) return
-    const windowState = { bounds: window.getNormalBounds(), maximized: window.isMaximized() }
+    const windowState = { bounds: preferredWindowBounds(window, window.getNormalBounds()), maximized: window.isMaximized() }
     await systemService.updateStoredConfig({ version: 2, windowState })
   }
   windowPreferenceFlushers.set(window.webContents, async () => {
@@ -723,6 +738,7 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
     const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
     const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
     url.searchParams.set('theme', initial.theme)
+    if (uiShell.trayUiSwitch?.targetUi === 'classic') url.searchParams.set('classic', '1')
     return url.toString()
   }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
@@ -743,9 +759,7 @@ function focusExistingWindow(): boolean {
   // 群聊画预览图、画布、付款都有自己的窗口，画图的那扇还是藏着的。只有主窗口登记过界面释放。
   const window = BrowserWindow.getAllWindows().find((candidate) => rendererReleases.has(candidate.webContents))
   if (!window || window.isDestroyed()) return false
-  if (window.isMinimized()) window.restore()
-  if (!window.isVisible()) window.show()
-  window.focus()
+  revealMainWindow(window)
   reloadIfRendererGone(window)
   return true
 }
@@ -1082,6 +1096,15 @@ if (!hasSingleInstanceLock) {
     // Mac 菜单要在建主窗口之前设上，「设置…」（⌘,）点下去时才去找主窗口；主窗口建好之前点了不做事。
     let navigateFromAppMenu: ((target: RendererNavigationTarget) => void) | null = null
     let uiScaleFromAppMenu: ((shortcut: UiScaleShortcut, focusedWindow: BaseWindow | undefined) => void) | null = null
+    function installMacMenu(uiSwitch?: MacMenuUiSwitch): void {
+      const template = buildMacApplicationMenuTemplate(
+        '星芒AI管理工具',
+        (target) => navigateFromAppMenu?.(target),
+        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
+        uiSwitch,
+      )
+      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+    }
     if (process.platform === 'win32') {
       app.setAppUserModelId(windowsAppUserModelId)
       Menu.setApplicationMenu(null)
@@ -1096,12 +1119,7 @@ if (!hasSingleInstanceLock) {
     } else if (process.platform === 'darwin') {
       // BrowserWindow.icon does not control the Dock, especially under electron . in development.
       app.dock?.setIcon(path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'))
-      const template = buildMacApplicationMenuTemplate(
-        '星芒AI管理工具',
-        (target) => navigateFromAppMenu?.(target),
-        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
-      )
-      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+      installMacMenu()
     } else {
       // Linux 窗口和 Windows 一样自己画标题栏；Electron 默认那套英文 File / Edit / View
       // 菜单会在按 Alt 时从窗口顶上冒出来，里面还有「强制重新加载」「开发者工具」。
@@ -1790,7 +1808,7 @@ if (!hasSingleInstanceLock) {
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
-    let requestRelaunch: (() => Promise<boolean>) | null = null
+    let requestRelaunch: ((options?: { throwOnFailure: boolean }) => Promise<boolean>) | null = null
     // 更新页「确认重启安装」、托盘「重启并安装」前问那一句（主窗口建好后接上）；true = 照常装。
     let confirmUpdateInstall: (() => Promise<boolean>) | null = null
     // 「立即重启」电脑前问「创作」里还有没有在做的事（D10 那一问，主窗口建好后接上）；true = 照常重启。
@@ -1986,10 +2004,7 @@ if (!hasSingleInstanceLock) {
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
       focusMainWindow: () => {
-        if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-        if (managedMainWindow.isMinimized()) managedMainWindow.restore()
-        managedMainWindow.show()
-        managedMainWindow.focus()
+        if (managedMainWindow) revealMainWindow(managedMainWindow)
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
@@ -3445,7 +3460,10 @@ if (!hasSingleInstanceLock) {
         return await managedMainWindow.webContents.executeJavaScript(`!document.getElementById('xm-root')?.childElementCount`) === true
       },
       canReturnToClassic: uiShell.trayUiSwitch?.targetUi === 'classic',
-      returnToClassic: async () => {
+      isSignedOut: () => !accountStartupGate.pending() && !accounts.restoringAccount() && !accounts.stalledAccount()
+        && !accountService.getSessionState().authenticated,
+      returnToClassic: async (from) => {
+        if (from === 'interface') return await uiServices?.switchTrialUi() ?? false
         // 兜底页上已经问过要停掉几个任务，退出时不再问第二遍。
         runningWorkConfirmed = true
         try { return await uiServices?.switchTrialUi() ?? false } finally { runningWorkConfirmed = false }
@@ -3503,7 +3521,8 @@ if (!hasSingleInstanceLock) {
       onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
-      // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
+      // 会扣费：直接连不出去才跟随系统代理，一句话只送到一次（direct-first-fetch.ts）。
+      fetchImpl: networkRoutes.chatFetch,
       routes: networkRoutes.relayRouting,
       coordinator: chatCredentials,
       codexhostHost,
@@ -3549,7 +3568,7 @@ if (!hasSingleInstanceLock) {
         ))
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
-      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      relaunchApp: async () => await requestRelaunch?.({ throwOnFailure: true }) ?? false,
       retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
@@ -3771,8 +3790,7 @@ if (!hasSingleInstanceLock) {
         if (!mainWindowShown && !mainWindow.isVisible()) app.hide()
       })
     }
-    // 拔掉外接显示器、改了系统缩放时正开着的窗口（主窗口、画布、付款窗口）也挪回来、
-    // 比屏幕大的收进屏幕；缩在托盘里的等下次显示时再看。
+    // 拔屏、改分辨率或缩放后，主窗口看按钮，其他窗口看标题栏和大小。藏在托盘里的等下次显示。
     // 稍等一下再看：Windows 自己也会挪一部分窗口，别跟系统抢。
     let displayChangeTimer: ReturnType<typeof setTimeout> | undefined
     const onDisplaysChanged = () => {
@@ -3780,7 +3798,7 @@ if (!hasSingleInstanceLock) {
       displayChangeTimer = setTimeout(() => {
         displayChangeTimer = undefined
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog)
+          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)
         }
       }, 500)
     }
@@ -3793,9 +3811,7 @@ if (!hasSingleInstanceLock) {
     })
     const showMainWindow = () => {
       if (mainWindow.isDestroyed()) return
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
+      revealMainWindow(mainWindow)
       reloadIfRendererGone(mainWindow)
     }
     // 以前发给在前面的那个窗口：画布、付款窗口在前时发进了它们，没人接；主窗口缩在托盘里时发到了却不出来（#1210）。
@@ -4271,12 +4287,23 @@ if (!hasSingleInstanceLock) {
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
     }
-    requestRelaunch = async () => {
+    requestRelaunch = async (options) => {
       relaunchRequested = true
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
+      // 试用界面用 false 表示客户取消。系统重开失败时要还原偏好并让登录页提示重试。
+      if (result === 'failed' && options?.throwOnFailure) throw new Error('星芒未能重新打开，请重试')
       return result === 'quit-requested' && relaunchRequested
+    }
+    // 菜单栏右侧的图标可能看不到。等重开流程接好，应用名菜单里也给同一个切换入口。
+    if (process.platform === 'darwin' && uiShell.trayUiSwitch) {
+      installMacMenu({
+        label: uiShell.trayUiSwitch.label,
+        onSwitch: () => {
+          void uiServices?.switchTrialUi().catch((error) => runtimeLog.exception('window', 'ui.menu-switch.failed', error))
+        },
+      })
     }
     // 运行中没人接住的异常：不让 Electron 弹那个英文框、带着坏状态接着跑，而是记一笔、
     // 收拾好加速和聊天记录后退出，10 分钟内头一次就自动重开（见 unexpected-exit.ts）。

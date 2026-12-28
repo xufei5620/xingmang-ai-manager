@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest'
 import { cleanHtmlText, cleanPlainText, containsLink, detectForeignLanguage, locateQuote, normalizeSpace, splitMailParagraphs } from './mail-text'
 
 describe('cleanHtmlText', () => {
+  it('keeps tag offsets aligned after international text', () => {
+    const cities = 'İstanbul İzmir '.repeat(5)
+    expect(cleanHtmlText(`${cities}<STYLE>p{}</STYLE>Merhaba`).text).toBe(`${cities}Merhaba`)
+  })
+
   it('keeps the words and drops scripts, styles and tracking pictures', () => {
     const html = '<html><head><title>T</title><style>p{color:red}</style></head><body><script>alert("x")</script><p>您好，</p><p>第二段&nbsp;&lt;b&gt;&#20320;&#x597d;</p><img src="https://track.bad/x.gif"><ul><li>一</li><li>二</li></ul></body></html>'
     expect(cleanHtmlText(html)).toEqual({ text: '您好，\n\n第二段 <b>你好\n\n一\n\n二', linkCount: 0 })
@@ -30,6 +35,12 @@ describe('cleanHtmlText', () => {
 })
 
 describe('cleanPlainText', () => {
+  it('leaves an unreadable part empty so the reader can try the other version', () => {
+    expect(cleanPlainText('\ufffd \t\ufffd\n\ufffd').text).toBe('')
+    expect(cleanHtmlText('<p>&#xfffd; &nbsp; &#65533;</p>').text).toBe('')
+    expect(cleanPlainText('报价\ufffd需复核').text).toBe('报价\ufffd需复核')
+  })
+
   it('tidies spaces, blank lines and invisible characters', () => {
     expect(cleanPlainText('  a\t b \r\n\r\n\r\n\r\nc\u200bd\u202e ').text).toBe('a b\n\ncd')
   })

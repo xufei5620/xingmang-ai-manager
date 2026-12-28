@@ -1,27 +1,51 @@
-.recharge-amounts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 11px 0 20px; }
-.recharge-amounts > button { display: grid; place-items: center; min-height: 80px; border-radius: 13px; font-size: 18px; font-weight: 600; box-shadow: inset 0 0 0 1px var(--line-2); }
-.recharge-tier { display: grid; align-content: center; text-align: center; gap: 1px; padding: 6px 2px; font-size: 13px; font-weight: 400; color: var(--ink-2); line-height: 19px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.recharge-tier > b { color: var(--ink); font-size: clamp(13px, 4.2cqi, 15px); line-height: 22px; }
-.recharge-tier > small { color: var(--blue); font-size: 13px; font-weight: 500; }
-/* 档位很多时，明细留在设置页标题下面，选第一档也能看见付款按钮。 */
-.purchase-pay:has(> .recharge-summary) { position: sticky; top: 84px; max-height: calc(100vh - 144px); min-width: 0; }
-.purchase-pay:has(> .recharge-summary) > strong { overflow-wrap: anywhere; }
-.recharge-summary { margin: auto -8px 0; padding: 10px 12px; border-radius: 10px; background: #0f1f3bd9; color: #d5e0f0; font-size: 14px; font-variant-numeric: tabular-nums; }
-.recharge-summary > div { display: flex; align-items: center; justify-content: space-between; min-height: 24px; gap: 6px; }
-.recharge-summary > div:last-child { margin-top: 6px; padding-top: 6px; border-top: 1px solid #ffffff33; }
-.recharge-summary > div > span { flex: none; }
-.recharge-summary b { color: #fff; text-align: right; overflow-wrap: anywhere; }
-.recharge-summary > small { display: block; min-height: 18px; font-size: 12px; text-align: right; line-height: 18px; }
-@container (max-width: 320px) {
-  .recharge-amounts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.recharge-amounts {
+  /* 最多三列。除了左右留白，至少要能用 14px 排下最长一档。 */
+  --tier-min: max(100px, 24px + 14px * var(--tier-width));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(clamp((100% - 20px) / 3, var(--tier-min), 100%), 1fr));
+  gap: 10px; margin: 11px 0 20px;
 }
-.recharge-amounts > button.other { font-size: 15px; }
+/* 大字写要付多少，右上角写送多少，下面写到账多少：三个数各在各的位置，一排扫过去就能比 */
+.recharge-amounts > button { min-height: 84px; border-radius: 13px; text-align: left; font-variant-numeric: tabular-nums; box-shadow: inset 0 0 0 1px var(--line-2); transition: background .14s, box-shadow .14s; }
+.recharge-amounts > button:not(:disabled, [aria-pressed='true']):hover { background: var(--hover-soft); }
+/* 报价里可能有千分位和小数。按本档的宽度收小，仍放不下就换行，不能让末位落在隔壁档上。 */
+.recharge-amounts > button:not(.other) { container-type: inline-size; display: grid; grid-template: minmax(26px, auto) auto auto / minmax(0, 1fr); align-content: start; padding-bottom: 6px; overflow-wrap: anywhere; }
+.recharge-amounts > button > :is(b, .recharge-price-loading) { grid-row: 2; margin-inline: 16px 8px; }
+.recharge-amounts > button > b { font-size: clamp(14px, calc((100cqi - 24px) / var(--price-width)), 22px); font-weight: 600; line-height: 30px; }
+.recharge-amounts > button > span:not(.recharge-gift) { grid-row: 3; margin-inline: 16px 8px; font-size: 13px; line-height: 19px; color: var(--ink-2); }
+.recharge-amounts .recharge-gift { grid-row: 1; place-self: start end; max-width: 100%; padding: 0 10px; border-radius: 0 13px 0 11px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); font-size: 12px; font-weight: 600; line-height: 23px; }
+/* 应付还没读到：先占着那一行，数字来了不跳。到账和赠送不用等，照常写 */
+.recharge-price-loading { display: block; width: 62px; height: 20px; margin: 5px 0; border-radius: 7px; background: linear-gradient(100deg, var(--fill-2) 30%, var(--card) 50%, var(--fill-2) 70%) 0 0 / 300% 100%; animation: xm-shimmer 2.4s linear infinite; }
+/* 选中的边框粗一点，“送”让到它里面 */
+.recharge-amounts > button[aria-pressed='true'] > .recharge-gift { margin: 2px 2px 0; max-width: calc(100% - 4px); padding-right: 8px; border-radius: 0 11px 0 11px; line-height: 21px; }
+.recharge-amounts > button.other { padding: 0; text-align: center; font-size: 15px; font-weight: 500; }
 .recharge-amounts > button:disabled { cursor: default; }
 .recharge-amounts > :is(button[aria-pressed='true'], label) { background: var(--selected); box-shadow: inset 0 0 0 2px #3a78d0; }
-.recharge-custom { display: flex; align-items: center; min-height: 80px; border-radius: 13px; padding: 0 14px; gap: 4px; font-size: 18px; font-weight: 600; }
+.recharge-custom { display: block; min-height: 84px; padding: 21px 14px 0 16px; border-radius: 13px; font-variant-numeric: tabular-nums; cursor: text; }
+.recharge-custom > span { display: flex; align-items: center; gap: 3px; height: 32px; font-size: 22px; font-weight: 600; }
+.recharge-custom > small { display: block; font-size: 13px; line-height: 19px; color: var(--ink-2); overflow-wrap: anywhere; }
 .recharge-custom:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
 .recharge-custom input { min-width: 0; width: 100%; color: var(--ink); }
 .recharge-custom input::placeholder { font-size: 15px; font-weight: 400; }
+/* 档位很多时，右边这块不跟着左边一直变高，留在设置页标题下面，选哪一档都看得见付款按钮。 */
+.purchase.topup > .purchase-pay { position: sticky; top: 84px; min-height: min-content; max-height: min(420px, 100vh - 144px); }
+.topup .purchase-bill > .xm-button { height: auto; min-height: 44px; padding: 2px 6px; line-height: 1.15; text-align: center; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
+/* 最小窗口里三排档位、付款方式都放得下，下面的充值记录也露出标题，知道还能往下看。 */
+@media (max-height: 620px) {
+  .topup > .purchase-choices { padding-block: 14px; }
+  .topup .recharge-amounts { gap: 8px; margin: 8px 0 12px; }
+  .topup .recharge-amounts > button, .topup .recharge-custom { min-height: 72px; }
+  .topup .recharge-amounts > button:not(.other) { grid-template-rows: minmax(20px, auto) auto auto; padding-bottom: 5px; }
+  .topup .recharge-amounts > button > b { line-height: 27px; }
+  .topup .recharge-price-loading { margin-block: 3.5px; }
+  .topup .recharge-amounts .recharge-gift { line-height: 21px; }
+  .topup .recharge-amounts > button[aria-pressed='true'] > .recharge-gift { line-height: 19px; }
+  .topup .recharge-custom { padding-top: 13px; }
+  .topup .recharge-custom > span { height: 28px; }
+  /* 翻到最后一档时左边快到底了，右边矮一点才不会被标题盖住上沿 */
+  .purchase.topup > .purchase-pay { max-height: max(300px, 100vh - 186px); }
+  .topup .purchase-methods { margin-top: 8px; }
+  .topup .purchase-methods > button { height: 42px; }
+}
 
 .redeem-dialog { padding: 28px 30px 26px; }
 .redeem-field { display: flex; align-items: center; height: 48px; border-radius: 13px; padding: 0 14px; gap: 11px; margin-top: 20px; font-size: 15px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }

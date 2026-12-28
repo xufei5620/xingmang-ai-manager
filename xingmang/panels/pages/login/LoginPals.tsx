@@ -7,6 +7,7 @@ import lpGold from '../../assets/login/lp_gold.webp'
 import lpNavy from '../../assets/login/lp_navy.webp'
 import symbolDark from '../../assets/brand/symbol-dark.svg'
 import wordmarkWhite from '../../assets/brand/wordmark-white.svg'
+import { readReducedMotion, reducedMotionAttributes } from '../../ui/reduced-motion'
 import type { LoginPalMood } from './types'
 
 interface PalSpec {
@@ -112,20 +113,7 @@ export function computePalAim(
   }
 }
 
-const reducedMotionSelector = "[data-reduce-motion='1'], [data-reduce-motion='true'], [data-reduced-motion='true'], [data-system-reduced-motion='true']"
-const reducedMotionAttributes = ['data-reduce-motion', 'data-reduced-motion', 'data-system-reduced-motion']
-
-export function readReducedMotion(stage?: HTMLElement | null): boolean {
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return true
-  }
-  if (stage?.closest?.(reducedMotionSelector)) return true
-  if (typeof document !== 'undefined') {
-    if (document.documentElement?.matches?.(reducedMotionSelector)) return true
-    if (document.body?.matches?.(reducedMotionSelector)) return true
-  }
-  return false
-}
+export { readReducedMotion }
 
 interface LoginPalsProps {
   readonly dark: boolean

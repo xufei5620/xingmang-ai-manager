@@ -45,6 +45,11 @@ export interface AutomationQuit {
   readonly chatStopped?: Promise<void>
 }
 
+export type AutomationClose =
+  | { reason: 'app-restarted'; quit?: AutomationQuit }
+  | { reason: 'account-switched'; transitionSettled?: Promise<void> }
+  | { reason: 'account-expired' }
+
 /** 一个账号的自动任务。换账号就关掉这一份，另开一份。 */
 export interface AutomationSession {
   readonly owner: RealmAccountOwner
@@ -74,7 +79,7 @@ export interface AutomationSession {
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
   resumed(): void
-  close(reason: 'app-restarted' | 'account-switched', quit?: AutomationQuit): Promise<void>
+  close(cause: AutomationClose): Promise<void>
   disconnect(): Promise<void>
 }
 
@@ -185,8 +190,10 @@ export function createAutomationSession(
   // 只在登录、续期时记下，到点时不去读当前登录：那时可能已经换了人。
   initialLease: UiAccountLease,
   onChange: () => void,
+  onExpirySaved?: () => void,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
+  const signedInAt = localSlot(now())
   let state: AutomationState = { tasks: [], runs: [] }
   let chain: Promise<unknown> = Promise.resolve()
   let closed = false
@@ -228,6 +235,9 @@ export function createAutomationSession(
     }
     await store.write(owner, pruned)
     state = pruned
+    // record 写不进去也会在内存里继续。直到这份进度真的写成，换回账号仍要跳过过期时段。
+    onExpirySaved?.()
+    onExpirySaved = undefined
     onChange()
   }
 
@@ -271,6 +281,7 @@ export function createAutomationSession(
   }
 
   function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string, requestId?: string): void {
+    if (closing) return
     try {
       // 接着做以后又停下来，是另一件事，要再提醒。
       const key = [run.runId, run.requestIds.length, kind, requestId ?? ''].join(':')
@@ -345,7 +356,7 @@ export function createAutomationSession(
   function claimDue(due: DueTask): Promise<DueTaskOutcome> {
     return enqueue(async () => {
       const task = state.tasks.find((item) => item.taskId === due.taskId)
-      if (closed || !task?.enabled) return 'claimed'
+      if (closing || !task?.enabled) return 'claimed'
       // 到点那一刻客户刚好在保存：定时器手里可能还是旧的。领过的、时间已经改掉的都不再跑。
       if (due.slot <= task.after || JSON.stringify(due.schedule) !== JSON.stringify(task.schedule)) return 'claimed'
       await settleAnswered((run) => run.taskId === task.taskId)
@@ -410,6 +421,7 @@ export function createAutomationSession(
   }
 
   function launch(run: StoredRun, requestedByCustomer: boolean): void {
+    if (closing) return
     const held = flights.get(run.runId)
     const flight = addFlight(run, requestedByCustomer)
     if (held) {
@@ -580,6 +592,7 @@ export function createAutomationSession(
         return
       }
     }
+    if (closed || signal.aborted) return
     // 重新打开软件、重新登录以后，要先把原来的对话接上，可能要等一会儿。这时还没记成「已经交出去」：
     // 客户点停止、停用、删除，换账号、准备退出，都停在这里，接上了也不发。
     const reconnecting = conversations.reconnect({ lease, conversationId, folderId: queued.folderId })
@@ -676,7 +689,7 @@ export function createAutomationSession(
    */
   async function settleAnswered(match: (run: StoredRun) => boolean): Promise<void> {
     for (const run of state.runs.filter((item) => item.status === 'awaiting-answer' && item.pendingRequestId === null && match(item))) {
-      if (closed || run.conversationId === null) continue
+      if (closing || run.conversationId === null) continue
       const text = await withDeadline(conversations.readNewAnswer({ lease, conversationId: run.conversationId }), READ_ANSWER_TIMEOUT_MS, null)
         .catch((error: unknown) => {
           environment.onError(error)
@@ -826,7 +839,13 @@ export function createAutomationSession(
     }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
-    let reopened: AutomationState = { tasks, runs }
+    // 跳过登录失效期间的计划，与清掉标记和恢复上次中断的任务一起写盘。
+    let reopened: AutomationState = {
+      tasks: onExpirySaved || loaded.skipCatchUp
+        ? tasks.map((task) => task.enabled && task.after < signedInAt ? { ...task, after: signedInAt } : task)
+        : tasks,
+      runs,
+    }
     for (const run of runs) {
       const next = reopenRun(run, endedAt, environment.currentVersion)
       if (next === run) continue
@@ -849,7 +868,7 @@ export function createAutomationSession(
     loading = own
     own.catch((error: unknown) => {
       loading = null
-      if (closed) return
+      if (closing) return
       environment.onError(error)
       loadFailures += 1
       // 新版本写的，更新以前再读多少次也一样：马上说一次，不再每分钟读。
@@ -888,6 +907,25 @@ export function createAutomationSession(
       assertOpen()
       return work()
     })
+  }
+
+  async function stopForAccountChange(running: readonly StoredRun[], cause: Exclude<AutomationClose, { reason: 'app-restarted' }>): Promise<void> {
+    if (!running.length) return
+    // 旧登录可能先失效。收到拒绝后仍要等对话服务报完这一轮，不能把拒绝当作已经停稳。
+    const receipts = results.finished(running)
+    const stopped = Promise.all(running.map(async (run) => {
+      if (!run.conversationId || results.resultFor(run)) return
+      try {
+        return await conversations.stop({ lease, conversationId: run.conversationId })
+      } catch (error) {
+        environment.onError(error)
+        return 'unconfirmed'
+      }
+    }))
+    // 主窗口换人结束后不会再有回执。没有回执的只标为未确认，不让新账号等满时限。
+    const settled = cause.reason === 'account-expired' ? receipts
+      : cause.transitionSettled ?? stopped.then(replies => replies.includes('unconfirmed') ? receipts : undefined)
+    await withDeadline(Promise.race([receipts, settled]), STOP_TIMEOUT_MS, undefined)
   }
 
   // 停止和退出共用同一批回执。退出等待结束后，迟到的结果仍能订正未确认的那一轮。
@@ -1069,7 +1107,7 @@ export function createAutomationSession(
       unsubscribe()
       await chain
     },
-    async close(reason, quit) {
+    async close(cause) {
       if (closing) return
       closing = true
       draining = true
@@ -1083,12 +1121,16 @@ export function createAutomationSession(
       waiting.length = 0
       await enqueue(async () => {
         closed = true
+        const reason = cause.reason === 'account-expired' ? 'account-switched' : cause.reason
+        const quit = cause.reason === 'app-restarted' ? cause.quit : undefined
         const active = state.runs.filter(isActive)
         const running = active.filter((run) => run.status !== 'queued' && !(run.status === 'awaiting-answer' && run.pendingRequestId === null))
         if (reason === 'app-restarted') {
           for (const run of running) interruptedByQuit.set(run.runId, quit?.updateFrom)
         }
-        if (quit?.chatStopped) {
+        if (cause.reason !== 'app-restarted') {
+          await stopForAccountChange(running, cause)
+        } else if (quit?.chatStopped) {
           // 对话服务整体的收尾不能代替某一轮的回执，也不必等其他对话。
           void quit.chatStopped.catch(environment.onError)
           await withDeadline(results.finished(running), QUIT_STOP_TIMEOUT_MS, undefined)
@@ -1114,6 +1156,7 @@ export function createAutomationSession(
         }
         results.clear()
         if (reason === 'account-switched' || !next.runs.some((run) => run.status === 'unconfirmed')) unsubscribe()
+        if (cause.reason === 'account-expired' && next.tasks.some((task) => task.enabled)) next = { ...next, skipCatchUp: true }
         await record(next)
         flights.clear()
       })

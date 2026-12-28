@@ -81,6 +81,9 @@ interface VaultDocument {
   readonly accounts: readonly RealmSavedAccount[]
   readonly legacyMigrated?: boolean
   readonly loginHints?: readonly LoginHint[]
+  // Keep loginHints unique by identifier for older clients and login routing.
+  // Only a shared identifier needs a second, site-specific ownership record.
+  readonly otherRealmLoginHints?: readonly LoginHint[]
 }
 
 interface LoginHint extends RealmAccountOwner {
@@ -103,8 +106,8 @@ export interface RealmAccountVault {
   /** Routing preference only; this must never restore credentials or authenticate. */
   preferredLoginSite(identifier: string): Promise<'solov' | 'solov-api' | null>
   latestLoginHint(): Promise<RealmLoginHintSummary | null>
-  /** The account this identifier last signed in successfully; non-secret, never authenticates. */
-  loginHintOwner(identifier: string): Promise<RealmAccountOwner | null>
+  /** Without a realm this is the last successful login. A scoped lookup never falls back to the other site. */
+  loginHintOwner(identifier: string, realmId?: AccountRealmId): Promise<RealmAccountOwner | null>
   /** Refresh credentials in place. Never create a record or change activeId. */
   updateSession(account: RealmSavedAccount): Promise<void>
   /**
@@ -166,6 +169,18 @@ function parseLoginHints(value: unknown): readonly LoginHint[] | undefined {
   return Object.freeze(hints)
 }
 
+function recordLoginHint(data: VaultDocument, next: LoginHint): Pick<VaultDocument, 'loginHints' | 'otherRealmLoginHints'> {
+  const hints = data.loginHints ?? []
+  const loginHints = [...hints.filter(hint => hint.identifier !== next.identifier), next].slice(-maxLoginHints)
+  // A change of site swaps the two owners. Updating the same site replaces
+  // only that owner. Eviction removes both records for the identifier.
+  const others = new Map(data.otherRealmLoginHints?.map(hint => [hint.identifier, hint]))
+  const previous = hints.find(hint => hint.identifier === next.identifier)
+  if (previous && previous.realmId !== next.realmId) others.set(next.identifier, previous)
+  const otherRealmLoginHints = loginHints.flatMap(hint => others.get(hint.identifier) ?? [])
+  return { loginHints, otherRealmLoginHints: otherRealmLoginHints.length ? otherRealmLoginHints : undefined }
+}
+
 /** Historical records may only migrate into xm; unknown origins are never guessed. */
 export function migrateLegacySavedAccount(value: unknown): RealmSavedAccount {
   if (!isRealmRecord(value) || value.origin !== 'https://xm.solov.cc'
@@ -220,9 +235,13 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       if (ids.size !== accounts.length || (data.activeId !== null && (typeof data.activeId !== 'string' || !ids.has(data.activeId)))) throw new Error()
       if (data.legacyMigrated !== undefined && typeof data.legacyMigrated !== 'boolean') throw new Error()
       const loginHints = parseLoginHints(data.loginHints)
+      const otherRealmLoginHints = parseLoginHints(data.otherRealmLoginHints)
+      if (otherRealmLoginHints?.some(other => !loginHints?.some(hint =>
+        hint.identifier === other.identifier && hint.realmId !== other.realmId))) throw new Error()
       return { version: 2, activeId: data.activeId as string | null, accounts,
         ...(data.legacyMigrated === undefined ? {} : { legacyMigrated: data.legacyMigrated }),
-        ...(loginHints === undefined ? {} : { loginHints }) }
+        ...(loginHints === undefined ? {} : { loginHints }),
+        ...(otherRealmLoginHints === undefined ? {} : { otherRealmLoginHints }) }
     } catch { throw new RealmVaultStorageError('validate') }
   }
 
@@ -326,10 +345,13 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       const hint = (await read()).loginHints?.at(-1)
       return hint ? Object.freeze({ identifier: hint.identifier, realmId: hint.realmId }) : null
     }),
-    loginHintOwner: (identifier: string) => {
+    loginHintOwner: (identifier: string, realmId?: AccountRealmId) => {
       const normalized = normalizeRealmLoginIdentifier(identifier)
       return enqueue(async () => {
-        const hint = (await read()).loginHints?.find((entry) => entry.identifier === normalized)
+        const data = await read()
+        const latest = data.loginHints?.find(entry => entry.identifier === normalized)
+        const hint = realmId === undefined || latest?.realmId === realmId ? latest
+          : data.otherRealmLoginHints?.find(entry => entry.identifier === normalized && entry.realmId === realmId)
         return hint ? Object.freeze({ realmId: hint.realmId, userId: hint.userId }) : null
       })
     },
@@ -350,15 +372,13 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
         const id = realmOwnerKey(captured)
         const accounts = data.accounts.filter((entry) => realmOwnerKey(entry) !== id)
         if (accounts.filter((entry) => entry.realmId === captured.realmId).length >= maxAccounts) throw new RealmAccountError('ACCOUNT_LIMIT')
-        const loginHints = normalized === undefined ? data.loginHints : [
-          ...(data.loginHints ?? []).filter((hint) => hint.identifier !== normalized),
-          { identifier: normalized, realmId: captured.realmId, userId: captured.userId },
-        ].slice(-maxLoginHints)
+        const hints = normalized === undefined ? {} : recordLoginHint(data, {
+          identifier: normalized, realmId: captured.realmId, userId: captured.userId,
+        })
         // Account, active pointer and routing preference have one commit
         // point. Failed authentication or failed disk writes cannot retarget
         // the next login. Logout/forget retain only this non-secret preference.
-        await write({ ...data, legacyMigrated: true, activeId: id, accounts: [...accounts, captured],
-          ...(loginHints === undefined ? {} : { loginHints }) })
+        await write({ ...data, ...hints, legacyMigrated: true, activeId: id, accounts: [...accounts, captured] })
       })
     },
     updateSession: (account: RealmSavedAccount) => {

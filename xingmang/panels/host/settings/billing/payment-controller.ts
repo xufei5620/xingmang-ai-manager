@@ -119,6 +119,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
   let changes = 0
   /** 付款前又读过同一单时，初读只补回比它更新的结果。 */
   let latestRead: PaymentSnapshot | null = null
+  let checkedBeforePayment = false
   let acknowledging: PaymentSnapshot | null = null
   let removing: PaymentSnapshot | null = null
   let removed: { payment: PaymentSnapshot; result: Promise<boolean> } | null = null
@@ -234,6 +235,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     disposed = false
     let connected = true
     latestRead = null
+    checkedBeforePayment = false
     const before = changes
     const unsubscribe = payments.subscribe((event: PaymentDomainEvent) => {
       if (event.type !== 'payment-changed') return
@@ -249,7 +251,13 @@ export function createPaymentController(options: PaymentControllerOptions) {
       receive(event.payment)
     })
     void settle(() => payments.getCurrent()).then((result) => {
-      if (!connected || !result.ok || !result.data || before !== changes) return
+      if (!connected || before !== changes) return
+      if (!result.ok) {
+        // 已点付款时由付款前的核对提示，避免同一次读盘失败报两遍。
+        if (!checkedBeforePayment && result.error.retryable) options.notify(result.error.customerMessage)
+        return
+      }
+      if (!result.data) return
       if (latestRead && (latestRead.tradeNo !== result.data.tradeNo || latestRead.statusRevision >= result.data.statusRevision)) return
       receive(result.data)
     })
@@ -284,6 +292,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
   /** 上一单还没有结果、客户也没看过，就把它摆出来，不往下走。 */
   async function checkPrevious(): Promise<boolean> {
     const before = changes
+    checkedBeforePayment = true
     const current = await settle(() => payments.getCurrent())
     if (disposed || before !== changes) return false
     if (!current.ok) {

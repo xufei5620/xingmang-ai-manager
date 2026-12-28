@@ -81,17 +81,13 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       rollbackRecordUnreadable={update.value.rollbackRecordUnreadable}
       dark={dark}
       releases={update.value.releases}
-      checkOnStart={settings.value.settings.checkUpdatesOnStart}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
       runningTaskCount={runningTaskCount}
       installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onRestart={() => leave(() => restart(update.value.state))}
-      onPreferencesChange={({ checkOnStart, downloadAutomatically }) => change({
-        ...(checkOnStart !== undefined ? { checkUpdatesOnStart: checkOnStart } : {}),
-        ...(downloadAutomatically !== undefined ? { downloadUpdatesAutomatically: downloadAutomatically } : {}),
-      })}
+      onPreferencesChange={({ downloadAutomatically }) => change({ downloadUpdatesAutomatically: downloadAutomatically })}
     />
   )
 }

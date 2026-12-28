@@ -1,7 +1,7 @@
 import type { BrowserWindow } from 'electron'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
-import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from './billing-checkout'
+import { openSubscriptionCheckout, openTopupCheckout, resolveTopupReceipt, type BillingPaymentWindow } from './billing-checkout'
 import { PaymentCheckoutRejected } from './payment-window'
 
 vi.mock('electron', () => ({ BrowserWindow: vi.fn() }))
@@ -65,6 +65,16 @@ describe('billing checkout', () => {
       flow === 'topup' ? { opened: true, tradeNo: form.tradeNo } : { opened: true, ...metadata },
     )
     expect(window.openQrCode).toHaveBeenCalledExactlyOnceWith({ ...metadata, code: qr.code, priceUnknown: true }, parent)
+  })
+
+  it('shows only the credit worked out here, never one the backend put into the checkout', async () => {
+    const window = windowStub()
+    const claimed = { ...qr, receipt: { creditedUsd: 9999 }, creditedUsd: 9999 }
+    await openTopupCheckout(claimed, window, parent, { method: 'wechat', creditedUsd: 24, bonusUsd: 4 })
+    await openTopupCheckout(claimed, window, parent)
+    const validated = { ...metadata, code: qr.code, amount: qr.amount, currency: 'CNY' }
+    expect(window.openQrCode).toHaveBeenNthCalledWith(1, { ...validated, receipt: { method: 'wechat', creditedUsd: 24, bonusUsd: 4 } }, parent)
+    expect(window.openQrCode).toHaveBeenNthCalledWith(2, validated, parent)
   })
 
   it('only normalizes valid currency letters when matching the QR price with the order', async () => {
@@ -184,5 +194,22 @@ describe('billing checkout', () => {
         expect(window.openQrCode).toHaveBeenNthCalledWith(position, { ...metadata, code: qr.code, amount: qr.amount, currency: 'CNY' }, undefined)
       }
     }))
+  })
+})
+
+// 跟充值页同一套算法（panels/host/settings/billing/mapping.ts），两边的数要一样。
+describe('what a top-up brings', () => {
+  it.each([
+    ['a price below the tier', 200, { discounts: { 200: 0.9 } }, { creditedUsd: 200, bonusUsd: 20 }],
+    ['no offer', 50, { discounts: { 200: 0.9 } }, { creditedUsd: 50 }],
+    ['a multiplier', 20, { discounts: {}, creditMultiplier: 1.2 }, { creditedUsd: 24, bonusUsd: 4 }],
+    ['a multiplier that gives nothing extra', 100, { discounts: {}, creditMultiplier: 0.14 }, { creditedUsd: 14 }],
+    ['a tier the site may still change', 60, { discounts: {}, creditMultiplier: 1.2, creditUnknownFrom: 60 }, {}],
+    ['an amount that is not a tier', 1.5, { discounts: {} }, {}],
+    ['a broken multiplier', 20, { discounts: {}, creditMultiplier: Number.NaN }, {}],
+    ['a gift too small to count', 100, { discounts: { 100: 0.999 } }, { creditedUsd: 100 }],
+  ])('works out %s', (_name, amount, offer, expected) => {
+    expect(resolveTopupReceipt(amount, 'unlisted', offer)).toEqual(expected)
+    expect(resolveTopupReceipt(amount, 'wxpay', offer)).toEqual({ method: 'wechat', ...expected })
   })
 })

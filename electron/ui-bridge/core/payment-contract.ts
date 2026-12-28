@@ -35,6 +35,8 @@ export interface PaymentSnapshot {
   readonly topupAmount: number | null
   /** 按服务器规则算出的到账数，单位是余额的原始美元数。 */
   readonly creditedUsd: number | null
+  /** 到账数里有多少是送的，按下单那一刻的规则算，跟到账数同一个单位。没有赠送、说不准、旧记录里没记的，都不写。 */
+  readonly bonusUsd?: number
   readonly planId: number | null
   readonly planTitle: string | null
   readonly createdAt: string
