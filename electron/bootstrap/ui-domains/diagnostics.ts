@@ -480,7 +480,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新生成报告')
       const created = { id: randomUUID(), text }
       if (request === reportRequests) report = created
-      return ok({ reportId: created.id, report: text })
+      return ok({ reportId: created.id, report: text, screenshotAvailable: screenshot !== null })
     }),
     captureWindow: () => guarded('support.capture-failed', 'READ_FAILED', '截图失败，请重试', async () => {
       const startedBy = person
@@ -494,11 +494,12 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }),
     copySupportMessage: ({ topic, text, reportId, screenshotId }) => guarded('support.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')
-      if (screenshotId !== null && screenshot?.id !== screenshotId) return failed('NOT_FOUND', '截图已过期，请重新截取')
+      // 重新登录后，界面仍有缩略图也不代表原图还在。只复制对得上编号的那张，不让旧编号挡住文字。
+      const image = screenshot?.id === screenshotId ? screenshot.png : undefined
       const head = redactSecretPatterns(`${topicLabels[topic]}\n${text.trim()}`)
       const message = reportId !== null && report ? `${head}\n\n${report.text}` : head
-      const screenshotIncluded = await support.copy(message, screenshotId !== null ? screenshot?.png : undefined)
-      return ok({ screenshotIncluded })
+      const screenshotIncluded = await support.copy(message, image)
+      return screenshotId !== null && !image ? ok({ screenshotIncluded: false, screenshotMissing: true as const }) : ok({ screenshotIncluded })
     }),
     copyText: ({ text }) => guarded('copy.failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       await support.copy(text)

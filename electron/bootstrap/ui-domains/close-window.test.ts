@@ -2,6 +2,9 @@ import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow } from 'electron'
 import { askUiCloseChoice, dismissUiCloseChoice } from '../../platform/close-choice-bridge'
+import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt } from '../../quit-blocking-tasks'
+import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs } from '../../renderer-release'
+import { closeWindowDomain } from '../../ui-bridge/domains/close-window'
 import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
 
@@ -101,6 +104,67 @@ describe('close window domain', () => {
     active.contents.emit(reason)
     expect(active.runtime.activeWork?.()).toEqual([expect.objectContaining({ count: 0 })])
     expect(active.contents.eventNames()).toEqual([])
+  })
+
+  it('keeps a pending support screenshot in the tray and warns before quitting or restarting', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'screenshot' })
+    const work = runtime.activeWork?.().filter(({ count }) => count > 0)
+    expect(work).toEqual([{ label: '客服截图', count: 1, mayCost: false, unsaved: true }])
+    expect(buildChatReplyQuitPrompt([], work)?.message).toContain('客服截图')
+    expect(buildUnfinishedRestartWorkPrompt([], work)?.detail).toContain('客服截图')
+    const release = vi.fn(() => true)
+    const tray = createRendererRelease({
+      hiddenInTray: () => true,
+      mainBlocker: () => runtime.activeWork?.().some(({ count }) => count > 0) ? 'working' : null,
+      release,
+      reload: vi.fn(),
+      log: vi.fn(),
+    })
+    tray.reportActivity(false)
+    tray.noteHidden()
+    await vi.advanceTimersByTimeAsync(rendererReleaseDelayMs)
+    expect(release).not.toHaveBeenCalled()
+    expect(runtime.activeWork?.().filter(({ count }) => count > 0)).toEqual(work)
+    void askUiCloseChoice({ runningTaskCount: 1 })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 0, unsavedBoardCount: 0, supportDraft: 'screenshot' })
+    dismissUiCloseChoice()
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(runtime.activeWork?.().some(({ count }) => count > 0)).toBe(false)
+    await vi.advanceTimersByTimeAsync(rendererReleaseRecheckMs)
+    expect(release).toHaveBeenCalledOnce()
+    tray.dispose()
+    expect(contents.eventNames()).toEqual([])
+  })
+
+  it('keeps support drafts distinct from boards and running tasks and clears them on reload', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    await runtime.service.reportUnsaved({ boardCount: 2, supportDraft: 'both' })
+    const work = runtime.activeWork?.() ?? []
+    const prompt = buildUnfinishedRestartWorkPrompt([], work)
+    expect(prompt?.detail).toContain('2 个画布')
+    expect(prompt?.detail).toContain('客服截图')
+    expect(prompt?.detail).toContain('文字')
+    void askUiCloseChoice({ runningTaskCount: 1 + work.reduce((total, item) => total + item.count, 0) })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 2, supportDraft: 'both' })
+    dismissUiCloseChoice()
+    contents.emit('did-navigate')
+    expect(runtime.activeWork?.().some(({ count }) => count > 0)).toBe(false)
+  })
+
+  it('accepts only the state of a support draft, never its content', () => {
+    active = fixture()
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    expect(parse({ boardCount: 0 })).toEqual({ boardCount: 0 })
+    for (const supportDraft of ['text', 'screenshot', 'both']) {
+      expect(parse({ boardCount: 0, supportDraft })).toEqual({ boardCount: 0, supportDraft })
+    }
+    for (const invalid of [{ supportDraft: 'other' }, { screenshot: 'private' }, { supportDraft: {} }, { boardCount: -1 }]) {
+      expect(() => parse({ boardCount: 0, ...invalid })).toThrow()
+    }
   })
 
   it('leaves the native question in place once the new interface is gone', async () => {

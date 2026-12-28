@@ -372,6 +372,39 @@ describe('diagnostics domain', () => {
     expect(text).not.toContain(relayKey)
   })
 
+  it('copies the words and the fresh report after re-login even if the screenshot is gone', async () => {
+    const { service, support, runtime, account } = createFixture()
+    const shot = await service.captureWindow()
+    const previous = account.lease
+    if (!shot.ok || !previous) throw new Error('missing setup')
+    account.lease = null
+    runtime.accountChanged?.({ previous, lease: null, userChanged: true })
+    account.lease = { ...previous, sessionRevision: 3 }
+    runtime.accountChanged?.({ previous: null, lease: account.lease, userChanged: true })
+    const report = await service.createSupportReport()
+    if (!report.ok) throw new Error('no report')
+    const result = await service.copySupportMessage({ topic: 'problem', text: '保留这句', reportId: report.data.reportId, screenshotId: shot.data.screenshotId })
+    expect(result).toEqual({ ok: true, data: { screenshotIncluded: false, screenshotMissing: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('保留这句'), undefined)
+    expect(vi.mocked(support.copy).mock.calls[0][0]).toContain(report.data.report)
+    expect(report.data).toMatchObject({ screenshotAvailable: false })
+  })
+
+  it('keeps a valid picture on renewal and never substitutes a different one for a stale handle', async () => {
+    const { service, support, runtime, account } = createFixture()
+    const shot = await service.captureWindow()
+    if (!shot.ok) throw new Error('no screenshot')
+    runtime.accountChanged?.({ previous: account.lease, lease: account.lease, userChanged: false })
+    const message = { topic: 'problem', text: '问题', reportId: null, screenshotId: shot.data.screenshotId } as const
+    expect(await service.createSupportReport()).toMatchObject({ ok: true, data: { screenshotAvailable: true } })
+    expect(await service.copySupportMessage(message)).toEqual({ ok: true, data: { screenshotIncluded: true } })
+    await service.captureWindow()
+    expect(await service.copySupportMessage(message)).toMatchObject({ ok: true, data: { screenshotMissing: true } })
+    expect(support.copy).toHaveBeenLastCalledWith(expect.stringContaining('问题'), undefined)
+    expect(await service.copySupportMessage({ ...message, reportId: 'old' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(support.copy).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps the report the customer sees when an earlier request finishes later', async () => {
     const finish: Array<(text: string) => void> = []
     const fixture = createFixture({ buildFeedbackReport: () => new Promise((resolve) => { finish.push(resolve) }) })

@@ -85,6 +85,8 @@ export interface DiagnosticsSupportInfo {
   /** 复制的时候交回来：复制出去的就是界面上预览过的那一份。 */
   readonly reportId: string
   readonly report: string
+  /** 重新登录后主进程可能已清掉原图。这里只告诉界面是否还在。 */
+  readonly screenshotAvailable?: boolean
 }
 
 export interface DiagnosticsSupportContact {
@@ -156,7 +158,7 @@ export interface DiagnosticsDomainService {
   saveSupportDraft(input: DiagnosticsSupportDraft): Promise<UiResult<{ readonly saved: true }, DiagnosticsErrorCode>>
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
-  copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean }, DiagnosticsErrorCode>>
+  copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean; readonly screenshotMissing?: true }, DiagnosticsErrorCode>>
   /** 复制一条日志。内容由主进程写，跟导出的一样不带聊天内容。 */
   copyLog(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>
   copyText(input: { readonly text: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>

@@ -3,19 +3,21 @@ import { buildSupportDraft } from '../../pages/help/support-message'
 import type { SupportDraft, SupportRequest } from '../../pages/help/types'
 import { useLatestRequest } from '../latest-request'
 import { settle } from '../settings/use-loaded'
+import { unsavedWorkOf } from '../unsaved-work'
 import type { HostPageProps } from './define'
 
 interface DraftMemory {
   draft: SupportDraft | null
   loaded: boolean
   saved: Promise<boolean>
+  unsavedText: boolean
 }
 
 // 只有这次登录能用截图。切换页面或续期仍用同一份，换人、退出后不再能取到。
 const memories = new WeakMap<object, DraftMemory>()
 
 function memoryOf(scope: object): DraftMemory {
-  const memory = memories.get(scope) ?? { draft: null, loaded: false, saved: Promise.resolve(true) }
+  const memory = memories.get(scope) ?? { draft: null, loaded: false, saved: Promise.resolve(true), unsavedText: false }
   memories.set(scope, memory)
   return memory
 }
@@ -26,6 +28,12 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
   const [opening, setOpening] = useState(false)
   const [draft, setDraft] = useState<SupportDraft | null>(null)
   const editing = useRef<SupportDraft | null>(null)
+
+  function reportPending() {
+    const screenshot = memory.draft?.screenshot
+    const text = memory.draft?.text && memory.unsavedText
+    unsavedWorkOf(accountScope).setSupportDraft(screenshot ? (text ? 'both' : 'screenshot') : text ? 'text' : undefined)
+  }
 
   function display(next: SupportDraft | null) {
     editing.current = next
@@ -52,8 +60,17 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
 
   function save({ topic, text, includeReport }: SupportDraft) {
     // 不等关窗才交，退出时由主程序收尾。明确挑出这三个字段，不把附件传给存档。
-    memory.saved = settle(() => diagnostics.saveSupportDraft({ topic, text, includeReport })).then((result) => result.ok)
-    return memory.saved
+    const pending = settle(() => diagnostics.saveSupportDraft({ topic, text, includeReport })).then((result) => result.ok)
+    memory.saved = pending
+    memory.unsavedText = !!text
+    reportPending()
+    void pending.then((saved) => {
+      // 切页后还要报结果，但上一笔写完不能替后来编辑的文字撤掉提醒。
+      if (memory.saved !== pending) return
+      memory.unsavedText = !saved && !!text
+      reportPending()
+    })
+    return pending
   }
 
   function change(patch: Partial<SupportDraft>) {
@@ -63,10 +80,20 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
     display(next)
     const previous = memory.draft
     memory.draft = next.text || next.screenshot ? next : null
-    if (!memory.loaded || (!next.text && !previous?.text)) return
     const { topic, text, includeReport } = next
-    if (previous?.text === text && previous.topic === topic && previous.includeReport === includeReport) return
-    void save(next)
+    const changed = !previous || previous.text !== text || previous.topic !== topic || previous.includeReport !== includeReport
+    if (memory.loaded && (text || previous?.text) && changed) void save(next)
+    else {
+      if (!memory.loaded) memory.unsavedText = !!text
+      reportPending()
+    }
+  }
+
+  function forgetMissingScreenshot(checked: SupportDraft['screenshot']) {
+    // 检查期间客户可能又截了一张或改了字。只移掉当时那一张，保留当前文字。
+    if (!checked || editing.current?.screenshot !== checked) return
+    change({ screenshot: undefined })
+    showToast({ text: '截图没有保留，请重新截取' })
   }
 
   async function close() {
@@ -95,5 +122,5 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
     void close()
   }
 
-  return { draft, opening, open, change, close, sent }
+  return { draft, opening, open, change, close, sent, forgetMissingScreenshot }
 }

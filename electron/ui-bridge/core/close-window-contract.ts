@@ -6,12 +6,16 @@ import type { UiResult, UiUnsubscribe } from './common'
 
 export type UiCloseChoice = 'background' | 'quit' | 'cancel'
 
+/** 只报哪一部分还在内存里。截图和草稿原文都不经这个通道。 */
+export type PendingSupportDraft = 'text' | 'screenshot' | 'both'
+
 export interface UiCloseAskedEvent {
   readonly type: 'close-asked'
   readonly requestId: string
   readonly runningTaskCount: number
   /** 还没存上的画布，不算在上面那个数里。退出以后就没了，要先跟客户说。 */
   readonly unsavedBoardCount: number
+  readonly supportDraft?: PendingSupportDraft
 }
 
 /** 不用再问了：主进程已经改用系统询问框，或者软件正在退出。 */
@@ -39,6 +43,6 @@ export interface CloseWindowDomainService {
    * 还没存上的画布有几个。内容只在界面手里，主进程看不到，数一变就报一次，全存上了报 0；
    * 退出、重启之前照这个数问客户。登录过期时也要能报，所以跟账号没关系。
    */
-  reportUnsaved(input: { readonly boardCount: number }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
+  reportUnsaved(input: { readonly boardCount: number; readonly supportDraft?: PendingSupportDraft }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
   subscribe(listener: (event: UiCloseWindowEvent) => void): UiUnsubscribe
 }

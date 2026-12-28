@@ -4,6 +4,7 @@ import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { isRepeatedClick, useDeliberateClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { PopoverCard } from '../../ui/Popover'
+import { describeSupportLoss, useSupportWarning } from './SupportDraftWarning'
 import type { SavedAccount } from './types'
 import './account.css'
 
@@ -39,10 +40,12 @@ function RemoveAccountAsk({ name, onConfirm, onCancel }: { name: string; onConfi
 /** 它压在「添加账号」和最后一个账号上，双击那两处，第二下正好落在「继续切换」上。 */
 function SwitchAccountAsk({ runningTaskCount, unsavedBoardCount = 0, onConfirm, onCancel }: NonNullable<AccountSwitcherProps['asking']>) {
   const accept = useDeliberateClick()
+  const { pending } = useSupportWarning()
   return (
     <PopoverCard>
       <div className="account-switcher-ask" role="alertdialog" aria-label="切换账号" aria-describedby="account-switcher-ask">
         <p id="account-switcher-ask">
+          {pending && describeSupportLoss(pending, '切换账号')}
           {unsavedBoardCount > 0 && `有 ${unsavedBoardCount} 个画布还没存上，切换账号后就没了。`}
           {runningTaskCount > 0 && `${runningTaskCount} 个对话正在进行，切换账号后将停止。`}
         </p>

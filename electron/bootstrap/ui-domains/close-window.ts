@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
 import { attachUiCloseChoice } from '../../platform/close-choice-bridge'
+import { supportDraftLabels } from '../../quit-blocking-tasks'
 import type { UiResult } from '../../ui-bridge/core/common'
-import type { CloseWindowDomainService, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
+import type { CloseWindowDomainService, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import type { WindowCloseChoice } from '../../window-lifecycle'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -27,21 +28,24 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
   let pending: PendingClose | null = null
   /** 界面报上来的、还没存上的画布。 */
   let unsavedBoards = 0
+  let supportDraft: PendingSupportDraft | undefined
   let watched: WebContents | null = null
 
   /** 界面崩了、重新加载了，那几个画布已经没了，不能再拿它们问客户。 */
   function forgetUnsaved(): void {
     unsavedBoards = 0
+    supportDraft = undefined
     watched?.removeListener('render-process-gone', forgetUnsaved)
     watched?.removeListener('did-navigate', forgetUnsaved)
     watched = null
   }
 
-  function noteUnsaved(boardCount: number): void {
+  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft): void {
     forgetUnsaved()
     unsavedBoards = boardCount
+    supportDraft = draft
     const window = environment.mainWindow()
-    if (boardCount === 0 || !window || window.isDestroyed()) return
+    if ((!boardCount && !draft) || !window || window.isDestroyed()) return
     watched = window.webContents
     watched.on('render-process-gone', forgetUnsaved)
     // 只认整页重新加载。页面里嵌的小窗口加载也会报 did-start-loading，那时画布还在。
@@ -81,8 +85,9 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       contents.on('render-process-gone', abandon)
       contents.on('did-start-loading', abandon)
       pending = request
-      // 主进程把各领域报的都加在一起了，画布不是在做的任务，单独说。
-      publish({ type: 'close-asked', requestId, runningTaskCount: Math.max(0, runningTaskCount - unsavedBoards), unsavedBoardCount: unsavedBoards })
+      // 画布和客服草稿只占着内存，不算仍在运行的任务。
+      const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0)
+      publish({ type: 'close-asked', requestId, runningTaskCount: Math.max(0, tasks), unsavedBoardCount: unsavedBoards, ...(supportDraft ? { supportDraft } : {}) })
     })
   }
 
@@ -103,8 +108,8 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
         pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' }, true)
         return { ok: true, data: { accepted: true } }
       },
-      async reportUnsaved({ boardCount }) {
-        noteUnsaved(boardCount)
+      async reportUnsaved({ boardCount, supportDraft }) {
+        noteUnsaved(boardCount, supportDraft)
         return { ok: true, data: { noted: true } }
       },
       subscribe(listener) {
@@ -116,7 +121,11 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       abandonPending()
       forgetUnsaved()
     },
-    activeWork: () => [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true }],
+    activeWork() {
+      const work = [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true as const }]
+      if (supportDraft) work.push({ label: supportDraftLabels[supportDraft], count: 1, mayCost: false, unsaved: true })
+      return work
+    },
     prepareToQuit: cancelPending,
     dispose() {
       detach()

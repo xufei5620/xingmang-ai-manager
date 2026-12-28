@@ -67,7 +67,10 @@ export function SupportDialog(props: SupportDialogProps) {
       return
     }
     edited.current = false
-    setCopied(describeCopied(message, result.screenshotIncluded))
+    if (result.screenshotMissing) {
+      props.onDraftChange({ screenshot: undefined })
+      setCopied(`${describeCopied({ ...message, screenshotId: null }, false)}。截图没有保留，请重新截取`)
+    } else setCopied(describeCopied(message, result.screenshotIncluded))
   }
 
   async function openConversation() {

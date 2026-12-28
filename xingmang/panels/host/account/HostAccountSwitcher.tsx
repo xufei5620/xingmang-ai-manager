@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { UiActionHint } from '../../../core/index'
 import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
 import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
+import { useSupportWarning } from '../../pages/account/SupportDraftWarning'
 import type { SavedAccount } from '../../pages/account/types'
 import { useSettingsAction } from '../../pages/settings/use-settings-action'
 import type { UiDomainApis } from '../bridge'
@@ -69,6 +70,9 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   /** 等客户点头以后再做的那一步。 */
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
+  const { pending } = useSupportWarning()
+  // 这一次只为草稿询问，等候时已经存好就撤掉询问，不替客户点继续。
+  if (waiting && !pending && !waiting.runningTaskCount && !waiting.unsavedBoardCount) setWaiting(undefined)
 
   // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
   function askFirst(proceed: () => void): void {
@@ -77,7 +81,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   }
 
   function askAbout(unsavedBoardCount: number, proceed: () => void): void {
-    if (runningTaskCount > 0 || unsavedBoardCount > 0) setWaiting({ runningTaskCount, unsavedBoardCount, proceed })
+    if (runningTaskCount > 0 || unsavedBoardCount > 0 || pending) setWaiting({ runningTaskCount, unsavedBoardCount, proceed })
     else proceed()
   }
 

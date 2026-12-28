@@ -112,15 +112,19 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   useEffect(() => {
     if (!supportOpen) return undefined
     let current = true
+    const checked = support.draft?.screenshot
     setReport(loading)
     reportId.current = null
     void diagnostics.createSupportReport().then((result) => {
       if (!current) return
-      if (result.ok) reportId.current = result.data.reportId
+      if (result.ok) {
+        reportId.current = result.data.reportId
+        if (props.signedIn && result.data.screenshotAvailable === false) support.forgetMissingScreenshot(checked)
+      }
       setReport(result.ok ? { status: 'ready', data: result.data.report } : { status: 'failed', message: result.error.customerMessage })
     }).catch(() => { if (current) setReport({ status: 'failed' }) })
     return () => { current = false }
-  }, [diagnostics, supportOpen, reportAttempt])
+  }, [diagnostics, supportOpen, reportAttempt, props.signedIn])
 
   function open(next: HelpScreen) {
     setTrail((current) => [...current, next])
@@ -279,7 +283,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
               reportId: message.report === null ? null : reportId.current,
               screenshotId: message.screenshotId,
             })
-            return result.ok ? { ok: true, screenshotIncluded: result.data.screenshotIncluded } : failureOf(result)
+            return result.ok ? { ok: true, ...result.data } : failureOf(result)
           }}
           onCopyAccount={(text) => runHostAction(diagnostics.copyText({ text }))}
           onOpenConversation={() => runHostAction(diagnostics.openLink({ link: 'support' }))}
