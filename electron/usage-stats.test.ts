@@ -20,6 +20,7 @@ import {
   shouldSendUsageStats,
   subtractUsageCounters,
   usageAccountKind,
+  usageArgumentChannels,
   usageCounterCap,
   usageCounterMaxAgeMs,
   usageEventForOperation,
@@ -232,10 +233,11 @@ function failedInstall(error: unknown) {
 }
 
 describe('anonymous install failure details', () => {
+  const { parseInstallDetails } = createRequire(__filename)('../scripts/update-feed-stats.cjs') as {
+    parseInstallDetails(query: string): { label: string; count: number }[]
+  }
+
   it('decodes every permitted code with the actual daily report and excludes cancellation', () => {
-    const { parseInstallDetails } = createRequire(__filename)('../scripts/update-feed-stats.cjs') as {
-      parseInstallDetails(query: string): { label: string; count: number }[]
-    }
     for (const target of Object.values(installTargetCodes)) {
       for (const step of Object.values(installStepCodes)) {
         for (const reason of Object.values(installReasonCodes)) {
@@ -244,6 +246,38 @@ describe('anonymous install failure details', () => {
         }
       }
     }
+  })
+
+  it('reports classic Antigravity CLI and desktop failures separately without changing the legacy path', () => {
+    const channel = 'antigravity:install'
+    const events = ['cli', 'desktop'].map((target) => {
+      // Mirror ipc.ts: channels outside the allowlist lose the target before classification.
+      const args = [target, 'ignored']
+      return usageEventForOperation({
+        channel, args: usageArgumentChannels.has(channel) ? args.slice(0, 1) : [],
+        failed: true, durationMs: 1, error: new Error('ENOSPC C:\\Users\\test-person\\x'),
+      })
+    })
+    expect(events).toEqual(['antigravity', 'antigravityDesktop'].map((target) => ({
+      kind: 'install', target, category: 'machine', detail: { step: 'install', reason: 'disk-full' },
+    })))
+    const counts = countersOf(...events.filter((event) => event !== null))
+    expect(counts).toEqual({ 'j~ag~in~disk': 1, 'j~agd~in~disk': 1 })
+    const request = buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...counts })
+    expect(request).toBe(sharedSample + '?j=agd~in~disk~1_ag~in~disk~1')
+    expect(parseInstallDetails(request!.slice(sharedSample.length))).toEqual([
+      { label: 'Antigravity 桌面端 · 安装 · 磁盘空间不足', count: 1 },
+      { label: 'Antigravity · 安装 · 磁盘空间不足', count: 1 },
+    ])
+  })
+
+  it('ignores missing or unknown classic Antigravity targets, cancellations and successes', () => {
+    const failed = { channel: 'antigravity:install', failed: true, durationMs: 1, error: new Error('ENOSPC') }
+    for (const args of [[], ['unknown'], ['antigravity'], ['constructor'], [['cli']], [{ target: 'desktop' }]]) {
+      expect(usageEventForOperation({ ...failed, args })).toBeNull()
+    }
+    expect(usageEventForOperation({ ...failed, args: ['cli'], error: new InstallCancelledError() })).toBeNull()
+    expect(usageEventForOperation({ ...failed, args: ['desktop'], failed: false })).toBeNull()
   })
 
   it('maps only known panel tool IDs and passes codes alone to the existing observer', () => {

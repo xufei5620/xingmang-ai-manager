@@ -401,8 +401,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           notify(id, 'problem', customerSentence(error, `${spaced(id)}未能卸载，请重试或联系客服。`))
         } else {
           const progress = tasks.get(id)
-          deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined)
           const failed = await describeFailure(error, task, id)
+          if (failed.reason !== 'needs-restart') deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined)
           tasks.set(id, failed)
           failure = failed
           deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
