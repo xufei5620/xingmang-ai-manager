@@ -12,7 +12,6 @@
  * next request takes the other road.
  */
 import { networkFailureCode } from './network-failure'
-import { unsentRequestFailure } from './relay-line-fetch'
 
 type Road = 'direct' | 'session'
 
@@ -25,23 +24,40 @@ export interface DirectFirstFetchOptions {
 }
 
 /**
- * undici's own connect timeout, and the failures Node reports from connect(). An AggregateError is
- * what Node throws once every address of a host failed to connect; ETIMEDOUT alone would also be
- * a read that timed out on a connection already in use.
+ * Not relay-line-fetch.ts's table: that one reads the code alone, and EHOSTUNREACH, ENETUNREACH or
+ * ENETDOWN also ends a connection already in use, when Wi-Fi drops or a VPN is switched while the
+ * answer is on its way. So here the failure has to say that it happened while connecting.
  */
-function neverConnected(error: unknown): boolean {
+const unsentDirectCodes: ReadonlySet<string> = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT',
+  // Node checks the certificate before it hands the connection over for writing.
+  'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'CERT_UNTRUSTED', 'HOSTNAME_MISMATCH',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+])
+
+/** Chromium names no system call, so a code it also uses for a connection in use (ERR_ADDRESS_UNREACHABLE, ERR_INTERNET_DISCONNECTED) is left out. */
+const unsentSessionCodes: ReadonlySet<string> = new Set([
+  'ERR_NAME_NOT_RESOLVED', 'ERR_NAME_RESOLUTION_FAILED', 'ERR_CONNECTION_REFUSED', 'ERR_CONNECTION_TIMED_OUT',
+  'ERR_PROXY_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED',
+])
+
+function neverLeftDirectly(error: unknown): boolean {
   let current: unknown = error
   for (let depth = 0; depth < 5 && current !== null && typeof current === 'object'; depth += 1) {
+    // What Node throws once every address of a host failed to connect.
     if (current instanceof AggregateError) return true
     const { code, syscall, cause } = current as { code?: unknown; syscall?: unknown; cause?: unknown }
-    if (code === 'UND_ERR_CONNECT_TIMEOUT' || syscall === 'connect') return true
+    if (syscall === 'connect' || (typeof code === 'string' && unsentDirectCodes.has(code))) return true
     current = cause
   }
   return false
 }
 
-function neverLeft(error: unknown): boolean {
-  return neverConnected(error) || unsentRequestFailure(error) !== null
+function neverLeft(road: Road, error: unknown): boolean {
+  if (road === 'direct') return neverLeftDirectly(error)
+  const code = networkFailureCode(error)
+  return code !== null && (unsentSessionCodes.has(code) || code.startsWith('ERR_CERT_'))
 }
 
 export function createDirectFirstFetch({ direct, session, log }: DirectFirstFetchOptions): typeof fetch {
@@ -74,7 +90,7 @@ export function createDirectFirstFetch({ direct, session, log }: DirectFirstFetc
     } catch (error) {
       // 客户点了停止、等到了时限：说明不了哪条路不通。
       if (signal?.aborted) throw error
-      if (!replayable || !neverLeft(error)) {
+      if (!replayable || !neverLeft(first, error)) {
         prefer(other, error)
         throw error
       }
@@ -85,11 +101,8 @@ export function createDirectFirstFetch({ direct, session, log }: DirectFirstFetc
       prefer(other, failure)
       return response
     } catch (error) {
-      if (signal?.aborted) throw error
-      // 两条都没连出去（多半是断网）：照头一条说原因，下次还从它开始。
-      if (neverLeft(error)) throw failure
-      prefer(other, failure)
-      throw error
+      // 两条都没走通，多半是断网：下次还从头一条开始。这一条也没连出去就照头一条说原因，说不清的照它自己的说。
+      throw !signal?.aborted && neverLeft(other, error) ? failure : error
     }
   }
 }
