@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { PaymentDialog } from './PaymentDialog'
 import { PayTwiceDialog } from './PayTwiceDialog'
 import type { PaymentRecord } from './payment-view'
+import { estimateTextWidth } from './PurchaseParts'
 
 vi.mock('../../../ui/Dialog', () => ({ Dialog: ({ children }: { children: ReactNode }) => children }))
 
@@ -98,5 +99,13 @@ describe('online payment amounts', () => {
       expect(html).toContain(price)
       expect(html).not.toContain('以付款页为准')
     }
+  })
+})
+
+describe('the balance on the payment panel', () => {
+  it('leaves room for every digit and counts a Chinese character as a full square', () => {
+    expect(estimateTextWidth('$128.50')).toBe(4.29)
+    expect(estimateTextWidth('$1,234,567.80')).toBe(7.59)
+    expect(estimateTextWidth('暂未读到')).toBe(4)
   })
 })

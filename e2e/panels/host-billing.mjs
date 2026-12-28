@@ -485,6 +485,22 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'createTopup'), [])
   })
 
+  check('the balance stays on one line in the smallest window, however long it is', async (page) => {
+    await openRecharge(page)
+    await page.setViewportSize({ width: 853, height: 498 })
+    const balance = settings(page).locator('.purchase-pay > strong')
+    for (const amount of ['$128.50', '$12,345.60', '$1,234,567.80']) {
+      const { lines, over } = await balance.evaluate((element, text) => {
+        element.textContent = text
+        element.style.setProperty('--text-width', String([...text].reduce((total, character) => total + ('.,'.includes(character) ? 0.33 : 0.66), 0)))
+        const range = document.createRange()
+        range.selectNodeContents(element)
+        return { lines: new Set([...range.getClientRects()].map(({ top }) => top)).size, over: element.scrollWidth - element.clientWidth }
+      }, amount)
+      assert.deepEqual({ lines, over }, { lines: 1, over: 0 }, amount)
+    }
+  })
+
   check('the payment window says how much of the recharge is a gift, from waiting until it arrived', async (page) => {
     await openRecharge(page, { offer: { discounts: { 60: 0.8 } }, gifts: { 60: 12 } })
     await option(page, '$60').click()

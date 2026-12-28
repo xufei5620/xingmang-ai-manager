@@ -9,10 +9,10 @@
 .purchase-methods > .balance { flex: 1.32; padding: 0 13px; gap: 8px; }
 .purchase-methods > button:disabled { opacity: .5; cursor: default; }
 /* 右边这块上面是照片，深色界面里也是同一张亮的照片，所以照片上的字不跟着换颜色 */
-.purchase-pay { flex: 1; min-width: 0; display: flex; flex-direction: column; border-radius: 18px; padding: 19px 8px 8px; color: #16243d; background-size: cover; background-position: 50% 22%; box-shadow: 0 0 0 1px #14284a1a, 0 10px 28px #12294d26; }
+.purchase-pay { flex: 1; min-width: 0; container-type: inline-size; display: flex; flex-direction: column; border-radius: 18px; padding: 19px 8px 8px; color: #16243d; background-size: cover; background-position: 50% 22%; box-shadow: 0 0 0 1px #14284a1a, 0 10px 28px #12294d26; }
 .purchase-pay > :is(span, strong) { padding: 0 12px; }
 .purchase-pay > span { font-size: 14px; color: #33486a; }
-.purchase-pay > strong { font-size: 36px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.purchase-pay > strong { font-size: clamp(14px, calc((100cqi - 24px) / var(--text-width)), 36px); font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .purchase-bill { margin-top: auto; padding: 10px 12px 12px; border-radius: 13px; background: var(--card); color: var(--ink); box-shadow: 0 0 0 1px #14284a14, 0 6px 18px #0b1a3333; }
 .purchase-bill dl { margin: 0; font-variant-numeric: tabular-nums; }
 .purchase-bill dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 26px; line-height: 26px; font-size: 14px; }
