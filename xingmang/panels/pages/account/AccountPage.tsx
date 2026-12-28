@@ -5,7 +5,7 @@ import { FailureLine } from '../settings/SettingsParts'
 import { useSettingsAction, type SettingsActionResult } from '../settings/use-settings-action'
 import { Avatar } from '../../ui/Avatar'
 import { classNames } from '../../ui/class-names'
-import { Button, IconButton, Switch } from '../../ui/controls'
+import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { countCharacters, findNameProblem, maximumNameLength } from './account-state'
 import type { AccountDevices, AccountProfile } from './types'
@@ -15,8 +15,9 @@ export interface AccountPageProps {
   profile: AccountProfile
   /** 不给就没有“登录设备”这一段，历史账号没有。 */
   devices?: AccountDevices
-  /** 不给就不显示这一行。 */
-  rememberPassword?: boolean
+  /** 不支持就不给，暂时读不到给 null。 */
+  rememberPassword?: boolean | null
+  clearingPassword?: boolean
   /** 不给就没有铅笔，不能改名。 */
   onRename?(name: string): Promise<SettingsActionResult>
   /** 正在改的昵称，没在改是 undefined。放在外面，改到一半去看别的页，回来还在。 */
@@ -29,7 +30,7 @@ export interface AccountPageProps {
   onChangePassword?(): void
   /** 找回密码后新密码没设上，要提醒客户再设一次。 */
   needsNewPassword?: boolean
-  onRememberPasswordChange(remember: boolean): void
+  onRememberPasswordChange(remember: false): void
   onReloadDevices(): void
   onSignOutDevice(id: string): Promise<SettingsActionResult>
   onSignOutOthers(): Promise<SettingsActionResult>
@@ -165,7 +166,13 @@ export function AccountPage(props: AccountPageProps) {
           <SettingsHeading>安全</SettingsHeading>
           <SettingsCard>
             {onChangePassword && <SettingsRow title="密码" description={props.needsNewPassword ? '新密码尚未设置成功' : profile.hasPassword ? undefined : '未设置'}><Button onClick={onChangePassword}>{props.needsNewPassword ? '设置新密码' : profile.hasPassword ? '修改密码' : '设置密码'}</Button></SettingsRow>}
-            {profile.hasPassword && props.rememberPassword !== undefined && <SettingsRow title="记住密码"><Switch label="记住密码" checked={props.rememberPassword} onChange={props.onRememberPasswordChange} /></SettingsRow>}
+            {profile.hasPassword && props.rememberPassword !== undefined && (
+              <SettingsRow title="记住密码" description={props.rememberPassword === null
+                ? '暂时无法确认是否已记住密码，请重新打开账号资料'
+                : props.rememberPassword ? '这台电脑已记住密码' : '如需记住密码，请在下次登录时勾选“记住密码”'}>
+                {props.rememberPassword && <Button aria-label="清除已记住的密码" disabled={props.clearingPassword} onClick={() => props.onRememberPasswordChange(false)}>{props.clearingPassword ? '正在清除' : '清除'}</Button>}
+              </SettingsRow>
+            )}
           </SettingsCard>
         </>
       )}

@@ -47,7 +47,7 @@ function installFakeBridge() {
       route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
       ...setup.privacy,
     },
-    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: '',
+    unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: setup.instructions ?? '',
   }
   const setSnapshot = (next) => { snapshot = next; emit('settings', { type: 'settings-changed', snapshot }) }
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
@@ -68,8 +68,16 @@ function installFakeBridge() {
     account: {
       getSession: async () => ok(session()),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
-      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: remembered }),
-      clearRememberedLogin: record('clearRemembered', async () => { remembered = false; return ok({ cleared: true }) }),
+      getRememberedLogin: async () => {
+        if (setup.rememberedReadFails) return fail('SERVER_ERROR', '暂时读不到')
+        if (!remembered) return record('readAfterClear', () => ok({ identifier: null, hasStoredCredential: false }))()
+        return ok({ identifier: 'demo', hasStoredCredential: true })
+      },
+      clearRememberedLogin: record('clearRemembered', async () => {
+        if (setup.clearFails) return fail('SERVER_ERROR', '密码未能清除，请重试')
+        remembered = false
+        return ok({ cleared: true })
+      }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
       sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
       resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
@@ -82,7 +90,6 @@ function installFakeBridge() {
       cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
-      getRememberedLogin: async () => ok({ identifier: 'demo', hasStoredCredential: true }),
       listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
       removeSavedAccount: record('removeAccount', async ({ savedAccountId }) => {
         savedAccounts = savedAccounts.filter((entry) => entry.savedAccountId !== savedAccountId)
@@ -97,7 +104,7 @@ function installFakeBridge() {
         emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
         return ok({ status: 'authenticated', session: session() })
       }),
-      listLoginDevices: async () => ok(devices),
+      listLoginDevices: record('listLoginDevices', () => ok(devices)),
       revokeLoginDevice: record('revoke', async ({ deviceSessionId }) => { devices = devices.filter((device) => device.deviceSessionId !== deviceSessionId); return ok({ revokedDeviceSessionId: deviceSessionId, current: false, sessionRevision: 1 }) }),
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: { ...session(), authenticated: false, account: null, sessionRevision: 2 } })
@@ -264,6 +271,49 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '保存' }).click()
     await page.getByText('昵称已修改').waitFor()
     assert.deepEqual(await called(page, 'rename'), [[{ displayName: '新名字' }]])
+  })
+
+  check('clearing a remembered password leaves instructions instead of an unusable switch', async (page) => {
+    await openSettings(page, { held: 'clearRemembered' })
+    await settings(page).getByText('demo@example.com').waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    const clear = settings(page).getByRole('button', { name: '清除已记住的密码' })
+    await clear.evaluate((button) => { button.click(); button.click() })
+    assert.equal(await clear.isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await settings(page).getByText(/下次登录时勾选/).waitFor()
+    assert.equal(await clear.count(), 0)
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    assert.deepEqual(await called(page, 'clearRemembered'), [[]])
+  })
+
+  check('clearing a remembered password keeps the profile mounted and the device list intact', async (page) => {
+    await openSettings(page, { held: 'readAfterClear' })
+    const device = settings(page).getByText('Mac · Chrome')
+    await device.waitFor()
+    await device.evaluate((row) => { window.fakeHost.shownDevice = row })
+    await settings(page).getByRole('button', { name: '清除已记住的密码' }).click()
+    // 本机回读还没完成或这一行已经就地更新，两种做法都不能让其余资料消失。
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'readAfterClear')
+      || document.body.innerText.includes('下次登录时勾选'))
+    await page.evaluate(() => window.fakeHost.release())
+    await settings(page).getByText(/下次登录时勾选/).waitFor()
+    assert.equal(await device.evaluate((row) => row === window.fakeHost.shownDevice), true)
+    assert.deepEqual(await called(page, 'listLoginDevices'), [[]])
+  })
+
+  check('a failed remembered password read or clear never claims the password is gone', async (page) => {
+    await openSettings(page, { rememberedReadFails: true })
+    await settings(page).getByText('demo@example.com').waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '记住密码' }).count(), 0)
+    assert.equal(await settings(page).getByText(/下次登录时勾选/).count(), 0)
+    await settings(page).getByText(/暂时无法确认是否已记住密码/).waitFor()
+    await openSettings(page, { clearFails: true })
+    const clear = settings(page).getByRole('button', { name: '清除已记住的密码' })
+    await clear.click()
+    await page.getByText('密码未能清除，请重试').waitFor()
+    assert.equal(await clear.isEnabled(), true)
+    assert.equal(await settings(page).getByText(/下次登录时勾选/).count(), 0)
   })
 
   check('a profile that could not be read can be read again', async (page) => {
@@ -560,6 +610,31 @@ export default function register({ check, open, visit }) {
     assert.deepEqual((await called(page, 'updateSettings')).slice(0, 4), [[{ reduceMotion: true }], [{ largeText: true }], [{ highContrast: true }], [{ hardwareAcceleration: false }]])
   })
 
+  check('reducing motion stops window animations and resetting still respects the system', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await openSettings(page, {}, '外观设置')
+    const toggle = settings(page).getByRole('switch', { name: '减少动画' })
+    const motion = () => page.evaluate(() => {
+      const probe = document.createElement('div')
+      probe.style.cssText = 'animation: xm-rise 2s; transition: opacity 2s'
+      document.querySelector('.xm-app').append(probe)
+      const style = getComputedStyle(probe)
+      const result = [style.animationName, style.transitionProperty]
+      probe.remove()
+      return result
+    })
+    await toggle.waitFor()
+    assert.deepEqual(await motion(), ['xm-rise', 'opacity'])
+    await toggle.click()
+    await page.waitForFunction(() => document.documentElement.dataset.reducedMotion === 'true')
+    assert.deepEqual(await motion(), ['none', 'none'])
+    await settings(page).getByRole('button', { name: '恢复默认' }).click()
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-reduced-motion'))
+    assert.deepEqual(await motion(), ['xm-rise', 'opacity'])
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    assert.deepEqual(await motion(), ['none', 'none'])
+  })
+
   check('a setting that was not saved goes back and says so', async (page) => {
     await openSettings(page, { saveFails: true }, '网络设置')
     await settings(page).getByRole('radio', { name: '线路 2' }).click()
@@ -574,6 +649,18 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByRole('switch', { name: '开机自动启动' }).count(), 0)
   })
 
+  check('unavailable statistics do not hide available privacy controls or send changes', async (page) => {
+    await openSettings(page, { unavailable: ['shareUsageStatistics'] }, '数据隐私')
+    const errors = settings(page).getByRole('switch', { name: '自动发送错误报告' })
+    await errors.waitFor()
+    assert.equal(await settings(page).getByRole('switch', { name: '匿名使用统计' }).count(), 0)
+    await errors.click()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: false }]])
+    await openSettings(page, {}, '数据隐私')
+    await settings(page).getByRole('switch', { name: '匿名使用统计' }).click()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ shareUsageStatistics: false }]])
+  })
+
   check('the working folder and the instructions are saved', async (page) => {
     await openSettings(page, {}, '对话偏好')
     await settings(page).getByRole('button', { name: '更改' }).click()
@@ -584,6 +671,27 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await settings(page).getByText('回答尽量简洁').waitFor()
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: '回答尽量简洁' }]])
+  })
+
+  check('existing long instructions can be edited and saved up to the host limit', async (page) => {
+    const instructions = '旧'.repeat(1800)
+    await openSettings(page, { instructions }, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    const input = dialog.getByRole('textbox', { name: '自定义指令' })
+    const save = dialog.getByRole('button', { name: '保存' })
+    assert.equal(await input.inputValue(), instructions)
+    const limit = instructions + '🌟'.repeat(200)
+    await input.fill(limit + '多')
+    assert.equal(await save.isDisabled(), true)
+    await input.fill(limit)
+    assert.equal(await save.isEnabled(), true)
+    assert.match(await dialog.innerText(), /2,000 \/ 2,000/)
+    assert.match(await dialog.innerText(), /Claude Code.*Codex.*Grok/)
+    assert.match(await dialog.innerText(), /不适用于内置 DeepSeek/)
+    await save.click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: limit }]])
   })
 
   check('instructions half written are asked about before the settings close', async (page) => {
@@ -1051,10 +1159,13 @@ export default function register({ check, open, visit }) {
     const panel = settings(page)
     const automatic = panel.getByRole('switch', { name: '自动下载更新' })
     await automatic.waitFor()
+    const startup = panel.getByRole('switch', { name: '启动时检查更新' })
+    assert.equal(await startup.count(), 0)
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: true }))
     await panel.getByText('已暂停自动更新', { exact: true }).waitFor()
     assert.equal(await panel.getByText('已是最新版本').count(), 0)
     assert.equal(await automatic.count(), 0)
+    assert.equal(await startup.count(), 0)
     await panel.getByRole('button', { name: '检查更新' }).click()
     await panel.getByText('有新版本 v1.0.1').waitFor()
     assert.equal((await called(page, 'download')).length, 0)

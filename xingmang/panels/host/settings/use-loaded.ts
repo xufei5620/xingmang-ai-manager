@@ -21,12 +21,13 @@ export async function settle<T, TCode extends string>(call: () => Promise<UiResu
 /**
  * 读一份数据。`load` 变了就重新读，旧的那次晚回来也不算（AGENTS.md T6）。
  * `refresh` 是后台重读：读到之前照旧显示原来的，读不到也不拿失败盖掉它。`retry` 从转圈开始。
+ * `refreshAfterWrite` 先把已确认写入的部分更新到当前值，再后台核对，避免慢查询或失败让旧操作重新可用。
  * 只有可安全重读的远端查询才开启 retryOnReconnect，且仅重试允许重试的网络错误。
  */
 export function useLoaded<T, TCode extends string>(
   load: () => Promise<UiResult<T, TCode>>,
   { retryOnReconnect = false }: { readonly retryOnReconnect?: boolean } = {},
-): { readonly data: Loaded<T>; refresh(): void; retry(): void } {
+): { readonly data: Loaded<T>; refresh(): void; refreshAfterWrite(update: (value: T) => T): void; retry(): void } {
   const [data, setData] = useState<Loaded<T>>({ status: 'loading' })
   const latest = useLatestRequest()
   const reconnect = useRef<'idle' | 'reading' | 'reconnected' | 'failed'>('idle')
@@ -61,6 +62,10 @@ export function useLoaded<T, TCode extends string>(
     }
   }, [latest, read, retryOnReconnect])
   const refresh = useCallback(() => read(true), [read])
+  const refreshAfterWrite = useCallback((update: (value: T) => T) => {
+    setData((shown) => shown.status === 'ready' ? { status: 'ready', value: update(shown.value) } : shown)
+    read(true)
+  }, [read])
   const retry = useCallback(() => read(false), [read])
-  return { data, refresh, retry }
+  return { data, refresh, refreshAfterWrite, retry }
 }
