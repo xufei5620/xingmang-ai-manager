@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { previewLegalDocuments } from '../../fixtures/login'
 import { ApiKeysPage } from './ApiKeysPage'
-import { DataPage, type DataDialog } from './DataPage'
+import { DataPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
@@ -44,14 +45,17 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog }): string {
-  return renderToStaticMarkup(<DataPage {...change} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
+function drawData(legalDocuments?: typeof previewLegalDocuments): string {
+  return renderToStaticMarkup(<DataPage legalDocuments={legalDocuments} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
-  it('offers the open source licenses only when they can be read, and never through a dead dialog', () => {
-    expect(drawData({ initialDialog: 'licenses' })).not.toContain('开源许可')
-    expect(drawData({ onReadLicenses: async () => ({ ok: true, text: '' }) })).toContain('查看开源许可')
+  it('keeps logs and available legal documents on the privacy page without a license row', () => {
+    const html = drawData(previewLegalDocuments)
+    expect(html).toContain('查看运行日志')
+    expect(html).toContain('查看用户协议和隐私政策')
+    expect(html).not.toContain('开源许可')
+    expect(drawData()).not.toContain('查看用户协议和隐私政策')
   })
 
   it('tells reading, failed and empty apart in the key list', () => {
