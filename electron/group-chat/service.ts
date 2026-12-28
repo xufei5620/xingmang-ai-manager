@@ -1165,7 +1165,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }): void {
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
-    member.failure = outcome.failure ?? null
+    // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
+    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
     live.activity = null
@@ -1398,9 +1399,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return
     }
     const { requestId } = request
-    // 拒绝没送到不能改问客户，也不能一直等。工具已收下、先发来「已处理」就不用再停。
+    // 关闭卡片不代表工具收到了拒绝。只有核过回执才撤掉这次等待。
     const stopIfPending = (): void => {
       if (live.listening && live.turnId === turnId && clearDenial(live, requestId) && member.state !== 'stopping') {
+        member.failure = groupChatFailure(new GroupChatError('REQUEST_EXPIRED', '未能确认工具收到拒绝答复，本次任务未完成'))
         void stopMember(scope, group, member)
       }
     }
@@ -1440,7 +1442,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   function applyTurnEvent(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: GroupChatTurnEvent): void {
     if (event.type === 'request-resolved') {
-      clearDenial(live, event.requestId)
+      if (event.confirmed) clearDenial(live, event.requestId)
       live.requests = live.requests.filter((request) => request.requestId !== event.requestId)
       if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
       emit(scope, group)

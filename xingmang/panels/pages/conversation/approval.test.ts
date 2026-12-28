@@ -55,6 +55,16 @@ describe('what an approval card may offer', () => {
     expect(describeApproval(details({ kind: 'edit-file', files: outside, showCommandReasons: [{ code: 'outside-project-folder' }] })).tags).toHaveLength(1)
   })
 
+  it('never counts the known outside files as the whole patch', () => {
+    const outside = { displayName: 'outside.html', outsideProjectFolder: true }
+    const another = { ...outside, displayName: 'outside.css' }
+    for (const files of [[outside], [outside, another], [file, outside], [outside, file]]) {
+      const view = describeApproval(details({ kind: 'edit-file', complete: false, files, command: undefined }))
+      expect(view).toMatchObject({ title: '修改文件', canAllow: false, files, statement: { text: '在项目文件夹以外，不能批准' } })
+    }
+    expect(describeApproval(details({ kind: 'edit-file', files: [file] }))).toMatchObject({ title: '修改 1 个文件', canAllow: true })
+  })
+
   it('explains a blocked move even when its file list cannot be shown safely', () => {
     const blocked = details({ kind: 'edit-file', complete: false, command: undefined, showCommandReasons: [{ code: 'outside-project-folder' }] })
     expect(describeApproval(blocked)).toMatchObject({

@@ -28,7 +28,7 @@ export type GroupChatTurnEvent =
       /** 认得准是「只写这几个文件」才给；命令、删除、看不明白的给 null，交给客户。 */
       readonly writeTargets: GroupChatWriteTargets | null
     }
-  | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string }
+  | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string; readonly confirmed?: boolean }
   | { readonly type: 'completed'; readonly conversationId: string; readonly turnId: string; readonly answer: string }
   | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean }
   | {

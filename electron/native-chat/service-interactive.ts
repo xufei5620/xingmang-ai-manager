@@ -31,7 +31,8 @@ export interface NativeChatPromptOptions {
   readonly isCurrent: () => boolean
   readonly isAccountCurrent?: () => boolean
   readonly now: () => string
-  readonly emit: (event: ChatDomainEvent) => void
+  /** A card can also close on error or expiry. Only a matching tool reply confirms delivery. */
+  readonly emit: (event: ChatDomainEvent, receipt?: 'confirmed') => void
   readonly onChange?: () => void
   readonly onUnrecognizedApproval?: (signature: string) => void
   /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
@@ -196,7 +197,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     options.onQuestion?.(current.request, answer, answer ? undefined : 'expired')
   }
 
-  function resolve(current: Entry): void {
+  function resolve(current: Entry, receipt?: 'confirmed'): void {
     if (queue[0] !== current) return
     record(current, null)
     if (queue[0] !== current) return
@@ -204,7 +205,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     position = queue.length ? position + 1 : 1
     if (!isCurrent()) return
     const next = queue[0]
-    emit({ ...eventScope, type: 'interactive-request-resolved', requestId: current.request.requestId })
+    emit({ ...eventScope, type: 'interactive-request-resolved', requestId: current.request.requestId }, receipt)
     if (next && queue[0] === next) show()
     onChange?.()
   }
@@ -332,7 +333,7 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
       if (!(isAccountCurrent ?? options.isCurrent)()) return failed('ACCOUNT_SWITCHED')
     } else {
       if (closed || queue[0] !== current || !isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
-      resolve(current)
+      resolve(current, error ? undefined : 'confirmed')
     }
     return error ?? {
       ok: true,

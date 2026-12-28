@@ -226,7 +226,7 @@ export function requestOf(group: GroupChatView, member: GroupChatMemberView): st
 export function describeUnfinished(member: GroupChatMemberView): FailureView | undefined {
   if (member.stopUnconfirmed) return { title: '未确认停止', detail: `${member.displayName} 可能仍在运行`, actionLabel: '再次停止' }
   const actionLabel = member.hasProgress ? '继续' : '重试'
-  if (member.state === 'stopped') return { title: '已停止', detail: undefined, actionLabel }
+  if (member.state === 'stopped') return { title: '已停止', detail: member.failure?.customerMessage, actionLabel }
   if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
   if (member.state !== 'failed') return undefined
   return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }

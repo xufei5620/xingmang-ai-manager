@@ -123,14 +123,26 @@ function singleFile(args: Record<string, unknown>): unknown {
   return fields.length === 1 ? args[fields[0]] : undefined
 }
 
+// Windows may report either side with a long-path prefix. Other device
+// namespaces cannot be compared reliably without opening the destination.
+function pathForOutsideCheck(value: string): string | null {
+  if (process.platform !== 'win32') return value
+  const plain = value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, '').replace(/^\\\\\?\\UNC\\/i, '\\\\')
+  // A verbatim path does not interpret ".." like a normal path.
+  if (plain !== value && path.normalize(plain) !== plain) return null
+  if (/^(?:[\\/]{2}[.?][\\/]|[\\/]\?\?[\\/]|[a-z]:(?![\\/]))/i.test(plain)) return null
+  return plain
+}
+
 // Negative evidence only. Never open or preview the file outside the project,
 // and never use a normalized name as proof that an operation can be allowed.
 function outsideFile(project: string | undefined, file: unknown): ChatApprovalFileItem | null {
   if (!project || !path.isAbsolute(project) || typeof file !== 'string' || !file || file.length > 4096
-    || file.includes('\0') || (process.platform !== 'win32' && file.includes('\\'))
-    || (process.platform === 'win32' && /^[a-z]:(?![\\/])/i.test(file))) return null
-  const target = path.resolve(project, file)
-  const relative = path.relative(project, target)
+    || file.includes('\0') || (process.platform !== 'win32' && file.includes('\\'))) return null
+  const base = pathForOutsideCheck(project)
+  const candidate = pathForOutsideCheck(file)
+  if (!base || !candidate) return null
+  const relative = path.relative(base, path.resolve(base, candidate))
   if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return null
   const leaf = path.basename(file)
   const safe = visible(leaf, 255) && !/[<>:"|?*\t\n]|[. ]$/.test(leaf) && leaf === leaf.trim()
@@ -359,17 +371,16 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
         if (patch && !patch.scopes) named = patch.items
       }
       if (!fileChanges && Array.isArray(changes) && changes.length <= 64) {
+        let outsideMove = false
         for (const change of changes) {
           if (!isRecord(change) || !isRecord(change.kind) || (change.kind.type !== 'add' && change.kind.type !== 'update')) continue
           const outside = outsideFile(projectPath, change.path)
           if (outside) named.push(outside)
-          // A move with an unverified destination must not look like a
-          // complete list of files. Only the reason for refusal is certain.
-          if (outsideFile(projectPath, change.kind.move_path)) {
-            showCommandReasons.push({ code: 'outside-project-folder' })
-            break
-          }
+          // Only the reason is certain for a move, but later entries may
+          // still name other blocked writes that the customer should see.
+          outsideMove ||= !!outsideFile(projectPath, change.kind.move_path)
         }
+        if (outsideMove) showCommandReasons.push({ code: 'outside-project-folder' })
       }
       if (deleting && scopes) trashDisposition = 'permanent'
     } else {

@@ -156,7 +156,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       case 'question-opened':
         return emit({ ...turn, type: 'request-opened', request: event.request, writeTargets: null })
       case 'request-closed':
-        return emit({ type: 'request-resolved', conversationId, requestId: event.requestId })
+        return emit({ type: 'request-resolved', conversationId, requestId: event.requestId, confirmed: event.confirmed })
       case 'completed':
         return end({ ...turn, type: 'completed', answer: event.answer }, event.toolClosed)
       case 'stopped':

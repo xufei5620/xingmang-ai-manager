@@ -93,7 +93,8 @@ export function describeApproval(details: ChatApprovalDetails): ApprovalView {
   const statement = outside ? { text: '在项目文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
   return {
     icon: icons[details.kind],
-    title: titleFor(details),
+    // 越界时只能列出确认不能改的文件，不能把这份清单当成整次修改的总数。
+    title: outside ? '修改文件' : titleFor(details),
     statement,
     danger: details.kind === 'delete-file' || details.kind === 'ambiguous-delete',
     tags: tagsFor(details),

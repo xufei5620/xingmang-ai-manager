@@ -2,7 +2,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFakeNativeChatAdapter, type FakeNativeChatAdapter } from '../native-chat/fake-adapter.test-support'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { connectHostedChats } from '../native-chat/internal/hosted-chats'
+import { createChatDomain } from '../native-chat/service'
+import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
@@ -578,6 +582,58 @@ describe('stopping', () => {
 })
 
 describe('approvals', () => {
+  it.each(['delivery error', 'wrong receipt'] as const)('stops only the affected AI when the native queue closes without confirming a refusal: %s', async (failure) => {
+    const tools = new Map<string, FakeNativeChatAdapter>()
+    const currentLease = () => lease
+    const chat = createChatDomain({
+      currentLease, store: createNativeChatIndexStore(path.join(root, 'chats')),
+      chooseFolder: async () => null, defaultProjectPath: () => path.join(root, 'workspace'),
+      listAccountModels: async () => ['fake-model-standard'],
+      createRuntime({ providerId, conversationId }) {
+        const adapter = createFakeNativeChatAdapter({
+          providerId: providerId === 'dsh' ? 'deepseek' : providerId,
+          defaultScript: providerId === 'claude' ? {
+            requireApproval: { approvalId: 'write', toolName: 'write', summary: '写文件', arguments: { file_path: '../outside.html', content: 'x' } },
+          } : { completionText: '已完成' },
+        })
+        if (conversationId) tools.set(providerId, adapter)
+        if (providerId === 'claude') {
+          if (failure === 'delivery error') adapter.setRespondApprovalError(new Error('offline'))
+          else vi.spyOn(adapter, 'respondApproval').mockResolvedValue({ accepted: true, approvalId: 'other', decision: 'deny' })
+        }
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
+      },
+    })
+    const chats = connectHostedChats({ currentLease, home: chat, hidden: chat })
+    const native = chats.port('group')
+    const receipts: boolean[] = []
+    native.subscribe(event => {
+      if (event.type === 'request-closed') receipts.push(event.confirmed === true)
+    })
+    const hosted = createHostedGroupChatPort({ port: native, readImage: vi.fn() })
+    const stop = vi.spyOn(hosted, 'stop')
+    const log = vi.fn()
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() }, log })
+    try {
+      const { groupId } = data(await service.start(startInput({ providerIds: ['claude', 'codex'] })))
+      await until(() => expect(log).toHaveBeenCalledWith('respond', 'REQUEST_EXPIRED'))
+      expect(receipts).toEqual([false])
+      expect(stop).toHaveBeenCalledTimes(1)
+      const group = await untilStates(groupId, { claude: 'stopped', codex: 'ready' })
+      expect(group.members[0]).toMatchObject({
+        pendingRequest: null, failure: { customerMessage: expect.stringContaining('未能确认') },
+      })
+      expect(tools.get('claude')?.getCalls().stopTurn).toHaveLength(1)
+      expect(tools.get('codex')?.getCalls().stopTurn).toHaveLength(0)
+      for (const adapter of tools.values()) expect(adapter.getCalls().sendMessage).toHaveLength(1)
+    } finally {
+      await service.prepareToQuit()
+      hosted.dispose()
+      await chats.dispose()
+    }
+  })
+
   async function hostedApprovals(providerIds: string[]) {
     const chats = createFakeHostedChatPort({ origin: 'group', lease })
     const hosted = createHostedGroupChatPort({ port: chats.port, readImage: vi.fn() })

@@ -576,6 +576,83 @@ describe('native chat interactive prompts', () => {
       } })
     })
 
+    it.runIf(process.platform === 'win32')('never treats a Windows long path spelling as proof of an outside write or permission to write', () => {
+      const file = path.join(root, 'index.html')
+      fs.writeFileSync(file, 'old')
+      expect(build('Write', { file_path: file, content: 'new' }).approval).toMatchObject({
+        complete: true, files: [{ displayName: 'index.html', outsideProjectFolder: false }],
+      })
+      for (const [project, target] of [
+        [root, path.toNamespacedPath(file)], [path.toNamespacedPath(root), file],
+        ['\\\\server\\share\\work', '\\\\?\\UNC\\server\\share\\work\\index.html'],
+        ['\\\\?\\UNC\\server\\share\\work', '\\\\server\\share\\work\\index.html'],
+        [root, path.toNamespacedPath(root) + '\\..\\unknown.txt'],
+        [root, '\\\\.\\' + file], [root, '\\\\?\\Volume{unknown}\\index.html'],
+      ]) {
+        for (const [toolName, args] of [
+          ['Write', { file_path: target, content: 'new' }],
+          ['fileChange', { changes: [{ path: target, kind: { type: 'update' } }] }],
+          ['fileChange', { changes: [{ path: 'old.txt', kind: { type: 'update', move_path: target } }] }],
+          ['apply_patch', { input: '*** Begin Patch\n*** Update File: ' + target + '\n@@\n-old\n+new\n*** End Patch' }],
+        ] as const) {
+          expect(buildNativeApproval({ ...permission, toolName, arguments: args }, project)).toMatchObject({
+            writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] },
+          })
+        }
+      }
+      const outside = path.join(root + '-other', 'index.html')
+      for (const [project, target] of [[root, path.toNamespacedPath(outside)], [path.toNamespacedPath(root), outside]]) {
+        expect(buildNativeApproval({ ...permission, toolName: 'Write', arguments: { file_path: target } }, project)).toMatchObject({
+          writeTargets: null, fileChanges: null, approval: {
+            complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+          },
+        })
+      }
+    })
+
+    it.runIf(process.platform === 'win32')('never marks random local paths as outside just for their Windows prefix', () => {
+      fc.assert(fc.property(fc.array(fc.nat(), { maxLength: 8 }), parts => {
+        const file = path.join(root, ...parts.map(String), 'new.txt')
+        const result = build('Write', { file_path: path.toNamespacedPath(file) })
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] } })
+      }))
+    })
+
+    it('refuses a whole mixed patch in either order and only names the blocked leaves', async () => {
+      const add = (name: string) => ({ path: name, kind: { type: 'add' }, diff: 'private text' })
+      const inside = add('inside.html')
+      const outside = add('../private/other.html')
+      for (const changes of [[inside, outside], [outside, inside], [outside, inside, add('../private/more.css')]]) {
+        const files = changes.filter(change => change !== inside).map(change => ({
+          displayName: path.basename(change.path), outsideProjectFolder: true,
+        }))
+        const input = ['*** Begin Patch', ...changes.flatMap(change => ['*** Add File: ' + change.path, '+' + change.diff]), '*** End Patch'].join('\n')
+        for (const [toolName, args] of [['fileChange', { changes }], ['apply_patch', { input }]] as const) {
+          const result = build(toolName, args)
+          expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: { kind: 'edit-file', complete: false } })
+          expect(result.approval.files).toEqual(files)
+          expect(JSON.stringify(result.approval)).not.toContain('private')
+          const p = fixture()
+          p.add({ ...permission, toolName, arguments: args })
+          expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+          expect(p.guard.respondApproval).not.toHaveBeenCalled()
+        }
+      }
+    })
+
+    it('still names blocked writes after a move whose destination cannot be listed', () => {
+      const move = { path: 'inside.html', kind: { type: 'update', move_path: '../private/destination.html' } }
+      const add = { path: '../private/outside.css', kind: { type: 'add' } }
+      for (const changes of [[move, add], [add, move], [move, move, add]]) {
+        const result = build('fileChange', { changes })
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+          kind: 'edit-file', complete: false, files: [{ displayName: 'outside.css', outsideProjectFolder: true }],
+          showCommandReasons: [{ code: 'outside-project-folder' }],
+        } })
+        expect(JSON.stringify(result.approval)).not.toMatch(/private|destination|inside/)
+      }
+    })
+
     it('does not mistake an unclear local write for an outside one or reveal unsafe names', () => {
       for (const args of [
         { file_path: 'index.html', newOption: true }, { file_path: 'x.html', path: '../outside.html' },

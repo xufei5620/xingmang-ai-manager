@@ -37,6 +37,13 @@ describe('group chat state', () => {
     expect(describeUnfinished(createMockGroupChatMember('codex'))).toBeUndefined()
   })
 
+  it('explains an automatic stop without adding a reason to a manual stop', () => {
+    const stopped = createMockGroupChatMember('claude', { state: 'stopped', hasProgress: true, failure: null })
+    const failure = { code: 'REQUEST_EXPIRED', customerMessage: '未能确认工具收到拒绝答复，本次任务未完成', retryable: false }
+    expect(describeUnfinished({ ...stopped, failure })).toEqual({ title: '已停止', detail: failure.customerMessage, actionLabel: '继续' })
+    expect(describeUnfinished(stopped)?.detail).toBeUndefined()
+  })
+
   it('allows adopting only a settled version that is not in the project yet', () => {
     const member = createMockGroupChatMember('codex')
     const group = createMockGroupChatView()
