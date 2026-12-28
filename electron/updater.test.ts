@@ -1245,6 +1245,39 @@ describe('service status from the update feed', () => {
     service.dispose()
   })
 
+  it('never reopens a feature from a stale, incomplete or conflicting snapshot after restart', () => {
+    const service = createUpdaterService(new FakeUpdater(), { currentVersion: '1.0.0', isPackaged: true })
+    const switchesUpdatedAt = '2026-09-23T06:00:00.000Z'
+    const off = {
+      switchesUpdatedAt, featuresOff: [{ feature: 'canvas-runtime' as const }],
+      knownIssues: [{ page: 'home' as const, message: '请稍后再试。' }], paymentMethodsOff: [],
+    }
+    service.restoreServiceSwitches(off)
+    const clear = { maintenance: null, knownIssues: [], featuresOff: [], paymentMethodsOff: [] }
+    const next = '2026-09-23T06:00:00.001Z'
+    for (const status of [
+      { ...clear, switchesUpdatedAt: '2026-09-23T05:59:59.999Z', updatedAt: next },
+      { ...clear, switchesUpdatedAt },
+      clear,
+      { maintenance: null, switchesUpdatedAt: next, featuresOff: [] },
+    ]) {
+      service.setServiceStatus(status)
+      expect(service.getState().featuresOff).toEqual(['canvas-runtime'])
+      expect(service.getState().knownIssues).toEqual(off.knownIssues)
+    }
+    service.setServiceStatus({ ...clear, switchesUpdatedAt: next, releaseGuardRejected: 'signature' })
+    expect(service.getState().featuresOff).toEqual([])
+    expect(service.getState().knownIssues).toEqual([])
+    service.setServiceStatus({ ...off, maintenance: null })
+    expect(service.getState().featuresOff).toEqual([])
+    service.dispose()
+  })
+
+  // The updater receives complete, persisted snapshots from the host. An
+  // explicit release is a later snapshot with empty lists, never an omission.
+  const storedSwitches = { switchesUpdatedAt: '2026-09-23T06:00:00.000Z', featuresOff: [], paymentMethodsOff: [], knownIssues: [] }
+  const releasedSwitches = { ...storedSwitches, switchesUpdatedAt: '2026-09-23T06:00:00.001Z' }
+
   it('carries only the known issues for this version and package, and keeps them across a failed read', () => {
     const client = new FakeUpdater()
     const service = createUpdaterService(client, { currentVersion: '0.2.23', isPackaged: true, platform: 'win32', arch: 'x64' })
@@ -1254,6 +1287,7 @@ describe('service status from the update feed', () => {
 
     const status = {
       maintenance: null,
+      ...storedSwitches,
       knownIssues: [
         { page: 'recharge' as const, message: '支付宝暂时打不开，请先用微信付款。', action: 'support' as const, versions: ['0.2.23'], platforms: ['windows'] },
         { page: 'home' as const, message: '只给 Mac', platforms: ['mac'] },
@@ -1268,7 +1302,7 @@ describe('service status from the update feed', () => {
     service.setServiceStatus(null)
     expect(service.getState().knownIssues).toEqual(shown)
     // 读到了、发布者撤掉了，才收起来。
-    service.setServiceStatus({ maintenance: null })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches })
     expect(service.getState().knownIssues).toEqual([])
     expect(seen).toEqual([shown, []])
     service.dispose()
@@ -1283,6 +1317,7 @@ describe('service status from the update feed', () => {
 
     const status = {
       maintenance: null,
+      ...storedSwitches,
       featuresOff: [
         { feature: 'launch:codex' as const, platforms: ['mac'] },
         { feature: 'video-studio' as const, versions: ['0.2.23'] },
@@ -1296,7 +1331,7 @@ describe('service status from the update feed', () => {
     // 一次没读到状态文件：关掉的照样关着，坏掉的那条路不能因为这一次又开了。
     service.setServiceStatus(null)
     expect(service.getState().featuresOff).toEqual(['video-studio', 'launch:codex'])
-    service.setServiceStatus({ maintenance: null })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches })
     expect(service.getState().featuresOff).toEqual([])
     expect(seen).toEqual([['video-studio', 'launch:codex'], []])
     service.dispose()
@@ -1309,6 +1344,7 @@ describe('service status from the update feed', () => {
     const seen: unknown[] = []
     service.subscribe((state) => seen.push([state.featuresOff, state.knownIssues]))
     service.restoreServiceSwitches({
+      ...storedSwitches,
       knownIssues: [
         { page: 'chat', message: '聊天先换个型号用。' },
         { page: 'home', message: '只给 0.2.23', versions: ['0.2.23'] },
@@ -1325,10 +1361,10 @@ describe('service status from the update feed', () => {
     service.setServiceStatus(null)
     expect(service.getState().featuresOff).toEqual(['video-studio', 'launch:codex'])
     // 读到了，以读到的为准；之后再交记下的那份也不理。
-    service.setServiceStatus({ maintenance: null, featuresOff: [{ feature: 'codex-remote' }] })
+    service.setServiceStatus({ maintenance: null, ...releasedSwitches, featuresOff: [{ feature: 'codex-remote' }] })
     expect(service.getState().featuresOff).toEqual(['codex-remote'])
     expect(service.getState().knownIssues).toEqual([])
-    service.restoreServiceSwitches({ featuresOff: [{ feature: 'launch:codex' }] })
+    service.restoreServiceSwitches({ ...storedSwitches, featuresOff: [{ feature: 'launch:codex' }] })
     expect(service.getState().featuresOff).toEqual(['codex-remote'])
     expect(seen).toEqual([
       [['video-studio', 'launch:codex'], [{ page: 'chat', message: '聊天先换个型号用。' }]],
@@ -1343,7 +1379,7 @@ describe('service status from the update feed', () => {
     const listener = vi.fn()
     service.subscribe(listener)
     service.restoreServiceSwitches({})
-    service.restoreServiceSwitches({ featuresOff: [{ feature: 'video-studio', versions: ['0.2.23'] }], knownIssues: [{ page: 'all', message: '只给 Windows', platforms: ['windows'] }] })
+    service.restoreServiceSwitches({ ...storedSwitches, featuresOff: [{ feature: 'video-studio', versions: ['0.2.23'] }], knownIssues: [{ page: 'all', message: '只给 Windows', platforms: ['windows'] }] })
     expect(listener).not.toHaveBeenCalled()
     expect(service.getState()).not.toHaveProperty('featuresOff')
     expect(service.getState()).not.toHaveProperty('knownIssues')

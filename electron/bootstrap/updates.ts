@@ -18,8 +18,8 @@ import { cleanupFinishedLinuxHandoff, createLinuxUpdateHandoffRecordStore, handO
 import type { ReleaseGuardStore } from '../release-guard-store'
 import type { RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
-import { createServiceStatusMonitor, locateServiceStatusUrl, pickServiceSwitches, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
-import { createServiceSwitchesStore } from '../service-switches-store'
+import { createServiceStatusMonitor, locateServiceStatusUrl, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
+import { applyStoredServiceSwitches, createServiceSwitchesStore } from '../service-switches-store'
 import type { SystemService } from '../system-service'
 import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDirectUpdateFeed, packagedUpdateFeed, updateFeedLineFor } from '../update-feed-route'
 import { verifyUpdatePackageDigest } from '../update-package-digest'
@@ -388,19 +388,30 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     // 远程关功能、已知问题提示、充值方式开关同样记在本地（D83）：重开软件时状态文件还没读到、或者一直读不到，
     // 关掉的功能不放出来，「先这样绕过去」那句照样摆着，藏掉的付款方式也不冒出来。读不到状态文件的包不用它：
     // 那里永远不会读到新的来换掉它。
-    const serviceSwitchesStore = createServiceSwitchesStore({ filePath: path.join(managerDataDirectory, 'service-switches.json') })
+    const serviceSwitchesStore = createServiceSwitchesStore({
+      site: packageSite,
+      filePath: path.join(managerDataDirectory, `service-switches-${packageSite}.json`),
+      onConflict: () => runtimeLog.log('warn', 'updater', 'service-switches.conflict', '同一时间的远程开关内容不一致，已保留原记录'),
+    })
     const serviceSwitchesAtLaunch = serviceStatusUrl ? serviceSwitchesStore.read() : null
     if (serviceSwitchesAtLaunch) updaterService.restoreServiceSwitches(serviceSwitchesAtLaunch)
     const serviceStatusMonitor = serviceStatusUrl
       ? createServiceStatusMonitor({
         // 状态文件和更新目录在一起：更新走直连那份时，状态文件也读直连上的那份。
         // 系统代理指着已经关掉的代理软件时也照检查更新那样改直连再读一次：强制更新、撤回名单、远程开关都在这份文件里。
-        read: () => readServiceStatus({
-          url: directUpdateFeed && updateFeedLine === 'direct' ? directUpdateFeed.serviceStatusUrl : serviceStatusUrl,
-          fetch: chromiumSessionFetch(autoUpdater.netSession),
-          retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
-          restoreProxy: updateSessionDirectRetry.restoreProxy,
-        }),
+        read: async () => {
+          const status = await readServiceStatus({
+            packageSite,
+            url: directUpdateFeed && updateFeedLine === 'direct' ? directUpdateFeed.serviceStatusUrl : serviceStatusUrl,
+            fetch: chromiumSessionFetch(autoUpdater.netSession),
+            retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
+            restoreProxy: updateSessionDirectRetry.restoreProxy,
+          })
+          // 刷新和订阅都能把开关交给更新器，充值又读 lastKnown，所以要在监视器分发之前确认落盘。
+          return applyStoredServiceSwitches(status, serviceSwitchesStore, (cause) => {
+            runtimeLog.exception('updater', 'service-switches.save-failed', cause)
+          })
+        },
         onChange: (status) => {
           updaterService.setServiceStatus(status)
           const toolRouteRewriteMode = status?.toolRouteRewrite === 'merge' ? 'merge' : 'targeted'
@@ -414,13 +425,10 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
             // 撤回名单、放量、最低版本没签名或签名不对，这几项没采用（D85）：排查「撤回了怎么没生效」先看这一项。
             ...(status?.releaseGuardRejected ? { releaseGuardRejected: status.releaseGuardRejected } : {}),
           })
-          // 读成功的才记，没写型号表的那次记成没有；没读到（null）不动记下的那份。三样开关同理，一样都没写就记成空的。
+          // 读成功的才记，没写型号表的那次记成没有；没读到（null）不动记下的那份。
           if (status) {
             cliModelHintsStore.write(status.cliModels ?? null).catch((cause: unknown) => {
               runtimeLog.exception('updater', 'cli-models.save-failed', cause)
-            })
-            serviceSwitchesStore.write(pickServiceSwitches(status)).catch((cause: unknown) => {
-              runtimeLog.exception('updater', 'service-switches.save-failed', cause)
             })
           }
         },

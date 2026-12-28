@@ -1189,8 +1189,8 @@ export function createUpdaterService(
   let releaseGuard: ReleaseGuard = runtime.releaseGuardAtLaunch ?? { badVersions: [], rollout: null }
   // 本地记着的那份；读到的跟它一样就不再写盘。没记下来时清掉，下次读成功再写。
   let rememberedReleaseGuard: string | null = JSON.stringify(releaseGuard)
-  // 这次打开以后状态文件读成功过没有：读成功过，开机时记下的已知问题提示和关掉的功能就不再拿来用（D83）。
-  let serviceStatusRead = false
+  // 订阅通知和主动检查都会交回状态，先完成的那次也可能后到。只比较已经持久化的开关时间。
+  let switchesUpdatedAt: string | undefined
   // 下载换线路时也会收到检查结果，只有自动检查的兼容性提示需要静默。
   let checkMode: 'manual' | 'automatic' | null = null
   let lastProgressPercent = -1
@@ -1452,6 +1452,9 @@ export function createUpdaterService(
 
   // 这一版、这种安装包该看到的已知问题和关掉的功能，跟快照里不一样的那几项。
   const serviceSwitchesPatch = (switches: ServiceSwitches): Partial<UpdateSnapshot> => {
+    if (!switches.switchesUpdatedAt || !switches.featuresOff || !switches.knownIssues || !switches.paymentMethodsOff
+      || (switchesUpdatedAt && switches.switchesUpdatedAt <= switchesUpdatedAt)) return {}
+    switchesUpdatedAt = switches.switchesUpdatedAt
     const patch: Partial<UpdateSnapshot> = {}
     const knownIssues = resolveKnownIssuesFor(switches, runtime.currentVersion, releasePlatforms)
     if (JSON.stringify(knownIssues) !== JSON.stringify(snapshot.knownIssues ?? [])) patch.knownIssues = knownIssues
@@ -1478,10 +1481,7 @@ export function createUpdaterService(
     }
     // 已知问题跟撤回名单一样只认读成功的那份：一次没读到就收起「先这样绕过去」那句，客户会当成已经修好了。
     // 关掉的功能同理：一次没读到就放出来，坏掉的那条路又开了。重开软件时先用记在本地的那份（restoreServiceSwitches）。
-    if (status) {
-      serviceStatusRead = true
-      Object.assign(patch, serviceSwitchesPatch(status))
-    }
+    if (status) Object.assign(patch, serviceSwitchesPatch(status))
     const withdrawn = isWithdrawn(runtime.currentVersion)
     if (withdrawn !== (snapshot.currentVersionWithdrawn === true)) patch.currentVersionWithdrawn = withdrawn
     // 最低版本同样只认读成功的那份：下载新版本时这一次读超时，那层「必须更新」就整层收起，下一次读到又盖回来，
@@ -2812,7 +2812,7 @@ export function createUpdaterService(
       applyServiceStatus(status)
     },
     restoreServiceSwitches(switches) {
-      if (disposed || serviceStatusRead) return
+      if (disposed || switchesUpdatedAt) return
       const patch = serviceSwitchesPatch(switches)
       if (Object.keys(patch).length) emit(patch)
     },

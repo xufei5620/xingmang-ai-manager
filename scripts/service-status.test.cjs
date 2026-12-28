@@ -4,6 +4,8 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { spawnSync } = require('node:child_process')
+const { createPublicKey, sign, verify } = require('node:crypto')
+const fc = require('fast-check')
 const vm = require('node:vm')
 const ts = require('typescript')
 const YAML = require('yaml')
@@ -18,6 +20,8 @@ const {
   applyPaymentMethodsOff,
   applyRollout,
   applyStatusChanges,
+  buildServiceSwitchesPayload,
+  signServiceSwitches,
   describeStatus,
   describeStatusWarnings,
   escapeWorkflowCommand,
@@ -26,10 +30,315 @@ const {
   parseCurrentStatus,
   parsePublishedDates,
 } = require('./service-status.cjs')
-const { signStatus } = require('./service-status-signature.cjs')
+const { inspectStatusSignature, signStatus } = require('./service-status-signature.cjs')
 const { PRESERVE_SYMLINKS, createPinnedWorkspace, createTestSigner } = require('./service-status-signature.test-support.cjs')
 
 const now = new Date('2026-09-23T08:00:00.000Z')
+
+const switchesSigner = createTestSigner()
+const switchesPins = [switchesSigner.publicKey]
+const switchSnapshot = {
+  switchesUpdatedAt: '2026-09-23T08:00:00.000Z',
+  featuresOff: [{ feature: 'install:codexDesktop', platforms: ['mac-x64', 'linux'], versions: ['1.0.0'] }],
+  paymentMethodsOff: [{ method: 'wxpay' }],
+  knownIssues: [{ page: 'home', message: '暂时停用', action: 'support' }],
+}
+
+function signedSwitches(status = switchSnapshot, site = 'xm') {
+  return signServiceSwitches(status, site, switchesSigner.privateKey, switchesPins)
+}
+
+function switchesMatch(status, site) {
+  return verify(null, Buffer.from(buildServiceSwitchesPayload(status, site)), createPublicKey(switchesSigner.privateKey), Buffer.from(status.serviceSwitchesSignature, 'base64'))
+}
+
+test('v2 binds the full canonical switch snapshot to one site, independently of the v1 guard', () => {
+  const guarded = signStatus({ ...switchSnapshot, updatedAt: '2026-12-24T00:00:00.000Z', badVersions: ['0.2.25'] }, switchesSigner.privateKey, switchesPins)
+  assert.equal(buildServiceSwitchesPayload(guarded, 'xm'),
+    'xingmang-service-switches/v2\n{"featuresOff":[{"feature":"install:codexDesktop","platforms":["mac-x64","linux"],"versions":["1.0.0"]}],"knownIssues":[{"action":"support","message":"暂时停用","page":"home"}],"paymentMethodsOff":[{"method":"wxpay"}],"site":"xm","switchesUpdatedAt":"2026-09-23T08:00:00.000Z"}\n')
+  const xm = signedSwitches(guarded)
+  const api = signedSwitches(guarded, 'api')
+  assert.equal(guarded.serviceSwitchesSignature, undefined)
+  assert.match(xm.serviceSwitchesSignature, /^[A-Za-z0-9+/]{86}==$/)
+  assert.equal(switchesMatch(xm, 'xm'), true)
+  assert.equal(switchesMatch(api, 'api'), true)
+  assert.equal(switchesMatch(xm, 'api'), false)
+  assert.equal(switchesMatch(api, 'xm'), false)
+  assert.equal(switchesMatch({ ...xm, badVersions: [], updatedAt: 'changed', releaseGuardSignature: 'bad' }, 'xm'), true)
+  assert.equal(inspectStatusSignature({ ...xm, featuresOff: [], serviceSwitchesSignature: 'bad' }, switchesPins), 'signed')
+  for (const change of [{ featuresOff: [] }, { knownIssues: [] }, { paymentMethodsOff: [] }, { switchesUpdatedAt: '2026-09-23T08:00:00.001Z' }]) {
+    assert.equal(switchesMatch({ ...xm, ...change }, 'xm'), false)
+  }
+})
+
+test('the same JSON signs identically when the caller runs in a separate context', () => {
+  const snapshot = vm.runInNewContext('JSON.parse(text)', { text: JSON.stringify(switchSnapshot) })
+  assert.equal(signedSwitches(snapshot).serviceSwitchesSignature, signedSwitches().serviceSwitchesSignature)
+})
+
+test('the v2 signer refuses missing, noncanonical or lossy fields before signing', () => {
+  for (const site of [null, '', 'both', 'XM', '../api']) assert.throws(() => signedSwitches(switchSnapshot, site), StatusInputError)
+  for (const pins of [[], [createTestSigner().publicKey]]) {
+    assert.throws(() => signServiceSwitches(switchSnapshot, 'xm', switchesSigner.privateKey, pins), StatusInputError)
+  }
+  for (const key of Object.keys(switchSnapshot)) {
+    const partial = { ...switchSnapshot }
+    delete partial[key]
+    assert.throws(() => signedSwitches(partial), StatusInputError, key)
+  }
+  for (const switchesUpdatedAt of ['2026-09-23T08:00:00Z', '2026-02-30T08:00:00.000Z', '2026-09-23T08:00:00.000+00:00', 10]) {
+    assert.throws(() => signedSwitches({ ...switchSnapshot, switchesUpdatedAt }), StatusInputError)
+  }
+  for (const featuresOff of [
+    null, {}, Array(1), ['computer-use'], [{ feature: 'install:codexdesktop' }], [{ feature: 'install:opencode' }],
+    [{ feature: 'computer-use', extra: true }], [{ feature: 'computer-use' }, { feature: 'computer-use' }],
+    ...[[], ['windows', 'windows'], ['MAC'], ['other'], ['mac', 4]].map((platforms) => [{ feature: 'computer-use', platforms }]),
+    ...[[], ['v1.0.0'], ['broken'], ['1.0.0', '1.0.0'], Array.from({ length: 21 }, (_, i) => '1.0.' + i)].map((versions) => [{ feature: 'computer-use', versions }]),
+  ]) assert.throws(() => signedSwitches({ ...switchSnapshot, featuresOff }), StatusInputError)
+  for (const paymentMethodsOff of [[{ method: 'Alipay' }], [{ method: 'a'.repeat(65) }], Array.from({ length: 17 }, (_, i) => ({ method: 'pay' + i }))]) {
+    assert.throws(() => signedSwitches({ ...switchSnapshot, paymentMethodsOff }), StatusInputError)
+  }
+  for (const entry of [
+    { message: '未注明页面' }, { page: 'home', message: '请等待', action: 'open' },
+    ...['', ' 多个  空格', 'a\u202eb', '链接 www.example.com', '字'.repeat(201)].map((message) => ({ page: 'all', message })),
+  ]) assert.throws(() => signedSwitches({ ...switchSnapshot, knownIssues: [entry] }), StatusInputError)
+  fc.assert(fc.property(fc.string().filter((name) => !['method', 'versions', 'platforms'].includes(name)), fc.jsonValue(), (name, value) => {
+    const paymentMethodsOff = [{ method: 'alipay', [name]: value }]
+    assert.throws(() => signedSwitches({ ...switchSnapshot, paymentMethodsOff }), StatusInputError)
+  }))
+})
+
+// Run the same two local Node commands as the release step, with a fresh test-only pin.
+function runSwitches({ current, site = 'xm', template, args, sign = true, approval }) {
+  const directory = createPinnedWorkspace('xingmang-status-switches-', switchesPins)
+  try {
+    const live = path.join(directory, 'current.json')
+    const seed = path.join(directory, 'xm-template.json')
+    const file = path.join(directory, 'service-status.json')
+    const output = path.join(directory, 'step-output')
+    if (current !== undefined) fs.writeFileSync(live, JSON.stringify(current))
+    if (template !== undefined) fs.writeFileSync(seed, JSON.stringify(template))
+    const run = (script, argv, signing = false) => spawnSync(process.execPath, [...PRESERVE_SYMLINKS, path.join(directory, 'scripts', script), ...argv], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, ...(signing ? { XINGMANG_UPDATE_SIGNING_KEY: switchesSigner.privateKeyText } : {}) },
+    })
+    const approvalArgs = approval === undefined ? [] : ['--switches-approval', approval]
+    if (approval === 'preview') approvalArgs.push('--summary', path.join(directory, 'summary.md'))
+    const build = run('service-status.cjs', ['--site', site, '--current', live, '--api-template', seed, '--output', file, ...approvalArgs, ...args])
+    if (build.status !== 0) {
+      assert.equal(fs.existsSync(file), false)
+      return { error: build.stderr }
+    }
+    const draft = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (approval === 'preview') {
+      const line = fs.readFileSync(output, 'utf8').trim()
+      assert.ok(line.startsWith(site + '_switches='))
+      return { draft, approval: line.slice(line.indexOf('=') + 1) }
+    }
+    if (!sign) return { draft }
+    const v2 = run('service-status.cjs', ['sign-switches', '--site', site, '--file', file, '--current', live], true)
+    assert.equal(v2.status, 0, v2.stderr)
+    const v1 = run('service-status-signature.cjs', ['sign', '--file', file], true)
+    assert.equal(v1.status, 0, v1.stderr)
+    return { draft, published: JSON.parse(fs.readFileSync(file, 'utf8')) }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+const firstSwitches = ['--features-off', 'install:CODEXDESKTOP@mac', '--known-issue', 'home: 暂时停用', '--payment-methods-off', 'Wxpay']
+
+test('an explicit first switch snapshot replaces unsigned input and an explicit release writes three empty arrays', () => {
+  const current = { featuresOff: [{ feature: 'video-studio' }], knownIssues: [{ page: 'chat', message: '未签名的内容' }] }
+  const first = runSwitches({ current, args: firstSwitches, sign: false })
+  assert.equal(first.error, undefined)
+  assert.deepEqual(first.draft.featuresOff, [{ feature: 'install:codexDesktop', platforms: ['mac'] }])
+  assert.deepEqual(first.draft.paymentMethodsOff, [{ method: 'wxpay' }])
+  assert.deepEqual(first.draft.knownIssues, [{ page: 'home', message: '暂时停用' }])
+  assert.equal(first.draft.serviceSwitchesSignature, undefined)
+  const { published } = runSwitches({ current, args: firstSwitches })
+  assert.equal(switchesMatch(published, 'xm'), true)
+  assert.equal(inspectStatusSignature(published, switchesPins), 'signed')
+  const cleared = runSwitches({ current: published, args: ['--features-off', '-install:codexDesktop', '--payment-methods-off', 'none', '--known-issue', 'home:none'] }).published
+  assert.ok(cleared.switchesUpdatedAt > published.switchesUpdatedAt)
+  assert.deepEqual([cleared.featuresOff, cleared.paymentMethodsOff, cleared.knownIssues], [[], [], []])
+  assert.equal(switchesMatch(cleared, 'xm'), true)
+})
+
+test('partial edits never endorse unsigned, damaged, foreign, incomplete or newer snapshots', () => {
+  const args = ['--features-off', 'remote-control']
+  for (const current of [undefined, { featuresOff: [{ feature: 'computer-use' }] }]) {
+    assert.match(runSwitches({ current, args, sign: false }).error ?? '', /首次/)
+  }
+  const signed = signedSwitches()
+  const incomplete = { ...signed }
+  delete incomplete.paymentMethodsOff
+  const malformed = { ...switchSnapshot, featuresOff: [{ feature: 'computer-use', platforms: ['mac', 'mac'] }] }
+  malformed.serviceSwitchesSignature = sign(null, Buffer.from(buildServiceSwitchesPayload(malformed, 'xm')), switchesSigner.privateKey).toString('base64')
+  for (const current of [
+    switchSnapshot, incomplete, malformed, { ...signed, serviceSwitchesSignature: null }, { ...signed, featuresOff: [] },
+    signedSwitches(switchSnapshot, 'api'), signedSwitches({ ...switchSnapshot, switchesUpdatedAt: '9999-12-31T23:59:59.999Z' }),
+  ]) assert.match(runSwitches({ current, args, sign: false }).error ?? '', /开关/)
+  const edited = runSwitches({ current: { ...signed, releaseGuardSignature: 'bad' }, args }).published
+  assert.deepEqual(edited.featuresOff, [...signed.featuresOff, { feature: 'remote-control' }])
+  assert.deepEqual(edited.paymentMethodsOff, signed.paymentMethodsOff)
+  assert.deepEqual(edited.knownIssues, signed.knownIssues)
+  assert.equal(switchesMatch(edited, 'xm'), true)
+})
+
+test('maintenance never refreshes or signs old switches, even with an unsigned timestamp', () => {
+  const args = ['--maintenance', 'on']
+  for (const current of [signedSwitches(), switchSnapshot, { featuresOff: [{ feature: 'computer-use' }] }, { ...switchSnapshot, serviceSwitchesSignature: 'bad' }]) {
+    const { published } = runSwitches({ current, args })
+    assert.equal(inspectStatusSignature(published, switchesPins), 'signed')
+    assert.deepEqual(published.featuresOff, current.featuresOff)
+    assert.equal(published.switchesUpdatedAt, current.switchesUpdatedAt)
+    assert.equal(published.serviceSwitchesSignature, current.serviceSwitchesSignature)
+  }
+})
+
+test('repeating an unchanged switch cannot renew an old signed snapshot', () => {
+  const current = signedSwitches()
+  for (const args of [['--payment-methods-off', 'Wxpay'], ['--features-off', '-computer-use']]) {
+    const { draft } = runSwitches({ current, args, sign: false })
+    assert.equal(draft.switchesUpdatedAt, current.switchesUpdatedAt)
+    assert.equal(draft.serviceSwitchesSignature, current.serviceSwitchesSignature)
+  }
+})
+
+test('a first snapshot requires an explicit value or none for each list', () => {
+  const args = ['--features-off', 'none', '--payment-methods-off', 'none', '--known-issue', 'none']
+  const { draft } = runSwitches({ args, sign: false })
+  assert.deepEqual([draft.featuresOff, draft.paymentMethodsOff, draft.knownIssues], [[], [], []])
+  for (const [position, value] of [[1, '-computer-use'], [3, ',，'], [5, 'home: none']]) {
+    const invalid = [...args]
+    invalid[position] = value
+    assert.match(runSwitches({ args: invalid, sign: false }).error ?? '', /首次/)
+  }
+})
+
+test('the api fallback copies unrelated fields but never adopts or re-signs the xm switches', () => {
+  const template = signedSwitches({ ...switchSnapshot, minimumVersion: '0.2.27', custom: 3 })
+  const { draft } = runSwitches({ site: 'api', template, args: ['--maintenance', 'on'], sign: false })
+  assert.equal(draft.minimumVersion, '0.2.27')
+  assert.equal(draft.custom, 3)
+  for (const key of [...Object.keys(switchSnapshot), 'serviceSwitchesSignature']) assert.equal(Object.hasOwn(draft, key), false)
+  const { published } = runSwitches({ site: 'api', template, args: firstSwitches })
+  assert.equal(switchesMatch(published, 'api'), true)
+  assert.equal(switchesMatch(published, 'xm'), false)
+  assert.equal(published.minimumVersion, '0.2.27')
+})
+
+test('publishing binds the approved switch timestamp, original signature, site and proposed lists without binding v1', () => {
+  const current = signedSwitches()
+  const args = ['--payment-methods-off', 'alipay']
+  const preview = runSwitches({ current, args, approval: 'preview' })
+  const { approval } = preview
+  const changedGuard = { ...current, updatedAt: '2026-09-23T08:01:00.000Z', minimumVersion: '1.0.0' }
+  const { published } = runSwitches({ current: changedGuard, args, approval })
+  assert.equal(published.minimumVersion, changedGuard.minimumVersion)
+  assert.equal(published.switchesUpdatedAt, preview.draft.switchesUpdatedAt)
+  assert.equal(switchesMatch(published, 'xm'), true)
+
+  const cached = signedSwitches({ ...switchSnapshot, switchesUpdatedAt: '2026-09-22T08:00:00.000Z' })
+  for (const overrides of [
+    { current: cached }, { current: signedSwitches({ ...switchSnapshot, featuresOff: [] }) },
+    { site: 'api', current: signedSwitches(switchSnapshot, 'api') }, { args: ['--features-off', 'none'] },
+    { approval: '' }, { approval: 'preview-forged' },
+  ]) assert.match(runSwitches({ current, args, approval, sign: false, ...overrides }).error ?? '', /预览/)
+  assert.equal(runSwitches({ current: cached, args: ['--maintenance', 'off'], approval: '', sign: false }).draft.switchesUpdatedAt, cached.switchesUpdatedAt)
+  const bootstrap = runSwitches({ args: firstSwitches, approval: 'preview' })
+  assert.match(runSwitches({ args: firstSwitches, approval: bootstrap.approval, site: 'api', sign: false }).error ?? '', /预览/)
+})
+
+test('the workflow isolates the api template and signs v2 for each output before the unchanged v1 command', () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
+  for (const job of [workflow.jobs.preview, workflow.jobs.publish]) {
+    const fetch = job.steps.find((step) => step.name === 'Fetch the status file that is live now')
+    assert.match(fetch.run, /--output "\$RUNNER_TEMP\/api\/xm-template\.json"/)
+    assert.equal(fetch.run.match(/--header 'Cache-Control: no-cache'/g)?.length, 2)
+    const build = job.steps.find((step) => step.run?.includes('--features-off'))
+    assert.match(build.run, /--api-template "\$RUNNER_TEMP\/\$site\/xm-template\.json"/)
+  }
+  const { preview, publish } = workflow.jobs
+  const show = preview.steps.find((step) => step.name === 'Show the approver what this run would publish')
+  const build = publish.steps.find((step) => step.name === 'Build the new status file')
+  assert.equal(show.id, 'status')
+  assert.match(show.run, /switchesApproval=preview/)
+  assert.match(show.run, /--switches-approval "\$switchesApproval"/)
+  assert.match(build.run, /xm\).*switchesApproval=\$XM_SWITCHES_APPROVAL/)
+  assert.match(build.run, /api\).*switchesApproval=\$API_SWITCHES_APPROVAL/)
+  for (const site of ['xm', 'api']) {
+    assert.equal(preview.outputs[site + '_switches'], '${{ steps.status.outputs.' + site + '_switches }}')
+    assert.equal(publish.env[site.toUpperCase() + '_SWITCHES_APPROVAL'], '${{ needs.preview.outputs.' + site + '_switches }}')
+  }
+  const signing = workflow.jobs.publish.steps.find((step) => step.name === 'Sign the release guard in the new status file')
+  assert.deepEqual(Object.keys(signing.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+  assert.match(signing.run, /directory="\$\{file%\/\*\}"\s+node scripts\/service-status\.cjs sign-switches --site "\$\{directory##\*\/\}" --file "\$file" --current "\$directory\/current\.json"\s+node scripts\/service-status-signature\.cjs sign --file "\$file"/)
+})
+
+const switchesBash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
+
+test('a cached switch edit must still match the origin at both sites before the first upload', {
+  skip: !switchesBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
+}, () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
+  const upload = workflow.jobs.publish.steps.find((step) => step.name === 'Upload the status file')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-switch-origin-'))
+  try {
+    for (const site of ['xm', 'api']) {
+      fs.mkdirSync(path.join(root, site))
+      fs.writeFileSync(path.join(root, site, 'current.json'), site + '-current')
+    }
+    // Local stand-in for both reads and writes. A failed GET must never count as an absent object.
+    const offline = `aws() {
+  case "$1 $2" in
+    's3api get-object')
+      [[ "$*" = *"--range bytes=0-16384"* ]] || return 42
+      case "$*" in
+        *"--key xm/service-status.json"*) printf xm-current > "\${!#}" ;;
+        *"--key api/service-status.json"*)
+          case "$ORIGIN" in
+            NoSuchKey|AccessDenied) echo "An error occurred ($ORIGIN) when calling the GetObject operation" >&2; return 254 ;;
+            *) printf '%s' "$ORIGIN" > "\${!#}" ;;
+          esac ;;
+        *) return 43 ;;
+      esac ;;
+    's3 cp') echo write >> writes ;;
+    *) return 44 ;;
+  esac
+}
+${upload.run}`
+    function attempt(origin, success, approval = 'yes') {
+      const result = spawnSync(switchesBash, ['--noprofile', '--norc', '-c', offline], {
+        cwd: root, encoding: 'utf8', env: {
+          PATH: process.env.PATH, HOME: root, RUNNER_TEMP: '.', SITES: 'xm api', R2_BUCKET: 'test', R2_ACCOUNT_ID: 'test',
+          OBJECT_PREFIX: 'xm', API_OBJECT_PREFIX: 'api', XM_SWITCHES_APPROVAL: approval, API_SWITCHES_APPROVAL: approval, ORIGIN: origin,
+        },
+      })
+      assert.ifError(result.error)
+      assert.equal(result.status === 0, success, result.stderr)
+      const writes = path.join(root, 'writes')
+      if (success) {
+        assert.equal(fs.readFileSync(writes, 'utf8').trim(), 'write\nwrite')
+        fs.unlinkSync(writes)
+      } else {
+        assert.match(result.stdout, /::error::/)
+        assert.equal(fs.existsSync(writes), false)
+      }
+    }
+    attempt('api-newer', false)
+    attempt('NoSuchKey', false)
+    attempt('api-current', true)
+    attempt('AccessDenied', true, '')
+    fs.unlinkSync(path.join(root, 'api', 'current.json'))
+    attempt('api-current', false)
+    attempt('AccessDenied', false)
+    attempt('NoSuchKey', true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('turning maintenance on writes an active block with the message and a UTC end time', () => {
   const next = applyStatusChanges({}, { maintenance: 'on', message: ' 服务升级中，\n预计 23:00 恢复 ', until: '2026-09-23 23:00' }, now)

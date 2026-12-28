@@ -6,11 +6,13 @@
 // 那一份，只改这次填了的字段，其余原样保留，再把结果交给工作流上传。「留空 =
 // 不改」是有意的：发布者只想关掉维护时，不该顺手把别的开关一起抹掉。
 const fs = require('node:fs')
+const { createHash, createPublicKey, sign, verify } = require('node:crypto')
+const { isDeepStrictEqual } = require('node:util')
 // 只用它的版本比较；它顶层只引 node 自带模块和两份同目录脚本，preview 那段不装依赖也能跑。
 const { compareReleaseVersions } = require('./update-release-utils.cjs')
 // 撤回名单那几项的发布者签名（D85）。也只引 node 自带模块和同目录脚本，预览照样不装依赖。
-const { SIGNATURE_FIELD, describeLiveSignatureWarning } = require('./service-status-signature.cjs')
-const { readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
+const { SIGNATURE_FIELD, canonicalJson, describeLiveSignatureWarning } = require('./service-status-signature.cjs')
+const { exportPublicKey, loadSigningKey, readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
 
 const MAX_MESSAGE_LENGTH = 200
 const MAX_STATUS_BYTES = 16 * 1024
@@ -88,7 +90,7 @@ const FEATURE_LABELS = {
 }
 const FEATURE_TOOL_LABELS = {
   claude: 'Claude Code', codex: 'Codex CLI', grok: 'Grok CLI', codexDesktop: 'Codex 桌面端',
-  claudeDesktop: 'Claude Desktop', workbuddy: 'WorkBuddy', opencode: 'OpenCode',
+  claudeDesktop: 'Claude Desktop', workbuddy: 'WorkBuddy',
   antigravityCli: 'Antigravity 命令行', antigravityDesktop: 'Antigravity 桌面端',
 }
 const FEATURE_IDS = [
@@ -97,8 +99,7 @@ const FEATURE_IDS = [
   ...Object.keys(FEATURE_TOOL_LABELS).map((tool) => `launch:${tool}`),
 ]
 const MAX_FEATURES_OFF = 32
-// 提示里不许带链接（docs/SERVICE-STATUS.md）：客户端照纯文字摆，点不开；提示不在发布者签名里（签名只管撤回名单
-// 那几项），带网址的提示正是被人改了文件以后最想塞进来的东西。客户端用同一个写法，碰到就整条不显示。
+// 提示里不许带链接（docs/SERVICE-STATUS.md），包括已签名的提示。客户端用同一个写法，碰到就整条不显示。
 const LINK_LIKE = /[a-z][a-z0-9+.-]*:\/\/|www\.|[a-z0-9-]+\.(?:com|cn|cc|net|org|top|xyz|fun|io|me|vip|shop|site|link|info|biz)\b/i
 
 class StatusInputError extends Error {}
@@ -543,6 +544,149 @@ function applyFeaturesOff(current, input) {
   return switches.size ? [...switches.values()] : undefined
 }
 
+// 站点来自工作流固定目录，不能从下载下来的状态文件里取。v1 的 updatedAt 每次改维护都会变，
+// 所以 v2 单独记时，三张表都要明确写出来，才能区分「确实放开」和「这部分没拿到」。
+const SWITCH_ARRAYS = ['featuresOff', 'paymentMethodsOff', 'knownIssues']
+const SWITCH_FIELDS = [...SWITCH_ARRAYS, 'switchesUpdatedAt', 'serviceSwitchesSignature']
+const SWITCH_INPUTS = ['features-off', 'payment-methods-off', 'known-issue']
+
+function buildServiceSwitchesPayload(status, site) {
+  if (site !== 'xm' && site !== 'api') throw new StatusInputError('签功能开关必须指定本站：--site xm 或 api')
+  if (!isRecord(status)) throw new StatusInputError('开关所在的状态文件不是 JSON 对象')
+  const { switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues } = status
+  const fields = { site, switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues }
+  return 'xingmang-service-switches/v2\n' + canonicalJson(fields) + '\n'
+}
+
+// The legacy editors silently skip, normalize and deduplicate rows. Never re-sign a snapshot
+// that loses even one field or scope in that round trip: a dropped row may re-enable a feature.
+function assertCanonicalSwitches(status) {
+  const { switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues } = status
+  if (typeof switchesUpdatedAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(switchesUpdatedAt)
+    || !Number.isFinite(Date.parse(switchesUpdatedAt)) || new Date(switchesUpdatedAt).toISOString() !== switchesUpdatedAt) {
+    throw new StatusInputError('功能开关需要精确到毫秒的 UTC 时间 switchesUpdatedAt')
+  }
+  if (!SWITCH_ARRAYS.every((key) => Object.hasOwn(status, key) && Array.isArray(status[key]))) {
+    throw new StatusInputError('功能开关必须包含完整的 featuresOff、paymentMethodsOff、knownIssues 三个数组')
+  }
+  const normalized = {
+    featuresOff: [...readFeaturesOff(featuresOff).values()],
+    paymentMethodsOff: [...readPaymentMethodsOff(paymentMethodsOff).values()],
+    knownIssues: [...readKnownIssues(knownIssues).values()].map((entry) => ({ ...entry, message: knownIssueMessage(entry.message, 'knownIssues') })),
+  }
+  // Compare the wire representation. Callers in other JS contexts have different array prototypes.
+  if (SWITCH_ARRAYS.some((key) => normalized[key].length !== status[key].length || canonicalJson(normalized[key]) !== canonicalJson(status[key]))) {
+    throw new StatusInputError('功能开关有重复、超限或客户端不能原样读取的内容，拒绝签名')
+  }
+}
+
+function assertSignedSwitches(status, site, pinnedKeys) {
+  const payload = buildServiceSwitchesPayload(status, site)
+  const value = status.serviceSwitchesSignature
+  const bytes = typeof value === 'string' && /^[A-Za-z0-9+/]{86}==$/.test(value) ? Buffer.from(value, 'base64') : null
+  if (!bytes || bytes.toString('base64') !== value || !pinnedKeys.some((encoded) => {
+    try {
+      const key = createPublicKey({ key: Buffer.from(encoded, 'base64'), format: 'der', type: 'spki' })
+      return key.asymmetricKeyType === 'ed25519' && verify(null, Buffer.from(payload, 'utf8'), key, bytes)
+    } catch {
+      return false
+    }
+  })) throw new StatusInputError('功能开关缺少签名或与本站发布者签名不符，不能照这份修改')
+  assertCanonicalSwitches(status)
+}
+
+function signServiceSwitches(status, site, privateKey, pinnedKeys) {
+  const payload = buildServiceSwitchesPayload(status, site)
+  assertCanonicalSwitches(status)
+  if (privateKey.asymmetricKeyType !== 'ed25519' || !pinnedKeys.includes(exportPublicKey(privateKey))) {
+    throw new StatusInputError('功能开关签名所用的公钥不在客户端内置名单里')
+  }
+  const serviceSwitchesSignature = sign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64')
+  const signed = { ...status, serviceSwitchesSignature }
+  assertSignedSwitches(signed, site, pinnedKeys)
+  return signed
+}
+
+function hasSwitchesMetadata(status) {
+  return Object.hasOwn(status, 'switchesUpdatedAt') || Object.hasOwn(status, 'serviceSwitchesSignature')
+}
+
+function withoutSwitches(status) {
+  const copy = { ...status }
+  for (const key of SWITCH_FIELDS) delete copy[key]
+  return copy
+}
+
+function prepareStatusForSite(current, changes, now, site, pinnedKeys) {
+  const inputs = SWITCH_INPUTS.map((key) => String(changes[key] ?? '').trim())
+  if (!inputs.some(Boolean)) return applyStatusChanges(current, changes, now)
+  if (!site) throw new StatusInputError('修改功能开关必须指定 --site xm 或 api')
+
+  const first = !hasSwitchesMetadata(current)
+  if (first) {
+    // Missing metadata can also be an old cache entry. A bootstrap must describe all three
+    // lists independently of the download, never turn an omitted list into a signed clear.
+    if (!inputs.every(Boolean) || inputs.slice(0, 2).some((input) => !/[^\s,，]/.test(input) || /(?:^|[\s,，])-/.test(input))
+      || /[:：=＝]\s*none$/i.test(inputs[2])) {
+      throw new StatusInputError('首次签功能开关要完整填写远程关功能、藏掉的付款方式、已知问题三栏；某栏没有请明确填 none，不能只删一项')
+    }
+  } else {
+    assertSignedSwitches(current, site, pinnedKeys)
+    if (now.toISOString() <= current.switchesUpdatedAt) throw new StatusInputError('本次开关时间没有晚于线上那份，这次不改')
+  }
+  const next = applyStatusChanges(first ? withoutSwitches(current) : current, changes, now)
+  for (const key of SWITCH_ARRAYS) next[key] ??= []
+
+  // Pin both the input revision and the exact output, including its preview time. A stale
+  // but correctly signed CDN response must not silently replace the approved basis, nor
+  // may rerunning the release job give an old approval a fresh clock.
+  const approval = changes['switches-approval']
+  const preview = approval === 'preview' && changes.summary
+  const publishing = approval !== undefined && !preview
+  if (publishing && !/^[^#]{24}#[a-f0-9]{64}$/.test(approval)) throw new StatusInputError('缺少本站功能开关的预览记录，请重新预览')
+  if (first || !SWITCH_ARRAYS.every((key) => isDeepStrictEqual(next[key], current[key]))) {
+    next.switchesUpdatedAt = publishing ? approval.slice(0, 24) : now.toISOString()
+    if (next.switchesUpdatedAt > now.toISOString() || (!first && next.switchesUpdatedAt <= current.switchesUpdatedAt)) {
+      throw new StatusInputError('预览的开关时间不在上次修改与当前时间之间，请重新预览')
+    }
+    delete next.serviceSwitchesSignature
+  }
+  assertCanonicalSwitches(next)
+  if (approval !== undefined) {
+    const basis = canonicalJson([current.serviceSwitchesSignature ?? null, buildServiceSwitchesPayload(next, site)])
+    const fingerprint = next.switchesUpdatedAt + '#' + createHash('sha256').update(basis, 'utf8').digest('hex')
+    if (preview) {
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, site + '_switches=' + fingerprint + '\n')
+    } else if (fingerprint !== approval) {
+      throw new StatusInputError('本站开关原签名或待签内容与预览不一致，这次不改，请重新预览')
+    }
+  }
+  return next
+}
+
+// This command runs in the existing release signing step only. Compare against the original
+// download, not just a missing signature: an unsigned timestamp could itself come from the feed.
+function signSwitchesFile({ site, file, current }) {
+  if (!file || !current || !Object.hasOwn(SITE_LABELS, site)) throw new StatusInputError('签功能开关需要 --site、--file、--current')
+  const before = parseCurrentStatus(fs.existsSync(current) ? fs.readFileSync(current, 'utf8') : null)
+  const draft = parseCurrentStatus(fs.readFileSync(file, 'utf8'))
+  if (SWITCH_FIELDS.every((key) => isDeepStrictEqual(before[key], draft[key]))) return
+  const pinnedKeys = readPinnedPublicKeys()
+  if (hasSwitchesMetadata(before)) {
+    assertSignedSwitches(before, site, pinnedKeys)
+    if (draft.switchesUpdatedAt <= before.switchesUpdatedAt) throw new StatusInputError('本次开关时间没有晚于线上那份，这次不签')
+  }
+  if (Object.hasOwn(draft, 'serviceSwitchesSignature')) throw new StatusInputError('新开关不能带着旧签名重新签')
+  const signed = signServiceSwitches(draft, site, loadSigningKey(process.env.XINGMANG_UPDATE_SIGNING_KEY), pinnedKeys)
+  writeStatusFile(file, signed)
+}
+
+function writeStatusFile(file, status) {
+  const text = JSON.stringify(status, null, 2) + '\n'
+  if (Buffer.byteLength(text) > MAX_STATUS_BYTES) throw new StatusInputError('状态文件超过 16 KB，客户端会拒绝读取')
+  fs.writeFileSync(file, text)
+}
+
 function groupName(role, value) {
   const name = value.trim()
   if (!name) throw new StatusInputError(`${role} 那一项里有空的分组名字（两个 | 挨着了？）`)
@@ -892,7 +1036,7 @@ function buildApprovalSummary(lines, warnings, siteLabel = null) {
   const heading = siteLabel === null ? '### 批准以后，线上的状态文件会是这样' : `### 批准以后，${siteLabel}那套包的状态文件会是这样`
   const parts = [heading, '']
   for (const line of lines) parts.push(`- ${line}`)
-  parts.push('', '按现在线上那一份算的。批之前要是别的运行改过它，发布时会照改过的重算一遍。')
+  parts.push('', '这次要改的功能开关、付款方式和已知问题，发布时要和预览的原签名、待签内容一致，否则停下重新预览。其他内容按发布时线上那份重算。')
   if (warnings.length) {
     parts.push('', '#### ⚠️ 批之前看一眼', '')
     for (const warning of warnings) parts.push(`- ${warning}`)
@@ -916,10 +1060,10 @@ function parseArguments(argv) {
 const SITE_LABELS = Object.freeze({ xm: '星芒站', api: '历史站' })
 
 function main(argv) {
+  if (argv[0] === 'sign-switches') return signSwitchesFile(parseArguments(argv.slice(1)))
   const { site, ...options } = parseArguments(argv)
-  if (!options.current || !options.output) throw new StatusInputError('用法：service-status.cjs --current <file> --output <file> [--maintenance on|off|keep] [--message …] [--until …] [--bad-versions …] [--rollout …] [--minimum-version …] [--published-versions …] [--published-dates …] [--tool-route-rewrite keep|targeted|merge] [--account-groups …] [--cli-models …] [--known-issue …] [--known-issue-scope …] [--payment-methods-off …] [--features-off …] [--summary <file>] [--site xm|api]')
-  // 0.2.27 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」），工作流按站各跑一遍；--site 只是让说的话、
-  // 提示和摘要带上是哪个站，算法一样。不带 --site 时和分站以前一字不差。
+  if (!options.current || !options.output) throw new StatusInputError('用法：service-status.cjs --current <file> --output <file> [--maintenance on|off|keep] [--message …] [--until …] [--bad-versions …] [--rollout …] [--minimum-version …] [--published-versions …] [--published-dates …] [--tool-route-rewrite keep|targeted|merge] [--account-groups …] [--cli-models …] [--known-issue …] [--known-issue-scope …] [--payment-methods-off …] [--features-off …] [--summary <file>] [--site xm|api] [--api-template <file>] [--switches-approval preview|<预览记录>]')
+  // 0.2.27 起两个站各一份状态文件。开关的签名也分站，只有不改开关的旧调用可以不带 --site。
   if (site !== undefined && !Object.hasOwn(SITE_LABELS, site)) throw new StatusInputError(`不认识的站：${site}（只认 xm 或 api）`)
   const label = site === undefined ? null : SITE_LABELS[site]
   const prefix = label === null ? '' : `${label}：`
@@ -927,16 +1071,30 @@ function main(argv) {
     // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂。
     const currentText = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
     const now = new Date()
-    const current = parseCurrentStatus(currentText)
-    const next = applyStatusChanges(current, options, now)
-    fs.writeFileSync(options.output, `${JSON.stringify(next, null, 2)}\n`)
+    // 历史站第一次建文件时可借用星芒站的其他字段，但不能把星芒站的开关带进历史站。
+    const template = options['api-template']
+    const seeded = site === 'api' && currentText === null && template && fs.existsSync(template)
+    const current = seeded ? withoutSwitches(parseCurrentStatus(fs.readFileSync(template, 'utf8'))) : parseCurrentStatus(currentText)
+    const pinnedKeys = readPinnedPublicKeys()
+    const next = prepareStatusForSite(current, options, now, site, pinnedKeys)
+    writeStatusFile(options.output, next)
     const lines = describeStatus(next)
     if (label !== null) console.log(`== ${label}那套包`)
     for (const line of lines) console.log(line)
     const warnings = describeStatusWarnings(current, next, options, now)
     // 线上那份撤回名单那几项没签名或签名对不上：这次签上就等于替它们背书，批之前要知道（D85）。
-    const signatureWarning = describeLiveSignatureWarning(currentText === null ? null : current, readPinnedPublicKeys())
+    const signatureWarning = describeLiveSignatureWarning(currentText === null && !seeded ? null : current, pinnedKeys)
     if (signatureWarning) warnings.push(signatureWarning)
+    if (seeded) warnings.push('历史站第一次建文件，只从星芒站复制开关以外的内容。')
+    if (!hasSwitchesMetadata(current) && hasSwitchesMetadata(next)) {
+      warnings.push('首次签本站开关，只用本次填写的三栏替换旧表。请核对没有遗漏仍需停用的项目。')
+    } else if (site && hasSwitchesMetadata(current) && next.switchesUpdatedAt === current.switchesUpdatedAt) {
+      try {
+        assertSignedSwitches(current, site, pinnedKeys)
+      } catch {
+        warnings.push('线上功能开关不完整或本站验签未通过。本次保留原样，不为它重新签名。')
+      }
+    }
     for (const warning of warnings) console.log(`::warning::${escapeWorkflowCommand(`${prefix}${warning}`)}`)
     if (options.summary) fs.appendFileSync(options.summary, buildApprovalSummary(lines, warnings, label))
   } catch (error) {
@@ -954,4 +1112,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { LINK_LIKE, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, validReleasePlatforms }
+module.exports = { LINK_LIKE, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, buildServiceSwitchesPayload, signServiceSwitches, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, validReleasePlatforms }
