@@ -2537,7 +2537,7 @@ if (!hasSingleInstanceLock) {
       noteAccountChangedForVersionReport = () => { clientVersionReporter.accountChanged() }
       clientVersionReporter.start()
     }
-    // 设置里一关就删掉本机攒的计数（方案第 5 节「关掉后立刻停，计数文件一起删掉」），不等最多 6 小时后的那次定时检查。
+    // 设置里一关就停发、清空计数，不等定时检查。保留上次成功的日期，免得同一天重新打开又报一次。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
     })
