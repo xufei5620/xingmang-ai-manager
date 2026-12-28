@@ -32,8 +32,17 @@ describe('login actions', () => {
   it('keeps what was typed and the saved password when the network is down', async () => {
     const { actions } = open({ login: async () => uiErr('NETWORK_ERROR', '') })
     const result = await actions.onSubmit({ ...typed, useSavedPassword: true })
-    expect(result).toMatchObject({ error: { highlightBox: false } })
+    expect(result).toMatchObject({ error: { message: '网络未连接，请检查后重试', highlightBox: false, action: { label: '网络设置' } } })
     expect(result).not.toHaveProperty('clearSavedPassword')
+  })
+
+  it('keeps the network diagnosis and offers network settings without blaming the password', async () => {
+    const message = '系统中设置的代理无法连接，请检查代理或加速设置后重试。'
+    const { actions, onSignedIn } = open({ login: async () => uiErr('NETWORK_ERROR', message) })
+    await expect(actions.onSubmit(typed)).resolves.toEqual({
+      error: { message, field: 'pwd', highlightBox: false, action: { label: '网络设置', kind: 'network-settings' } },
+    })
+    expect(onSignedIn).not.toHaveBeenCalled()
   })
 
   it('offers to reopen the app when only a fresh start can read the saved accounts', async () => {

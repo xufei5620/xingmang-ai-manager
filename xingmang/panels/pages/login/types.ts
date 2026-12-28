@@ -12,7 +12,7 @@ export type LoginBirdPreset = 'owl' | 'crane' | 'pink' | 'mail' | 'news' | 'tidy
 
 export type LoginPalMood = 'free' | 'good' | 'bad'
 
-export type LoginErrorActionKind = 'forgot-password' | 'switch-to-code' | 'resend-code' | 'open-website' | 'restart-app'
+export type LoginErrorActionKind = 'forgot-password' | 'switch-to-code' | 'resend-code' | 'open-website' | 'restart-app' | 'network-settings'
 
 export interface LoginErrorAction {
   readonly label: string
@@ -122,6 +122,7 @@ export interface LoginPageProps {
   /** 两步验证没输完就返回：这次登录不算了。 */
   onLeaveTwoFactor?(): void
   onContactSupport?(): void
+  onOpenNetworkSettings?(): void
   /** 点了「重新打开星芒」。 */
   onRestartApp?(): void
   onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox' | 'terms' | 'privacy', email?: string): void

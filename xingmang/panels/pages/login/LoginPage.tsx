@@ -10,6 +10,7 @@ import { LoginCodeInput } from './LoginCodeInput'
 import { LoginLegalDialog } from './LoginLegalDialog'
 import { LoginPals } from './LoginPals'
 import {
+  buildLoginNetworkError,
   computeRemainingCooldownSeconds,
   createDraftDots,
   deriveUsernameFromEmail,
@@ -132,6 +133,7 @@ export function LoginPage(props: LoginPageProps) {
   const signInDraftRef = useRef<{ readonly identifier: string; readonly savedPassword: boolean; readonly savedPasswordCleared: boolean } | null>(null)
   const submittingForm = Boolean(props.submitting || busyAction === 'submit')
   const verifyingOtp = step === 'code' && Boolean(props.verifyingCode || busyAction === 'verify')
+  const canRetryCode = step === 'code' && code.length === 6 && error?.action?.kind === 'network-settings'
   const resendingCode = busyAction === 'resend'
   const skippingSetPassword = busyAction === 'skip'
   const busy = Boolean(submittingForm || verifyingOtp || busyAction !== null)
@@ -401,13 +403,17 @@ export function LoginPage(props: LoginPageProps) {
       props.onRestartApp?.()
       return
     }
+    if (action.kind === 'network-settings') {
+      props.onOpenNetworkSettings?.()
+      return
+    }
     if (action.kind === 'open-website') {
       props.onOpenWebsite?.('two-factor', normalizeEmailInput(email))
     }
   }
 
   function renderErrorAction(action?: LoginErrorAction): ReactNode {
-    if (!action) return null
+    if (!action || (action.kind === 'network-settings' && !props.onOpenNetworkSettings)) return null
     return (
       <button type="button" className="xm-link" disabled={busy} onClick={() => handleErrorAction(action)}>
         {action.label}
@@ -503,7 +509,9 @@ export function LoginPage(props: LoginPageProps) {
 
   function surfaceCallbackFailure(message = requestFailureMessage, field?: Exclude<LoginFieldId, 'iv'>) {
     const targetField = field ?? resolveFallbackErrorTarget()
-    setError({ message, field: targetField, highlightBox: false })
+    setError(message === offlineFailureMessage
+      ? buildLoginNetworkError(message, targetField)
+      : { message, field: targetField, highlightBox: false })
     triggerMood('bad')
   }
 
@@ -538,12 +546,14 @@ export function LoginPage(props: LoginPageProps) {
         return
       }
       if (options.clearCodeWhenNoError && !hostResult.error) setCode('')
-      if (options.clearCodeOnFailure && hostResult.error) setCode('')
+      // 网络失败不等于验错了。保留这次输入，等客户自己决定是否重新提交。
+      if (options.clearCodeOnFailure && hostResult.error && hostResult.error.action?.kind !== 'network-settings') setCode('')
       applyResult(hostResult)
     } catch {
       if (generation !== requestGenerationRef.current) return
-      if (options.clearCodeOnFailure) setCode('')
-      surfaceCallbackFailure(resolveCallbackFailureMessage(), options.field)
+      const message = resolveCallbackFailureMessage()
+      if (options.clearCodeOnFailure && message !== offlineFailureMessage) setCode('')
+      surfaceCallbackFailure(message, options.field)
       if (options.focusOnFailure) focusField(options.focusOnFailure)
     } finally {
       if (inFlightGenerationRef.current === generation) {
@@ -678,7 +688,8 @@ export function LoginPage(props: LoginPageProps) {
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    void handleSubmitAction()
+    if (canRetryCode) void handleVerifyOtp(code)
+    else void handleSubmitAction()
   }
 
   function handleFormKeyDown(event: KeyboardEvent<HTMLFormElement>) {
@@ -1042,6 +1053,7 @@ export function LoginPage(props: LoginPageProps) {
         ) : (
           renderResendRow(email)
         )}
+        {canRetryCode && renderSubmitButton('重试验证', '正在验证')}
       </>
     )
   }

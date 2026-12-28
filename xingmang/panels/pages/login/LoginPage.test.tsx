@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPreviewLoginHandlers, loginFixtures, previewLegalDocuments } from '../../fixtures/login'
 import { savedPasswordMask } from '../../ui/Field'
-import { buildLegacyTwoFactorError } from './login-state'
+import { buildLegacyTwoFactorError, buildLoginNetworkError } from './login-state'
 import type { LoginActionResult, LoginPageProps } from './types'
 
 interface HookHarness {
@@ -473,6 +473,30 @@ describe('LoginPage', () => {
     expect(resetHtml).toContain('second@example.com')
     expect(resetHtml).not.toContain('设置新密码')
     expect(resetHtml).toContain('data-login-field="lnk"')
+  })
+
+  it('keeps the two-factor code on a network failure and only retries on explicit submit', async () => {
+    const onOpenNetworkSettings = vi.fn()
+    const onVerifyCode = vi.fn(async (): Promise<LoginActionResult> => ({ error: { message: '验证码不正确', field: 'c6' } }))
+      .mockResolvedValueOnce({ error: buildLoginNetworkError('连接账号服务超时，请检查网络后重试。', 'c6') })
+    const props: LoginPageProps = { initialState: { step: 'code', codePurpose: '2fa' }, onVerifyCode, onOpenNetworkSettings }
+    const input = (tree: ReactNode) => findElement(tree, (element) => element.props['data-login-field'] === 'c6')
+    let tree = renderWithHooks(props)
+    input(tree)?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+    await Promise.resolve()
+    tree = renderWithHooks(props, false)
+    expect(input(tree)?.props.value).toBe('123456')
+    expect(renderToStaticMarkup(tree)).toContain('重试验证')
+    findElement(tree, (element) => element.type === 'button' && renderToStaticMarkup(element).includes('网络设置'))?.props.onClick?.()
+    expect(onOpenNetworkSettings).toHaveBeenCalledOnce()
+    expect(onVerifyCode).toHaveBeenCalledOnce()
+    findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    await Promise.resolve()
+    expect(onVerifyCode).toHaveBeenCalledTimes(2)
+    expect(onVerifyCode).toHaveBeenLastCalledWith('123456', 'two-factor')
+    tree = renderWithHooks(props, false)
+    expect(input(tree)?.props.value).toBe('')
+    expect(renderToStaticMarkup(tree)).not.toContain('重试验证')
   })
 
   it('keeps back button clickable during in-flight requests, keeps new request lock across late stale completions, and rejects empty host returns', async () => {

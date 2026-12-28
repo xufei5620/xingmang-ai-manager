@@ -1,5 +1,5 @@
 import type { AccountDomainService, AccountErrorCode, AccountLoginOutcome, AccountSessionSnapshot, UiDomainError, UiResult } from '../../../core/index'
-import { buildPasswordMismatchError, deriveUsernameFromEmail, offlineFailureMessage } from '../../pages/login/login-state'
+import { buildLoginNetworkError, buildPasswordMismatchError, deriveUsernameFromEmail } from '../../pages/login/login-state'
 import type { LoginActionResult, LoginErrorState, LoginPageProps, LoginSite } from '../../pages/login/types'
 
 export interface LoginActionsOptions {
@@ -20,7 +20,7 @@ export function describeFailure({ code, customerMessage, actionHint }: AccountFa
   switch (code) {
     // 连不上不是客户填错了，不标红，填好的和存好的密码都留着。
     case 'NETWORK_ERROR':
-      return { error: { message: offlineFailureMessage, field, highlightBox: false } }
+      return { error: buildLoginNetworkError(customerMessage, field) }
     case 'SERVER_ERROR':
     case 'BUSY':
     case 'ACCOUNT_SWITCHED':

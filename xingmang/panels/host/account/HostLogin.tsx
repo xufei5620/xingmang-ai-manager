@@ -4,6 +4,7 @@ import { LoginPage } from '../../pages/login/LoginPage'
 import type { LoginInitialState, LoginSavedAccount } from '../../pages/login/types'
 import type { UiWindowLinkTarget, XingmangUiBridgeApi } from '../bridge'
 import type { HostUiState } from '../host-state'
+import { LoginNetworkDialog } from './LoginNetworkDialog'
 import { createLoginActions, describeFailure } from './login-actions'
 
 export interface HostLoginProps {
@@ -61,6 +62,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
 
 export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink, onRestartApp }: HostLoginProps) {
   const [start, setStart] = useState<LoginStart>()
+  const [networkOpen, setNetworkOpen] = useState(false)
   const { capabilities } = host
   const site = capabilities?.accountKind ?? 'xingmang'
   const codeLoginEnabled = capabilities?.supportsVerificationCodeLogin ?? false
@@ -86,7 +88,7 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
   }
 
   if (!start) return null
-  return (
+  const login = (
     <LoginPage
       {...actions}
       site={site}
@@ -106,10 +108,17 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
       // 各家邮箱的网址不在允许打开的名单里，先请客户自己打开。
       onNotify={(text) => onNotify(text === mailboxOpenedText ? '请在浏览器中打开邮箱查看' : text)}
       onRestartApp={onRestartApp}
+      onOpenNetworkSettings={() => setNetworkOpen(true)}
       onContactSupport={() => onOpenLink('support')}
       onOpenWebsite={(purpose) => {
         if (purpose !== 'mailbox') onOpenLink(purpose === 'terms' || purpose === 'privacy' ? purpose : 'account-website')
       }}
     />
+  )
+  return (
+    <>
+      {login}
+      {networkOpen && <LoginNetworkDialog domains={bridge.domains} onClose={() => setNetworkOpen(false)} />}
+    </>
   )
 }
