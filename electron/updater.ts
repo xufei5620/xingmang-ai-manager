@@ -2267,7 +2267,8 @@ export function createUpdaterService(
         // 不能让选线路这一步变成查不了更新的原因。
         try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
         await syncServiceStatus()
-        if (disposed) return cloneSnapshot(snapshot)
+        // 开机检查超时后客户可以手动重查。旧检查读完状态时不能再以自动模式查一次，把手动找到的版本藏掉。
+        if (disposed || thisCheck !== latestCheck) return cloneSnapshot(snapshot)
         const checkedWithMinimum = effectiveMinimum()
         // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
         checkMode = options.manual === true ? 'manual' : 'automatic'
@@ -2516,7 +2517,7 @@ export function createUpdaterService(
   // （AppUpdater 把它和清单一起记在 updateInfoAndProvider 里），光换地址不重查，再下还是去直连那份。
   // 这是最后一次自动重下，和换直连那次一样按 updateDownloadRetryStallMs 多等一会儿才算停住。
   // 返回 true＝下好了；false＝重查以后这一版不再可下（那份上没有新版本了），照重查的结果摆着。
-  async function downloadOnFallbackFeed(fullPackage: boolean): Promise<boolean> {
+  async function downloadOnFallbackFeed(fullPackage: boolean, stopIfHeld: () => boolean): Promise<boolean> {
     progressSamples = []
     emit({ phase: 'downloading', error: null, progress: null })
     feedRecheck = { version: snapshot.availableVersion }
@@ -2525,12 +2526,12 @@ export function createUpdaterService(
     } finally {
       feedRecheck = null
     }
-    if (disposed || currentPhase() !== 'downloading') return false
+    if (disposed || currentPhase() !== 'downloading' || stopIfHeld()) return false
     await downloadWatched(fullPackage, updateDownloadRetryStallMs)
     return true
   }
 
-  const download = async (options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
+  const download = async (mode: 'manual' | 'automatic', options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
     const matchingDownload = downloadInFlight
     if (
@@ -2543,6 +2544,20 @@ export function createUpdaterService(
     if (snapshot.phase === 'downloading') return cloneSnapshot(snapshot)
     if (snapshot.phase !== 'available') throw new Error('当前没有可下载的新版本')
     const targetVersion = snapshot.availableVersion
+    // 量盘、换代理或换更新地址期间，最低版本要求或本机撤回可能已解除。
+    // error 事件会清空原提议，换地址又可能查到新提议。每次真正下载前按这次要下的版本重新判断。
+    const initialOffer = lastOfferedInfo
+    const stopIfHeld = () => {
+      if (mode !== 'automatic' || !pausedAfterRollback()) return false
+      const offer = lastOfferedInfo ?? initialOffer
+      if (!offer || isWithdrawn(offer.version)) {
+        withdrawOffer()
+      } else if (!hideRollbackOffer(offer) && snapshot.phase !== 'available') {
+        lastOfferedInfo = offer
+        applyInfo('available', offer)
+      }
+      return true
+    }
     const ignoreDiskSpace = options.ignoreDiskSpace === true
     let inFlightEntry: { version: string | null; ignoreDiskSpace: boolean; promise: Promise<UpdateSnapshot> } | null = null
     const runAttempt = async (): Promise<UpdateSnapshot> => {
@@ -2551,6 +2566,7 @@ export function createUpdaterService(
         if (disposed) return cloneSnapshot(snapshot)
         // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
         if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion) return cloneSnapshot(snapshot)
+        if (stopIfHeld()) return cloneSnapshot(snapshot)
         if (shortfall) {
           emit({ diskShortfall: shortfall, progress: null, error: null })
           try {
@@ -2584,12 +2600,15 @@ export function createUpdaterService(
         let failure: unknown = error
         if (retry) {
           try {
+            let downloaded = false
             await retryOffProxy(async () => {
+              if (stopIfHeld()) return
               progressSamples = []
               emit({ phase: 'downloading', error: null, progress: null })
               await downloadWatched(stall !== null, updateDownloadRetryStallMs)
+              downloaded = true
             })
-            noteDownloadMeasured(startedAt, receivedAtStart, true)
+            if (downloaded) noteDownloadMeasured(startedAt, receivedAtStart, true)
             return cloneSnapshot(snapshot)
           } catch (retryError) {
             failure = retryError
@@ -2604,7 +2623,7 @@ export function createUpdaterService(
           const fullPackage = failure instanceof UpdateDownloadStalled
           const proxyFailed = retry && !stall
           let downloaded = false
-          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage) }
+          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage, stopIfHeld) }
           try {
             if (proxyFailed) await retryOffProxy(run)
             else await run()
@@ -2638,10 +2657,6 @@ export function createUpdaterService(
       return cloneSnapshot(snapshot)
     }
     return result
-  }
-
-  function downloadInBackground(): void {
-    download().catch((error: unknown) => runtime.reportBackgroundError?.(error))
   }
 
   // 手里已经下好一版时的检查：拿它跟更新目录对一对。以前这时干脆不查，一直开着不退出的电脑就拿着最早下好的
@@ -2707,11 +2722,12 @@ export function createUpdaterService(
       }
       return cloneSnapshot(snapshot)
     }
+    const pending = download('automatic')
     if (developmentDeferred) {
-      downloadInBackground()
+      void pending.catch((error: unknown) => runtime.reportBackgroundError?.(error))
       return cloneSnapshot(snapshot)
     }
-    return download()
+    return pending
   }
 
   // 定时检查：手里已经下好一版时只对比（refreshDownloaded），没有时照常查；若正在手动/定时检查或复查则等待其落地后再裁决。
@@ -2821,7 +2837,7 @@ export function createUpdaterService(
       return autoDownloadCandidate(true)
     },
     autoUpdateEnabled: () => enabled && !development && autoDownload(),
-    download,
+    download: (options) => download('manual', options),
     install() {
       requireEnabled()
       if (development) throw new Error('开发环境禁止执行安装更新')

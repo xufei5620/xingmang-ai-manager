@@ -5465,6 +5465,120 @@ describe('automatic updates after returning to the classic app', () => {
     }
   })
 
+  it('keeps the manual result when the timed-out startup check finishes reading service status late', async () => {
+    vi.useFakeTimers()
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.0' })
+    const refreshServiceStatus = vi.fn(async (): Promise<ServiceStatus | null> => null)
+      .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(null), 30)))
+    const service = createUpdaterService(client, {
+      ...classic, startupCheckTimeoutMs: 10, refreshServiceStatus,
+    })
+    try {
+      const startup = service.startup()
+      await vi.advanceTimersByTimeAsync(10)
+      await expect(startup).resolves.toMatchObject({ error: { code: 'STARTUP_UPDATE_TIMEOUT' } })
+      const manual = service.check({ manual: true })
+      await vi.advanceTimersByTimeAsync(20)
+      await expect(manual).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.0' })
+      expect(service.getState()).toMatchObject({ phase: 'available', availableVersion: '1.0.0' })
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0' })
+      expect(service.install()).toEqual({ accepted: true })
+      expect(client.quitAndInstall).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { version: '1.0.0', phase: 'not-available', availableVersion: null },
+    { version: '1.0.1', phase: 'available', availableVersion: '1.0.1' },
+  ])('rechecks the rollback hold if the minimum is lifted during the disk check for $version', async ({ version, phase, availableVersion }) => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version })
+    const service = createUpdaterService(client, {
+      ...classic,
+      refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '1.0.0' }),
+      readFreeDiskBytes: async () => {
+        service.setServiceStatus({ maintenance: null })
+        return null
+      },
+    })
+    try {
+      await service.startup()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(service.getState()).toMatchObject({ phase, availableVersion, autoUpdateSupported: false, requiredVersion: null })
+      await service.check({ manual: true })
+      await expect(service.download()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: version })
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each([
+    { route: 'proxy', version: '1.0.0' },
+    { route: 'proxy', version: '1.0.1' },
+    { route: 'feed', version: '1.0.0' },
+    { route: 'feed', version: '1.0.1' },
+  ])('does not restart an automatic download of $version after the minimum is lifted during a $route switch', async ({ route, version }) => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version })
+    const service = createUpdaterService(client, {
+      ...classic,
+      refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '1.0.0' }),
+      retryWithoutProxy: async () => { service.setServiceStatus({ maintenance: null }) },
+      feedRoute: {
+        prepare: () => undefined,
+        fallBack: () => false,
+        fallBackDownload: () => {
+          service.setServiceStatus({ maintenance: null })
+          return true
+        },
+      },
+    })
+    try {
+      client.downloadUpdate.mockImplementationOnce(async () => {
+        const failure = route === 'proxy' ? proxyConnectionError() : new Error('feed offline')
+        client.emit('error', failure)
+        throw failure
+      })
+      await service.startup()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(service.getState()).toMatchObject({
+        phase: version === '1.0.0' ? 'not-available' : 'available',
+        availableVersion: version === '1.0.0' ? null : version,
+        autoUpdateSupported: false, error: null,
+      })
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('still rolls a withdrawn 1.0 back to the rescue build with zero rollout even after an earlier downgrade', async () => {
+    const client = new FakeUpdater()
+    client.isUserWithinRollout = (info) => info.stagingPercentage !== 0
+    serveFeed(client, { version: '0.2.28' })
+    const service = createUpdaterService(client, {
+      ...classic, currentVersion: '1.0.0', rollbackFromVersion: '1.0.1',
+      refreshServiceStatus: async () => ({
+        maintenance: null, badVersions: ['1.0.0'], rollout: { version: '0.2.28', percent: 0 },
+      }),
+    })
+    try {
+      await expect(service.startup()).resolves.toMatchObject({
+        phase: 'downloaded', availableVersion: '0.2.28', currentVersionWithdrawn: true, rollback: true,
+      })
+      expect(client.allowDowngrade).toBe(true)
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('keeps a late startup result and an unsolicited cache event from offering the same version again', async () => {
     const client = new FakeUpdater()
     let finish!: () => void
