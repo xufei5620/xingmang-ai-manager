@@ -27,7 +27,7 @@ export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardC
   const lost = [
     ...(supportDraft ? [describeSupportLoss(supportDraft, '退出登录')] : []),
     ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
-    ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。`] : []),
+    ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，可能已扣费。重新登录后需手动继续。`] : []),
   ]
 
   async function signOut() {

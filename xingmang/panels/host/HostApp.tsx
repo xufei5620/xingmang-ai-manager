@@ -12,6 +12,7 @@ import { settingsSections, type SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import type { PendingSupportDraft } from '../../core/close-window-contract'
 import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
@@ -44,6 +45,7 @@ import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
+import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
 import { settingsRequest } from './page-request'
@@ -92,7 +94,7 @@ export interface HostAppProps {
 }
 
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
-type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out' } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
@@ -158,7 +160,7 @@ export function HostApp(props: HostAppProps) {
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
-  /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
+  /** 离开前把没存上的内容和会停下的对话放在同一问里。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
@@ -181,6 +183,7 @@ export function HostApp(props: HostAppProps) {
   }), [activeBridge, notify])
   const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
+  const runningTaskCount = countRunningConversations(chatState)
 
   const signInRetry = useSignInRetry(activeBridge?.window ?? null, hostState.phase === 'restoring', notify)
 
@@ -190,6 +193,8 @@ export function HostApp(props: HostAppProps) {
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  const signOutRequest = useLatestRequest()
+  useEffect(() => signOutRequest.invalidate, [signOutRequest, place.scope, hostState.sessionRevision])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   const toolLists = useToolLists(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
   if (place !== savedPlace) {
@@ -345,11 +350,17 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('外观未能保存，请重试'))
   }
 
-  async function signOutOfAccount(): Promise<void> {
+  async function signOutOfAccount(warned?: PendingSupportDraft): Promise<void> {
+    const current = signOutRequest.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
-    if (unsavedBoardCount > 0) return setLeaving({ by: 'sign-out', unsavedBoardCount })
+    if (!current()) return
+    // 等画布保存时，可能有新对话开始回答，或者有一张客服截图刚回来。
+    const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
+    if (unsavedBoardCount > 0 || supportDraft || countRunningConversations(chat?.getState() ?? chatState) > 0) {
+      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
+    }
     const result = await signOut()
-    if (!result.ok) notify(result.message)
+    if (current() && !result.ok) notify(result.message)
   }
 
   async function signOut(): Promise<SettingsActionResult> {
@@ -570,7 +581,7 @@ export function HostApp(props: HostAppProps) {
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}
-      runningTaskCount={countRunningConversations(chatState)}
+      runningTaskCount={runningTaskCount}
       unsaved={unsaved}
       showToast={showToast}
       navigate={(id) => leaveSettings(() => openPage(id, 'page'))}
@@ -869,9 +880,10 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   pageText.tracker.guard(() => setPanel('switch-account'))
                 }}
-                onSignOut={() => {
+                hasRunningConversations={runningTaskCount > 0}
+                onSignOut={(warned) => {
                   setPanel(null)
-                  pageText.tracker.guard(() => void signOutOfAccount())
+                  pageText.tracker.guard(() => void signOutOfAccount(warned))
                 }}
               />
             </Popover>
@@ -881,7 +893,7 @@ export function HostApp(props: HostAppProps) {
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
-                runningTaskCount={countRunningConversations(chatState)}
+                runningTaskCount={runningTaskCount}
                 unsaved={unsaved}
                 onBack={() => setPanel('account')}
                 onSwitching={setSwitchingAccount}
@@ -949,8 +961,9 @@ export function HostApp(props: HostAppProps) {
             <SignOutDialog
               name={hostState.accountName}
               avatarUrl={avatarUrl}
-              runningTaskCount={countRunningConversations(chatState)}
+              runningTaskCount={runningTaskCount}
               unsavedBoardCount={leaving.unsavedBoardCount}
+              supportDraft={leaving.supportDraft}
               onSignOut={signOut}
               onClose={() => setLeaving(null)}
             />

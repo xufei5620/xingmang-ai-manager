@@ -34,6 +34,7 @@ export function createDeviceNoticesRuntime(
   })
   const listeners = new Set<(event: DeviceNoticesEvent) => void>()
   let disposed = false
+  let restartPending = false
   let checking = false
   let timer: NodeJS.Timeout | null = null
   let last = readNotices()
@@ -90,13 +91,22 @@ export function createDeviceNoticesRuntime(
         return { ok: true, data: readNotices() }
       },
       async restartComputer() {
+        if (disposed || restartPending) return { ok: true, data: { restarting: false } }
+        restartPending = true
         try {
-          if (hostOptions.confirmWindowsRestart && !await hostOptions.confirmWindowsRestart()) return { ok: true, data: { restarting: false } }
+          // 按钮没有经典界面的重启框。队列占用时在这里说明，实际重启前仍由系统服务再核一次。
+          const queue = systemService.inspectInstallationQueue()
+          if (queue.activeKeys.length || queue.pendingKeys.length) {
+            return { ok: false, error: { code: 'RESTART_FAILED', customerMessage: '有工具正在安装、卸载或打开，请等这些操作完成后再重启电脑。', retryable: true } }
+          }
+          if (!await hostOptions.confirmWindowsRestart?.() || disposed) return { ok: true, data: { restarting: false } }
           await systemService.restartWindows()
           return { ok: true, data: { restarting: true } }
         } catch (error) {
           runtimeLog.exception('main', 'restart-computer.failed', error)
           return { ok: false, error: { code: 'RESTART_FAILED', customerMessage: '没能重启电脑，请从系统菜单里重启', retryable: true } }
+        } finally {
+          restartPending = false
         }
       },
       subscribe(listener) {

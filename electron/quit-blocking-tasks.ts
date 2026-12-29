@@ -136,6 +136,13 @@ export function describeNotKept(work: readonly UnfinishedDomainWork[], action: '
   return sentences.length > 0 ? sentences.join('') : null
 }
 
+/** 关窗选退出后不再弹系统确认框，不能只把安装和付费任务合成一个总数。 */
+export function buildCloseWindowWarning(work: readonly UnfinishedDomainWork[], installing: boolean): string | undefined {
+  const cost = work.some(({ count, mayCost }) => count > 0 && mayCost) ? '正在进行的任务可能已扣费。' : ''
+  const install = installing ? '安装会中断，下次需要重新下载并安装。' : ''
+  return (cost + install) || undefined
+}
+
 /** 重启装更新前那一问（D10）。一样都没在跑时返回 null，不问。 */
 export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRestartWork>, domainWork: readonly UnfinishedDomainWork[] = []): UnfinishedRestartWorkPrompt | null {
   const present = new Set(running)
@@ -196,18 +203,20 @@ export interface WindowsRestartConfirmation {
   log(event: string, message: string): void
 }
 
-/**
- * Node.js 装完、Codex 桌面端打不开那两个重启框点「立即重启」时先过这里：true = 照常发重启。
- * 重启电脑停下的跟重启装更新是同一批事，所以用 D10 那一问、看同一份忙闲。队列里还有事时重启会被拦下、
- * 框里说明原因，这时先问「等不等对话说完」是白问，等那道闸放行了再问。
- */
-export async function confirmWindowsRestartWork(steps: WindowsRestartConfirmation): Promise<boolean> {
-  if (steps.queueBusy()) return true
+/** 经典界面的重启框已提醒保存文件。1.0 从按钮直达，整机重启和未完成的任务要合在同一问里。 */
+export async function confirmWindowsRestartWork(steps: WindowsRestartConfirmation, source: 'dialog' | 'button' = 'dialog'): Promise<boolean> {
+  if (steps.queueBusy()) return source === 'dialog'
   const work = steps.unfinishedWork()
-  if (!work) return true
-  steps.log('restart.work-in-progress', `重启电脑前确认：${work.kinds.join(',')}`)
-  if (!await steps.confirmWork(work)) {
-    steps.log('restart.postponed', '还有任务没做完，这次不重启电脑')
+  if (work) steps.log('restart.work-in-progress', `重启电脑前确认：${work.kinds.join(',')}`)
+  const reminder = '请先保存其他软件里的文件。确认后，电脑将在约 15 秒后重启。'
+  const prompt: UnfinishedRestartWorkPrompt | null = source === 'dialog' ? work : {
+    kinds: work?.kinds ?? [],
+    message: '要重启整台电脑吗？',
+    detail: work ? `${reminder}\n${work.detail}` : reminder,
+    buttons: work?.buttons ?? ['取消', '重启电脑'],
+  }
+  if (prompt && !await steps.confirmWork(prompt)) {
+    steps.log('restart.postponed', work ? '还有任务没做完，这次不重启电脑' : '已取消重启电脑')
     return false
   }
   return true
