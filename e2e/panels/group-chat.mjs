@@ -60,15 +60,19 @@ function installGroupChatHost(withGroup = false) {
 export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
 
+  async function visitGroupHost(page, shared, withGroup = false) {
+    const origin = new URL(shared.url()).origin
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+    await page.addInitScript(installGroupChatHost, withGroup)
+    await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+  }
+
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
       await openGroupChat('1新建')
-      const origin = new URL(shared.url()).origin
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       try {
-        await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-        await page.addInitScript(installGroupChatHost)
-        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+        await visitGroupHost(page, shared)
         const sidebar = page.locator('.xm-sidebar')
         const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
         const leave = async () => {
@@ -127,12 +131,9 @@ export default function register({ check, open, visit }) {
 
   check('a group follow-up accepted after returning keeps the new words and picture', async (shared) => {
     await openGroupChat('5已完成')
-    const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installGroupChatHost, true)
-      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await visitGroupHost(page, shared, true)
       const sidebar = page.locator('.xm-sidebar')
       const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
       const composer = page.locator('.group-chat-composer')
