@@ -1055,7 +1055,8 @@ describe('teamwork file queueing', () => {
     world.control.toolCloses = true
     const stopped = await current(world)
     unwrap(await world.domain.resume({ teamworkId: one.teamworkId, revision: stopped.revision }))
-    await until(world, () => rounds(world, 'work').length === 3)
+    // 这一轮开始以后，要写文件的请求还得过一会儿才答应，慢的电脑上不止 300 毫秒。
+    await until(world, () => allowed.length === 2)
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(allowed).toEqual(['第一组', '第一组'])
   })
