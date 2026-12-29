@@ -6,9 +6,10 @@ import type { InstallDiskSpace, InstallFailure, InstallStage, InstallView, SendF
 
 export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps' | 'topup' | 'sign-in'
 
-export function installAccountAction(hint: 'sign-in' | 'topup') {
-  return hint === 'sign-in'
-    ? { title: '请先登录', label: '去登录' }
+export function installAccountAction(hint: 'sign-in' | 'topup', credited = false) {
+  if (hint === 'sign-in') return { title: '请先登录', label: '去登录' }
+  return credited
+    ? { title: '余额已更新', label: '重试', detail: '现在可以继续了。' }
     : { title: '余额不足', label: '去充值' }
 }
 
@@ -136,8 +137,8 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
         }
       }
       if (view.actionHint) {
-        const { title, label } = installAccountAction(view.actionHint)
-        return { tone: 'failed', icon: 'triangle-alert', title, detail: view.detail, actions: [{ id: view.actionHint, label }] }
+        const { title, label, detail = view.detail } = installAccountAction(view.actionHint, view.credited)
+        return { tone: 'failed', icon: 'triangle-alert', title, detail, actions: [{ id: view.actionHint, label }] }
       }
       return {
         tone: 'failed', icon: 'triangle-alert',

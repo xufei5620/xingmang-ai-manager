@@ -753,6 +753,30 @@ export default function register({ check, open, visit }) {
       if (pageName === 'home') assert.equal(await draft.inputValue(), '留着的草稿')
     }))
 
+    check(`a credit from elsewhere lets the ${pageName} card retry in place and offers a top-up again only if refused`, (shared) => withHost(shared, async (page) => {
+      const draft = page.getByRole('textbox').first()
+      await draft.fill('留着的草稿')
+      const card = await blocked(page, 'topup')
+      await card.getByText('余额不足', { exact: true }).first().waitFor({ timeout: 3000 })
+      // 从左下角或别处充的：没点过这张卡片，不替客户开装，只把旧说法换掉。
+      await page.evaluate(() => window.world.balance(100))
+      await card.getByText('余额已更新', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await card.getByText('余额不足', { exact: true }).count(), 0)
+      assert.deepEqual(await calls(page), [])
+      await card.getByRole('button', { name: '重试' }).click({ timeout: 3000 })
+      await page.waitForFunction(() => window.world.calls.length >= 1, null, { timeout: 3000 })
+      const retry = pageName === 'home' ? ['install', { providerId: 'dsh' }] : ['agents.install', { toolIds: ['codex'] }]
+      assert.deepEqual(await calls(page), [retry])
+      // 还是被余额拦下：不能一直说余额已更新，得能再去充值。
+      await blocked(page, 'topup')
+      await card.getByText('余额不足', { exact: true }).first().waitFor({ timeout: 3000 })
+      await card.getByRole('button', { name: '去充值' }).waitFor({ timeout: 3000 })
+      assert.deepEqual(await calls(page), [retry])
+      await page.evaluate(() => window.world.balance(300))
+      await card.getByText('余额已更新', { exact: true }).first().waitFor({ timeout: 3000 })
+      if (pageName === 'home') assert.equal(await draft.inputValue(), '留着的草稿')
+    }))
+
     check(`a top-up on ${pageName} cannot revive a cancelled install or follow a changed login`, (shared) => withHost(shared, async (page) => {
       const card = await blocked(page, 'topup')
       await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
@@ -760,6 +784,8 @@ export default function register({ check, open, visit }) {
         if (name === 'home') await window.world.showInstall('dsh', 'idle')
         else await window.world.showAgent('codex', { kind: 'not-installed' })
         window.world.balance(100)
+        // 又花完了，再点安装还是被余额拦下。
+        window.world.balance(0)
       }, pageName)
       const again = pageName === 'home' ? await blocked(page, 'topup') : card
       if (pageName === 'agents') await page.evaluate(() => window.world.showAgent('codex', {

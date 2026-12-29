@@ -38,11 +38,11 @@ export function findAgentToolId(chatProviderId: string): AgentToolId | undefined
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
-function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
+function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform, credited: boolean): AgentFailure {
   const kept = installed ? { installed } : {}
   if (actionHint) {
-    const copy = installAccountAction(actionHint)
-    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail, retryLabel: copy.label, ...kept }
+    const copy = installAccountAction(actionHint, credited)
+    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail, retryLabel: copy.label, ...kept }
   }
   if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
   const copy = reason === 'needs-restart'
@@ -58,7 +58,7 @@ function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, instal
   }
 }
 
-export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform): AgentStatus {
+export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform, credited = false): AgentStatus {
   switch (status.kind) {
     case 'checking':
     case 'unknown': return { kind: status.kind }
@@ -72,7 +72,7 @@ export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform
       uninstalling: status.task === 'uninstall',
       uncancellable: !status.cancellable,
     }
-    case 'failed': return toFailure(status, platform)
+    case 'failed': return toFailure(status, platform, credited)
     case 'installed': return { kind: 'installed', version: status.version ?? undefined, updateVersion: status.updateVersion ?? undefined }
   }
 }
@@ -87,7 +87,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
   })
 }
 
-export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform): AgentTool[] {
+export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform, credited?: (toolId: string) => boolean): AgentTool[] {
   return snapshot.tools.map((tool) => {
     const { official: _official, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
@@ -95,7 +95,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
     return {
       id: tool.id,
       ...look,
-      status: toAgentStatus(tool.status, platform),
+      status: toAgentStatus(tool.status, platform, credited?.(tool.id)),
       desktopUnsupported: tool.desktopUnsupported,
       sources: toSources(tool, snapshot.accountLabel),
       configIssue: tool.configIssue,
