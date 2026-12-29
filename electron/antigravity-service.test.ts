@@ -9,7 +9,7 @@ import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
 import type { AntigravityEnvironmentValues, AntigravityGatewayEnvironment } from './antigravity-gateway'
-import { readAntigravityConfigFile, writeAntigravityConfigFile } from './antigravity-config-file'
+import { antigravityConfigFilePath, buildAntigravityConfigBlocks, readAntigravityConfigFile, readAntigravityGatewayBackup, writeAntigravityConfigFile } from './antigravity-config-file'
 import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
   antigravityCliLaunchQueueKey,
@@ -169,6 +169,7 @@ function harness(options: HarnessOptions = {}): Harness {
       if (options.readFails) throw new Error('无法读取 Antigravity 的设置')
       return options.stored ?? {}
     },
+    readSettingsBlocks: async () => options.stored?.AGY_LLM_GATEWAY_URL ? { gateway: { url: options.stored.AGY_LLM_GATEWAY_URL } } : {},
     writeSettingsFile: async (environment) => {
       state.writes.push(environment)
       return options.writeOutcome ?? 'written'
@@ -1798,6 +1799,7 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
         userHome: home,
         env: { HOME: home, PATH: '/usr/bin:/bin' },
         readSettingsFile: readAntigravityConfigFile,
+        readSettingsBlocks: undefined,
         writeSettingsFile: writeAntigravityConfigFile,
         clearSettingsFile: undefined,
         readMacosEnvironment: readMacosAntigravityEnvironment,
@@ -2116,11 +2118,11 @@ describe('planAntigravityFollow', () => {
     expect(planAntigravityFollow(stale, { gatewayBaseUrl, routeSettled: true, accountKeys: [] })).toMatchObject({ action: 'switch-account' })
   })
 
-  it('switches settings written for the other site after an account change across sites', () => {
+  it('leaves another site alone even when the account cache is available', () => {
     const history = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://api.solov.cc', AGY_LLM_GATEWAY_API_KEY: previousKey }
-    expect(planAntigravityFollow(history, { gatewayBaseUrl, routeSettled: true, accountKeys: [managedKey.key] })).toEqual({
-      action: 'switch-account', from: { site: 'solov-api', line: 'primary' }, to: { site: 'solov', line: 'direct' },
-    })
+    for (const accountKeys of [[managedKey.key], [previousKey], []]) {
+      expect(planAntigravityFollow(history, { gatewayBaseUrl, routeSettled: true, accountKeys })).toEqual({ action: 'keep', reason: 'not-managed' })
+    }
   })
 
   it('moves only the address when the key is this account\'s and the line changed, keeping key and menu', () => {
@@ -2155,7 +2157,9 @@ describe('planAntigravityFollow', () => {
       ({ url, key, models, accountKeys, settled }) => {
         const values = { AGY_LLM_GATEWAY_URL: url, AGY_LLM_GATEWAY_API_KEY: key, AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai', AGY_LLM_GATEWAY_MODELS: models.join(',') }
         const plan = planAntigravityFollow(values, { gatewayBaseUrl, routeSettled: settled, accountKeys })
-        if (antigravityEnvironmentLine(values) === null) expect(plan).toEqual({ action: 'keep', reason: 'not-managed' })
+        const line = antigravityEnvironmentLine(values)
+        if (!line) expect(plan).toEqual({ action: 'keep', reason: 'not-managed' })
+        if (line?.site === 'solov-api') expect(plan.action).toBe('keep')
         if (plan.action === 'move-route') {
           expect(plan.environment.AGY_LLM_GATEWAY_API_KEY).toBe(key)
           expect(plan.environment.AGY_LLM_GATEWAY_URL).toBe(gatewayBaseUrl)
@@ -2373,6 +2377,145 @@ describe('createAntigravityService follow', () => {
     await h.service.follow('account-changed')
     // 开没开着到点「打开」时再看；后台跟的那一轮不再多起一次 PowerShell。
     expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
+  })
+})
+
+describe.each([
+  ['xm', gatewayBaseUrl, 'https://api.solov.cc'],
+  ['api', 'https://api-direct.solov.cc', 'https://xm.solov.cc'],
+] as const)('Antigravity settings in the %s package', (packageSite, ownUrl, otherUrl) => {
+  const own = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: ownUrl }
+  const other = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: otherUrl }
+  const blocks = buildAntigravityConfigBlocks(other)
+  const homes: string[] = []
+
+  afterEach(() => {
+    for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  function setup(legacy?: AntigravityEnvironmentValues, activeUrl: string = ownUrl) {
+    const userHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-site-')))
+    homes.push(userHome)
+    const config = antigravityConfigFilePath(userHome)
+    const backup = path.join(userHome, 'external.json')
+    const resolver = vi.fn(resolveKey)
+    let source: AccountSourceTarget = 'account'
+    const h = harness({
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      files: [windowsDesktop, macExecutable], directories: [macBundle], legacy,
+      overrides: {
+        userHome, packageSite,
+        gatewayBaseUrl: () => activeUrl,
+        accountOwner: () => 'test-owner',
+        accountSource: () => source,
+        saveAccountSource: async (next) => { source = next },
+        cachedAccountKeys: async () => [],
+        externalGatewayBackupPath: backup,
+        readSettingsFile: readAntigravityConfigFile,
+        readSettingsBlocks: undefined,
+        writeSettingsFile: writeAntigravityConfigFile,
+        clearSettingsFile: undefined,
+      },
+    })
+    h.service.bindFollowKey(resolver)
+    function save(content: object) {
+      fs.mkdirSync(path.dirname(config), { recursive: true })
+      const raw = JSON.stringify({ userSettings: { theme: 'dark' }, ...content }, null, 2)
+      fs.writeFileSync(config, raw)
+      return raw
+    }
+    return { ...h, config, backup, resolver, save }
+  }
+
+  it('neither moves nor clears legacy values belonging to the other package', async () => {
+    const h = setup(other)
+    await h.service.inspect()
+    await h.service.follow('account-changed')
+    await h.service.switchSource('official', h.resolver)
+    expect(h.legacyClears).toEqual([])
+    expect(fs.existsSync(h.config)).toBe(false)
+    expect(h.resolver).not.toHaveBeenCalled()
+  })
+
+  it('treats the other package as custom on inspection, follow and removal', async () => {
+    const h = setup()
+    const raw = h.save(blocks)
+    const result = await h.service.inspectForWorkbench()
+    await h.service.follow('route-changed')
+    await h.service.switchSource('official', h.resolver)
+    expect(result.desktop.configuration).toBe('custom')
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+    expect(fs.existsSync(h.backup)).toBe(false)
+  })
+
+  it('backs up the other package before an explicit open and restores both original blocks', async () => {
+    const h = setup(other)
+    const original = { ...blocks, gateway: { ...blocks.gateway, extra: 'keep' } }
+    h.save(original)
+    await h.service.openDesktop(h.resolver)
+    await expect(readAntigravityGatewayBackup(h.backup)).resolves.toEqual(original)
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toMatchObject(buildAntigravityConfigBlocks(own))
+    await h.service.switchSource('official', h.resolver)
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toMatchObject(original)
+    expect(h.legacyClears).toEqual([])
+  })
+
+  it.each([own, other])('retires its own old values with a disabled gateway at $AGY_LLM_GATEWAY_URL', async (disabled) => {
+    const h = setup(own)
+    const original = buildAntigravityConfigBlocks(disabled)
+    const raw = h.save({ ...original, gateway: { ...original.gateway, enabled: false } })
+    await h.service.follow('account-changed')
+    expect(h.legacyClears).toEqual([own])
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+    expect(fs.existsSync(h.backup)).toBe(false)
+    expect(h.resolver).not.toHaveBeenCalled()
+  })
+
+  it('does not replace the other package if it appears during an account change', async () => {
+    const h = setup()
+    h.save(buildAntigravityConfigBlocks(own))
+    h.resolver.mockImplementation(async () => {
+      h.save(blocks)
+      return managedKey
+    })
+    await h.service.follow('account-changed')
+    expect(h.resolver).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toMatchObject(blocks)
+    expect(fs.existsSync(h.backup)).toBe(false)
+  })
+
+  it('does not trust a stale active route from another package', async () => {
+    const h = setup(undefined, otherUrl)
+    const raw = h.save(buildAntigravityConfigBlocks(own))
+    await h.service.follow('route-changed')
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+  })
+
+  it('refuses an explicit write to a stale route before resolving credentials', async () => {
+    const h = setup(undefined, otherUrl)
+    await expect(h.service.openDesktop(h.resolver)).rejects.toThrow('线路')
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(h.launches).toEqual([])
+    expect(fs.existsSync(h.config)).toBe(false)
+  })
+
+  it('migrates only its own legacy settings on both Windows and macOS', async () => {
+    for (const platform of ['win32', 'darwin'] as const) {
+      const options = {
+        platform, files: [windowsDesktop], directories: [macBundle],
+        overrides: { packageSite, gatewayBaseUrl: () => ownUrl, accountOwner: () => 'test-owner' },
+      }
+      const h = harness({ ...options, legacy: own })
+      await h.service.follow('account-changed')
+      expect(h.legacyClears).toEqual([own])
+      expect(h.writes).toEqual([own])
+      const untouched = harness({ ...options, legacy: other })
+      await untouched.service.follow('account-changed')
+      expect(untouched.legacyClears).toEqual([])
+      expect(untouched.writes).toEqual([])
+    }
   })
 })
 
