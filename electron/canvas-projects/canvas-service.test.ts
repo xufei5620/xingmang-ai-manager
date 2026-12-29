@@ -525,6 +525,37 @@ describe('canvas service: generating pictures', () => {
     }
   })
 
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('keeps independent evidence when the first click changes before the picture arrives on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const input = draw({ projectId })
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { turnId, outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const original = fs.readFileSync(file, 'utf8')
+    const changed = original.replace(turnId, randomUUID())
+    fs.writeFileSync(file, changed)
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await f.idle(first.host)
+    const again = f.open()
+    const repeated = await again.service.generateImages(input)
+    await f.idle(again.host)
+    expect(f.relay).toHaveBeenCalledOnce()
+    expect(repeated).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+    const desk = projectId ?? await again.desk.standaloneProject(f.state.userId)
+    const { requests } = await again.desk.list(f.state.userId, desk)
+    expect(requests).toMatchObject([{ requestId: outputId, phase: 'saved' }])
+    expect(lastTurn(first.events)).toMatchObject({ turnId, outputs: [{ outputId, status: 'done', assetId: requests[0].assets[0].objectId }] })
+    expect(dataOf(await again.service.listAssets({ limit: 10 })).assets).toMatchObject([{ assetId: requests[0].assets[0].objectId }])
+    expect(fs.readFileSync(file, 'utf8')).toBe(changed)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(original)
+  })
+
   it('answers a repeated click with the first round instead of sending again', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()

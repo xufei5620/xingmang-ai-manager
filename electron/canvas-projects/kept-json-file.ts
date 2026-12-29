@@ -210,6 +210,6 @@ export async function writeKeptJson<T>(
   }
   // 备用文件是唯一的证据。正本落盘后才能移走，否则断电重开会误以为从来没有发过。
   if (restoring) preserveBackup('newer-version')
-  // 付费重试在下一次写盘前就会发出去。两份都记下这次的编号以后，调用方才能发。
+  // 两份都记下这次的编号以后，调用方才能发出付费请求。
   if (backupVersion !== 'previous') await replace(backup, text, previous.state === 'ready', backupBefore)
 }

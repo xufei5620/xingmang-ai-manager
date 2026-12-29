@@ -287,9 +287,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }) }
   }
 
-  async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
+  async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null, submitted?: StoredTurn): Promise<CanvasTurn> {
     const { turns, incomplete, beforeStops } = await account.folder.read((root) => readHistory(root, place, projectId))
     const turn = turns.find((entry) => entry.turnId === turnId)
+    // 刚发出去的那一轮还在手上。盘上的点击编号变了，仍能用实际发出的图片编号查回原图，不改写有分歧的记录。
+    if (!turn && submitted && !submitted.video && turns.some((entry) => entry.deskProjectId === submitted.deskProjectId
+      && submitted.outputs.every(({ outputId }) => entry.outputs.some((item) => item.outputId === outputId)))) {
+      return showTurn(account, submitted, await shownFacts(account, submitted), true, beforeStops)
+    }
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
     return showTurn(account, turn, await shownFacts(account, turn), incomplete, beforeStops)
   }
@@ -309,7 +314,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function announce(account: CanvasAccount, turn: StoredTurn, note?: { readonly outputId: string; readonly message: string }): Promise<boolean> {
     let shown: CanvasTurn
     try {
-      shown = await refresh(account, turn.turnId, turn.place, turn.projectId)
+      shown = await refresh(account, turn.turnId, turn.place, turn.projectId, turn)
     } catch (error) {
       if (!account.isCurrent()) return false
       options.log?.('canvas.turn.refresh-failed', error)
@@ -645,9 +650,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       outputs: outputs.map(({ outputId, operationId, kitItem }) => ({ outputId, operationId, kitItem: kitItem ?? null, settled: false, ending: null, message: null })),
     }
     // 先存这一条再发。存不上就停在这里，什么都没发。
-    // 同一格可以重试多次，不能凭相同的操作编号猜哪张是这次的图。把轮次和实际请求的对应关系也留在备份里。
-    const boardRetry = turn.place === 'board' && outputs.some(({ operationId, outputId }) => operationId !== outputId)
-    await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored), boardRetry ? 'current' : 'previous')
+    // 第一张图也要有独立的点击凭据，不能等到图回来才备份。视频另有接单记录。
+    await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored), turn.video ? 'previous' : 'current')
     if (!account.isCurrent()) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
     for (const output of outputs) {
       const entry: Live = { turnId: turn.turnId, outputId: output.outputId, operationId: output.operationId, controller: new AbortController(), state: 'queued' }
