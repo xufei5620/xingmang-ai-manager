@@ -610,6 +610,32 @@ describe('native chat interactive prompts', () => {
       }
     })
 
+    it.runIf(process.platform === 'win32')('keeps ambiguous Windows short names unapproved without claiming an outside write', () => {
+      const long = path.join(root, 'Project files')
+      const short = path.join(root, 'PROJEC~1')
+      fs.mkdirSync(long)
+      fs.writeFileSync(path.join(long, 'index.html'), 'old')
+      // 关掉短名的卷上也不能拿两种拼法的差别当作位置的证明。
+      for (const [project, spelling] of [[long, short], [short, long], [long, path.toNamespacedPath(short)]]) {
+        const file = path.join(spelling, 'index.html')
+        for (const [toolName, args] of [
+          ['Write', { file_path: file, content: 'new' }],
+          ['fileChange', { changes: [{ path: file, kind: { type: 'update' } }] }],
+          ['fileChange', { changes: [{ path: 'index.html', kind: { type: 'update', move_path: file } }] }],
+          ['apply_patch', { input: '*** Begin Patch\n*** Add File: ' + file + '\n+new\n*** End Patch' }],
+        ] as const) {
+          expect(buildNativeApproval({ ...permission, toolName, arguments: args }, project)).toMatchObject({
+            writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] },
+          })
+        }
+      }
+      // A short name in a shared ancestor or below an unrelated folder does not obscure the boundary.
+      const project = path.join(short, 'work')
+      const other = path.join(short, 'other', 'SUBFOL~1', 'file.txt')
+      expect(buildNativeApproval({ ...permission, toolName: 'Write', arguments: { file_path: other } }, project).approval)
+        .toMatchObject({ complete: false, files: [{ displayName: 'file.txt', outsideProjectFolder: true }] })
+    })
+
     it.runIf(process.platform === 'win32')('never marks random local paths as outside just for their Windows prefix', () => {
       fc.assert(fc.property(fc.array(fc.nat(), { maxLength: 8 }), parts => {
         const file = path.join(root, ...parts.map(String), 'new.txt')

@@ -503,9 +503,12 @@ describe('project folder checks', () => {
 
   it('starts over after quitting halfway through copying', async () => {
     folders.add('shop', { a: 'whole' })
-    port.beforeOpen = () => new Promise(() => undefined)
+    const opening = vi.fn(() => new Promise<void>(() => undefined))
+    port.beforeOpen = opening
     const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
     const groupRoot = path.join(root, 'data', 'xm-7', group.groupId)
+    // 副本出现时旧任务可能还没走到 beforeOpen。等它真的停住再松开新服务的入口。
+    await until(() => expect(opening).toHaveBeenCalledWith('codex'))
     await until(() => expect(fs.existsSync(path.join(groupRoot, 'work', 'codex', 'a'))).toBe(true))
     // 退出那一刻：base 只有半份，清单还没写。
     fs.rmSync(path.join(groupRoot, 'base.json'))
@@ -582,7 +585,7 @@ describe('stopping', () => {
 })
 
 describe('approvals', () => {
-  it.each(['delivery error', 'wrong receipt'] as const)('stops only the affected AI when the native queue closes without confirming a refusal: %s', async (failure) => {
+  it.each(['delivery error', 'wrong receipt', 'unconfirmed receipt'] as const)('stops only the affected AI when the native queue closes without confirming a refusal: %s', async (failure) => {
     const tools = new Map<string, FakeNativeChatAdapter>()
     const currentLease = () => lease
     const chat = createChatDomain({
@@ -599,6 +602,7 @@ describe('approvals', () => {
         if (conversationId) tools.set(providerId, adapter)
         if (providerId === 'claude') {
           if (failure === 'delivery error') adapter.setRespondApprovalError(new Error('offline'))
+          else if (failure === 'unconfirmed receipt') vi.spyOn(adapter, 'respondApproval').mockImplementation(async ({ approvalId, decision }) => ({ accepted: false, approvalId, decision }))
           else vi.spyOn(adapter, 'respondApproval').mockResolvedValue({ accepted: true, approvalId: 'other', decision: 'deny' })
         }
         return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }

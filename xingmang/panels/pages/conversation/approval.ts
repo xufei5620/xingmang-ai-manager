@@ -60,6 +60,7 @@ function titleFor(details: ChatApprovalDetails): string {
 }
 
 function statementFor(details: ChatApprovalDetails, complete: boolean): ApprovalView['statement'] {
+  if (details.kind === 'edit-file' && !details.files.length) return { text: '没法确认文件位置', from: 'incomplete' }
   if (!complete) return { text: '内容不完整，无法批准', from: 'incomplete' }
   if (details.kind === 'ambiguous-delete') return { text: '未能识别将删除哪些文件', from: 'app' }
   if (details.kind === 'delete-file' && details.trashDisposition !== 'unknown') {

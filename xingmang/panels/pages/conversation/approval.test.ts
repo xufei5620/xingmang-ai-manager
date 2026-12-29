@@ -55,6 +55,14 @@ describe('what an approval card may offer', () => {
     expect(describeApproval(details({ kind: 'edit-file', files: outside, showCommandReasons: [{ code: 'outside-project-folder' }] })).tags).toHaveLength(1)
   })
 
+  it('does not claim an unknown edit location is outside or offer approval', () => {
+    const unknown = details({ kind: 'edit-file', complete: false, command: undefined, aiPurpose: '保存修改' })
+    expect(describeApproval(unknown)).toMatchObject({
+      canAllow: false, tags: [], statement: { text: '没法确认文件位置', from: 'incomplete' },
+    })
+    expect(describeApproval({ ...unknown, files: [file] }).statement?.text).toBe('内容不完整，无法批准')
+  })
+
   it('never counts the known outside files as the whole patch', () => {
     const outside = { displayName: 'outside.html', outsideProjectFolder: true }
     const another = { ...outside, displayName: 'outside.css' }

@@ -128,9 +128,16 @@
 .group-chat-skeleton i:nth-child(2) { margin-right: 34%; }
 .group-chat-skeleton span { grid-column: 1 / -1; align-self: end; }
 .group-chat-skeleton span, .group-chat-thinking { justify-self: start; font-size: 14px; font-weight: 500; background: linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%) 0 0 / 260% 100%; background-clip: text; color: transparent; animation: xm-shimmer 1.9s linear infinite; }
-.group-chat-strip, .group-chat-reply { position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; align-items: center; gap: 12px; padding: 11px 8px 11px 12px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); font-size: 14px; line-height: 1.55; animation: xm-rise .22s ease-out; }
+.group-chat-feedback, .group-chat-card > .group-chat-reply { position: absolute; left: 16px; right: 16px; bottom: 16px; }
+.group-chat-feedback { display: flex; flex-direction: column; gap: 8px; max-height: calc(100% - 24px); }
+.group-chat-strip, .group-chat-reply { display: flex; align-items: center; gap: 12px; padding: 11px 8px 11px 12px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); font-size: 14px; line-height: 1.55; animation: xm-rise .22s ease-out; }
+.group-chat-strip { flex: none; }
 .group-chat-strip b { display: block; }
 .group-chat-reply > span { max-height: 88px; overflow: hidden auto; scrollbar-width: thin; }
+/* 停止原因和操作保留整行，长回复只在剩下的高度里滚动。 */
+.group-chat-feedback > .group-chat-reply { min-height: 0; padding-block: 9px; }
+.group-chat-feedback > .group-chat-reply > .xm-spacer { align-self: stretch; align-content: safe center; }
+.group-chat-reply > .xm-spacer { min-width: 0; overflow-wrap: anywhere; }
 
 .group-chat-content { flex: none; }
 

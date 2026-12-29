@@ -134,6 +134,15 @@ function pathForOutsideCheck(value: string): string | null {
   return plain
 }
 
+// Only the first differing component can establish that the paths diverge.
+// It may be an 8.3 alias on either side. Do not open the candidate to check.
+function mayBeShortNameAlias(project: string, target: string): boolean {
+  const base = path.resolve(project).split(path.sep)
+  const parts = target.split(path.sep)
+  const index = base.findIndex((part, i) => part.toLowerCase() !== parts[i]?.toLowerCase())
+  return index >= 0 && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
+}
+
 // Negative evidence only. Never open or preview the file outside the project,
 // and never use a normalized name as proof that an operation can be allowed.
 function outsideFile(project: string | undefined, file: unknown): ChatApprovalFileItem | null {
@@ -142,8 +151,10 @@ function outsideFile(project: string | undefined, file: unknown): ChatApprovalFi
   const base = pathForOutsideCheck(project)
   const candidate = pathForOutsideCheck(file)
   if (!base || !candidate) return null
-  const relative = path.relative(base, path.resolve(base, candidate))
+  const target = path.resolve(base, candidate)
+  const relative = path.relative(base, target)
   if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return null
+  if (process.platform === 'win32' && mayBeShortNameAlias(base, target)) return null
   const leaf = path.basename(file)
   const safe = visible(leaf, 255) && !/[<>:"|?*\t\n]|[. ]$/.test(leaf) && leaf === leaf.trim()
   return { displayName: safe ? leaf : '项目外文件', outsideProjectFolder: true }
