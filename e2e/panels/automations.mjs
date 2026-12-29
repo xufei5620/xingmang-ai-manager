@@ -39,12 +39,21 @@ function installFakeHost(platform) {
                 const task = { ...sampleOverview.tasks[0], schedule: { frequency: 'monthly', day: 31, time: '20:00' }, nextRunAt: next.toISOString() }
                 return ok({ ...emptyOverview, tasks: [task] })
               }
+              if (window.lostFolder) {
+                const folder = { folderId: 'lost', displayName: '旧订单' }
+                return ok({ ...sampleOverview, tasks: sampleOverview.tasks.map((task, i) => i ? task : { ...task, folder, folderUnavailable: true }) })
+              }
               if (!window.missingTools && !window.toolProblems) return ok(sampleOverview)
               const aiOptions = sampleOverview.aiOptions.slice(0, 3).map((tool, index) => ({
                 ...tool, available: false,
                 unavailableReason: window.toolProblems ? window.toolProblems[index] : '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
               }))
               return ok({ ...emptyOverview, aiOptions })
+            },
+            chooseFolder: async () => ok(window.newFolder ?? null),
+            updateTask: async (input) => {
+              window.savedTask = input
+              return ok({ taskId: input.taskId, revision: input.revision + 1 })
             },
             createTask: async () => { window.triedToCreate = true; return refuse('UNSUPPORTED', '无法创建') },
             tryTask: async () => { window.triedToRun = true; return refuse('UNSUPPORTED', '无法试运行') },
@@ -333,6 +342,17 @@ export default function register({ check, open, visit }) {
     await page.getByText('之前的自动任务和执行记录会看不到').waitFor()
     assert.equal(await page.locator('.automations-card').count(), 0)
     await page.getByRole('button', { name: '重新开始' }).click()
+    const question = page.getByRole('dialog', { name: '重新开始自动任务' })
+    assert.equal(await question.count(), 1)
+    assert.match(await question.innerText(), /自动任务和执行记录/)
+    assert.equal(await question.getByRole('button', { name: '取消' }).evaluate(button => button === document.activeElement), true)
+    await page.keyboard.press('Escape')
+    await page.getByText('之前的自动任务和执行记录会看不到').waitFor()
+    await page.getByRole('button', { name: '重新开始' }).click()
+    await question.getByRole('button', { name: '取消' }).click()
+    await page.getByText('之前的自动任务和执行记录会看不到').waitFor()
+    await page.getByRole('button', { name: '重新开始' }).click()
+    await question.getByRole('button', { name: '确认重新开始' }).click()
     await page.getByText('暂无自动任务').waitFor()
   })
 
@@ -373,6 +393,29 @@ export default function register({ check, open, visit }) {
       assert.ok(box.y >= 0 && box.y + box.height <= 560, name)
     }
   }, 'macos'))
+
+  check('a missing automation folder can be rebound without losing the task or falling back to a default folder', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(() => { window.lostFolder = true })
+    await entry.click()
+    await page.locator('.automations-card').first().waitFor()
+    assert.equal(await page.getByText('请重新选择文件夹').count(), 1)
+    await page.getByRole('button', { name: /^编辑 昨日订单检查/ }).click()
+    const editor = page.getByRole('dialog', { name: '编辑任务' })
+    const choose = editor.getByRole('button', { name: '重新选择文件夹' })
+    await choose.click()
+    await editor.getByRole('button', { name: '试运行' }).click()
+    await editor.getByRole('button', { name: '保存' }).click()
+    assert.equal(await page.evaluate(() => !!window.triedToRun || !!window.savedTask), false)
+    await page.evaluate(() => { window.newFolder = { folderId: 'selected', displayName: '订单' } })
+    await choose.click()
+    await editor.getByText('订单', { exact: true }).waitFor()
+    await editor.getByRole('button', { name: '保存' }).click()
+    await editor.waitFor({ state: 'hidden' })
+    const saved = await page.evaluate(() => window.savedTask)
+    assert.equal(saved.draft.folderId, 'selected')
+    assert.equal(saved.taskId, 'order')
+    assert.equal(saved.draft.title, '昨日订单检查')
+  }))
 
   check('a restored task has one copy and accepts more typing only after the field is focused', (shared) => withHost(shared, async (page, entry) => {
     await entry.click()

@@ -42,6 +42,7 @@ export type { ChooseDeepSeekGroup } from './service-runtime-groups'
 
 /** Main process only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
+  createAutomationConversation: ChatDomainService['createConversation']
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   /** What the customer has picked, without using the selection up. Carries the full path. */
@@ -268,7 +269,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       try { deps.log?.('native-chat.approval.unrecognized', { providerId, reason }) } catch { /* The card must still open. */ }
     },
   })
-  const { restore, createProjectConversation, forkProjectConversation, ...conversations } = createConversations({
+  const { restore, createAutomationConversation, createProjectConversation, forkProjectConversation, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
     async forkSession(lease, conversationId, projectFolder, sourceId, selection) {
       // No beginTurn: the copy must never acquire a credential or be able to ask the model.
@@ -314,7 +315,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
     checkProjectFolder: target => scope.scoped(async lease => ({ available: folders.inspectProject(lease, target) !== null })),
     openProjectFolder: target => scope.scoped(lease => openFolder(folders.inspectProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND'))),
-    createProjectConversation, forkProjectConversation,
+    createAutomationConversation, createProjectConversation, forkProjectConversation,
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)

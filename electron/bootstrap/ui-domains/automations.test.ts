@@ -228,6 +228,39 @@ describe('automations runtime', () => {
     expect(fixture.notices).toMatchObject([{ kind: 'task', title: '日报', body: '已完成' }])
   })
 
+  it('reports lost folder grants per task and requires a new choice even for the same display name', async () => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    const file = path.join(fixture.userDataDirectory, 'automations', 'v1', 'xm-account', 'user-1', 'folders.dat')
+    try {
+      picked.filePaths = [path.join(fixture.userDataDirectory, '原来', '店里')]
+      const first = await service.chooseFolder()
+      if (!first.ok || !first.data) throw new Error('no folder')
+      const original = { ...draft, folderId: first.data.folderId }
+      const created = await service.createTask({ draft: original })
+      if (!created.ok) throw new Error('no task')
+      const { taskId, revision } = created.data
+      expect(await service.createTask({ draft: { ...original, title: '另一个' } })).toMatchObject({ ok: true })
+      fs.writeFileSync(file, 'broken')
+      expect((await fixture.tasks()).tasks.map(task => task.folderUnavailable)).toEqual([true, true])
+      expect(fs.readFileSync(file, 'utf8')).toBe('broken')
+      picked.filePaths = [path.join(fixture.userDataDirectory, '现在', '店里')]
+      const next = await service.chooseFolder()
+      if (!next.ok || !next.data) throw new Error('no folder')
+      expect(next.data.folderId).not.toBe(first.data.folderId)
+      expect(fs.readFileSync(file + '.damaged', 'utf8')).toBe('broken')
+      expect(await service.updateTask({ taskId, revision, draft: { ...draft, folderId: next.data.folderId } })).toMatchObject({ ok: true })
+      const overview = await fixture.tasks()
+      expect(overview.tasks.filter(task => task.folderUnavailable).map(task => task.title)).toEqual(['另一个'])
+      expect(JSON.stringify(overview)).not.toContain(fixture.userDataDirectory)
+      expect(fixture.chats.turns).toHaveLength(0)
+    } finally {
+      picked.filePaths = []
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+    }
+  })
+
   it('stops the work of the previous account and writes nothing of it into the next one', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime

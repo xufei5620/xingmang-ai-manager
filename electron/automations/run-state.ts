@@ -169,7 +169,7 @@ export type TurnReceipt = Extract<AutomationConversationEvent, { type: 'complete
 /** 正常运行、点停止、退出和退出撤回共用同一处判定。确认过的结果不再改写。 */
 export function settleTurn(
   state: AutomationState, run: StoredRun, receipt: TurnReceipt, endedAt: string,
-  options: { reason?: 'app-restarted' | 'account-switched'; updateFrom?: string; sendUncertain?: boolean } = {},
+  options: { reason?: 'app-restarted' | 'account-switched'; updateFrom?: string; sendUncertain?: boolean; stopRequested?: boolean } = {},
 ): AutomationState {
   if (!receipt.clientRequestId || receipt.clientRequestId !== run.requestIds.at(-1) || receipt.conversationId !== run.conversationId
     || run.status === 'queued' || (!isActive(run) && run.status !== 'unconfirmed')) return state
@@ -191,7 +191,9 @@ export function settleTurn(
     if (run.pauseReason === 'ran-too-long') {
       return { ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, pendingUpdateFrom: undefined, endedAt }
     }
-    if (pause?.reason === 'awaiting-answer' && (run.status === 'awaiting-answer' || (run.status === 'unconfirmed' && options.reason))) {
+    // 「停止本次」已收到关闭回执，结束的是这次提问。以后何时恢复计划仍由客户决定。
+    if (!options.stopRequested && pause?.reason === 'awaiting-answer'
+      && (run.status === 'awaiting-answer' || (run.status === 'unconfirmed' && options.reason))) {
       return { ...item, status: 'awaiting-answer', pendingRequestId: null, pendingUpdateFrom: undefined, endedAt: null }
     }
     if (options.reason && item.status !== 'unconfirmed') {

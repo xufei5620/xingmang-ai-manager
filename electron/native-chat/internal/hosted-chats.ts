@@ -171,7 +171,8 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         const folder = projectPath === null ? null : await owned({ lease }, () => service.hosted.grantFolder(projectPath))
         if (folder && !folder.ok) return folder
         const { permissionMode } = turnPermission(permission)
-        const created = await owned({ lease }, () => service.createConversation({
+        const create = origin === 'automation' ? service.hosted.createAutomationConversation : service.createConversation
+        const created = await owned({ lease }, () => create({
           providerId, permissionMode, title, modelId, reasoningEffort, ...(folder ? { projectFolderId: folder.data.folderId } : {}),
         }))
         return created.ok ? { ok: true, data: { conversationId: created.data.conversationId } } : created
