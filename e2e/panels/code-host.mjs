@@ -270,6 +270,48 @@ export default function register({ check, open }) {
     await takeUp('继续', ['安装依赖', '安装依赖', '继续'])
   })
 
+  check('coding: leaving during a resume cancels the pending send but a fresh click can continue the work', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await say(page, 'chat-1', '安装依赖')
+    const running = page.locator('.code-app').getByRole('button', { name: '正在运行' })
+    const resume = page.locator('.code-running-card').getByRole('button', { name: '重试' })
+    await running.click()
+    await page.locator('.code-running-card').getByRole('button', { name: '停止' }).click()
+    await resume.waitFor()
+    // 列表刚变过的头一秒点了不算。
+    await page.waitForTimeout(1500)
+    const leave = async () => {
+      await page.locator('.code-app').getByRole('button', { name: /返回/ }).first().click()
+      await page.locator('.code-app').waitFor({ state: 'detached' })
+    }
+    const coding = page.getByRole('button', { name: '智能编程' }).first()
+    for (const destination of ['home', 'tasks']) {
+      await running.click()
+      await page.evaluate(() => { window.codeHost.holdNextRead = true })
+      await resume.click()
+      await page.waitForFunction(() => Boolean(window.codeHost.releaseRead))
+      if (destination === 'home') await leave()
+      else await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
+      // 让这次读取后面的 Promise 都跑完，再检查有没有偷偷发出去。
+      await page.evaluate(() => {
+        window.codeHost.releaseRead()
+        return new Promise((resolve) => requestAnimationFrame(resolve))
+      })
+      assert.equal(await page.evaluate(() => window.codeHost.sent.length), 1, destination)
+      if (destination === 'home') await coding.click()
+    }
+
+    await running.click()
+    await resume.click()
+    await page.waitForFunction(() => window.codeHost.sent.length > 1)
+    await leave()
+    await coding.click()
+    await running.click()
+    await page.locator('.code-running-card').getByRole('button', { name: '停止' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), ['安装依赖', '安装依赖'].map((text) => ({ conversationId: 'chat-1', text })))
+  })
+
   check('coding: a project leaves the list from its own menu, not while something runs in it, and comes back with undo', async (page) => {
     await enter(page, { query: '?slow' })
     await page.locator('.code-app').getByText('正在读取').waitFor()
@@ -422,6 +464,20 @@ export default function register({ check, open }) {
     await page.evaluate(() => window.codeHost.release())
     await cell(page, 'chat-2').locator('textarea').waitFor()
     assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].conversations.length), 2)
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+
+    // 等的时候去了别处：指派照样做完，不把客户拉走，打开那段对话时任务写在输入框里。
+    await tasks.click()
+    await page.getByRole('button', { name: '指派：改页脚' }).click()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await page.locator('.code-app').getByRole('button', { name: '编程工具' }).click()
+    await page.evaluate(() => window.codeHost.release())
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].conversations.length === 3)
+    await page.waitForTimeout(300)
+    assert.equal(await cell(page, 'chat-3').count(), 0)
+    await tasks.click()
+    await page.locator('.code-task', { hasText: '改页脚' }).getByRole('button', { name: '查看' }).click()
+    await page.waitForFunction((text) => [...document.querySelectorAll('[data-window-id="chat-3"] textarea')].some((input) => input.value === text), '改页脚')
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
 

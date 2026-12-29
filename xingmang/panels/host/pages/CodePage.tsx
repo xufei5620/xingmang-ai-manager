@@ -44,9 +44,11 @@ interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conv
 /** 一格对话。内容、输入框、批准都是对话页那一套，这里只在读内容之前把旧对话接回来。 */
 function ConversationCell({ code, opened, projectId, used, ...conversation }: CellProps) {
   const { conversationId, state } = conversation
+  // 重新登录或切走时，没打开完的那一次作废。这一格还摆着，就重新打开。
+  const unopened = opened === undefined
   useEffect(() => {
     void code.prepare(projectId, conversationId)
-  }, [code, projectId, conversationId])
+  }, [code, projectId, conversationId, unopened])
   if (opened?.status === 'failed') {
     return <div className="code-panel-note" role="alert"><span>{opened.text}</span><Button onClick={() => void code.prepare(projectId, conversationId)}><Icon name="refresh-cw" size={16} />重试</Button></div>
   }
@@ -128,9 +130,16 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     if (id !== undefined) setChosenProjectId(id)
   }
 
+  /** 主动切走才放弃等待。「继续」和指派自己打开项目时，仍要完成刚点的那一次。 */
+  function switchView(next: View) {
+    if ('section' in next && 'section' in view && next.section === view.section) return
+    code.leaveView()
+    setView(next)
+  }
+
   function openConversation(target: string, conversationId: string) {
+    switchView({ projectId: target })
     code.show(target, conversationId)
-    setView({ projectId: target })
   }
 
   /** 工具页、运行页、任务页都只认对话编号，在哪个项目里从清单上查。 */
@@ -153,7 +162,8 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
   async function assign(taskId: string, toolId: CodeToolId) {
     const providerId = toProviderId(toolId)
     const opened = providerId && await code.assignTask(taskId, providerId)
-    if (opened !== undefined) setView({ projectId: opened })
+    // 等的时候去了别处的不拉走，任务已经指派好，那句话也写在对话里了。
+    if (opened !== undefined) setView((current) => current !== undefined && 'section' in current && current.section === 'tasks' ? { projectId: opened } : current)
   }
 
   const frame: CodeFrameProps = {
@@ -163,8 +173,8 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     projects,
     defaultView: 'chat',
     onNewWindow: ({ projectId: target, toolId }) => void start(target, toolId),
-    onOpenSection: (section) => setView({ section }),
-    onOpenProject: (id) => setView({ projectId: id }),
+    onOpenSection: (section) => switchView({ section }),
+    onOpenProject: (id) => switchView({ projectId: id }),
     onOpenConversation: openConversation,
     onOpenProjectFolder: (id) => void code.openFolder(id),
     onRemoveProject: (id) => void removeProject(id),

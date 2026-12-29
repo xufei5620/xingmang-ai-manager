@@ -22,6 +22,12 @@ function refused(code: string, customerMessage: string) {
   return { ok: false, error: { code, customerMessage, retryable: false } } as never
 }
 
+function holdReply() {
+  let release!: () => void
+  const waiting = new Promise<void>((resolve) => { release = resolve })
+  return { waiting, release }
+}
+
 function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('shop', [conversation('a'), conversation('b')])], tasks: [] }, change: Partial<CodingApi> = {}) {
   let emit: (event: CodeWorkbenchDomainEvent) => void = () => undefined
   const unsubscribe = vi.fn()
@@ -45,7 +51,7 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
   const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation>; outgoing?: OutgoingMessage }> = {}
   const chat = {
     open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
-    reload: vi.fn(async () => undefined),
+    reload: vi.fn(async (): Promise<void> => undefined),
     say: vi.fn(),
     retry: vi.fn(),
     resend: vi.fn(),
@@ -326,6 +332,165 @@ describe('coding page session', () => {
     expect(session.getState().assigning.size).toBe(0)
     expect(chat.setText).toHaveBeenCalledExactlyOnceWith('new', '改首页颜色')
     expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('does not open or resume a conversation after leaving while it is being restored', async () => {
+    const { session, api, chat, notify } = createFixture()
+    const leave = session.connect(api)
+    await settle()
+    const old = session.resume('shop', 'a')
+    expect(api.openConversation).toHaveBeenCalledOnce()
+    leave()
+    await old
+    expect(chat.open).not.toHaveBeenCalled()
+    expect(chat.reload).not.toHaveBeenCalled()
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it.each(['say', 'retry', 'resend'] as const)('drops a pending %s on leaving during reload and waits for another click', async (action) => {
+    const { session, api, chat, conversations, notify } = createFixture()
+    const leave = session.connect(api)
+    await session.prepare('shop', 'a')
+    const messages = [createFakeMessage('m1', 't1', 'user', '改首页颜色')]
+    if (action === 'say') messages.push(createFakeMessage('m2', 't1', 'assistant', '改了导航'))
+    const refresh = () => {
+      conversations.a = action === 'resend'
+        ? { status: 'ready', detail: createFakeConversation('a'), outgoing: { text: '改首页颜色', attachments: [], status: { kind: 'unsent' } } }
+        : { status: 'ready', detail: createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: action === 'say' }) }
+    }
+    refresh()
+    const reply = holdReply()
+    // 每次重新读取都换成新的一份，跟真的对话服务一样。
+    chat.reload.mockImplementationOnce(async () => { await reply.waiting; refresh() }).mockImplementation(async () => refresh())
+    const old = session.resume('shop', 'a')
+    await settle()
+    expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')
+    leave()
+    const leaveAgain = session.connect(api)
+    reply.release()
+    await old
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+    await session.resume('shop', 'a')
+    leaveAgain()
+    expect(chat[action]).toHaveBeenCalledOnce()
+  })
+
+  it('lets a new visit resume the same conversation while an old opening is still pending', async () => {
+    const { session, api, chat, conversations, notify } = createFixture()
+    const oldReply = holdReply()
+    const newReply = holdReply()
+    vi.mocked(api.openConversation)
+      .mockImplementationOnce(async () => { await oldReply.waiting; return refused('CONVERSATION_NOT_FOUND', '之前的错误') })
+      .mockImplementationOnce(async () => { await newReply.waiting; return ok({ resumed: true }) })
+    chat.open.mockImplementation((id) => {
+      const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+      conversations[id] = { status: 'ready', detail: createFakeConversation(id, { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+    })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.resume('shop', 'a')
+    leave()
+    session.connect(api)
+    const current = session.resume('shop', 'a')
+    expect(api.openConversation).toHaveBeenCalledTimes(2)
+    oldReply.release()
+    await old
+    expect(notify).not.toHaveBeenCalled()
+    expect(session.getState().opened.a.status).toBe('opening')
+    const duplicate = session.resume('shop', 'a')
+    const opening = session.prepare('shop', 'a')
+    newReply.release()
+    await Promise.all([current, duplicate, opening])
+    expect(api.openConversation).toHaveBeenCalledTimes(2)
+    expect(chat.say).toHaveBeenCalledExactlyOnceWith('a', '继续')
+  })
+
+  it.each(['signing in again', 'switching views'])('forgets an unfinished opening on %s so its window can open again', async (reason) => {
+    const { session, api, chat } = createFixture()
+    const reply = holdReply()
+    const leave = session.connect(api)
+    await settle()
+    await session.prepare('shop', 'b')
+    chat.open.mockClear()
+    vi.mocked(api.openConversation).mockImplementationOnce(async () => { await reply.waiting; return ok({ resumed: false }) })
+    const old = session.prepare('shop', 'a')
+    if (reason === 'switching views') session.leaveView()
+    else {
+      leave()
+      session.connect({ ...api })
+    }
+    // 没有结果的那一格不能一直写着「正在打开对话」；打开好的不动。
+    expect(session.getState().opened.a).toBeUndefined()
+    expect(session.getState().opened.b.status).toBe('ready')
+    expect(await session.prepare('shop', 'a')).toBe(true)
+    reply.release()
+    expect(await old).toBe(false)
+    expect(chat.open).toHaveBeenCalledExactlyOnceWith('a')
+    expect(session.getState().opened.a.status).toBe('ready')
+  })
+
+  it('finishes or reports an assignment after switching views and keeps its words for the conversation', async () => {
+    const { session, api, chat, notify } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    session.connect(api)
+    await settle()
+    vi.mocked(api.assignTask).mockResolvedValueOnce(refused('SAVE_FAILED', '保存失败'))
+    const failed = session.assignTask('t1', 'claude')
+    session.leaveView()
+    expect(await failed).toBeUndefined()
+    expect(notify).toHaveBeenCalledExactlyOnceWith('保存失败')
+    const reply = holdReply()
+    vi.mocked(api.openConversation).mockImplementationOnce(async () => { await reply.waiting; return ok({ resumed: false }) })
+    const late = session.assignTask('t1', 'claude')
+    await settle()
+    session.leaveView()
+    reply.release()
+    expect(await late).toBe('shop')
+    expect(chat.setText).not.toHaveBeenCalled()
+    expect(await session.prepare('shop', 'fresh')).toBe(true)
+    expect(chat.setText).toHaveBeenCalledExactlyOnceWith('fresh', '改首页颜色')
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it('does not open a window or schedule a layout save for an assignment received after leaving', async () => {
+    const { session, api, chat, timers } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    leave()
+    session.connect(api)
+    expect(await old).toBeUndefined()
+    expect(timers.size).toBe(0)
+    expect(api.openConversation).not.toHaveBeenCalled()
+    expect(chat.open).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite the composer if an assigned conversation opens after leaving', async () => {
+    const { session, api, chat, timers } = createFixture({
+      projects: [project('shop')], tasks: [{ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo', updatedAt: time }],
+    })
+    const reply = holdReply()
+    vi.mocked(api.openConversation).mockImplementationOnce(async () => { await reply.waiting; return ok({ resumed: false }) })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    await settle()
+    expect(api.openConversation).toHaveBeenCalledOnce()
+    leave()
+    session.connect(api)
+    reply.release()
+    expect(await old).toBeUndefined()
+    expect(chat.open).not.toHaveBeenCalled()
+    expect(timers.size).toBe(0)
+    await session.prepare('shop', 'fresh')
+    expect(chat.setText).not.toHaveBeenCalled()
   })
 
   it('writes an assigned task into the composer without sending it', async () => {
