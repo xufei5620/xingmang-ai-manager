@@ -96,6 +96,9 @@ async function start(agent: 'codex' | 'claude' = 'codex') {
           : {})
       }
     )
+  // The wait answers as soon as the journal proves a verdict, so a test that expects one gives it
+  // the 60 s an agent gets. 500 ms is only for the ones that must time out: the first read of a
+  // cold journal took 166 ms on an idle machine and twice ran past 500 ms on a busy CI runner.
   const agentWait = async (requestId: string, timeoutMs = 500): Promise<AgentWaitResult> =>
     resultOf<AgentWaitResult>(await dispatch('agent.wait', { requestId, timeoutMs }))
   /** Orca quits and starts again over the same orchestration database and chat records. */
@@ -262,7 +265,7 @@ it('an edited card never completes as the message that was sent', async () => {
     })
   ).toMatchObject({ ok: true })
 
-  expect(await agentWait(REQUEST_A)).toMatchObject({ status: 'unproven', reason: 'edited' })
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({ status: 'unproven', reason: 'edited' })
 })
 
 it('a steer with only a planned turn proves nothing; the exact shared turn does', async () => {
@@ -321,7 +324,7 @@ it('each kind of end gives its own verdict', async () => {
     await current.settleAccepted(sent.chat.operationId, `turn-${requestId}`)
     await writeTurn(current, sent.chat.operationId, `turn-${requestId}`, 'running')
     await writeTurn(current, sent.chat.operationId, `turn-${requestId}`, state, outcome)
-    expect(await agentWait(requestId)).toMatchObject(verdict)
+    expect(await agentWait(requestId, 60_000)).toMatchObject(verdict)
   }
 })
 
@@ -332,7 +335,7 @@ it('a send the agent refused before any turn is refused, never done', async () =
     expect((await current.submission(sent.chat.operationId))?.handedOverAt).toBeDefined()
   )
   await current.settleRejected(sent.chat.operationId, 'The model is not available.')
-  expect(await agentWait(REQUEST_A)).toMatchObject({
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({
     status: 'refused',
     reason: 'rejected_before_turn'
   })
@@ -349,7 +352,7 @@ it('after a restart the journal still proves the end, and a replaced context fen
 
   await restart()
 
-  expect(await agentWait(REQUEST_A)).toMatchObject({
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({
     status: 'done',
     turn: 'own',
     outcome: 'success'
@@ -370,7 +373,7 @@ it('wait uses the admitted command fingerprint', async () => {
   await current.settleAccepted(sent.chat.operationId, 'fingerprint-turn')
   await writeTurn(current, sent.chat.operationId, 'fingerprint-turn', 'completed', 'success')
 
-  expect(await agentWait(REQUEST_A)).toMatchObject({ status: 'done', outcome: 'success' })
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({ status: 'done', outcome: 'success' })
 
   // Replace the admission hash with the valid hash of the same text sent using --now.
   const { envelope } = structuredAgentSessionMessageSendMutation({
@@ -391,7 +394,7 @@ it('wait uses the admitted command fingerprint', async () => {
   )
   await restart()
 
-  expect(await agentWait(REQUEST_A)).toMatchObject({
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({
     status: 'unproven',
     reason: 'admission_mismatch'
   })
@@ -438,7 +441,7 @@ it('a lone /compact compacts the chat, or is refused by its command gate; /compa
   await eventually(() => expect(current.compact).toHaveBeenCalledTimes(1))
   current.finishCompact()
   await current.host.flushStreamedEvents(CHAT)
-  expect(await agentWait(REQUEST_A)).toMatchObject({ status: 'done', outcome: 'success' })
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({ status: 'done', outcome: 'success' })
 
   // Background tasks and no turn: the composer's gate refuses it, rather than a bare /compact row.
   const { clientDelivery } = current.host.collaboratorsForTests()
@@ -755,7 +758,7 @@ it('reports a provider-refused queued card as refused, not still queued', async 
   const handoff = await handoffOf(current, sent.chat.operationId)
   await current.settleRejected(handoff, 'Provider rejected queued prompt')
 
-  expect(await agentWait(REQUEST_A)).toMatchObject({
+  expect(await agentWait(REQUEST_A, 60_000)).toMatchObject({
     status: 'refused',
     reason: 'rejected_before_turn'
   })

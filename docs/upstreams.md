@@ -127,5 +127,6 @@
 | `vendor/orca/src/renderer/src/components/settings/editor/general-editor-search.test.ts` | `@2c4d6387` | 修改（+20/-54 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 并保留图标主题门控与技术别名断言 |
 | `vendor/orca/src/renderer/src/components/settings/general/general-settings-search-keywords.test.ts` | `@2c4d6387` | 修改（+40/-65 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 并保留全部设置条件门控与端到端导航搜索断言 |
 | `vendor/orca/src/renderer/src/lib/pane-manager/terminal-rendering/pane-webgl-reattach.performance.test.ts` | `@2c4d6387` | 修改（+10/-0 行） | G | `#2646` 弱引用重建队列偶发被 GC 回收修复：在 `skips a pane that closed or lost its renderer before its frame` 末尾补充对 `first.raw.webglAddon` 强引用断言，并对齐同文件其余用例在最终帧断言仍应存活面板的 `webglAddon`（未改等待时间、未删减既有断言） |
+| `vendor/orca/src/main/runtime/agent-conversations/agent-conversation-send-wait.test.ts` | `@2c4d6387` | 修改（+11/-8 行） | G | `#2737`、`#2760` 两次红在 `vendor-orca-test (6)`：等结论的几条第一次读记录只给 500 毫秒，忙的机器读不完就答「没读到」。等结论的改成照同文件另两条给 60 秒（有结论马上回，不会多等）；要它超时的仍是 500 毫秒，断言没动 |
 
 > 后续工作入口（`dist-orca/` 打包导出、`electron/adapters/orca.ts` 实装连接及 `M0-07` 全量去品牌）按拆分规划在后续 PR 落地。
