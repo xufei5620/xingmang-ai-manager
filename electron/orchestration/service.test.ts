@@ -245,6 +245,67 @@ describe('teamwork from the first message to the summary', () => {
     expect(world.turns).toHaveLength(1)
   })
 
+  it('refuses a new conversation for the same account while checking providers, then accepts it', async () => {
+    const world = create(behaveWell(plan({ writes: ['甲.md'] })))
+    const check = gate()
+    const listing = vi.spyOn(world.port, 'listProviders').mockImplementationOnce(async () => {
+      await check.pass()
+      return providers
+    })
+    const first = send(world)
+    await check.reached
+    const replay = send(world)
+    const next = { clientRequestId: 'second', conversationId: 'other', projectId: 'project', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '换一句' } as const
+    const blocked = await world.domain.create(next).finally(check.open)
+    const original = unwrap(await first)
+    expect(unwrap(await replay).teamworkId).toBe(original.teamworkId)
+    expect(blocked).toMatchObject({ ok: false, error: { code: 'ACTION_NOT_ALLOWED' } })
+    expect(listing).toHaveBeenCalledTimes(1)
+    expect(unwrap(await world.domain.list())).toHaveLength(1)
+    await happens(() => rounds(world, 'plan').length === 1)
+    expect(unwrap(await world.domain.create(next)).teamworkId).not.toBe(original.teamworkId)
+    await happens(() => rounds(world, 'plan').length === 2)
+  })
+
+  it('never reports another request as a successful replay in the same conversation', async () => {
+    const world = create(behaveWell(plan({ writes: ['甲.md'] })))
+    const check = gate()
+    vi.spyOn(world.port, 'listProviders').mockImplementationOnce(async () => {
+      await check.pass()
+      return providers
+    })
+    const first = send(world)
+    await check.reached
+    const input = { clientRequestId: 'first', conversationId: 'conversation', projectId: 'project', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '每周一生成经营周报' } as const
+    const changes = [{ clientRequestId: 'second' }, { text: '换一句' }, { modelId: 'opus' }, { permissionMode: 'auto' }] as const
+    const pending = changes.map((change) => world.domain.create({ ...input, ...change }))
+    check.open()
+    unwrap(await first)
+    for (const result of await Promise.all(pending)) expect(result.ok).toBe(false)
+    for (const change of changes) expect((await world.domain.create({ ...input, ...change })).ok).toBe(false)
+    await until(world, ({ status }) => status === 'awaiting-start')
+    expect(world.turns).toHaveLength(1)
+  })
+
+  it('keeps teamwork creation separate by account and releases the first after failure', async () => {
+    const world = create(behaveWell(plan({ writes: ['甲.md'] })))
+    const check = gate()
+    vi.spyOn(world.port, 'listProviders').mockImplementationOnce(async () => {
+      await check.pass()
+      return providers
+    })
+    const first = send(world)
+    await check.reached
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    const other = unwrap(await send(world).finally(check.open))
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    await until(world, ({ status }) => status === 'awaiting-start')
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(unwrap(await send(world)).teamworkId).not.toBe(other.teamworkId)
+    await until(world, ({ status }) => status === 'awaiting-start')
+    expect(rounds(world, 'plan')).toHaveLength(2)
+  })
+
   it('does not take a plan that was copied from another round', async () => {
     const world = create(behaveWell(null, { plan: (turn) => turn.finishRaw(`[[XM-000000000000\n${JSON.stringify(plan({ writes: ['甲.md'] }))}\nXM-000000000000]]`) }))
     const failed = await prepare(world)

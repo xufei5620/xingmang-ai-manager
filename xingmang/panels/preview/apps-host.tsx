@@ -18,6 +18,9 @@ declare global {
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
+      /** 模拟新建前还在读取可用的 AI。 */
+      waitForTeamwork?(conversationId: string): Promise<boolean>
+      openedTeamwork?: string
       /** 来了一条新公告；`popup` 是主程序要它自己弹出来。 */
       announce(title: string, popup?: boolean): void
       /** 站点把公告全撤下了。 */
@@ -162,9 +165,15 @@ const teamwork = {
   list: async () => ok([oldTeamwork]),
   async create(input: { conversationId: string; text: string }) {
     calls.push(['teamwork', input.text])
+    if (window.appsHost.waitForTeamwork && !await window.appsHost.waitForTeamwork(input.conversationId)) {
+      return { ok: false, error: { customerMessage: '未能创建分工，请重试' } }
+    }
     return ok({ teamworkId: 'team-new', conversationId: input.conversationId })
   },
-  getByConversation: () => new Promise(() => undefined),
+  getByConversation({ conversationId }: { conversationId: string }) {
+    window.appsHost.openedTeamwork = conversationId
+    return new Promise(() => undefined)
+  },
   subscribe: () => () => undefined,
 }
 const announcementListeners = new Set<(event: AnnouncementsDomainEvent) => void>()

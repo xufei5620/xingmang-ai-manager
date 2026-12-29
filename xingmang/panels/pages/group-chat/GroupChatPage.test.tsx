@@ -27,6 +27,16 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it('shows a pending start and locks its draft and send button', () => {
+    const fixture = groupChatFixtures.drafting
+    const sending = { ...fixture, draft: { ...fixture.draft, text: '做网页' }, starting: true }
+    const html = draw(sending)
+    expect(html).toContain('正在发送')
+    expect(html).toMatch(/<textarea[^>]*(?:readOnly|disabled)[^>]*>做网页/)
+    expect(html).toMatch(/<button[^>]*class="composer-send"[^>]*disabled/)
+    expect(draw(fixture)).not.toContain('正在发送')
+  })
+
   it('says a stop was not confirmed in a plain chat too, and offers to stop again', () => {
     const { groups: [group], ...rest } = groupChatFixtures.done
     const members = group.members.map((member, index) => index === 0 ? { ...member, state: 'stopping' as const, stopUnconfirmed: true } : member)

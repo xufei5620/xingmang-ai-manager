@@ -135,6 +135,8 @@ export interface GroupChatPageProps extends GroupChatActions {
   inspection: GroupChatFolderInspection | null
   /** 正在把上一次的操作交给主进程，再点不算。 */
   busy?: boolean
+  /** 新群聊还没收到主程序的回话。 */
+  starting?: boolean
   voice: VoiceInputState
   dialog: GroupChatDialog | null
   tuning?: GroupChatTuning

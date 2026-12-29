@@ -11,6 +11,7 @@ import { resolveBirdMood } from '../../pages/first-run/bird-motion'
 import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
 import { findAgentToolId } from '../pages/agents-view'
+import { useTeamworkCreation, type TeamworkStarter } from '../pages/teamwork/start-teamwork'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { useLatestRequest } from '../latest-request'
@@ -33,6 +34,7 @@ export interface HostHomeProps {
   readonly offline?: { readonly title: string; readonly retrying: boolean; onRetry(): void }
   /** 没接上时没有「多 AI 分工」开关。 */
   readonly startTeamwork?: () => Promise<string | undefined>
+  readonly teamworkStarter?: TeamworkStarter
   readonly dark: boolean
   readonly hero: HeroPreferences
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -57,7 +59,7 @@ const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
   const { catalog, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
@@ -73,18 +75,9 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const pending = firstRun?.snapshot.pendingSend
   const [queueing, setQueueing] = useState(false)
 
-  const [teamworkEnabled, setTeamworkEnabled] = useState(false)
-  const [startingTeamwork, setStartingTeamwork] = useState(false)
+  const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
+  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
   const visit = useLatestRequest()
-  async function sendToTeam(start: () => Promise<string | undefined>) {
-    if (startingTeamwork) return
-    setStartingTeamwork(true)
-    const stillHere = visit.capture()
-    const id = await start()
-    setStartingTeamwork(false)
-    // 客户已经走开了，不把人拉回来。
-    if (id !== undefined && stillHere()) onOpenTeamwork(id)
-  }
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
 
@@ -94,13 +87,13 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
     // 菜单不关，换好以后直接就能选。
     switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
   })
-  const blockedBy = offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (missing ? missingChoiceHint : undefined)
+  const blockedBy = startingTeamwork ? '正在创建分工' : offline?.title ?? blockedLabels[creating || queueing ? 'creating' : catalog] ?? (missing ? missingChoiceHint : undefined)
     ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
     ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
 
   async function send() {
-    if (missing) return
-    if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
+    if (missing || startingTeamwork) return
+    if (startTeamwork && teamworkEnabled) return startTeamwork()
     if (queues && firstRun) {
       setQueueing(true)
       await firstRun.control.send()
@@ -126,7 +119,10 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         ...unfinishedComposerProps,
         ...skillProps,
         teamworkEnabled,
-        onTeamworkChange: setTeamworkEnabled,
+        onTeamworkChange: (enabled) => {
+          teamworkStarter?.setHomeTeamwork(enabled)
+          setTeamworkEnabled(enabled)
+        },
         text: homeText,
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
@@ -145,6 +141,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
+            {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}

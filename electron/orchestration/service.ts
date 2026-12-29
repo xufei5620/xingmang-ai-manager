@@ -193,6 +193,14 @@ type Refusal = { readonly ok: false; readonly error: UiDomainError<TeamworkError
 /** 没选文件夹时用的是默认的工作文件夹，它没有编号。 */
 const defaultProjectId = 'default'
 
+/** 对话和请求编号相同，内容、文件夹和主 AI 设置也得相同才能复用。 */
+function creationKey(input: Omit<Parameters<TeamworkDomainService['create']>[0], 'clientRequestId' | 'text'>, clientRequestId: string, text: string): string {
+  return JSON.stringify([
+    input.conversationId, clientRequestId, text, input.projectId ?? defaultProjectId,
+    input.coordinatorProviderId, input.modelId, input.reasoningEffort, input.permissionMode,
+  ])
+}
+
 function refuse(code: TeamworkErrorCode, customerMessage: string, options: Pick<UiDomainError, 'actionHint'> & { readonly retryable?: boolean } = {}): Refusal {
   return { ok: false, error: { code, customerMessage, retryable: options.retryable ?? false, ...(options.actionHint ? { actionHint: options.actionHint } : {}) } }
 }
@@ -266,8 +274,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   const sessions = new Map<string, { readonly teamworkId: string; readonly lease: UiAccountLease }>()
   /** 客户最近一次点的时候是哪一次登录；后面自动接着开的几轮都算在它头上。 */
   const leases = new Map<string, UiAccountLease>()
-  /** 同一个对话连点两下只建一组。 */
-  const creating = new Map<string, Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>>>()
+  /** 切走再回来会换对话编号。按账号只收一次新建，原封不动重发的才共用结果。 */
+  const creating = new Map<string, { readonly request: string; readonly work: ReturnType<TeamworkDomainService['create']> }>()
   /** 正在替上一次登录收尾。没收完就读盘会读到旧的那份。 */
   let leaving: Promise<void> = Promise.resolve()
   /** 正在准备退出。发出去的马上又要停，钱却照扣，所以一轮都不发。 */
@@ -1763,14 +1771,22 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return Promise.resolve(refuse('INVALID_INPUT', '操作未完成，请重试。'))
       }
       if (suspended) return Promise.resolve(notNow())
-      const key = `${ownerKey(lease)}/${input.conversationId}`
+      const key = ownerKey(lease)
+      const request = creationKey(input, input.clientRequestId, text)
       const pending = creating.get(key)
-      if (pending) return pending
+      if (pending) {
+        if (pending.request === request) return pending.work
+        return Promise.resolve(refuse('ACTION_NOT_ALLOWED', '正在创建分工，请稍后再试。', { retryable: true }))
+      }
       const work = (async (): Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>> => {
         try {
           await loadOwner(lease)
           const existing = [...teams.values()].find((team) => ownerKey(team.owner) === ownerKey(lease) && team.conversationId === input.conversationId)
-          if (existing) return existing.requestIds.includes(input.clientRequestId) ? { ok: true, data: snapshotOf(existing) } : notNow()
+          if (existing) {
+            // 后面的编号是追问，不能用来认领第一次新建的结果。
+            if (creationKey(existing, existing.requestIds[0], existing.request) !== request) return notNow()
+            return { ok: true, data: snapshotOf(existing) }
+          }
           const project = await options.resolveProject(input.projectId)
           if (!project) return refuse('PROJECT_NOT_FOUND', '没有找到所选文件夹，请重新选择。')
           let folder
@@ -1829,7 +1845,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
           return refuse('STORAGE_FAILED', '记录未能保存，没有开始。请检查电脑剩余空间后重试。', { retryable: true, actionHint: 'retry' })
         }
       })().finally(() => creating.delete(key))
-      creating.set(key, work)
+      creating.set(key, { request, work })
       return work
     },
 

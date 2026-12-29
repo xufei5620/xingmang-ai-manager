@@ -1,7 +1,168 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openTeamwork = (scenario) => open(scenario, '.teamwork')
+
+  async function startSlowTeamwork(page, fromHome = false) {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const sidebar = page.locator('.xm-sidebar')
+    await visit(page, '/xingmang/panels/preview/apps-host.html', '.xm-sidebar')
+    await page.evaluate(() => {
+      window.appsHost.waitForTeamwork = (id) => new Promise((resolve) => {
+        window.pendingTeamwork = { id, resolve }
+      })
+    })
+    const card = page.getByRole('button', { name: '打开多 AI 分工' })
+    const apps = sidebar.getByRole('button', { name: '应用中心' })
+    if (fromHome) {
+      await page.getByRole('button', { name: '切换 AI，当前：Codex' }).click()
+      await page.getByRole('switch', { name: '多 AI 分工' }).click()
+      await page.keyboard.press('Escape')
+    } else {
+      await apps.click()
+      await card.click()
+    }
+    const field = page.getByRole('textbox', { name: '向 Codex 描述你的任务' })
+    const send = page.locator('.composer-send')
+    await field.fill('制作陶艺课预约网页')
+    await send.click()
+    await page.waitForFunction(() => Boolean(window.pendingTeamwork))
+    if (fromHome) await apps.click()
+    else await page.getByRole('button', { name: /^返回/ }).click()
+    await card.waitFor()
+    return { field, send, card, sidebar }
+  }
+
+  check('teamwork creation from home stays blocked in both entrances until it is accepted', async (page) => {
+    const { field, send, card, sidebar } = await startSlowTeamwork(page, true)
+    await card.click()
+    assert.equal(await field.inputValue(), '制作陶艺课预约网页')
+    assert.equal(await send.isDisabled(), true)
+    await page.getByRole('button', { name: /^返回/ }).click()
+    await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByText('正在创建分工', { exact: true }).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await page.evaluate(() => window.pendingTeamwork.resolve(true))
+    await page.waitForFunction(() => window.appsHost.openedTeamwork === window.pendingTeamwork.id)
+    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', '制作陶艺课预约网页']])
+  })
+
+  check('teamwork creation keeps the rejected words as well as edits made while waiting', async (page) => {
+    const { field, send, card } = await startSlowTeamwork(page)
+    await card.click()
+    await field.fill('新的需求')
+    assert.equal(await send.isDisabled(), true)
+    await page.evaluate(() => window.pendingTeamwork.resolve(false))
+    await page.getByText('未能创建分工，请重试').waitFor()
+    assert.equal(await field.inputValue(), '新的需求')
+    await page.getByRole('button', { name: '恢复原文' }).click()
+    assert.equal(await field.inputValue(), '制作陶艺课预约网页')
+    await page.getByRole('button', { name: '撤销恢复' }).click()
+    assert.equal(await field.inputValue(), '新的需求')
+    assert.equal(await page.evaluate(() => window.appsHost.calls.length), 1)
+  })
+
+  check('a refused teamwork from home does not turn an unrelated new message into a teamwork', async (page) => {
+    const { field, sidebar } = await startSlowTeamwork(page, true)
+    await page.evaluate(() => window.pendingTeamwork.resolve(false))
+    await page.getByText('未能创建分工，请重试').waitFor()
+    const home = sidebar.getByRole('button', { name: '首页', exact: true })
+    const menu = page.getByRole('button', { name: '切换 AI，当前：Codex' })
+    const toggle = page.getByRole('switch', { name: '多 AI 分工' })
+    await home.click()
+    await menu.click()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+    await page.keyboard.press('Escape')
+    await field.fill('给我讲个笑话')
+    await sidebar.getByRole('button', { name: '应用中心' }).click()
+    await home.click()
+    await menu.click()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    assert.equal(await page.evaluate(() => window.appsHost.calls.length), 1)
+  })
+
+  check('turning teamwork off after a refused home draft survives a page change and a shorter question', async (page) => {
+    await visit(page, '/xingmang/panels/preview/apps-host.html', '.xm-sidebar')
+    await page.evaluate(() => { window.appsHost.waitForTeamwork = async () => false })
+    const menu = page.getByRole('button', { name: '切换 AI，当前：Codex' })
+    const toggle = page.getByRole('switch', { name: '多 AI 分工' })
+    const field = page.getByRole('textbox', { name: '向 Codex 描述你的任务' })
+    const sidebar = page.locator('.xm-sidebar')
+    const original = '字'.repeat(20_001)
+    await menu.click()
+    await toggle.click()
+    await page.keyboard.press('Escape')
+    await field.fill(original)
+    await field.press('Enter')
+    await page.getByText('未能创建分工，请重试').waitFor()
+    await menu.click()
+    await toggle.click()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    await page.keyboard.press('Escape')
+    await sidebar.getByRole('button', { name: '应用中心' }).click()
+    await field.waitFor({ state: 'detached' })
+    await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+    assert.equal(await field.inputValue(), original)
+    await menu.click()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    await page.keyboard.press('Escape')
+    await field.fill('这句话怎么改？')
+    await field.press('Enter')
+    // 这个夹具只接了分工，普通对话由假主程序明确回「尚未接入」。
+    await page.getByText('当前版本尚未接入', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', original]])
+  })
+
+  check('teamwork creation survives leaving the page and opens the submitted task only once', async (page) => {
+    const { field, send, card } = await startSlowTeamwork(page)
+    await card.click()
+    await field.fill('制作陶艺课预约网页！')
+    assert.equal(await send.isDisabled(), true)
+    assert.match(await page.locator('.composer [role="status"]').innerText(), /正在创建/)
+    await field.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', '制作陶艺课预约网页']])
+    await page.evaluate(() => window.pendingTeamwork.resolve(true))
+    await page.waitForFunction(() => window.appsHost.openedTeamwork === window.pendingTeamwork.id)
+    await page.getByRole('button', { name: /^返回/ }).click()
+    await card.click()
+    assert.equal((await field.inputValue()).trim(), '制作陶艺课预约网页！')
+    assert.equal(await send.isEnabled(), true)
+  })
+
+  check('teamwork creation refused while away leaves the draft for a manual retry', async (page) => {
+    const { field, send, card } = await startSlowTeamwork(page)
+    await page.evaluate(() => window.pendingTeamwork.resolve(false))
+    await page.getByText('未能创建分工，请重试').waitFor()
+    await card.click()
+    assert.equal(await field.inputValue(), '制作陶艺课预约网页')
+    assert.equal(await send.isEnabled(), true)
+    await send.click()
+    await page.waitForFunction(() => window.appsHost.calls.length === 2)
+    await page.evaluate(() => window.pendingTeamwork.resolve(true))
+    await page.waitForFunction(() => window.appsHost.openedTeamwork === window.pendingTeamwork.id)
+  })
+
+  check('a teamwork created in the background opens on return without taking over another page', async (page) => {
+    const { card } = await startSlowTeamwork(page)
+    await page.evaluate(() => window.pendingTeamwork.resolve(true))
+    await card.click()
+    await page.waitForFunction(() => window.appsHost.openedTeamwork === window.pendingTeamwork.id)
+    assert.equal(await page.evaluate(() => window.appsHost.calls.length), 1)
+  })
+
+  check('a late teamwork receipt cannot erase another account’s identical draft', async (page) => {
+    const { field, send, card, sidebar } = await startSlowTeamwork(page)
+    await page.evaluate(() => window.appsHost.switchAccount())
+    await field.waitFor()
+    await sidebar.getByRole('button', { name: '应用中心' }).click()
+    await card.click()
+    await field.fill('制作陶艺课预约网页')
+    assert.equal(await send.isEnabled(), true)
+    await page.evaluate(() => window.pendingTeamwork.resolve(true))
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await field.inputValue(), '制作陶艺课预约网页')
+    assert.equal(await page.evaluate(() => window.appsHost.openedTeamwork), undefined)
+  })
 
   check('teamwork fits the smallest window without scrolling sideways or covering its buttons', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
