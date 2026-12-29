@@ -198,8 +198,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const pictures = createCanvasPictures(async (assetId, size) => {
     const result = await ask(() => requireApi().getAssetImage({ assetId, size }))
     if (result.ok) return result.data
-    const { code } = result.error
-    return code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : null
+    const { code, customerMessage } = result.error
+    const problem = code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : undefined
+    return { problem, customerMessage }
   }, () => set({}))
   const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
   const clip: ClipOf = (assetId) => pictures.get(assetId, 'thumbnail')?.video
@@ -370,7 +371,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     try {
       if (result.ok) return accept(result.data)
       if (result.error.code === 'PREVIOUS_UNRESOLVED') {
-        payAgain = () => void pay(run, accept, true)
+        payAgain = () => { if (api === current) void pay(run, accept, true, earlier) }
         return set({ unresolved: earlier })
       }
       if (result.error.code === 'NO_ANSWER') {
@@ -866,14 +867,27 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const found = current?.findTurn(nodeId)
       if (current && found?.turn.projectId) await cancelQueued(found.turn, found.outputId, current)
     },
+    editNodePrompt(nodeId: string, linked: readonly string[]) {
+      const current = session
+      const found = current?.findTurn(nodeId)
+      if (!current || !found || current.read().prompt) return
+      // 生成时连进来的文字会自动加在开头，不要把它再放进输入框。客户刚写的新草稿也不能被覆盖。
+      const prefix = linked.join('\n')
+      const { prompt } = found.turn
+      if (!prefix) current.setPrompt(prompt)
+      else if (prompt.startsWith(prefix + '\n')) current.setPrompt(prompt.slice(prefix.length + 1))
+      else notify({ text: '这张图用了连进来的文字，双击文字格可以修改。' })
+    },
     async retryNode(nodeId: string) {
       const current = session
       if (state.submitting || current?.read().history.present.nodes.some((node) => node.id === nodeId && node.assetId)) return
       const found = current?.findTurn(nodeId)
       if (!current || !found) return notify({ text: '没有找到上次的描述，请重新写一句再生成。' })
+      const output = found.turn.outputs.find((item) => item.outputId === found.outputId)
+      if (output?.status === 'rejected') return
       await pay(
         (latest, ticket) => submitBoard(current, ticket, found, (projectId) => repeat({ ...found.turn, projectId }, 1, found.outputId)(latest, ticket)),
-        current.acceptTurn,
+        current.acceptTurn, false, output?.status === 'failed' ? 'failed' : true,
       )
     },
     async checkNode(nodeId: string) {
@@ -883,7 +897,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (current && projectId && !current.findTurn(nodeId)) {
         if (!await refreshBoardTurns(projectId, current, false)) return
         // 查回来的图已经就位，或重试并未受理，原格已经恢复。
-        if (current.read().history.present.nodes.some((node) => node.id === nodeId && (node.assetId || node.state === 'failed'))) return
+        if (current.read().history.present.nodes.some((node) => node.id === nodeId && (node.assetId || node.state === 'failed' || node.state === 'rejected'))) return
       }
       const found = current?.findTurn(nodeId)
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
@@ -988,7 +1002,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     async retry(turnId: string, outputId: string) {
       const turn = state.turns.image.find((item) => item.turnId === turnId)
-      if (turn) await pay(repeat(turn, 1, outputId), acceptTurn('image'))
+      const output = turn?.outputs.find((item) => item.outputId === outputId)
+      if (!turn || !output || output.status === 'rejected') return
+      await pay(repeat(turn, 1, outputId), acceptTurn('image'), false, output.status === 'failed' ? 'failed' : true)
     },
     addToBoard: (outputId: string) => addToBoard(only(assetOf('image', outputId))),
     edit: (outputId: string, tool: EditTool) => editAsset(assetOf('image', outputId), tool),
@@ -1016,6 +1032,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   async function repeatVideo(turnId: string): Promise<void> {
     const turn = state.turns.video.find((item) => item.turnId === turnId)
     const [earlier] = turn?.outputs ?? []
+    if (earlier?.status === 'rejected') return
     // 做好了的、正在做的，再来一段是另一段。没有拿到的都算重做：上一次扣没扣费说不准时，主进程会先叫客户看一眼。
     const retryOutputId = earlier && !['done', 'queued', 'running'].includes(earlier.status) ? earlier.outputId : undefined
     const shape = turn?.video && resolveVideoShape(turn.ratio, turn.video.seconds)
@@ -1026,7 +1043,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     await payVideo({
       ...shape, prompt: turn.prompt, modelId: turn.modelId, ...(turn.resolution ? { resolution: turn.resolution } : {}),
       ...(firstFrameAssetId ? { firstFrameAssetId } : {}), ...(lastFrameAssetId ? { lastFrameAssetId } : {}), ...(retryOutputId ? { retryOutputId } : {}),
-    }, undefined, earlier?.status === 'failed' || earlier?.status === 'rejected' ? 'failed' : true)
+    }, undefined, earlier?.status === 'failed' ? 'failed' : true)
   }
 
   /**
@@ -1138,7 +1155,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     void loadTurns('edit')
     void pictures.load(assetId, 'preview').then((loaded) => {
       if (loaded || state.edit.currentId !== assetId) return
-      notify({ text: '这张图片打不开，可能已经移走了。' })
+      if (state.section === 'edit') notify({ text: pictures.message(assetId, 'preview') || '这张图片暂时打不开，请稍后再试。' })
       set({ edit: { ...idleEdit, cropping: state.edit.cropping } })
     })
   }
@@ -1181,6 +1198,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         // 图可能比这句回话先做好，那时还不知道是谁要的，没有跟过去；现在照手上最新的那份补上。
         followEdit(state.turns.edit.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       },
+      false, retryOutputId ? 'failed' : true,
     )
   }
 
@@ -1202,6 +1220,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     async retry(outputId: string) {
       const found = findOutput(state.turns.edit, outputId)
+      if (found?.output.status === 'rejected') return
       const known = found && editRequests.get(found.turn.turnId)
       if (!known) return notify({ text: '上次的设置没有留下来，请重新选好再生成。' })
       await submitEdit(known.assetId, known.request, outputId)
@@ -1260,9 +1279,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const { productId, styleId } = state.kit
       const choice = productId && items.length > 0 ? choose('edit') : null
       if (!choice || !productId) return
+      const latest = latestKitOutputs(state.turns.kit, productId)
+      const failed = items.every((id) => latest.get(id)?.status === 'failed')
       await pay((current, ticket) => current.generateKit({
         ...ticket, modelId: choice.modelId, productAssetId: productId, items, ...(choice.resolution ? { resolution: choice.resolution } : {}), ...(styleId && styleId !== productId ? { styleAssetId: styleId } : {}),
-      }), acceptTurn('kit'))
+      }), acceptTurn('kit'), false, failed ? 'failed' : true)
     },
     edit: (outputId: string) => editAsset(kitAsset(outputId)),
     async cancel(outputId: string) {

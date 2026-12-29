@@ -14,11 +14,11 @@ interface UnresolvedDialogProps {
 /** 上一次可能已经扣了费还没查清，又点了生成：先问一句，不替客户决定再花一次钱。 */
 export function UnresolvedDialog({ onCancel, onStartNew, failed }: UnresolvedDialogProps) {
   const guard = useSubmitOnceShown()
-  const title = failed ? '上一次没有做成，可能已扣费' : '上一次的结果还没核对清楚'
+  const title = failed ? '上一次可能已经扣费，再生成一次？' : '上一次的结果还没核对清楚'
   return (
     <Dialog label={title} width={420} className="canvas-unresolved" onClose={onCancel}>
       <h2>{title}</h2>
-      <p>{failed ? '请先到用量明细核对。' : '可能已经扣费。可以先点它上面的“查询结果”，查询不会再扣；'}重新生成会再扣一次费用。</p>
+      <p>{failed ? '上一次没有做成，请先到用量明细核对。' : '可能已经扣费。可以先点它上面的“查询结果”，查询不会再扣；'}重新生成会再扣一次费用。</p>
       <div>
         <Button data-autofocus onClick={onCancel}>先不生成</Button>
         <SettlingButton guard={guard} variant="primary" title={spendTitle('重新生成')} onSubmit={onStartNew}>重新生成</SettlingButton>

@@ -23,6 +23,7 @@ import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { aiVideoDiskFullMessage, aiVideoTaskRecordLostPrefix, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
 import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
+import { isMediaModerationRefusal } from './ai-media-moderation'
 import { matchRelayQuotaFailureMessage } from './relay-quota-failure'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { classifyStorageFailure } from './startup-failure'
@@ -195,6 +196,10 @@ function videoRequestFailure(
   // 视频只在星芒账号站开放。保留嵌套消息供辨认，不能拿它冒充站点自己的拒单。
   const quota = resolveAiRequestQuota(status, payload, 'new-api', detail)
   if (quota) return new AiRequestQuotaError(quota)
+  // 只有提交时才传 provider。查询或下载被拒不能据此判定视频任务失败。
+  if (provider && isDefiniteVideoRejection(status, payload) && isMediaModerationRefusal(payload, detail)) {
+    return new AiVideoModerationRefusal(detail || '内容未通过安全审核')
+  }
   if (matchRelayQuotaFailureMessage(detail) === 'balance') return new Error('视频请求未被接受，请检查生成设置后重试')
   if (status === 403) return new Error('当前账号暂无该视频模型权限，请切换其他模型')
   if (status === 413) return new Error('视频参考素材超过接口大小限制，请压缩或减少素材后重试')
@@ -264,6 +269,8 @@ class VideoPollStopped extends Error {}
 
 /** 服务端把这一单标成 failed 或 cancelled，不会再有片段了。钱扣没扣、退没退，这里都不知道。 */
 export class AiVideoTaskFailed extends Error {}
+/** 审核可能在提交时就拒绝，也可能等任务结束才有结论。 */
+export class AiVideoModerationRefusal extends AiVideoTaskFailed {}
 
 function boundedReadOptions(label: string, guard?: ResponseBodyGuard) {
   return {
@@ -765,6 +772,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
           payload.error && typeof payload.error === 'object' ? (payload.error as Record<string, unknown>).message : undefined,
         ) || (status === 'cancelled' ? '视频任务已取消' : '视频生成失败')
         if (!access?.readOnly) await options.tasks.remove(task.userId, task.taskId).catch(() => undefined)
+        if (isMediaModerationRefusal(payload, message)) throw new AiVideoModerationRefusal(message)
         throw new AiVideoTaskFailed(message)
       }
       if (!['queued', 'in_progress', 'processing', 'submitted'].includes(status)) throw new Error('视频接口返回了未知任务状态')

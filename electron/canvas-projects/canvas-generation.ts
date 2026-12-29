@@ -14,7 +14,7 @@ import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import type { CanvasLibrary } from './canvas-library'
 import type { CanvasPictureOutcome } from './canvas-picture-sender'
-import type { CanvasVideoSender } from './canvas-video-sender'
+import { CanvasVideoRejected, type CanvasVideoSender } from './canvas-video-sender'
 import {
   appendTurn, buildTurnView, customerReason, describeOutput, isOpenStatus, outputMessages, turnsFormat, updateOutput,
   type LiveState, type OutputEnding, type StoredOutput, type StoredTurn,
@@ -373,15 +373,25 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         // 收下那一刻文件夹没写上任务号的，用手上记着的。
         if (listed && (listed.taskId || !order?.taskId)) order = listed
         let film: Promise<GenerationContent[]> | null = null
+        let refusal: string | undefined
         if (order?.recovery === 'task' && order.taskId) {
           asked = true
           film = collectVideo({ userId, group, taskId: order.taskId }, AbortSignal.any([signal, attempt.signal]), folder.assertCurrent)
           // 服务端说没做成的也要往下记账。
-          await film.catch((error: unknown) => { if (!(error instanceof GenerationTaskFailed)) throw error })
+          await film.catch((error: unknown) => {
+            if (!(error instanceof GenerationTaskFailed)) throw error
+            if (error instanceof CanvasVideoRejected) refusal = error.message
+          })
         }
         // 等它做完的那几分钟不占着素材文件夹，要换、要搬都行；做好了才认现在用的是哪一个，存进那里。
         await waitedForFolder(account, signal)
         await keepTurn(account, turn)
+        // 账本只管扣费。先和提交时被拒一样记下原因，重开时仍然引导客户改描述。
+        if (refusal) {
+          await changeTurns(account, turn.place, turn.projectId, (turns) =>
+            updateOutput(turns, turn.turnId, outputId, () => ({ ending: 'rejected', message: refusal })),
+          ).catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.turn.note-failed', error) })
+        }
         const { phase } = await desk.recover(userId, { projectId: turn.deskProjectId, requestId: outputId }, film ? {
           task(_taskId, expired) {
             expired.addEventListener('abort', () => attempt.abort(expired.reason), { once: true })
@@ -567,9 +577,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function begin(
     account: CanvasAccount, turn: NewTurn, startNew: boolean, earlierDesk: string | undefined, build: BuildOutputs,
   ): Promise<CanvasTurn> {
-    const existing = (await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))).find(({ turnId }) => turnId === turn.turnId)
+    const turns = await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))
     // 同一次点击再交一遍（界面重发、双击）：交回第一次那一轮，不再发。
-    if (existing) return refresh(account, turn.turnId, turn.place, turn.projectId)
+    if (turns.some(({ turnId }) => turnId === turn.turnId)) return refresh(account, turn.turnId, turn.place, turn.projectId)
     // 重做的跟上一次记在一起。另存过的画布，上一次记在原来那张下面，换了地方就查不出「还没查清」。
     const deskProjectId = earlierDesk ?? turn.projectId ?? await account.desk.standaloneProject(account.userId)
     const outputs = await build(deskProjectId)
@@ -580,19 +590,26 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
     for (const id of operations) reserved.add(id)
     try {
-      return await register(account, turn, startNew, deskProjectId, outputs, build)
+      const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs, turns)
+        || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
+      if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
+      return await register(account, turn, startNew, deskProjectId, outputs)
     } finally {
       for (const id of operations) reserved.delete(id)
     }
   }
 
-  async function isUnresolved(account: CanvasAccount, place: CanvasTurnPlace, deskProjectId: string, outputs: readonly NewOutput[]): Promise<boolean> {
+  async function isUnresolved(account: CanvasAccount, place: CanvasTurnPlace, deskProjectId: string, outputs: readonly NewOutput[], turns: readonly StoredTurn[]): Promise<boolean> {
     const operations = new Set(outputs.map(({ operationId }) => operationId))
     const { requests, uncertain } = await shownFacts(account, { place, deskProjectId })
-    return uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
-      && (['unconfirmed', 'pending_reconcile', 'save_failed_after_charge'].includes(request.phase)
-        // 没做成、扣没扣费又没有查实的视频，页面上写着“可能已扣费”，再做一次也先问：当场没收下的一样。图片没有任务号，不问。
-        || (request.phase === 'failed_unverified' && (place === 'video' || request.taskId !== null))))
+    // 图片和修改图片通常没有任务号。只有账本已确认未扣费或已退回，失败后才能直接重做。
+    if (uncertain || [...requests.values()].some((request) => operations.has(request.operationId)
+      && ['unconfirmed', 'pending_reconcile', 'save_failed_after_charge', 'failed_unverified'].includes(request.phase))) return true
+    // 账单缺失时与页面采用同一判断。排队取消、确实没发出的仍可直接重做。
+    return turns.some((turn) => turn.deskProjectId === deskProjectId && turn.outputs.some((output) => {
+      if (!operations.has(output.operationId) || requests.has(output.outputId)) return false
+      return describeOutput(output, undefined, undefined, false, place).charge !== 'not-charged'
+    }))
   }
 
   /**
@@ -602,18 +619,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function isKitUnresolvedElsewhere(account: CanvasAccount, { place, projectId }: NewTurn, deskProjectId: string, build: BuildOutputs): Promise<boolean> {
     const turns = await account.folder.read((root) => readTurns(root, place, projectId))
     for (const earlier of new Set(turns.map((turn) => turn.deskProjectId))) {
-      if (earlier !== deskProjectId && await isUnresolved(account, place, earlier, await build(earlier))) return true
+      if (earlier !== deskProjectId && await isUnresolved(account, place, earlier, await build(earlier), turns)) return true
     }
     return false
   }
 
   /** 登记好就交给 `run`，`live` 里从这时起有它，占位才能放开。 */
   async function register(
-    account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[], build: BuildOutputs,
+    account: CanvasAccount, turn: NewTurn, startNew: boolean, deskProjectId: string, outputs: readonly NewOutput[],
   ): Promise<CanvasTurn> {
-    const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs)
-      || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
-    if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
     const stored: StoredTurn = {
       ...turn, deskProjectId, createdAt: new Date(now()).toISOString(),
       outputs: outputs.map(({ outputId, operationId, kitItem }) => ({ outputId, operationId, kitItem: kitItem ?? null, settled: false, ending: null, message: null })),

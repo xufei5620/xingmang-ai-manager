@@ -177,6 +177,25 @@ describe('canvas money wording', () => {
     expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged', message: '图片太大' })).toContain('图片太大（未扣费）')
   })
 
+  it('explains a refusal on a board, a picture and an edit without offering a paid retry', () => {
+    const refused: GenerationOutput = { id: '1', status: 'rejected', charge: 'unknown' }
+    for (const html of [
+      drawBoard({}, [{ ...picture, state: 'rejected', charge: 'unknown', assetId: undefined, previewUrl: undefined }]),
+      drawTurn(refused),
+      drawEdit({ start: { tool: 'mask' }, outputs: [refused] }),
+    ]) {
+      expect(html).toContain('描述没通过审核，换个说法再试')
+      expect(html).toContain('可能已扣费')
+      expect(button(html, '改描述')).not.toBe('')
+      expect(button(html, '重试')).toBe('')
+      expect(button(html, '重新生成')).toBe('')
+    }
+    const failed = drawBoard({}, [{ ...picture, state: 'failed', failureMessage: '参考图过大。', charge: 'not-charged' }])
+    expect(failed).toContain('参考图过大。')
+    expect(failed).toContain('未扣费')
+    expect(button(failed, '重试')).not.toBe('')
+  })
+
   it('asks only to look the result up when it is unclear, never to generate again', () => {
     const html = drawEdit({ start: { tool: 'angle' }, outputs: [{ id: '1', status: 'unconfirmed' }, { id: '2', status: 'running' }] })
     expect(html).toContain('查询结果')
@@ -219,8 +238,9 @@ describe('canvas pictures shown as they are', () => {
     expect(button(kit('style.webp'), '更换参考风格')).not.toBe('')
     expect(button(kit(undefined), '更换商品图')).not.toBe('')
     expect(kit('style.webp')).not.toContain('修改描述')
-    expect(button(drawTurn(refused), '修改描述')).not.toBe('')
-    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '修改描述')).not.toBe('')
+    expect(kit('style.webp')).not.toContain('改描述')
+    expect(button(drawTurn(refused), '改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '改描述')).not.toBe('')
     expect(button(drawEdit({ start: { tool: 'angle' }, outputs: [refused] }), '更换图片')).not.toBe('')
   })
 
@@ -355,6 +375,14 @@ describe('canvas video page', () => {
     expect(bar(true)).toContain('正在读取模型')
     expect(bar(true)).not.toContain('暂无可用模型')
     expect(bar(false)).toContain('暂无可用模型')
+  })
+
+  it('offers only to edit the description of a rejected video', () => {
+    const refused = drawClip({ id: 'o', status: 'rejected', charge: 'unknown' })
+    expect(refused).toContain('描述没通过审核，换个说法再试')
+    expect(button(refused, '改描述')).not.toBe('')
+    expect(button(refused, '重试')).toBe('')
+    expect(button(refused, '重新生成')).toBe('')
   })
 
   it('says that a failed clip may have been charged and where to check', () => {

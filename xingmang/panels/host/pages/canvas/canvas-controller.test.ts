@@ -1456,6 +1456,53 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
+  it('keeps the board refusal after reopening without saving the reason in the document or retrying the prompt', async () => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const id = nodes()[0].id
+    fake.settle(fake.turns[0].turnId, { status: 'rejected', charge: 'unknown', customerMessage: '内容未通过安全审核。' })
+    expect(nodes()[0]).toMatchObject({ state: 'rejected', charge: 'unknown' })
+    await controller.saveAll()
+    const stored = fake.snapshot(projectId).document.nodes[0]
+    expect(stored.state).toBe('failed')
+    expect(stored).not.toHaveProperty('failureMessage')
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.history.present.nodes[0].state).toBe('rejected')
+    await next.board.retryNode(id)
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(next.getState().unresolved).toBe(false)
+  })
+
+  it('edits only the part of a refused prompt that did not come from the linked text', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate({ ...draw, linkedTexts: ['雪地', '清晨'] })
+    fake.settle(fake.turns[0].turnId, { status: 'rejected' })
+    controller.board.editNodePrompt(nodes()[0].id, ['雪地', '清晨'])
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('shows the board refusal reason, asks only about the charge, and clears the reason on success', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const id = nodes()[0].id
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'unknown', customerMessage: '当前模型不支持这个图片尺寸。' })
+    expect(nodes()[0]).toMatchObject({ state: 'failed', failureMessage: '当前模型不支持这个图片尺寸。' })
+    for (const confirmed of [false, true]) {
+      fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '请先核对。'))
+      await controller.board.retryNode(id)
+      expect(controller.getState().unresolved).toBe('failed')
+      expect(fake.turns).toHaveLength(1)
+      controller.answerUnresolved(confirmed)
+      await settleWork()
+      expect(fake.turns).toHaveLength(confirmed ? 2 : 1)
+    }
+    expect(fake.service.generateImages.mock.lastCall![0]).toMatchObject({ prompt: draw.prompt, startNew: true })
+    fake.settle(fake.turns[1].turnId, { status: 'done', assetId: 'correct' })
+    expect(nodes()[0].failureMessage).toBeUndefined()
+  })
+
   it('keeps the prompt while a board generation is running or fails and clears it only on success', async () => {
     const { fake, controller, projectId, disconnect } = await openWithBoard()
     controller.board.setPrompt(draw.prompt)
@@ -2452,6 +2499,26 @@ describe('canvas controller, single pages', () => {
     expect(texts()).toEqual(['这张图片的格式暂时不能裁剪，请换成 PNG 或 JPG。'])
   })
 
+  it.each([
+    ['PICTURE_ELSEWHERE', '请接回原来那块硬盘。'],
+    ['FOLDER_NOT_READY', '正在更换素材文件夹，请稍后再试。'],
+    ['PICTURE_UNSUPPORTED', '图片过大，请换一张。'],
+    ['READ_FAILED', '没有读出这张图片，请重试。'],
+    ['NOT_FOUND', '没有找到这张图片。'],
+  ] as const)('explains an unavailable edit preview (%s) and can open it once it is readable', async (code, reason) => {
+    const { fake, controller, texts } = await open()
+    fake.service.getAssetImage.mockResolvedValueOnce(uiErr(code, reason))
+    controller.edit.open('cup')
+    await settleWork()
+    expect(texts()).toEqual([reason])
+    expect(controller.getState().edit.currentId).toBeUndefined()
+    controller.edit.open('cup')
+    await settleWork()
+    expect(controller.getState().edit.currentId).toBe('cup')
+    expect(texts()).toEqual([reason])
+    expect(fake.service.editImage).not.toHaveBeenCalled()
+  })
+
   it('redoes one failed edit with what was drawn, and asks to redo it by hand once that is gone', async () => {
     const { fake, texts, controller } = await open()
     controller.edit.open('cup')
@@ -2661,6 +2728,18 @@ describe('canvas controller, single pages', () => {
     await controller.assets.remove('d')
     expect(toasts.at(-1)).toMatchObject({ text: '已删除', actionLabel: '撤销' })
     clock.mockRestore()
+  })
+
+  it('asks about a failed kit picture without offering a result lookup that cannot help', async () => {
+    const { fake, controller } = await open()
+    await controller.kit.pick('product')
+    await controller.kit.generate(['main'])
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'unknown' })
+    fake.service.generateKit.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '请核对。'))
+    await controller.kit.generate(['main'])
+    expect(controller.getState().unresolved).toBe('failed')
+    controller.answerUnresolved(false)
+    expect(fake.turns).toHaveLength(1)
   })
 
   it('can still look up an earlier kit picture after a newer one was made, and says where it is', async () => {
