@@ -10,6 +10,8 @@ export interface ToastMessage {
   important?: boolean
   /** 同一份监听函数代表同一个有效期，到期时连排队的也一起撤回。 */
   until?(remove: () => void): () => void
+  /** 只有绑定了归属的操作才传。失效时收走这一条，不能连带关掉后来弹出的提示。 */
+  signal?: AbortSignal
 }
 
 const visibleMilliseconds = 4200
@@ -36,15 +38,17 @@ export const emptyToastLine: ToastLine = { waiting: [] }
  * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
+  if (message.signal?.aborted) return line
   const { shown, waiting } = line
   if (message.actionLabel) return { shown: message, waiting: shown?.important && !shown.actionLabel ? [shown, ...waiting] : waiting }
   if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
-  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important)) return line
+  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important && toast.signal === message.signal)) return line
   const before = message.important ? waiting.findIndex((item) => !item.important) : -1
   return { shown, waiting: before < 0 ? [...waiting, message] : [...waiting.slice(0, before), message, ...waiting.slice(before)] }
 }
 
-export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
+export function dismissToast(line: ToastLine): ToastLine {
+  const [shown, ...waiting] = line.waiting.filter((toast) => !toast.signal?.aborted)
   return { shown, waiting }
 }
 
@@ -94,6 +98,13 @@ export function useToast() {
   const [queue] = useState(() => createToastQueue(setToast))
   useEffect(() => queue.dispose, [queue])
   const dismiss = useCallback(() => { if (toast) queue.dismiss(toast.key) }, [queue, toast])
+  useEffect(() => {
+    const signal = toast?.signal
+    if (!signal) return
+    if (signal.aborted) return dismiss()
+    signal.addEventListener('abort', dismiss)
+    return () => signal.removeEventListener('abort', dismiss)
+  }, [toast, dismiss])
   return { toast, show: queue.show, dismiss }
 }
 

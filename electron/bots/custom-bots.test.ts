@@ -845,6 +845,116 @@ describe('news', () => {
     expect(kit.opened).toEqual([`${long}1`])
   })
 
+  it('keeps one news preference when undo follows marking the same article again', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[0]!.itemId, reduced })
+    const original = unwrap(await reduce(true)).memories[0]!
+    // 客户自己写了相同的话，不能因为文字一样就一并算进这条资讯。
+    const other = unwrap(await service.saveMemory({ companionId, text: original.text })).memories[1]!
+    unwrap(await service.removeMemory({ companionId, memoryId: original.memoryId }))
+    const again = unwrap(await reduce(true)).memories
+    const undo = { companionId, restoreId: original.memoryId, text: original.text }
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual(again)
+    expect(again).toEqual([other, original])
+    const changed = unwrap(await service.saveMemory({ companionId, memoryId: original.memoryId, text: '只减少同款手机的资讯' }))
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual(changed.memories)
+    await service.dispose()
+    service = start()
+    await service.start()
+    const cleared = unwrap(await reduce(false))
+    expect(cleared.memories).toEqual([other])
+    expect((cleared.result as CompanionNewsResult).items[0]!.reduced).toBe(false)
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps edited news memories separate from a later mark through batch undo, unmark and restart', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (index: number, reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[index]!.itemId, reduced })
+    const first = unwrap(await reduce(0, true)).memories[0]!
+    const edited = { ...first, text: '保留质检报道'.repeat(13) + '新品' }
+    unwrap(await service.saveMemory({ companionId, ...edited }))
+    const second = unwrap(await reduce(1, true)).memories[1]!
+    const handWritten = unwrap(await service.saveMemory({ companionId, text: edited.text })).memories[2]!
+    for (const { memoryId } of [edited, second]) unwrap(await service.removeMemory({ companionId, memoryId }))
+    const marked = unwrap(await reduce(0, true)).memories[1]!
+    for (const { memoryId, text } of [edited, second, edited]) {
+      unwrap(await service.saveMemory({ companionId, restoreId: memoryId, text }))
+    }
+    expect(unwrap(await service.getCompanion({ companionId })).memories).toEqual([handWritten, marked, edited, second])
+    expect(marked.text).toBe(first.text)
+    expect(marked.memoryId).not.toBe(first.memoryId)
+    unwrap(await reduce(0, false))
+    await service.dispose()
+    service = start()
+    await service.start()
+    const reopened = unwrap(await service.getCompanion({ companionId }))
+    expect(reopened.memories).toEqual([handWritten, edited, second])
+    expect((reopened.result as CompanionNewsResult).items.map((item) => item.reduced)).toEqual([false, true, false])
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('does not consume an edited preference retry or overwrite a later edit of the new mark', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const itemId = (detail.result as CompanionNewsResult).items[0]!.itemId
+    const mark = () => service.setNewsItemReduced({ companionId, itemId, reduced: true })
+    const { memoryId } = unwrap(await mark()).memories[0]!
+    const text = '减少重复报道，保留质检消息'
+    unwrap(await service.saveMemory({ companionId, memoryId, text }))
+    unwrap(await service.removeMemory({ companionId, memoryId }))
+    const undo = { companionId, restoreId: memoryId, text }
+    kit.storage.available = false
+    expect(await service.saveMemory(undo)).toMatchObject({ ok: false, error: { code: 'SECURE_STORAGE_UNAVAILABLE' } })
+    kit.storage.available = true
+    const again = unwrap(await mark()).memories[0]!
+    const later = { ...again, text: '只保留每周汇总' }
+    unwrap(await service.saveMemory({ companionId, ...later }))
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual([later, { memoryId, text }])
+    expect(unwrap(await service.saveMemory(undo)).memories).toEqual([later, { memoryId, text }])
+  })
+
+  it('restores the two original news preferences exactly once across retries and restart', async () => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (index: number, reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[index]!.itemId, reduced })
+    unwrap(await reduce(0, true))
+    const { memories } = unwrap(await reduce(1, true))
+    expect(memories).toHaveLength(2)
+    const edited = unwrap(await service.saveMemory({ companionId, memoryId: memories[1]!.memoryId, text: '少一些新品报道' }))
+    for (const { memoryId } of edited.memories) unwrap(await service.removeMemory({ companionId, memoryId }))
+    for (const { memoryId, text } of edited.memories) {
+      const undo = { companionId, restoreId: memoryId, text }
+      unwrap(await service.saveMemory(undo))
+      // 写成后回话丢了，客户再试一次。
+      unwrap(await service.saveMemory(undo))
+    }
+    await service.dispose()
+    service = start()
+    await service.start()
+    const reopened = unwrap(await service.getCompanion({ companionId }))
+    expect(reopened.memories).toEqual(edited.memories)
+    expect((reopened.result as CompanionNewsResult).items.map((item) => item.reduced)).toEqual([true, true, false])
+    expect(unwrap(await reduce(1, true)).memories).toEqual(edited.memories)
+    const { memoryId, text } = edited.memories[1]!
+    const updated = unwrap(await service.saveMemory({ companionId, memoryId, text: '新的偏好' }))
+    const replay = { companionId, restoreId: memoryId, text }
+    expect(unwrap(await service.saveMemory(replay)).memories).toEqual(updated.memories)
+    const conflict = { ...replay, memoryId: edited.memories[0]!.memoryId }
+    expect(await service.saveMemory(conflict)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(unwrap(await reduce(1, false)).memories).toEqual([edited.memories[0]])
+    expect(unwrap(await reduce(0, false)).memories).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('runs once a day, does not repeat itself, and opens only what it recorded', async () => {
     const companionId = await ready()
     await kit.clock.advance(day)

@@ -7,6 +7,7 @@ import type { MailBot } from './types'
 
 interface BotColumnProps {
   bots: ReadonlyArray<CompanionSummary>
+  memoryRetryIds?: ReadonlySet<string>
   mail: MailBot | null
   /** 正在看的是哪一个，全部 Bot 和新建时是 null。 */
   activeId: string | null
@@ -22,7 +23,7 @@ function BotMark({ bot }: { bot: CompanionSummary }) {
   return mark ? <StatusMark status={mark} label={bot.statusLabel} /> : null
 }
 
-export function BotColumn({ bots, mail, activeId, onOpenOverview, onOpenBot, onOpenMail }: BotColumnProps) {
+export function BotColumn({ bots, memoryRetryIds, mail, activeId, onOpenOverview, onOpenBot, onOpenMail }: BotColumnProps) {
   const mailMark = mail && resolveMark(mail.tone)
   return (
     <>
@@ -30,7 +31,21 @@ export function BotColumn({ bots, mail, activeId, onOpenOverview, onOpenBot, onO
       {(bots.length > 0 || mail) && <ColumnHeading>我的 Bot</ColumnHeading>}
       {mail && <ColumnEntry className="bots-entry" media={<BirdTile avatar="mail" pose={resolvePose(mail.tone)} />} label={mail.name} title={mail.name} trailing={mailMark && <StatusMark status={mailMark} label={mail.statusLabel} />} onOpen={onOpenMail} />}
       {bots.map((bot) => (
-        <ColumnEntry key={bot.companionId} className="bots-entry" media={<BirdTile avatar={bot.avatar} pose={resolvePose(resolveTone(bot))} />} label={bot.name} title={bot.name} selected={bot.companionId === activeId} trailing={<BotMark bot={bot} />} onOpen={() => onOpenBot(bot.companionId)} />
+        <ColumnEntry
+          key={bot.companionId}
+          className="bots-entry"
+          media={<BirdTile avatar={bot.avatar} pose={resolvePose(resolveTone(bot))} />}
+          label={bot.name}
+          title={bot.name}
+          selected={bot.companionId === activeId}
+          trailing={(
+            <>
+              <BotMark bot={bot} />
+              {memoryRetryIds?.has(bot.companionId) && <span className="bots-memory-warning">记忆未恢复</span>}
+            </>
+          )}
+          onOpen={() => onOpenBot(bot.companionId)}
+        />
       ))}
     </>
   )

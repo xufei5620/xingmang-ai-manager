@@ -27,7 +27,7 @@ export type BotsView =
   | { readonly page: 'overview' }
   /** 只在刚提交或主动点「重新描述」「停止」时带上原话。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
-  | { readonly page: 'detail'; readonly bot: CompanionDetail }
+  | { readonly page: 'detail'; readonly bot: BotDetailView }
 
 export interface SettingsChange {
   readonly schedule?: CompanionSchedule
@@ -59,6 +59,17 @@ export type SuggestedKind = CompanionOverview['suggestedKinds'][number]
  * 保存类的也回结果：没存上的，输入框要变回原来的字。
  */
 export type ActionResult = Promise<boolean> | void
+
+export interface MemoryRetry {
+  readonly companionId: string
+  readonly memoryId: string
+  readonly text: string
+  retry(): Promise<boolean>
+}
+
+export interface BotDetailView extends CompanionDetail {
+  readonly memoryRetries?: readonly MemoryRetry[]
+}
 
 export interface BotsActions {
   onOpenOverview(): void
@@ -127,6 +138,8 @@ export interface BotsPageProps {
   readonly requestDraft?: RequestDraft
   readonly view: BotsView
   readonly overview: CompanionOverview
+  /** 左栏只需要知道哪些 Bot 还有记忆没恢复。 */
+  readonly memoryRetryIds?: ReadonlySet<string>
   readonly mail: MailBot | null
   /** 邮件还没开放、停用了、不知道连没连时写 false，不请客户去连邮箱。 */
   readonly mailOpen?: boolean

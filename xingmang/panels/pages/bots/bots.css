@@ -48,6 +48,9 @@
 .bots-month-day { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 4px 11px; font-size: 14px; }
 
 .xm-column .bots-entry { height: 52px; padding: 0 8px; gap: 9px; }
+.xm-column .bots-entry:has(.bots-memory-warning) { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 1px 6px; align-content: center; }
+.bots-entry:has(.bots-memory-warning) .bots-tile { grid-row: 1 / 3; }
+.bots-memory-warning { grid-column: 2 / -1; grid-row: 2; font-size: 12px; line-height: 18px; color: var(--gold); }
 
 /* 天空和树枝：--bots-branch 是鸟能站的宽度，画里的东西都按它等比 */
 .bots-scene { --bots-branch: min(1116px, 100cqi - 48px); position: relative; background: var(--bots-sky); overflow: hidden; }

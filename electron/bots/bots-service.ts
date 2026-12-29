@@ -9,7 +9,7 @@ import type { ModelFamilyOption, UnattendedModelClient } from '../unattended-mod
 import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
-import { type StoredBot, type StoredCustomResult, type StoredSite, type StoredTidy } from './bot-schema'
+import { type StoredBot, type StoredCustomResult, type StoredNewsResult, type StoredSite, type StoredTidy } from './bot-schema'
 import { createBotSession, type BotSession, type LiveBot } from './bot-session'
 import { isRequestText, type BotStore } from './bot-store'
 import { buildDetail, buildDraft, buildSummary, findNewFiles, listRecentRuns, resolveState, type ViewContext } from './bot-view'
@@ -99,12 +99,18 @@ function describeError(error: unknown): string {
   return typeof code === 'string' ? `${error.name} ${code}` : error.name
 }
 
+function newsPreferenceText(title: string): string {
+  return `减少此类内容：${title}`.slice(0, COMPANION_LIMITS.maxMemoryLength)
+}
+
 export function createBotsService(options: BotsServiceOptions): BotsService {
   const { store, model, folders } = options
   const now = options.now ?? (() => new Date())
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, string>()
+  // 只认本次登录、这一条资讯确实删掉的默认记忆。换账号或换一批资讯后，不留已删的原文。
+  const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
   /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
   let otherOutputRoot: string | null = null
   const engines = {
@@ -810,7 +816,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     saveMemory: (input) => act(input, async (session, botId, fields) => {
       const text = readLine(fields, 'text', COMPANION_LIMITS.maxMemoryLength, '记忆')
       const memoryId = fields.memoryId === undefined ? null : readId(fields, 'memoryId')
+      const restoreId = fields.restoreId === undefined ? null : readId(fields, 'restoreId')
+      if (memoryId !== null && restoreId !== null) throw invalid()
       await session.update(botId, (bot) => {
+        if (restoreId !== null) {
+          // 资讯用原编号认“减少此类内容”。写成后回话丢了，再试也不能多一条或覆盖后来的编辑。
+          return bot.memories.some((memory) => memory.memoryId === restoreId) ? bot : addMemory(bot, text, restoreId)
+        }
         if (memoryId !== null) {
           if (!bot.memories.some((memory) => memory.memoryId === memoryId)) throw new BotRequestError('REQUEST_NOT_FOUND', '这条记忆已删除')
           return { ...bot, memories: bot.memories.map((memory) => memory.memoryId === memoryId ? { memoryId, text } : memory) }
@@ -820,7 +832,16 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     removeMemory: (input) => act(input, async (session, botId, fields) => {
       const memoryId = readId(fields, 'memoryId')
-      await session.update(botId, (bot) => ({ ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== memoryId) }))
+      await session.update(botId, (bot) => {
+        const memory = bot.memories.find((entry) => entry.memoryId === memoryId)
+        if (!memory) return bot
+        const item = bot.result?.kind === 'news' ? bot.result.items.find((entry) => entry.reducedBy === memoryId) : undefined
+        if (item) {
+          if (memory.text === newsPreferenceText(item.title)) removedDefaults.add(item)
+          else removedDefaults.delete(item)
+        }
+        return { ...bot, memories: bot.memories.filter((entry) => entry.memoryId !== memoryId) }
+      })
     }),
     setNewsItemReduced: (input) => act(input, async (session, botId, fields) => {
       const itemId = readId(fields, 'itemId')
@@ -831,9 +852,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         if (result?.kind !== 'news' || !item) throw new BotRequestError('REQUEST_NOT_FOUND', '这条资讯已更新')
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
-        const memoryId = randomUUID()
+        // 客户改写过的原编号留给撤销或重试，否则重新标记的默认文字会被误认成已恢复。
+        const memoryId = item.reducedBy && (!reduced || removedDefaults.has(item)) ? item.reducedBy : randomUUID()
         const changed = reduced
-          ? addMemory(bot, `减少此类内容：${item.title}`.slice(0, COMPANION_LIMITS.maxMemoryLength), memoryId)
+          ? addMemory(bot, newsPreferenceText(item.title), memoryId)
           : { ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== item.reducedBy) }
         return { ...changed, result: { ...result, items: result.items.map((candidate) => candidate === item ? { ...item, reducedBy: reduced ? memoryId : null } : candidate) } }
       })

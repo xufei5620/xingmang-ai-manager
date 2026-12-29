@@ -24,6 +24,16 @@ function readButton(html: string, label: string): string {
 }
 
 describe('BotsPage', () => {
+  it('keeps the existing pending tag and marks just the bot with a missing memory from another page', () => {
+    const props = { view: { page: 'detail' as const, bot: newsBot }, overview, mail: null, now: botsNow, back, actions, memoryRetryIds: new Set(['sales']) }
+    const html = renderToStaticMarkup(<BotsPage {...props} />)
+    const entries = html.match(/<button[^>]*bots-entry[^>]*>.*?<\/button>/g) ?? []
+    expect(entries.filter((entry) => entry.includes('记忆未恢复'))).toHaveLength(1)
+    const sales = entries.find((entry) => entry.includes('销售对账'))
+    expect(sales).toContain('记忆未恢复')
+    expect(sales).toContain('待回答')
+  })
+
   it('renders every state', () => {
     for (const name of [...Object.keys(botsScenarios), ...Object.keys(extraBotsScenarios)]) expect(render(name)).toContain('全部 Bot')
   })
