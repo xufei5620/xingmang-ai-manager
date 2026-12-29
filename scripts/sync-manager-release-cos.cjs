@@ -10,7 +10,10 @@ const {
   compareReleaseVersions,
   parseLatestMetadata,
 } = require('./update-release-utils.cjs')
-const { ARCHITECTURES: MAC_ARCHITECTURES, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const {
+  ARCHITECTURES: MAC_ARCHITECTURES, developerIdArtifactNames, macosManifestNames, releaseArtifactNames,
+} = require('./macos-artifact-names.cjs')
+const { readPinnedPublicKeys, verifyManifestText } = require('./update-manifest-signature.cjs')
 const { ARCHITECTURES: LINUX_ARCHITECTURES, debFileName, updateManifestName } = require('./linux-artifact-names.cjs')
 const { createManagerSyncDiagnostics, safeManagerSyncFailure } = require('./cos-manager-sync-diagnostics.cjs')
 
@@ -55,6 +58,10 @@ function validateManagerVersion(version) {
   return version
 }
 
+function requiresDeveloperId(version, site = 'xm') {
+  return site === 'xm' && compareReleaseVersions(version, '1.0.0-0') >= 0
+}
+
 function buildAllowedArtifacts(version, site = 'xm') {
   validateManagerVersion(version)
   const { linux } = managerSite(site)
@@ -68,8 +75,9 @@ function buildAllowedArtifacts(version, site = 'xm') {
   add(windowsInstaller, 'windows', 'x64', 'installer', 'application/vnd.microsoft.portable-executable')
   add(`${windowsInstaller}.blockmap`, 'windows', 'x64', 'blockmap', 'application/octet-stream')
   add('latest.yml', 'windows', 'x64', 'manifest', 'text/yaml')
+  const macNames = requiresDeveloperId(version, site) ? developerIdArtifactNames : releaseArtifactNames
   for (const architecture of MAC_ARCHITECTURES) {
-    const names = releaseArtifactNames(version, architecture)
+    const names = macNames(version, architecture)
     add(names.dmg, 'macos', architecture, 'installer', 'application/x-apple-diskimage')
     add(names.zip, 'macos', architecture, 'update', 'application/zip')
     add(names.blockmap, 'macos', architecture, 'blockmap', 'application/octet-stream')
@@ -83,18 +91,46 @@ function buildAllowedArtifacts(version, site = 'xm') {
   return files
 }
 
-function expectedManifestFiles(version, name) {
+function expectedManifestFiles(version, name, site) {
   if (name === 'latest.yml') return [`XingMang-AI-Manager-${version}-Setup.exe`]
-  if (name === 'latest-mac.yml') return MAC_ARCHITECTURES.map((arch) => releaseArtifactNames(version, arch).zip)
+  if (name === 'latest-mac.yml') {
+    const names = requiresDeveloperId(version, site) ? developerIdArtifactNames : releaseArtifactNames
+    return MAC_ARCHITECTURES.map((arch) => names(version, arch).zip)
+  }
   return LINUX_ARCHITECTURES
     .filter((arch) => updateManifestName(arch) === name)
     .map((arch) => debFileName(version, arch))
 }
 
-function assertManifestMatchesFiles(text, name, version, files) {
+// Both channels use identical public DMG names. The approved archive digest
+// pins these installer hashes, while the two signatures bind each ZIP to xm.
+function assertDeveloperIdDownloads(text, version, files, options) {
+  if (files.get('latest-mac.yml').sha256 !== options.expectedMacSha256) {
+    throw new Error('缺少发布时核准的 Developer ID 正式清单 latest-mac.yml 的 SHA-256 或内容不符')
+  }
+  const document = require('yaml').parse(text, { maxAliasCount: 0, uniqueKeys: true })
+  if (macosManifestNames(document) !== developerIdArtifactNames) {
+    throw new Error('星芒站 1.0 起的 Mac 下载必须使用 Developer ID 正式清单')
+  }
+  const dmgs = document.xingmangDeveloperIdDmgs
+  if (!dmgs || typeof dmgs !== 'object' || Array.isArray(dmgs) || Object.keys(dmgs).length !== MAC_ARCHITECTURES.length) {
+    throw new Error('Developer ID 正式清单必须包含两种芯片的 DMG 摘要')
+  }
+  for (const arch of MAC_ARCHITECTURES) {
+    const name = developerIdArtifactNames(version, arch).dmg
+    const file = files.get(name)
+    if (!file || dmgs[name]?.size !== file.size || dmgs[name]?.sha256 !== file.sha256) {
+      throw new Error('Developer ID 正式清单与 ' + arch + ' DMG 大小或 SHA-256 不匹配')
+    }
+  }
+  const verify = options.verifyManifestText || verifyManifestText
+  verify(text, readPinnedPublicKeys(), { name: 'latest-mac.yml', site: 'xm' })
+}
+
+function assertManifestMatchesFiles(text, name, version, files, site) {
   const metadata = parseLatestMetadata(text, name)
   if (metadata.version !== version) throw new Error(`${name} 的版本与本次星芒发布版本不一致`)
-  const expected = new Set(expectedManifestFiles(version, name))
+  const expected = new Set(expectedManifestFiles(version, name, site))
   if (metadata.files.length !== expected.size || !expected.has(metadata.primaryPath)
     || metadata.files.some((file) => !expected.has(file.relativePath) || file.rawUrl !== file.relativePath)) {
     throw new Error(`${name} 必须精确引用本次发布的对应平台安装包`)
@@ -133,6 +169,12 @@ async function buildManagerReleasePlan(directory, version, options = {}) {
     }
     platforms.add(descriptor.platform)
   }
+  if (requiresDeveloperId(version, site)) {
+    if (options.expectedMacSha256 && !platforms.has('macos')) throw new Error('星芒站镜像缺少已核准的 Developer ID 正式产物')
+    if (options.installersOnly && platforms.has('macos')) {
+      throw new Error('星芒站 1.0 起不能只凭同名 DMG 导入，请同步完整的 Developer ID 正式产物')
+    }
+  }
   for (const descriptor of allowed.values()) {
     // GitHub Releases carry installers only. Importing those published bytes
     // must not invent updater manifests or weaken the full publish hook.
@@ -160,8 +202,15 @@ async function buildManagerReleasePlan(directory, version, options = {}) {
     if (createHash('sha256').update(buffer).digest('hex') !== file.sha256) {
       throw new Error(`星芒产物在校验期间发生变更：${file.fileName}`)
     }
-    if (file.kind === 'blockmap') assertBlockmap(buffer, file.fileName, 'COS_BLOCKMAP_INVALID')
-    else assertManifestMatchesFiles(buffer.toString('utf8'), file.fileName, version, files)
+    if (file.kind === 'blockmap') {
+      assertBlockmap(buffer, file.fileName, 'COS_BLOCKMAP_INVALID')
+      continue
+    }
+    const text = buffer.toString('utf8')
+    assertManifestMatchesFiles(text, file.fileName, version, files, site)
+    if (file.fileName === 'latest-mac.yml' && requiresDeveloperId(version, site)) {
+      assertDeveloperIdDownloads(text, version, files, options)
+    }
   }
   return { site, version, platforms: [...platforms].sort(), files: [...files.values()] }
 }
@@ -331,8 +380,12 @@ async function syncManagerRelease(options) {
   const { config, plan, store } = await stage('prepare-manager-plan', { version: options.version }, async function () {
     if (options.historyOnly !== undefined && typeof options.historyOnly !== 'boolean') throw new Error('星芒只补历史模式无效')
     if (options.historyOnly === true && options.installersOnly !== true) throw new Error('只补历史只能核对已发布的安装包')
-    const config = options.config || utilities.readCosConfiguration(options.env || process.env)
-    const plan = await buildManagerReleasePlan(options.directory, options.version, { utilities, installersOnly: options.installersOnly, site: options.site })
+    const env = options.env || process.env
+    const config = options.config || utilities.readCosConfiguration(env)
+    const plan = await buildManagerReleasePlan(options.directory, options.version, {
+      utilities, installersOnly: options.installersOnly, site: options.site, verifyManifestText: options.verifyManifestText,
+      expectedMacSha256: env.EXPECTED_MAC_SHA256,
+    })
     return { config, plan, store: options.store || utilities.createCosStore(config, { multipartDeadlineMs: MULTIPART_DEADLINE_MS }) }
   })
   const historyOnly = options.historyOnly === true
@@ -427,6 +480,7 @@ module.exports = {
   buildManagerIndex,
   buildManagerReleasePlan,
   parseArguments,
+  requiresDeveloperId,
   syncManagerRelease,
   validateManagerIndex,
 }

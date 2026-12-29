@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 正式 v0.x.x 标签；留空导入当前最新正式版本
+        description: 仅限正式 v0.x.x 标签，留空时最新正式版也须为 0.x。1.0 起请用 publish-release 的 cos-sync 作业
         type: string
         required: false
         default: ''

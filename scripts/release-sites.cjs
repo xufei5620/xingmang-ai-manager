@@ -30,6 +30,8 @@ function buildReleasePlan(version, platforms, archiveOnly = false) {
   if (sites.length === 0) throw new Error('Linux 只支持星芒站，本次没有可发布的站')
   return {
     sites: sites.join(' '),
+    developer_id: sites.includes('xm') && ['both', 'all', 'macos'].includes(platforms)
+      && (compareReleaseVersions(version, '1.0.0-0') >= 0 || (archiveOnly && version === '0.2.28')),
     xm: sites.includes('xm'),
     api: sites.includes('api'),
     windows_matrix: JSON.stringify({

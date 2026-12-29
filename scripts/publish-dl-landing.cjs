@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process')
 
 const { validateLocalRelease } = require('./update-release-utils.cjs')
 const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { buildManagerReleasePlan, requiresDeveloperId } = require('./sync-manager-release-cos.cjs')
 
 const packageVersion = require('../package.json').version
 const PROJECT_ROOT = path.resolve(__dirname, '..')
@@ -244,14 +245,17 @@ function helpText() {
     '  node scripts/publish-dl-landing.cjs --version 0.1.22 --yes',
     '',
     '默认只下载并打印计划。加上 --yes 才会 scp 三个安装包，最后写 latest.json。',
-    'release-build 只出 Windows。两个 dmg 从 --mac-dir 或仓库里的 release-<version>/ 收集。',
-    '不要传 .blockmap / latest.yml / zip。自签名 TEST-SIGNED 包会被拒绝。',
+    'release-build 只出 Windows。0.x 的两个 dmg 从 --mac-dir 或仓库里的 release-<version>/ 收集。',
+    '从 1.0 预发布版起，--mac-dir 必须指定独立的 Developer ID 正式目录，包含两种芯片的 dmg、zip、',
+    'zip.blockmap 和正式归档里的双签 latest-mac.yml。--checksums 必须包含发布时核准的清单摘要，',
+    '格式为 latest-mac.yml  N bytes  SHA256=<hex>。预览也会复核，不能用本地现算的摘要代替。',
+    '源站只上传三个安装包和 latest.json。自签名 TEST-SIGNED 包会被拒绝。',
     '',
     '常用参数：',
     '  --version         默认读 package.json',
     '  --run-id          指定 Actions run，不填则按产物名找最新的 windows-release-<version>',
     '  --local-dir       跳过 gh，直接用已经下载好的目录',
-    '  --mac-dir         额外找两个 dmg',
+    '  --mac-dir         Mac 产物目录（1.0 起必填）',
     '  --checksums       CI「Print artifact checksums」那一步的输出，逐个比对 SHA-256',
     '  --dry-run         只打印，不上传',
     '  --yes             确认上传到源站',
@@ -362,9 +366,12 @@ function buildPublishPlan(options, files, names) {
   }
 }
 
-async function printPlan(plan) {
+async function printPlan(plan, approved) {
   for (const item of plan.uploads) {
     const digest = await fileSha256(item.local)
+    if (approved?.has(item.fileName) && approved.get(item.fileName) !== digest) {
+      throw new Error(item.fileName + ' 在产物核验后发生变化，已拒绝上传')
+    }
     const size = fs.statSync(item.local).size
     process.stdout.write(`${item.fileName}  ${size} bytes  SHA256=${digest}\n`)
     process.stdout.write(`  ${item.local}\n  -> ${item.remoteDir}/${item.fileName}\n`)
@@ -434,10 +441,9 @@ async function assertExpectedChecksums(uploads, expected) {
 // about to land on the origin are the ones the release gate passed, so the same local
 // check runs again here before --yes has any effect.
 //
-// latest.yml travels inside the same artifact as the installer, so it is the one manifest
-// available here: it pins the installer's version, size, SHA-512 and blockmap. The two dmg
-// files are built on a Mac by hand and no manifest that reaches this script references
-// them, which is why --checksums stays available as their only external cross-check.
+// For 0.x the only available manifest covers Windows, so --checksums remains
+// optional. From 1.0 the Mac archive digest is essential: the ZIP signatures
+// alone do not authenticate the additional DMG hashes in the manifest.
 async function verifyUploadCandidates(options, plan, deps = {}) {
   const validate = deps.validateLocalRelease || validateLocalRelease
   const windowsUpload = plan.uploads.find((item) => item.slot === 'win')
@@ -456,13 +462,34 @@ async function verifyUploadCandidates(options, plan, deps = {}) {
   }
   process.stdout.write(`产物校验通过：${releaseDirectory} 的 latest.yml 与安装包一致\n`)
 
+  const developerId = requiresDeveloperId(options.version)
+  if (developerId) assertDeveloperIdInputs(options)
   if (!options.checksums) {
     process.stdout.write('未提供 --checksums，跳过与 CI 打印的 SHA-256 比对（两个 dmg 因此没有外部校验源）。\n')
     return { verifiedDirectory: releaseDirectory, comparedChecksums: [] }
   }
-  const comparedChecksums = await assertExpectedChecksums(plan.uploads, readExpectedChecksums(options.checksums))
+  const expected = readExpectedChecksums(options.checksums)
+  if (developerId) {
+    const mac = await buildManagerReleasePlan(options.macDir, options.version, {
+      site: 'xm', verifyManifestText: deps.verifyManifestText, expectedMacSha256: expected.get('latest-mac.yml'),
+    })
+    if (mac.platforms.length !== 1 || mac.platforms[0] !== 'macos') {
+      throw new Error('--mac-dir 必须只包含 Developer ID 的 Mac 正式产物')
+    }
+    for (const file of mac.files.filter((item) => item.platform === 'macos' && item.kind === 'installer')) {
+      const upload = plan.uploads.find((item) => item.fileName === file.fileName)
+      if (!upload || path.resolve(upload.local) !== file.path) throw new Error('必须上传已核验的 Developer ID 目录里的两个 DMG')
+      // Keep an explicit operator checksum authoritative too. Re-reading the
+      // selected DMG below catches a replacement during directory validation.
+      if (expected.has(file.fileName) && expected.get(file.fileName) !== file.sha256) {
+        throw new Error('DMG 的 SHA-256 与校验清单不一致，已拒绝上传')
+      }
+      expected.set(file.fileName, file.sha256)
+    }
+  }
+  const comparedChecksums = await assertExpectedChecksums(plan.uploads, expected)
   process.stdout.write(`SHA-256 与校验清单一致：${comparedChecksums.join('、')}\n`)
-  return { verifiedDirectory: releaseDirectory, comparedChecksums }
+  return { verifiedDirectory: releaseDirectory, comparedChecksums, ...(developerId ? { approved: expected } : {}) }
 }
 
 function runTool(command, args, options = {}) {
@@ -587,6 +614,12 @@ function resolveSearchRoots(options, downloadDir) {
   return roots
 }
 
+function assertDeveloperIdInputs(options) {
+  if (!options.macDir || !options.checksums) {
+    throw new Error('从 1.0 起请用 --mac-dir 指定完整的 Developer ID 正式目录，并用 --checksums 提供发布时核准的 latest-mac.yml 摘要')
+  }
+}
+
 async function publishDlLanding(rawOptions = {}, deps = {}) {
   const options = {
     ...parsePublishArgs([], {
@@ -606,6 +639,8 @@ async function publishDlLanding(rawOptions = {}, deps = {}) {
   options.version = assertSafeVersion(options.version)
   options.remoteRoot = assertSafeRemoteRoot(options.remoteRoot)
   const names = installerFileNames(options.version)
+  const developerId = requiresDeveloperId(options.version)
+  if (developerId) assertDeveloperIdInputs(options)
   const io = {
     collect: deps.collectInstallers || collectInstallers,
     download: deps.downloadWindowsArtifact || downloadWindowsArtifact,
@@ -623,17 +658,28 @@ async function publishDlLanding(rawOptions = {}, deps = {}) {
   }
 
   try {
-    const found = io.collect(resolveSearchRoots(options, downloadDir), names)
+    // The free channel has the same DMG names and may be next to the Windows
+    // installer. Never let the recursive first-match search choose either DMG.
+    const found = developerId ? {
+      win: io.collect([options.localDir, downloadDir], { win: names.win }).win,
+      macArm64: path.resolve(options.macDir, names.macArm64),
+      macX64: path.resolve(options.macDir, names.macX64),
+    } : io.collect(resolveSearchRoots(options, downloadDir), names)
     const missing = missingInstallerMessage(names, found)
     if (missing) throw new Error(missing)
     const plan = buildPublishPlan(options, found, names)
-    await printPlan(plan)
+    const verify = deps.verifyUploadCandidates || verifyUploadCandidates
+    // Validate the explicit Mac paths as bounded regular files before even
+    // opening them for the plan. The final read must still match that check.
+    let verification
+    if (developerId) verification = await verify(options, plan, deps)
+    await printPlan(plan, verification?.approved)
     if (!options.yes) {
       process.stdout.write('\n未上传。确认无误后加上 --yes。\n')
       return { uploaded: false, plan, found }
     }
 
-    const verification = await (deps.verifyUploadCandidates || verifyUploadCandidates)(options, plan, deps)
+    if (!developerId) verification = await verify(options, plan, deps)
 
     const sshBase = sshArgs(options)
     const scpBase = scpArgs(options)

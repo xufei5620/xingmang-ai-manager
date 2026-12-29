@@ -89,6 +89,25 @@ function runScript(args) {
   return spawnSync(process.execPath, [path.join(__dirname, 'verify-package-site.cjs'), ...args], { encoding: 'utf8' })
 }
 
+test('the Developer ID channel requires the dedicated xm feed and cannot weaken the regular checks', async t => {
+  const dedicated = await packagedResources(t, { url: XM_URL + 'developer-id/' })
+  const args = ['--site', 'xm', '--version', '0.2.26', '--resources', dedicated]
+  const result = runScript([...args, '--channel', 'developer-id'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(runScript(args).status, 1)
+  const privateUrl = await packagedResources(t, { url: 'https://example.org/private-diagnostic/' })
+  const failed = runScript([...args.slice(0, -1), privateUrl, '--channel', 'developer-id'])
+  assert.equal(failed.status, 1)
+  assert.doesNotMatch(failed.stderr, /private-diagnostic/)
+  const regular = { site: 'xm', version: '0.2.26', updateConfigText: updateConfig(XM_URL), packageJsonText: packageJson() }
+  assert.throws(() => assertPackageSite({ ...regular, channel: 'developer-id' }), PackageSiteError)
+  assert.throws(() => assertPackageSite({ ...regular, channel: 'typo' }), PackageSiteError)
+  assert.throws(() => assertPackageSite({
+    ...regular, channel: 'developer-id', site: 'api', updateConfigText: updateConfig(API_URL),
+    packageJsonText: packageJson({ xingmangPackageSite: 'api' }),
+  }), PackageSiteError)
+})
+
 test('the command reads the packaged feed and the package.json inside app.asar', async (t) => {
   const history = await packagedResources(t, { url: API_URL, fields: { xingmangPackageSite: 'api' } })
   const passed = runScript(['--site', 'api', '--version', '0.2.26', '--resources', history])

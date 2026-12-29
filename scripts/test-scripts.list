@@ -30,6 +30,7 @@ scripts/macos-artifact-names.test.cjs
 scripts/macos-build-config.test.cjs
 scripts/macos-dmg-background.test.cjs
 scripts/macos-dmg-busy-retry.test.cjs
+scripts/macos-dual-release.test.cjs
 scripts/macos-published-signing-identity.test.cjs
 scripts/macos-release-keychain.test.cjs
 scripts/merge-macos-free-artifacts.test.cjs
@@ -43,6 +44,7 @@ scripts/probe-cli-relay.test.cjs
 scripts/problem-report-stats.test.cjs
 scripts/publish-dl-landing.test.cjs
 scripts/publish-workflow-config.test.cjs
+scripts/release-archive-objects.test.cjs
 scripts/release-copyright.test.cjs
 scripts/release-rollout.test.cjs
 scripts/release-workflow-config.test.cjs

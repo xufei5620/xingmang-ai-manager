@@ -2,10 +2,12 @@
 # 用发布作业核准的原始字节摘要读回清单。镜像作业下载的构建产物还没有签名。
 set -euo pipefail
 site=$1
+channel=$1
 source_kind=$2
 expected=$3
 case "$site" in
   xm) destination=release-artifacts ;;
+  developer-id) site=xm; destination=release-artifacts ;;
   api) destination=release-artifacts-api ;;
   *) echo "::error::未知的站点"; exit 1 ;;
 esac
@@ -13,6 +15,7 @@ esac
 version=$(node -p "require('./package.json').version")
 [ "$version" = "$PACKAGE_VERSION" ] || { echo "::error::发布版本与检出版本不一致"; exit 1; }
 base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(process.env.PACKAGE_VERSION, process.argv[1])" "$site")
+if [ "$channel" = developer-id ]; then base="${base%/}/developer-id/"; fi
 case "$source_kind" in
   archive) url="${base%/}/manifests/$version/latest-mac.yml" ;;
   live) url="${base%/}/latest-mac.yml" ;;

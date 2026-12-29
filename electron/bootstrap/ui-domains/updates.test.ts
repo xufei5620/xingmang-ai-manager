@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { apiSiteAppReleaseDownloadUrl, appReleaseDownloadUrl } from '../../app-download-page'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import { updatesDomain } from '../../ui-bridge/domains/updates'
 import type { UpdateSnapshot } from '../../updater'
@@ -12,7 +13,11 @@ function updateSnapshot(change: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
   }
 }
 
-function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) {
+function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, options: {
+  platform?: NodeJS.Platform
+  packageSite?: 'xm' | 'api'
+  allowlist?: readonly string[]
+} = {}) {
   let current = updateSnapshot(initial)
   const listeners = new Set<(snapshot: UpdateSnapshot) => void>()
   const updater = {
@@ -29,8 +34,14 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
   const confirm = vi.fn(async () => confirmed)
   const broadcastUpdate = vi.fn()
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
+  const openExternal = vi.fn(async (_url: string) => undefined)
   const environment = {
-    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm },
+    platform: options.platform ?? 'win32',
+    externalShell: { openExternal },
+    hostOptions: {
+      updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm, packageSite: options.packageSite,
+      externalUrlAllowlist: options.allowlist ?? [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl],
+    },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -41,12 +52,94 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
     current = updateSnapshot(change)
     for (const listener of listeners) listener(current)
   }
-  return { ...runtime, updater, confirm, events, push, listeners, broadcastUpdate, runtimeLog }
+  return { ...runtime, updater, confirm, events, push, listeners, broadcastUpdate, runtimeLog, openExternal }
 }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 
+const macRejection = {
+  phase: 'downloaded', availableVersion: '1.0.1', failedStep: 'install',
+  error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '请联系客服获取新版本安装包。' },
+} as const
+
 describe('updates domain', () => {
+  it.each([
+    [undefined, appReleaseDownloadUrl], ['xm', appReleaseDownloadUrl], ['api', apiSiteAppReleaseDownloadUrl],
+  ] as const)('opens only the allowed installer page for the %s package after a Mac signature rejection', async (packageSite, url) => {
+    const f = createFixture(macRejection, true, { platform: 'darwin', packageSite })
+    expect(updatesDomain.methods.openDownloadPage).toMatchObject({ login: 'optional', input: 'none' })
+    const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+    await expect(f.service.getState()).resolves.toMatchObject({
+      data: { state: { status: 'failed', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true, message } },
+    })
+    expect(f.openExternal).not.toHaveBeenCalled()
+    await expect(f.service.openDownloadPage()).resolves.toEqual({ ok: true, data: { opened: true } })
+    expect(f.openExternal).toHaveBeenCalledExactlyOnceWith(url)
+    expect(f.updater.download).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.confirm).not.toHaveBeenCalled()
+  })
+
+  it('offers the manual route if the signed channel mismatch is detected before downloading', async () => {
+    const f = createFixture({
+      phase: 'error', failedStep: 'check', availableVersion: null,
+      error: { code: 'UPDATE_MAC_CHANNEL_MISMATCH', message: '更新包与本机签名不匹配' },
+    }, true, { platform: 'darwin' })
+    await expect(f.service.getState()).resolves.toMatchObject({
+      data: { state: { status: 'failed', manualInstallOnly: true, canOpenDownloadPage: true } },
+    })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: true })
+    expect(f.openExternal).toHaveBeenCalledExactlyOnceWith(appReleaseDownloadUrl)
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+  })
+
+  it('publishes the same manual route on the event and refuses stale installation and download calls', async () => {
+    const f = createFixture({}, true, { platform: 'darwin' })
+    f.push(macRejection)
+    expect(f.events).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: expect.objectContaining({ canOpenDownloadPage: true, message: expect.stringContaining('退出星芒后盖上去') }) }),
+    }))
+    for (const run of [f.service.download, () => f.service.install({ version: '1.0.1' })]) {
+      await expect(run()).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    }
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.confirm).not.toHaveBeenCalled()
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(f.openExternal).not.toHaveBeenCalled()
+  })
+
+  it('rejects a missing exact allowlist entry and keeps shell failures private', async () => {
+    const denied = createFixture(macRejection, true, {
+      platform: 'darwin', packageSite: 'api', allowlist: [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl + '-other'],
+    })
+    await expect(denied.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(denied.openExternal).not.toHaveBeenCalled()
+    const f = createFixture(macRejection, true, { platform: 'darwin' })
+    f.openExternal.mockRejectedValueOnce(new Error('/Users/example/private'))
+    const result = await f.service.openDownloadPage()
+    expect(result).toMatchObject({ ok: false, error: { code: 'FAILED', customerMessage: expect.stringContaining('下载页') } })
+    expect(JSON.stringify(result)).not.toContain('/Users/')
+    await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: true })
+  })
+
+  it('keeps the Mac instructions out of normal updates, transient errors and other platforms', async () => {
+    for (const [platform, initial] of [
+      ['darwin', { phase: 'downloaded', availableVersion: '1.0.1' }],
+      ['darwin', { ...macRejection, error: { code: 'OTHER', message: '安装未完成' } }],
+      ['win32', macRejection], ['linux', macRejection],
+    ] as const) {
+      const f = createFixture(initial, true, { platform })
+      const result = await f.service.getState()
+      expect(JSON.stringify(result)).not.toMatch(/盖上去|canOpenDownloadPage/)
+      await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+      expect(f.openExternal).not.toHaveBeenCalled()
+    }
+  })
+
   it('does not claim an update check succeeded when a rollback pause ends before the first check', () => {
     const f = createFixture({ pausedAfterRollback: true })
     f.push({ phase: 'idle', pausedAfterRollback: false })
@@ -423,10 +516,17 @@ describe('update snapshot', () => {
     ['error', 'download', 'UPDATE_SIGNATURE_UNCONFIGURED'],
   ] as const)('marks %s/%s with %s as manual installation only', (phase, failedStep, code) => {
     const message = '请联系客服获取新版本安装包。'
-    const { state } = buildUiUpdateSnapshot(updateSnapshot({
-      phase, failedStep, availableVersion: '1.0.1', error: { code, message },
-    }))
-    expect(state).toMatchObject({ status: 'failed', version: '1.0.1', message, manualInstallOnly: true })
+    const saved = updateSnapshot({ phase, failedStep, availableVersion: '1.0.1', error: { code, message } })
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      const { state } = buildUiUpdateSnapshot(saved, platform)
+      const rejected = platform === 'darwin' && code === 'UPDATE_SIGNATURE_REJECTED'
+      expect(state).toMatchObject({
+        status: 'failed', version: '1.0.1', manualInstallOnly: true,
+        message: rejected ? '请下载新的安装包，退出星芒后盖上去，登录和作品都在。' : message,
+      })
+      if (rejected) expect(state).toMatchObject({ canOpenDownloadPage: true })
+      else expect(state).not.toHaveProperty('canOpenDownloadPage')
+    }
   })
 
   it.each([

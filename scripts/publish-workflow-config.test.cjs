@@ -35,6 +35,12 @@ const RELEASE_SECRET_NAMES = [
   // Sentry 组织令牌（2026-10-28 加，G06），放在 sentry 环境，不在 release。缺了它只是这一版
   // 的对照表不传，发版照常。
   'SENTRY_AUTH_TOKEN',
+  'XINGMANG_MAC_DEVELOPER_ID_P12_BASE64',
+  'XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD',
+  'XINGMANG_MAC_DEVELOPER_ID_TEAM_ID',
+  'XINGMANG_MAC_NOTARY_ISSUER_ID',
+  'XINGMANG_MAC_NOTARY_KEY_BASE64',
+  'XINGMANG_MAC_NOTARY_KEY_ID',
   'XINGMANG_MAC_SIGNING_P12_BASE64',
   'XINGMANG_MAC_SIGNING_P12_PASSWORD',
   'XINGMANG_MAC_SIGNING_SHA256',
@@ -90,17 +96,18 @@ test('every platform gets its published feed re-verified end to end', () => {
       'npm run update:verify-feed -- --platform=windows --site=xm',
       'npm run update:verify-feed -- --platform=windows --site=api',
       'npm run update:verify-feed -- --platform=macos --site=xm',
+      'npm run update:verify-feed -- --platform=macos --site=xm --developer-id',
       'npm run update:verify-feed -- --platform=macos --site=api',
       'npm run update:verify-feed -- --platform=linux --site=xm',
     ],
   )
-  for (const [index, platform] of ['windows', 'windows', 'macos', 'macos'].entries()) {
-    const site = index % 2 ? 'api' : 'xm'
+  assert.equal(feeds[3].if, "${{ steps.feed.outputs.developer_id == 'true' }}")
+  for (const [index, platform, site] of [[0, 'windows', 'xm'], [1, 'windows', 'api'], [2, 'macos', 'xm'], [4, 'macos', 'api']]) {
     assert.equal(feeds[index].if, `\${{ needs.${platform}-build.result == 'success' && needs.release-tag.outputs.${site} == 'true' }}`)
   }
   // Linux 只在开关打开、这次真的发了 Linux 时复核；关着时线上没有 Linux 清单，复核
   // 必然 404。
-  assert.equal(feeds[4].if, "${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}")
+  assert.equal(feeds[5].if, "${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}")
 })
 
 test('uploading is gated on the release environment, which is where the owner approves', () => {
@@ -144,13 +151,17 @@ test('COS synchronization runs as its own job after an approved publish and keep
   assert.ok(cosJob['timeout-minutes'] >= 300 && cosJob['timeout-minutes'] < 360, String(cosJob['timeout-minutes']))
   // COS 作业自己核对站点，下载时还要核对各平台结果，产物名称和目录必须与 publish 完全一致。
   const downloads = (job) => job.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')))
-  const [publishWindows, publishMacos, publishLinux] = downloads(publishJob)
-  const [cosWindows, cosMacos, cosLinux, ...extra] = downloads(cosJob)
+  const [publishWindows, publishMacos, publishDeveloper, publishLinux] = downloads(publishJob)
+  const [cosWindows, cosMacos, cosDeveloper, cosLinux, ...extra] = downloads(cosJob)
   assert.deepEqual(extra, [])
   assert.match(cosJob.if, /needs\.publish\.outputs\.xm == 'true'/)
-  assert.deepEqual([cosWindows, cosMacos], [publishWindows, publishMacos].map(step => ({
-    ...step, if: step.if.replace(" && needs.release-tag.outputs.xm == 'true'", ''),
-  })))
+  assert.deepEqual(cosWindows, { ...publishWindows, if: publishWindows.if.replace(" && needs.release-tag.outputs.xm == 'true'", '') })
+  assert.deepEqual(cosMacos, { ...publishMacos, if: "${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'false' }}" })
+  assert.deepEqual(cosDeveloper, {
+    ...publishDeveloper,
+    if: "${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'true' }}",
+    with: { ...publishDeveloper.with, path: 'release-artifacts' },
+  })
   // Linux 要看仓库开关，cos-sync 却可能排队几个小时、重跑时几天后才开始，那时开关可能
   // 已经打开：照开关下载，就会把这次没发的 Linux 包同步出去。所以照 publish 当时实际
   // 下没下来决定。
@@ -165,6 +176,7 @@ test('COS synchronization runs as its own job after an approved publish and keep
   assert.equal(cosJob.steps[index].if, undefined)
   assert.equal(cosJob.steps[index].run, 'node scripts/sync-manager-release-cos.cjs --directory release-artifacts --version "$PACKAGE_VERSION"')
   assert.deepEqual(cosJob.steps[index].env, {
+    EXPECTED_MAC_SHA256: '${{ needs.publish.outputs.xm_developer_id_sha256 }}',
     COS_BUCKET: "${{ vars.COS_BUCKET || 'xingmang-downloads-1342302199' }}",
     COS_REGION: "${{ vars.COS_REGION || 'ap-shanghai' }}",
     COS_SECRET_ID: '${{ secrets.COS_SECRET_ID }}',
@@ -225,7 +237,9 @@ test('the history site set reaches COS in its own job, directory and index, exac
   assert.equal(historyJob.steps[index].run,
     'node scripts/sync-manager-release-cos.cjs --directory release-artifacts-api --version "$PACKAGE_VERSION" --site api')
   const cosIndex = stepIndex(cosJob, /Synchronize the successful release to Tencent COS/)
-  assert.deepEqual(historyJob.steps[index].env, cosJob.steps[cosIndex].env)
+  const { EXPECTED_MAC_SHA256, ...shared } = cosJob.steps[cosIndex].env
+  assert.equal(EXPECTED_MAC_SHA256, '${{ needs.publish.outputs.xm_developer_id_sha256 }}')
+  assert.deepEqual(historyJob.steps[index].env, shared)
   // 星芒站那份照旧不带 --site：同一个脚本缺省就是星芒站，docs-new 读的那份清单一点不变。
   assert.doesNotMatch(cosJob.steps[cosIndex].run, /--site/)
 })
@@ -259,19 +273,22 @@ test('provenance is attested for exactly what an approved publish shipped, by a 
   const downloads = (job) => job.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')))
   const publishHistory = downloads(publishJob).filter((step) => step.with.path === 'release-artifacts-api')
   assert.equal(publishHistory.length, 2)
-  const [windows, macos, linux] = downloads(cosJob)
+  const [windows, macos, developer, linux] = downloads(cosJob)
   const xm = [windows, macos].map(step => ({
-    ...step, if: step.if.replace(' }}', " && needs.publish.outputs.xm == 'true' }}"),
+    ...step, if: step.if.replace(" && needs.publish.outputs.developer_id == 'false'", '').replace(' }}', " && needs.publish.outputs.xm == 'true' }}"),
   }))
   const api = publishHistory.map(step => ({
     ...step, if: step.if.replace('needs.release-tag.outputs.api', 'needs.publish.outputs.api'),
   }))
-  assert.deepEqual(downloads(attestJob), [...xm, linux, ...api])
+  assert.deepEqual(downloads(attestJob), [...xm, linux, ...api, {
+    ...developer, if: "${{ needs.publish.outputs.developer_id == 'true' }}",
+    with: { ...developer.with, path: 'release-artifacts-developer-id' },
+  }])
   assert.doesNotMatch(YAML.stringify(attestJob), /XINGMANG_PUBLISH_LINUX/)
   // 签的是 publish 上传、逐字节复核过的那组安装包（blockmap 只是增量下载的索引，不签）。两套包的文件
   // 同名，分两份证明签。
   const attests = attestJob.steps.filter((step) => /^actions\/attest@/.test(String(step.uses || '')))
-  assert.equal(attests.length, 2)
+  assert.equal(attests.length, 3)
   for (const attest of attests) {
     assert.ok(attestJob.steps.indexOf(attest) > Math.max(...downloads(attestJob).map((step) => attestJob.steps.indexOf(step))))
   }
@@ -293,6 +310,11 @@ test('provenance is attested for exactly what an approved publish shipped, by a 
   const listed = String(listing.run).split('\n').map((line) => line.trim())
   assert.ok(listed.includes(`files=(${subjects.join(' ')})`))
   assert.ok(listed.includes(`api_files=(${historySubjects.join(' ')})`))
+  assert.equal(attests[2].if, "${{ needs.publish.outputs.developer_id == 'true' }}")
+  const developerSubjects = subjectsOf(attests[2])
+  assert.deepEqual(developerSubjects, uploaded.filter(pattern => pattern === '*.dmg' || pattern === '*.zip')
+    .map(pattern => `release-artifacts-developer-id/${pattern}`))
+  assert.ok(listed.includes(`developer_files=(${developerSubjects.join(' ')})`))
   // 只签证明，不碰仓库：写不了 tag 和 Release，也不进写更新目录的并发组。
   assert.equal(attestJob.permissions.contents, 'read')
   assert.equal(attestJob.concurrency, undefined)
@@ -456,6 +478,12 @@ test('the macOS build job reads the signing identity and nothing else', () => {
   )
   assert.deepEqual([...macosSecrets].sort(), [
     'CSC_NAME',
+    'XINGMANG_MAC_DEVELOPER_ID_P12_BASE64',
+    'XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD',
+    'XINGMANG_MAC_DEVELOPER_ID_TEAM_ID',
+    'XINGMANG_MAC_NOTARY_ISSUER_ID',
+    'XINGMANG_MAC_NOTARY_KEY_BASE64',
+    'XINGMANG_MAC_NOTARY_KEY_ID',
     'XINGMANG_MAC_SIGNING_P12_BASE64',
     'XINGMANG_MAC_SIGNING_P12_PASSWORD',
     'XINGMANG_MAC_SIGNING_SHA256',
@@ -600,7 +628,8 @@ test('macOS builds the history-site set after the xm set, launches it too and ch
     if (step === macosJob.steps[confirm]) continue
     const command = String(step.run || '')
     if (!/dist:mac:free|macos-launch-smoke|SHA256SUMS/.test(command) && !/upload-artifact/.test(step.uses)) continue
-    const site = step.env?.XINGMANG_PACKAGE_SITE === 'api' || /-api-/.test(command + step.with?.name) ? 'api' : 'xm'
+    const site = /developer-id-/.test(command + step.with?.name) ? 'developer_id'
+      : step.env?.XINGMANG_PACKAGE_SITE === 'api' || /-api-/.test(command + step.with?.name) ? 'api' : 'xm'
     assert.equal(step.if, `\${{ needs.release-tag.outputs.${site} == 'true' }}`, step.name)
   }
   assert.match(commands[confirm], /node scripts\/verify-package-site\.cjs --site "\$site" --version "\$PACKAGE_VERSION" --resources "\$app\/Contents\/Resources"/)
@@ -616,6 +645,7 @@ test('macOS builds the history-site set after the xm set, launches it too and ch
   const downloads = publishJob.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')) && /macos-build/.test(String(step.if)))
   assert.deepEqual(downloads.map((step) => [step.with.name, step.with.path]), [
     ['macos-release-${{ needs.macos-build.outputs.version }}', 'release-artifacts'],
+    ['macos-developer-id-${{ needs.macos-build.outputs.version }}', 'release-artifacts-developer-id'],
     ['macos-release-api-${{ needs.macos-build.outputs.version }}', 'release-artifacts-api'],
   ])
 })
@@ -2214,7 +2244,7 @@ test('both macOS feeds are signed after artifact collection and checked before a
   assert.ok(live > manifest && manifest > guard)
   const signing = publishJob.steps[sign]
   assert.equal(signing.if, "${{ needs.macos-build.result == 'success' }}")
-  assert.deepEqual(signing.env, { SITES: '${{ steps.feed.outputs.sites }}', XINGMANG_UPDATE_SIGNING_KEY: '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}' })
+  assert.deepEqual(signing.env, { SITES: '${{ steps.feed.outputs.sites }}', DEVELOPER_ID: '${{ steps.feed.outputs.developer_id }}', XINGMANG_UPDATE_SIGNING_KEY: '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}' })
   assert.match(signing.run, /set -euo pipefail/)
   assert.equal(publishJob.steps[verify].env.MACOS_BUILT, signing.if)
   assert.equal(publishJob.steps[live].if, signing.if)
@@ -2871,7 +2901,7 @@ test('archive-only checks both sites but never creates or moves a release tag', 
 test('archive-only freezes both signed feeds and their versioned downloads for rollback', async (t) => {
   const { createHash } = require('node:crypto')
   const { gzipSync } = require('node:zlib')
-  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  const { releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
   const { signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
   const { verifyBackup } = require('./rollback-release.cjs')
   const { archiveRelease } = require('./release-archive.cjs')
@@ -2888,17 +2918,25 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   const writes = []
   const downloads = []
   const manifests = []
-  const sites = [['xm', ''], ['api', '-api']]
-  for (const [site, suffix] of sites) {
+  const feeds = [
+    ['xm', '', 'xingmang-manager', 'XM_MAC_SHA256'],
+    ['api', '-api', 'xingmang-manager-api', 'API_MAC_SHA256'],
+    ['xm', '-developer-id', 'xingmang-manager/developer-id', 'XM_DEVELOPER_ID_SHA256'],
+  ]
+  for (const [site, suffix, prefix, digestKey] of feeds) {
     const dir = path.join(directory, 'release-artifacts' + suffix)
     fs.mkdirSync(dir)
-    const prefix = 'xingmang-manager' + suffix
+    const developerId = suffix === '-developer-id'
+    const names = developerId ? developerIdArtifactNames : releaseArtifactNames
     for (const name of ['latest.yml', 'latest-mac.yml', 'service-status.json']) bucket.set(prefix + '/' + name, 'live')
-    for (const name of ['latest.yml', 'latest-mac.yml']) {
+    for (const name of developerId ? ['latest-mac.yml'] : ['latest.yml', 'latest-mac.yml']) {
       const mac = name === 'latest-mac.yml'
+      const dmgs = {}
       const urls = mac ? ['arm64', 'x64'].map(arch => {
-        const { dmg, zip } = releaseArtifactNames(version, arch)
-        fs.writeFileSync(path.join(dir, dmg), site + dmg)
+        const { dmg, zip } = names(version, arch)
+        const image = Buffer.from(prefix + dmg)
+        fs.writeFileSync(path.join(dir, dmg), image)
+        dmgs[dmg] = { size: image.length, sha256: createHash('sha256').update(image).digest('hex') }
         return zip
       }) : ['XingMang-AI-Manager-0.2.28-Setup.exe']
       const files = urls.map(url => {
@@ -2912,19 +2950,23 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       const unsigned = YAML.stringify({
         version, files, path: files[0].url, sha512: files[0].sha512,
         ...(mac ? { minimumSystemVersion: '22.0.0' } : {}),
+        ...(developerId ? { xingmangDeveloperIdSha1: 'AB'.repeat(20), xingmangDeveloperIdDmgs: dmgs } : {}),
       })
       const signed = signManifestText(unsigned, signer.privateKey, pinnedKeys, { site, name })
       fs.writeFileSync(path.join(dir, name), signed)
-      if (mac) env[site.toUpperCase() + '_MAC_SHA256'] = createHash('sha256').update(signed).digest('hex')
-      manifests.push({ site, name, prefix, signed, key: prefix + '/manifests/' + version + '/' + name })
+      if (mac) env[digestKey] = createHash('sha256').update(signed).digest('hex')
+      manifests.push({ site, name, prefix, signed, digestKey, key: prefix + '/manifests/' + version + '/' + name })
     }
   }
 
   // 不启动外部程序。只有带首次创建条件的写入能进入临时桶。
   let readError
   let lostResponse
+  let concurrent
   let stale
+  let storageCalls = 0
   function run(command, args) {
+    storageCalls++
     const value = flag => args[args.indexOf(flag) + 1]
     if (command === 'curl') {
       const key = new URL(args.at(-1)).pathname.slice(1)
@@ -2944,11 +2986,45 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
     assert.equal(args[1], 'put-object')
     assert.equal(value('--if-none-match'), '*')
     assert.equal(bucket.has(key), false, key)
+    if (key === concurrent) {
+      bucket.set(key, 'another writer')
+      return { status: 1, stderr: 'PreconditionFailed' }
+    }
     writes.push(key)
     bucket.set(key, fs.readFileSync(value('--body')))
     return { status: key === lostResponse ? 1 : 0 }
   }
   const archive = () => archiveRelease({ directory, version, env, pinnedKeys, run })
+  const official = path.join(directory, 'release-artifacts-developer-id')
+  const signedMac = manifests.at(-1)
+  const approved = env.XM_DEVELOPER_ID_SHA256
+  delete env.XM_DEVELOPER_ID_SHA256
+  await assert.rejects(archive(), /清单与签发时不一致/)
+  env.XM_DEVELOPER_ID_SHA256 = approved
+  for (const name of fs.readdirSync(official)) {
+    const file = path.join(official, name)
+    fs.renameSync(file, file + '.missing')
+    await assert.rejects(archive(), { code: 'ENOENT' })
+    fs.renameSync(file + '.missing', file)
+  }
+  const intelDmg = path.join(official, developerIdArtifactNames(version, 'x64').dmg)
+  const image = fs.readFileSync(intelDmg)
+  fs.writeFileSync(intelDmg, Buffer.alloc(image.length))
+  await assert.rejects(archive(), /\.dmg/)
+  fs.writeFileSync(intelDmg, image)
+  const officialFile = path.join(official, signedMac.name)
+  for (const [swapped, reason] of [
+    [manifests[1].signed, /安装包不一致/],
+    [signedMac.signed.replace('xingmangSiteSignature:', 'missing:'), /没有分站签名/],
+    [signedMac.signed.replace('AB'.repeat(20), 'ab'.repeat(20)), /证书指纹/],
+    [signedMac.signed.replace('xingmangDeveloperIdDmgs:', 'missing:'), /DMG 记录/],
+  ]) {
+    fs.writeFileSync(officialFile, swapped)
+    env.XM_DEVELOPER_ID_SHA256 = createHash('sha256').update(swapped).digest('hex')
+    await assert.rejects(archive(), reason)
+  }
+  fs.writeFileSync(officialFile, signedMac.signed)
+  env.XM_DEVELOPER_ID_SHA256 = approved
   const originalDigest = env.API_MAC_SHA256
   env.API_MAC_SHA256 = '0'.repeat(64)
   await assert.rejects(archive(), /Mac 清单与签发时不一致/)
@@ -2962,11 +3038,15 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   fs.writeFileSync(intelMap, 'invalid')
   await assert.rejects(archive(), /blockmap/)
   fs.writeFileSync(intelMap, savedMap)
+  assert.equal(storageCalls, 0)
   assert.deepEqual(writes, [])
   lostResponse = manifests[0].key
   const summary = await archive()
-  assert.equal(writes.length, 20)
-  assert.deepEqual(writes.slice(-4).sort(), manifests.map(item => item.key).sort())
+  assert.equal(writes.length, 27)
+  assert.deepEqual(writes.slice(-5).sort(), manifests.map(item => item.key).sort())
+  const officialKeys = fs.readdirSync(official).map(name => name === signedMac.name ? signedMac.key : signedMac.prefix + '/' + name)
+  assert.deepEqual(writes.filter(key => key.includes('/developer-id/')).sort(), officialKeys.sort())
+  assert.ok(summary.includes('xm_developer_id_sha256=' + approved))
   assert.deepEqual(downloads.sort(), [...writes].sort())
   for (const [key, value] of bucket) {
     if (!writes.includes(key)) assert.equal(value, 'live', key)
@@ -2977,18 +3057,31 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
     assert.ok(bucket.has(key), key)
     return Object.defineProperty(new Response(bucket.get(key)), 'url', { value: String(url) })
   })
-  for (const { site, name, prefix, signed, key } of manifests) {
+  for (const { site, name, prefix, signed, key, digestKey } of manifests) {
     const file = path.join(directory, site + '-' + name)
     fs.writeFileSync(file, bucket.get(key))
     assert.equal(fs.readFileSync(file, 'utf8'), signed)
     verifyManifestText(signed, pinnedKeys, { site, name })
     assert.ok(summary.includes(key))
-    assert.ok(summary.includes(site + '_mac_sha256=' + env[site.toUpperCase() + '_MAC_SHA256']))
+    assert.ok(summary.includes(digestKey.toLowerCase() + '=' + env[digestKey]))
     await verifyBackup({ file, name, expected: version, live: '1.0.0', baseUrl: 'https://example.test/' + prefix + '/' })
   }
   writes.length = 0
   await archive()
   assert.deepEqual(writes, [])
+  // 正式版和自签版的 DMG 同名。补正式版时，只取它自己的那一份。
+  const damaged = signedMac.prefix + '/' + path.basename(intelDmg)
+  bucket.delete(damaged)
+  concurrent = damaged
+  await assert.rejects(archive(), /不一致/)
+  assert.equal(bucket.get(damaged), 'another writer')
+  assert.deepEqual(writes, [])
+  concurrent = undefined
+  bucket.delete(damaged)
+  await archive()
+  assert.deepEqual(writes, [damaged])
+  assert.deepEqual(bucket.get(damaged), image)
+  writes.length = 0
   const last = manifests.at(-1).key
   const first = downloads[0]
   const saved = bucket.get(first)

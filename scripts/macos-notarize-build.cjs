@@ -7,14 +7,16 @@ const { resolveMacosSecurityCommand } = require('./run-macos-free-build.cjs')
 const { parseKeychainSearchList } = require('./macos-release-keychain.cjs')
 const { resolvePackageSite } = require('./update-release-utils.cjs')
 const { resolvePackageUi } = require('./package-ui-utils.cjs')
-const { ARCHITECTURES, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { ARCHITECTURES, assertArtifactVersion, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { assertPackageSite, readPackagedSiteFiles } = require('./verify-package-site.cjs')
+const { KEYCHAIN, WORK_MARKER, assertRunnerTemp, deleteNotaryKeychain, removeNotaryDirectory } = require('./macos-notary-cleanup.cjs')
 const { prepareDualArchitectureCandidate, assertRenamedMacosCandidate } = require('./merge-macos-free-artifacts.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const { compressMacosDmgArtifacts } = require('./compress-macos-dmg.cjs')
 const { PRELOAD_PATH } = require('./macos-dmg-busy-retry.cjs')
 const {
   BuildError, CHANNEL, PROFILE, assertChannel, assertHostedMac, requireSecrets,
-  createRunner, verifySignature, verifyTicket, notarize,
+  createRunner, readBuilderStage, verifySignature, verifyTicket, notarize,
 } = require('./macos-notarize.cjs')
 
 function decodeInput(value, name) {
@@ -27,9 +29,7 @@ function readInputs(env, platform) {
   assertChannel(env)
   requireSecrets(env)
   assertHostedMac(env)
-  if (platform !== 'darwin' || !path.isAbsolute(env.RUNNER_TEMP || '')) {
-    throw new BuildError('Developer ID 需要 Mac 和 RUNNER_TEMP 临时目录')
-  }
+  assertRunnerTemp(env, platform)
   if (env.CSC_KEYCHAIN || env.XINGMANG_MAC_DEVELOPER_ID_SHA1) {
     throw new BuildError('Developer ID 不允许从外部指定钥匙串或签名身份')
   }
@@ -95,14 +95,18 @@ function packageApps(env, signing, outputDirectory, run) {
   }
   // electron-builder logs the identity even with debug disabled. Never pipe
   // that stream into the workflow, including when the child exits non-zero.
-  run('应用打包、签名或公证核验', process.execPath, [
-    '--require', PRELOAD_PATH, path.join(__dirname, '..', 'node_modules', 'electron-builder', 'cli.js'),
-    '--config', 'electron-builder.config.cjs', '--mac', 'dmg', 'zip', '--arm64', '--x64', '--publish', 'never',
-  ], { env: builderEnv, quiet: true, timeout: 120 * 60_000 })
+  try {
+    run('应用打包', process.execPath, [
+      '--require', PRELOAD_PATH, path.join(__dirname, '..', 'node_modules', 'electron-builder', 'cli.js'),
+      '--config', 'electron-builder.config.cjs', '--mac', 'dmg', 'zip', '--arm64', '--x64', '--publish', 'never',
+    ], { env: builderEnv, quiet: true, timeout: 120 * 60_000 })
+  } catch {
+    throw new BuildError(readBuilderStage(signing.keychain) + '失败')
+  }
 }
 
 async function finishPackages(directory, candidate, signing, run) {
-  const { outputDirectory, version } = candidate
+  const { outputDirectory, version, site } = candidate
   prepareDualArchitectureCandidate(candidate)
   renameMacosChipArtifacts(candidate)
   assertRenamedMacosCandidate(candidate)
@@ -119,7 +123,14 @@ async function finishPackages(directory, candidate, signing, run) {
     // builder's afterSign hook. An archive with a lost ticket is unusable.
     const unpacked = path.join(directory, arch)
     run('解包核对更新 ZIP', '/usr/bin/ditto', ['-x', '-k', path.join(outputDirectory, names.zip), unpacked])
-    verifyTicket(path.join(unpacked, '星芒AI管理工具.app'), signing.identity, run)
+    const app = path.join(unpacked, '星芒AI管理工具.app')
+    verifyTicket(app, signing.identity, run)
+    try {
+      const files = readPackagedSiteFiles(path.join(app, 'Contents', 'Resources'))
+      assertPackageSite({ site, version, channel: site === 'xm' ? 'developer-id' : undefined, ...files })
+    } catch {
+      throw new BuildError('核对更新 ZIP 站点和版本失败')
+    }
     fs.rmSync(unpacked, { recursive: true, force: true })
 
     const dmg = path.join(outputDirectory, names.dmg)
@@ -134,9 +145,13 @@ async function finishPackages(directory, candidate, signing, run) {
 
 async function buildDeveloperId({ env = process.env, platform = process.platform, spawn } = {}) {
   const inputs = readInputs(env, platform)
-  const version = require('../package.json').version
-  const output = path.join(env.RUNNER_TEMP, 'developer-id-' + resolvePackageSite(env) + '-' + version)
-  if (fs.existsSync(output)) throw new BuildError('Developer ID 产物目录已存在，请使用干净的构建机')
+  const version = assertArtifactVersion(require('../package.json').version)
+  const site = resolvePackageSite(env)
+  const output = path.join(env.RUNNER_TEMP, 'developer-id-' + site + '-' + version)
+  const pin = output + '.sha1'
+  if ([output, pin].some(file => fs.lstatSync(file, { throwIfNoEntry: false }))) {
+    throw new BuildError('Developer ID 产物或指纹已存在，请使用干净的构建机')
+  }
   const run = createRunner(env, spawn)
   function security(args, secrets) {
     const command = resolveMacosSecurityCommand(args, { secrets })
@@ -146,28 +161,38 @@ async function buildDeveloperId({ env = process.env, platform = process.platform
   const original = parseKeychainSearchList(security(['list-keychains', '-d', 'user']))
   if (!original.length || !original.every(entry => path.isAbsolute(entry))) throw new BuildError('无法保存原钥匙串列表')
   const directory = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'xm-notary-'))
-  const keychain = path.join(directory, 'developer-id.keychain-db')
+  const keychain = path.join(directory, KEYCHAIN)
   const outputDirectory = path.join(directory, 'build')
   try {
+    // Register the private directory before creating a keychain or writing
+    // credentials, so the independent cleanup step can finish after a kill.
+    fs.writeFileSync(path.join(directory, WORK_MARKER), '', { flag: 'wx', mode: 0o600 })
     let ready
+    let signing
     try {
-      const signing = importIdentity(inputs, keychain, security, run)
+      signing = importIdentity(inputs, keychain, security, run)
       security(['list-keychains', '-d', 'user', '-s', keychain, ...original])
       packageApps(env, signing, outputDirectory, run)
-      ready = await finishPackages(directory, { outputDirectory, version }, signing, run)
+      ready = await finishPackages(directory, { outputDirectory, version, site }, signing, run)
     } finally {
       try {
         security(['list-keychains', '-d', 'user', '-s', ...original])
       } finally {
-        if (fs.existsSync(keychain)) security(['delete-keychain', keychain])
+        deleteNotaryKeychain(keychain, security)
       }
     }
     // The only directory the workflow may collect appears atomically after
     // BOTH architectures pass and the temporary keychain has been retired.
-    fs.renameSync(ready, output)
+    fs.writeFileSync(pin, signing.identity, { flag: 'wx', mode: 0o600 })
+    try {
+      fs.renameSync(ready, output)
+    } catch (error) {
+      fs.unlinkSync(pin)
+      throw error
+    }
     return output
   } finally {
-    fs.rmSync(directory, { recursive: true, force: true })
+    removeNotaryDirectory(env.RUNNER_TEMP, directory)
   }
 }
 

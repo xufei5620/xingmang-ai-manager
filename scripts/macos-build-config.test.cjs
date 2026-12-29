@@ -872,6 +872,7 @@ test('Developer ID binds the identity, strict entitlements, notarization hooks a
     'expect.equal(config.extraMetadata.xingmangUnsignedRelease, false)',
     'expect.equal(config.mac.identity, process.env.XINGMANG_MAC_DEVELOPER_ID_SHA1)',
     "expect.equal(config.mac.type, 'distribution')",
+    "expect.equal(config.publish.url, 'https://updatesnew.shenfengwl.fun/xingmang-manager/developer-id/')",
     'expect.equal(config.mac.hardenedRuntime, true)',
     'expect.equal(config.mac.strictVerify, true)',
     'expect.equal(config.mac.preAutoEntitlements, false)',
@@ -901,7 +902,7 @@ test('a prepared Developer ID build still rejects other channels, PRs and missin
 })
 
 function temporaryNotaryDirectory(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-notary-test-'))
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-notary-test-')))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   return directory
 }
@@ -968,17 +969,20 @@ function simulateBuilderOutput(outputDirectory) {
   }))
 }
 
-function simulateDeveloperIdBuild(t, { fail, name, overrides } = {}) {
+function simulateDeveloperIdBuild(t, { fail, name, overrides, duringBuilder, wrongSite, wrongVersion } = {}) {
   const { buildDeveloperId } = require('./macos-notarize-build.cjs')
   const directory = temporaryNotaryDirectory(t)
   const original = path.join(directory, 'login.keychain-db')
   const env = { ...developerIdRunner, ...developerIdInputs, RUNNER_TEMP: directory, ...overrides }
+  const fixture = temporaryNotaryDirectory(t)
+  const history = env.XINGMANG_PACKAGE_SITE === 'api'
   const calls = []
   function spawn(executable, args, options) {
     const tool = path.basename(executable)
     const operation = executable === process.execPath ? 'builder'
       : tool === 'xcrun' ? args[1] : args[0] === '-i' ? options.input.split('"')[1] : args[0]
     calls.push({ operation, executable, args, options })
+    if (operation === 'builder' && duringBuilder) duringBuilder(options.env)
     if (operation === fail && (fail !== 'submit' || args[2].endsWith('x64.dmg'))) {
       return { status: 1, stderr: 'fake-certificate ' + Object.values(developerIdInputs).join(' ') }
     }
@@ -989,13 +993,38 @@ function simulateDeveloperIdBuild(t, { fail, name, overrides } = {}) {
       stdout = '  1) ' + developerIdFingerprint + ' "' + (name || 'Developer ID Application: Example (TESTTEAM01)') + '"'
     }
     if (operation === 'builder') simulateBuilderOutput(options.env.XINGMANG_OUTPUT_DIR)
+    if (operation === '-x') {
+      const resources = path.join(args.at(-1), '星芒AI管理工具.app', 'Contents', 'Resources')
+      fs.mkdirSync(resources, { recursive: true })
+      fs.copyFileSync(path.join(fixture, 'app.asar'), path.join(resources, 'app.asar'))
+      const url = history ? API_SITE_UPDATE_URL : NEW_UPDATE_URL + (wrongSite ? '' : 'developer-id/')
+      fs.writeFileSync(path.join(resources, 'app-update.yml'), 'provider: generic\nurl: ' + url + '\n')
+    }
     if (operation === 'convert') fs.writeFileSync(args.at(-1), 'compressed')
     if (operation === 'imageinfo') stdout = '<key>Format</key><string>ULMO</string>'
     if (operation === 'submit') stdout = '{"status":"Accepted"}'
     return { status: 0, stdout }
   }
-  return { calls, directory, original, build: () => buildDeveloperId({ env, spawn, platform: 'darwin' }) }
+  async function build() {
+    const app = path.join(fixture, 'app')
+    fs.mkdirSync(app)
+    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({
+      version: wrongVersion ? '0.0.0' : packageJson.version,
+      ...(history ? { xingmangPackageSite: 'api' } : {}),
+    }))
+    await require('@electron/asar').createPackage(app, path.join(fixture, 'app.asar'))
+    return buildDeveloperId({ env, spawn, platform: 'darwin' })
+  }
+  return { calls, directory, original, build }
 }
+
+test('a Developer ID update ZIP must contain the requested version and the separate feed', async t => {
+  for (const error of [{ wrongSite: true }, { wrongVersion: true }]) {
+    const { build, directory } = simulateDeveloperIdBuild(t, error)
+    await assert.rejects(build, { message: '核对更新 ZIP 站点和版本失败' })
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
 
 test('the launcher refuses missing inputs, malformed credentials and untrusted CI before any command', async t => {
   for (const overrides of [
@@ -1060,7 +1089,8 @@ test('only the final compressed images get signed and stapled, without exposing 
     assert.equal(sign.args[1], developerIdFingerprint)
     assert.ok(sign.args.at(-1).endsWith('.dmg'))
   }
-  assert.deepEqual(fs.readdirSync(directory), [path.basename(ready)])
+  assert.deepEqual(fs.readdirSync(directory).sort(), [path.basename(ready), path.basename(ready) + '.sha1'])
+  assert.equal(fs.readFileSync(ready + '.sha1', 'utf8'), developerIdFingerprint)
   assert.equal(fs.readdirSync(ready).length, 7)
   const manifest = require('yaml').parse(fs.readFileSync(path.join(ready, 'latest-mac.yml'), 'utf8'))
   assert.equal(manifest.files.length, 2)
@@ -1079,4 +1109,163 @@ test('an import, builder, ZIP check, final DMG or cleanup failure leaves no rele
     if (fail === 'submit') assert.equal(calls.filter(call => call.operation === 'staple').length, 1)
     assert.deepEqual(fs.readdirSync(directory), [])
   }
+})
+
+test('a pre-existing identity file cannot be overwritten or reused by a new build', async t => {
+  const { build, directory, calls } = simulateDeveloperIdBuild(t)
+  const pin = path.join(directory, 'developer-id-xm-' + packageJson.version + '.sha1')
+  fs.writeFileSync(pin, 'previous')
+  await assert.rejects(build, /已存在/)
+  assert.equal(calls.length, 0)
+  assert.equal(fs.readFileSync(pin, 'utf8'), 'previous')
+})
+
+test('the launcher reports only a known builder stage, even with hostile child diagnostics', async t => {
+  for (const [stage, message] of [
+    [undefined, '应用打包失败'],
+    ['应用签名', '应用签名失败'],
+    ['Apple 公证', 'Apple 公证失败'],
+    ['核对公证票据', '核对公证票据失败'],
+    ['应用签名\nprivate diagnostic', '应用打包失败'],
+    ['x'.repeat(4096), '应用打包失败'],
+  ]) {
+    const { build, directory } = simulateDeveloperIdBuild(t, {
+      fail: 'builder',
+      duringBuilder(env) {
+        if (stage !== undefined) fs.writeFileSync(path.join(path.dirname(env.CSC_KEYCHAIN), 'builder-stage'), stage)
+      },
+    })
+    await assert.rejects(build, { message })
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('a failed inner hook records only its fixed stage and success returns to packaging', async t => {
+  const { createRunner, createNotaryHooks, resolveDeveloperIdSigning } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const signing = resolveDeveloperIdSigning({ ...preparedDeveloperId, CSC_KEYCHAIN: path.join(directory, 'developer-id.keychain-db') })
+  const stage = path.join(directory, 'builder-stage')
+  for (const [failure, expected] of [
+    [1, '复核 Developer ID 签名'], [2, '准备应用公证包'], [3, 'Apple 公证'], [4, '贴公证票据'],
+    [5, '核对公证票据'], [6, '复核 Developer ID 签名'], [7, 'Gatekeeper 核验'], [0, '应用打包'],
+  ]) {
+    let count = 0
+    const run = createRunner({}, () => ++count === failure
+      ? { status: 1, stderr: 'private diagnostic' }
+      : { status: 0, stdout: '{"status":"Accepted"}' })
+    const hooks = createNotaryHooks(signing, run)
+    const result = hooks.afterSign({ arch: 1, appOutDir: directory, packager: { appInfo: { productFilename: '应用' } } })
+    if (failure) await assert.rejects(result)
+    else await result
+    assert.equal(fs.readFileSync(stage, 'utf8'), expected)
+  }
+})
+
+test('the stage channel rejects arbitrary suffixes even on an otherwise known stage', t => {
+  const fc = require('fast-check')
+  const { readBuilderStage, recordBuilderStage, resolveDeveloperIdSigning } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const keychain = path.join(directory, 'developer-id.keychain-db')
+  const signing = resolveDeveloperIdSigning({ ...preparedDeveloperId, CSC_KEYCHAIN: keychain })
+  recordBuilderStage(signing, '应用签名')
+  assert.equal(readBuilderStage(keychain), '应用签名')
+  fc.assert(fc.property(fc.string({ minLength: 1 }), suffix => {
+    const message = '应用签名' + suffix
+    assert.throws(() => recordBuilderStage(signing, message))
+    fs.writeFileSync(path.join(directory, 'builder-stage'), message)
+    assert.equal(readBuilderStage(keychain), '应用打包')
+  }))
+})
+
+test('cancellation cleanup removes only matching temporary keychains and preserves the other entries in order', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const kept = ['xm-notary-unrelated', 'developer-id-xm-1.0.0', 'release-signing.keychain-db']
+  for (const name of kept) fs.mkdirSync(path.join(directory, name))
+  const keychains = [1, 2].map(() => {
+    const work = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+    fs.writeFileSync(path.join(work, '.xm-notary'), '')
+    const keychain = path.join(work, 'developer-id.keychain-db')
+    fs.writeFileSync(keychain, 'example')
+    fs.writeFileSync(path.join(work, 'notary.p8'), 'example')
+    return keychain
+  })
+  const original = ['login.keychain-db', 'Another keychain.keychain-db'].map(name => path.join(directory, name))
+  const calls = []
+  const options = {
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn(file, args, opts) {
+      assert.equal(file, '/usr/bin/security')
+      assert.equal(opts.shell, false)
+      calls.push(args)
+      const list = [keychains[0], original[0], keychains[1], original[1]]
+      return { status: 0, stdout: list.map(name => '"' + name + '"').join('\n') }
+    },
+  }
+  cleanupNotary(options)
+  assert.deepEqual(calls[1], ['list-keychains', '-d', 'user', '-s', ...original])
+  assert.deepEqual(calls.slice(2).map(args => args[1]).sort(), keychains.sort())
+  assert.ok(calls.slice(2).every(args => args[0] === 'delete-keychain'))
+  assert.deepEqual(fs.readdirSync(directory).sort(), kept.sort())
+  cleanupNotary(options)
+  assert.equal(calls.length, 4)
+})
+
+test('cleanup does not recursively remove an unrelated directory with a matching name', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const other = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+  const data = path.join(other, 'unrelated')
+  fs.writeFileSync(data, 'keep')
+  let commands = 0
+  cleanupNotary({
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn() { commands++; return { status: 1 } },
+  })
+  assert.equal(commands, 0)
+  assert.equal(fs.readFileSync(data, 'utf8'), 'keep')
+})
+
+test('cleanup still retires private files if security refuses to restore the search list', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const work = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+  const keychain = path.join(work, 'developer-id.keychain-db')
+  for (const name of ['.xm-notary', 'developer-id.keychain-db', 'notary.p8', 'signing.p12']) {
+    fs.writeFileSync(path.join(work, name), '')
+  }
+  const commands = []
+  assert.throws(() => cleanupNotary({
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn(file, args) {
+      commands.push(args)
+      return { status: 1, stderr: 'private diagnostic' }
+    },
+  }), { message: '清理 Developer ID 临时钥匙串或文件失败' })
+  assert.deepEqual(commands.at(-1), ['delete-keychain', keychain])
+  assert.deepEqual(fs.readdirSync(directory), [])
+})
+
+test('cancellation cleanup rejects untrusted contexts and refuses to follow redirected directories', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const external = temporaryNotaryDirectory(t)
+  const outside = path.join(external, 'developer-id.keychain-db')
+  fs.writeFileSync(outside, 'keep')
+  const link = path.join(directory, 'xm-notary-Ab12Cd')
+  fs.symlinkSync(external, link, 'junction')
+  let commands = 0
+  const options = { platform: 'darwin', spawn() { commands++; return { status: 1 } } }
+  const env = { ...developerIdRunner, RUNNER_TEMP: directory }
+  for (const overrides of [
+    {}, { RUNNER_TEMP: link }, { RUNNER_TEMP: '.' }, { RUNNER_TEMP: path.parse(directory).root },
+    { RUNNER_ENVIRONMENT: 'self-hosted' }, { RUNNER_OS: 'Linux' }, { GITHUB_EVENT_NAME: 'pull_request' },
+    { XINGMANG_MAC_DEVELOPER_ID_RELEASE: '0' },
+  ]) {
+    assert.throws(() => cleanupNotary({ ...options, env: { ...env, ...overrides } }))
+  }
+  assert.throws(() => cleanupNotary({ ...options, env, platform: 'linux' }))
+  assert.throws(() => cleanupNotary({ ...options, env, argv: [external] }))
+  assert.equal(commands, 0)
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep')
 })
