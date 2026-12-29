@@ -932,6 +932,36 @@ describe('after a restart or an account switch', () => {
     expect(read('a.txt')).toBe('after')
   })
 
+  it('restores the next task after reopening with 39 saved tasks and keeps their rollback records readable', async () => {
+    const previous = create()
+    const history = new Map<string, string>()
+    for (let i = 1; i <= 39; i++) {
+      const id = `previous-${i}`
+      await begin(previous, id)
+      await change(previous, 'new.txt', id, { taskId: id })
+      await previous.recorder.finishTask(id, 'completed')
+      const { record } = await rollBack(previous, { taskId: id })
+      expect(record.outcome).toBe('all-succeeded')
+      history.set(id, record.rollbackRecordId)
+    }
+
+    const service = create()
+    expect(unwrap(await service.domain.listTasks({ limit: 40 })).items).toHaveLength(39)
+    write('a.txt', 'before')
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    await change(service, 'new.txt', 'new')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect((await rollBack(service)).outcome).toBe('all-succeeded')
+    expect([read('a.txt'), read('new.txt')]).toEqual(['before', null])
+
+    const reopened = create()
+    for (const [id, rollbackRecordId] of history) {
+      const snapshot = unwrap(await reopened.domain.getTaskSnapshot({ taskId: id }))
+      expect(snapshot.rollbackHistory).toMatchObject([{ taskId: id, rollbackRecordId, outcome: 'all-succeeded' }])
+    }
+  })
+
   it('shows each account only its own tasks and forgets confirmations of the other', async () => {
     write('a.txt', 'before')
     const service = create()

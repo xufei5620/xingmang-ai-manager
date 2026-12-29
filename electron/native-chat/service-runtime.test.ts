@@ -22,6 +22,8 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ChooseDeepSeekGroup } from './service'
 import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
+import { connectHostedChats } from './internal/hosted-chats'
+import type { HostedChatOrigin } from './internal/types'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory } from './service-runtime'
 import { safeAccountError } from './service-runtime-errors'
 import { take } from './service-scope'
@@ -97,7 +99,7 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
-  it.each(['codex', 'claude', 'dsh'] as const)('protects the shared workspace in new %s chats across restarts without changing the message or old chats', async provider => {
+  function workspaceRuntime(provider: ServiceProviderId) {
     const tool = fixture(provider, account)
     tool.resolveCredential.mockResolvedValue({ ...tool.credential, models: ['fake-model-standard'] })
     const latest = () => {
@@ -112,6 +114,44 @@ describe('native chat runtime', () => {
       const adapter = createFakeNativeChatAdapter({ providerId: provider === 'dsh' ? 'deepseek' : provider })
       return { ...runtime, adapter }
     }
+    return { createRuntime, latest }
+  }
+
+  async function sendHosted(provider: ServiceProviderId, origin: HostedChatOrigin, selectFolder = false) {
+    const { createRuntime, latest } = workspaceRuntime(provider)
+    const home = chatFixture({}, { createRuntime })
+    const hidden = chatFixture({}, { createRuntime })
+    const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: hidden.chat })
+    const port = chats.port(origin)
+    const permission = 'ask-every-write'
+    const projectPath = selectFolder ? take(await port.inspectFolder({ lease: account, folderId: null })).projectPath : null
+    const { conversationId } = take(await port.open({ lease: account, providerId: provider, permission, projectPath }))
+    const input = home.input(conversationId)
+    expect(await port.send({ ...input, lease: account, permission })).toMatchObject({ outcome: 'accepted' })
+    await Promise.all([home.idle(), hidden.idle()])
+    return { home, input, options: latest() }
+  }
+
+  describe.each(['remote', 'automation'] as const)('%s conversations', origin => {
+    it.each(['codex', 'claude', 'dsh'] as const)('protects the default workspace for %s without changing the message or write permission', async provider => {
+      const { home, input, options } = await sendHosted(provider, origin)
+      expect(options.workspaceNotice).toMatch(/其他对话.*新建.*换.*名.*覆盖.*明确指定/)
+      if (provider === 'codex') expect(options).toMatchObject({ askBeforeEveryWrite: true })
+      expect((await home.read(input.conversationId)).messages[0].content).toBe(input.text)
+      expect(JSON.stringify([home.events, await home.store.read(account)])).not.toContain(options.workspaceNotice)
+    })
+
+    it('omits the notice when the same folder was explicitly selected', async () => {
+      expect((await sendHosted('codex', origin, true)).options.workspaceNotice).toBeUndefined()
+    })
+  })
+
+  it.each(['group', 'teamwork'] as const)('keeps the workspace notice out of hidden %s turns', async origin => {
+    expect((await sendHosted('codex', origin)).options.workspaceNotice).toBeUndefined()
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('protects the shared workspace in new %s chats across restarts without changing the message or old chats', async provider => {
+    const { createRuntime, latest } = workspaceRuntime(provider)
     const f = chatFixture({}, { createRuntime })
     const id = await f.create(provider)
     take(await f.send(id))
