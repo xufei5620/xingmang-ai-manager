@@ -37,6 +37,16 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   }
   return draw(<CanvasBoard {...props} />)
 }
+it('shows where the pictures already saved from a partial reply went', () => {
+  const message = '已保存 2 张图片，可在「我的素材」查看。'
+  for (const status of ['unsaved', 'unconfirmed'] as const) {
+    const html = drawTurn({ id: 'o', status, message })
+    expect(html).toContain(message)
+    expect(html).toContain(status === 'unsaved' ? '重新保存' : '查询结果')
+    expect(button(html, '重试')).toBe('')
+  }
+})
+
 it('offers free cancellation only for queued pictures on the board and in a product kit', () => {
   for (const status of ['queued', 'running'] as const) {
     const board = drawBoard({ onCancelNode: nothing }, [{ ...picture, assetId: undefined, previewUrl: undefined, state: status, operationId: 'o' }])

@@ -1355,8 +1355,8 @@ describe('failures', () => {
     expect(stored).toMatchObject({ version: 1, stopReason: 'ai-unavailable', stopDetail: bot.stopDetail })
     for (const stopDetail of [legacyDetail, currentDetail]) {
       expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail }))).toMatchObject({ stopReason: 'subscription-limit', stopDetail: currentDetail })
-      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail: stopDetail + '。' }))?.stopReason).toBe('ai-unavailable')
-      expect(parseStoredBot(JSON.stringify({ ...stored, stopReason: 'customer', stopDetail }))?.stopReason).toBe('customer')
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail: stopDetail + '。' }))).toMatchObject({ stopReason: 'ai-unavailable' })
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopReason: 'customer', stopDetail }))).toMatchObject({ stopReason: 'customer' })
     }
     await restart()
     await kit.clock.advance(8 * day)

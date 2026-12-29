@@ -22,6 +22,14 @@ function turn(turnId: string, change: Partial<CanvasTurn> = {}): CanvasTurn {
 }
 
 describe('canvas mapping', () => {
+  it('shows the saved portion of an incomplete multi-picture reply without offering a new order', () => {
+    const customerMessage = '已保存 2 张图片，可在「我的素材」查看。'
+    for (const status of ['unsaved', 'unconfirmed'] as const) {
+      expect(toGenerationOutput({ outputId: 'o', status, assetId: 'first', customerMessage }, () => undefined))
+        .toEqual({ id: 'o', status, message: customerMessage })
+    }
+  })
+
   it('never claims something was not charged unless the main process said so', () => {
     const output = (change: Partial<CanvasOutput>): CanvasOutput => ({ outputId: 'o', status: 'failed', ...change })
     expect(toNodeResult(output({}))).toEqual({ state: 'failed', charge: 'unknown' })

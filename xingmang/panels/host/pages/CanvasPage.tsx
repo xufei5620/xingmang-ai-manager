@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
+import { GenerationHistory } from '../../pages/canvas/board/GenerationHistory'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
@@ -52,6 +53,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
   const now = new Date()
   const { section, overview, turns } = state
   const features: CanvasFeatures = overview?.features ?? nothingReady
+  const historyActions = { picture, onDownload: controller.assets.download, onAddToBoard: controller.assets.addToBoard }
   const missingModels = section === 'video'
     ? state.optionsFailure !== undefined && !state.options.video.length
     : state.optionsFailure === 'all' && !state.options.image.length
@@ -93,6 +95,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           beforePaste={() => controller.board.beginPaste(board.key)}
           name={board.name}
           history={controller.paintBoard(board.history)}
+          generationHistory={<GenerationHistory {...historyActions} turns={board.turns} onCheck={controller.board.checkRecord} />}
           onHistoryChange={controller.board.update}
           prompt={board.prompt}
           onPromptChange={controller.board.setPrompt}
@@ -140,6 +143,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onSubmit: () => void controller.image.submit(),
           }}
           actions={{
+            redone: controller.image.redone(),
             onRegenerate: (turnId) => void controller.image.regenerate(turnId),
             onRetry: (turnId, outputId) => void controller.image.retry(turnId, outputId),
             onStop: (turnId) => void controller.image.stop(turnId),
@@ -167,6 +171,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onSubmit: () => void controller.video.submit(),
           }}
           actions={{
+            redone: controller.video.redone(),
             onRegenerate: (turnId) => void controller.video.repeat(turnId),
             onRetry: (turnId) => void controller.video.repeat(turnId),
             onStop: (turnId) => void controller.video.stop(turnId),
@@ -187,6 +192,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           key={rootId ?? 'none'}
           features={features}
           image={editable(currentId)}
+          generationHistory={<GenerationHistory {...historyActions} turns={turns.edit} onCheck={(_, id) => controller.edit.check(id)} />}
           versions={currentId === undefined ? [] : toImageVersions(versions, currentId, picture)}
           currentVersionId={currentId}
           backgrounds={noBackgrounds}

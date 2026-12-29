@@ -58,6 +58,7 @@ export interface CanvasBoardProps {
   /** 侧栏刚点开另一张时，屏幕上可能还是旧的这一张。 */
   beforePaste?(): boolean
   history: BoardHistory
+  generationHistory?: ReactNode
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
   onPromptChange(text: string): void
@@ -382,8 +383,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const controller = new AbortController()
     deletionNotice.current = { ids: removed, controller }
     const text = action === 'cut' && queued.length > 0
-      ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片做好后会在“我的素材”里。' : '')
-      : paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
+      ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片可以在「生成记录」里查看。' : '')
+      : paid ? '已删除格子，已提交的图片可以在「生成记录」里查看' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
     onNotify({
       text,
       actionLabel: '撤销',
@@ -722,6 +723,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         name={props.name}
         undoShortcut={shortcut('Z')}
         empty={empty}
+        generationHistory={props.generationHistory}
         canUndo={history.past.length > 0}
         saveProblem={props.saveProblem}
         duplicating={props.duplicating}

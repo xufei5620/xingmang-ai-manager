@@ -22,6 +22,8 @@ export const maximumVideoBytes = 512 * 1024 * 1024
 export const maximumListed = 5_000
 const origins = ['generated', 'edited', 'local', 'imported'] as const
 const extensions = ['png', 'jpg', 'webp'] as const
+const maximumModelName = 120
+const maximumListedSide = 100_000
 
 export interface StoredAsset {
   readonly assetId: string
@@ -67,8 +69,8 @@ export type NewAsset = Pick<StoredAsset, 'title' | 'origin'> & { readonly modelN
 function isStoredAsset(value: unknown): value is StoredAsset {
   return hasExactKeys(value, ['assetId', 'title', 'origin', 'modelName', 'width', 'height', 'createdAt', 'removedAt'], ['kind', 'durationSeconds'])
     && isRecoveryUuid(value.assetId) && isBoundedText(value.title, 1, 120) && isOneOf(value.origin, origins)
-    && (value.modelName === null || isBoundedText(value.modelName, 1, 120))
-    && isIntegerBetween(value.width, 1, 100_000) && isIntegerBetween(value.height, 1, 100_000)
+    && (value.modelName === null || isBoundedText(value.modelName, 1, maximumModelName))
+    && isIntegerBetween(value.width, 1, maximumListedSide) && isIntegerBetween(value.height, 1, maximumListedSide)
     && isCanvasTimestamp(value.createdAt) && (value.removedAt === null || isCanvasTimestamp(value.removedAt))
     && (value.kind === undefined || value.kind === 'video')
     && (value.durationSeconds === undefined || (value.kind === 'video' && isDuration(value.durationSeconds)))
@@ -76,6 +78,20 @@ function isStoredAsset(value: unknown): value is StoredAsset {
 
 function isDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 24 * 60 * 60
+}
+
+/** 量不出比例时跟视频一样显示成方的。原图还要按真实像素数检查能否解码，只有清单限制边长。 */
+function assetSize(width: unknown, height: unknown, maximum: number) {
+  return isIntegerBetween(width, 1, maximum) && isIntegerBetween(height, 1, maximum) ? { width, height } : { width: 1, height: 1 }
+}
+
+function listedModelName(name: string | null | undefined): string | null {
+  return name ? [...name].slice(0, maximumModelName).join('') : null
+}
+
+function isStoredLibrary(value: unknown): value is StoredLibrary {
+  return hasExactKeys(value, ['version', 'assets']) && (value.version === 1 || value.version === 2)
+    && isArrayOf(value.assets, 0, maximumListed, isStoredAsset) && isUnique(value.assets.map(({ assetId }) => assetId))
 }
 
 export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
@@ -87,9 +103,22 @@ export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
     if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 3, Number.MAX_SAFE_INTEGER)) {
       return { state: 'newer-version' }
     }
-    return hasExactKeys(value, ['version', 'assets']) && (value.version === 1 || value.version === 2) && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)
-      && isUnique(value.assets.map(({ assetId }) => assetId))
-      ? { state: 'ready', value: { version: value.version, assets: value.assets } } : { state: 'damaged' }
+    return isStoredLibrary(value) ? { state: 'ready', value } : { state: 'damaged' }
+  },
+  recoverMetadata(text) {
+    let value: unknown
+    try { value = JSON.parse(text) } catch { return null }
+    if (!hasExactKeys(value, ['version', 'assets']) || !Array.isArray(value.assets) || value.assets.length > maximumListed) return null
+    // 旧版会直接写图头里的无符号宽高（量不出时写 0）和生成记录里最长 256 字的模型名。
+    // 只修这三项，不能借机跳过编号、字段白名单、移走时间或去重检查。
+    const assets = value.assets.map((item: unknown) => {
+      if (!item || typeof item !== 'object' || !('width' in item) || !('height' in item) || !('modelName' in item)
+        || !isIntegerBetween(item.width, 0, 0xffffffff) || !isIntegerBetween(item.height, 0, 0xffffffff)
+        || !(item.modelName === null || isBoundedText(item.modelName, 0, 256))) return item
+      return { ...item, ...assetSize(item.width, item.height, maximumListedSide), modelName: listedModelName(item.modelName) }
+    })
+    const recovered = { ...value, assets }
+    return isStoredLibrary(recovered) ? recovered : null
   },
 }
 
@@ -168,7 +197,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     assertCurrent()
     if (!bytes || bytes.length !== located.bytes || createHash('sha256').update(bytes).digest('hex') !== located.sha256) return null
     const { mimeType, extension, width, height } = inspectAiImage(bytes)
-    return { assetId, bytes, sha256: located.sha256, mimeType, extension, width: width ?? 0, height: height ?? 0 }
+    return { assetId, bytes, sha256: located.sha256, mimeType, extension, ...assetSize(width, height, Number.MAX_SAFE_INTEGER) }
   }
 
   /** 原来的硬盘找不到、换过文件夹以后，画布还在手上，图和视频留在原来那边。接回来了就从那边读，没接上要说清在哪。 */
@@ -256,9 +285,9 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
   async function register(folder: CanvasFolder, asset: Pick<CanvasPicture, 'assetId' | 'width' | 'height'> | CanvasVideo, details: NewAsset): Promise<CanvasAssetSummary> {
     const video = 'kind' in asset ? asset : null
     const entry: StoredAsset = {
-      assetId: asset.assetId, title: buildAssetTitle(details.title, video ? '视频' : '图片'), origin: details.origin, modelName: details.modelName ?? null,
-      width: asset.width, height: asset.height, createdAt: new Date(now()).toISOString(), removedAt: null,
-      ...(video ? { kind: 'video', ...(video.durationSeconds ? { durationSeconds: video.durationSeconds } : {}) } : {}),
+      assetId: asset.assetId, title: buildAssetTitle(details.title, video ? '视频' : '图片'), origin: details.origin, modelName: listedModelName(details.modelName),
+      ...assetSize(asset.width, asset.height, maximumListedSide), createdAt: new Date(now()).toISOString(), removedAt: null,
+      ...(video ? { kind: 'video', ...(isDuration(video.durationSeconds) ? { durationSeconds: video.durationSeconds } : {}) } : {}),
     }
     await update(folder, (assets) => assets.some(({ assetId }) => assetId === entry.assetId) ? assets : [entry, ...assets])
     return summarize(entry)

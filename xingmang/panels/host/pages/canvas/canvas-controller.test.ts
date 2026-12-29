@@ -1577,6 +1577,33 @@ describe('canvas controller, paid work on a board', () => {
     return next
   }
 
+  it('keeps a deleted output in its own board history after reopening, even without a node to repaint', async () => {
+    const { controller, fake, projectId, disconnect } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { turnId, outputs: [{ outputId }] } = fake.turns[0]
+    controller.board.update((history) => record(history, removeNodes(history.present, new Set(history.present.nodes.map(({ id }) => id)))))
+    await controller.saveAll()
+    disconnect()
+    const next = await reopenBoard(fake, projectId)
+    expect(next.getState().board?.history.present.nodes).toEqual([])
+    expect(next.getState().board?.turns[0].outputs[0].status).toBe('running')
+    const previous = next.getState().board
+    const pending = fake.settle(turnId, { status: 'unconfirmed' })
+    expect(next.getState().board).not.toBe(previous)
+    expect(next.getState().board?.turns).toEqual([pending])
+    const made = { ...pending, outputs: [{ status: 'done' as const, outputId, assetId: 'paid' }] }
+    fake.service.checkOutput.mockResolvedValueOnce(uiOk(made))
+    await next.board.checkRecord(turnId, outputId)
+    expect(fake.service.checkOutput).toHaveBeenCalledWith({ turnId, outputId, projectId })
+    expect(next.getState().board?.turns).toEqual([made])
+    expect(next.getState().board?.history.present.nodes).toEqual([])
+    next.board.create()
+    await next.board.checkRecord(turnId, outputId)
+    expect(next.getState().board?.turns).toEqual([])
+    expect(fake.service.checkOutput).toHaveBeenCalledOnce()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
   it('flushes board prompt drafts on leaving and restores the right one even with no nodes', async () => {
     const { fake, controller, projectId, disconnect } = await openWithBoard()
     controller.board.setPrompt('  画到一半 ☕  ')
@@ -2659,6 +2686,50 @@ describe('canvas controller, paid work on a board', () => {
 })
 
 describe('canvas controller, single pages', () => {
+  it('keeps unsaved edits reachable across a folder change even if the original cannot be reopened', async () => {
+    const { fake, controller } = await open()
+    controller.edit.open('photo')
+    await controller.edit.submit({ tool: 'extend', prompt: '', sides: ['left'] })
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unsaved' })
+    fake.service.listTurns.mockResolvedValueOnce(uiOk([]))
+    await controller.checkFolder()
+    expect(controller.getState().turns.edit[0]?.outputs[0].status).toBe('unsaved')
+    fake.service.getAssetImage.mockResolvedValue(uiErr('PICTURE_ELSEWHERE', '原图在旧盘上。'))
+    const next = createCanvasController({ notify: vi.fn() })
+    next.connect(fake.service)
+    next.edit.open('photo')
+    await settleWork()
+    expect(next.getState().edit.currentId).toBeUndefined()
+    expect(next.getState().turns.edit[0].outputs[0].outputId).toBe(outputId)
+    fake.service.checkOutput.mockResolvedValueOnce(uiOk({ ...fake.turns[0], outputs: [{ outputId, status: 'done', assetId: 'saved' }] }))
+    await next.edit.check(outputId)
+    expect(next.getState().turns.edit[0].outputs[0].assetId).toBe('saved')
+    expect(fake.service.editImage).toHaveBeenCalledOnce()
+    expect(fake.service.checkOutput).toHaveBeenCalledWith({ turnId, outputId })
+  })
+
+  it('retires a retry by the accepted request id and never by its prompt', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('海报')
+    await controller.image.submit()
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'failed' })
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '请先确认'))
+    await controller.image.retry(turnId, outputId)
+    controller.answerUnresolved(false)
+    controller.image.setPrompt('海报')
+    await controller.image.submit()
+    expect(controller.image.redone()).toEqual(new Set())
+    const generate = fake.service.generateImages.getMockImplementation()!
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await generate(input)
+      throw new Error('reply lost')
+    })
+    await controller.image.retry(turnId, outputId)
+    expect(controller.image.redone()).toEqual(new Set([outputId]))
+    expect(fake.turns).toHaveLength(3)
+  })
+
   it('clears the description only after the request was accepted', async () => {
     const { fake, texts, controller } = await open()
     controller.open('image')

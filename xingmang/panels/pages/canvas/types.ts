@@ -101,9 +101,9 @@ export type GenerationOutput =
   /** `message` 是主程序写好的一句话：为什么没成。 */
   | { id: string; status: 'failed'; charge: ChargeState; message?: string }
   | { id: string; status: 'rejected'; charge: ChargeState; message?: string }
-  | { id: string; status: 'unconfirmed' }
+  | { id: string; status: 'unconfirmed'; message?: string }
   /** 图已经做好、扣过费，没存进素材文件夹。 */
-  | { id: string; status: 'unsaved' }
+  | { id: string; status: 'unsaved'; message?: string }
   | { id: string; status: 'insufficient-balance'; charge?: ChargeState }
 
 export interface GenerationTurn {
