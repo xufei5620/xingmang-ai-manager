@@ -123,6 +123,10 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       return { customerKind: launch.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
     },
     whenChatReady: () => ports.chat.whenReady(),
+    whenToolReady: ports.whenToolReady,
+    async retryToolSetup(providerId) {
+      if (providerId === 'codex' || providerId === 'claude') await systemService.accountToolSetup?.retry(providerId)
+    },
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),

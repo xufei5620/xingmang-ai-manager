@@ -47,6 +47,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
   let cancelCurrent = vi.fn()
   const systemService = {
     windowsExecutionMode,
+    accountToolSetup: { retry: vi.fn(async (_provider: string) => undefined) },
     harnessRuntime: { inspect: async () => ({ installedVersion: null, nodeVersion: 'v24.22.3', ready: false }), install: vi.fn() },
     installCli: () => new Promise<void>((resolve, reject) => {
       cancelCurrent = vi.fn(() => reject(new Error('安装已取消')))
@@ -69,7 +70,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
         return { outcome: 'accepted', turnId: 'turn-1' }
       },
     },
-    whenToolReady: async () => ({ status: 'ready' }),
+    whenToolReady: vi.fn<FirstRunPorts['whenToolReady']>(async () => ({ status: 'ready' })),
     subscribeToolsChanged(listener) {
       world.toolListeners.add(listener)
       return () => world.toolListeners.delete(listener)
@@ -105,10 +106,35 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
     await host.prepareToQuit()
     host.dispose()
   }
-  return { world, host, systemService, call, state, close }
+  return { world, host, systemService, call, state, close, whenToolReady: vi.mocked(ports.whenToolReady) }
 }
 
 describe('first run runtime', () => {
+  it('repairs only the installed provider and checks again before sending the held message', async () => {
+    const { world, systemService, whenToolReady, call, state, close } = createFixture()
+    let configured = false
+    whenToolReady.mockImplementation(async () => configured
+      ? { status: 'ready' }
+      : { status: 'needs-attention', reason: '请重试。', action: 'retry' })
+    systemService.accountToolSetup.retry.mockImplementation(async () => { configured = true })
+    try {
+      await state()
+      await until(() => expect(world.installs).toHaveLength(1))
+      expect(await call('enqueuePendingSend', { text: '你好', modelId: 'm', permissionMode: 'ask' })).toMatchObject({ ok: true })
+      world.installs[0].finish()
+      await until(async () => expect((await state()).installState.phase).toBe('failed'))
+      expect(world.sent).toEqual([])
+      expect(await call('retryDefaultToolInstall', {})).toMatchObject({ ok: true })
+      await until(async () => expect((await state()).pendingSend.phase).toBe('dispatched'))
+      expect(systemService.accountToolSetup.retry).toHaveBeenCalledExactlyOnceWith('codex')
+      expect(whenToolReady).toHaveBeenLastCalledWith('codex')
+      expect(world.installs).toHaveLength(1)
+      expect(world.sent).toHaveLength(1)
+    } finally {
+      await close()
+    }
+  })
+
   it('keeps the waiting message through a failed account switch and sends it once', async () => {
     const { world, host, call, state, close } = createFixture()
     await state()

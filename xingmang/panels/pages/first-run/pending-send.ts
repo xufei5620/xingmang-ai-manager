@@ -19,6 +19,7 @@ export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phas
   if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
   if (pending.failureCode === 'MODEL_UNAVAILABLE') return 'model'
   if (pending.failureCode === 'PERMISSION_MODE_REQUIRED') return 'permission'
+  if (pending.failureCode === 'TOOL_NOT_CONFIGURED') return 'configuration'
   if (pending.failureCode === 'SKILL_UNAVAILABLE' || pending.failureCode === 'SKILL_UNSUPPORTED') return 'skill'
   return pending.failureCode === 'NETWORK_ERROR' ? 'network' : 'service'
 }

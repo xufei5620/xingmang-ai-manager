@@ -90,10 +90,15 @@ function InstallCard(props: PendingConversationProps) {
   const { balance, editing, install, installActions, onRecharge, platform, target } = props
   const copy = describeInstall(install, target.name, platform, target.id)
   if (copy.tone === 'failed') {
+    const configuration = install.status === 'failed' && !editing && install.configuration
     return (
       <div className="first-run-card failed" role="alert">
         <b>{copy.title}</b>
-        <p>{copy.detail}{install.status === 'failed' && <ProblemCode code={install.problemCode} />}</p>
+        <p>
+          {copy.detail}
+          {configuration && (configuration === 'retry' ? '配置成功后自动发送。' : '检测成功后自动发送。')}
+          {install.status === 'failed' && <ProblemCode code={install.problemCode} />}
+        </p>
         <span className="first-run-card-buttons"><InstallButtons copy={copy} actions={installActions} /></span>
       </div>
     )

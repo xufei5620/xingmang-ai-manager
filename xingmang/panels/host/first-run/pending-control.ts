@@ -92,6 +92,11 @@ export function createPendingControl(options: PendingControlOptions) {
     return (await ask(() => firstRun.commitEditPendingSend({ pendingSendId, text, ...change })))?.ok ?? false
   }
 
+  async function append(text: string): Promise<boolean> {
+    const draft = waitingDraft()
+    return draft ? commit(mergePendingText(draft.text, text), chosenOptions(draft.providerId)) : false
+  }
+
   async function withdraw(addition = ''): Promise<void> {
     const pendingSendId = current()?.pendingSendId
     if (!pendingSendId || returned.has(pendingSendId)) return
@@ -153,9 +158,16 @@ export function createPendingControl(options: PendingControlOptions) {
     withdraw,
 
     /** 等着的时候又补了一句，并进同一条，只算一次钱。 */
-    async append(text: string): Promise<boolean> {
-      const draft = waitingDraft()
-      return draft ? commit(mergePendingText(draft.text, text), chosenOptions(draft.providerId)) : false
+    append,
+
+    /** 配置一成功主程序就会发，补充要求要先交进去。写不进去时保留输入，不能只发原话。 */
+    async retrySetupWithAddition(text: string): Promise<boolean> {
+      const id = current()?.pendingSendId
+      if (!id || !await append(text)) return false
+      if (options.isCurrentOwner?.() !== false && current()?.pendingSendId === id && options.getSnapshot()?.installState.actionHint === 'configure-tool') {
+        await ask(() => firstRun.retryDefaultToolInstall({}))
+      }
+      return true
     },
 
     /** 还在装的时候改了型号、权限：跟着改那一条。 */

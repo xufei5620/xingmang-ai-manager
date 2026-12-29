@@ -208,6 +208,20 @@ describe('sending again', () => {
     expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
   })
 
+  it('keeps the addition local if saving it fails and never starts setup for a different message', async () => {
+    const snapshot = snapshotOf('failed', pendingOf({ phase: 'paused-on-install-failed' }), { actionHint: 'configure-tool' })
+    const { firstRun, control } = setup(snapshot)
+    firstRun.commitEditPendingSend.mockImplementationOnce(refused('SERVER_ERROR'))
+    expect(await control.retrySetupWithAddition('补一句')).toBe(false)
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    firstRun.commitEditPendingSend.mockImplementationOnce(async () => {
+      Object.assign(snapshot, { pendingSend: pendingOf({ pendingSendId: 'p2' }) })
+      return { ok: true, data: pendingOf() }
+    })
+    expect(await control.retrySetupWithAddition('补一句')).toBe(true)
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+  })
+
   it('carries the permission the customer chose', async () => {
     const { control, firstRun } = setup(snapshotOf('ready', failed('PERMISSION_MODE_REQUIRED')), { choice: chosen })
     await control.resend()

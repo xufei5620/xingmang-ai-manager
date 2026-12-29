@@ -31,6 +31,8 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
   const { providerId, folderId } = pendingSend.draft
   const provider = state.providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
   const conversationId = pendingSend.dispatchedConversationId
+  const includeAddition = pendingSend.phase === 'paused-on-install-failed' && home.install.status === 'failed'
+    && home.install.configuration && text.trim()
 
   let sendBlockedBy: string | undefined
   if (text.trim()) {
@@ -86,7 +88,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
         platform={platform}
         target={{ id: provider.id, name: provider.name, logo: provider.logo }}
         install={home.install}
-        installActions={home.actions}
+        installActions={includeAddition ? { ...home.actions, onInstall: () => submit(control.retrySetupWithAddition) } : home.actions}
         message={message}
         editing={pendingSend.phase === 'editing'}
         sending={pendingSend.phase === 'auto-dispatching'}
