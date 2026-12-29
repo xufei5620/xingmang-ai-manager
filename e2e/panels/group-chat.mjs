@@ -306,6 +306,18 @@ export default function register({ check, open, visit }) {
       const saved = await page.evaluate(async () => (await window.xingmangUi.domains.forSession().groupChat.listFollowUpDrafts()).data)
       assert.deepEqual(saved.map(({ text, attachments }) => [text, attachments.map(({ name }) => name)]), [['换用这张图', ['门头.png']]])
       assert.deepEqual(await page.evaluate(() => window.groupFollowUps.map(({ text }) => text)), ['标题放大'])
+      // 只问一家：换页回来还是那一家，按一次只交给它。
+      const chosen = () => composer.locator('[role="checkbox"][aria-checked="true"]').evaluateAll((ticks) => ticks.map((tick) => tick.getAttribute('aria-label')))
+      while ((await chosen()).length > 1) await composer.locator('[role="checkbox"][aria-checked="true"]').last().click()
+      const only = await chosen()
+      assert.equal(only.length, 1)
+      await reopen()
+      assert.deepEqual(await chosen(), only)
+      await input.press('Enter')
+      await page.waitForFunction(() => window.groupFollowUps.length === 2)
+      const [everyone, one] = await page.evaluate(() => window.groupFollowUps.map(({ providerIds }) => providerIds.length))
+      assert.ok(everyone > 1)
+      assert.equal(one, 1)
     } finally {
       await page.close()
     }

@@ -44,7 +44,6 @@ const contentViews = [{ value: 'versions', label: '成品' }, { value: 'rounds',
 
 interface GroupDisplay {
   content?: 'versions' | 'rounds'
-  chosenIds?: ReadonlyArray<string>
   device?: GroupChatDevice
 }
 
@@ -109,7 +108,8 @@ function PreparingGroup({ group, inspection, onCancel }: { group: GroupChatView;
 
 function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, positions, ...props }: OpenGroupProps) {
   const { groupId } = group
-  const { device = 'desktop', chosenIds = group.members.map(({ providerId }) => providerId), content = 'versions' } = display
+  const { device = 'desktop', content = 'versions' } = display
+  const followUpDraft = props.followUpDraftOf(groupId)
   const setDevice = (device: GroupChatDevice) => onDisplayChange({ device })
   /** 点了“重新选择”以后先并排摆开，项目里的那一版不动。 */
   const [reselecting, setReselecting] = useState(false)
@@ -265,10 +265,10 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
               openFeatures={props.openFeatures}
               group={group}
               members={props.members}
-              chosenIds={chosenIds}
-              onChosenChange={(chosenIds) => onDisplayChange({ chosenIds })}
+              chosenIds={followUpDraft.chosenIds ?? group.members.map(({ providerId }) => providerId)}
+              onChosenChange={(chosenIds) => props.onFollowUpDraftChange(groupId, { chosenIds })}
               focusedId={featured?.providerId ?? null}
-              draft={props.followUpDraftOf(groupId)}
+              draft={followUpDraft}
               onDraftChange={(change) => props.onFollowUpDraftChange(groupId, change)}
               inputRef={input}
               tuning={props.tuning}

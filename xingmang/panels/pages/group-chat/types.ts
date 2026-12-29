@@ -42,6 +42,8 @@ export interface GroupChatFollowUpDraft {
   attachments: ReadonlyArray<ComposerAttachment>
   /** 没收到上次的回话，改字后仍要提醒客户先核对记录。 */
   unconfirmed?: boolean
+  /** 客户勾的那几家，跟着草稿走。没勾过就是整组。 */
+  chosenIds?: ReadonlyArray<string>
 }
 
 export type GroupChatDevice = 'desktop' | 'phone'

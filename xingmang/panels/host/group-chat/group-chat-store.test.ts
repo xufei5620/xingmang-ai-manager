@@ -53,13 +53,15 @@ const firstImage = { attachmentId: 'picture1', name: '图片 1', kind: 'image', 
 const nextImage = { ...firstImage, attachmentId: 'picture2', name: '图片 2' }
 const targets = { providerIds: ['codex'], references: [] }
 
-function holdFollowUp() {
+function holdFollowUp(keeps = false) {
   let finish: (result: unknown) => void = () => undefined
   const pending = new Promise((resolve) => { finish = resolve })
   const followUp = vi.fn((_input: GroupChatFollowUpInput) => pending)
   const chooseImages = vi.fn(async (): Promise<unknown> => ok({ images: [firstImage] }))
   const saveFollowUpDraft = vi.fn(async (_draft: GroupChatFollowUpDraft) => ok(null))
-  const events = createDomain({ followUp, chooseImages, saveFollowUpDraft })
+  // 跟真的主进程一样，没确认发出去的那一句还读得到。
+  const listFollowUpDrafts = vi.fn(async (): Promise<unknown> => ok(keeps ? saveFollowUpDraft.mock.calls.slice(-1).map(([draft]) => draft) : []))
+  const events = createDomain({ followUp, chooseImages, saveFollowUpDraft, listFollowUpDrafts })
   return { ...events, followUp, chooseImages, saveFollowUpDraft, finish }
 }
 
@@ -258,7 +260,7 @@ describe('the group chat page on real data', () => {
     await live.followUp(groupId, { ...draft, ...targets, references: [ref] })
     const changed = followUp.mock.calls[1][0].clientRequestId
     expect(changed).not.toBe(saved.clientRequestId)
-    expect(saveFollowUpDraft).toHaveBeenLastCalledWith({ ...saved, clientRequestId: changed, attachments: [firstImage], target: { ...targets, references: [ref] } })
+    expect(saveFollowUpDraft).toHaveBeenLastCalledWith({ ...saved, clientRequestId: changed, attachments: [firstImage], target: { ...targets, references: [ref] }, chosenIds: ['codex'] })
     await live.followUp(groupId, { ...draft, ...targets, references: [ref] })
     expect(followUp.mock.calls[2][0].clientRequestId).toBe(changed)
     await live.followUp(groupId, { ...draft, ...targets, providerIds: ['dsh'], references: [ref] })
@@ -302,10 +304,68 @@ describe('the group chat page on real data', () => {
     const restored = again.getState().followUps[groupId]
     expect(restored.text).toBe('  原话\n  下面补一句')
     expect(restored.attachments.map(({ id }) => id)).toEqual([firstImage.attachmentId, nextImage.attachmentId])
-    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ groupId, text: restored.text, attachments: [firstImage, nextImage], clientRequestId: 'request-2' })
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ groupId, text: restored.text, attachments: [firstImage, nextImage], clientRequestId: 'request-2', unconfirmed: true })
     expect(keeper.requests.get(groupId)?.id).toBe(events.followUp.mock.calls[0][0].clientRequestId)
     expect(toasts).toEqual([{ text: '请先查看群聊记录' }])
     expect(events.followUp).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks only the AI the customer ticked after signing in again', async () => {
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain)
+    first.changeFollowUp(groupId, { chosenIds: ['codex'] })
+    // 框里还没有字，只勾选不用写盘。
+    expect(events.saveFollowUpDraft).not.toHaveBeenCalled()
+    first.changeFollowUp(groupId, { text: '只问一家' })
+    await first.addImages(groupId)
+    first.dispose()
+    const saved = events.saveFollowUpDraft.mock.calls.at(-1)?.[0]
+    expect(saved).toMatchObject({ text: '只问一家', chosenIds: ['codex'], attachments: [firstImage] })
+    const again = await open(createDomain({ listFollowUpDrafts: async () => ok([saved]), saveFollowUpDraft: events.saveFollowUpDraft }).domain)
+    expect(again.getState().followUps[groupId]).toMatchObject({ text: '只问一家', chosenIds: ['codex'] })
+    again.changeFollowUp(groupId, { text: '' })
+    expect(again.getState().followUps[groupId]).toEqual({ text: '', attachments: again.getState().followUps[groupId].attachments, chosenIds: ['codex'] })
+    expect(events.followUp).not.toHaveBeenCalled()
+  })
+
+  it('does not replace a follow-up being sent when only the ticks change', async () => {
+    const { groupId } = group
+    const events = holdFollowUp(true)
+    const live = await open(events.domain)
+    live.changeFollowUp(groupId, { text: '正在发', chosenIds: ['codex'] })
+    const pending = live.followUp(groupId, { ...live.getState().followUps[groupId], ...targets })
+    const sent = events.saveFollowUpDraft.mock.calls.at(-1)?.[0]
+    live.changeFollowUp(groupId, { chosenIds: ['codex', 'claude'] })
+    expect(events.saveFollowUpDraft.mock.calls.at(-1)?.[0]).toBe(sent)
+    events.finish(failed('SEND_UNCONFIRMED'))
+    await pending
+    expect(live.getState().followUps[groupId]).toMatchObject({ text: '正在发', chosenIds: ['codex', 'claude'], unconfirmed: true })
+    // 字没动，换了勾选也不丢上次的编号和收件人。
+    live.changeFollowUp(groupId, { chosenIds: ['claude'] })
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ ...sent, chosenIds: ['claude'], unconfirmed: true })
+  })
+
+  it('tells a refused follow-up from one that may have been sent after reopening', async () => {
+    const { groupId } = group
+    async function reopen(code: string, more?: string) {
+      const events = holdFollowUp(true)
+      const live = await open(events.domain)
+      live.changeFollowUp(groupId, { text: '第一句' })
+      const pending = live.followUp(groupId, { ...live.getState().followUps[groupId], ...targets })
+      if (more) live.changeFollowUp(groupId, { text: more })
+      events.finish(failed(code))
+      await pending
+      live.dispose()
+      const saved = events.saveFollowUpDraft.mock.calls.at(-1)?.[0]
+      const again = await open(createDomain({ listFollowUpDrafts: async () => ok([saved]) }).domain)
+      return again.getState().followUps[groupId]
+    }
+    const refused = await reopen('INVALID_INPUT')
+    expect(refused).toMatchObject({ text: '第一句' })
+    expect(refused.unconfirmed).toBeUndefined()
+    expect(await reopen('SEND_UNCONFIRMED')).toMatchObject({ text: '第一句', unconfirmed: true })
+    expect(await reopen('SEND_UNCONFIRMED', '第二句')).toMatchObject({ text: '第一句\n第二句', unconfirmed: true })
   })
 
   it('does not apply a delayed receipt to a different account with the same group number', async () => {
