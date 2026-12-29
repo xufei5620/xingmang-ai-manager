@@ -2456,6 +2456,8 @@ export default function register({ check, open, visit }) {
   })
 
   check('an order older than the ones on hand is asked for once, after typing stops', async (page) => {
+    // 机器忙的时候，两个字之间也会隔得比「停下来」还久。打字这一段让页面的时钟停着，打完再走。
+    await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
     await openRecharge(page, { manyOrders: true })
     await settings(page).getByRole('button', { name: '订单发票' }).click()
     await settings(page).getByText(/仅统计最近/).waitFor()
@@ -2463,7 +2465,10 @@ export default function register({ check, open, visit }) {
     await search.fill('USR900')
     await settings(page).getByText('¥45.00').waitFor({ state: 'detached' })
     await search.fill('')
-    await search.pressSequentially('USR-OLD-1', { delay: 20 })
+    await page.clock.pauseAt(new Date('2026-12-29T00:10:00Z'))
+    await search.pressSequentially('USR-OLD-1')
+    assert.deepEqual((await called(page, 'listOrders')).filter(([query]) => query.keyword), [])
+    await page.clock.resume()
     await settings(page).getByText('¥66.00').first().waitFor()
     const searched = (await called(page, 'listOrders')).filter(([query]) => query.keyword)
     assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
