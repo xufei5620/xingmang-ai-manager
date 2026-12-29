@@ -131,7 +131,11 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-reply-title { display: flex; align-items: center; gap: 2px; height: 21px; margin-bottom: 9px; }
 .mail-reply-title b { font-size: 14px; margin-right: auto; }
 .mail-reader-foot .mail-chips { gap: 7px; }
+.mail-saved-drafts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); justify-items: start; margin: 6px -2px -2px; padding: 2px; max-height: 75px; overflow-y: auto; scrollbar-width: thin; }
+.mail-saved-drafts .mail-chip { height: 32px; padding: 0 10px; min-width: 0; }
+.mail-saved-drafts .mail-chip span { overflow: hidden; text-overflow: ellipsis; }
 .mail-reader-foot .mail-chip { background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.mail-reader-foot .mail-chip:disabled, .mail-instruction .xm-button:disabled { color: var(--ink-3); cursor: default; }
 .mail-reader-foot .mail-chip[aria-pressed='true'], .mail-instruction.chosen, .mail-instruction:focus-within, .mail-draft:focus-within { box-shadow: 0 0 0 2px #4a86d8; }
 .mail-instruction { height: 40px; margin-top: 8px; border-radius: 12px; padding: 0 3px 0 13px; display: flex; align-items: center; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 14px; }
 .mail-instruction input { flex: 1; }
@@ -142,7 +146,12 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-draft-text input:focus { box-shadow: inset 0 0 0 2px #4a86d8; }
 .mail-draft-text input:not(:placeholder-shown) { background: none; box-shadow: inset 0 -1.5px 0 var(--gold-line); border-radius: 0; }
 .mail-draft small { display: block; font-size: 13px; line-height: 1.6; color: var(--ink-3); margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); user-select: none; }
-.mail-draft-failed { font-size: 14px; color: var(--danger); }
+.mail-draft-failed { font-size: 14px; color: var(--danger); overflow-wrap: anywhere; }
+@media (max-height: 650px) {
+  .mail-saved-drafts { max-height: 36px; }
+  .mail-reader-foot:has(.mail-saved-drafts) { padding-top: 10px; scrollbar-width: thin; }
+  .mail-saved-drafts ~ .mail-draft { margin-top: 8px; padding: 7px 12px; }
+}
 .mail-thinking { font-weight: 500; font-size: 15px; background: linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%) 0 0 / 260% 100%; background-clip: text; color: transparent; animation: mail-shimmer 1.9s linear infinite; }
 .mail-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--ink-2); }
 
