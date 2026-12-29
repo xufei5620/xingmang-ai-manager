@@ -36,7 +36,7 @@ async function flush(): Promise<void> {
   for (let turn = 0; turn < 5; turn += 1) await Promise.resolve()
 }
 
-function createFixture(withTool = false, platform: NodeJS.Platform = 'win32') {
+function createFixture(withTool = false, platform: NodeJS.Platform = 'win32', resolveConversationWorkspace?: () => Promise<string | null>) {
   let restored!: () => void
   const main = { webContents: { isDestroyed: () => false, send: vi.fn() } }
   const launch = vi.fn(async (_work, start) => start({ version: '0.3.0-rc.4' }))
@@ -57,6 +57,7 @@ function createFixture(withTool = false, platform: NodeJS.Platform = 'win32') {
     systemService: { accountToolSetup: setup, scanSystem, workbenchInstall: { installed: cliInstalled }, readStoredConfig: () => ({}), harnessRuntime: { inspect: async () => ({ ready: false }), launch }, enqueueDeepSeekDesktopLaunch: enqueue },
     hostOptions: { externalShell: { openPath: vi.fn() } },
     billing: { service: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } } },
+    resolveConversationWorkspace,
     captureAccount: () => withTool ? { lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, isCurrent: () => true } : null,
     accountWork: { queue: () => ({ release, isCurrent: () => true }) },
     mainWindow: () => withTool ? main : null,
@@ -101,6 +102,21 @@ describe('agents runtime', () => {
       workspace: '/Users/test/Projects/chosen', windowsExecutionMode: 'trusted-only', platform: 'darwin',
     }))
     runtime.dispose?.()
+  })
+
+  it('checks the folder of the conversation once more after the queue, right before the terminal gets it', async () => {
+    for (const last of ['/Users/test/Projects/talk', '/Users/test/Projects/other']) {
+      state.terminal.mockClear()
+      const resolve = vi.fn(async () => resolve.mock.calls.length < 3 ? '/Users/test/Projects/talk' : last)
+      const { runtime, launch, release } = createFixture(true, 'darwin', resolve)
+      state.confirm.mockResolvedValueOnce('/Users/test/Projects/talk')
+      await runtime.service.launch({ toolId: 'deepseek', conversationId: 'talk-1' })
+      await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+      expect(launch).toHaveBeenCalledOnce()
+      expect(resolve.mock.calls).toEqual(Array(3).fill(['talk-1', 'dsh']))
+      expect(state.terminal).toHaveBeenCalledTimes(last.endsWith('talk') ? 1 : 0)
+      runtime.dispose?.()
+    }
   })
 
   it('starts writing keys once, only after the saved session is back and the ports are bound', async () => {

@@ -441,7 +441,7 @@ describe('agents service', () => {
     const request = { toolId: 'deepseek' } as const
     expect((await f.service.launch(request)).ok).toBe(true)
     await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek Harness'))
-    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function))
+    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function), undefined)
     await f.service.launch(request)
     await vi.waitFor(() => expect(f.events.some(event => event.type === 'launch-cancelled')).toBe(true))
     await f.service.launch(request)
@@ -954,7 +954,7 @@ describe('agents service', () => {
       await app.service.launch(fromPage('deepseek'))
       await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek Harness']))
       expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', 'dsh'], ['talk-1', 'dsh']])
-      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function))
+      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function), expect.any(Function))
       // 打开前项目换了位置，不能悄悄开到旧文件夹。
       await app.service.launch(fromPage('deepseek'))
       await vi.waitFor(() => expect(app.notices()).toContain('这段对话的项目文件夹已更改，请重新打开。'))
