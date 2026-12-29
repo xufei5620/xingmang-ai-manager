@@ -2455,23 +2455,35 @@ export default function register({ check, open, visit }) {
     await settings(page).getByText('¥27.00').first().waitFor()
   })
 
-  check('an order older than the ones on hand is asked for once, after typing stops', async (page) => {
-    // 机器忙的时候，两个字之间也会隔得比「停下来」还久。打字这一段让页面的时钟停着，打完再走。
-    await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
-    await openRecharge(page, { manyOrders: true })
-    await settings(page).getByRole('button', { name: '订单发票' }).click()
-    await settings(page).getByText(/仅统计最近/).waitFor()
-    const search = settings(page).getByPlaceholder('搜索订单号')
-    await search.fill('USR900')
-    await settings(page).getByText('¥45.00').waitFor({ state: 'detached' })
-    await search.fill('')
-    await page.clock.pauseAt(new Date('2026-12-29T00:10:00Z'))
-    await search.pressSequentially('USR-OLD-1')
-    assert.deepEqual((await called(page, 'listOrders')).filter(([query]) => query.keyword), [])
-    await page.clock.resume()
-    await settings(page).getByText('¥66.00').first().waitFor()
-    const searched = (await called(page, 'listOrders')).filter(([query]) => query.keyword)
-    assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
+  check('an order older than the ones on hand is asked for once, after typing stops', async (shared) => {
+    // 虚拟时钟属于整个浏览器上下文，别让后面的用例也跟着走，另开一页。
+    await openHost(shared)
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: shared.viewportSize() })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      // 机器忙的时候，两个字之间也会隔得比「停下来」还久。打字这一段让页面的时钟停着，打完再走。
+      await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
+      await page.addInitScript(installFakeBridge)
+      // 假数据的设置靠 window.name 带过去，先到同一个网址才带得动。
+      await visit(page, shared.url(), '.composer')
+      await openRecharge(page, { manyOrders: true })
+      await settings(page).getByRole('button', { name: '订单发票' }).click()
+      await settings(page).getByText(/仅统计最近/).waitFor()
+      const search = settings(page).getByPlaceholder('搜索订单号')
+      await search.fill('USR900')
+      await settings(page).getByText('¥45.00').waitFor({ state: 'detached' })
+      await search.fill('')
+      await page.clock.pauseAt(new Date('2026-12-29T00:10:00Z'))
+      await search.pressSequentially('USR-OLD-1')
+      assert.deepEqual((await called(page, 'listOrders')).filter(([query]) => query.keyword), [])
+      await page.clock.resume()
+      await settings(page).getByText('¥66.00').first().waitFor()
+      const searched = (await called(page, 'listOrders')).filter(([query]) => query.keyword)
+      assert.deepEqual(searched.map(([{ keyword }]) => keyword), ['USR-OLD-1'])
+    } finally {
+      await page.close()
+    }
   })
 
   check('support credits expand on the invoices tab without opening or sending an invoice', async (page) => {
