@@ -32,11 +32,8 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { MAX_METADATA_BYTES, UPDATE_MANIFEST_NAMES, assertReleaseManifestPlatform, compareReleaseVersions, validateLatestMetadata } = require('./update-release-utils.cjs')
-const { parseReleaseWithdrawals } = require('./service-status.cjs')
+const { isReleaseVersion, parseReleaseWithdrawals } = require('./service-status.cjs')
 
-// 与 parseLatestMetadata 认的版本号同一个写法：tag 名就是 v 加它，动手那一步还要把它拼进
-// 接口地址。
-const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/
 
 class ReleaseTagPlanError extends Error {}
@@ -86,6 +83,7 @@ function manifestVersion(input, name, where = '') {
     if (Buffer.byteLength(input) > MAX_METADATA_BYTES) throw new Error()
     const text = typeof input === 'string' ? input : new TextDecoder('utf-8', { fatal: true }).decode(input)
     const metadata = validateLatestMetadata(readBuilderManifest(text), name)
+    if (!isReleaseVersion(metadata.version)) throw new Error()
     assertReleaseManifestPlatform(metadata, name)
     return metadata.version
   } catch {
@@ -118,7 +116,7 @@ function planReleaseTag({
   version, shippedSha, tagTarget = '', releaseExists = false, selectedSites = 'xm api',
   liveManifests = {}, statusText = null, apiLiveManifests = {}, apiStatusText = null,
 }) {
-  if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
+  if (!isReleaseVersion(version)) {
     throw new ReleaseTagPlanError(`${version} 不是有效的版本号；tag 没动`)
   }
   if (typeof shippedSha !== 'string' || !COMMIT_PATTERN.test(shippedSha)) {
