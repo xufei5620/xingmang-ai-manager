@@ -21,6 +21,7 @@ import {
 } from './command-runner'
 import { describeInsufficientDiskSpace, readDiskSpace } from './disk-space'
 import { npmFailureSentence, npmSourceFailure, type NpmFailurePart } from './failure-wording'
+import { InstallDiskSpaceError } from './first-run/install-failure'
 import { supportsHarnessNode } from './harness-node-version'
 import { buildHarnessAclProbeScript } from './harness-windows-acl'
 import { isRecord } from './input-guards'
@@ -114,10 +115,14 @@ function harnessRoot(options: HarnessLocationOptions): string {
 }
 
 /** 缓存和解包临时目录都建在私有安装根目录下，不一定和系统临时目录同盘。 */
+export async function readHarnessDiskSpace(options: HarnessLocationOptions, probe = readDiskSpace) {
+  return probe(harnessRoot(options)).catch(() => null)
+}
+
 export async function assertHarnessDiskSpace(options: HarnessLocationOptions, probe = readDiskSpace): Promise<void> {
-  const root = harnessRoot(options)
-  const shortfall = describeInsufficientDiskSpace(await probe(root).catch(() => null))
-  if (shortfall) throw new Error(`DeepSeek Harness：${shortfall}`)
+  const reading = await readHarnessDiskSpace(options, probe)
+  const shortfall = describeInsufficientDiskSpace(reading)
+  if (reading && shortfall) throw new InstallDiskSpaceError(`DeepSeek Harness：${shortfall}`, reading)
 }
 
 function assertTrustedLocation(file: string, options: HarnessLocationOptions): void {

@@ -17,7 +17,7 @@ import {
 } from './default-tool'
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallFailureReason, restartMessage } from './install-failure'
+import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallDiskShortage, resolveInstallFailureReason, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
@@ -69,8 +69,8 @@ export interface FirstRunServiceOptions {
   readonly installerFor: (providerId: string) => FirstRunInstaller | null
   /** 不给就只认首页自己装的。 */
   readonly installs?: FirstRunSharedInstalls
-  /** 最紧的那块盘。读不到给 null，照样往下装。 */
-  readonly readInstallDiskSpace: () => Promise<DiskSpaceReading | null>
+  /** 这个工具要用的盘。读不到给 null，照样往下装。 */
+  readonly readInstallDiskSpace: (providerId: string) => Promise<DiskSpaceReading | null>
   /** 对话服务从换账号里恢复好了没有。没好就读工具、发消息，只会得到「账号已切换」。 */
   readonly whenChatReady: () => Promise<void>
   readonly dispatch: (request: FirstRunDispatchRequest) => Promise<FirstRunDispatchOutcome>
@@ -684,7 +684,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
       const installer = options.installerFor(providerId)
       if (!installer) throw new Error('该工具暂不支持自动安装。')
-      const diskSpace = await measureDiskShortage(options.readInstallDiskSpace)
+      const diskSpace = await measureDiskShortage(() => options.readInstallDiskSpace(providerId))
       if (!owns()) return
       if (diskSpace) {
         target.run = null
@@ -770,7 +770,9 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       const failure = classifyInstallFailure(error)
       if (!failure.restart) options.onInstallFailure?.(providerId, error, step)
       if (!owns()) return
-      const diskSpace = !failure.restart && failure.kind === 'disk-space' ? await measureDiskShortage(options.readInstallDiskSpace) : null
+      const diskSpace = !failure.restart && failure.kind === 'disk-space'
+        ? await resolveInstallDiskShortage(error, providerId === 'dsh' ? undefined : () => options.readInstallDiskSpace(providerId))
+        : null
       if (!owns()) return
       target.run = null
       // 授权确认、排队和装好后重新读列表时也可能抛错，不能当成安装器在上一步失败了。
