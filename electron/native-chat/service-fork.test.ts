@@ -1,10 +1,155 @@
+import { lstatSync, mkdirSync, renameSync } from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ServiceProviderId } from './service-model'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
 import { NativeChatAdapterError } from './types'
 
 afterEach(cleanUpServices)
+
+async function movedProject(providerId: ServiceProviderId = 'codex', history: 'empty' | 'sent' | 'unknown' = 'sent') {
+  const prior = { messageId: 'prior', turnId: 'first-turn', role: 'user', content: '已有的前文', status: 'completed', createdAt: '2026-12-26T00:00:00.000Z' } as const
+  const f = fixture(history === 'unknown' ? { scriptsByRequestId: { first: { rejectWith: new Error('lost reply') } } } : {}, {
+    history: async () => ({ ok: true, data: { messages: [prior], hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null } }),
+  })
+  const oldPath = path.join(f.root, 'old')
+  mkdirSync(oldPath)
+  const { conversationId } = take(await f.chat.createConversation({
+    providerId, permissionMode: 'ask', projectFolderId: take(await f.chat.hosted.grantFolder(oldPath)).folderId,
+  }))
+  if (history === 'sent') take(await f.send(conversationId))
+  if (history === 'unknown') expect(await f.send(conversationId)).toMatchObject({ error: { code: 'SEND_UNCONFIRMED' } })
+  await f.idle()
+  const [original] = (await f.store.read(account)).conversations
+  const projectPath = path.join(f.root, 'renamed')
+  renameSync(oldPath, projectPath)
+  const grant = take(await f.chat.hosted.grantFolder(projectPath))
+  const target = { owner: { ...account }, projectPath, folderIdentity: original.folderIdentity! }
+  const refuse = async () => {
+    expect(await f.send(conversationId, 'unsent')).toMatchObject({ ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+  }
+  const fork = () => f.chat.hosted.forkProjectConversation(target, conversationId)
+  return { ...f, conversationId, original, prior, grant, target, refuse, fork }
+}
+
+describe('continuing after the project folder was lost', () => {
+  it('forks Codex history into the new folder once, without sending or changing the original', async () => {
+    const f = await movedProject()
+    await f.refuse()
+    expect(await f.chat.forkConversationToCli({ conversationId: f.conversationId })).toMatchObject({ ok: false })
+    const [first, second] = await Promise.all([f.fork(), f.fork()])
+    const result = take(first)
+    if (!result.forked) throw new Error('missing fork')
+    const id = result.forkedSessionRef
+    expect(second).toMatchObject({ error: { code: 'TURN_ALREADY_RUNNING' } })
+    expect(await f.fork()).toEqual(first)
+    expect(result).toMatchObject({ originalUnchanged: true, originalConversationId: f.conversationId })
+    expect(JSON.stringify(result)).not.toContain(f.target.projectPath)
+    expect(f.beginTurn).toHaveBeenCalledTimes(1)
+    expect(f.operations).toHaveLength(2)
+    expect(f.operations[1].getCalls().openOrResumeSession).toMatchObject([{
+      projectFolder: f.target.projectPath, forkFromNativeSessionId: f.original.nativeSessionId, permissionMode: 'ask',
+    }])
+    expect(f.operations[1].getCalls().sendMessage).toHaveLength(0)
+    expect(f.operations[1].getCalls().close.length).toBeGreaterThan(0)
+    const copy = await f.read(id)
+    expect(copy.messages).toContainEqual(f.prior)
+    expect(copy.projectFolder.folderId).not.toBe(f.grant.folderId)
+    expect(copy.projectFolder.folderId).not.toBe(f.original.projectFolder.folderId)
+    expect(take(await f.chat.hosted.inspectFolder(f.grant.folderId)).projectPath).toBe(f.target.projectPath)
+    expect((await f.store.read(account)).conversations).toEqual([f.original, expect.objectContaining({
+      conversationId: id, nativeSessionId: 'native-' + id, projectPath: f.target.projectPath,
+      folderIdentity: f.target.folderIdentity, receipts: [], activeTurnId: null,
+    })])
+    expect(await f.send(id, 'first')).toMatchObject({ error: { code: 'SEND_UNCONFIRMED' } })
+    take(await f.send(id, 'unsent'))
+    await f.idle()
+    expect(f.resumedIds.at(-1)).toBe('native-' + id)
+    expect(await f.fork()).toMatchObject({ ok: false })
+    expect((await f.store.read(account)).conversations[0]).toEqual(f.original)
+  })
+
+  it.each(['codex', 'claude', 'dsh'] as const)('gives an empty %s chat a new binding without opening a tool', async providerId => {
+    const f = await movedProject(providerId, 'empty')
+    await f.refuse()
+    const result = take(await f.fork())
+    if (!result.forked) throw new Error('missing copy')
+    expect(take(await f.fork())).toEqual(result)
+    expect(f.operations).toHaveLength(0)
+    expect(f.beginTurn).not.toHaveBeenCalled()
+    const copy = await f.read(result.forkedSessionRef)
+    expect(copy).toMatchObject({ providerId, messages: [], projectFolder: { displayName: 'renamed' } })
+    take(await f.send(copy.conversationId, 'unsent'))
+    await f.idle()
+    expect(f.resumedIds).toEqual([null])
+    expect(f.operations[0].getCalls().openOrResumeSession).toMatchObject([{ projectFolder: f.target.projectPath }])
+    expect((await f.store.read(account)).conversations[0]).toEqual(f.original)
+  })
+
+  it.each(['claude', 'dsh'] as const)('does not invent a new %s session with old history', async providerId => {
+    const f = await movedProject(providerId)
+    await f.refuse()
+    expect(await f.fork()).toMatchObject({ error: { code: 'UNSUPPORTED', customerMessage: expect.stringContaining('新建对话') } })
+    expect(f.operations).toHaveLength(1)
+    expect((await f.store.read(account)).conversations).toEqual([f.original])
+  })
+
+  it('requires an unsent home message, the current lease and a still missing original folder', async () => {
+    const f = await movedProject()
+    expect(await f.fork()).toMatchObject({ ok: false })
+    expect(await f.chat.submitTurn(f.input(f.conversationId, 'remote'), 'remote')).toMatchObject({ outcome: 'not-sent' })
+    expect(await f.fork()).toMatchObject({ ok: false })
+    await f.refuse()
+    const release = f.chat.holdNewTurns()
+    expect(await f.fork()).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    release()
+    const stale = { ...f.target, owner: { ...account, sessionRevision: 7 } }
+    expect(await f.chat.hosted.forkProjectConversation(stale, f.conversationId)).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    const other = path.join(f.root, 'other')
+    mkdirSync(other)
+    const info = lstatSync(other, { bigint: true })
+    const target = { ...f.target, projectPath: other, folderIdentity: [info.ino, info.birthtimeNs].join(':') }
+    expect(await f.chat.hosted.forkProjectConversation(target, f.conversationId)).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    take(await f.chat.hosted.grantFolder(other))
+    renameSync(f.target.projectPath, f.original.projectPath)
+    expect(await f.chat.hosted.forkProjectConversation(target, f.conversationId)).toMatchObject({ ok: false })
+    renameSync(f.original.projectPath, f.target.projectPath)
+    await f.switchTo(stale.owner)
+    expect(await f.chat.hosted.forkProjectConversation(target, f.conversationId)).toMatchObject({ ok: false })
+    expect(f.operations).toHaveLength(1)
+    expect((await f.store.read(account)).conversations).toEqual([f.original])
+  })
+
+  it('does not continue an unconfirmed turn as though it were unsent', async () => {
+    const f = await movedProject('codex', 'unknown')
+    await f.refuse()
+    expect(await f.fork()).toMatchObject({ error: { code: 'SEND_UNCONFIRMED' } })
+    expect(f.operations).toHaveLength(1)
+    expect((await f.store.read(account)).conversations).toEqual([f.original])
+  })
+
+  it('rechecks directory identity at insertion and retries only the index write for the same folder', async () => {
+    const f = await movedProject()
+    await f.refuse()
+    const moved = f.target.projectPath + '-moved'
+    const update = f.store.update.bind(f.store)
+    vi.spyOn(f.store, 'update').mockImplementationOnce((lease, change) => {
+      renameSync(f.target.projectPath, moved)
+      mkdirSync(f.target.projectPath)
+      return update(lease, change)
+    })
+    expect(await f.fork()).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect((await f.store.read(account)).conversations).toEqual([f.original])
+    expect(f.operations).toHaveLength(2)
+    renameSync(f.target.projectPath, f.target.projectPath + '-other')
+    renameSync(moved, f.target.projectPath)
+    expect(take(await f.fork())).toMatchObject({ forked: true })
+    expect(f.operations).toHaveLength(2)
+    expect((await f.store.read(account)).conversations[0]).toEqual(f.original)
+  })
+})
 
 async function occupied(pickProject = false) {
   const log = vi.fn()

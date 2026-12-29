@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   handlers: {} as Record<string, (...args: never[]) => unknown>,
   stopped: [] as string[],
   clipboardDisposed: 0,
+  launchProject: vi.fn(),
 }))
 
 interface FakeContext { registerTrustedHandler(channel: string, handler: TrustedIpcHandler): void }
@@ -23,7 +24,12 @@ vi.mock('../ipc/handlers/context', () => ({
 }))
 vi.mock('../ipc/handlers/config', () => ({ registerConfigHandlers: registrar(['config:get', 'config:save'], 'config') }))
 vi.mock('../ipc/handlers/external-clients', () => ({ registerExternalClientHandlers: registrar([]) }))
-vi.mock('../ipc/handlers/launch', () => ({ registerLaunchHandlers: registrar(['cli:launch']) }))
+vi.mock('../ipc/handlers/launch', () => ({
+  registerLaunchHandlers(context: FakeContext) {
+    registrar(['cli:launch'])(context)
+    return { launchProject: state.launchProject }
+  },
+}))
 vi.mock('../ipc/handlers/antigravity', () => ({ registerAntigravityHandlers: registrar([], 'antigravity') }))
 vi.mock('../ipc/handlers/tools', () => ({ registerToolHandlers: registrar(['cli:install']) }))
 vi.mock('../ipc/handlers/account-keys', () => ({ registerAccountKeyHandlers: registrar([], 'keys') }))
@@ -40,9 +46,27 @@ beforeEach(() => {
   state.handlers = {}
   state.stopped = []
   state.clipboardDisposed = 0
+  state.launchProject.mockReset()
 })
 
 describe('host operations', () => {
+  it('restores the account before handing a fixed project to the host-only launch flow', async () => {
+    let restored!: () => void
+    const fixture = createFixture(new Promise<void>((resolve) => { restored = resolve }))
+    const project = { workspace: '/test/project', verify: vi.fn() }
+    state.launchProject.mockResolvedValue({ declined: true })
+    const launch = fixture.operations.launchProject!('codex-desktop', 'restart', target, project)
+    await Promise.resolve()
+    expect(state.launchProject).not.toHaveBeenCalled()
+    restored()
+    await expect(launch).resolves.toEqual({ declined: true })
+    expect(state.launchProject).toHaveBeenCalledWith({ sender: target }, 'codex-desktop', 'restart', project)
+    expect(fixture.run).not.toHaveBeenCalled()
+    fixture.operations.dispose()
+    await expect(fixture.operations.launchProject!('codex', 'open', target, project)).rejects.toThrow()
+    expect(state.launchProject).toHaveBeenCalledTimes(1)
+  })
+
   it('runs the existing handler with the caller as the progress target, inside the account gate', async () => {
     const seen = vi.fn(() => 'saved')
     state.handlers['config:save'] = seen

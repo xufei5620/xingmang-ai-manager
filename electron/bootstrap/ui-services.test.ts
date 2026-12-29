@@ -1031,6 +1031,59 @@ describe('ui-services bootstrap host', () => {
     }
   })
 
+  it('uses the same reselected directory for launching the original app and copying a stranded conversation', async () => {
+    let chosen = ''
+    const tools = createChatFixture({}, { chooseFolder: async () => chosen })
+    chosen = path.join(tools.root, 'old')
+    await fs.mkdir(chosen)
+    const chat = createUiChatHost({
+      service: tools.chat, hostedChats: { dispose: async () => undefined } as unknown as HostedChats,
+      onInstallationQueueChange: () => () => undefined, onRouteChange: () => () => undefined, onError: vi.fn(),
+    })
+    let api!: ChatBridgeService
+    let resolveWorkspace: UiDomainEnvironment['resolveConversationWorkspace']
+    const { host } = createHostHarness(tools.root, '1.0', true, {
+      chat, accountSessionReady: new Promise<void>(() => undefined),
+      domains: { nativeChat: tools.chat, readAccountLease: () => chatOwner } as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains(given) {
+        resolveWorkspace = given.resolveConversationWorkspace
+        return createUiDomainsHost({ ...given, definitions: {}, factories: {}, ipcMain: { handle() {}, removeHandler() {} } })
+      },
+      registerBridge({ chat }) { api = chat; return () => {} },
+    })
+    try {
+      const selection = await api.selectProjectFolder()
+      if (!selection.ok || !selection.data.folder || !resolveWorkspace) throw new Error('missing project services')
+      const first = await api.createConversation({ providerId: 'codex', permissionMode: 'ask', projectFolderId: selection.data.folder.folderId })
+      if (!first.ok) throw new Error(first.error.code)
+      const { conversationId } = first.data
+      expect(await api.sendMessage(tools.input(conversationId))).toMatchObject({ data: { accepted: true } })
+      await tools.idle()
+      const projects = await api.listProjects()
+      if (!projects.ok) throw new Error(projects.error.code)
+      const { projectId } = projects.data.items[0]
+      await fs.rename(chosen, path.join(tools.root, 'moved'))
+      chosen = path.join(tools.root, 'moved')
+      await expect(resolveWorkspace(conversationId, 'codex')).rejects.toThrow('找不到')
+      expect(await api.reselectProjectFolder({ projectId })).toMatchObject({ data: { canceled: false } })
+      expect(await resolveWorkspace(conversationId, 'codex')).toBe(chosen)
+      expect(await api.sendMessage(tools.input(conversationId, 'second'))).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+      const status = await api.getProjectFolderStatus({ conversationId })
+      if (!status.ok || !status.data.replacementId) throw new Error('missing replacement')
+      const copy = await api.forkConversationToCli({ conversationId, replacementId: status.data.replacementId })
+      if (!copy.ok || !copy.data.forked) throw new Error('missing copy')
+      const next = copy.data.forkedSessionRef
+      expect(await resolveWorkspace(next, 'codex')).toBe(chosen)
+      expect(tools.beginTurn).toHaveBeenCalledTimes(1)
+      expect(await api.sendMessage(tools.input(next, 'third'))).toMatchObject({ data: { accepted: true } })
+      await tools.idle()
+      expect(tools.beginTurn).toHaveBeenCalledTimes(2)
+      expect(tools.operations.at(-1)?.getCalls().openOrResumeSession).toMatchObject([{ projectFolder: chosen, nativeSessionId: 'native-' + next }])
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {
     const tools = createChatFixture()
     const offered = tools.listAccountModels.getMockImplementation()!

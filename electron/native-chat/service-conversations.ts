@@ -21,7 +21,7 @@ import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { dropOldConversations, inheritedRequests } from './service-index-tidy'
 import { customerTitle, titleOf } from './service-text'
-import type { OccupiedConversation } from './service-turns'
+import type { ConversationForkSource } from './service-turns'
 
 const titleHint = '名称请填 1 到 60 个字，不要包含密钥。'
 
@@ -150,8 +150,8 @@ interface Dependencies {
   questions?: NativeChatQuestionLog
   drafts?: NativeChatDrafts
   busy(id: string): boolean
-  forkSource(lease: UiAccountLease, room: ChatRoom): OccupiedConversation
-  forkSession(lease: UiAccountLease, conversationId: string, projectFolder: string, source: OccupiedConversation): Promise<string>
+  forkSource(lease: UiAccountLease, room: ChatRoom, reason: ConversationForkSource['reason']): ConversationForkSource
+  forkSession(lease: UiAccountLease, conversationId: string, projectFolder: string, sourceId: string, selection: ServicePreferences): Promise<string>
   /** Beyond this number the oldest records go. The tools keep their own. */
   keepRecords: number
 }
@@ -161,6 +161,7 @@ type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConvers
 
 interface HostedConversations {
   createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): ReturnType<Conversations['createConversation']>
+  forkProjectConversation(target: NativeChatProjectTarget, conversationId: string): ReturnType<Conversations['forkConversationToCli']>
   /** Brings a conversation back after a restart, with the folder it was opened with. */
   restore(lease: UiAccountLease, conversationId: string, projectPath: string | null): Promise<IndexedConversation>
 }
@@ -217,71 +218,103 @@ export function createConversations({
     return options
   }
 
-  async function fork(lease: UiAccountLease, room: ChatRoom): Promise<string> {
-    const source = forkSource(lease, room)
+  async function fork(lease: UiAccountLease, room: ChatRoom, prepared?: PreparedProject): Promise<string> {
+    const reason = prepared ? 'missing-folder' : 'occupied'
+    const source = forkSource(lease, room, reason)
     const original = room.record
+    const { projectPath, folderIdentity } = prepared?.project ?? original
+    async function confirmTarget() {
+      if (!prepared) return folders.confirm(lease, original)
+      if (original.projectFolder.isDefaultWorkspace ||
+          (projectPath === original.projectPath && folderIdentity === original.folderIdentity) ||
+          await folders.verify(lease, original)) reject('BACKEND_GUARD_BLOCKED', '原来的文件夹已可用，请回到原对话继续。')
+      scope.check(lease)
+      prepared.check()
+    }
+    function checkSource(index: NativeChatIndex) {
+      scope.check(lease)
+      const entry = indexEntry(index, original.conversationId)
+      checkRoom(entry, room)
+      if (entry.activeTurnId || forkSource(lease, room, reason) !== source || entry.folderIdentity !== original.folderIdentity ||
+          entry.receipts.at(-1)?.turnId !== original.receipts.at(-1)?.turnId ||
+          entry.receipts.at(-1)?.status !== original.receipts.at(-1)?.status) reject('BACKEND_GUARD_BLOCKED')
+    }
     const index = await store.read(lease)
-    scope.check(lease)
-    checkRoom(indexEntry(index, original.conversationId), room)
-    if (forkSource(lease, room) !== source) reject('BACKEND_GUARD_BLOCKED')
+    checkSource(index)
+    if (prepared) await confirmTarget()
     // A lost response or a failed first read must not turn a second click into another copy.
     if (source.forkedId) {
       const copy = index.conversations.find(item => item.conversationId === source.forkedId)
       if (copy) {
-        if (copy.providerId !== 'codex' || copy.nativeSessionId !== source.copy?.nativeSessionId ||
+        if (copy.providerId !== original.providerId || copy.nativeSessionId !== source.copy?.nativeSessionId ||
             copy.receipts.length || copy.activeTurnId || busy(copy.conversationId) || rooms.rooms.get(copy.conversationId)?.editing) {
           reject('BACKEND_GUARD_BLOCKED', '接续的对话已在使用，请先在历史对话里查看。原消息还在这里。')
         }
-        return copy.conversationId
+        if (!prepared || (copy.projectPath === projectPath && copy.folderIdentity === folderIdentity)) return copy.conversationId
       }
-      // Only an explicit new click after removal can start another fork.
+      // A removed copy or a different, explicitly reselected directory requires its own fork.
       source.forkedId = undefined
       source.copy = undefined
     }
-    await folders.confirm(lease, original)
+    if (!prepared) await confirmTarget()
     scope.check(lease)
+    if (source.copy && (source.copy.projectPath !== projectPath || source.copy.folderIdentity !== folderIdentity)) source.copy = undefined
     const conversationId = source.copy?.conversationId ?? scope.nextId()
     // If only saving the index failed, retry that write, not the tool operation.
-    const nativeSessionId = source.copy?.nativeSessionId ?? await forkSession(lease, conversationId, original.projectPath, source)
-    source.copy = { conversationId, nativeSessionId }
+    const nativeSessionId = source.nativeSessionId
+      ? source.copy?.nativeSessionId ?? await forkSession(lease, conversationId, projectPath, source.nativeSessionId, source.selection ?? original)
+      : null
+    source.copy = { conversationId, nativeSessionId, projectPath, folderIdentity }
     scope.check(lease)
-    await folders.confirm(lease, original)
+    await confirmTarget()
     // A non-default grant belongs to one conversation. Give the copy its own
     // binding only after rechecking that the directory is still the same.
-    const folder = original.projectFolder.isDefaultWorkspace ? null : take(folders.grant(lease, original.projectPath))
-    const project = take(await folders.resolve(lease, folder?.folderId, conversationId))
+    const folder = prepared || original.projectFolder.isDefaultWorkspace ? null : take(folders.grant(lease, original.projectPath))
+    const project = prepared?.project ?? take(await folders.resolve(lease, folder?.folderId, conversationId))
     let record: IndexedConversation
     let dropped: string[]
     try {
-      if (project.projectPath !== original.projectPath ||
-          (original.folderIdentity && project.folderIdentity !== original.folderIdentity)) reject('PROJECT_FOLDER_NOT_FOUND')
+      if (project.projectPath !== projectPath || (folderIdentity && project.folderIdentity !== folderIdentity)) reject('PROJECT_FOLDER_NOT_FOUND')
       const now = scope.now()
       record = {
         ...original, ...project, ...source.selection, conversationId, nativeSessionId, createdAt: now, updatedAt: now,
-        title: titleOf('接续 · ' + original.title) ?? '接续对话', titleSource: 'message', pinned: false,
+        title: nativeSessionId ? titleOf('接续 · ' + original.title) ?? '接续对话' : original.title,
+        titleSource: nativeSessionId ? 'message' : original.titleSource, pinned: false,
         receipts: [], retiredRequests: inheritedRequests(original), activeTurnId: null,
         lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
       }
+      if (prepared) delete record.fileChangeProofs
       dropped = await store.update(lease, draft => {
-        scope.check(lease)
-        const entry = indexEntry(draft, original.conversationId)
-        checkRoom(entry, room)
-        if (entry.activeTurnId || forkSource(lease, room) !== source) reject('BACKEND_GUARD_BLOCKED')
-        if (draft.conversations.some(item => item.providerId === 'codex' && item.nativeSessionId?.toLowerCase() === nativeSessionId.toLowerCase())) reject('CONVERSATION_READ_FAILED')
+        checkSource(draft)
+        prepared?.check()
+        if (nativeSessionId && draft.conversations.some(item => item.providerId === 'codex' && item.nativeSessionId?.toLowerCase() === nativeSessionId.toLowerCase())) reject('CONVERSATION_READ_FAILED')
         return insert(draft, record, original.conversationId)
       })
     } catch (error) {
-      folders.release(lease, conversationId)
+      if (!prepared) folders.release(lease, conversationId)
       throw error
     }
     source.forkedId = conversationId
     scope.check(lease)
+    prepared?.bind(conversationId)
     await forget(lease, dropped)
     scope.check(lease)
     const copy = newRoom(record)
     rooms.rooms.set(conversationId, copy)
     scope.emit({ type: 'conversation-created', sessionRevision: lease.sessionRevision, conversation: describe(lease, copy) })
     return conversationId
+  }
+
+  async function continueConversation(lease: UiAccountLease, conversationId: string, target?: NativeChatProjectTarget) {
+    const room = await opened(lease, conversationId)
+    if (busy(conversationId) || room.editing) reject('TURN_ALREADY_RUNNING')
+    room.editing = true
+    try {
+      const forkedSessionRef = await fork(lease, room, target && folders.prepareProject(lease, target))
+      return { forked: true as const, forkedSessionRef, originalConversationId: conversationId, originalUnchanged: true as const }
+    } finally {
+      room.editing = false
+    }
   }
 
   async function create(lease: UiAccountLease, input: ChatCreateConversationInput, prepared?: PreparedProject) {
@@ -332,6 +365,9 @@ export function createConversations({
     createProjectConversation(target, input) {
       return scope.scoped(lease => create(lease, input, folders.prepareProject(lease, target)))
     },
+    forkProjectConversation(target, conversationId) {
+      return scope.scoped(lease => continueConversation(lease, conversationId, target))
+    },
     async restore(lease, conversationId, projectPath) {
       const record = indexEntry(await store.read(lease), conversationId)
       scope.check(lease)
@@ -342,18 +378,9 @@ export function createConversations({
       return room.record
     },
     forkConversationToCli(input) {
-      return scope.scoped(async lease => {
+      return scope.scoped(lease => {
         checkFields(input, ['conversationId'])
-        const { conversationId } = input
-        const room = await opened(lease, conversationId)
-        if (busy(conversationId) || room.editing) reject('TURN_ALREADY_RUNNING')
-        room.editing = true
-        try {
-          const forkedSessionRef = await fork(lease, room)
-          return { forked: true as const, forkedSessionRef, originalConversationId: conversationId, originalUnchanged: true as const }
-        } finally {
-          room.editing = false
-        }
+        return continueConversation(lease, input.conversationId)
       })
     },
     createConversation(input) {

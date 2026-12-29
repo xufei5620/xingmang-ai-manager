@@ -49,6 +49,7 @@ export interface NativeChatHostedAccess {
   checkProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ available: boolean }>>
   openProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ opened: true }>>
   createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): Promise<ChatResult<ChatConversationDetail>>
+  forkProjectConversation(target: NativeChatProjectTarget, conversationId: string): ReturnType<ChatDomainService['forkConversationToCli']>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
@@ -264,9 +265,9 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       try { deps.log?.('native-chat.approval.unrecognized', { providerId, reason }) } catch { /* The card must still open. */ }
     },
   })
-  const { restore, createProjectConversation, ...conversations } = createConversations({
+  const { restore, createProjectConversation, forkProjectConversation, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
-    async forkSession(lease, conversationId, projectFolder, source) {
+    async forkSession(lease, conversationId, projectFolder, sourceId, selection) {
       // No beginTurn: the copy must never acquire a credential or be able to ask the model.
       const runtime = createRuntime({ lease, providerId: 'codex', conversationId, isCurrent: () => scope.isCurrent(lease) })
       const guard = createNativeChatGuard(runtime.adapter, {
@@ -274,12 +275,12 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       })
       checks.add(guard)
       try {
-        const { modelId, reasoningEffort, permissionMode, interactionMode } = source.selection
+        const { modelId, reasoningEffort, permissionMode, interactionMode } = selection
         const opened = take(await guard.openOrResumeSession({
           projectFolder, modelId, reasoningEffort, permissionMode, interactionMode, sessionRevision: lease.sessionRevision,
-          forkFromNativeSessionId: source.nativeSessionId,
+          forkFromNativeSessionId: sourceId,
         }))
-        if (opened.resumed || !validId(opened.nativeSessionId) || opened.nativeSessionId === source.nativeSessionId) reject('CONVERSATION_READ_FAILED')
+        if (opened.resumed || !validId(opened.nativeSessionId) || opened.nativeSessionId === sourceId) reject('CONVERSATION_READ_FAILED')
         if (opened.permissionMode !== permissionMode) reject('PERMISSION_MODE_UNSUPPORTED')
         if (opened.modelId && opened.modelId !== modelId) reject('MODEL_UNAVAILABLE')
         return opened.nativeSessionId
@@ -310,7 +311,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
     checkProjectFolder: target => scope.scoped(async lease => ({ available: folders.inspectProject(lease, target) !== null })),
     openProjectFolder: target => scope.scoped(lease => openFolder(folders.inspectProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND'))),
-    createProjectConversation,
+    createProjectConversation, forkProjectConversation,
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)

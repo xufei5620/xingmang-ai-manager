@@ -53,6 +53,7 @@ import type {
   DesktopAppStatus,
   RendererMessageTarget,
   ToolStatus,
+  VerifiedLaunchProject,
 } from './system-service'
 import type { ServiceContext } from './system-service-context'
 import { type CliInstallation, cliLaunchArgv, type CliLaunchMode } from './tool-installation'
@@ -360,7 +361,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   async function launchCodexDesktop(
     mode: CodexDesktopLaunchMode,
     target: RendererMessageTarget,
-    launchOptions: { injectChinese?: boolean; accountWork?: QueuedAccountWork } = {},
+    launchOptions: { injectChinese?: boolean; accountWork?: QueuedAccountWork; project?: VerifiedLaunchProject } = {},
   ): Promise<CodexDesktopLaunchResult> {
     // Configs created before the permission picker was introduced often omit
     // both legacy fields. Add only the missing ones, with the same values the
@@ -484,7 +485,10 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     workspace: string,
     mode: CliLaunchMode,
     resumeSessionId: string | null,
+    verifyProject?: () => Promise<void>,
   ): Promise<CliLaunchResult> {
+    // 安装队列里可能等了很久。信任目录、补项目说明之前核一次，准备好命令和环境、真要打开时再核一次。
+    if (verifyProject) await verifyProject()
     const nativeConfig = inspectNativeProviderConfig(provider)
     if (!canLaunchManagedProvider(nativeConfig)) {
       throw new Error(managedProviderLaunchBlockedMessage(provider))
@@ -518,6 +522,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // 例外是文件夹里已经带着 Claude Code 自己的项目设置（D4）：那是别人写好、答了信任就会自动
     // 执行的东西，信任那一问交还给 Claude Code 自己。
     if (!workspaceSensitivity) {
+      let checkingProject = false
       try {
         const leaveFolderTrustToCli = provider === 'claude' && await workspaceCarriesClaudeProjectSettings(workspace)
         if (leaveFolderTrustToCli) {
@@ -525,7 +530,15 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
             provider,
           })
         }
-        const trust = await writeBeforeLaunch(() => trustManagedWorkspace(provider, providerRoots, workspace, { leaveFolderTrustToCli }))
+        const trust = await writeBeforeLaunch(async () => {
+          // 试写、等配置队列期间项目也可能变。目录核对失败必须中止，不能按「信任写不进去」继续。
+          if (verifyProject) {
+            checkingProject = true
+            await verifyProject()
+            checkingProject = false
+          }
+          return trustManagedWorkspace(provider, providerRoots, workspace, { leaveFolderTrustToCli })
+        })
         // 留给 CLI 问的那种只补了首启向导，不能记成「已信任」。
         if (trust.changed && !leaveFolderTrustToCli) {
           runtimeLog?.log('info', 'config', 'workspace.trust.written', `${definition.name} 已信任所选工作目录`, {
@@ -533,6 +546,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           })
         }
       } catch (error) {
+        if (checkingProject) throw error
         const reason = error instanceof Error ? error.message : String(error)
         runtimeLog?.log('warn', 'config', 'workspace.trust.failed', `${definition.name} 未能记录工作目录信任，将由工具自己询问`, {
           provider,
@@ -546,6 +560,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // projectInstructionsState 里，不往客户目录写标记）；写不进去（磁盘满、只读、
     // 目录被重定向）绝不能挡住打开。
     if (serviceOptions.projectInstructionsTemplatePath && !workspaceSensitivity) {
+      if (verifyProject) await verifyProject()
       try {
         const template = readProjectInstructionsTemplate(serviceOptions.projectInstructionsTemplatePath)
         const result = await ensureProjectInstructions({
@@ -622,7 +637,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         if (windowsExecutionMode === 'trusted-only') {
           assertTrustedElevatedCliCommand(command, definition.name)
         }
-        await launchCliPowerShellForService({
+        const plan = {
           executable: command.executable,
           argv: cliLaunchArgv(provider, command.argv, mode, {
             installedVersion: installedStatus.version,
@@ -640,7 +655,9 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
             providerEnv,
             windowsExecutionMode === 'trusted-only' ? trustedCommandEnvironment : sameUserTerminalEnvironment,
           )), provider),
-        })
+        }
+        if (verifyProject) await verifyProject()
+        await launchCliPowerShellForService(plan)
       } catch (error) {
         if (error instanceof WindowsCliLaunchError) {
           // 错误框只说原因；PowerShell 和 Node 交回来的原文记在这一条里，路径按主目录脱敏（I13）。
@@ -666,7 +683,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           darwinStagingRetention: 'retained',
           ...(nodeDirectories.length ? { nodeDirectories } : {}),
         })
-        await launchMacosTerminalForService(buildDarwinCliLaunchPlan(
+        const plan = buildDarwinCliLaunchPlan(
           {
             ...command,
             argv: cliLaunchArgv(provider, command.argv, mode, { installedVersion: installedStatus.version, resumeSessionId }),
@@ -676,7 +693,9 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           macosShellOverrideVariables(provider, accountMode),
           // 客户写在 ~/.zshrc 里的代理这里看不到，所以每次都问；脚本里才接到 NO_PROXY 后面。
           await toolDirectHosts(provider, null),
-        ))
+        )
+        if (verifyProject) await verifyProject()
+        await launchMacosTerminalForService(plan)
       } catch (error) {
         // open 交回来的退出码和原话挂在 cause 上，随这次失败一起进运行日志。窗口开了、工具没起来的，
         // 同 Windows、Linux 另记一条 terminal.failed（SH-3）。
@@ -700,6 +719,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         provider,
       )
       const command = await resolveVerifiedCliCommand(provider, providerEnv, windowsExecutionMode)
+      if (verifyProject) await verifyProject()
       const opened = await launchLinuxTerminalForService({
         executable: command.executable,
         argv: cliLaunchArgv(provider, command.argv, mode, { installedVersion: installedStatus.version, resumeSessionId }),
@@ -798,15 +818,18 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     }
   }
 
+  let projectLaunchSequence = 0
   function launchProvider(
     provider: ProviderId,
     workspace: string,
     mode: CliLaunchMode = 'new',
     resumeSessionId: string | null = null,
     accountWork?: QueuedAccountWork,
+    verifyProject?: () => Promise<void>,
   ): Promise<CliLaunchResult> {
     async function launch(): Promise<CliLaunchResult> {
-      const result = await launchProviderOperation(provider, workspace, mode, resumeSessionId)
+      const result = await launchProviderOperation(provider, workspace, mode, resumeSessionId, verifyProject)
+      if (verifyProject) return result
       const stored = store.read()
       const rememberedWorkspace = rememberedWorkspaceFor(stored.workspace)
       return {
@@ -819,7 +842,8 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       }
     }
     return installationQueue.enqueue(
-      buildCliLaunchQueueKey(provider, workspace, mode, resumeSessionId),
+      // 同路径可能已换了目录或账号。旧对话入口在上层按会话去重，不能复用别次点击的核对结果。
+      verifyProject ? `cli:launch:${provider}:project:${++projectLaunchSequence}` : buildCliLaunchQueueKey(provider, workspace, mode, resumeSessionId),
       () => accountWork ? accountWork.run(launch) : launch(),
       { signal: accountWork?.signal },
     )

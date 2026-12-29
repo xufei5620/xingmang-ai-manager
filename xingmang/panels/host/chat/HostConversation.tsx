@@ -54,6 +54,17 @@ function ConversationVisit(props: HostConversationProps) {
   const view = state.conversations[id]
   const detail = view?.detail
   const movingFolder = state.folderMove?.from === id
+  const stranded = props.header && detail && !detail.projectFolder.isDefaultWorkspace &&
+    view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND'
+    ? view.outgoing.status : undefined
+  const replacementId = stranded ? view.outgoing?.replacementId : undefined
+  // 从项目菜单换过目录后，其他旧对话也能接上。只认这一次被退回的原句。
+  useEffect(() => {
+    if (!stranded || state.folderMove || view?.forking) return
+    let current = true
+    void chat.findReplacement(id, () => current)
+    return () => { current = false }
+  }, [chat, id, stranded, state.folderMove, view?.forking])
   const deepSeek = state.providers.find(candidate => candidate.id === 'dsh')
 
   useEffect(() => {
@@ -102,7 +113,7 @@ function ConversationVisit(props: HostConversationProps) {
 
   function fork() {
     if (!props.header) return
-    void chat.forkAndResend(id, visit.capture())
+    void chat.forkAndResend(id, visit.capture(), replacementId ?? undefined)
   }
 
   async function copy(text: string, done: string) {
@@ -119,7 +130,7 @@ function ConversationVisit(props: HostConversationProps) {
       key={id}
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: props.projectName ?? known.projectFolder.displayName } : undefined }}
-      outgoing={view?.outgoing}
+      outgoing={stranded && view.outgoing ? { ...view.outgoing, checkingFolder: replacementId === undefined, hasReplacement: Boolean(replacementId) } : view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
       heldQuestions={view?.heldQuestions?.map(item => {
         const message = { text: item.retryText, attachments: chat.heldAttachments(item) }
@@ -127,7 +138,7 @@ function ConversationVisit(props: HostConversationProps) {
         return { ...message, retry: retryControls(item), onResend: () => submitOnce(() => chat.retryHeld(id, item)) }
       })}
       forking={view?.forking}
-      movingFolder={movingFolder}
+      movingFolder={movingFolder || Boolean(stranded && view?.forking)}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}

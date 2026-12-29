@@ -2269,6 +2269,81 @@ describe('chat session in a conversation', () => {
 
   const fork = { forked: true, originalUnchanged: true, originalConversationId: 'talk-1', forkedSessionRef: 'talk-2' } as const
 
+  async function movedTalk(parts: Partial<ChatBridgeService> = {}) {
+    const replacementId = 'a'.repeat(64)
+    const forkConversationToCli = vi.fn(async () => uiOk(fork))
+    const context = await open({
+      getProjectFolderStatus: async () => uiOk({ available: true, replacementId }),
+      forkConversationToCli,
+      ...parts,
+    })
+    const messages = [createFakeMessage('old', 'previous', 'assistant', '先前已经整理了两页')]
+    for (const id of ['talk-1', 'talk-2']) context.stored.set(id, createFakeConversation(id, {
+      messages, projectFolder: { folderId: 'folder-' + id, displayName: '资料', isDefaultWorkspace: false },
+    }))
+    context.session.open('talk-1')
+    await settle()
+    context.sendMessage.mockResolvedValueOnce(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到项目文件夹'))
+    context.session.setText('talk-1', '接着整理第三页')
+    context.session.send('talk-1')
+    await settle()
+    return { ...context, forkConversationToCli, replacementId }
+  }
+
+  it('forks a stranded question into the verified folder exactly once without mixing later words or options', async () => {
+    const { session, view, sent, replacementId, forkConversationToCli } = await movedTalk()
+    expect(await session.findReplacement('talk-1')).toBe(replacementId)
+    expect(view('talk-1').outgoing?.replacementId).toBe(replacementId)
+    session.setText('talk-1', '下一段另说')
+    session.changeSelection('talk-1', { modelId: 'codex-small', permissionId: 'auto' })
+    const move = () => session.forkAndResend('talk-1', () => true, replacementId)
+    const first = move()
+    session.resend('talk-1')
+    expect(await move()).toBeUndefined()
+    expect(await first).toBe('talk-2')
+    await settle()
+    expect(forkConversationToCli).toHaveBeenCalledExactlyOnceWith({ conversationId: 'talk-1', replacementId })
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toEqual({ ...sent[0], conversationId: 'talk-2', clientRequestId: sent[1].clientRequestId })
+    expect(view('talk-2').detail?.messages[0].content).toBe('先前已经整理了两页')
+    expect(view('talk-1').outgoing).toBeUndefined()
+    expect(view('talk-1').text).toBe('下一段另说')
+    expect(await move()).toBeUndefined()
+  })
+
+  it('does not send or discard a stranded message when the replacement changes or the user leaves during the copy', async () => {
+    for (const current of [true, false]) {
+      const { session, sent, replacementId, view } = await movedTalk({
+        forkConversationToCli: async () => current ? uiErr('PROJECT_FOLDER_NOT_FOUND', '请重新选择') : uiOk(fork),
+      })
+      let visiting = true
+      await session.findReplacement('talk-1')
+      const copying = session.forkAndResend('talk-1', () => visiting, replacementId)
+      visiting = current
+      expect(await copying).toBeUndefined()
+      expect(view('talk-1').outgoing?.text).toBe('接着整理第三页')
+      expect(sent).toHaveLength(1)
+    }
+  })
+
+  it('ignores a directory lookup that finishes after the original question was retried', async () => {
+    let done!: () => void
+    const { session, view, sent, forkConversationToCli, replacementId } = await movedTalk({
+      getProjectFolderStatus: () => new Promise(resolve => {
+        done = () => resolve(uiOk({ available: true, replacementId }))
+      }),
+    })
+    const lookup = session.findReplacement('talk-1')
+    session.resend('talk-1')
+    done()
+    expect(await lookup).toBeUndefined()
+    await settle()
+    await session.forkAndResend('talk-1', () => true, replacementId)
+    expect(view('talk-1').outgoing).toBeUndefined()
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(sent).toEqual([sent[0], sent[0]])
+  })
+
   async function occupied(parts: Partial<ChatBridgeService> = {}) {
     const context = await openTalk({ forkConversationToCli: async () => uiOk(fork), ...parts })
     context.sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '这段对话正在 Codex 里打开着'))
