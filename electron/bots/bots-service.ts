@@ -113,17 +113,18 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
   /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
   let otherOutputRoot: string | null = null
+  const requests = createRequestDrafts(store)
+  const generation = requests.guardGeneration(createDescribeEngine(), model)
   const engines = {
     tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime(), onCount }),
     news: createNewsEngine({ web: options.web, now }),
     custom: createCustomEngine({ folders, web: options.web, now, save: (bot, fileName, blocks) => inOutputRoot((root) => saveOutput(root, bot.name, fileName, blocks)) }),
-    describe: createDescribeEngine(),
+    describe: generation.engine,
   }
   /** 每个 Bot 的文件夹里最近一次看到有什么。只有名字和大小，不存盘。 */
   const scans = new Map<string, readonly CompanionSourceFile[]>()
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
-  const requests = createRequestDrafts(store)
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
   let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
@@ -172,7 +173,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const { lease, owner } = account
     if (keptDrafts?.key !== key) keptDrafts = null
     const session = createBotSession({
-      owner, store, model, limiter: options.limiter, engines, isEnabled, now, onError,
+      owner, store, model: generation.model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
       ...(keptDrafts ? { keptDrafts: keptDrafts.ids } : {}),
       isCurrent() {
@@ -584,15 +585,26 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       requireRoom(session)
       const creating = (async () => {
         const original = await requests.prepare(owner, request, atClick)
+        const ai = await pickFamily()
+        // 读可用型号时可以回到新建页改写，连清空也算一次新输入。
+        requests.assertCurrent(atClick)
         const drafts = session.drafts()
         const bot: StoredBot = {
-          ...newBot('custom', await pickFamily(), { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
+          ...newBot('custom', ai, { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
           draft: { revision: 1, phase: 'writing', request, needsFolder: false, failedAt: null, failureMessage: null },
         }
         await session.create(bot)
+        try {
+          requests.assertCurrent(atClick)
+          // 没启用的旧草稿不留。
+          for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
+          requests.assertCurrent(atClick)
+        } catch (error) {
+          // 已写入但还没开始，不能留下一个永远显示「正在生成」的配置。
+          await session.discard(bot.botId).catch(onError)
+          throw error
+        }
         requests.submitted(bot.botId, atClick, original)
-        // 没启用的旧草稿不留。
-        for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
         await session.start(bot.botId, requestId, 'describe')
         return bot.botId
       })()

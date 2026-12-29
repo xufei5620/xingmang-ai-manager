@@ -637,6 +637,131 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toEqual({ page: 'create', draft: null, request: writing.request })
   })
 
+  it('follows the only generation when the same request is reopened through the overview', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { controller, actions, emit, names } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(writing.request)
+    actions.onOpenOverview()
+    actions.onCreate()
+    await first
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: writing })
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...allowedDraft, revision: 2 } })
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'configuring', revision: 2 } })
+    expect(names()).toEqual(['describeDraft'])
+  })
+
+  it('keeps a possible charge visible after returning to the empty bot list', async () => {
+    const failureMessage = '没有收到 AI 的回复，本次可能已经扣费'
+    const failed = { ...allowedDraft, phase: 'failed' as const, failedAt: 'writing' as const, failureMessage }
+    const { controller, actions } = setUp({ describeDraft: () => ok(failed) }, null, [])
+    await settle()
+    const first = actions.onDescribe(failed.request)
+    actions.onOpenOverview()
+    await first
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed', failureMessage } })
+  })
+
+  it('does not replace a later result with the initial writing reply', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { controller, actions, emit } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(writing.request)
+    actions.onOpenOverview()
+    actions.onCreate()
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...allowedDraft, revision: 2 } })
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: writing })
+    await first
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'configuring', revision: 2 } })
+  })
+
+  it('keeps the result available without pulling the customer away from another bot', async () => {
+    const { controller, actions, emit } = setUp({ describeDraft: () => ok(allowedDraft), getCompanion: () => ok(salesDoneBot) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(allowedDraft.request)
+    await actions.onOpenBot(salesDoneBot.companionId)
+    await first
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...allowedDraft, revision: 2 } })
+    expect(shownBot(controller).companionId).toBe(salesDoneBot.companionId)
+    actions.onCreate()
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { revision: 2 } })
+  })
+
+  it('keeps a reopened editor separate from a late generation and its failure', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { controller, actions, emit, toasts } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe('原来每天汇总')
+    actions.onOpenOverview()
+    actions.onCreate()
+    actions.onEditRequest?.()
+    await first
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+    const failed = { ...writing, phase: 'failed' as const, failedAt: 'writing' as const, revision: 2, failureMessage: '没有收到 AI 的回复，本次可能已经扣费' }
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: failed })
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: failed })
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+    expect(toasts.map(({ text }) => text)).toEqual([expect.stringContaining('本次可能已经扣费')])
+  })
+
+  it('reports a canceled handover even when it finishes before the reply and never replaces a new input', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { actions, controller, emit, toasts } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(writing.request)
+    actions.onOpenOverview()
+    actions.onCreate()
+    actions.onEditRequest?.()
+    const failureMessage = '任务描述已更改，已取消生成配置，未发送请求。请确认后再生成。'
+    emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...writing, phase: 'failed', failedAt: 'writing', failureMessage, revision: 2 } })
+    await first
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+    expect(toasts.map(({ text }) => text)).toEqual([expect.stringMatching(/已取消生成配置.*未发送/)])
+  })
+
+  it('reports an earlier successful generation without taking over the new input', async () => {
+    const { actions, controller, toasts, names } = setUp({ describeDraft: () => ok(allowedDraft) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(allowedDraft.request)
+    actions.onOpenOverview()
+    actions.onCreate()
+    actions.onEditRequest?.()
+    await first
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+    expect(toasts.map(({ text }) => text)).toEqual([expect.stringMatching(/已发送.*已生成配置/)])
+    actions.onOpenOverview()
+    actions.onCreate()
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: allowedDraft })
+    expect(names()).toEqual(['describeDraft'])
+  })
+
+  it('picks up a missed outcome from the same draft on renewal, once', async () => {
+    const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
+    const { controller, actions, emit, toasts } = setUp({ describeDraft: () => ok(writing) })
+    await settle()
+    actions.onCreate()
+    const first = actions.onDescribe(writing.request)
+    actions.onOpenOverview()
+    actions.onCreate()
+    actions.onEditRequest?.()
+    await first
+    expect(controller.getState().describing).toBe(true)
+    const saved = { ...allowedDraft, revision: 2 }
+    emit({ type: 'overview-changed', sessionRevision: 2, overview: { ...overview, draft: { ...saved, draftId: 'another' } } })
+    expect(toasts).toEqual([])
+    emit({ type: 'overview-changed', sessionRevision: 2, overview: { ...overview, draft: saved } })
+    expect(controller.getState().describing).toBe(false)
+    emit({ type: 'draft-changed', sessionRevision: 2, draft: saved })
+    expect(toasts).toHaveLength(1)
+    expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+  })
+
   it('lets the editor read a newer request instead of restoring the discarded one', async () => {
     const { controller, actions } = await openDraft(allowedDraft, { discardDraft: () => ok({ useSavedRequest: true }) })
     await actions.onDiscardDraft()

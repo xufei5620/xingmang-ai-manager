@@ -23,6 +23,7 @@ export type BotsApi = {
 export interface BotsState {
   /** 第一次读到之前是 null。 */
   readonly overview: CompanionOverview | null
+  readonly describing: boolean
   readonly view: BotsView
   readonly loadFailed: string | null
   readonly newCompanionId: string | null
@@ -64,7 +65,7 @@ const failedToReach = '暂时无法完成，请重试'
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
   const listeners = new Set<() => void>()
-  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null, memoryRetries: [] }
+  let server: BotsState = { overview: null, view: { page: 'overview' }, loadFailed: null, newCompanionId: null, memoryRetries: [], describing: false }
   let state = server
   /** 点了还没存完的几样，先照客户点的显示，快点几下每一下都算数。 */
   const draftEdits: { readonly draftId: string; readonly change: ShownDraftChange }[] = []
@@ -76,6 +77,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let visit = 0
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
+  // 一次只生成一份。离开再回来不算改过，清空后打回原句也算改过。
+  let generation: { edited: boolean; early?: CompanionDraft; draftId?: string } | null = null
   /** 只在刚打开这一页时向主进程要一次，之后以这里的为准，晚到的总览不会把放弃的那份带回来。 */
   let draftKnown = false
 
@@ -155,12 +158,34 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     if (server.view.page === 'detail' && server.view.bot.companionId === bot.companionId) commit({ view: { page: 'detail', bot } })
   }
 
+  function reportPrevious(draft: CompanionDraft): void {
+    if (draft.phase === 'writing') return
+    generation = null
+    // 已生成的配置仍能从「新建 Bot」打开。失败只报一次，不能把原话带回正在写的新稿。
+    if (draft.phase === 'configuring') {
+      kept = draft
+      showToast({ text: '上一条描述已发送，已生成配置。' })
+    } else {
+      showToast({ text: `上一条描述未生成配置。${draft.failureMessage ?? '请先核对用量。'}`, important: true })
+    }
+    commit({ describing: false })
+  }
+
   function showDraft(draft: CompanionDraft): void {
+    if (generation?.draftId === draft.draftId) {
+      reportPrevious(draft)
+      return
+    }
+    // 生成回执带回编号前，完成事件可能已经到了。只在回执确认是同一份后才采纳。
+    if (generation && !generation.draftId && kept?.draftId !== draft.draftId) {
+      if (!generation.early || draft.revision > generation.early.revision) generation.early = draft
+      return
+    }
     // 晚到的旧一版不盖住新的。
     if (kept?.draftId !== draft.draftId || draft.revision < kept.revision) return
     kept = draft
-    // 留住这次点生成时的原话，写到一半才失败也能找回。重新进页时只读实际保存的描述。
-    if (server.view.page === 'create') commit({ view: { ...server.view, draft } })
+    // 新打开的输入框可能已写了下一句，上一份的进度只更新它自己的配置页。
+    if (server.view.page === 'create' && server.view.draft?.draftId === draft.draftId) commit({ view: { ...server.view, draft } })
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
@@ -187,6 +212,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   function showOverview(overview: CompanionOverview): void {
     const reopened = !draftKnown
     if (reopened) kept = overview.draft ?? null
+    // 续期换监听时可能错过最后一次通知，只接回还在等的那一份。
+    else if (overview.draft && (generation || kept?.phase === 'writing')) showDraft(overview.draft)
     draftKnown = true
     // AI 还在写、还在试运行的，回来就直接看到，能停。
     const running = kept?.phase === 'writing' || kept?.phase === 'trying'
@@ -296,13 +323,35 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onRecharge: options.onRecharge,
     onNotify: showToast,
 
+    onEditRequest() {
+      if (generation) generation.edited = true
+    },
     onDescribe: (request) => once('describe', async () => {
-      return pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (draft) => {
-        kept = draft
+      if (generation) return false
+      const from = visit
+      generation = { edited: false }
+      commit({ describing: true })
+      const ok = await pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (reply) => {
+        if (!generation) return
+        const { early, edited } = generation
+        const draft = early?.draftId === reply.draftId && early.revision > reply.revision ? early : reply
         draftKnown = true
-        // 首次打开那一页也能直接描述；这时已经去看别的 Bot 的，不拉回来。
-        if (server.view.page !== 'detail') commit({ view: { page: 'create', draft, request } })
+        if (edited) {
+          kept = null
+          generation.draftId = draft.draftId
+          reportPrevious(draft)
+          return
+        }
+        generation = null
+        kept = draft
+        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || server.overview?.companions.length === 0))
+        commit({ describing: false, ...(editing && { view: { page: 'create', draft, request } }) })
       })
+      if (!ok) {
+        generation = null
+        commit({ describing: false })
+      }
+      return ok
     }),
     onDiscardDraft: () => once('draft:cancel', async () => {
       const draft = currentDraft()

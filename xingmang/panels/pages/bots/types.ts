@@ -83,6 +83,8 @@ export interface BotsActions {
   onRecharge(): void
 
   onDescribe(request: string): ActionResult
+  /** 只在客户改了描述时通知，读回原文不算。 */
+  onEditRequest?(): void
   onChangeDraft(change: DraftChange): ActionResult
   /** 不要这张了，从头描述。正在生成配置的也停下。 */
   onDiscardDraft(): ActionResult
@@ -137,6 +139,7 @@ export interface RequestDraft {
 
 export interface BotsPageProps {
   readonly requestDraft?: RequestDraft
+  readonly describing?: boolean
   readonly view: BotsView
   readonly overview: CompanionOverview
   /** 左栏只需要知道哪些 Bot 还有记忆没恢复。 */

@@ -13,6 +13,8 @@ interface AccountSwitcherProps {
   accounts: ReadonlyArray<SavedAccount>
   /** 正在换到哪一个，换完之前不能再点。 */
   switchingId?: string
+  /** 还在等这次切换前的保存。null 表示选的是「添加账号」。 */
+  savingFor?: string | null
   failure?: string
   problemCode?: string
   /** 跟在那句失败后面的按钮。 */
@@ -58,8 +60,10 @@ function SwitchAccountAsk({ runningTaskCount, unsavedBoardCount = 0, onConfirm, 
 }
 
 /** 放在左下角的菜单里，跟账号菜单同一个位置。 */
-export function AccountSwitcher({ accounts, switchingId, failure, problemCode, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
+export function AccountSwitcher({ accounts, switchingId, savingFor, failure, problemCode, failureAction, asking, onBack, onSwitch, onRemove, onAdd }: AccountSwitcherProps) {
   const [removingId, setRemovingId] = useState<string>()
+  const busy = switchingId !== undefined || savingFor !== undefined
+  const target = switchingId ?? savingFor
   const removing = accounts.find(({ id }) => id === removingId)
   function renderScreen() {
     if (asking) return <SwitchAccountAsk {...asking} />
@@ -81,12 +85,12 @@ export function AccountSwitcher({ accounts, switchingId, failure, problemCode, f
         <PopoverCard>
           {accounts.map((account) => (
             <div key={account.id} className="account-switcher-row">
-              <button type="button" role="menuitemradio" aria-checked={Boolean(account.current)} aria-busy={switchingId === account.id} disabled={switchingId !== undefined} className="xm-menu-row" onClick={() => account.current ? onBack() : onSwitch(account.id)}>
+              <button type="button" role="menuitemradio" aria-checked={Boolean(account.current)} aria-busy={target === account.id} disabled={busy} className="xm-menu-row" onClick={() => account.current ? onBack() : onSwitch(account.id)}>
                 <Avatar name={account.name} imageUrl={account.avatarUrl} size={36} />
-                <span><b title={account.name}>{account.name}</b><small title={switchingId === account.id || account.expired ? undefined : account.email}>{switchingId === account.id ? '正在切换' : account.expired ? '需要重新登录' : account.email}</small></span>
+                <span><b title={account.name}>{account.name}</b><small title={target === account.id || account.expired ? undefined : account.email}>{savingFor === account.id ? '正在保存' : switchingId === account.id ? '正在切换' : account.expired ? '需要重新登录' : account.email}</small></span>
                 {account.current && <Icon name="check" size={17} className="xm-menu-check" />}
               </button>
-              {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={switchingId !== undefined} onClick={() => setRemovingId(account.id)} />}
+              {!account.current && <IconButton icon="x" iconSize={16} label={`移除账号 ${account.name}`} title="移除账号" disabled={busy} onClick={() => setRemovingId(account.id)} />}
             </div>
           ))}
           {failure && (
@@ -97,7 +101,7 @@ export function AccountSwitcher({ accounts, switchingId, failure, problemCode, f
             </p>
           )}
         </PopoverCard>
-        <PopoverCard><MenuRow icon="user-plus" label="添加账号" onSelect={onAdd} /></PopoverCard>
+        <PopoverCard><MenuRow icon="user-plus" label="添加账号" disabled={busy} hint={savingFor === null ? '正在保存' : undefined} onSelect={onAdd} /></PopoverCard>
       </>
     )
   }

@@ -48,7 +48,7 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
   })
   const { tracker, question } = useUnsavedTextGuard()
   const waiting = useRef<PendingSave | null>(null)
-  const [waitingToSignOut, setWaitingToSignOut] = useState(false)
+  const [saving, setSaving] = useState<{ accountId?: string | null }>()
   const [failure, setFailure] = useState<FailedSave | null>(null)
   useLayoutEffect(() => () => { waiting.current = null }, [])
 
@@ -73,20 +73,20 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
     return release
   }, [pageCheck, closeMenu, failure, scope, tracker])
 
-  function guard(leave: () => void): void {
+  function guard(leave: () => void, accountId?: string | null): void {
     if (waiting.current) return
     const read = scope?.current
     const pending = read?.()
     if (!read || !pending || pending.done === checked || (pageCheck === 'after-menu' && pending.inEditor)) return leave()
     waiting.current = pending
-    if (pageCheck === 'after-menu') setWaitingToSignOut(true)
+    setSaving({ accountId })
     void pending.done.then((reply) => {
       if (waiting.current !== pending) return
       waiting.current = null
-      if (pageCheck === 'after-menu') setWaitingToSignOut(false)
+      setSaving(undefined)
       if (scope?.current !== read) return
       const latest = read()
-      if (latest && latest.done !== pending.done) return guard(leave)
+      if (latest && latest.done !== pending.done) return guard(leave, accountId)
       if (reply.ok) leave()
       else setFailure({ read, pending, leave })
     })
@@ -95,10 +95,10 @@ export function useAccountLeave(pageCheck: 'before-open' | 'after-menu' | 'none'
   function cancelSignOut() {
     // 保存照常完成，只撤掉等它回话的这次退出。
     waiting.current = null
-    setWaitingToSignOut(false)
+    setSaving(undefined)
     closeMenu?.()
   }
 
   const inMenu = failure && closeMenu && <ConfirmInMenu label={failure.pending.label} stay={closeMenu} leave={() => proceed(failure)} />
-  return { guard, question: inMenu || question, cancelSignOut: waitingToSignOut ? cancelSignOut : undefined }
+  return { guard, question: inMenu || question, savingFor: saving?.accountId, cancelSignOut: pageCheck === 'after-menu' && saving ? cancelSignOut : undefined }
 }
