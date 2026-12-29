@@ -56,6 +56,35 @@ describe('automations page', () => {
     expect(missing).not.toContain('>已暂停</button>')
   })
 
+  it('shows the next run only for the active schedule alongside a paused one', () => {
+    const task = sampleOverview.tasks[0]
+    const html = render({ overview: { ...emptyOverview, tasks: [
+      { ...task, nextRunAt: new Date(2026, 11, 24, 8, 5).toISOString() },
+      { ...task, taskId: 'paused', nextRunAt: null, pause: { id: 'p', reason: 'ran-too-long' } },
+    ] } })
+    expect(html).toContain('下次计划 12 月 24 日 8:05')
+    expect(html).toContain('继续计划')
+    expect(html).not.toContain('下次时间待确认')
+  })
+
+  it('shows the next local date and time from the scheduler, including the year when it changes', () => {
+    const task = sampleOverview.tasks[0]
+    const html = render({ overview: { ...emptyOverview, tasks: [
+      { ...task, nextRunAt: new Date(2026, 11, 24, 8, 5).toISOString() },
+      { ...task, taskId: 'jan', nextRunAt: new Date(2027, 0, 1, 0, 30).toISOString() },
+      { ...task, taskId: 'off', enabled: false, nextRunAt: null },
+    ] } })
+    expect(html).toContain('下次计划 12 月 24 日 8:05')
+    expect(html).toContain('下次计划 2027 年 1 月 1 日 0:30')
+    expect(html).toContain('已停用')
+    expect(html).not.toContain('1970')
+  })
+
+  it('makes the new task text in the empty state a button', () => {
+    const empty = render({ overview: emptyOverview }).split('class="automations-empty"')[1]?.split('</div>')[0]
+    expect(empty).toMatch(/<button [^>]*>新建任务<\/button>/)
+  })
+
   it('lists tasks, recommendations and runs', () => {
     const html = render()
     for (const text of ['昨日订单检查', '每日单词', '执行记录', '2 笔订单待退款', '运行满 1 小时，已暂停']) expect(html).toContain(text)
