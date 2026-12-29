@@ -163,8 +163,9 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     updateSettings: {
       log: 'secret',
       input(value): Input<'updateSettings'> {
-        const input = requirePlainObject(value, ['companionId', ...settingKeys])
-        return { companionId: readId(input.companionId), ...readSettings(input) }
+        const input = requirePlainObject(value, ['companionId', ...settingKeys, 'scheduleEnabled'])
+        const scheduleEnabled = pick(input.scheduleEnabled, (enabled) => requireBoolean(enabled, '自动运行'))
+        return { companionId: readId(input.companionId), ...readSettings(input), ...(scheduleEnabled !== undefined && { scheduleEnabled }) }
       },
     },
     updateNewsSettings: {

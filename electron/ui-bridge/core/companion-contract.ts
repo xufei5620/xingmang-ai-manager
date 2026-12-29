@@ -204,6 +204,12 @@ export type CompanionResult = CompanionCustomResult | CompanionNewsResult | Comp
 export interface CompanionDetail extends CompanionSummary {
   readonly description: string
   readonly schedule: CompanionSchedule
+  /** 预设的自动运行开关，与暂停和开机启动互相独立。 */
+  readonly scheduleEnabled?: boolean
+  /** 旧版无法确认用户曾主动设置定时，等待用户自行开启。 */
+  readonly scheduleNeedsConfirmation?: boolean
+  /** 选中目录最近一次清点的可整理文件数。读不到时不猜成零。 */
+  readonly tidyFileCount?: number | null
   readonly nextRunAt: string | null
   readonly ai: CompanionAiFamily
   readonly aiOptions: readonly CompanionAiOption[]
@@ -307,7 +313,7 @@ export interface CompanionDomainService {
   saveRequestDraft(input: { readonly text: string }): Reply<null>
   getCompanion(input: Target): Reply<CompanionDetail>
 
-  /** 加一个现成的。只建卡片，不用 AI。邮件助手由邮件应用自己管，不走这里。 */
+  /** 预览或继续设置一个预设。设置完成才加入列表，不用 AI。邮件助手由邮件应用自己管。 */
   addPreset(input: { readonly kind: 'news' | 'tidy' }): Reply<CompanionDetail>
 
   describeDraft(input: PaidAction & { readonly request: string }): Reply<CompanionDraft>
@@ -338,6 +344,7 @@ export interface CompanionDomainService {
 
   updateSettings(input: Target & {
     readonly schedule?: CompanionSchedule
+    readonly scheduleEnabled?: boolean
     readonly ai?: CompanionAiFamily
     readonly folderAllowed?: boolean
     readonly webAllowed?: boolean
@@ -350,7 +357,8 @@ export interface CompanionDomainService {
     readonly removeSiteId?: string
     readonly addSite?: string
   }): Reply<CompanionDetail>
-  chooseTidyFolder(input: Target & PaidAction & { readonly place: 'downloads' | 'desktop' | 'other' }): Reply<CompanionDetail>
+  /** 只选择和清点。保留请求编号用来去重，运行另走 runNow。 */
+  chooseTidyFolder(input: Target & { readonly clientRequestId: string; readonly place: 'downloads' | 'desktop' | 'other' }): Reply<CompanionDetail>
 
   runNow(input: Target & PaidAction): Reply<CompanionDetail>
   /** 从停下的那一步接着做，做完的不重做。 */

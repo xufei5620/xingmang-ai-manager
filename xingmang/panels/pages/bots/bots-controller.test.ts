@@ -67,6 +67,19 @@ function shownBot(controller: ReturnType<typeof setUp>['controller']): Companion
 }
 
 describe('createBotsController', () => {
+  it('never queues paid work for a folder the customer has not seen yet', async () => {
+    const { actions, names } = await openBot(tidyBot, {
+      chooseTidyFolder: async () => { await settle(); return ok({ ...tidyBot, folder: { folderId: 'next', displayName: '新文件夹', allowed: true } }) },
+      runNow: () => ok(tidyBot),
+      updateSettings: () => ok(tidyBot),
+    })
+    const id = tidyBot.companionId
+    await Promise.all([actions.onChooseTidyFolder(id, 'other'), actions.onRun(id), actions.onChangeSettings(id, { scheduleEnabled: true })])
+    expect(names()).toEqual(['chooseTidyFolder'])
+    await actions.onRun(id)
+    expect(names()).toEqual(['chooseTidyFolder', 'runNow'])
+  })
+
   it('saves the edit first and tries with the new revision', async () => {
     const { actions, calls } = await openDraft({ ...allowedDraft, revision: 4 }, {
       updateDraft: ({ name }: { name: string }) => ok({ ...allowedDraft, name, revision: 5 }),

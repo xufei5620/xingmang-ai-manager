@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../account-work-gate'
 import { ownerOfLease } from '../automations/conversation-port'
 import { createAutomationStore } from '../automations/store'
+import type { BotsServiceOptions } from '../bots/bots-service'
 import { createFakeMailbox } from '../mail/mailbox-server.test-support'
 import { answerNormally, createFakeModel, credential, mailFrom } from '../mail/mail-service.test-support'
 import { createFakeNativeChatAdapter } from '../native-chat/fake-adapter.test-support'
@@ -24,9 +25,12 @@ import { createUiDomainsHost } from './ui-domains/host'
 import { createMailRuntime } from './ui-domains/mail'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHostOptions, type UiWindowTarget } from './ui-services'
 
-const system = vi.hoisted(() => ({ folder: '', lastState: '' }))
+const system = vi.hoisted(() => ({
+  home: '', folder: '', downloads: '', lastState: '',
+  botRequest: vi.fn(async (): Promise<never> => { throw new Error('没有要求 Bot 运行') }),
+}))
 vi.mock('electron', () => ({
-  app: { getPath: () => system.folder, getLoginItemSettings: () => ({ openAtLogin: false }) },
+  app: { getPath: (name: string) => name === 'downloads' ? system.downloads : system.folder, getLoginItemSettings: () => ({ openAtLogin: false }) },
   ipcMain: { handle: () => undefined, removeHandler: () => undefined },
   dialog: {}, shell: {}, net: { isOnline: () => true },
   safeStorage: {
@@ -40,6 +44,21 @@ vi.mock('electron', () => ({
   },
 }))
 
+// 外壳固定模拟 Linux，整理目录却要按跑测试这台机器的路径格式校验。
+vi.mock('../bots/bots-service', async (original) => {
+  const actual = await original<typeof import('../bots/bots-service')>()
+  return {
+    ...actual,
+    createBotsService: (options: BotsServiceOptions) => actual.createBotsService({
+      ...options,
+      folders: { platform: process.platform, home: system.home, get ownFolders() { return options.folders.ownFolders } },
+      isElevated: () => false,
+      model: { ...createFakeModel(), complete: system.botRequest },
+      web: { collect: system.botRequest, readPage: system.botRequest },
+    }),
+  }
+})
+
 const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 const draft: AutomationTaskDraft = {
   templateId: null, title: '早报', content: '写早报', schedule: { frequency: 'daily', time: '09:00' },
@@ -49,14 +68,19 @@ const cleanups: (() => Promise<void>)[] = []
 
 beforeEach(() => {
   system.lastState = ''
-  system.folder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-called-off-')))
+  system.botRequest.mockClear()
+  system.home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-called-off-')))
+  system.folder = path.join(system.home, 'data')
+  system.downloads = path.join(system.home, 'Downloads')
+  fs.mkdirSync(system.folder)
+  fs.mkdirSync(system.downloads)
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], now: new Date(2026, 11, 26, 8, 0) })
 })
 
 afterEach(async () => {
   vi.useRealTimers()
   for (const cleanup of cleanups.splice(0)) await cleanup()
-  fs.rmSync(system.folder, { recursive: true, force: true })
+  fs.rmSync(system.home, { recursive: true, force: true })
 })
 
 function data<TData>(result: UiResult<TData, string>): TData {
@@ -68,7 +92,7 @@ function waitUntil(check: () => unknown): Promise<unknown> {
   return vi.waitFor(check, { timeout: 5_000, interval: 5 })
 }
 
-/** 从 ui-services 一直到各领域、对话服务都用真的。假的只有 AI 工具、邮箱服务器和写邮件汇报的 AI。 */
+/** 从 ui-services 一直到各领域、对话服务都用真的。系统目录、AI 工具、邮箱服务器和 Bot 的外部请求用模拟环境。 */
 function openApp() {
   const sent: string[] = []
   function createDomain(folder: string) {
@@ -173,7 +197,8 @@ describe('an update that did not install, from the shell down to the features', 
     model.answer = () => new Promise(() => undefined)
     data(await mail.acceptAndStart({ clientRequestId: 'click-1', aiFamily: 'deepseek' }))
     await waitUntil(() => expect(model.calls).toHaveLength(1))
-    data(await bots.addPreset({ kind: 'tidy' }))
+    const tidy = data(await bots.addPreset({ kind: 'tidy' }))
+    data(await bots.chooseTidyFolder({ companionId: tidy.companionId, place: 'downloads', clientRequestId: 'choose-downloads' }))
 
     await prepareToQuit()
     // 等安装程序的这一会儿：谁都不开，也一条都不发。
@@ -200,8 +225,10 @@ describe('an update that did not install, from the shell down to the features', 
     mailbox.options.mails.push(mailFrom(2, new Date()))
     data(await mail.runNow({ clientRequestId: 'click-2' }))
     await waitUntil(() => expect(model.calls.length).toBeGreaterThan(1))
-    data(await bots.addPreset({ kind: 'news' }))
+    const news = data(await bots.addPreset({ kind: 'news' }))
+    data(await bots.updateNewsSettings({ companionId: news.companionId, topics: ['天气'], addSite: 'example.com' }))
     expect(data(await bots.getOverview()).companions).toHaveLength(2)
+    expect(system.botRequest).not.toHaveBeenCalled()
   })
 
   it('does not count a run it stopped itself as a failed one, however often the update is called off', async () => {

@@ -23,7 +23,7 @@ const examples: Readonly<Partial<Record<MethodName, Record<string, unknown>>>> =
   printDraft: { draftId: 'd' },
   stopDraft: { draftId: 'd' },
   discardDraft: { draftId: 'd' },
-  updateSettings: { companionId: 'a', schedule: { frequency: 'monthly', day: 31, time: '08:30' }, removeSiteId: 's' },
+  updateSettings: { companionId: 'a', schedule: { frequency: 'monthly', day: 31, time: '08:30' }, scheduleEnabled: false, removeSiteId: 's' },
   updateNewsSettings: { companionId: 'a', topics: ['陶艺'], recommendedSourcesEnabled: false, addSite: 'example.com' },
   chooseTidyFolder: { companionId: 'a', clientRequestId: 'r', place: 'other' },
   runNow: { companionId: 'a', clientRequestId: 'r' },
@@ -69,6 +69,12 @@ describe('bots domain input', () => {
     for (const restoreId of ['', '../invalid', null, 7, 'a'.repeat(81)]) {
       expect(() => read('saveMemory', { ...undo, restoreId })).toThrow()
     }
+  })
+
+  it('requires a boolean for explicit schedule consent and rejects it in drafts', () => {
+    expect(read('updateSettings', { companionId: 'a', scheduleEnabled: true })).toEqual({ companionId: 'a', scheduleEnabled: true })
+    for (const value of [1, 'false', null, {}]) expect(() => read('updateSettings', { companionId: 'a', scheduleEnabled: value })).toThrow()
+    expect(() => read('updateDraft', { draftId: 'd', revision: 1, scheduleEnabled: true })).toThrow()
   })
 
   it('does not log what the customer wrote', () => {

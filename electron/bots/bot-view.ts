@@ -65,6 +65,7 @@ export function describeTidy(tidy: StoredTidy): string {
 function describeIdle(bot: StoredBot): string {
   if (bot.last?.outcome === 'failed') return '上次未完成'
   if (bot.last?.outcome === 'stopped') return '已停止'
+  if (bot.preset?.scheduleNeedsConfirmation) return '自动运行待确认'
   if (bot.tidy) return describeTidy(bot.tidy)
   if (!bot.last) return '等待运行'
   if (bot.last.outcome === 'few-results') return '内容较少'
@@ -206,6 +207,8 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
   return {
     ...summary,
     description: bot.description, schedule: bot.schedule,
+    ...(bot.kind !== 'custom' && { scheduleEnabled: bot.after !== null }),
+    ...(bot.preset?.scheduleNeedsConfirmation && { scheduleNeedsConfirmation: true }),
     nextRunAt: armed ? nextRunAt(bot.schedule, bot.after!, context.now) : null,
     ai: bot.ai, aiOptions: context.aiOptions,
     folder: bot.folder && { folderId: bot.folder.folderId, displayName: folderDisplayName(bot.folder.path, context), allowed: bot.folder.allowed },
@@ -215,7 +218,7 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
     question: activity ? null : buildQuestion(bot, context.sessionRevision), questionRestored: !activity && context.questionRestored,
     progress: activity?.progress ?? null,
     stopDetail: bot.stopDetail, currentRun: bot.last, olderResult: findOlderResult(bot),
-    tidyPlaces: bot.kind === 'tidy' && bot.folder === null ? context.tidyPlaces : [],
+    tidyPlaces: bot.kind === 'tidy' && !showsPlan ? context.tidyPlaces : [],
     result: showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
     history: markRestorable(bot),
   }

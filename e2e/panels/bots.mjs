@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式窗口接假主程序，保留窗口对双击的统一处理。 */
-function installTidyHost(keepRunning) {
+function installTidyHost({ keepRunning, fixture = 'tidyListingBot' }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
@@ -14,7 +14,7 @@ function installTidyHost(keepRunning) {
     if (action === 'stop' || !keepRunning) running = false
     if (action === 'run') running = true
     if (action === 'pause' || action === 'resume') schedulePaused = action === 'pause'
-    const bot = (await sample()).tidyListingBot
+    const bot = (await sample())[fixture]
     const state = running ? 'running' : schedulePaused ? 'paused' : 'idle'
     const statusLabel = running ? bot.statusLabel : schedulePaused ? '已暂停' : '已停止'
     return ok({ ...bot, state, statusLabel, schedulePaused, nextRunAt: schedulePaused ? null : bot.nextRunAt })
@@ -22,7 +22,7 @@ function installTidyHost(keepRunning) {
   const bots = service({
     subscribe: quiet,
     getOverview: async () => ok((await sample()).overview),
-    getCompanion: async () => ok((await sample()).tidyListingBot),
+    getCompanion: async () => ok((await sample())[fixture]),
     pause: () => change('pause'),
     resume: () => change('resume'),
     stopRun: () => change('stop'),
@@ -31,6 +31,71 @@ function installTidyHost(keepRunning) {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
+    billing: service({ subscribe: quiet }), recovery: service({}),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
+    domains: { list: async () => ok({ ready: ['bots'], failed: [] }), forSession: () => ({ bots }) },
+  }
+}
+
+/** 正式入口配假主程序。预设还没设置好时不在列表里，选择文件夹只回数量。 */
+function installSetupHost() {
+  if (location.pathname !== '/xingmang/panels/host/index.html' || !location.search.startsWith('?bots-host=')) return
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })) })
+  const session = {
+    authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+  }
+  window.botCalls = []
+  const listeners = new Set()
+  let bot = null
+  let removed = null
+  const overview = () => ({
+    sessionRevision: 1, companions: bot && bot.state !== 'setup-required' ? [bot] : [],
+    needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
+  })
+  function save(change) {
+    bot = { ...bot, ...change }
+    for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision: 1, overview: overview() })
+    return ok(bot)
+  }
+  const record = (name, act) => async (input) => {
+    window.botCalls.push([name, input])
+    return act(input)
+  }
+  const bots = service({
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+    getOverview: async () => {
+      if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
+      if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
+        const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = { ...newsBot, scheduleEnabled: false, scheduleNeedsConfirmation: true, nextRunAt: null }
+      }
+      return ok(overview())
+    },
+    getCompanion: async () => ok(bot),
+    addPreset: record('addPreset', async ({ kind }) => {
+      const { newsSetupBot, tidySetupBot } = await import('/xingmang/panels/fixtures/bots.ts')
+      const news = { topics: [], sites: [], recommendedSources: { available: false, enabled: false } }
+      return save({ ...(kind === 'news' ? { ...newsSetupBot, news } : tidySetupBot), memories: [], scheduleEnabled: false, nextRunAt: null })
+    }),
+    chooseTidyFolder: record('chooseTidyFolder', ({ place }) => save({
+      state: 'idle', folder: { folderId: place, displayName: place === 'other' ? '旧照片' : '下载', allowed: true }, tidyFileCount: place === 'other' ? 17 : 42,
+    })),
+    updateNewsSettings: record('updateNewsSettings', ({ topics, addSite }) => {
+      const sites = addSite ? [{ siteId: 'source', name: '陶艺周报', address: addSite }] : bot.news.sites
+      const news = { ...bot.news, topics: topics ?? bot.news.topics, sites }
+      return save({ news, state: news.topics.length && sites.length ? 'idle' : 'setup-required' })
+    }),
+    updateSettings: record('updateSettings', ({ scheduleEnabled }) => save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })),
+    runNow: record('runNow', () => save({ state: 'running' })),
+    remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
+    undoRemove: record('undoRemove', () => save(removed)),
+  })
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ getSession: async () => ok(session), subscribe: quiet }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
     domains: { list: async () => ok({ ready: ['bots'], failed: [] }), forSession: () => ({ bots }) },
@@ -128,18 +193,141 @@ function installBotsHost() {
 
 export default function register({ check, open, visit }) {
   const openBots = (scenario) => open(scenario, '.bots-page')
+  let installed = false
+  async function enter(page, start = 'empty') {
+    if (!installed) {
+      await page.addInitScript(installSetupHost)
+      installed = true
+    }
+    await page.setViewportSize({ width: 960, height: 560 })
+    await visit(page, `/xingmang/panels/host/index.html?bots-host=${start}`, '.xm-sidebar')
+    await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).click()
+    await page.locator('.bots-body').waitFor()
+  }
+  const button = (page, name) => page.getByRole('button', { name, exact: true })
+  const automatic = (page) => page.getByRole('switch', { name: '自动运行', exact: true })
+  const calls = (page) => page.evaluate(() => window.botCalls)
 
-  async function withTidyHost(shared, keepRunning, test) {
+  async function clickInSmallWindow(control) {
+    await control.scrollIntoViewIfNeeded()
+    const box = await control.boundingBox()
+    assert.ok(box && box.x >= 0 && box.x + box.width <= 960 && box.y >= 0 && box.y + box.height <= 560, `${control} 在小窗口里显示不全`)
+    await control.click()
+  }
+
+  async function runOnce(page, companionId, control, working) {
+    await clickInSmallWindow(control)
+    await working.waitFor()
+    const runs = (await calls(page)).filter(([name]) => name === 'runNow')
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0][1].companionId, companionId)
+    assert.ok(runs[0][1].clientRequestId)
+  }
+
+  check('bot host picks and changes a folder without starting a run until asked', async (page) => {
+    await enter(page)
+    await button(page, '选择文件夹').click()
+    const other = button(page, '选择其他文件夹')
+    await other.waitFor()
+    assert.equal(await automatic(page).count(), 1)
+    assert.equal(await automatic(page).isDisabled(), true)
+    assert.equal(await page.locator('.bots-entry').count(), 0)
+    await page.getByRole('button', { name: /^桌面/ }).waitFor()
+    await page.getByRole('button', { name: /^下载/ }).click()
+    await page.getByText('可整理 42 个文件').waitFor()
+    await clickInSmallWindow(other)
+    await page.getByText('可整理 17 个文件').waitFor()
+    await page.getByRole('heading', { name: /旧照片/ }).waitFor()
+    assert.deepEqual((await calls(page)).map(([name, { clientRequestId, ...input }]) => [name, input]), [
+      ['addPreset', { kind: 'tidy' }],
+      ['chooseTidyFolder', { companionId: 'tidy', place: 'downloads' }],
+      ['chooseTidyFolder', { companionId: 'tidy', place: 'other' }],
+    ])
+    assert.equal(await automatic(page).isEnabled(), true)
+    assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
+    await runOnce(page, 'tidy', button(page, '立即运行'), page.getByRole('heading', { name: '分析文件中' }))
+  })
+
+  check('bot host saves topics and sources before allowing a first edition or an independent schedule', async (page) => {
+    await enter(page)
+    await button(page, '设置关注主题').click()
+    const generate = button(page, '生成首份资讯')
+    const schedule = automatic(page)
+    await generate.waitFor()
+    assert.equal(await generate.isDisabled(), true)
+    const topic = page.getByRole('textbox', { name: '添加主题' })
+    await topic.fill('陶艺')
+    await topic.press('Enter')
+    await button(page, '移除 陶艺').waitFor()
+    assert.equal(await generate.isDisabled(), true)
+    assert.equal(await schedule.count(), 1)
+    assert.equal(await schedule.isDisabled(), true)
+    await page.getByRole('textbox', { name: '添加网站' }).fill('https://example.com/clay')
+    await button(page, '添加').click()
+    await button(page, '移除 陶艺周报').waitFor()
+    await page.locator('.bots-entry').getByText('每日资讯').waitFor()
+    assert.equal(await generate.isEnabled(), true)
+    assert.equal(await schedule.getAttribute('aria-checked'), 'false')
+    await clickInSmallWindow(schedule)
+    const next = page.getByText(/下次运行.*2 月 28 日 8:00/)
+    await next.waitFor()
+    assert.equal(await schedule.getAttribute('aria-checked'), 'true')
+    assert.equal(await page.getByRole('switch', { name: '开机自动启动' }).getAttribute('aria-checked'), 'false')
+    await schedule.click()
+    await next.waitFor({ state: 'detached' })
+    assert.equal(await schedule.getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await calls(page), [
+      ['addPreset', { kind: 'news' }],
+      ['updateNewsSettings', { companionId: 'news', topics: ['陶艺'] }],
+      ['updateNewsSettings', { companionId: 'news', addSite: 'example.com/clay' }],
+      ['updateSettings', { companionId: 'news', scheduleEnabled: true }],
+      ['updateSettings', { companionId: 'news', scheduleEnabled: false }],
+    ])
+    await runOnce(page, 'news', generate, page.locator('.bots-working'))
+  })
+
+  check('bot host lets the customer keep an ambiguous old schedule off without enabling it first', async (page) => {
+    await enter(page, 'unconfirmed')
+    await page.locator('.bots-entry').getByText('每日资讯').click()
+    const hint = page.getByText(/无法确认旧版的自动运行设置/)
+    await hint.waitFor()
+    assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await calls(page), [])
+    await clickInSmallWindow(button(page, '保持关闭'))
+    await hint.waitFor({ state: 'detached' })
+    assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await calls(page), [['updateSettings', { companionId: 'news', scheduleEnabled: false }]])
+  })
+
+  check('bot host cancels removal without a request, then confirms and undoes it', async (page) => {
+    await enter(page, 'saved')
+    await page.locator('.bots-entry').getByText('每日资讯').click()
+    const remove = button(page, '删除 Bot')
+    const dialog = page.getByRole('dialog', { name: '删除 Bot' })
+    await clickInSmallWindow(remove)
+    assert.deepEqual(await calls(page), [])
+    await dialog.getByText(/每日资讯.*停止运行/).waitFor()
+    await button(dialog, '取消').click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await calls(page), [])
+    await remove.click()
+    await clickInSmallWindow(button(dialog, '删除'))
+    await button(page, '撤销').click()
+    await remove.waitFor()
+    assert.deepEqual(await calls(page), [['remove', { companionId: 'news' }], ['undoRemove', { undoToken: 'undo' }]])
+  })
+
+  async function withTidyHost(shared, keepRunning, test, fixture = 'tidyListingBot') {
     await openBots('应用7_Bot_全部Bot')
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage()
     try {
       await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installTidyHost, keepRunning)
+      await page.addInitScript(installTidyHost, { keepRunning, fixture })
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).first().click()
-      await page.locator('.bots-entry').filter({ hasText: '文件整理' }).first().click()
-      await page.getByRole('heading', { name: '分析文件中' }).waitFor()
+      await page.locator('.bots-entry').filter({ hasText: fixture === 'tidyListingBot' ? '文件整理' : '销售对账' }).first().click()
+      await page.getByRole('button', { name: '停止', exact: true }).waitFor()
       await test(page)
     } finally {
       await page.close()
@@ -184,6 +372,7 @@ export default function register({ check, open, visit }) {
   })
 
   check('a second click on run cannot stop the bot just started', async (shared) => {
+    // 现成的 Bot 把「立即运行」放在右边那一栏，只有自己建的会跟「停止」顶替同一个位置。
     await withTidyHost(shared, true, async (page) => {
       const stop = page.getByRole('button', { name: '停止', exact: true })
       await stop.click()
@@ -195,8 +384,8 @@ export default function register({ check, open, visit }) {
       await stop.waitFor()
       await page.mouse.click(...point)
       assert.deepEqual(await page.evaluate(() => window.tidyActions), ['stop', 'run'])
-      assert.equal(await page.getByRole('heading', { name: '分析文件中' }).isVisible(), true)
-    })
+      assert.equal(await stop.isVisible(), true)
+    }, 'salesRunningBot')
   })
 
   check('a second click on pause cannot resume a bot that was analysing files', async (shared) => {

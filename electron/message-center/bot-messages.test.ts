@@ -52,6 +52,7 @@ async function stoppedWithoutBalance(): Promise<string> {
   kit.answer = noBalance
   const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
   unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+  unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
   await until(read(companionId), ({ state }) => state === 'stopped')
   expect((await messages()).unreadCount).toBe(1)
   await center.service.markAllRead()

@@ -98,6 +98,24 @@ export function describeFrequency(schedule: CompanionSchedule): string {
   return schedule.frequency === 'daily' ? '每天' : '工作日'
 }
 
+/** 只有主进程知道上次停在什么时候，以及下一次实际排到了哪一天。 */
+export function resolvePresetSchedule(bot: CompanionDetail) {
+  const { news, schedule, nextRunAt } = bot
+  const ready = bot.state !== 'setup-required' && (bot.kind === 'tidy'
+    ? bot.folder?.allowed === true
+    : news !== null && news.topics.length > 0 && (news.sites.length > 0 || (news.recommendedSources.available && news.recommendedSources.enabled)))
+  // 旧版没有开关字段，能看到下一次运行时间就说明已经开着。
+  const enabled = bot.scheduleEnabled ?? (ready && nextRunAt !== null)
+  const when = `${describeFrequency(schedule)} ${formatTime(schedule.time)}`
+  const next = nextRunAt ? new Date(nextRunAt) : null
+  const hint = !enabled
+    ? `开启后从明天起，${when} 自动运行，不补跑开启前的任务。`
+    : next && Number.isFinite(next.getTime())
+      ? `${when} 自动运行。下次运行 ${formatDate(next)} ${formatClock(next)}。`
+      : `已设为${when} 自动运行，暂未安排下次运行。`
+  return { ready, enabled, hint }
+}
+
 export function changeFrequency(schedule: CompanionSchedule, frequency: CompanionSchedule['frequency']): CompanionSchedule {
   if (schedule.frequency === frequency) return schedule
   const { time } = schedule

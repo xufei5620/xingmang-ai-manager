@@ -226,6 +226,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function payForBot(companionId: string, key: string, request: (target: { readonly companionId: string; readonly clientRequestId: string }) => Reply<CompanionDetail>): Promise<boolean> {
+    if (running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
     return onBot(companionId, key, () => pay(`${companionId}:${key}`, (clientRequestId) => request({ companionId, clientRequestId }), showBot))
   }
 
@@ -355,7 +356,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onRun: (companionId) => payForBot(companionId, 'run', (input) => options.service().runNow(input)),
     onContinue: (companionId) => payForBot(companionId, 'continue', (input) => options.service().continueRun(input)),
     onAnswer: (companionId, requestId, answer) => payForBot(companionId, `answer:${requestId}`, (input) => options.service().answerQuestion({ ...input, requestId, ...answer })),
-    onChooseTidyFolder: (companionId, place) => payForBot(companionId, `folder:${place}`, (input) => options.service().chooseTidyFolder({ ...input, place })),
+    onChooseTidyFolder: (companionId, place) => onBot(companionId, 'choose-folder', async () =>
+      (await call(() => options.service().chooseTidyFolder({ companionId, place, clientRequestId: newId() }), showBot)).ok),
     onStop: (companionId) => urgent(companionId, 'stop', () => options.service().stopRun({ companionId })),
     onPause: (companionId) => urgent(companionId, 'pause', () => options.service().pause({ companionId })),
     onResume: (companionId) => urgent(companionId, 'resume', () => options.service().resume({ companionId })),
@@ -372,6 +374,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return ok
     }),
     onChangeSettings(companionId, change: SettingsChange) {
+      if (change.scheduleEnabled && running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
       const { schedule, ai } = change
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },

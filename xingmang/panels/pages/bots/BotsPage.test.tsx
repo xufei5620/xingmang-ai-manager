@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { CompanionDetail, CompanionTidyPlan } from '../../../core/companion-contract'
-import { botsNow, newsBot, overview, salesAskingBot, salesDoneBot, salesNewFilesBot, salesRunningBot, tidyBot, tidyListingBot, tidyMovingBot, tidySetupBot } from '../../fixtures/bots'
+import { botsNow, emptyOverview, newsBot, newsSetupBot, overview, salesAskingBot, salesDoneBot, salesNewFilesBot, salesRunningBot, tidyBot, tidyListingBot, tidyMovingBot, tidySetupBot } from '../../fixtures/bots'
 import { botsScenarios, extraBotsScenarios } from '../../fixtures/bots-scenarios'
 import { BotsPage } from './BotsPage'
 import type { BotsActions } from './types'
@@ -15,8 +15,12 @@ function render(name: string): string {
   return renderToStaticMarkup(<BotsPage view={scenario.view} overview={scenario.overview} mail={scenario.mail} now={botsNow} back={back} actions={actions} />)
 }
 
-function renderBot(bot: CompanionDetail): string {
-  return renderToStaticMarkup(<BotsPage view={{ page: 'detail', bot }} overview={overview} mail={null} now={botsNow} back={back} actions={actions} />)
+function renderBot(bot: CompanionDetail, list = overview): string {
+  return renderToStaticMarkup(<BotsPage view={{ page: 'detail', bot }} overview={list} mail={null} now={botsNow} back={back} actions={actions} />)
+}
+
+function readSwitch(html: string, label: string): string {
+  return html.match(new RegExp(`<button[^>]*role="switch"[^>]*aria-label="${label}"[^>]*>`))?.[0] ?? ''
 }
 
 function readButton(html: string, label: string): string {
@@ -44,7 +48,91 @@ describe('BotsPage', () => {
   })
 
   it('tells the customer what tidying sends before a folder is chosen', () => {
-    expect(render('应用7_Bot_整理1选择文件夹')).toContain('文件名、大小和日期会发送给 DeepSeek')
+    const html = render('应用7_Bot_整理1选择文件夹')
+    for (const text of ['编号、文件名、大小、修改日期', '设置的记忆', '发送给 DeepSeek', '不发送文件内容或完整路径', '确认前不会移动文件', '会产生费用']) expect(html).toContain(text)
+    expect(html).not.toContain('选择后，文件名')
+  })
+
+  it('explains the schedule and cost without enabling or adding an unfinished preset', () => {
+    for (const [bot, time] of [[newsSetupBot, '每天 8:00'], [tidySetupBot, '每周四 9:00']] as const) {
+      const html = renderBot(bot, { ...emptyOverview, runsWithoutOpening: false })
+      for (const text of ['全部 Bot', '稍后设置', '默认关闭', '从明天起', time, '不补跑', '会产生费用']) expect(html).toContain(text)
+      expect(html).not.toContain('我的 Bot')
+      expect(html).not.toContain('删除 Bot')
+      expect(readSwitch(html, '自动运行')).toContain('aria-checked="false"')
+      expect(readSwitch(html, '自动运行')).toContain('disabled')
+      expect(readSwitch(html, '开机自动启动')).toContain('aria-checked="false"')
+      expect(readSwitch(html, '开机自动启动')).not.toContain('disabled')
+    }
+  })
+
+  it('keeps the topics and only one first edition button when the last source is saved', () => {
+    const html = renderBot({ ...newsSetupBot, state: 'idle', scheduleEnabled: false, nextRunAt: null })
+    expect(html).toContain('添加主题')
+    expect(html).toContain('添加网站')
+    expect(html.match(/生成首份资讯<\/button>/g)).toHaveLength(1)
+    expect(readButton(html, '生成首份资讯')).not.toContain('disabled')
+    expect(html).not.toContain('立即运行')
+    expect(readSwitch(html, '自动运行')).toContain('aria-checked="false"')
+    expect(readSwitch(html, '自动运行')).not.toContain('disabled')
+    expect(html).toContain('删除 Bot')
+    expect(readButton(renderBot(newsSetupBot), '生成首份资讯')).toContain('disabled')
+    expect(renderBot(newsBot).match(/立即运行<\/button>/g)).toHaveLength(1)
+    expect(renderBot(newsBot)).not.toContain('生成首份资讯')
+  })
+
+  it('explains why an unconfirmed old schedule is off and how to turn it on', () => {
+    const bot = { ...newsBot, scheduleEnabled: false, nextRunAt: null, scheduleNeedsConfirmation: true }
+    const html = renderBot(bot)
+    expect(html).toContain('无法确认旧版的自动运行设置')
+    expect(html).toContain('请手动开启')
+    expect(readButton(html, '保持关闭')).not.toBe('')
+    expect(readSwitch(html, '自动运行')).toContain('aria-checked="false"')
+    expect(readSwitch(html, '自动运行')).not.toContain('disabled')
+    expect(renderBot({ ...bot, scheduleEnabled: true })).not.toContain('无法确认旧版')
+  })
+
+  it('uses the saved next run instead of guessing from the frequency or startup setting', () => {
+    const bot = { ...newsBot, schedule: { frequency: 'monthly', day: 31, time: '07:30' }, scheduleEnabled: true, nextRunAt: '2027-02-28T07:30:00' } as const
+    const html = renderBot(bot, { ...overview, runsWithoutOpening: false })
+    expect(html).toContain('每月 31 日 7:30')
+    expect(html).toContain('2 月 28 日 7:30')
+    expect(readSwitch(html, '自动运行')).toContain('aria-checked="true"')
+    expect(readSwitch(html, '自动运行')).not.toContain('disabled')
+    expect(readSwitch(html, '开机自动启动')).toContain('aria-checked="false"')
+    expect(renderBot({ ...bot, scheduleEnabled: false })).not.toContain('2 月 28 日 7:30')
+    expect(renderBot({ ...bot, state: 'paused', nextRunAt: null })).not.toContain('2 月 28 日 7:30')
+    expect(readSwitch(renderBot(newsBot), '自动运行')).toContain('aria-checked="true"')
+    expect(readSwitch(renderBot(salesDoneBot), '自动运行')).toBe('')
+    expect(renderBot(salesDoneBot, emptyOverview)).toContain('删除 Bot')
+    expect(renderBot(salesDoneBot, emptyOverview)).not.toContain('稍后设置')
+  })
+
+  it('shows the selected folder, count, privacy notice and shortcuts before the first paid run', () => {
+    const bot = { ...tidySetupBot, state: 'idle', folder: { folderId: 'pictures', displayName: '旧照片', allowed: true }, tidyFileCount: 17, scheduleEnabled: false, nextRunAt: null } as const
+    const html = renderBot(bot)
+    for (const text of ['旧照片', '可整理 17 个文件', '编号、文件名、大小、修改日期', '设置的记忆', '发送给 DeepSeek', '不发送文件内容或完整路径', '确认前不会移动文件', '会产生费用']) expect(html).toContain(text)
+    for (const label of ['下载', '桌面', '选择其他文件夹']) expect(html).toContain(`<b>${label}</b>`)
+    expect(html.match(/立即运行<\/button>/g)).toHaveLength(1)
+    expect(html.indexOf('会产生费用')).toBeLessThan(html.indexOf('立即运行'))
+    expect(html.indexOf('设置的记忆')).toBeLessThan(html.indexOf('立即运行'))
+    expect(readSwitch(html, '自动运行')).toContain('aria-checked="false"')
+    expect(readSwitch(html, '自动运行')).not.toContain('disabled')
+    const running = renderBot({ ...bot, scheduleEnabled: true, nextRunAt: '2026-12-31T09:00:00' })
+    expect(readSwitch(running, '自动运行')).toContain('aria-checked="true"')
+    expect(running).toContain('下次运行 12 月 31 日 9:00')
+    expect(renderBot({ ...bot, tidyFileCount: 0 })).toContain('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(renderBot({ ...bot, tidyFileCount: null })).not.toContain('可整理 0 个文件')
+    expect(renderBot({ ...bot, tidyFileCount: null })).toContain('文件数量待确认')
+    expect(renderBot({ ...bot, state: 'running' })).not.toContain('立即运行')
+  })
+
+  it('keeps removal available for every joined bot even when setup is incomplete or there is no plan', () => {
+    for (const bot of [newsSetupBot, newsBot, tidySetupBot, tidyBot, salesDoneBot, { ...tidySetupBot, state: 'idle' }, { ...tidySetupBot, state: 'running' }, { ...newsSetupBot, state: 'paused' }] as const) {
+      const html = renderBot(bot)
+      expect(html.match(/删除 Bot<\/button>/g)).toHaveLength(1)
+      expect(html).not.toContain('删除 Bot？')
+    }
   })
 
   it('explains an empty choice beside the folder shortcuts only while waiting for a new choice', () => {
@@ -57,6 +145,8 @@ describe('BotsPage', () => {
     expect(renderBot(tidySetupBot)).not.toContain(message)
     expect(renderBot({ ...bot, state: 'running' })).not.toContain(message)
     expect(renderBot({ ...bot, state: 'queued' })).not.toContain(message)
+    expect(renderBot({ ...bot, tidyFileCount: 2 })).not.toContain(message)
+    expect(renderBot({ ...bot, tidyFileCount: null })).not.toContain(message)
     const paused = renderBot({ ...bot, state: 'paused' })
     expect(paused).toContain(message)
     for (const label of ['下载', '桌面', '选择其他文件夹']) expect(paused).toContain(`<b>${label}</b>`)

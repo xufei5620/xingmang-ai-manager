@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, resolveTidyFolder, type FolderGuardContext } from './tidy-folder'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DirectoryEntryLimitError } from '../bounded-directory'
+import * as relocatedFolders from '../relocated-folders'
+import { createTidyFolderReadError, describeForbiddenFolder, folderDisplayName, listTidyFiles, normalizeFolderName, resolveTidyFolder, type FolderGuardContext } from './tidy-folder'
 import { listSourceFiles } from './source-files'
 
 const windows: FolderGuardContext = { platform: 'win32', home: 'C:\\Users\\li', ownFolders: ['C:\\Users\\li\\AppData\\Roaming\\xingmang'] }
@@ -44,6 +46,69 @@ describe('normalizeFolderName', () => {
   it('accepts plain names and refuses ones a system cannot use', () => {
     expect(normalizeFolderName(' 合同和报价 ')).toBe('合同和报价')
     for (const name of ['', '..', '.git', 'a/b', 'a\\b', 'CON', 'nul.txt', 'a:b', '尾点.', '长'.repeat(21), 'a\u202eb']) expect(normalizeFolderName(name)).toBeNull()
+  })
+})
+
+describe('folder access on macOS', () => {
+  const denied = {
+    name: 'BotStepError', reason: 'folder-unavailable', step: '读取文件夹',
+    message: '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许星芒访问这个文件夹，再试一次。',
+  }
+
+  function failed(code: string): Error {
+    return Object.assign(new Error(`${code} /Users/li/Downloads/私人文件`), { code })
+  }
+
+  beforeEach(() => {
+    // Keep the POSIX paths virtual even on a Windows host. ENOENT lets the
+    // path guard stop at the first missing component before the mocked open.
+    vi.spyOn(relocatedFolders, 'resolveRelocatedPath').mockImplementation((folder) => folder)
+    vi.spyOn(fs.realpathSync, 'native').mockImplementation((folder) => String(folder))
+    vi.spyOn(fs, 'readdirSync').mockReturnValue([])
+    vi.spyOn(fs, 'lstatSync').mockImplementation(() => { throw failed('ENOENT') })
+  })
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('keeps a specific missing-folder message unless the Mac denied access', () => {
+    const missing = '没有找到“桌面”文件夹'
+    expect(createTidyFolderReadError(failed('ENOENT'), mac, missing).message).toBe(missing)
+    expect(createTidyFolderReadError(failed('EACCES'), mac, missing)).toMatchObject(denied)
+    expect(createTidyFolderReadError(failed('EACCES'), windows, missing).message).toBe(missing)
+  })
+
+  it.each(['EPERM', 'EACCES'])('explains %s while checking the path without revealing it', (code) => {
+    vi.mocked(fs.lstatSync).mockImplementation(() => { throw failed(code) })
+    expect(() => resolveTidyFolder('/Users/li/Desktop', mac)).toThrow(expect.objectContaining(denied))
+  })
+
+  it('never opens a rejected path even when the error disappears on the next check', async () => {
+    vi.mocked(fs.lstatSync).mockImplementationOnce(() => { throw failed('EIO') })
+    const open = vi.spyOn(fs.promises, 'opendir').mockRejectedValue(failed('EPERM'))
+    await expect(listTidyFiles('/Users/li/Desktop', mac, 0)).rejects.toMatchObject({ reason: 'folder-unavailable', message: '无法读取这个文件夹' })
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it.each(['EPERM', 'EACCES'])('explains %s when listing a folder without revealing the path', async (code) => {
+    vi.spyOn(fs.promises, 'opendir').mockRejectedValue(failed(code))
+    await expect(listTidyFiles('/Users/li/Downloads', mac, 0)).rejects.toMatchObject(denied)
+  })
+
+  it.each(['ENOENT', 'EIO'])('does not suggest a permission change for %s', async (code) => {
+    vi.spyOn(fs.promises, 'opendir').mockRejectedValue(failed(code))
+    await expect(listTidyFiles('/Users/li/Desktop', mac, 0)).rejects.toMatchObject({ reason: 'folder-unavailable', message: '无法读取这个文件夹' })
+  })
+
+  it('keeps the directory limit separate from permission errors', async () => {
+    vi.spyOn(fs.promises, 'opendir').mockRejectedValue(new DirectoryEntryLimitError('文件夹', 20_000))
+    await expect(listTidyFiles('/Users/li/Desktop', mac, 0)).rejects.toMatchObject({ reason: 'folder-not-allowed', message: '文件夹里的文件太多，请先选择小一些的文件夹' })
+  })
+
+  it('does not suggest Mac settings on other systems', async () => {
+    vi.spyOn(fs.promises, 'opendir').mockRejectedValue(failed('EPERM'))
+    for (const context of [windows, { ...mac, platform: 'linux' as const }]) {
+      const folder = context === windows ? 'C:\\Users\\li\\Desktop' : '/Users/li/Desktop'
+      await expect(listTidyFiles(folder, context, 0)).rejects.toMatchObject({ reason: 'folder-unavailable', message: '无法读取这个文件夹' })
+    }
   })
 })
 
