@@ -164,6 +164,14 @@ describe('payment method names', () => {
     expect(toPaymentRecord({ ...payment, methodType: 'alipay', methodName: '微信支付' }, context).methodLabel).toBe('微信支付')
   })
 
+  it('does not infer a number from a different raw name with the same translation', () => {
+    const methods = [method('alipay', 'alipay'), method('alipay_direct', '支付宝')]
+    const context = { siteId: 'xm', methods, newBalance: null, plan: null, today: '2026-12-20' } as unknown as Parameters<typeof toPaymentRecord>[1]
+    expect(toPaymentRecord(payment, context).methodLabel).toBe('支付宝')
+    expect(toPaymentRecord({ ...payment, methodName: 'alipay' }, context).methodLabel).toBe('支付宝 1')
+    expect(toPaymentRecord(payment, { ...context, methods: [] }).methodLabel).toBe('支付宝')
+  })
+
   it('leaves the names of the other account service alone', () => {
     const stripe = { ...method('stripe', 'stripe'), provider: 'epay' }
     expect(names('api', stripe, method('alipay', '支付宝'), method('alipay_direct', '支付宝'))).toEqual([['stripe', 'stripe'], ['alipay', '支付宝'], ['alipay_direct', '支付宝']])
@@ -343,6 +351,24 @@ describe('payment controller', () => {
     ...payment, tradeNo: 'USR10', stage: 'unconfirmed', statusRevision: 6,
     confirmation: { quoted: { amount: 17.64, currency: 'CNY' } },
   }
+
+  it('associates the chosen menu only with a new order, including one awaiting a price check', async () => {
+    const f = controllerFixture()
+    const remember = vi.fn()
+    const blocked = uiErr('BACKEND_GUARD_BLOCKED', '请先核对。', { retryable: false })
+    await f.controller.place(async () => blocked, remember)
+    expect(remember).not.toHaveBeenCalled()
+    await f.controller.place(async () => {
+      f.push(held)
+      return blocked
+    }, remember)
+    expect(remember).toHaveBeenCalledExactlyOnceWith(held.tradeNo)
+    const nextMenu = vi.fn()
+    await f.controller.place(f.placed, nextMenu)
+    expect(nextMenu).not.toHaveBeenCalled()
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
 
   it.each(['waiting', 'confirming', 'unconfirmed'] as const)('allows the first click while an unpaid %s dismissal is being echoed', async (stage) => {
     const prior = { ...payment, stage }

@@ -462,6 +462,27 @@ describe('billing adapter in an account-scoped host', () => {
     }
   })
 
+  it.each([
+    ['alipay', '支付宝 2', '支付宝'],
+    ['alipay', '支付宝', '支付宝 2'],
+    ['stripe', 'Stripe', '外卡'],
+  ])('checks the original %s name even if the button can still look the same (%s to %s)', async (type, before, after) => {
+    const { service, client, info, window } = fixture()
+    const method = info.paymentMethods.find(item => item.type === type)!
+    method.name = before
+    info.paymentMethods.unshift({ ...info.paymentMethods[0], type: 'alipay_direct', name: '支付宝' })
+    await service.topup.getTopupInfo()
+    method.name = after
+    const input = { ...topup, paymentMethod: type }
+    expect(await service.topup.createTopupPayment(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(client.createTopupPayment).not.toHaveBeenCalled()
+    expect(window.openUrl).not.toHaveBeenCalled()
+    await service.topup.getTopupInfo()
+    info.paymentMethods.reverse()
+    expect(await service.topup.createTopupPayment(input)).toMatchObject({ ok: true })
+    expect(client.createTopupPayment).toHaveBeenCalledExactlyOnceWith(input)
+  })
+
   it.each(['discount', 'multiplier', 'threshold', 'price', 'name'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {
     const { service, client, info, window } = fixture()
     if (change !== 'discount') info.creditMultiplier = 1.2

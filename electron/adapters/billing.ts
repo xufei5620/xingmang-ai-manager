@@ -380,8 +380,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
       const previousMethod = offer?.info.paymentMethods.find(m => m.provider === provider && m.type === parsed.paymentMethod)
       if (offer && (!scope.active(offer.lease) || !previousMethod || previousMethod.currency !== method.currency
-        // 名字变了，客户点的就不一定是现在这条。Stripe 那条的名字不跟着后台变。
-        || (!byStripe && previousMethod.displayName !== method.name)
+        // 用两次站点原名核对。界面上的固定名称和重名序号都不能证明渠道没变。
+        || previousMethod.displayName !== method.name
         || offer.info.discounts[parsed.amount] !== info.discounts[parsed.amount]
         || offer.info.creditMultiplier !== info.creditMultiplier
         || (parsed.amount >= (offer.info.creditUnknownFrom ?? Infinity)) !== (parsed.amount >= (info.creditUnknownFrom ?? Infinity)))) {

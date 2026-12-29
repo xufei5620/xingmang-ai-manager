@@ -15,6 +15,20 @@ import { createPaymentController, type PaymentController, type PaymentController
 type Payments = PaymentControllerOptions['payments']
 const dismissedPayments = new WeakMap<Payments, PaymentControllerOptions['dismissed']>()
 
+// 跟弹窗一样按本次登录隔离。只记能认出单号的那次选择，切页能接回，重登后不猜序号。
+const checkoutMethods = new WeakMap<Payments, Map<string, PaymentContext['methods']>>()
+
+function rememberMethods(payments: Payments, tradeNo: string, methods: PaymentContext['methods']) {
+  let orders = checkoutMethods.get(payments)
+  if (!orders) {
+    orders = new Map()
+    checkoutMethods.set(payments, orders)
+  }
+  orders.set(tradeNo, methods)
+  // 主程序只保留最近 20 笔付款。
+  if (orders.size > 20) orders.delete(orders.keys().next().value!)
+}
+
 function dismissedFor(payments: Payments) {
   let dismissed = dismissedPayments.get(payments)
   if (!dismissed) {
@@ -77,7 +91,12 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
 
   function pay(order: PlaceOrder) {
-    void controller.place(order)
+    void controller.place(order, (tradeNo) => rememberMethods(domains.payments, tradeNo, options.methods))
+  }
+
+  function record(snapshot: PaymentSnapshot, newBalance: number | null) {
+    const methods = checkoutMethods.get(domains.payments)?.get(snapshot.tradeNo) ?? []
+    return toPaymentRecord(snapshot, { siteId: options.siteId, methods, newBalance, plan: options.findPlan?.(snapshot) ?? null, today: options.today })
   }
 
   const { payment } = state
@@ -85,7 +104,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
   const dialog = payTwice
     ? (
         <PayTwiceDialog
-          payment={toPaymentRecord(payTwice, { siteId: options.siteId, methods: options.methods, newBalance: null, plan: options.findPlan?.(payTwice) ?? null, today: options.today })}
+          payment={record(payTwice, null)}
           onCopy={(text) => copyText(text, showToast)}
           onPayAnyway={() => controller.answerPayTwice(true, payTwice)}
           onCancel={() => controller.answerPayTwice(false, payTwice)}
@@ -94,7 +113,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     : payment && state.open
     ? (
         <PaymentDialog
-          payment={toPaymentRecord(payment, { siteId: options.siteId, methods: options.methods, newBalance: state.newBalance, plan: options.findPlan?.(payment) ?? null, today: options.today })}
+          payment={record(payment, state.newBalance)}
           previousBalance={state.previousBalance}
           canReopen={payment.canReopen}
           busy={state.busy || state.placing}

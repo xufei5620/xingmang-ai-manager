@@ -162,7 +162,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const { choice, customAmount } = picked ?? (prefill && initial ? pickAmount(prefill.amount, initial.amountOptions) : { choice: null, customAmount: '' })
   const amount = resolveTopupAmount(choice, customAmount)
   const { info, amounts, methods, tiers: quotedTiers, quote: listedQuote, retryQuote, queue, latest, updateOffer } = useQuotes(billing, initial, siteId, amount, choice === 'custom')
-  const method = methods.find(({ id }) => id === pickedMethodId) ?? methods[0]
+  const method = pickedMethodId === null ? methods[0] : methods.find(({ id }) => id === pickedMethodId)
   const methodId = method?.id ?? null
   const pricedOnPage = method?.pricedOnPage === true
   const quote = pricedOnPage ? pagePricedQuote : listedQuote
@@ -195,6 +195,8 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
 
   function pay(value: number, paymentMethod: string) {
     if (!info || quote.status !== 'ready' || value !== amount || paymentMethod !== methodId) return
+    // 默认勾选也代表客户这次的选择。刷新名单时保留渠道，撤掉了就等客户重选。
+    setPickedMethodId(paymentMethod)
     const current = latest.capture()
     // 旧单确认、重新支付也要走到这一步才核价。赠送变化可能不影响报价。
     flow.pay(() => {
@@ -212,10 +214,13 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         if (!fresh.ok) return stopPayment('暂时无法核对充值金额，请稍后重试。')
         const freshMethod = toTopupMethods(fresh.data, siteId).find((item) => item.id === paymentMethod)
         const provider = pricedOnPage ? 'stripe' : 'epay'
-        const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === provider && item.type === paymentMethod)?.currency
+        const channel = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === provider && item.type === paymentMethod)
+        const shown = channel(info)
+        const checked = channel(fresh.data)
         const next = price === null ? pagePricedQuote : toTopupQuote(value, fresh.data, price, siteId)
-        if (!freshMethod || freshMethod.label !== method?.label || value < Math.max(fresh.data.minTopup, freshMethod.minimum)
-          || currency(info) !== currency(fresh.data)
+        // 同名序号只在这张名单里有效。换序不算改名，站点增删同一个数字却必须重核。
+        if (!freshMethod || !shown || !checked || shown.displayName !== checked.displayName
+          || value < Math.max(fresh.data.minTopup, freshMethod.minimum) || shown.currency !== checked.currency
           || resolveTopupCurrency(info) !== resolveTopupCurrency(fresh.data)
           || next.credited !== quote.credited || next.bonus !== quote.bonus || next.payableUnknown !== quote.payableUnknown) {
           setPicked(pickAmount(value, fresh.data.amountOptions))

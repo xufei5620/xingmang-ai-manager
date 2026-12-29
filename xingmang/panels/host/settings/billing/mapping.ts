@@ -76,10 +76,10 @@ function nameMethods(methods: readonly TopupPaymentMethod[], siteId: AccountSite
   })
 }
 
-/** 付款弹窗上的名字跟按钮同一个，序号也在。那条渠道已经不在、或者改了名的，照下单时记的写。 */
+/** 只能从下单时的名单认序号。原名对不上、认不准是哪一条时，只写回执上的名字。 */
 function resolvePaymentLabel({ methodType, methodName }: Pick<PaymentSnapshot, 'methodType' | 'methodName'>, methods: readonly TopupPaymentMethod[], siteId: AccountSite): string {
-  const name = resolveMethodLabel(methodType, methodName, siteId)
-  return nameMethods(methods, siteId).find((item) => item.method.type === methodType && item.name === name)?.label ?? name
+  const matches = nameMethods(methods, siteId).filter(({ method }) => method.type === methodType && method.displayName === methodName)
+  return matches.length === 1 ? matches[0].label : resolveMethodLabel(methodType, methodName, siteId)
 }
 
 export function toCurrency(code: string): Currency | null {
@@ -148,7 +148,7 @@ function describePurchasedQuota(plan: PlanOption | null): { quotaLabel: string; 
 export interface PaymentContext {
   /** 付款方式的名字跟着账号走，还没读到是 null。 */
   readonly siteId: AccountSite
-  /** 站点给的全部付款方式，弹窗上的名字要跟按钮对得上。 */
+  /** 客户提交这笔订单时看到的名单，没有记录就传空数组，不能拿今天的顺序补号。 */
   readonly methods: readonly TopupPaymentMethod[]
   /** 到账以后重新读到的余额，没读到是 null。 */
   readonly newBalance: number | null
