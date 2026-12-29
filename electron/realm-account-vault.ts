@@ -79,6 +79,8 @@ interface VaultDocument {
   readonly version: 2
   readonly activeId: string | null
   readonly accounts: readonly RealmSavedAccount[]
+  // 恢复被拒的账号可能已从 accounts 移除。只留调度需要的账号范围，不留另一份登录信息。
+  readonly expiredScheduleScopes?: readonly string[]
   readonly legacyMigrated?: boolean
   readonly loginHints?: readonly LoginHint[]
   // Keep loginHints unique by identifier for older clients and login routing.
@@ -102,7 +104,9 @@ export interface RealmAccountVault {
   list(): Promise<RealmAccountSummary[]>
   active(): Promise<RealmSavedAccount | null>
   get(owner: RealmAccountOwner): Promise<RealmSavedAccount | null>
-  activate(account: RealmSavedAccount, identifier?: string): Promise<void>
+  /** Only a committed activation consumes this owner's pending schedule marker. */
+  activate(account: RealmSavedAccount, identifier?: string): Promise<'skip-catch-up' | void>
+  expireSession(owner: RealmAccountOwner, record: 'remove' | 'keep'): Promise<void>
   /** Routing preference only; this must never restore credentials or authenticate. */
   preferredLoginSite(identifier: string): Promise<'solov' | 'solov-api' | null>
   latestLoginHint(): Promise<RealmLoginHintSummary | null>
@@ -167,6 +171,18 @@ function parseLoginHints(value: unknown): readonly LoginHint[] | undefined {
   })
   if (new Set(hints.map((hint) => hint.identifier)).size !== hints.length) throw new RealmAccountError('INVALID')
   return Object.freeze(hints)
+}
+
+function parseExpiredScheduleScopes(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.some(scope => typeof scope !== 'string' || !/^[a-f0-9]{64}$/.test(scope))
+    || new Set(value).size !== value.length) throw new RealmAccountError('INVALID')
+  return value
+}
+
+function withoutSession(data: VaultDocument, id: string | null): VaultDocument {
+  return { ...data, legacyMigrated: true, activeId: data.activeId === id ? null : data.activeId,
+    accounts: data.accounts.filter((entry) => realmOwnerKey(entry) !== id) }
 }
 
 function recordLoginHint(data: VaultDocument, next: LoginHint): Pick<VaultDocument, 'loginHints' | 'otherRealmLoginHints'> {
@@ -239,6 +255,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       if (otherRealmLoginHints?.some(other => !loginHints?.some(hint =>
         hint.identifier === other.identifier && hint.realmId !== other.realmId))) throw new Error()
       return { version: 2, activeId: data.activeId as string | null, accounts,
+        expiredScheduleScopes: parseExpiredScheduleScopes(data.expiredScheduleScopes),
         ...(data.legacyMigrated === undefined ? {} : { legacyMigrated: data.legacyMigrated }),
         ...(loginHints === undefined ? {} : { loginHints }),
         ...(otherRealmLoginHints === undefined ? {} : { otherRealmLoginHints }) }
@@ -367,7 +384,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
     activate: (account: RealmSavedAccount, identifier?: string) => {
       const captured = parseRealmSavedAccount(account)
       const normalized = identifier === undefined ? undefined : normalizeRealmLoginIdentifier(identifier)
-      return enqueue(async () => {
+      return enqueue<'skip-catch-up' | void>(async () => {
         const data = await read()
         const id = realmOwnerKey(captured)
         const accounts = data.accounts.filter((entry) => realmOwnerKey(entry) !== id)
@@ -375,10 +392,24 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
         const hints = normalized === undefined ? {} : recordLoginHint(data, {
           identifier: normalized, realmId: captured.realmId, userId: captured.userId,
         })
-        // Account, active pointer and routing preference have one commit
-        // point. Failed authentication or failed disk writes cannot retarget
-        // the next login. Logout/forget retain only this non-secret preference.
-        await write({ ...data, ...hints, legacyMigrated: true, activeId: id, accounts: [...accounts, captured] })
+        // Commit the active pointer, routing preference and schedule marker together.
+        // A failed login or disk write must leave the next attempt's marker intact.
+        const pending = new Set(data.expiredScheduleScopes)
+        const skipCatchUp = pending.delete(realmStorageScope(captured))
+        await write({ ...data, ...hints, legacyMigrated: true, activeId: id, accounts: [...accounts, captured],
+          expiredScheduleScopes: pending.size ? [...pending] : undefined })
+        if (skipCatchUp) return 'skip-catch-up'
+      })
+    },
+    expireSession: (owner: RealmAccountOwner, record: 'remove' | 'keep') => {
+      const id = realmOwnerKey(owner)
+      const scope = realmStorageScope(owner)
+      return enqueue(async () => {
+        const data = await read()
+        const scopes = new Set(data.expiredScheduleScopes)
+        if (record === 'keep' && scopes.has(scope)) return
+        scopes.add(scope)
+        await write({ ...(record === 'remove' ? withoutSession(data, id) : data), expiredScheduleScopes: [...scopes] })
       })
     },
     updateSession: (account: RealmSavedAccount) => {
@@ -409,9 +440,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       const expectedId = owner === undefined ? undefined : realmOwnerKey(owner)
       return enqueue(async () => {
         const data = await read()
-        const id = expectedId ?? data.activeId
-        await write({ ...data, legacyMigrated: true, activeId: data.activeId === id ? null : data.activeId,
-          accounts: data.accounts.filter((entry) => realmOwnerKey(entry) !== id) })
+        await write(withoutSession(data, expectedId ?? data.activeId))
       })
     },
     forget: (owner: RealmAccountOwner) => {
