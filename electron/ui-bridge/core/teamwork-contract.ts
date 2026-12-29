@@ -96,6 +96,11 @@ export type TeamworkInterruptionKind =
   | 'insufficient-balance'
   | 'no-available-account'
   | 'model-unavailable'
+  | 'tool-not-installed'
+  | 'tool-not-configured'
+  | 'subscription-limit'
+  | 'chat-allowance-limit'
+  | 'response-failed'
   | 'tool-exited'
   | 'app-restarted'
   | 'unknown-error'
@@ -198,6 +203,8 @@ export interface TeamworkSnapshot {
   readonly coordinatorProviderId: string
   /** 最近列清单时被拒绝的主 AI 不作为下一组分工的默认选择。 */
   readonly coordinatorRejected?: boolean
+  /** 这组里被拒绝后还没成功列出清单的各家，只用来排除默认选择。 */
+  readonly rejectedCoordinatorIds?: ReadonlyArray<string>
   /** 只表示这次失败的清单可能已扣费，不代表确认扣费。 */
   readonly planMayHaveCharged?: boolean
   readonly permissionMode: ChatPermissionMode
@@ -263,6 +270,7 @@ export interface TeamworkListItem {
   readonly status: TeamworkStatus
   readonly coordinatorProviderId: string
   readonly coordinatorRejected?: boolean
+  readonly rejectedCoordinatorIds?: ReadonlyArray<string>
   readonly folderName: string
   readonly updatedAt: string
   /** 停下来等客户、或者做完了，是哪一次：时间变了不变，又停下来、又做完才换一个。消息中心靠它分辨读没读过，还在做的不写。 */
