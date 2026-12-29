@@ -218,7 +218,11 @@ function sessionOf(userId: number) {
 
 const fake = createFakeBridge({
   chat: {
-    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex')])),
+    listProviders: async () => ok(createFakeCatalog([
+      createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' } }),
+      createFakeProvider('dsh', { displayName: 'DeepSeek', permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'full-access'], defaultMode: 'ask' } }),
+      createFakeProvider('claude', { permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'auto', 'full-access'], defaultMode: 'ask' } }),
+    ])),
     listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200_000, drafts: [] }),
     saveDraft: async () => ok({ kept: true }),
   },

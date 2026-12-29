@@ -145,7 +145,15 @@ export function EffortMenu({ provider, selection, onChange }: SelectionMenuProps
   )
 }
 
-export function PermissionMenu({ provider, selection, onChange }: SelectionMenuProps) {
+// 分工由 decidePermission 统一确认操作，不采用主 AI 在普通对话里的放行规则。
+function describeTeamworkPermission(id: string): string {
+  if (id === 'ask') return '写入清单外的文件、移动或删除文件、运行命令前都需您确认'
+  // Claude Code 的“计划”只切换交互方式，不会改掉原先选择的权限。
+  if (id === 'plan') return '沿用已选的文件权限。删除文件和运行命令前仍需您确认'
+  return '可自动写入和移动工作文件夹内的普通文件。删除文件和运行命令前仍需您确认'
+}
+
+export function PermissionMenu({ provider, selection, onChange, teamworkEnabled = false }: SelectionMenuProps & { teamworkEnabled?: boolean }) {
   const { permission: current } = resolveComposer(provider, selection)
   return (
     <div className="composer-permissions">
@@ -154,7 +162,7 @@ export function PermissionMenu({ provider, selection, onChange }: SelectionMenuP
           key={permission.id}
           selected={permission.id === current?.id}
           title={permission.name}
-          detail={permission.description}
+          detail={teamworkEnabled ? describeTeamworkPermission(permission.id) : permission.description}
           leading={<span className={classNames('xm-choice-icon', permission.risky && 'risky')}><Icon name={permission.icon} size={18} /></span>}
           onSelect={() => onChange({ permissionId: permission.id })}
         />
