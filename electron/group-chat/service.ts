@@ -14,6 +14,7 @@ import {
   previewUndoAdoption,
   inspectTarget,
   keepAdoptionAsIs,
+  pendingPreviewFiles,
   readJournal,
   recoverAdoption,
   UnrestoredError,
@@ -173,6 +174,10 @@ const maximumPictures = 24
 const maximumPageFileBytes = 32 * 1024 * 1024
 
 interface LiveMember {
+  /** 只确认正在看的这一次选择，换版和重开都重新问。 */
+  replacePreviewId: string
+  /** 回执有时晚于停止事件，明确收到的那一轮不再重发。 */
+  sendAccepted: boolean
   preparePercent: number
   /** 进度文字可能连续相同。每次用新的对象，拒绝回话才认得出是不是原来那一步。 */
   activity: { readonly label: string } | null
@@ -214,7 +219,7 @@ interface LiveGroup {
   /** 写入没成、还欠着没退回去的文件。 */
   unrestored: readonly string[]
   /** 为什么还没退，unrestored 不空时才有。 */
-  holdReason: GroupChatUnrestoredReason | null
+  holdReason: GroupChatUnrestoredReason | 'preview' | null
   /** 读不了、文件夹不在，还没看清楚的那几笔，按写入编号记。客户点「重试」只是再看一遍，不算同意改回。 */
   readonly unseen: Set<string>
   /** 最近一次撤销、改回时留着没动的文件，和它们所在的文件夹。那以后群聊可能已经换到别的文件夹了。 */
@@ -336,8 +341,14 @@ function oldVersionRequest(providerId: string, createdAt: string, rounds: readon
   return request
 }
 
+function needsReplacementConfirmation(member: StoredMember): boolean {
+  return member.restoreVersion !== null && member.workReady && member.workVersion === null && !member.resultUnsaved
+}
+
 function createLiveMember(): LiveMember {
   return {
+    replacePreviewId: shortId(),
+    sendAccepted: false,
     preparePercent: 0,
     activity: null,
     answer: null,
@@ -543,11 +554,19 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       record.pendingAdoption = null
       return 'recorded'
     }
-    if (journal?.phase === 'undoing') return 'unfinished'
+    if (journal?.phase === 'undoing' || journal?.pendingPreview) return 'unfinished'
     if (journal?.phase !== 'undone') return 'settled'
     record.adoptions.pop()
     record.ledger = journal.ledgerBefore
     return 'recorded'
+  }
+
+  /** 先前的清单没确认过这几个文件。只给重新预览的入口，不把「重试」当成同意改回。 */
+  function requireUndoPreview(group: LiveGroup, journal: AdoptionJournal | null): boolean {
+    if (journal?.phase !== 'applied' || !journal.pendingPreview) return false
+    group.unrestored = pendingPreviewFiles(journal)
+    group.holdReason = 'preview'
+    return true
   }
 
   /**
@@ -561,12 +580,21 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     let reverted: Pick<RevertResult, 'restored' | 'changed'> = { restored: 0, changed: [] }
     const adoptionRoot = scope.store.adoptionRoot(record.groupId, pending.adoptionId)
     const journal = await readJournal(adoptionRoot)
+    if (requireUndoPreview(group, journal)) {
+      emit(scope, group)
+      throw new UnrestoredError(group.unrestored)
+    }
     if (!record.pendingAdoption && journal?.phase !== 'undoing') return null
     if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
-      const { blocked, restored, changed, reason } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: confirmed && !group.unseen.has(pending.adoptionId) }))
+      const { blocked, restored, changed, reason, journal: recovered } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: confirmed && !group.unseen.has(pending.adoptionId) }))
       reverted = { restored, changed }
       group.holdReason = noteHold(group, pending.adoptionId, reason)
       group.unrestored = blocked
+      if (requireUndoPreview(group, recovered)) {
+        emit(scope, group)
+        if (confirmed) return reverted
+        throw new UnrestoredError(group.unrestored)
+      }
       if (blocked.length > 0) {
         emit(scope, group)
         // 刚才读不了、现在读得了，才看出要客户定：横条已经换了说法，不算失败。
@@ -595,7 +623,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return shown ? { noticeId: shown.noticeId, reason: shown.reason } : null
     }
     const adoptionId = (record.pendingAdoption ?? record.adoptions.at(-1))?.adoptionId
-    if (unrestored.length === 0 || adoptionId === undefined) return null
+    if (unrestored.length === 0 || adoptionId === undefined || holdReason === 'preview') return null
     return { noticeId: adoptionId, reason: folderMissing ? 'missing' : holdReason ?? 'busy' }
   }
 
@@ -679,6 +707,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (!journal || verdict === 'gone' || verdict === 'other') return false
     const { owed: _owed, ...placement } = earlier
     Object.assign(record, placement, { ledger: journal.ledgerAfter })
+    requireUndoPreview(group, journal)
     group.folderMissing = false
     return true
   }
@@ -708,7 +737,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
             blockedFolders.set(adoptionId, { noticeId: adoptionId, name: earlier.folderName ?? record.title, unrestoredFiles: result.blocked, reason: reason ?? 'busy' })
             continue
           }
-          current = await settleEarlier(scope, record.groupId, earlier, journal)
+          if (result.journal?.pendingPreview) {
+            // 原来的清单要等切回该文件夹后才能重新确认。在此之前不销账。
+            if (record.adoptions.length > 0 || record.pendingAdoption !== null) {
+              blockedFolders.set(adoptionId, { noticeId: adoptionId, name: earlier.folderName ?? record.title, unrestoredFiles: pendingPreviewFiles(result.journal), reason: 'busy' })
+              continue
+            }
+          } else current = await settleEarlier(scope, record.groupId, earlier, journal)
           record.earlierFolders = record.earlierFolders?.flatMap((folder) => folder !== earlier ? [folder] : current.adoptions.length > 0 ? [current] : [])
           changed = true
         }
@@ -770,9 +805,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await visitEarlier(scope, group)
       return
     }
-    await settleRecords(scope, record.groupId, record)
+    const outcome = await settleRecords(scope, record.groupId, record)
     group.unrestored = []
     group.holdReason = null
+    if (outcome === 'unfinished') requireUndoPreview(group, await latestJournal(scope, record.groupId, record))
     await save(scope, group)
   }
 
@@ -794,8 +830,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     try {
       const journal = await latestJournal(scope, groupId, placement)
       if (!journal) return await listWritten(scope, groupId, latest)
-      if (journal.phase !== 'applying' && journal.phase !== 'undoing') return []
-      return journal.operations.filter((operation) => operation.backup !== null && (!shown || shown.includes(operation.path))).map((operation) => operation.path)
+      if (journal.phase !== 'applying' && journal.phase !== 'undoing' && !journal.pendingPreview) return []
+      const waiting = new Set(journal.pendingPreview)
+      return journal.operations.filter((operation, index) => operation.backup !== null && (waiting.has(index)
+        || (journal.phase !== 'applied' && (!shown || shown.includes(operation.path))))).map((operation) => operation.path)
     } catch (error) {
       if (!(error instanceof DamagedJournalError)) throw error
       return listWritten(scope, groupId, latest)
@@ -831,7 +869,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     await settlePending(scope, group).catch((error: unknown) => {
       // 写入记录坏了的，等到什么时候也恢复不了，不能让客户连群聊都删不掉。
       if (error instanceof DamagedJournalError) return
-      if (!(error instanceof UnrestoredError) || group.holdReason === 'busy') throw error
+      if (!(error instanceof UnrestoredError) || group.holdReason === 'busy' || group.holdReason === 'preview') throw error
     })
     for (const { reason, unrestoredFiles } of group.earlierBlocked.values()) if (reason === 'busy') throw new UnrestoredError(unrestoredFiles)
     const unseen = (await listLoss(scope, group)).filter((file) => !group.lossShown.has(file))
@@ -898,6 +936,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         return version
       }),
       currentVersion: member.currentVersion,
+      ...(!busyStates.has(member.state) && needsReplacementConfirmation(member) ? { replacePreviewId: live.replacePreviewId } : {}),
       answer: live.answer,
       failure: pending ? groupChatFailure(unsavedAnswerError(live)) : member.failure,
       hasProgress: pending || member.hasProgress,
@@ -943,6 +982,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         ...(canStopOthers ? { stopOthersId: adoption.adoptionId } : {}),
       } : null,
       unrestoredFiles: group.unrestored,
+      ...(group.unrestored.length > 0 && !record.pendingAdoption && adoption ? { undoPending: true } : {}),
       unrestoredReason: notice?.reason ?? null,
       unrestoredNoticeId: notice?.noticeId ?? null,
       earlierFolder: [...group.earlierBlocked.values()][0] ?? null,
@@ -1180,6 +1220,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       })
       member.workReady = true
       member.workVersion = version
+      member.restoredVersion = version ?? undefined
       member.restoreVersion = null
     }
     await removeTree(path.join(workRoot, referenceDirectoryName))
@@ -1348,6 +1389,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.answer = null
     live.answerUnsaved = false
     live.answering = false
+    live.sendAccepted = false
     live.earlyEvents = []
     live.listening = true
     emit(scope, group)
@@ -1379,6 +1421,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.earlyEvents = null
     if (outcome.status === 'accepted') {
       live.turnId = outcome.turnId
+      live.sendAccepted = true
       confirmDelivery(scope, group, member)
       for (const event of early) applyTurnEvent(scope, group, member, live, event)
       if (signal.aborted && live.listening) await requestStop(target)
@@ -1398,8 +1441,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return
     }
     for (const event of early) applyTurnEvent(scope, group, member, live, event)
-    // 已经有它的消息，就是收到了。
-    if (live.turnId !== null || !live.listening) return
+    // 等待工具退出也有轮次编号，要等真正的回话才能算送达。
+    if (!member.sendUnsettled || !live.listening) return
     // 工具可能收到了、正在做。先让它停稳：没停稳就还算在忙，不派新活，换账号和退出时也不会漏掉它。
     member.state = 'stopping'
     emit(scope, group)
@@ -1419,16 +1462,17 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   function confirmDelivery(scope: Scope, group: LiveGroup, member: StoredMember): void {
     if (!member.sendUnsettled) return
     delete member.sendUnsettled
+    delete member.restoredVersion
     void save(scope, group).catch((error: unknown) => log('save', error))
   }
 
-  function settleUnconfirmedSend(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): void {
+  function settleUnconfirmedSend(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, unconfirmed = !live.answering): void {
     if (!live.listening && member.state !== 'stopped') return
     if (live.turnId !== null) live.finishedTurns.add(live.turnId)
     live.turnId = null
     live.listening = false
-    // 等它停稳的这会儿来了它的消息，就是收到了，继续时不用再带原话。
-    const failure = live.answering ? undefined : groupChatFailure(new GroupChatError('SEND_UNCONFIRMED'))
+    // 停稳前收到实际回复就不用重发。工具明确说没有回执时，不能把「等待退出」当作已送达。
+    const failure = unconfirmed ? groupChatFailure(new GroupChatError('SEND_UNCONFIRMED')) : undefined
     settle(scope, group, member, live, { state: 'interrupted', hasProgress: true, failure })
   }
 
@@ -1440,6 +1484,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     // 上次存到一半断电剩下的。
     await removeTree(versionRoot)
     const delta = await captureVersion(scope.store.workRoot(groupId, member.providerId), base, versionRoot, live.stamps)
+    // 补存也走这里。存的是做完的文件，之前翻看的版本不能再盖回去。
+    member.restoreVersion = null
+    member.restoredVersion = undefined
     const previous = member.versions.at(-1)
     // 只回了话没动文件，或者改回了以前某一版的样子，都不算新的一版。指到那一版上，客户采用的才是现在看到的。
     for (const version of [...member.versions].reverse()) {
@@ -1554,6 +1601,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (!live.listening || live.finishedTurns.has(event.turnId)) return
     live.turnId ??= event.turnId
     if (event.turnId !== live.turnId) return
+    if ('sendUnconfirmed' in event && event.sendUnconfirmed && !live.sendAccepted) {
+      if (event.type === 'activity') {
+        live.activity = { label: event.label }
+        emitSoon(scope, group)
+      } else settleUnconfirmedSend(scope, group, member, live, true)
+      return
+    }
     confirmDelivery(scope, group, member)
     // 「停下了」可能只是在回应叫停，不算它收到了那句话。
     if (event.type !== 'stopped') live.answering = true
@@ -1783,6 +1837,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   async function recordFollowUp(scope: Scope, group: LiveGroup, lease: GroupChatLease, input: ReturnType<typeof parseFollowUpInput>, digest: string, optionsById: ReadonlyMap<string, GroupChatMemberOption>): Promise<void> {
     const { record } = group
+    // 等成员名单、等写盘时都可能又切了版本。占住这些成员以后才核对，不能拿上一次的确认替换新进度。
+    const replacing = record.members.filter((member) => optionsById.has(member.providerId) && needsReplacementConfirmation(member))
+    const confirmed = input.replacePreviewIds ?? []
+    if (confirmed.length !== replacing.length || replacing.some((member) => !confirmed.includes(liveOf(group, member).replacePreviewId))) {
+      throw new GroupChatError('PREVIEW_EXPIRED', '请重新确认要换回的版本，换回后将放弃未完成的修改')
+    }
     // 还没看过第一句话的，两次的图片一起发给它，合起来也不能超过一次能发的。发之前就说，不然只有它一家失败。
     for (const [providerId, option] of optionsById) {
       if (record.members.find((candidate) => candidate.providerId === providerId)?.sent) continue
@@ -1820,6 +1880,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         members.push(member)
       }
       member.round = rounds.length
+      // 这次追问已明确选择从旧版开始。若写盘后就退出，重试仍按客户确认的那一版准备文件。
+      if (member.restoreVersion !== null) member.workReady = false
       const references = input.references.filter((reference) => reference.providerId !== providerId)
       // 第一句话还没送到过的，也得让它看到，连同那时候的附件。
       const needsFirst = !member.sent
@@ -1830,7 +1892,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         prompt: buildFollowUpPrompt({
           text: input.text,
           originalRequest: needsFirst ? record.requestText : null,
-          restoredVersion: member.restoreVersion,
+          restoredVersion: member.restoreVersion ?? member.restoredVersion ?? null,
           referencePaths: references.map((reference) => `${referenceDirectoryName}/${referenceName(reference)}`),
         }),
         attachments: needsFirst ? combineAttachments(record.attachments, input.attachments) : input.attachments,
@@ -2197,7 +2259,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const input = parseFollowUpInput(value)
       const scope = await openScope()
       assertOpen()
-      const digest = digestOf(input)
+      // 换回旧版的确认只管这一次看到的样子。没收到回话再点一次时它已经变了，还得认得是同一句。
+      const { replacePreviewIds: _confirmed, ...content } = input
+      const digest = digestOf(content)
       const group = findGroup(scope, input.groupId)
       const lease = assertCurrent(scope)
       const accepted = await once(scope, input.clientRequestId, digest, () => continueGroup(scope, group, input, digest))
@@ -2252,6 +2316,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           return group
         }
         // 做过事的只接着做，不从头再来一遍、再扣一次钱。
+        // 翻看成品不等于放弃当前工作区。只有另发追问才会请客户确认换版。
+        if (needsReplacementConfirmation(member)) member.restoreVersion = null
         const unconfirmed = member.failure?.code === 'SEND_UNCONFIRMED'
         const repeats = unconfirmed || !member.hasProgress
         beginTurn(scope, group, member, {
@@ -2354,6 +2420,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const group = findGroup(scope, input.groupId)
       const member = findVersion(group, input)
       assertIdle(group, [member.providerId])
+      liveOf(group, member).replacePreviewId = shortId()
       member.currentVersion = input.version
       member.restoreVersion = member.workReady && member.workVersion === input.version ? null : input.version
       await save(scope, group)
@@ -2507,7 +2574,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           if (plan.journal.targetRoot !== source.journal.targetRoot || digestOf(plan) !== preview.fingerprint) throw new GroupChatError('PREVIEW_EXPIRED')
         }))
         rememberKept(group, source, result)
-        if (result.blocked.length > 0) return result
+        if (result.blocked.length > 0) {
+          if (result.journal.phase === 'undoing') {
+            group.unrestored = result.blocked
+            group.holdReason = noteHold(group, latest.adoptionId, 'busy')
+          } else requireUndoPreview(group, result.journal)
+          return result
+        }
+        group.unrestored = []
+        group.holdReason = null
         record.adoptions.pop()
         record.ledger = result.journal.ledgerBefore
         await save(scope, group).catch((error: unknown) => log('save', error))
@@ -2522,7 +2597,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const { groupId } = parseGroupInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
-      const unrestoredFiles = await listLoss(scope, group)
+      // 重开后恢复可能还在排队。等那一笔完成，再列出这次删除会失去的备份。
+      const unrestoredFiles = await exclusively(group, () => listLoss(scope, group))
       group.lossShown = new Set(unrestoredFiles)
       const used = new Set([group.record, ...group.record.earlierFolders ?? []].flatMap(({ adoptions }) => adoptions).map((adoption) => `${adoption.providerId}/${adoption.version}`))
       return {

@@ -254,11 +254,13 @@ function listNames(files: ReadonlyArray<string>): string {
 }
 
 /** 写到一半没成、又没能全部恢复。恢复完之前不能写入；原来的文件夹找不到了，可以另存。 */
-export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder'>): string {
+export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder, undoPending }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder' | 'undoPending'>): string {
   const names = listNames(files)
-  if (!folder.missing && (unrestoredReason ?? 'busy') === 'busy') return `上次写入未完成，${names}可能正在使用，请关闭后重试`
+  const title = undoPending ? '撤销未完成' : '上次写入未完成'
+  if (!folder.missing && undoPending && unrestoredReason === null) return `撤销未完成，${names} 需要重新确认撤销清单。备份已保留。`
+  if (!folder.missing && (unrestoredReason ?? 'busy') === 'busy') return `${title}，${names}可能正在使用，请关闭后重试`
   const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : describeHold(unrestoredReason ?? 'busy')
-  return `上次写入未完成，${names}尚未改回写入前的内容。${reason}`
+  return `${title}，${names}尚未改回写入前的内容。${reason}`
 }
 
 function describeHold(reason: NonNullable<GroupChatView['unrestoredReason']>): string {

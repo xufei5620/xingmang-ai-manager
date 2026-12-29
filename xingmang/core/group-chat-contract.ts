@@ -118,6 +118,8 @@ export interface GroupChatMemberView {
   readonly activity: string | null
   readonly versions: readonly GroupChatVersionView[]
   readonly currentVersion: number | null
+  /** 只在用这一版追问会丢掉未完成的修改时提供。换版或开始新一轮后失效。 */
+  readonly replacePreviewId?: string
   /** state、answer 说的是第几轮，见 GroupChatView.rounds。没被问到的那几轮不算。 */
   readonly round: number
   /** 这一轮的回复，前几轮的用 readRound 读。重启以后先是 null，由 readAnswers 读。 */
@@ -207,6 +209,8 @@ export interface GroupChatView {
   readonly unrestoredFiles: readonly string[]
   /** unrestoredFiles 不空时才有。 */
   readonly unrestoredReason: GroupChatUnrestoredReason | null
+  /** 撤销只退了一部分。没有 noticeId 的文件必须重新预览，不能直接恢复。 */
+  readonly undoPending?: true
   readonly unrestoredNoticeId: string | null
   /** 不空时界面给「改回写入前」，调 undoAdoption 并带上 earlierFolder。不影响继续用现在的文件夹。 */
   readonly earlierFolder: GroupChatEarlierFolderView | null
@@ -281,6 +285,8 @@ export interface GroupChatFollowUpInput {
   readonly providerIds: readonly string[]
   /** 参考别家的哪一版。只把那一版复制过去，不开放别家的文件夹。 */
   readonly references?: readonly GroupChatVersionRef[]
+  /** 客户确认要放弃哪些未完成的修改。点「继续」不走这里。 */
+  readonly replacePreviewIds?: readonly string[]
   readonly attachments?: readonly ChatMessageAttachmentInput[]
 }
 

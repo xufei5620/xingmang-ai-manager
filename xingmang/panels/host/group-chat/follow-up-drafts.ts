@@ -182,7 +182,7 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
   const memory = keeper.followUp
   if (memory.pending.has(groupId)) return
   const current = keeper.work.followUps[groupId]
-  const { text, providerIds, references } = input
+  const { text, providerIds, references, replacePreviewIds } = input
   if (current && (current.text !== text || current.attachments.length !== input.attachments.length || current.attachments.some(({ id }, index) => id !== input.attachments[index].id))) return
   const attachments = imagesOf(keeper, input.attachments)
   if (attachments.length !== input.attachments.length) {
@@ -204,7 +204,7 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
   memory.page?.refresh(groupId)
   let result
   try {
-    result = await domain.followUp({ groupId, clientRequestId, text, providerIds, references, attachments })
+    result = await domain.followUp({ groupId, clientRequestId, text, providerIds, references, attachments, ...(replacePreviewIds ? { replacePreviewIds } : {}) })
   } catch {
     // 没收到回话不等于没发出去，手动再试必须沿用编号。
   }
