@@ -102,8 +102,8 @@ export function planUndo(changes: ReadonlyArray<TeamworkFileChange>): UndoPlan {
   }
 }
 
-export function describeUndone(changes: ReadonlyArray<TeamworkFileChange>): string | null {
-  const undone = changes.filter((change) => change.undone).length
+export function describeUndone(changes: ReadonlyArray<TeamworkFileChange>, restoreCount?: number): string | null {
+  const undone = restoreCount ?? changes.filter((change) => change.undone).length
   if (undone === 0) return null
   return undone < changes.length ? `已撤销 ${undone} 项修改` : '已撤销本次修改'
 }

@@ -81,6 +81,8 @@ export interface StoredRollback {
   readonly rollbackId: string
   readonly scope: TaskRollbackScope
   readonly createdAt: string
+  /** 分工继续后又写过这批文件。旧记录没有这一项，重开时按修改记录补判。 */
+  rewritten?: boolean
   readonly skippedIds: string[]
   files: StoredRollbackFile[]
   failed: TaskRollbackFailedFile[]
@@ -203,6 +205,7 @@ function isFailedFile(value: unknown): boolean {
 
 function isRollback(value: unknown): boolean {
   return isRecord(value) && isText(value.rollbackId) && isText(value.scope) && isText(value.createdAt) && isEvery(value.skippedIds, isText)
+    && (value.rewritten === undefined || typeof value.rewritten === 'boolean')
     && isEvery(value.files, isRollbackFile) && isEvery(value.failed, isFailedFile) && isEvery(value.undoFailed, isFailedFile)
 }
 

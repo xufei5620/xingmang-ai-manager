@@ -43,13 +43,20 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     store.setState((current) => {
       const previous = current.snapshot
       if (previous?.teamworkId === next.teamworkId && previous.revision > next.revision) return current
-      const resumed = previous?.status === 'stopped' && next.status !== 'stopped'
-      return { ...current, status: 'ready', snapshot: next, readError: undefined, preview: resumed ? null : current.preview }
+      const sameTeam = previous?.teamworkId === next.teamworkId
+      const sameList = sameTeam && previous.revision === next.revision && previous.status === next.status
+      return { ...current, status: 'ready', snapshot: next, readError: undefined, preview: sameList ? current.preview : null, rollback: sameTeam ? current.rollback : null }
     })
   }
 
   function showRollback(next: TaskRollbackSnapshot): void {
     store.setState((current) => open && current.snapshot?.teamworkId === next.taskId ? { ...current, rollback: next } : current)
+  }
+
+  function canRestore(rollbackRecordId: string): boolean {
+    const { snapshot, rollback } = store.getState()
+    return open && (snapshot?.status === 'completed' || snapshot?.status === 'stopped')
+      && snapshot.teamworkId === rollback?.taskId && findRestorable(rollback) === rollbackRecordId
   }
 
   async function ask<TData>(send: () => Reply<TData>, planTeamId?: string): Promise<TData | undefined> {
@@ -137,6 +144,7 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     getState: store.getState,
     subscribe: store.subscribe,
     act,
+    canRestore,
 
     start(): () => void {
       open = true
@@ -163,6 +171,7 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
         open = false
         latestRead.invalidate()
         for (const stop of stops) stop()
+        store.setState((current) => ({ ...current, preview: null, rollback: null }))
       }
     },
 
@@ -223,13 +232,13 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     async openUndo(): Promise<void> {
       await once('undo', async () => {
         const { snapshot } = store.getState()
-        if (!snapshot) return
+        if (!open || !snapshot || snapshot.status !== 'stopped' && snapshot.status !== 'completed') return
         const preview = await look(() => taskRollback.previewRollback({ taskId: snapshot.teamworkId, scope: 'whole-task' }))
         if (!preview) return
         // 等预览时客户可能已经继续，甚至又停了一次。
         store.setState((current) => {
           if (current.snapshot?.teamworkId !== snapshot.teamworkId) return current
-          if (snapshot.status === 'stopped' && current.snapshot.revision !== snapshot.revision) return current
+          if (current.snapshot.revision !== snapshot.revision || current.snapshot.status !== snapshot.status) return current
           return { ...current, preview }
         })
       })
@@ -240,42 +249,45 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     },
 
     /** 清单里没选的一律不动。选上的，客户在清单里已经看到它后来又改过、会进回收站。 */
-    async undo(chosenIds: ReadonlyArray<string>): Promise<string | undefined> {
+    async undo(chosenIds: ReadonlyArray<string>) {
       return once('undo', async () => {
-        const { preview } = store.getState()
-        if (!preview) return undefined
+        const { preview, rollback } = store.getState()
+        if (!open || !preview) return undefined
         const chosen = new Set(chosenIds)
         const result = await ask(() => taskRollback.executeRollback({
           taskId: preview.taskId,
           previewId: preview.previewId,
           scope: 'whole-task',
           customerFileChoices: preview.rollbackableFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: chosen.has(fileChangeId) ? 'overwrite' : 'skip' })),
-          confirmCascadeLaterAiEdits: true,
-          confirmRecycleBinDelete: true,
+          confirmCascadeLaterAiEdits: preview.rollbackableFiles.some((file) => chosen.has(file.fileChangeId) && file.subsequentAiEdits.length > 0),
+          confirmRecycleBinDelete: preview.rollbackableFiles.some((file) => chosen.has(file.fileChangeId) && file.operation === 'created'),
         }))
         store.setState((current) => ({ ...current, preview: null }))
-        if (!result) return undefined
-        showRollback(result.snapshot)
-        return result.customerNotice
+        if (!result || store.getState().snapshot?.teamworkId !== preview.taskId) return undefined
+        // 回执之前可能已经收到这次撤销甚至下一次写入的快照，不能再退回旧清单。
+        if (store.getState().rollback === rollback) showRollback(result.snapshot)
+        const { rollbackRecordId } = result.record
+        const restorable = result.outcome !== 'all-failed' && result.record.canUndoRollback && canRestore(rollbackRecordId)
+        return { text: result.customerNotice, rollbackRecordId: restorable ? rollbackRecordId : undefined }
       })
     },
 
-    async restore(): Promise<void> {
+    async restore(rollbackRecordId: string): Promise<void> {
       await once('undo', async () => {
         const { rollback } = store.getState()
-        const rollbackRecordId = findRestorable(rollback)
-        if (!rollback || rollbackRecordId === undefined) return
+        if (!rollback || !canRestore(rollbackRecordId)) return
         const target = { taskId: rollback.taskId, rollbackRecordId }
         let result = await ask(() => taskRollback.undoRollback(target))
         let kept = 0
         if (result && !result.executed) {
           // 撤销以后客户自己又改过的，留着客户的，不盖掉。
+          if (!canRestore(rollbackRecordId)) return
           const { customerModifiedFiles } = result
           kept = customerModifiedFiles.length
           result = await ask(() => taskRollback.undoRollback({ ...target, customerFileChoices: customerModifiedFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: 'skip' })) }))
         }
-        if (!result) return
-        showRollback(result.snapshot)
+        if (!result || store.getState().snapshot?.teamworkId !== rollback.taskId) return
+        if (store.getState().rollback === rollback) showRollback(result.snapshot)
         notify(kept > 0 ? `${kept} 个文件在撤销后修改过，已保留您的版本` : result.customerNotice)
       })
     },
