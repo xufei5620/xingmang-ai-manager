@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallCancelledError } from '../install-cancellation'
 import { npmDownloadTimedOutReason } from '../npm-failure-reasons'
+import { buildProblemCode } from '../problem-reports/codes'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
 import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
 import { createCliInstaller, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { FirstRunDomainEvent, FirstRunEnqueuePendingSendInput } from '../ui-bridge/core/first-run-contract'
-import { createInstallFailureObserver } from '../usage-stats'
+import { createInstallFailureObserver, noteCliFailureStage, type UsageOperation } from '../usage-stats'
 
 const gib = 1024 ** 3
 const message: FirstRunEnqueuePendingSendInput = {
@@ -27,6 +28,13 @@ function deferred<T>() {
 
 async function settle(): Promise<void> {
   for (let turn = 0; turn < 30; turn += 1) await Promise.resolve()
+}
+
+function reportedInstallCode(operations: readonly UsageOperation[]) {
+  expect(operations).toHaveLength(1)
+  const [event] = operations
+  if (!('kind' in event) || !event.detail || event.target === 'opencode' || event.toolUpdate) throw new Error('expected an install failure')
+  return buildProblemCode({ kind: 'install', target: event.target, ...event.detail })
 }
 
 function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
@@ -251,6 +259,14 @@ describe('first run journey', () => {
   })
 
   it.each([
+    ['codex', 'download', new Error('下载超时'), 'P01-cx-dl-time'],
+    ['codex', 'download', new Error('HTTP 503'), 'P01-cx-dl-net'],
+    ['codex', 'download', new Error('网络不通'), 'P01-cx-dl-net'],
+    ['codex', 'download', new Error('HTTP 504'), 'P01-cx-dl-net'],
+    ['dsh', 'download', new Error('下载源出错：HTTP 503', { cause: new Error('ETIMEDOUT') }), 'P01-ds-dl-net'],
+    ['dsh', 'download', new Error('下载源出错：HTTP 504', { cause: new Error('ETIMEDOUT') }), 'P01-ds-dl-net'],
+    ['dsh', 'install', new Error('安装文件被安全软件拦截'), 'P01-ds-in-blk'],
+    ['dsh', 'install', new Error('无法确认 DeepSeek Harness 安装目录权限'), 'P01-ds-in-perm'],
     ['dsh', 'download', new Error('ECONNRESET private-registry'), 'P01-ds-dl-cut'],
     ['dsh', 'download', new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }), 'P01-ds-dl-cut'],
     ['codex', 'download', new Error('net::ERR_CONNECTION_RESET'), 'P01-cx-dl-cut'],
@@ -271,10 +287,11 @@ describe('first run journey', () => {
     ['codex', 'download', new TypeError('fetch failed', { cause: new Error('ECONNRESET private-host') }), 'P01-cx-dl-cut'],
     ['codex', 'install', new Error('ECONNRESET'), 'P01-cx-in-cut'],
     ['dsh', 'configure', new Error('EPERM', { cause: { code: 'EBUSY' } }), 'P01-ds-cf-perm'],
-    ['codex', 'download', new Error('npm 官方源：下载源出错（错误码 E503）', { cause: { code: 'ETIMEDOUT' } }), 'P01-cx-dl-unk'],
+    ['codex', 'download', new Error('npm 官方源：下载源出错（错误码 E503）', { cause: { code: 'ETIMEDOUT' } }), 'P01-cx-dl-net'],
     ['claude', 'install', new Error('文件被占用', { cause: { code: 'EPERM' } }), 'P01-cc-in-busy'],
-  ] as const)('uses the same short problem code in events and snapshots for %s at %s (%#)', async (providerId, step, error, problemCode) => {
-    const { world, service, state } = createWorld()
+  ] as const)('uses the same short problem code in reports, events and snapshots for %s at %s (%#)', async (providerId, step, error, problemCode) => {
+    const operations: UsageOperation[] = []
+    const { world, service, state } = createWorld({ onInstallFailure: createInstallFailureObserver(event => operations.push(event)) })
     world.profile = { ...world.profile, explicitDefaultProviderId: providerId }
     await state()
     world.installs[0].progress({ phase: step === 'configure' ? 'verifying' : 'installing-tool', step })
@@ -282,6 +299,7 @@ describe('first run journey', () => {
     await settle()
     const { installState } = await state()
     expect(installState).toMatchObject({ phase: 'failed', providerId, problemCode })
+    expect(reportedInstallCode(operations)).toBe(installState.problemCode)
     expect(JSON.stringify(installState)).not.toContain('private-')
     expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
     expect((await service.retryDefaultToolInstall()).ok).toBe(true)
@@ -293,18 +311,35 @@ describe('first run journey', () => {
     ['runtime-timeout', 'DeepSeek Harness 运行环境版本检查超时', '检查运行环境超时，请稍后重试。', 'P01-ds-in-time'],
     ['network', '下载安装包时请求超时', '网络连接超时，请检查网络后重试。', 'P01-ds-dl-time'],
   ])('distinguishes %s from other timeouts during runtime setup', async (failureKind, text, customerMessage, problemCode) => {
-    const { world, state, service } = createWorld()
+    const operations: UsageOperation[] = []
+    const { world, state, service } = createWorld({ onInstallFailure: createInstallFailureObserver(event => operations.push(event)) })
     await state()
     world.installs[0].progress({ phase: 'installing-runtime', step: 'runtime' })
     world.installs[0].done.reject(new Error(text, { cause: { code: 'ETIMEDOUT' } }))
     await settle()
     const { installState } = await state()
     expect(installState).toMatchObject({ phase: 'failed', failureKind, customerMessage, problemCode, retryable: true, actionHint: 'retry' })
+    expect(reportedInstallCode(operations)).toBe(installState.problemCode)
     if (failureKind === 'network') expect(installState).toHaveProperty('networkTimeout', true)
     else expect(installState).not.toHaveProperty('networkTimeout')
     expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
     expect((await service.retryDefaultToolInstall()).ok).toBe(true)
     expect((await state()).installState).not.toHaveProperty('networkTimeout')
+  })
+
+  it('uses the precise CLI stage for both the code on screen and the reported failure', async () => {
+    const operations: UsageOperation[] = []
+    const { world, state } = createWorld({ onInstallFailure: createInstallFailureObserver(event => operations.push(event)) })
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    world.installs[0].progress({ phase: 'installing-tool', step: 'install' })
+    const error = new Error('EACCES')
+    noteCliFailureStage(error, 'final-check')
+    world.installs[0].done.reject(error)
+    await settle()
+    const { installState } = await state()
+    expect(installState.problemCode).toBe('P01-cx-vf-perm')
+    expect(reportedInstallCode(operations)).toBe(installState.problemCode)
   })
 
   it('keeps the outer network error ahead of an earlier timeout in the cause', async () => {
@@ -325,7 +360,7 @@ describe('first run journey', () => {
     world.installs[0].progress({ phase: 'installing-runtime', step: 'runtime' })
     world.installs[0].done.reject(new Error('Node.js 自动安装失败：下载安装包时网络不通。请检查网络后点击「重试」。'))
     await settle()
-    expect((await state()).installState).toMatchObject({ failureKind: 'network', problemCode: 'P01-ds-dl-unk' })
+    expect((await state()).installState).toMatchObject({ failureKind: 'network', problemCode: 'P01-ds-dl-net' })
   })
 
   it.each(['ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EINTEGRITY'])('does not guess an unreported install step from %s', async (message) => {
@@ -352,17 +387,20 @@ describe('first run journey', () => {
   })
 
   it('does not label a pre-install prompt error as a failed download', async () => {
-    const { world, state } = createWorld()
+    const observe = vi.fn()
+    const { world, state } = createWorld({ onInstallFailure: createInstallFailureObserver(observe) })
     world.confirmInstall = async () => { throw new Error('ECONNRESET') }
     await state()
     const { installState } = await state()
     expect(installState.phase).toBe('failed')
     expect(installState).not.toHaveProperty('problemCode')
     expect(world.installs).toEqual([])
+    expect(observe).not.toHaveBeenCalled()
   })
 
   it('omits codes while waiting in the queue and when reloading after a successful install', async () => {
-    const { world, state, service } = createWorld()
+    const observe = vi.fn()
+    const { world, state, service } = createWorld({ onInstallFailure: createInstallFailureObserver(observe) })
     await state()
     world.installs[0].progress({ phase: 'queued', step: 'runtime' })
     world.installs[0].done.reject(new Error('ECONNRESET'))
@@ -381,6 +419,7 @@ describe('first run journey', () => {
     const { installState } = await state()
     expect(installState).toMatchObject({ phase: 'failed', failureKind: 'network' })
     expect(installState).not.toHaveProperty('problemCode')
+    expect(observe).not.toHaveBeenCalled()
   })
 
   it('does not infer a step or code from an install failure shared by the agents page', async () => {
@@ -575,7 +614,7 @@ describe('first run journey', () => {
     const error = new Error('read ECONNRESET')
     first.done.reject(error)
     await settle()
-    expect(onInstallFailure.mock.calls).toEqual([['dsh', error, 'download']])
+    expect(onInstallFailure.mock.calls).toEqual([['dsh', error, 'download', 'install', { step: 'download', reason: 'interrupted' }]])
     expect((await state()).installState).toMatchObject({ providerId: 'codex', phase: 'checking' })
   })
 

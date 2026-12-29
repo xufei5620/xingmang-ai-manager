@@ -65,9 +65,21 @@ test('the private query needs explicit path and query access, but no user agent 
   assert.deepEqual(usage.records.map((record) => record.problemCounts.length), [0, 0, 1])
 })
 
-test('invalid, duplicate and mixed query fields do not contribute any partially decoded counts', async () => {
+test('the private reader ignores unrelated parameters and retains only validated counts', async () => {
+  const { fetchImpl } = analytics([
+    group('p=' + login + '&extra=private'), group('p=' + login + '&j=cx~dl~cut~0'),
+    group('p=' + login + '_' + login.replace('P05', 'P18') + '&j=cx~dl~cut~2'),
+  ])
+  const { usage } = await collectUsageSince({ token, from, now, fetchImpl, includeProblems: true })
+  assert.deepEqual(usage.records.map((r) => r.problemCounts.map((c) => c.code)), [
+    ['P05-app-unk'], ['P05-app-unk'], ['P05-app-unk'],
+  ])
+  assert.doesNotMatch(JSON.stringify(usage), /private|clientRequestQuery|P18|cx~dl/)
+})
+
+test('invalid and duplicate problem fields do not contribute any partially decoded counts', async () => {
   const bad = [
-    'p=' + download + '&p=' + login, 'p=' + login + '&extra=private', 'p=' + login + '&j=cx~dl~cut~0',
+    'p=' + download + '&p=' + login,
     'p=' + login + '_' + login.replace('1.0.0', '1.1.0'), 'p=' + download + '_anything',
     'p=' + login.replace('20261228', '20260229'), 'p=' + login.replace('1.0.0', 'unknown'),
     'p=' + login.replace('macos', 'private'), 'p=' + download.replace('cx', 'oc'),
@@ -213,7 +225,9 @@ test('unexpected user strings never escape the query parser', () => {
   const fc = require('fast-check')
   const { parseProblemCounts } = require('./update-feed-stats.cjs')
   fc.assert(fc.property(fc.string({ maxLength: 500 }), (value) => {
-    assert.deepEqual(parseProblemCounts(`p=${login}&private=${value}`), [])
+    assert.deepEqual(parseProblemCounts(`p=${login}&private=${value.replaceAll('&', '%26')}`), [
+      { schema: 1, day: '20261228', version: '1.0.0', os: 'macos', code: 'P05-app-unk', count: 1 },
+    ])
     assert.deepEqual(parseProblemCounts(`p=${download}_1~20261228~1.0.0~windows~P05-app-unk~1~${value}`), [])
   }))
 })

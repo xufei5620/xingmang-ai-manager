@@ -1701,6 +1701,7 @@ if (!hasSingleInstanceLock) {
         eventKey,
       ),
     })
+    let retryUsageStats: (() => void) | undefined
     const { toolRouteFollowing, unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
       readAccountSiteId: () => readAccountSiteId(),
@@ -1708,7 +1709,10 @@ if (!hasSingleInstanceLock) {
       runAccountWork: (task) => accountWork.run(task),
       onFollowError: (error) => runtimeLog.exception('config', 'route.follow.failed', error),
       onReadyAccount: codexPayloadWatch.setAccount,
-      onOnline: () => uiServices?.onOnline(),
+      onOnline: () => {
+        retryUsageStats?.()
+        uiServices?.onOnline()
+      },
     })
     const storedSettings = systemService.readStoredConfig()
     const sessionsService = new CodexSessionsService({
@@ -2604,6 +2608,7 @@ if (!hasSingleInstanceLock) {
     noteUsageEvent = (event) => { usageStats.record(event) }
     if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
     usageStats.start()
+    retryUsageStats = usageStats.onOnline
     // 客户端版本上报（client-version-report.ts，yoyo 11-20 选的「软件主动报给控制台」）：登录着才报，每天最多一次
     // 站点、这个站的用户编号、版本、系统、芯片，给 console.solov.cc 的用户详情用。跟上面的匿名统计是两路，不受那个开关管。
     const clientVersionReporter = shouldSendClientVersionReport({
@@ -2698,6 +2703,7 @@ if (!hasSingleInstanceLock) {
       mainHangWatchdog.stop()
       detachPrivacyListener()
       usageStats.stop()
+      retryUsageStats = undefined
       noteUsageEvent = null
       clientVersionReporter?.stop()
       noteAccountChangedForVersionReport = null
@@ -4419,6 +4425,8 @@ if (!hasSingleInstanceLock) {
       // 每一步都包进 then：坏掉的状态下哪一步同步抛错，也不能拦住后面的退出。
       const settle = Promise.allSettled([
         Promise.resolve().then(() => crashReporter.flush()),
+        // 致命报告可先发完。普通明细若确定没发出，退出前还要把它记回可补发状态。
+        Promise.resolve().then(() => usageStats.idle()),
         Promise.resolve().then(() => acceleration?.stopAll()),
         Promise.resolve().then(() => chatHistoryStore.idle()),
         Promise.resolve().then(() => videoStudioProjectStore.idle()),

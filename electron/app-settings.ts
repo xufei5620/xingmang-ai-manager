@@ -3,12 +3,13 @@ import { promises as fsPromises } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyBoundedFileExclusive } from './bounded-file'
+import { copyBoundedFileExclusive, readBoundedFile } from './bounded-file'
 import { relayRoutePreferenceAllowed, relayRouteSiteIds, relaySites, type RelayRouteLine, type RelayRouteLines, type RelayRoutePreferences } from './relay-sites'
 import { providerIds, type ProviderId } from './catalog'
 import type { CodexPayloadNotice, ToolRouteRestartHint } from './running-tools'
 import { parseWindowState, type AppCloseBehavior, type AppUiScale, type AppWindowState } from './window-preferences'
 import {
+  appendSafeUtf8File,
   assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeUtf8FileSync,
@@ -717,10 +718,13 @@ function runtimeSettings({ source, settings }: SettingsRead): AppSettings {
   return source === 'new' || source === 'primary' ? settings : { ...recoveredSettings(settings), settingsUnavailable: true }
 }
 
-function recoveredSettings(settings: AppSettings): AppSettings {
-  // 备份可能早于客户最后一次关闭上报。恢复时先关，客户重新打开后还要再看到说明。
-  const { problemReportingNoticeShown: _shown, ...preferences } = settings
-  return { ...preferences, crashReporting: false }
+function recoveredSettings(settings: AppSettings, update?: AppSettingsUpdate): AppSettings {
+  // 两套界面点开关都单独保存这一项。整份设置和混合更新可能带着旧值，不能据此重新开启。
+  // 即使是刚点的开关，问题自查也必须等这次恢复后重新告知。
+  const enabled = update?.crashReporting === true && Object.hasOwn(update, 'crashReporting')
+    && Object.keys(update).every(key => key === 'version' || key === 'crashReporting')
+  const { problemReportingNoticeShown: _shown, crashReporting: _old, ...preferences } = settings
+  return enabled ? preferences : { ...preferences, crashReporting: false }
 }
 
 function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requireCurrent = false): AppSettings {
@@ -728,7 +732,7 @@ function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requi
     throw new Error('无法读取当前设置，原文件已保留。请检查后重试。')
   }
   const merged = mergeAppSettings(record.settings, update)
-  return record.recovery ? recoveredSettings(merged) : merged
+  return record.recovery ? recoveredSettings(merged, update) : merged
 }
 
 // Problem reporting requires a valid primary record. Never infer consent
@@ -811,11 +815,35 @@ async function performAtomicSettingsWrite(
   const kept: Array<{ path: string; identity: string }> = []
 
   async function preserveDamaged(original: string): Promise<void> {
-    const target = `${filePath}.corrupt-${randomUUID()}.bak`
-    await copyBoundedFileExclusive(original, target, MAX_SETTINGS_BYTES, '损坏的应用设置')
-    const copyIdentity = settingsFileIdentity(target)
-    if (!copyIdentity) throw new Error('无法确认损坏设置的副本，原文件已保留。')
-    kept.push({ path: target, identity: copyIdentity })
+    const label = '损坏的应用设置'
+    const bytes = await readBoundedFile(original, MAX_SETTINGS_BYTES, label)
+    // The name only locates a candidate across retries and restarts. Compare
+    // the actual bytes, including invalid UTF-8. Leave one fallback slot for
+    // an interrupted copy without ever overwriting a conflicting file.
+    const id = createHash('sha256').update(original === filePath ? 'primary' : 'backup').update(bytes).digest('hex').slice(0, 32)
+    const invalidCopy = new Error('无法确认损坏设置的副本，原文件已保留。')
+    let available: string | undefined
+    for (const suffix of ['', '-1']) {
+      const target = `${filePath}.corrupt-${id}${suffix}.bak`
+      if (!assertSafeDataFile(target, label)) {
+        available ??= target
+        continue
+      }
+      const copyIdentity = settingsFileIdentity(target)
+      if (!copyIdentity) throw invalidCopy
+      if (!(await readBoundedFile(target, MAX_SETTINGS_BYTES, label)).equals(bytes)) continue
+      // A prior process may have stopped before fsync. An empty durable
+      // append checks the opened handle and flushes it without writing bytes.
+      await appendSafeUtf8File(target, '', label, { durable: true })
+      assertSettingsIdentity(target, copyIdentity)
+      kept.push({ path: target, identity: copyIdentity })
+      return
+    }
+    if (!available) throw invalidCopy
+    await copyBoundedFileExclusive(original, available, MAX_SETTINGS_BYTES, label)
+    const copyIdentity = settingsFileIdentity(available)
+    if (!copyIdentity || !(await readBoundedFile(available, MAX_SETTINGS_BYTES, label)).equals(bytes)) throw invalidCopy
+    kept.push({ path: available, identity: copyIdentity })
   }
   function assertUnchanged(): void {
     assertSettingsIdentity(filePath, identity)

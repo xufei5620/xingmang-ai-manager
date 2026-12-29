@@ -13,6 +13,7 @@
  * path, a user name or a key) is reduced in memory to fixed codes. The
  * optional install breakdown follows the same rule as the original path.
  */
+import { InstallAccountGateError } from './install-account-gate'
 import { isInstallCancelledError } from './install-cancellation'
 import {
   installReasonCodes, installStepCodes, installTargetCodes, legacyInstallTargetCodes,
@@ -22,6 +23,7 @@ import type { InstallProgressStage } from './ipc-contract'
 import { classifyNetworkFailure } from './network-failure'
 import { npmFailureReasonFor, type NpmFailureKind } from './npm-failure-reasons'
 import type { RelayEndpointRoutingSnapshot } from './relay-sites'
+import { RemoteFeatureOffError } from './remote-features'
 import type { AgentToolId } from './ui-bridge/core/agents-contract'
 
 /**
@@ -38,9 +40,9 @@ export type UsageFailureCategory = NpmFailureKind
 export type UsageUpdateStep = 'check' | 'download' | 'install'
 export type UsageHangKind = 'unresponsive' | 'stall' | 'paymentSlow' | 'paymentFailed' | 'unexpectedExit'
 
-interface InstallDetail {
-  step: InstallFailureStep
-  reason: Exclude<InstallFailureReason, 'cancelled'>
+export interface InstallDetail {
+  readonly step: InstallFailureStep
+  readonly reason: Exclude<InstallFailureReason, 'cancelled'>
 }
 
 interface InstallEvent {
@@ -511,7 +513,18 @@ function finalInstallMessage(error: unknown): string {
   return sources.length === 1 ? last : last.replace(/（错误码 (?:[A-Z0-9_]+、)+([A-Z0-9_]+)）/, '（错误码 $1）')
 }
 
-function installReasonIn(text: string): InstallFailureReason | undefined {
+/** 同样是 ETIMEDOUT，本机检查超时不能提示换网络，也不能算成下载超时。 */
+export function classifyLocalInstallCheckFailure(text: string): 'permission-timeout' | 'runtime-timeout' | 'permission-check' | null {
+  if (/安装目录权限核对超时|无法确认受保护目录.*的所有者.*\bETIMEDOUT\b/.test(text)) return 'permission-timeout'
+  if (/运行环境版本检查超时/.test(text)) return 'runtime-timeout'
+  if (/安装(?:位置安全|目录权限)|受保护目录.*(?:ACL|所有者|管理权限|非管理员身份写入)/.test(text)) return 'permission-check'
+  return null
+}
+
+// 只有命中的那段输出知道这是本机检查，离开这一步再读外层报错就分不清了。
+type InstallReasonMatch = InstallFailureReason | 'local-timeout'
+
+function installReasonIn(text: string): InstallReasonMatch | undefined {
   if (/安装已取消|已取消(?:安装|管理员授权)|用户取消了安装|操作已取消|INSTALL_CANCELLED_BY_USER/i.test(text)) return 'cancelled'
   // 不把版本号、文件夹名、端口里的四位数字当退出码。
   for (const match of text.matchAll(/\b0x[\da-f]{8}\b|(?:退出码|错误码?|exit(?:ed with)? code|msiexec(?:\.exe)?)[:：\s]*(-?\d{1,10})\b/gi)) {
@@ -519,6 +532,8 @@ function installReasonIn(text: string): InstallFailureReason | undefined {
     if (reason) return reason
   }
   if (/\bENOSPC\b|空间不足|磁盘已满|no space left on device/i.test(text)) return 'disk-full'
+  const check = classifyLocalInstallCheckFailure(text)
+  if (check) return check === 'permission-check' ? 'permission' : 'local-timeout'
   if (/\b(?:EBUSY|ETXTBSY)\b|文件被占用|正在安装中|正在安装(?:其他|别的)程序|another installation is already in progress/i.test(text)) return 'busy'
   if (/安全软件.{0,10}(?:拦截|隔离|删除)|杀毒软件.{0,10}(?:拦截|隔离)|Windows 拒绝了本次安装|blocked by policy/i.test(text)) return 'blocked'
   if (/\b(?:EPERM|EACCES)\b|拒绝访问|没有管理员权限|未获得管理员权限|权限不足|permission denied|access (?:is )?denied/i.test(text)) return 'permission'
@@ -535,22 +550,24 @@ function installFailureStep(reason: InstallDetail['reason'], progress?: string):
   if (progress === 'configure' || progress === 'launch' || progress === 'check') return progress
   if (reason === 'integrity') return 'verify'
   if (reason === 'missing-node' || reason === 'unsupported-os') return 'check'
+  if (progress === 'install') return 'install'
   if (reason === 'unreachable' || reason === 'interrupted') return 'download'
   if (progress === 'verify' || progress === 'final-check') return 'verify'
   if (progress === 'download' || progress === 'official-download' || progress === 'switch-route') return 'download'
-  if (reason === 'timeout' && progress !== 'install') return 'download'
+  if (reason === 'timeout') return 'download'
   if (progress === 'version' && reason !== 'busy') return 'check'
   return 'install'
 }
 
-function installFailureDetail(error: unknown, progress?: string): InstallDetail | null {
+/** 首页只判一次，编号和观察器共用这份结果；经典版和智能体页也从这里归类。 */
+export function resolveInstallFailureDetail(error: unknown, progress?: string): InstallDetail | null {
   let current = error
-  let reason: InstallFailureReason | undefined
+  let reason: InstallReasonMatch | undefined
   let fallback: InstallFailureReason = 'unknown'
   let step = typeof error === 'object' && error !== null ? cliFailureStages.get(error) ?? progress : progress
   // 最外层是安装服务最后的结论。只有它没说清时才看命令输出和内层错误，避免数到前一个下载源。
   for (let depth = 0; depth < 5 && current != null; depth++) {
-    if (isInstallCancelledError(current)) return null
+    if (isInstallCancelledError(current) || current instanceof InstallAccountGateError || current instanceof RemoteFeatureOffError) return null
     const record = typeof current === 'object' ? current as Record<string, unknown> : {}
     const text = finalInstallMessage(current)
     if (depth === 0 && step !== 'configure') {
@@ -572,11 +589,14 @@ function installFailureDetail(error: unknown, progress?: string): InstallDetail 
   }
   reason ??= fallback
   if (reason === 'cancelled') return null
+  if (reason === 'local-timeout') {
+    reason = 'timeout'
+    if (!step || step === 'runtime') step = 'install'
+  }
   return { step: installFailureStep(reason, step), reason }
 }
 
-function installEvent(target: UsageInstallTarget, error: unknown, progress?: string): InstallEvent | null {
-  const detail = installFailureDetail(error, progress)
+function installEvent(target: UsageInstallTarget, error: unknown, progress?: string, detail = resolveInstallFailureDetail(error, progress)): InstallEvent | null {
   return detail ? { kind: 'install', target, category: usageFailureCategory(error), detail } : null
 }
 
@@ -588,13 +608,13 @@ const panelTargets: Readonly<Record<AgentToolId | 'dsh', UsageInstallTarget>> = 
   antigravity: 'antigravity', 'antigravity-desktop': 'antigravityDesktop',
 }
 
-export type InstallFailureObserver = (tool: string, error: unknown, progress?: string, task?: 'install' | 'update') => void
+export type InstallFailureObserver = (tool: string, error: unknown, progress?: string, task?: 'install' | 'update', detail?: InstallDetail) => void
 
 export function createInstallFailureObserver(observe?: (operation: UsageOperation) => void): InstallFailureObserver {
-  return (tool, error, progress, task) => {
+  return (tool, error, progress, task, detail) => {
     if (!observe || !Object.hasOwn(panelTargets, tool)) return
     try {
-      const event = installEvent(panelTargets[tool as keyof typeof panelTargets], error, progress)
+      const event = installEvent(panelTargets[tool as keyof typeof panelTargets], error, progress, detail)
       if (event) observe(task === 'update' ? { ...event, toolUpdate: true } : event)
     } catch {
       // 统计出错不能打断安装失败后的清理和提示。

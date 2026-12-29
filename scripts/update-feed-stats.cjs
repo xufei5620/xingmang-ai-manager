@@ -324,19 +324,18 @@ function parseGroupRows(zone, dimensionNames, includeProblems = false) {
     const time = dimensionNames.includes('datetimeHour') ? Date.parse(dimensions.datetimeHour) : null
     if (Number.isNaN(time)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
     const sampleInterval = isRecord(group.avg) && typeof group.avg.sampleInterval === 'number' && group.avg.sampleInterval >= 1 ? group.avg.sampleInterval : 1
-    if (includeProblems) {
-      const { clientRequestPath: path, clientRequestQuery: query } = dimensions
-      // 与 reserveCounts 一样，1500 包括路径和问号。合法的路径和参数都只含 ASCII。
-      const fits = query && path.length + query.length + (query.startsWith('?') ? 0 : 1) <= 1500
-      return { count: group.count, sampleInterval, path, problemCounts: fits ? parseProblemCounts(query) : [] }
-    }
+    const { clientRequestPath: path, clientRequestQuery: query } = dimensions
+    // 与 reserveCounts 一样，1500 包括路径和问号。参数超长时仍保留路径上的打卡。
+    const withQuery = dimensionNames.includes('clientRequestQuery')
+    const fits = withQuery && query && path.length + Buffer.byteLength(query) + (query.startsWith('?') ? 0 : 1) <= 1500
+    if (includeProblems) return { count: group.count, sampleInterval, path, problemCounts: fits ? parseProblemCounts(query) : [] }
     return {
       count: group.count,
       sampleInterval,
       userAgent: dimensions.userAgent ?? null,
       clientIP: dimensions.clientIP ?? null,
-      path: dimensions.clientRequestPath ?? null,
-      ...(dimensionNames.includes('clientRequestQuery') ? { installDetails: parseInstallDetails(dimensions.clientRequestQuery) } : {}),
+      path: path ?? null,
+      ...(withQuery ? { installDetails: fits ? parseInstallDetails(query) : [] } : {}),
       status: dimensions.edgeResponseStatus ?? null,
       time,
     }
@@ -757,28 +756,23 @@ const USAGE_STEP_CODES = codesOf(USAGE_UPDATE_STEPS)
 const USAGE_HANG_CODES = codesOf(USAGE_HANGS)
 const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
-// Never carry the raw query into the report. Old clients omit it, and a
-// malformed or future extension must not invalidate a valid daily check-in.
-function parseUsageQuery(query) {
-  if (typeof query !== 'string' || query.length > 1500) return null
-  const params = query.replace(/^\?/, '').split('&')
-  if (params.length > 2) return null
-  let installDetails
-  let problemCounts
-  for (const param of params) {
-    if (param.startsWith('j=') && !installDetails) {
-      installDetails = parseInstallTokens(param.slice(2))
-      if (!installDetails.length) return null
-    } else if (param.startsWith('p=') && !problemCounts) {
-      problemCounts = parseProblemTokens(param.slice(2))
-      if (!problemCounts.length) return null
-    } else return null
+// Read only the requested extension. Never retain raw parameters or choose
+// between duplicate values, even when one occurrence is empty or malformed.
+function parseUsageQuery(query, name, parseTokens) {
+  if (typeof query !== 'string' || Buffer.byteLength(query) > 1500) return []
+  const prefix = name + '='
+  let value
+  for (const param of query.replace(/^\?/, '').split('&')) {
+    if (param === name) return []
+    if (!param.startsWith(prefix)) continue
+    if (value !== undefined) return []
+    value = param.slice(prefix.length)
   }
-  return { installDetails, problemCounts }
+  return value ? parseTokens(value) : []
 }
 
 function parseInstallDetails(query) {
-  return parseUsageQuery(query)?.installDetails ?? []
+  return parseUsageQuery(query, 'j', parseInstallTokens)
 }
 
 function parseInstallTokens(value) {
@@ -799,7 +793,7 @@ function parseInstallTokens(value) {
 }
 
 // OpenCode 只保留在旧安装明细里。P01、P02 必须有工具和步骤，其他编号允许 app。
-function validProblemCode(code) {
+function validProblemCodeShape(code) {
   if (code.length > 16) return false
   const parts = code.split('-')
   const [kind, target, stepOrReason, reason] = parts
@@ -807,7 +801,7 @@ function validProblemCode(code) {
   if (kind === 'P01' || kind === 'P02') {
     return parts.length === 4 && tool && INSTALL_STEPS.has(stepOrReason) && INSTALL_REASONS.has(reason)
   }
-  return parts.length === 3 && /^P(?:0[3-9]|1[0-7])$/.test(kind)
+  return parts.length === 3 && /^P(?:0[3-9]|[1-9]\d)$/.test(kind)
     && (tool || target === 'app') && PROBLEM_REASONS.has(stepOrReason)
 }
 
@@ -819,17 +813,19 @@ function parseProblemTokens(value) {
     const [schema, day, version, os, code, count] = fields
     if (fields.length !== 6 || schema !== '1' || count !== '1' || parseUsageDay(day) === null
       || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version) || !['windows', 'macos', 'linux'].includes(os)
-      || !validProblemCode(code)) return []
+      || !validProblemCodeShape(code)) return []
     const key = day + '~' + code
     if (seen.has(key)) return []
     seen.add(key)
+    // 新问题号仍要过字段和重复检查，但只有本版已登记的 P01–P17 能进入排行。
+    if (Number(code.slice(1, 3)) > 17) continue
     counts.push({ schema: 1, day, version, os, code, count: 1 })
   }
   return counts
 }
 
 function parseProblemCounts(query) {
-  return parseUsageQuery(query)?.problemCounts ?? []
+  return parseUsageQuery(query, 'p', parseProblemTokens)
 }
 
 // 日期按 UTC：客户端按 UTC 分天，Cloudflare 也是。
@@ -1000,8 +996,8 @@ function planCountWindow(now, window, limits) {
  * 每天多少台：一天一条打卡就是一台电脑，按 UTC 天、系统、版本加起来，抽样时每条按倍数折算。
  *
  * - 抽样时每条只有 1/倍数 的机会被记下，折算出来的台数方差是每条「倍数 ×（倍数 - 1）」，margin 是 95% 的误差范围。
- * - 地址一模一样的几条，可能是一台重发的（发出去 10 秒没回音才重发，usage-stats-reporter.ts），也可能是几台
- *   配置完全一样的电脑，分不开。repeated 是每种地址第一条以外还有几条：就算全是重发，也只多算这么多。
+ * - 补查的时段可能只有路径。所有时段统一按路径估算重发上限，不保存或比较可选参数。
+ *   repeated 是每种路径第一条以外的台数估算，不能据此从合计里扣除。
  * - 日期落在查的时段以外的（电脑时钟不准）不算进哪一天，记在 offDays。
  *
  * 返回值里没有 IP（打卡本来就不查）。
@@ -1595,9 +1591,8 @@ function renderUsageCounts(daily) {
     '',
     '- 「没抽样」的那天，Cloudflare 每条打卡都记下了，台数是一条条数出来的。抽样的那天（请求多的时候 Cloudflare 会抽着记），'
       + '每条按抽样倍数折算，± 后面是 95% 的误差范围。',
-    '- 「重发最多多算」：地址一模一样的打卡，可能是一台电脑发出去 10 秒没回音又重发的，也可能是几台配置完全一样的电脑，'
-      + '分不开。这个数是假定它们全是重发时最多多算的台数，实际台数在「合计减它」和「合计」之间；'
-      + '只有发出去 10 秒没回音才重发，多半接近合计（读代码推断）。',
+    '- 打卡路径相同的记录可能来自多台电脑，也可能是同一台重发。估算时不比较可选参数。'
+      + '「重发最多多算」假定每种路径下除第一条以外的打卡都是重发。合计保留了全部打卡。',
     '- 「还没过完」「不在统计时段里」的那天偏少，看整天的那几天。',
   )
   if (daily.offDays > 0) lines.push(`- 另有 ${formatCount(daily.offDays)} 条打卡的日期不在统计时段里（多半是电脑时钟不准），没算进哪一天。`)

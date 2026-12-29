@@ -3,9 +3,11 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { InstallAccountGateError } from './install-account-gate'
 import { InstallCancelledError } from './install-cancellation'
 import { installReasonCodes, installStepCodes, installTargetCodes } from './install-failure-codes'
 import { createRelayEndpointRoutingSnapshot } from './relay-sites'
+import { RemoteFeatureOffError, toolInstallOffMessage } from './remote-features'
 import {
   addUsageEvent,
   buildUsageStatsPath,
@@ -308,6 +310,22 @@ describe('anonymous install failure details', () => {
     expect(() => createInstallFailureObserver(() => { throw new Error('unavailable') })('codex', 'EPERM')).not.toThrow()
   })
 
+  it.each([
+    new InstallAccountGateError('login'),
+    new InstallAccountGateError('recharge'),
+    new RemoteFeatureOffError(toolInstallOffMessage('Codex CLI')),
+  ])('does not count a business refusal on classic or either 1.0 path (%#)', (error) => {
+    const operations: UsageOperation[] = []
+    const record = createInstallFailureObserver(event => operations.push(event))
+    for (const failure of [error, new Error('安装未开始', { cause: error })]) {
+      expect(failedInstall(failure)).toBeNull()
+      record('dsh', failure, 'runtime')
+      record('codex', failure, 'runtime', 'install')
+      record('codex', failure, 'runtime', 'update')
+    }
+    expect(operations).toEqual([])
+  })
+
   it('distinguishes tool updates for problem reports while preserving the daily install counters', () => {
     const operations: UsageOperation[] = []
     const record = createInstallFailureObserver((operation) => operations.push(operation))
@@ -391,6 +409,17 @@ describe('anonymous install failure details', () => {
     ['unrecognised error in C:\\Users\\1618\\program', 'install', 'unknown'],
   ])('identifies the step and reason for %s', (message, step, reason) => {
     expect(failedInstall(new Error(message))).toMatchObject({ kind: 'install', detail: { step, reason } })
+  })
+
+  it.each([
+    { message: '命令执行失败', stderr: 'DeepSeek Harness 安装目录权限核对超时' },
+    { message: '安装未完成', cause: { stderr: 'DeepSeek Harness 运行环境版本检查超时' } },
+  ])('keeps a local check timeout in command output out of download counts (%#)', error => {
+    const detail = { step: 'install', reason: 'timeout' }
+    const operations: UsageOperation[] = []
+    createInstallFailureObserver(event => operations.push(event))('dsh', error, 'runtime')
+    expect(operations).toMatchObject([{ target: 'deepseek', detail }])
+    expect(failedInstall(error)).toMatchObject({ detail })
   })
 
   it('prefers the final failure over an earlier source and reads bounded nested installer diagnostics', () => {

@@ -1043,11 +1043,22 @@ describe('UI and window preferences', () => {
 })
 
 describe('damaged settings recovery', () => {
-  function keptFiles(filePath: string): Buffer[] {
+  function keptPaths(filePath: string): string[] {
     const directory = path.dirname(filePath)
     return fs.readdirSync(directory)
       .filter((name) => name.startsWith('settings.json.corrupt-') && name.endsWith('.bak'))
-      .map((name) => fs.readFileSync(path.join(directory, name)))
+      .map((name) => path.join(directory, name)).sort()
+  }
+
+  function keptFiles(filePath: string): Buffer[] {
+    return keptPaths(filePath).map((file) => fs.readFileSync(file))
+  }
+
+  async function failAfterPreserving(filePath: string): Promise<void> {
+    const store = new AppSettingsStore(filePath)
+    await expect(store.update({ version: 2, reducedMotion: true }, {
+      beforeReplace: () => { throw new Error('replacement failed') },
+    })).rejects.toThrow('replacement failed')
   }
 
   for (const hasBackup of [true, false]) {
@@ -1110,6 +1121,113 @@ describe('damaged settings recovery', () => {
     expect(keptFiles(filePath).map(bytes => bytes.toString()).sort()).toEqual(['[bad', '{'])
   })
 
+  it('reuses the same durable copies after failed replacements of a damaged primary and backup', async () => {
+    const filePath = temporarySettingsPath()
+    const primary = Buffer.from([0xff, 0, 0x7b])
+    const backup = Buffer.alloc(0)
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    await failAfterPreserving(filePath)
+    const copies = keptPaths(filePath)
+    expect(copies).toHaveLength(2)
+    await failAfterPreserving(filePath)
+    expect(fs.readFileSync(filePath)).toEqual(primary)
+    expect(fs.readFileSync(filePath + '.bak')).toEqual(backup)
+    expect(keptPaths(filePath)).toEqual(copies)
+    expect((await new AppSettingsStore(filePath).normalize()).written).toBe(true)
+    expect(keptPaths(filePath)).toEqual(copies)
+    expect(keptFiles(filePath)).toEqual(expect.arrayContaining([primary, backup]))
+  })
+
+  it.each([true, false])('rejects byte differences hidden by decoding and reuses the fallback (first copy kept: %s)', async keepFirst => {
+    const filePath = temporarySettingsPath()
+    const original = Buffer.from([0xff, 0x7b])
+    const changed = Buffer.from([0xfe, 0x7b])
+    fs.writeFileSync(filePath, original)
+    await failAfterPreserving(filePath)
+    const [first] = keptPaths(filePath)
+    fs.writeFileSync(first, changed)
+    await failAfterPreserving(filePath)
+    const copies = keptPaths(filePath)
+    expect(copies).toHaveLength(2)
+    expect(fs.readFileSync(first)).toEqual(changed)
+    if (!keepFirst) fs.unlinkSync(first)
+    await new AppSettingsStore(filePath).normalize()
+    expect(keptPaths(filePath)).toEqual(copies.filter(copy => keepFirst || copy !== first))
+    if (keepFirst) expect(fs.readFileSync(first)).toEqual(changed)
+    expect(keptFiles(filePath)).toContainEqual(original)
+  })
+
+  it('keeps the original if the matching copy cannot be flushed again', async () => {
+    const filePath = temporarySettingsPath()
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [copy] = keptPaths(filePath)
+    const open = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args)
+      if (String(args[0]) === copy) vi.spyOn(handle, 'sync').mockRejectedValue(new Error('flush failed'))
+      return handle
+    })
+    await expect(new AppSettingsStore(filePath).normalize()).rejects.toThrow('flush failed')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptPaths(filePath)).toEqual([copy])
+  })
+
+  it('never overwrites conflicting copies or the original when neither candidate can be used', async () => {
+    const filePath = temporarySettingsPath()
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [first] = keptPaths(filePath)
+    fs.writeFileSync(first, 'one')
+    await failAfterPreserving(filePath)
+    const [second] = keptPaths(filePath).filter(copy => copy !== first)
+    fs.writeFileSync(second, 'two')
+    await expect(new AppSettingsStore(filePath).normalize()).rejects.toThrow('原文件已保留')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptFiles(filePath).map(bytes => bytes.toString()).sort()).toEqual(['one', 'two'])
+  })
+
+  it('rejects a linked copy on retry and rechecks a reused copy immediately before replacing', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [copy] = keptPaths(filePath)
+    const link = filePath + '.link'
+    fs.linkSync(copy, link)
+    await expect(store.normalize()).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(fs.readFileSync(link, 'utf8')).toBe('{')
+    fs.unlinkSync(link)
+    await expect(store.update({ version: 2, largeText: true }, {
+      beforeReplace: () => { fs.writeFileSync(copy, 'changed') },
+    })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptPaths(filePath)).toEqual([copy])
+  })
+
+  it.each([true, false])('keeps an explicit reporting switch to %s during recovery but requires a fresh problem notice', async enabled => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const batch = '7b28b724-39c9-4ef9-8c2d-42aeb55ad090'
+    const old = settings({ crashReporting: !enabled, problemReportingNoticeShown: true, largeText: true })
+    fs.writeFileSync(filePath, JSON.stringify(old))
+    fs.writeFileSync(filePath + '.bak', JSON.stringify({ ...old, problemReportingBatch: batch }))
+    expect(store.read().crashReporting !== false).toBe(!enabled)
+    fs.writeFileSync(filePath, '{')
+    const saved = await store.update({ version: 2, crashReporting: enabled })
+    expect(saved.crashReporting !== false).toBe(enabled)
+    expect(saved.problemReportingNoticeShown).toBeUndefined()
+    expect(saved.largeText).toBe(true)
+    expect(readProblemReportingBatch(filePath, batch)).toBeNull()
+    await store.update({ version: 2, trayHintShown: true })
+    expect(store.read().crashReporting !== false).toBe(enabled)
+    expect(readProblemReportingBatch(filePath, batch)).toBeNull()
+    await store.update({ version: 2, problemReportingNoticeShown: true })
+    expect(readProblemReportingBatch(filePath, batch)).toBe(enabled ? batch : null)
+  })
+
   it('keeps the exact truncated preferences and does not inherit consent on concurrent saves', async () => {
     await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (tail) => {
       const filePath = temporarySettingsPath()
@@ -1117,6 +1235,7 @@ describe('damaged settings recovery', () => {
       const broken = '{"version":2,"workspace":' + JSON.stringify(tail)
       fs.writeFileSync(filePath, broken)
       await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+      await failAfterPreserving(filePath)
       expect(fs.readFileSync(filePath, 'utf8')).toBe(broken)
       await Promise.all([store.update({ version: 2, largeText: true, crashReporting: true }), store.setOfficialProvider('codex', true)])
       expect(keptFiles(filePath)).toEqual([Buffer.from(broken)])
