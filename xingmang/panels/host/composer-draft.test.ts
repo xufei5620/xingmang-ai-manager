@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { CHAT_DRAFT_MAX_TEXT_LENGTH } from '../../core/chat-contract'
-import { addToDraft, fitToDraft } from './composer-draft'
+import { addToDraft, fitToDraft, maximumDraftLength } from './composer-draft'
 
 describe('home draft', () => {
   it('fills an empty box and never replaces what the customer has written', () => {
@@ -18,9 +17,9 @@ describe('home draft', () => {
 
   it('keeps the kept draft untouched when the joined words would no longer be saved', () => {
     const draft = '首页写了一半的十六个字还没有发出去'
-    const room = CHAT_DRAFT_MAX_TEXT_LENGTH - draft.length - 2
-    expect(fitToDraft(draft, '长'.repeat(room))).toHaveLength(CHAT_DRAFT_MAX_TEXT_LENGTH)
+    const room = maximumDraftLength - draft.length - 2
+    expect(fitToDraft(draft, '长'.repeat(room))).toHaveLength(maximumDraftLength)
     expect(fitToDraft(draft, '长'.repeat(room + 1))).toBeNull()
-    expect(fitToDraft('长'.repeat(CHAT_DRAFT_MAX_TEXT_LENGTH + 5), '  ')).toHaveLength(CHAT_DRAFT_MAX_TEXT_LENGTH + 5)
+    expect(fitToDraft('长'.repeat(maximumDraftLength + 5), '  ')).toHaveLength(maximumDraftLength + 5)
   })
 })
