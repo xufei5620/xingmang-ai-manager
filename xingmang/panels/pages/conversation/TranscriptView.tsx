@@ -154,7 +154,7 @@ function TurnContent(props: TurnViewProps) {
           {turn.finishedAt && (
             <div className="conversation-reply-footer">
               {turn.answerText && <IconButton icon="copy" iconSize={16} label="复制" onClick={() => actions.onCopy(turn.answerText, 'text')} />}
-              <time dateTime={turn.finishedAt}>{formatClock(turn.finishedAt)}</time>
+              <time dateTime={turn.finishedAt} data-reply-end={latest && (turn.answerText || fileChanges) ? messages.at(-1)?.messageId : undefined}>{formatClock(turn.finishedAt)}</time>
             </div>
           )}
         </AssistantRow>

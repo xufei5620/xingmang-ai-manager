@@ -5,7 +5,7 @@ import { Icon } from '../../ui/Icon'
 import { RemoveConversationDialog } from '../history/RemoveConversationDialog'
 import { RenameInput } from '../history/RenameInput'
 import { RowMenu, useRowMenu } from './RowMenu'
-import { readBusy, readTalkMarks } from './tool-column-view'
+import { readBusy } from './tool-column-view'
 import { TrailingMark } from './TrailingMark'
 import type { ColumnTool, ToolColumnActions, ToolConversation } from './types'
 
@@ -54,7 +54,7 @@ export function ConversationRow({ conversation, tool, active, pinned = false, fl
           <button ref={opener} type="button" className="tool-talk-open" aria-current={active ? 'page' : undefined} onClick={() => actions.onOpen(id)}>
             {pinned && <span className="tool-pin" role="img" aria-label="已置顶"><Icon name="pin" size={15} /></span>}
             <span className="tool-label">{title}</span>
-            <TrailingMark marks={readTalkMarks(conversation, active ? id : undefined)} toolName={tool.name} />
+            <TrailingMark marks={conversation} toolName={tool.name} />
           </button>
         )}
       {!renaming && (

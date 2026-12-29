@@ -48,7 +48,7 @@ export function ProjectSection({ project, tool, open, activeId, choosingFolder, 
   // 收起来就回到只列最近几条，下次展开不会又是长长一串。
   if (!open && showsAll) setShowsAll(false)
 
-  const marks = readProjectMarks(project, activeId)
+  const marks = readProjectMarks(project)
   const marked = !open && Boolean(marks.status || marks.openInNativeApp || marks.unread)
   const shown = pickShown(project, showsAll, activeId)
   const rest = total - shown.length

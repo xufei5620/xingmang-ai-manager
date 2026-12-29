@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type ChatBridgeService, type ChatConversationStatus, type ChatStatusSnapshot } from '../../../core/index'
-import { createFakeBridge, settle } from '../fake-bridge'
+import { createFakeBridge, createFakeMessage, settle } from '../fake-bridge'
 import { createTalkStatusStore } from './talk-status'
 
 const answered = '2026-12-28T08:00:00.000Z'
@@ -17,17 +17,34 @@ function open(items: ReadonlyArray<ChatConversationStatus>, chat: Partial<ChatBr
     return uiOk({ marked: true })
   })
   const fake = createFakeBridge({ chat: { getConversationStatus, markConversationRead, ...chat } })
-  const store = createTalkStatusStore(fake.bridge.chat)
+  const refreshAnswer = vi.fn()
+  const store = createTalkStatusStore(fake.bridge.chat, refreshAnswer)
   const stop = store.connect()
   function change(item: ChatConversationStatus) {
     stored.set(item.conversationId, item)
     fake.emit.chat({ type: 'conversation-status-changed', sessionRevision: 1, conversationId: item.conversationId })
   }
   const unread = () => [...store.getState().values()].filter((item) => item.unread).map(({ conversationId }) => conversationId)
-  return { store, fake, stop, change, stored, unread, getConversationStatus, markConversationRead }
+  return { store, fake, stop, change, stored, unread, getConversationStatus, markConversationRead, refreshAnswer }
 }
 
 describe('what the main process knows about each conversation', () => {
+  it('refreshes only a missed completion, not a live reply or another copy of its status', async () => {
+    const { fake, stored, change, refreshAnswer } = open([status('live'), status('missed')])
+    await settle()
+    fake.emit.chat({
+      type: 'turn-completed', sessionRevision: 1, conversationId: 'live', turnId: 't',
+      message: createFakeMessage('m', 't', 'assistant', '已完成'), contextUsage: { status: 'unknown', reason: 'provider-unreported' },
+    })
+    stored.set('missed', status('missed', { unread: true, answeredAt: answered }))
+    const live = status('live', { unread: true, answeredAt: answered })
+    change(live)
+    await settle()
+    change(live)
+    await settle()
+    expect(refreshAnswer.mock.calls).toEqual([['missed']])
+  })
+
   it('reads every tool at once and again when one of them changes or the same person signs in again', async () => {
     const { change, fake, getConversationStatus, stop, unread } = open([status('a', { unread: true, answeredAt: answered }), status('b')])
     await settle()
@@ -62,6 +79,22 @@ describe('what the main process knows about each conversation', () => {
     expect(read).toHaveBeenCalledTimes(2)
   })
 
+  it('does not reload anything for a status snapshot that arrived after changing accounts', async () => {
+    let finish: () => void
+    const read = vi.fn<ChatBridgeService['getConversationStatus']>()
+      .mockResolvedValueOnce(uiOk({ items: [status('a')], tools: [] }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve(uiOk({ items: [status('a', { unread: true, answeredAt: answered })], tools: [] }))
+      }))
+    const { change, stop, refreshAnswer } = open([], { getConversationStatus: read })
+    await settle()
+    change(status('a'))
+    stop()
+    finish!()
+    await settle()
+    expect(refreshAnswer).not.toHaveBeenCalled()
+  })
+
   it('drops every mark it can no longer vouch for when a read fails, and brings them back with the next one', async () => {
     let reachable = true
     const items = [status('a', { unread: true, answeredAt: answered })]
@@ -80,10 +113,24 @@ describe('what the main process knows about each conversation', () => {
 })
 
 describe('what counts as read', () => {
+  it('ignores a late visibility callback for another answer or a previous login', async () => {
+    const first = status('a', { unread: true, answeredAt: answered })
+    const { store, change, markConversationRead } = open([first])
+    await settle()
+    const next = { ...first, answeredAt: '2026-12-28T08:01:00.000Z' }
+    change(next)
+    await settle()
+    await store.markRead(first)
+    change({ ...next, readSessionId: 'session-2' })
+    await settle()
+    await store.markRead(next)
+    expect(markConversationRead).not.toHaveBeenCalled()
+  })
+
   it('hands back exactly the answer that was on screen', async () => {
     const { store, unread, markConversationRead } = open([status('a', { unread: true, answeredAt: answered })])
     await settle()
-    await store.markRead('a')
+    await store.markRead(store.getState().get('a'))
     await settle()
     expect(markConversationRead.mock.calls).toEqual([[{ conversationId: 'a', readSessionId: 'session-1', answeredAt: answered }]])
     expect(unread()).toEqual([])
@@ -92,7 +139,7 @@ describe('what counts as read', () => {
   it('says nothing about a conversation that is read already, unknown, or not in the answer', async () => {
     const { store, markConversationRead } = open([status('read'), status('unknown', { unread: null })])
     await settle()
-    for (const id of ['read', 'unknown', 'gone']) await store.markRead(id)
+    for (const id of ['read', 'unknown', 'gone']) await store.markRead(store.getState().get(id))
     expect(markConversationRead).not.toHaveBeenCalled()
   })
 
@@ -100,15 +147,15 @@ describe('what counts as read', () => {
     const markConversationRead = vi.fn<ChatBridgeService['markConversationRead']>(async () => uiOk({ marked: false }))
     const { store, stored, getConversationStatus } = open([status('a', { unread: true, answeredAt: answered })], { markConversationRead })
     await settle()
-    await store.markRead('a')
-    await store.markRead('a')
+    await store.markRead(store.getState().get('a'))
+    await store.markRead(store.getState().get('a'))
     expect(markConversationRead).toHaveBeenCalledTimes(1)
     expect(getConversationStatus).toHaveBeenCalledTimes(2)
     const later = '2026-12-28T08:05:00.000Z'
     stored.set('a', status('a', { unread: true, answeredAt: later }))
     store.connect()
     await settle()
-    await store.markRead('a')
+    await store.markRead(store.getState().get('a'))
     expect(markConversationRead).toHaveBeenLastCalledWith({ conversationId: 'a', readSessionId: 'session-1', answeredAt: later })
   })
 
@@ -119,12 +166,13 @@ describe('what counts as read', () => {
       .mockResolvedValue(uiOk({ marked: true }))
     const { store, unread } = open([status('a', { unread: true, answeredAt: answered })], { markConversationRead })
     await settle()
-    await store.markRead('a')
+    const seen = store.getState().get('a')
+    await store.markRead(seen)
     // 没记上，记号还亮着。
     expect(unread()).toEqual(['a'])
-    await store.markRead('a')
-    await store.markRead('a')
-    await store.markRead('a')
+    await store.markRead(seen)
+    await store.markRead(seen)
+    await store.markRead(seen)
     expect(markConversationRead).toHaveBeenCalledTimes(3)
   })
 })

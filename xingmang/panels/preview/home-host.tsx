@@ -35,8 +35,10 @@ declare global {
       refuseLists: boolean
       /** 主程序说不出哪条看没看过、在不在原版里开着。 */
       refuseStatus: boolean
-      /** 主程序那边正在做的一条做完了，有了新回答。 */
-      finish(conversationId: string): void
+      /** 刷新正文时可以先挂起或让它失败，名单和未读状态仍正常。 */
+      beforeRead?(): Promise<boolean>
+      /** 退出期间做完的只留在存档里，重新登录后才读到。 */
+      finish(conversationId: string, text?: string, whileAway?: boolean): void
       /** Mac 上进了、出了全屏。 */
       setFullScreen(fullScreen: boolean): void
       signIn(userId: number): void
@@ -69,6 +71,7 @@ let person = readStored<number | null>('person', 7)
 let revision = 1
 
 const sampleProviders: Readonly<Record<SampleToolId, string>> = { codex: 'codex', 'claude-code': 'claude', deepseek: 'dsh' }
+const switchAccounts = new URLSearchParams(location.search).has('switchAccounts')
 
 function toSampleConversation(providerId: string, { id, title, status, updatedAt, projectName }: ToolConversation, pinned: boolean): ChatConversationDetail {
   const stopped = { running: 'running', waiting: 'awaiting-answer', failed: 'failed' } as const
@@ -77,6 +80,7 @@ function toSampleConversation(providerId: string, { id, title, status, updatedAt
     // 示例里的时间是某一天的，挪到现在。
     updatedAt: new Date(Date.parse(updatedAt) + Date.now() - toolNow.getTime()).toISOString(),
     runState: status ? stopped[status] : 'idle',
+    activeTurnId: switchAccounts && status === 'running' ? `active-${id}` : null,
     projectFolder: projectName === undefined ? { folderId: `workspace-${id}`, displayName: '默认工作区', isDefaultWorkspace: true } : { folderId: `folder-${id}`, displayName: projectName, isDefaultWorkspace: false },
     messages: [createFakeMessage(`ask-${id}`, `turn-${id}`, 'user', title), createFakeMessage(`answer-${id}`, `turn-${id}`, 'assistant', '已完成')],
     ...(status === 'waiting' ? { hasPendingRequest: true, pendingRequestKind: 'question' as const } : {}),
@@ -148,13 +152,18 @@ function changeConversation(id: string, change: Partial<ChatConversationDetail>)
   return ok(changed)
 }
 
+function currentSession() {
+  const session = createFakeSession({ userId: person, revision })
+  return { ...session, capabilities: { ...session.capabilities, supportsSavedAccountSwitch: switchAccounts } }
+}
+
 function changePerson(next: number | null) {
   person = next
   revision += 1
   writeStored('person', person)
   conversations = loadConversations()
   statuses = loadStatuses()
-  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: currentSession() })
   if (person !== null) fake.emit.chat({ type: 'account-scope-reset', sessionRevision: revision, lease: { siteId: 'xm', userId: person, sessionRevision: revision } })
 }
 
@@ -178,7 +187,8 @@ function answer({ conversationId, clientRequestId, text, skillIds }: ChatSendMes
 
 const fake = createFakeBridge({
   account: {
-    getSession: async () => ok(createFakeSession({ userId: person, revision })),
+    getSession: async () => ok(currentSession()),
+    listSavedAccounts: async () => ok([]),
     async logout() {
       changePerson(null)
       return ok({ loggedOut: true as const, sessionRevision: revision })
@@ -261,7 +271,10 @@ const fake = createFakeBridge({
       fake.emit.chat({ type: 'conversation-created', sessionRevision: revision, conversation: detail })
       return ok(detail)
     },
-    getConversation: async ({ conversationId }: { conversationId: string }) => ok(conversations.get(conversationId)),
+    async getConversation({ conversationId }: { conversationId: string }) {
+      if (window.homeHost.beforeRead && !await window.homeHost.beforeRead()) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话内容读不出来')
+      return ok(conversations.get(conversationId))
+    },
     listDrafts: async () => person === null
       ? refused('UNAUTHENTICATED', '请先登录')
       : ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts: readStored<ChatDraft[]>(`drafts:${person}`, []) }),
@@ -324,14 +337,21 @@ window.homeHost = {
   goneFolder: null,
   refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',
   refuseStatus: new URLSearchParams(location.search).get('status') === 'refused',
-  finish(id) {
+  finish(id, text = '全部做完了', whileAway = false) {
     const detail = conversations.get(id)
     if (!detail) return
-    const turnId = `finished-${detail.messages.length}`
-    const message = createFakeMessage(`answer-${turnId}`, turnId, 'assistant', '全部做完了')
+    const turnId = detail.activeTurnId ?? `finished-${detail.messages.length}`
+    const message = createFakeMessage(`answer-${turnId}`, turnId, 'assistant', text)
     const now = new Date().toISOString()
+    const change = { messages: [...detail.messages, message], runState: 'idle' as const, activeTurnId: null, hasPendingRequest: false, pendingRequestKind: undefined, updatedAt: now }
+    if (whileAway) {
+      keepConversation({ ...detail, ...change })
+      statuses.set(id, { nativeState: 'unknown', answeredAt: now, readAt: null })
+      writeStored(`statuses:${person}`, [...statuses])
+      return
+    }
     fake.emit.chat({ type: 'turn-completed', sessionRevision: revision, conversationId: id, turnId, message, contextUsage: detail.contextUsage })
-    changeConversation(id, { messages: [...detail.messages, message], runState: 'idle', hasPendingRequest: false, pendingRequestKind: undefined, updatedAt: now })
+    changeConversation(id, change)
     keepStatus(id, { answeredAt: now })
   },
   setFullScreen(fullScreen) {

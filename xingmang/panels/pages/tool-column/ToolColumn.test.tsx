@@ -65,9 +65,10 @@ describe('the column of one AI tool', () => {
     expect(list({ unread: true })).toContain('有新回答')
   })
 
-  it('does not call the answer on screen new', () => {
+  it('keeps the mark on the selected row until the answer has actually been seen', () => {
     const list: ToolColumnProps['list'] = { status: 'ready', pinned: [], projects: [{ ...orders, conversations: [{ ...conversation, unread: true }], total: 1 }], recent: [] }
-    expect(render({ list, activeId: 'one' })).not.toContain('有新回答')
+    expect(render({ list, activeId: 'one' })).toContain('有新回答')
+    expect(render({ activeId: 'one' })).not.toContain('有新回答')
   })
 
   it('lights the name of the tool when another one waits for the customer', () => {

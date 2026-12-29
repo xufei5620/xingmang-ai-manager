@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import type { ChatConversationDetail } from '../../../core/chat-contract'
+import { watchReplyEnd } from './reply-visibility'
 import { createTalkStatusStore, nothingKnown, type TalkStatusChat, type TalkStatuses, type TalkStatusStore } from './talk-status'
 
 function noSubscription() {
@@ -29,14 +31,19 @@ function isInFrontOnServer(): boolean {
   return false
 }
 
-/** 没登录时是空的。`onScreenId` 是内容已经摆在客户眼前的那条，它的新回答就算看过了。 */
-export function useTalkStatuses(chat: TalkStatusChat | undefined, owner: string | null, onScreenId: string | undefined): TalkStatuses {
-  const store = useMemo<TalkStatusStore | null>(() => chat && owner !== null ? createTalkStatusStore(chat) : null, [chat, owner])
+/** 选中一行并不表示已经看到了这一轮的结尾。 */
+export function useTalkStatuses(chat: TalkStatusChat | undefined, owner: string | null, shown: ChatConversationDetail | undefined, refreshAnswer?: (id: string) => void): TalkStatuses {
+  const store = useMemo<TalkStatusStore | null>(() => chat && owner !== null ? createTalkStatusStore(chat, refreshAnswer) : null, [chat, owner, refreshAnswer])
   useEffect(() => store?.connect(), [store])
   const statuses = useSyncExternalStore(store?.subscribe ?? noSubscription, store?.getState ?? knowNothing, knowNothing)
   const inFront = useSyncExternalStore(subscribeToAttention, isInFront, isInFrontOnServer)
+  const status = shown && statuses.get(shown.conversationId)
+  const reply = shown?.runState === 'idle' && !shown.activeTurnId ? shown.messages.at(-1) : undefined
   useEffect(() => {
-    if (inFront && onScreenId !== undefined) void store?.markRead(onScreenId)
-  }, [store, statuses, inFront, onScreenId])
+    if (!inFront || !store || !status?.unread || reply?.role !== 'assistant' || reply.status !== 'completed') return
+    return watchReplyEnd(reply, () => {
+      if (isInFront()) void store.markRead(status)
+    })
+  }, [store, status, inFront, reply])
   return statuses
 }

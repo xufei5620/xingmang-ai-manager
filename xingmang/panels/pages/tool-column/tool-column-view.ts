@@ -10,18 +10,12 @@ export function pickShown({ conversations }: ToolProject, showsAll: boolean, act
   return showsAll ? conversations : conversations.filter(({ id }, index) => index < firstCount || id === activeId)
 }
 
-/** 正看着的那条，新回答就在右边，不用再提醒。 */
-export function readTalkMarks({ id, status, openInNativeApp, unread }: ToolConversation, activeId: string | undefined): TalkMarks {
-  return { status, openInNativeApp, unread: unread && id !== activeId }
-}
-
-/** 文件夹收着时亮出里面最急的一件。 */
-export function readProjectMarks({ status, conversations }: ToolProject, activeId: string | undefined): TalkMarks {
-  const marks = conversations.map((conversation) => readTalkMarks(conversation, activeId))
+/** 选中对话时回答可能还在屏幕外，收起的文件夹也要等到真正看过才灭。 */
+export function readProjectMarks({ status, conversations }: ToolProject): TalkMarks {
   return {
-    status: mostUrgent([status, ...marks.map((each) => each.status)]),
-    openInNativeApp: marks.some(({ openInNativeApp }) => openInNativeApp),
-    unread: marks.some(({ unread }) => unread),
+    status: mostUrgent([status, ...conversations.map((each) => each.status)]),
+    openInNativeApp: conversations.some(({ openInNativeApp }) => openInNativeApp),
+    unread: conversations.some(({ unread }) => unread),
   }
 }
 

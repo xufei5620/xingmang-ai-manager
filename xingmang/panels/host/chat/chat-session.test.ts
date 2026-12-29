@@ -1814,6 +1814,30 @@ describe('chat session in a conversation', () => {
 })
 
 describe('chat session across sign-ins', () => {
+  it('keeps old text on screen without vouching for it until the refreshed body arrives', async () => {
+    const id = 'talk-1'
+    const old = createFakeConversation(id, { messages: [createFakeMessage('first', 'one', 'assistant', '旧回答')] })
+    const fresh = { ...old, messages: [...old.messages, createFakeMessage('last', 'two', 'assistant', '新回答')] }
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>()
+      .mockResolvedValueOnce(uiOk(old))
+      .mockResolvedValueOnce(uiErr('CONVERSATION_NOT_FOUND', '没读到'))
+      .mockResolvedValueOnce(uiOk(fresh))
+    const { session, view, emit } = await open({ getConversation })
+    session.open(id)
+    await settle()
+    session.signIn('xm:7')
+    expect(view(id).detail?.messages).toEqual(old.messages)
+    expect(view(id).detailStale).toBe(true)
+    await settle()
+    expect(view(id).detailStale).toBe(true)
+    emit({ type: 'conversation-status-changed', sessionRevision: 2, conversationId: id })
+    expect(view(id).detailStale).toBe(true)
+    session.open(id)
+    await settle()
+    expect(view(id).detail?.messages).toEqual(fresh.messages)
+    expect(view(id).detailStale).toBeFalsy()
+  })
+
   it('keeps the words and rereads the talk when the same person signs in again', async () => {
     const { session, stored, view } = await open()
     stored.set('talk-1', createFakeConversation('talk-1'))

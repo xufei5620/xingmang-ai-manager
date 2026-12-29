@@ -494,8 +494,10 @@ export function HostApp(props: HostAppProps) {
   const talk = talkId === null ? undefined : chatState.conversations[talkId]?.detail ?? chatState.list.items.find(({ conversationId: id }) => id === talkId) ?? findSummary(toolLists?.getState(), talkId)
   /** 对话页左边是哪个工具的一栏。从通知点开、还没读到的，读到以前不知道。 */
   const columnToolId = startingTool ?? (showingPending ? pendingSend?.draft?.providerId : talk?.providerId)
-  const isInSight = talkId !== null && chatState.conversations[talkId]?.status === 'ready' && hostState.phase === 'signed-in' && openSettings === null
-  const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, isInSight ? talkId : undefined)
+  const opened = talkId === null ? undefined : chatState.conversations[talkId]
+  const showingTalk = hostState.phase === 'signed-in' && signingInTo === null && !switchingAccount && openSettings === null && panel === null
+  const shownDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale && !opened.outgoing ? opened.detail : undefined
+  const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, shownDetail, chat?.refreshAnswer)
   const shownTalk = useRef(talkId)
   useEffect(() => {
     shownTalk.current = talkId

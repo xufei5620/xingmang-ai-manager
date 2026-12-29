@@ -32,15 +32,16 @@ describe('which conversations a folder lists first', () => {
 describe('what a folded folder says about its conversations', () => {
   it('shows the most urgent one, including those that were not read yet', () => {
     const inside = [conversation('a', { status: 'running' }), conversation('b', { status: 'waiting' })]
-    expect(readProjectMarks(project('orders', inside), undefined).status).toBe('waiting')
-    expect(readProjectMarks(project('orders', [conversation('a')], { status: 'running' }), undefined).status).toBe('running')
-    expect(readProjectMarks(project('orders', [conversation('a')]), undefined).status).toBeUndefined()
+    expect(readProjectMarks(project('orders', inside)).status).toBe('waiting')
+    expect(readProjectMarks(project('orders', [conversation('a')], { status: 'running' })).status).toBe('running')
+    expect(readProjectMarks(project('orders', [conversation('a')])).status).toBeUndefined()
   })
 
-  it('tells of an answer nobody saw and of one open in the original app, but not of the answer on screen', () => {
+  it('keeps an unseen answer marked until the main process confirms it was read', () => {
     const inside = [conversation('a', { unread: true }), conversation('b', { openInNativeApp: true })]
-    expect(readProjectMarks(project('orders', inside), undefined)).toEqual({ status: undefined, openInNativeApp: true, unread: true })
-    expect(readProjectMarks(project('orders', inside), 'a')).toMatchObject({ openInNativeApp: true, unread: false })
+    expect(readProjectMarks(project('orders', inside))).toEqual({ status: undefined, openInNativeApp: true, unread: true })
+    expect(readProjectMarks(project('orders', [inside[0]]))).toMatchObject({ openInNativeApp: false, unread: true })
+    expect(readProjectMarks(project('orders', [{ ...inside[0], unread: false }, inside[1]]))).toMatchObject({ openInNativeApp: true, unread: false })
   })
 
   it('blocks removing while anything inside is still running or waiting for the customer', () => {
