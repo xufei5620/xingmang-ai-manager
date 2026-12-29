@@ -40,6 +40,7 @@ export interface OutgoingMessage {
 
 interface RetryControls {
   missing?: string
+  order?: { names: readonly string[]; onConfirm(): void; onReset(): void }
   onReselect?(): void
   onPasteImage?(): void
   onReplaceImage?(): void
@@ -133,7 +134,16 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
 function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
   return (
     <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled ? undefined : retry.onPasteImage)}>
-      {retry.onChangeModel ? (
+      {retry.order ? (
+        <>
+          <span>有附件重名，请核对发送顺序</span>
+          <ol aria-label="附件发送顺序">
+            {retry.order.names.map((name, index) => <li key={index}>{name}</li>)}
+          </ol>
+          <Button variant="quiet" disabled={disabled} onClick={retry.order.onReset}>重选顺序</Button>
+          <Button variant="quiet" disabled={disabled} onClick={retry.order.onConfirm}>确认附件顺序</Button>
+        </>
+      ) : retry.onChangeModel ? (
         <>
           <span>这个模型看不了图片</span>
           <Button variant="quiet" disabled={disabled} onClick={retry.onChangeModel}>换一个模型</Button>

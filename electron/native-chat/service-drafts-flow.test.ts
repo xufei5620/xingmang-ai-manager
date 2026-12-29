@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatDomainService } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { failure, take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
 
 // The real home page state on top of the real chat service and real files.
@@ -14,6 +15,7 @@ interface Screen {
   sendFromHome(): Promise<string | undefined>
   open(id: string): void
   setText(id: string, text: string): void
+  send(id: string): void
   getState(): {
     readonly homeText: string
     readonly choices: Readonly<Record<string, unknown>>
@@ -47,6 +49,50 @@ async function ready(screen: Screen): Promise<void> {
 }
 
 describe('words that were typed and not sent', () => {
+  it.each(['CONVERSATION_IN_USE', 'SEND_UNCONFIRMED'] as const)('recovers the full sentence after %s with a full draft folder', async code => {
+    const { chat, create, build, store } = fixture()
+    const owner = { siteId: account.siteId, userId: account.userId }
+    const id = await create()
+    const text = '再做一张表'
+    const drafts = [{ conversationId: id, text }]
+    for (let i = 0; i < 13; i++) drafts.push({ conversationId: 'other-' + i, text: '字'.repeat(200_000) })
+    const last = { conversationId: 'last', text: '' }
+    drafts.push(last)
+    await store.update(account, index => {
+      for (const { conversationId } of drafts.slice(1)) index.conversations.push({ ...index.conversations[0], conversationId })
+    })
+    const bytes = drafts.reduce((sum, draft) => sum + Buffer.byteLength(JSON.stringify({ version: 1, draft })) + 1, 0)
+    const left = 8 * 1024 * 1024 - bytes - (code === 'CONVERSATION_IN_USE' ? 18 : 0)
+    last.text = '字'.repeat(Math.floor(left / 3)) + 'x'.repeat(left % 3)
+    for (const result of await Promise.all(drafts.map(draft => chat.saveDraft({ ...draft, owner })))) {
+      expect(take(result)).toEqual({ kept: true })
+    }
+    const sendMessage = vi.fn<ChatDomainService['sendMessage']>(async () => ({ ok: false, error: failure(code) }))
+    const screen = await openScreen({ ...chat, sendMessage })
+    screen.signIn(home)
+    screen.open(id)
+    await vi.waitFor(() => expect(screen.getState().conversations[id]).toMatchObject({ status: 'ready', text }), { timeout: 5000 })
+    screen.send(id)
+    await vi.waitFor(() => expect(screen.getState().conversations[id]?.outgoing).toMatchObject({ text, status: { code } }))
+    await chat.dispose()
+    screen.signIn(null)
+    const restarted = build()
+    const again = await openScreen({ ...restarted, sendMessage })
+    again.signIn(home)
+    again.open(id)
+    const recovered = code === 'CONVERSATION_IN_USE'
+      ? { text, outgoing: undefined }
+      : { text: '', outgoing: { text, status: { code: 'SEND_UNCONFIRMED' } } }
+    await vi.waitFor(() => {
+      const view = again.getState().conversations[id]
+      expect(view?.status).toBe('ready')
+      expect(view?.text || view?.outgoing).toBeTruthy()
+    }, { timeout: 5000 })
+    expect(again.getState().conversations[id]).toMatchObject(recovered)
+    expect(take(await restarted.listDrafts()).drafts).toHaveLength(15)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
   it('are there again after signing out and after a restart, for the same person only, and gone once sent', async () => {
     const { chat, build, switchTo, idle } = fixture()
     const signedOut = async (screen: Screen) => {

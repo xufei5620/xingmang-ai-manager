@@ -20,7 +20,7 @@ function installChat(mode) {
   }))
   const state = window.busyChat = { sends: [], copies: [], next: null }
   const listeners = new Set()
-  const keepOriginal = ['late-draft', 'reopen-file', 'coding', 'screenshot', 'two-images'].includes(mode)
+  const keepOriginal = ['late-draft', 'reopen-file', 'coding', 'screenshot', 'two-images', 'same-prefix'].includes(mode)
   const savedOriginal = keepOriginal && sessionStorage.getItem('originalDraft')
   let fileNumber = 0
   if (mode === 'retry-image') {
@@ -60,6 +60,12 @@ function installChat(mode) {
       return ok(state.next)
     },
     async selectAttachments({ source, allowedKinds }) {
+      if (mode === 'same-prefix') {
+        const labels = savedOriginal && fileNumber++ === 0 ? ['乙', '甲'] : ['甲', '乙']
+        return ok({ added: labels.map(label => ({
+          attachmentId: label + fileNumber, name: '图'.repeat(120) + label + '.png', kind: 'image', mimeType: 'image/png', sizeBytes: 10,
+        })) })
+      }
       if (mode === 'two-images') {
         const names = savedOriginal ? ['甲.png', '乙.png'] : ['原图.png', '乙.png']
         const chosen = allowedKinds ? names.slice(0, 1) : names
@@ -84,7 +90,7 @@ function installChat(mode) {
         const snapshot = await replacement()
         for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
       }
-      const released = (['reopen-file', 'coding', 'two-images'].includes(mode) && savedOriginal)
+      const released = (['reopen-file', 'coding', 'two-images', 'same-prefix'].includes(mode) && savedOriginal)
         || (['retry', 'retry-model', 'retry-image'].includes(mode) && state.sends.length > 1)
       if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
       const { createFakeMessage } = await setup
@@ -188,7 +194,7 @@ export default function register({ check, visit }) {
         const upload = async () => {
           await button('添加内容').click()
           await page.getByRole('menuitem', { name: /^上传/ }).click()
-          const file = { 'retry-image': '示意图.png', 'two-images': '原图.png' }[mode] ?? '清单.txt'
+          const file = { 'retry-image': '示意图.png', 'two-images': '原图.png', 'same-prefix': '图'.repeat(120) + '甲.png' }[mode] ?? '清单.txt'
           await button('移除 ' + file).waitFor()
         }
         const blocked = async text => {
@@ -249,6 +255,26 @@ export default function register({ check, visit }) {
     assert.equal(await button('重试').count(), 0)
     assert.equal(await editor.inputValue(), '另一份草稿')
     assert.deepEqual(await sends(), [])
+  })
+
+  recovery('same-prefix', 'requires confirmation of the order when shortened attachment names coincide', async ({ page, button, sends, editor }) => {
+    await button('重新选择附件').click()
+    await page.getByText(/乙\.png$/).first().waitFor()
+    assert.equal(await button('重新发送').count(), 0)
+    const order = page.getByRole('list', { name: '附件发送顺序' })
+    const ends = () => order.getByRole('listitem').evaluateAll(items => items.map(item => item.textContent.slice(-5)))
+    assert.deepEqual(await ends(), ['乙.png', '甲.png'])
+    await button('重选顺序').click()
+    await button('重新选择附件').click()
+    await button('确认附件顺序').waitFor()
+    assert.deepEqual(await ends(), ['甲.png', '乙.png'])
+    await button('确认附件顺序').click()
+    await button('重新发送').waitFor()
+    assert.deepEqual(await sends(), [])
+    await button('重新发送').click()
+    await page.getByText('已经收到').waitFor()
+    assert.deepEqual((await sends()).map(input => input.attachments.map(file => file.attachmentId)), [['甲2', '乙2']])
+    assert.equal(await editor.inputValue(), '另一份草稿')
   })
 
   recovery('two-images', 'keeps the image order when closing after only the first replacement', async ({ page, button, editor, sends, open }) => {
