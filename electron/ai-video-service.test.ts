@@ -969,7 +969,6 @@ describe('createAiVideoService', () => {
   // Electron's net.fetch rejects with a bare Error carrying only the net:: text (no code, no cause).
   it.each([
     ['the name does not resolve', 'net::ERR_NAME_NOT_RESOLVED', networkFailureMessages.dns],
-    ['the computer is offline', 'net::ERR_INTERNET_DISCONNECTED', networkFailureMessages.offline],
     ['a company proxy refuses the tunnel', 'net::ERR_TUNNEL_CONNECTION_FAILED', networkFailureMessages.proxy],
   ])('names the network cause and forgets the request when %s before the POST left', async (label, failure, expected) => {
     const fetchImpl = vi.fn(async () => { throw new Error(failure) }) as unknown as typeof fetch
@@ -1003,14 +1002,17 @@ describe('createAiVideoService', () => {
     ['the connection is reset after it was made', 'net::ERR_CONNECTION_RESET'],
     ['the TLS handshake is cut mid-way', 'net::ERR_SSL_PROTOCOL_ERROR'],
     ['the request times out', 'net::ERR_TIMED_OUT'],
+    ['the network disconnects while waiting for a reply', 'net::ERR_INTERNET_DISCONNECTED'],
   ])('still reports an unclear submission when %s, because the POST may have been charged', async (label, failure) => {
     const fetchImpl = vi.fn(async () => { throw new Error(failure) }) as unknown as typeof fetch
     const { service, tasks } = setup(fetchImpl)
     const requestId = `maybe-sent-${label}`.replace(/\s+/g, '-')
     await expect(service.generate(41, { requestId, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }))
       .rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(tasks.markUnconfirmed).toHaveBeenCalledWith(7, requestId)
     expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
     await expect(service.resumeRequest(41, 7, requestId)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('writes the unclear-request record to disk before the paid POST leaves', async () => {

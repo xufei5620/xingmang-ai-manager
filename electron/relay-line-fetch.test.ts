@@ -262,6 +262,34 @@ describe('createRelayLineFetch', () => {
     expect(blocked.sent).toEqual(['https://xm-direct.solov.cc/api/user/pay', 'https://xm.solov.cc/api/user/pay'])
   })
 
+  it.each([
+    'ERR_ADDRESS_UNREACHABLE', 'ERR_CONNECTION_FAILED', 'ERR_INTERNET_DISCONNECTED',
+    'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH',
+  ])('never repeats a paid POST after %s but still retries an account read', async (code) => {
+    const failure = code.startsWith('ERR_')
+      ? new Error(`net::${code}`)
+      : new TypeError('fetch failed', { cause: { code, syscall: 'read' } })
+    for (const [line, host, path] of [
+      ['direct', 'xm', '/v1/images/generations'],
+      ['direct', 'xm', '/v1/videos'],
+      ['primary', 'api', '/v1/chat/completions'],
+    ] as const) {
+      const { router, reportedLines } = fakeRouter(line)
+      const base = vi.fn<typeof fetch>().mockRejectedValue(failure)
+      const routed = createRelayLineFetch(router, base)
+      await expect(routed(`https://${host}.solov.cc${path}`, { method: 'POST', body: '{}' })).rejects.toBe(failure)
+      expect(base).toHaveBeenCalledOnce()
+      expect(reportedLines).toEqual([line])
+    }
+    expect(unsentRequestFailure(failure)).toBeNull()
+
+    const { router } = fakeRouter()
+    const base = vi.fn<typeof fetch>().mockRejectedValueOnce(failure).mockResolvedValueOnce(json(200))
+    const reply = await createRelayLineFetch(router, base)('https://xm.solov.cc/api/user/self')
+    expect(reply.status).toBe(200)
+    expect(sentUrls(base)).toEqual(['https://xm-direct.solov.cc/api/user/self', 'https://xm.solov.cc/api/user/self'])
+  })
+
   // 这两个 GET 每发一次服务端就寄一封信（#963）：和写请求一样，只在证明没送到时重发，线路改了也不掐。
   it('treats the GETs that send an email like writes', async () => {
     for (const path of ['/api/verification?email=user%40example.com', '/api/reset_password?email=user%40example.com']) {
@@ -1224,7 +1252,6 @@ describe('unsentRequestFailure', () => {
   it('names the cause only when the request provably never reached the server', () => {
     expect(unsentRequestFailure(new Error('net::ERR_NAME_NOT_RESOLVED'))).toBe('dns')
     expect(unsentRequestFailure(new Error('net::ERR_CONNECTION_REFUSED'))).toBe('refused')
-    expect(unsentRequestFailure(new Error('net::ERR_INTERNET_DISCONNECTED'))).toBe('offline')
     expect(unsentRequestFailure(new Error('net::ERR_CONNECTION_TIMED_OUT'))).toBe('timeout')
     expect(unsentRequestFailure(new Error('net::ERR_CERT_AUTHORITY_INVALID'))).toBe('tls')
     expect(unsentRequestFailure(new Error('net::ERR_TUNNEL_CONNECTION_FAILED'))).toBe('proxy')
@@ -1233,6 +1260,7 @@ describe('unsentRequestFailure', () => {
   })
 
   it('returns null when the request may already have been written out', () => {
+    expect(unsentRequestFailure(new Error('net::ERR_INTERNET_DISCONNECTED'))).toBeNull()
     expect(unsentRequestFailure(new Error('net::ERR_CONNECTION_RESET'))).toBeNull()
     expect(unsentRequestFailure(new Error('net::ERR_SSL_PROTOCOL_ERROR'))).toBeNull()
     expect(unsentRequestFailure(new Error('net::ERR_TIMED_OUT'))).toBeNull()

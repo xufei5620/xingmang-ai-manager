@@ -80,12 +80,11 @@ export interface RelayLineFetchOptions {
  */
 const tunnelRefusedCode = 'ERR_TUNNEL_CONNECTION_FAILED'
 
-// 这些错误码出现时请求肯定还没送到服务器：连接都没建起来，或者代理没放它过去。
+// Only failures known to precede sending belong here. Losing the network or the route
+// to a host can also break a live connection while waiting for a paid reply (X-343).
 const unsentFailureCodes: ReadonlySet<string> = new Set([
   'ERR_NAME_NOT_RESOLVED', 'ERR_NAME_RESOLUTION_FAILED', 'ENOTFOUND', 'EAI_AGAIN',
-  'ERR_CONNECTION_REFUSED', 'ECONNREFUSED', 'ERR_ADDRESS_UNREACHABLE', 'ERR_CONNECTION_FAILED',
-  'ERR_CONNECTION_TIMED_OUT', 'ERR_INTERNET_DISCONNECTED', 'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH',
-  tunnelRefusedCode,
+  'ERR_CONNECTION_REFUSED', 'ECONNREFUSED', 'ERR_CONNECTION_TIMED_OUT', tunnelRefusedCode,
 ])
 
 // 跟线路有关的失败：换一条线路有可能走得通（被拦到别的页面也算：拦的可能只是直连域名）。代理软件
