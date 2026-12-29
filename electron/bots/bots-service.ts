@@ -9,10 +9,10 @@ import type { ModelFamilyOption, UnattendedModelClient } from '../unattended-mod
 import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
-import { type StoredBot, type StoredCustomResult, type StoredSite, type StoredTidy } from './bot-schema'
+import { type StoredBot, type StoredCustomResult, type StoredNewsResult, type StoredSite, type StoredTidy } from './bot-schema'
 import { createBotSession, type BotSession, type LiveBot } from './bot-session'
 import { isRequestText, type BotStore } from './bot-store'
-import { buildDetail, buildDraft, buildSummary, findNewFiles, listRecentRuns, resolveState, type ViewContext } from './bot-view'
+import { buildDetail, buildDraft, buildSummary, findNewFiles, isSetUp, listRecentRuns, resolveState, type ViewContext } from './bot-view'
 import { COMPANION_LIMITS, type ChatQuestionItem, type CompanionAvatar, type CompanionDetail, type CompanionDomainEvent, type CompanionDomainService, type CompanionDraft, type CompanionErrorCode, type CompanionOverview, type CompanionResultBlock, type CompanionSourceFile, type UiAccountLease, type UiResult } from './contract'
 import { appendAnswer, createCustomEngine, createDescribeEngine } from './custom-engine'
 import { createNewsEngine } from './news-engine'
@@ -20,7 +20,7 @@ import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, Outpu
 import { createRequestDrafts } from './request-draft'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
-import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { countTidyFiles, inspectTidyFolderIdentity, isRealFolder, listTidyFiles, normalizeFolderName, requireTidyShortcut, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 import { isSameSite, maximumLinkLength, parseSiteAddress, type WebReader } from './web-reader'
 
 export interface BotAccount {
@@ -99,30 +99,37 @@ function describeError(error: unknown): string {
   return typeof code === 'string' ? `${error.name} ${code}` : error.name
 }
 
+function newsPreferenceText(title: string): string {
+  return `减少此类内容：${title}`.slice(0, COMPANION_LIMITS.maxMemoryLength)
+}
+
 export function createBotsService(options: BotsServiceOptions): BotsService {
   const { store, model, folders } = options
   const now = options.now ?? (() => new Date())
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, string>()
+  // 只认本次登录、这一条资讯确实删掉的默认记忆。换账号或换一批资讯后，不留已删的原文。
+  const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
   /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
   let otherOutputRoot: string | null = null
+  const requests = createRequestDrafts(store)
+  const generation = requests.guardGeneration(createDescribeEngine(), model)
   const engines = {
-    tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime(), onEmptyChoice }),
+    tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime(), onCount }),
     news: createNewsEngine({ web: options.web, now }),
     custom: createCustomEngine({ folders, web: options.web, now, save: (bot, fileName, blocks) => inOutputRoot((root) => saveOutput(root, bot.name, fileName, blocks)) }),
-    describe: createDescribeEngine(),
+    describe: generation.engine,
   }
   /** 每个 Bot 的文件夹里最近一次看到有什么。只有名字和大小，不存盘。 */
   const scans = new Map<string, readonly CompanionSourceFile[]>()
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
-  const requests = createRequestDrafts(store)
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
   let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
-  let staleChoiceId: string | null = null
+  let lastCount: { folderId: string; count: number | null } | null = null
   let disposed = false
   let suspended = false
   /** 停下的那一刻还没启用的草稿。没退成、还是同一个人，配置页开着的那份要能接着用。重新读成了才放下。 */
@@ -154,7 +161,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
     current?.session.dispose()
     placesRevision += 1
-    staleChoiceId = null
+    lastCount = null
+    tidyPlaces = shortcuts.map((place) => ({ place, fileCount: null }))
     undoTokens.clear()
     scans.clear()
     describing.clear()
@@ -165,7 +173,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const { lease, owner } = account
     if (keptDrafts?.key !== key) keptDrafts = null
     const session = createBotSession({
-      owner, store, model, limiter: options.limiter, engines, isEnabled, now, onError,
+      owner, store, model: generation.model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
       ...(keptDrafts ? { keptDrafts: keptDrafts.ids } : {}),
       isCurrent() {
@@ -205,9 +213,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   function detailOf(live: LiveBot): CompanionDetail {
     const detail = buildDetail(live.bot, live.activity, contextOf(live))
-    if (detail.kind !== 'tidy' || !isEmptyTidyChoice(detail.currentRun)) return detail
-    // 失效的空目录提示只从眼前的结果撤下，保留快捷入口、原来的记录和定时安排。
-    return { ...detail, tidyPlaces, currentRun: detail.folder?.folderId === staleChoiceId ? null : detail.currentRun }
+    if (detail.kind !== 'tidy') return detail
+    const count = lastCount && lastCount.folderId === detail.folder?.folderId ? lastCount.count : live.bot.preset?.tidyFileCount ?? null
+    // 旧版本把选空目录记作完成一次任务，现在只在当前目录旁显示最近核实的数量。
+    return { ...detail, tidyFileCount: count, currentRun: isEmptyTidyChoice(detail.currentRun) ? null : detail.currentRun }
   }
 
   function draftOf(live: LiveBot): CompanionDraft {
@@ -221,8 +230,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     scans.set(botId, files)
   }
 
+  function listedBots(session: BotSession): readonly LiveBot[] {
+    return session.list().filter(({ bot }) => bot.kind === 'custom' || bot.preset !== undefined)
+  }
+
   function overviewOf(session: BotSession, lease: UiAccountLease): CompanionOverview {
-    const live = session.list()
+    const live = listedBots(session)
     const companions = live.map((entry) => buildSummary(entry.bot, entry.activity, contextOf(entry)))
     const draft = session.drafts().at(-1)
     const kinds = new Set(live.map(({ bot }) => bot.kind))
@@ -342,7 +355,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   function requireRoom(session: BotSession): void {
-    if (session.list().length >= COMPANION_LIMITS.maxCompanions) throw new BotRequestError('LIMIT_REACHED', `最多添加 ${COMPANION_LIMITS.maxCompanions} 个 Bot`)
+    if (listedBots(session).length >= COMPANION_LIMITS.maxCompanions) throw new BotRequestError('LIMIT_REACHED', `最多添加 ${COMPANION_LIMITS.maxCompanions} 个 Bot`)
   }
 
   function listOutputRoots(): readonly string[] {
@@ -412,19 +425,27 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
   }
 
-  function onEmptyChoice(folder: string): void {
-    // 以本次实际扫描为准，预检和更早开始的计数都可能已经过时。
+  function onCount(bot: StoredBot, count: number): void {
+    if (!bot.folder || current?.session.peek(bot.botId)?.bot.folder?.folderId !== bot.folder.folderId) return
+    lastCount = { folderId: bot.folder.folderId, count }
+    updateShortcut(bot.folder.path, count)
+  }
+
+  function updateShortcut(folder: string, count: number, chosen?: 'downloads' | 'desktop' | 'other'): void {
     placesRevision += 1
     tidyPlaces = tidyPlaces.map((entry) => {
+      if (folders.platform === 'darwin') return chosen === entry.place ? { ...entry, fileCount: count } : entry
       const shortcut = options.findPlace(entry.place)
-      return shortcut !== null && resolveRelocatedPath(shortcut) === folder ? { ...entry, fileCount: 0 } : entry
+      return shortcut !== null && resolveRelocatedPath(shortcut) === folder ? { ...entry, fileCount: count } : entry
     })
   }
 
   async function refreshPlaces(bot?: StoredBot): Promise<void> {
+    // macOS 枚举这两个位置就会弹授权框。只有亲自选择或运行时才读，拒绝后仍留两个入口。
+    if (folders.platform === 'darwin') return
     const revision = ++placesRevision
     const time = now().getTime()
-    const selected = bot && isEmptyTidyChoice(bot.last) ? bot.folder : null
+    const selected = bot?.folder
     // 从快捷入口选过的目录只数一次，卡片和提示必须看到同一份结果。读不出来也不能说是空的。
     const counts = new Map<string, Promise<number | null>>()
     function count(folder: string | null) {
@@ -441,7 +462,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     ])
     if (revision !== placesRevision) return
     tidyPlaces = places
-    staleChoiceId = selected && selectedCount !== 0 ? selected.folderId : null
+    lastCount = selected ? { folderId: selected.folderId, count: selectedCount } : null
   }
 
   /** 新建时先用能用的那一家，省得一上来就要改。 */
@@ -533,7 +554,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
-      const showPlaces = bot.kind === 'tidy' && (bot.folder === null || isEmptyTidyChoice(bot.last))
+      const showPlaces = bot.kind === 'tidy' && !bot.tidy && !bot.run
       await Promise.all([refreshOptions(), showPlaces ? refreshPlaces(bot) : null, scan(bot)])
     }),
 
@@ -548,8 +569,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       if (existing) return detailOf(existing)
       requireRoom(session)
       const bot = newBot(kind, ai, presets[kind])
-      await session.create(bot)
-      return detailOf(session.find(bot.botId))
+      return detailOf(session.preview(bot))
     }),
 
     describeDraft: (input) => reply(async () => {
@@ -565,15 +585,26 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       requireRoom(session)
       const creating = (async () => {
         const original = await requests.prepare(owner, request, atClick)
+        const ai = await pickFamily()
+        // 读可用型号时可以回到新建页改写，连清空也算一次新输入。
+        requests.assertCurrent(atClick)
         const drafts = session.drafts()
         const bot: StoredBot = {
-          ...newBot('custom', await pickFamily(), { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
+          ...newBot('custom', ai, { name: '新的 Bot', avatar: draftAvatars[session.list().length % draftAvatars.length]!, description: request }),
           draft: { revision: 1, phase: 'writing', request, needsFolder: false, failedAt: null, failureMessage: null },
         }
         await session.create(bot)
+        try {
+          requests.assertCurrent(atClick)
+          // 没启用的旧草稿不留。
+          for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
+          requests.assertCurrent(atClick)
+        } catch (error) {
+          // 已写入但还没开始，不能留下一个永远显示「正在生成」的配置。
+          await session.discard(bot.botId).catch(onError)
+          throw error
+        }
         requests.submitted(bot.botId, atClick, original)
-        // 没启用的旧草稿不留。
-        for (const old of drafts) await session.discard(old.bot.botId).catch(onError)
         await session.start(bot.botId, requestId, 'describe')
         return bot.botId
       })()
@@ -686,19 +717,34 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
     updateSettings: (input) => act(input, async (session, botId, fields) => {
       const schedule = fields.schedule === undefined ? null : readSchedule(fields.schedule)
+      const automatic = fields.scheduleEnabled === undefined ? null : readSwitch(fields.scheduleEnabled)
+      if (automatic && session.find(botId).selecting) throw invalid('请先确认要整理的文件夹')
       const ai = fields.ai === undefined ? null : readFamily(fields.ai)
       const allowed = fields.folderAllowed === undefined ? null : readSwitch(fields.folderAllowed)
       const webAllowed = fields.webAllowed === undefined ? null : readSwitch(fields.webAllowed)
       const changesWeb = webAllowed !== null || fields.addSite !== undefined || fields.removeSiteId !== undefined
       if (changesWeb && session.find(botId).bot.kind !== 'custom') throw invalid()
-      await session.update(botId, (bot) => ({
-        ...bot,
-        ...(webAllowed !== null && { webAllowed }), sites: changeSites(bot.sites, fields),
-        // 改了时间从现在算起，免得刚过去的那一刻马上跑起来。
-        ...(schedule && { schedule, after: bot.after === null ? null : localSlot(now()), before: null }),
-        ...(ai && { ai }),
-        ...(allowed !== null && bot.folder && { folder: { ...bot.folder, allowed } }),
-      }))
+      await session.update(botId, (bot) => {
+        if (automatic !== null && bot.kind === 'custom') throw invalid()
+        const next = {
+          ...bot,
+          ...(webAllowed !== null && { webAllowed }), sites: changeSites(bot.sites, fields),
+          ...(schedule && { schedule }), ...(ai && { ai }),
+          ...(automatic !== null && bot.preset?.scheduleNeedsConfirmation && { preset: { tidyFileCount: bot.preset.tidyFileCount } }),
+          ...(allowed !== null && bot.folder && { folder: { ...bot.folder, allowed } }),
+        }
+        if (automatic && (!bot.preset || !isSetUp(next))) throw invalid('请先完成设置，再开启自动运行')
+        if (automatic === false || !isSetUp(next)) return { ...next, after: null, before: null }
+        if (automatic && bot.after === null) {
+          // 以本地日历为准。即使今天还没到设定时间，也只从明天开始。
+          const endOfDay = new Date(now().getTime())
+          endOfDay.setHours(23, 59, 0, 0)
+          return { ...next, after: localSlot(endOfDay), before: null }
+        }
+        if (!schedule || bot.after === null) return next
+        const current = localSlot(now())
+        return { ...next, after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
+      })
     }),
     updateNewsSettings: (input) => act(input, async (session, botId, fields) => {
       if (session.find(botId).bot.kind !== 'news' || fields.recommendedSourcesEnabled === true) throw invalid()
@@ -707,43 +753,44 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         if (!Array.isArray(fields.topics) || fields.topics.length > COMPANION_LIMITS.maxTopics) throw invalid(`最多添加 ${COMPANION_LIMITS.maxTopics} 个主题`)
         topics = [...new Set(fields.topics.map((topic) => readLine({ topic }, 'topic', COMPANION_LIMITS.maxTopicLength, '主题')))]
       }
-      await session.update(botId, (bot) => ({
-        ...bot, sites: changeSites(bot.sites, fields), ...(topics && { news: { ...bot.news!, topics } }),
-        // 主题和网站都填好的那一刻起才开始定时。
-        after: bot.after ?? localSlot(now()),
-      }))
+      await session.update(botId, (bot) => {
+        const next = { ...bot, sites: changeSites(bot.sites, fields), ...(topics && { news: { ...bot.news!, topics } }) }
+        if (!isSetUp(next)) return { ...next, after: null, before: null }
+        if (bot.preset) return next
+        requireRoom(session)
+        return { ...next, preset: { tidyFileCount: null } }
+      })
     }),
 
     chooseTidyFolder: (input) => act(input, async (session, botId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
       const { place } = fields
       if (place !== 'downloads' && place !== 'desktop' && place !== 'other') throw invalid()
-      const { bot, activity } = session.find(botId)
+      const { bot } = session.find(botId)
       if (bot.kind !== 'tidy') throw invalid()
-      if (activity) throw new BotRequestError('ALREADY_RUNNING', '正在运行，请稍后再试')
       requireMovable()
-      const chosen = place === 'other' ? await options.chooseFolder() : options.findPlace(place)
-      if (place !== 'other' && (chosen === null || !isFolderThere(chosen))) {
-        throw new BotRequestError('FOLDER_UNAVAILABLE', `没有找到“${placeNames[place]}”文件夹，请检查所在的硬盘是否接好，或选择其他文件夹`)
-      }
-      if (chosen === null) return
-      const target = resolveTidyFolder(chosen, folders)
-      await listTidyFiles(target, folders, now().getTime())
-      await session.start(botId, requestId, `folder:${place}`, {
-        change: (previous) => ({
-          ...previous, tidy: null, failures: null,
-          folder: { folderId: randomUUID(), path: target, allowed: true },
-          // 第一次选好文件夹，定时从这时开始。
-          after: previous.after ?? localSlot(now()),
-        }),
+      await session.selectFolder(botId, requestId, `folder:${place}`, async () => {
+        const chosen = place === 'other' ? await options.chooseFolder() : requireTidyShortcut(options.findPlace(place), placeNames[place], folders)
+        if (chosen === null) return null
+        session.find(botId)
+        const target = resolveTidyFolder(chosen, folders)
+        const identity = inspectTidyFolderIdentity(target)
+        const { files, remaining } = await listTidyFiles(target, folders, now().getTime())
+        if (!session.find(botId).bot.preset) requireRoom(session)
+        if (identity !== null && identity !== inspectTidyFolderIdentity(target)) throw invalid('文件夹有变化，请重新选择')
+        const count = files.length + remaining
+        // 重选原目录时编号不变，不能再用上次打开详情时的数量。
+        lastCount = null
+        updateShortcut(target, count, place)
+        return { path: target, count, identity }
       })
     }),
 
     runNow: (input) => act(input, async (session, botId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
-      const state = resolveState(session.find(botId).bot, null)
-      if (state === 'setup-required') throw invalid('请先完成设置')
-      if (state === 'paused') throw invalid('请先恢复运行')
+      const { bot } = session.find(botId)
+      if (resolveState(bot, null) === 'setup-required') throw invalid('请先完成设置')
+      if (bot.paused) throw invalid('请先恢复运行')
       await session.start(botId, requestId, 'run')
     }),
     continueRun: (input) => act(input, async (session, botId, fields) => {
@@ -754,7 +801,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         return
       }
       if (bot.stopReason === null && !bot.requests.some(({ id }) => id === requestId)) throw invalid('没有可以继续的任务')
-      await session.start(botId, requestId, 'continue', { resume: true, change: (bot) => ({ ...bot, paused: false }) })
+      await session.start(botId, requestId, 'continue', { resume: true })
     }),
     stopRun: (input) => act(input, (session, botId) => session.stop(botId)),
     pause: (input) => act(input, (session, botId) => session.pause(botId)),
@@ -789,7 +836,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         change(latest) {
           if (latest.question?.requestId !== questionId) return latest
           const answered = appendAnswer(latest, readAnswer(latest.question.items[0]!, fields))
-          return { ...(remember === null ? answered : addMemory(answered, remember)), paused: false }
+          return remember === null ? answered : addMemory(answered, remember)
         },
       })
     }),
@@ -810,7 +857,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     saveMemory: (input) => act(input, async (session, botId, fields) => {
       const text = readLine(fields, 'text', COMPANION_LIMITS.maxMemoryLength, '记忆')
       const memoryId = fields.memoryId === undefined ? null : readId(fields, 'memoryId')
+      const restoreId = fields.restoreId === undefined ? null : readId(fields, 'restoreId')
+      if (memoryId !== null && restoreId !== null) throw invalid()
       await session.update(botId, (bot) => {
+        if (restoreId !== null) {
+          // 资讯用原编号认“减少此类内容”。写成后回话丢了，再试也不能多一条或覆盖后来的编辑。
+          return bot.memories.some((memory) => memory.memoryId === restoreId) ? bot : addMemory(bot, text, restoreId)
+        }
         if (memoryId !== null) {
           if (!bot.memories.some((memory) => memory.memoryId === memoryId)) throw new BotRequestError('REQUEST_NOT_FOUND', '这条记忆已删除')
           return { ...bot, memories: bot.memories.map((memory) => memory.memoryId === memoryId ? { memoryId, text } : memory) }
@@ -820,7 +873,16 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     removeMemory: (input) => act(input, async (session, botId, fields) => {
       const memoryId = readId(fields, 'memoryId')
-      await session.update(botId, (bot) => ({ ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== memoryId) }))
+      await session.update(botId, (bot) => {
+        const memory = bot.memories.find((entry) => entry.memoryId === memoryId)
+        if (!memory) return bot
+        const item = bot.result?.kind === 'news' ? bot.result.items.find((entry) => entry.reducedBy === memoryId) : undefined
+        if (item) {
+          if (memory.text === newsPreferenceText(item.title)) removedDefaults.add(item)
+          else removedDefaults.delete(item)
+        }
+        return { ...bot, memories: bot.memories.filter((entry) => entry.memoryId !== memoryId) }
+      })
     }),
     setNewsItemReduced: (input) => act(input, async (session, botId, fields) => {
       const itemId = readId(fields, 'itemId')
@@ -831,9 +893,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         if (result?.kind !== 'news' || !item) throw new BotRequestError('REQUEST_NOT_FOUND', '这条资讯已更新')
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
-        const memoryId = randomUUID()
+        // 客户改写过的原编号留给撤销或重试，否则重新标记的默认文字会被误认成已恢复。
+        const memoryId = item.reducedBy && (!reduced || removedDefaults.has(item)) ? item.reducedBy : randomUUID()
         const changed = reduced
-          ? addMemory(bot, `减少此类内容：${item.title}`.slice(0, COMPANION_LIMITS.maxMemoryLength), memoryId)
+          ? addMemory(bot, newsPreferenceText(item.title), memoryId)
           : { ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== item.reducedBy) }
         return { ...changed, result: { ...result, items: result.items.map((candidate) => candidate === item ? { ...item, reducedBy: reduced ? memoryId : null } : candidate) } }
       })

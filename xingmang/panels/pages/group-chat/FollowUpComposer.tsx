@@ -25,7 +25,7 @@ interface FollowUpComposerProps {
   focusedId: string | null
   draft: GroupChatFollowUpDraft
   onDraftChange(change: Partial<GroupChatFollowUpDraft>): void
-  inputRef: RefObject<HTMLInputElement | null>
+  inputRef: RefObject<HTMLTextAreaElement | null>
   tuning?: GroupChatTuning
   busy?: boolean
   onSend(input: GroupChatFollowUp): void
@@ -84,19 +84,20 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
 
   function send() {
     const providerIds = targets.map(({ providerId }) => providerId)
-    onSend({ text: text.trim(), providerIds, attachments, references: referencesIn(text, group, providerIds) })
+    // 只在判空时去掉空白，发送时保留粘贴代码的首行缩进和末尾换行。
+    onSend({ text, providerIds, attachments, references: referencesIn(text, group, providerIds) })
   }
 
-  function sendOnEnter(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing || !ready) return
+  function sendOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
-    send()
+    if (ready) send()
   }
 
   return (
     <div className="group-chat-composer">
       <AttachmentChips attachments={attachments} onChange={(next) => onDraftChange({ attachments: next })} />
-      <input ref={inputRef} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
+      <textarea ref={inputRef} rows={1} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
       <div>
         <IconButton icon="plus" iconSize={20} label="添加附件" onClick={onUpload} />
         {focusedId === null

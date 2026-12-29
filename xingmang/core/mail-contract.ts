@@ -256,6 +256,8 @@ export interface MailBody {
   readonly suspiciousQuote: { readonly paragraph: number; readonly start: number; readonly end: number } | null
   readonly hiddenLinkCount: number
   readonly translation: MailTranslation | null
+  /** 只随这封信的正文读回，查看旧稿不用再请求生成。 */
+  readonly replyDrafts?: readonly MailReplyDraft[]
 }
 
 export type MailBlankKind = 'price' | 'date' | 'quantity' | 'phone' | 'address' | 'account' | 'link'

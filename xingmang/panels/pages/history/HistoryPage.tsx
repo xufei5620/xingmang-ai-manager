@@ -1,9 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import emptyPicture from '../../assets/illustrations/empty-bird.png'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, MenuRow, Segmented, type SegmentedOption } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
+import { isImeComposing } from '../../ui/ime'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -30,6 +31,7 @@ export interface HistoryPageActions {
   onRename?(id: string, title: string): void
   onPin?(id: string, pinned: boolean): void
   onExport?(id: string): void
+  isExporting?(id: string): boolean
   /** 只从星芒的列表里拿掉，工具自己的记录还在。确认框由这一页给，点了确认才叫。 */
   onRemove?(id: string): void
 }
@@ -80,6 +82,7 @@ function RowMenu({ entry: { id, title, pinned, status, menu }, onRenamingChange,
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const { onRename, onPin, onExport, onRemove } = actions
+  const exporting = actions.isExporting?.(id)
   if (menu === false || (!onRename && !onPin && !onExport && !onRemove)) return null
   function choose(action: () => void) {
     setOpen(false)
@@ -93,7 +96,7 @@ function RowMenu({ entry: { id, title, pinned, status, menu }, onRenamingChange,
           <PopoverCard>
             {onRename && <MenuRow icon="pencil" label="重命名" onSelect={() => choose(() => onRenamingChange(true))} />}
             {onPin && <MenuRow icon={pinned ? 'pin-off' : 'pin'} label={pinned ? '取消置顶' : '置顶'} onSelect={() => choose(() => onPin(id, !pinned))} />}
-            {onExport && <MenuRow icon="download" label="导出对话" onSelect={() => choose(() => onExport(id))} />}
+            {onExport && <MenuRow icon="download" label={exporting ? '正在导出' : '导出对话'} disabled={exporting} onSelect={() => choose(() => onExport(id))} />}
             {onRemove && (
               <div className="history-remove">
                 <MenuRow icon="trash-2" label="从列表移除" disabled={readBusy(status) !== undefined} hint={readBusy(status) && status?.label} onSelect={() => choose(onRemoving)} />
@@ -132,6 +135,7 @@ function Row(props: RowProps) {
         {summary && <small>{summary}</small>}
       </span>
       <span className="xm-spacer" />
+      {actions.isExporting?.(id) && <span className="history-status running" role="status"><Icon name="loader-circle" size={16} />正在导出</span>}
       {status && <StatusLabel status={status} />}
       {action && <Button aria-label={`${action} ${title}`} onClick={() => actions.onOpen(id)}>{action}</Button>}
       <time className="history-time" dateTime={entry.updatedAt}>{updatedLabel}</time>
@@ -199,10 +203,15 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
   const current = now()
   const beingRemoved = removing && (entries?.find(({ id }) => id === removing.id) ?? removing)
 
+  function onSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    // Chromium 会用 Esc 清空整个搜索框。选字时需要保留之前已经输入的字。
+    if (event.key === 'Escape' && isImeComposing(event.nativeEvent)) event.preventDefault()
+  }
+
   return (
     <div className="history">
       <PageHeader title="历史对话">
-        <label className="history-search" htmlFor={searchId}><Icon name="search" size={17} /><input id={searchId} type="search" autoComplete="off" placeholder="搜索对话" aria-label="搜索对话" value={text} onChange={(event) => setText(event.target.value)} /></label>
+        <label className="history-search" htmlFor={searchId}><Icon name="search" size={17} /><input id={searchId} type="search" autoComplete="off" placeholder="搜索对话" aria-label="搜索对话" value={text} onChange={(event) => setText(event.target.value)} onKeyDown={onSearchKeyDown} /></label>
         <Button variant="primary" onClick={actions.onNewConversation}><Icon name="plus" size={16} />新建对话</Button>
       </PageHeader>
       <div className="history-filters">

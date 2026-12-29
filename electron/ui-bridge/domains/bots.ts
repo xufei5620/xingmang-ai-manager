@@ -163,8 +163,9 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     updateSettings: {
       log: 'secret',
       input(value): Input<'updateSettings'> {
-        const input = requirePlainObject(value, ['companionId', ...settingKeys])
-        return { companionId: readId(input.companionId), ...readSettings(input) }
+        const input = requirePlainObject(value, ['companionId', ...settingKeys, 'scheduleEnabled'])
+        const scheduleEnabled = pick(input.scheduleEnabled, (enabled) => requireBoolean(enabled, '自动运行'))
+        return { companionId: readId(input.companionId), ...readSettings(input), ...(scheduleEnabled !== undefined && { scheduleEnabled }) }
       },
     },
     updateNewsSettings: {
@@ -223,9 +224,14 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     saveMemory: {
       log: 'secret',
       input(value): Input<'saveMemory'> {
-        const input = requirePlainObject(value, ['companionId', 'memoryId', 'text'])
+        const input = requirePlainObject(value, ['companionId', 'memoryId', 'restoreId', 'text'])
         const memoryId = pick(input.memoryId, readId)
-        return { companionId: readId(input.companionId), text: readText(input.text, '记忆', COMPANION_LIMITS.maxMemoryLength), ...(memoryId !== undefined && { memoryId }) }
+        const restoreId = pick(input.restoreId, readId)
+        if (restoreId !== undefined && (memoryId !== undefined || !/^[\w-]{1,80}$/.test(restoreId))) fail('记忆编号无效')
+        return {
+          companionId: readId(input.companionId), text: readText(input.text, '记忆', COMPANION_LIMITS.maxMemoryLength),
+          ...(memoryId !== undefined && { memoryId }), ...(restoreId !== undefined && { restoreId }),
+        }
       },
     },
     removeMemory: { log: 'normal', input: (value): Input<'removeMemory'> => readBotPart(value, 'memoryId') },

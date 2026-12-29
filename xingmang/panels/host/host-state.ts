@@ -11,7 +11,7 @@ import type {
   BillingDomainEvent,
   UiSiteId,
 } from '../../core/index'
-import type { UiRequestedPage, UiThemeChoice, XingmangUiBridgeApi } from './bridge'
+import type { UiDomainApis, UiRequestedPage, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -22,6 +22,8 @@ export type HostAccountPhase = 'starting' | 'restoring' | 'signed-out' | 'signed
 export interface HostUiState {
   readonly platform: DesktopPlatform
   readonly maximized: boolean
+  /** Mac 的全屏：系统那三个按钮收起来了，不用再给它们让位置。 */
+  readonly fullScreen: boolean
   readonly theme: 'light' | 'dark'
   readonly themeChoice: UiThemeChoice
   readonly phase: HostAccountPhase
@@ -70,6 +72,7 @@ export function createInitialHostState(search = ''): HostUiState {
   return {
     platform: initialPlatformFromNavigator(),
     maximized: false,
+    fullScreen: false,
     theme: initialThemeFromLocation(search),
     themeChoice: 'auto',
     phase: 'starting',
@@ -90,6 +93,11 @@ export function createInitialHostState(search = ''): HostUiState {
 
 function displayNameOf(account: AccountBasicProfile): string {
   return account.displayName?.trim() || account.username
+}
+
+/** 没说是不是全屏的，就是没有全屏。 */
+function applyWindowState(current: HostUiState, state: UiWindowState): HostUiState {
+  return { ...current, fullScreen: false, ...state }
 }
 
 /** 上一个人的东西全部清掉。窗口和外观跟人没关系，留着。 */
@@ -115,10 +123,14 @@ export function expireSession(current: HostUiState, notice: AccountSessionExpire
   return { ...current, phase: 'expired', authenticated: false, sessionRevision: null, balanceLoading: false, loginHint: notice?.identifierHint ?? current.loginHint }
 }
 
+function sessionSite(session: AccountSessionSnapshot): UiSiteId {
+  return session.lease?.siteId ?? (session.capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+}
+
 export function applySessionSnapshot(current: HostUiState, session: AccountSessionSnapshot): HostUiState {
   const known: HostUiState = { ...current, capabilities: session.capabilities, pendingTwoFactor: session.pendingTwoFactor !== null }
   if (session.authenticated && session.account) {
-    const siteId = session.lease?.siteId ?? (session.capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+    const siteId = sessionSite(session)
     const samePerson = current.accountUserId === session.account.userId && current.siteId === siteId
     return {
       ...(samePerson ? known : signOut(known)),
@@ -166,10 +178,26 @@ export function ownerOf({ siteId, accountUserId }: Pick<HostUiState, 'siteId' | 
   return siteId === null || accountUserId === null ? null : `${siteId}:${accountUserId}`
 }
 
+interface AccountWork {
+  readonly owner: AbortController
+  readonly renew: Set<(domains: UiDomainApis) => void>
+}
+
+// 宿主交给各页的会话对象在一扇窗口里只有一份。用它认窗口，不另读全局桥或登录信息。
+const accountWork = new WeakMap<HostSessionFollower, AccountWork>()
+
+/** 页面关掉后仍在做的事，跟宿主认同一个人。每份工作只登记一次，换人、退出和关窗都作废。 */
+export function followHostAccount(session: HostSessionFollower, renew: (domains: UiDomainApis) => void): AbortSignal {
+  const work = accountWork.get(session)
+  if (!work) return AbortSignal.abort()
+  work.renew.add(renew)
+  return work.owner.signal
+}
+
 /** 会跟着登录走的那几块，例如对话。 */
 export interface HostSessionFollower {
   connect(): () => void
-  signIn(owner: string | null): void
+  signIn(owner: string | null, keepHomeDraft?: boolean): void
   catalogSettled(): Promise<void>
   noteBalance(amount: number, label: string): void
   subscribe(listener: () => void): () => void
@@ -212,9 +240,20 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   let state: Pick<HostUiState, 'phase' | 'siteId' | 'accountUserId' | 'sessionRevision'> = { phase: 'starting', siteId: null, accountUserId: null, sessionRevision: null }
   let windowUpdatedByEvent = false
   let accountUpdatedByEvent = false
+  // 只用于核对离线时的首页草稿。恢复中的账号没有登录权限，也不能提前读写草稿。
+  let restoringOwner: string | null = null
+  let startupRead: { siteId: UiSiteId; revision: number } | null = null
   let balanceRead = 0
   let ready = false
   let reportedBusy: boolean | undefined
+  let work: AccountWork | undefined
+
+  function endAccountWork(): void {
+    if (!work) return
+    if (options.chat && accountWork.get(options.chat) === work) accountWork.delete(options.chat)
+    work.owner.abort()
+    work = undefined
+  }
 
   function apply(updater: (current: HostUiState) => HostUiState) {
     if (!disposed) options.updateState(updater)
@@ -229,13 +268,63 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {
+      endAccountWork()
+      if (owner !== null && options.chat) {
+        work = { owner: new AbortController(), renew: new Set() }
+        accountWork.set(options.chat, work)
+      }
+      if (owner !== null && owner === restoringOwner) options.chat?.signIn(owner, true)
+      else options.chat?.signIn(owner)
+      if (state.phase === 'signed-in') {
+        restoringOwner = null
+        void readName()
+      }
+    } else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) {
+      if (work?.renew.size && state.sessionRevision !== null) {
+        const domains = bridge.domains.forSession(state.sessionRevision)
+        for (const renew of work.renew) renew(domains)
+      }
       options.chat?.signIn(owner)
-      if (state.phase === 'signed-in') void readName()
-    }
-    else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) options.chat?.signIn(owner)
-    else return
+    } else return
     if (state.phase === 'signed-in') void readBalance()
     else balanceRead += 1
+  }
+
+  function acceptSnapshot(session: AccountSessionSnapshot, fromEvent = false) {
+    if (disposed) return
+    const siteId = sessionSite(session)
+    if (session.restoring) {
+      const id = session.restoring.userId
+      if (startupRead && (startupRead.siteId !== siteId || startupRead.revision !== session.sessionRevision)) {
+        options.chat?.signIn(null)
+        startupRead = null
+      }
+      // 本机账号库还没读完时没有编号。只认读到的身份，不因为重试又缺编号就给草稿换人。
+      if (id !== null) {
+        startupRead = null
+        const next = ownerOf({ siteId, accountUserId: id })
+        if (restoringOwner !== null && restoringOwner !== next) options.chat?.signIn(null)
+        restoringOwner = next
+      } else if (state.phase === 'starting' && !session.restoring.retrying) {
+        startupRead = { siteId, revision: session.sessionRevision }
+      }
+    } else {
+      // restoreActive 在读库前就推进代次，直接成功时可能只通知最终身份。
+      // 手动登录和切换账号会另起一次，不能把下一次登录当成本次恢复。
+      const { lease, account } = session
+      if (startupRead && fromEvent && state.phase === 'restoring' && session.authenticated && lease && account
+        && startupRead.siteId === lease.siteId && startupRead.revision === session.sessionRevision
+        && lease.sessionRevision === session.sessionRevision && lease.userId === account.userId) {
+        restoringOwner = ownerOf({ siteId, accountUserId: account.userId })
+      }
+      startupRead = null
+      if (state.phase === 'restoring' && !session.authenticated && !session.expiredNotice) {
+        // 主动退出就清掉。启动时发现登录已过期则等手动登录后再核对是不是同一个人。
+        options.chat?.signIn(null)
+        restoringOwner = null
+      }
+    }
+    applyAccount((current) => applySessionSnapshot(current, session))
   }
 
   /** 登录的结果里只有登录名，客户自己取的名字要另外读；读不到就照旧显示登录名。 */
@@ -277,12 +366,12 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
         return
       }
       windowUpdatedByEvent = true
-      apply((current) => ({ ...current, ...event.state }))
+      apply((current) => applyWindowState(current, event.state))
     }),
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
         accountUpdatedByEvent = true
-        applyAccount((current) => applySessionSnapshot(current, event.session))
+        acceptSnapshot(event.session, true)
       } else if (event.type === 'session-expired') {
         accountUpdatedByEvent = true
         applyAccount((current) => current.accountUserId === null ? current : expireSession(current, event.notice))
@@ -311,13 +400,13 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   async function start(): Promise<void> {
     const windowRead = bridge.window.getState()
       .then((result) => {
-        if (!windowUpdatedByEvent && result.ok) apply((current) => ({ ...current, ...result.data }))
+        if (!windowUpdatedByEvent && result.ok) apply((current) => applyWindowState(current, result.data))
       })
       .catch(() => undefined)
     const sessionRead = bridge.account.getSession()
       .then((result) => {
         if (accountUpdatedByEvent) return
-        if (result.ok) applyAccount((current) => applySessionSnapshot(current, result.data))
+        if (result.ok) acceptSnapshot(result.data)
         else applyAccount((current) => signOut(current))
       })
       .catch(() => {
@@ -353,10 +442,11 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     reloadBalance: readBalance,
     applySession(session) {
       accountUpdatedByEvent = true
-      applyAccount((current) => applySessionSnapshot(current, session))
+      acceptSnapshot(session)
     },
     dispose() {
       disposed = true
+      endAccountWork()
       cancelFrame?.()
       for (const unsubscribe of unsubscribes) unsubscribe()
     },

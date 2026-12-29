@@ -26,6 +26,7 @@ export interface PluginsPageProps {
   /** 下面几个没接通就不传，菜单里那一行跟着不出现。 */
   onUseExample?(text: string): void
   onCreateByConversation?(): void
+  importing?: boolean
   onImportFolder?(): void
   onImportArchive?(): void
   onConnectServer?(connection: ServerConnection): Promise<string | null>
@@ -65,7 +66,7 @@ function BundleCard({ bundle, items, onOpen, onAdd }: { bundle: ExtensionBundle;
 }
 
 export function PluginsPage(props: PluginsPageProps) {
-  const { state, onCreateByConversation, onImportFolder, onImportArchive, onConnectServer } = props
+  const { state, onCreateByConversation, importing, onImportFolder, onImportArchive, onConnectServer } = props
   const items = state.status === 'ready' ? state.items : []
   const tabs = visibleTabs(state)
   const [chosenTab, setChosenTab] = useState<PluginsTab | null>(props.initialTab ?? null)
@@ -188,7 +189,11 @@ export function PluginsPage(props: PluginsPageProps) {
     <div className="plugins-page">
       <PageHeader title="技能插件" meta={tabs.length > 1 && <span className="plugins-tabs"><Segmented label="看哪一页" options={tabs} value={tab} onChange={(next) => { setChosenTab(next); setQuery('') }} /></span>}>
         <label className="plugins-search"><Icon name="search" size={17} /><input type="text" placeholder="搜索插件和技能" aria-label="搜索插件和技能" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-        {canCustomize && <button ref={customize} type="button" className="xm-button primary" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><Icon name="plus" size={17} />自定义<Icon name="chevron-down" size={15} /></button>}
+        {canCustomize && (
+          <button ref={customize} type="button" className="xm-button primary" aria-haspopup="menu" aria-expanded={menuOpen} aria-busy={importing} onClick={() => setMenuOpen(!menuOpen)}>
+            <Icon name={importing ? 'loader-circle' : 'plus'} size={17} />{importing ? '正在导入' : '自定义'}<Icon name="chevron-down" size={15} />
+          </button>
+        )}
       </PageHeader>
       <div className="plugins-body">
         {/* 换一页、换一类就从头看起 */}
@@ -207,8 +212,8 @@ export function PluginsPage(props: PluginsPageProps) {
         <Popover anchor={customize} width={220} label="自定义" compact onClose={() => setMenuOpen(false)}>
           <div className="xm-popover-card">
             {onCreateByConversation && <MenuRow icon="message-circle-plus" label="对话创建技能" onSelect={() => pickFromMenu(onCreateByConversation)} />}
-            {onImportFolder && <MenuRow icon="folder-open" label="从文件夹导入" onSelect={() => pickFromMenu(onImportFolder)} />}
-            {onImportArchive && <MenuRow icon="file-stack" label="从压缩包导入" onSelect={() => pickFromMenu(onImportArchive)} />}
+            {onImportFolder && <MenuRow icon="folder-open" label="从文件夹导入" disabled={importing} onSelect={() => pickFromMenu(onImportFolder)} />}
+            {onImportArchive && <MenuRow icon="file-stack" label="从压缩包导入" disabled={importing} onSelect={() => pickFromMenu(onImportArchive)} />}
             {onConnectServer && <MenuRow icon="plug" label="连接 MCP 服务" onSelect={() => pickFromMenu(() => setConnecting(true))} />}
           </div>
         </Popover>

@@ -695,7 +695,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.coding).map((m) => `coding.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(145)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(148)
     expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
@@ -753,14 +753,13 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const xmQuote = await xmBackend.billing.topup.quoteTopupAmount({ amount: 100 })
     expect(xmQuote.ok && xmQuote.data.payableAmount).toBe(95)
 
-    // 低于 minTopup 及按量充值选 stripe 均需拒绝
+    // 低于 minTopup 要拒绝；星芒账号的余额充值也收 stripe
     const xmBelowMin = await xmBackend.billing.topup.createTopupPayment({ amount: 2, paymentMethod: 'alipay' })
     expect(xmBelowMin.ok).toBe(false)
     if (!xmBelowMin.ok) expect(xmBelowMin.error.code).toBe('INVALID_INPUT')
 
     const xmStripeTopup = await xmBackend.billing.topup.createTopupPayment({ amount: 100, paymentMethod: 'stripe' })
-    expect(xmStripeTopup.ok).toBe(false)
-    if (!xmStripeTopup.ok) expect(xmStripeTopup.error.code).toBe('PAYMENT_METHOD_UNAVAILABLE')
+    expect(xmStripeTopup.ok && xmStripeTopup.data.opened).toBe(true)
 
     const xmTopup = await xmBackend.billing.topup.createTopupPayment({ amount: 100, paymentMethod: 'wxpay' })
     expect(xmTopup.ok && xmTopup.data.opened).toBe(true)
@@ -1242,6 +1241,19 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     lockTest.setSiteDeepSeekAvailable(false)
     const lockedSend = await lockTest.chat.sendMessage({ clientRequestId: randomUUID(), conversationId: xmConv.data.conversationId, text: '不能自动切源' })
     expect(lockedSend.ok && !lockedSend.data.accepted && lockedSend.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
+  })
+
+  it('opens the folder belonging to the mock conversation and refuses a different selection', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready' })
+    const created = await backend.chat.createConversation({ providerId: 'dsh' })
+    const selection = await backend.chat.selectProjectFolder({ simulatedDisplayName: 'another' })
+    expect(created.ok && selection.ok && selection.data.folder).toBeTruthy()
+    if (!created.ok || !selection.ok || !selection.data.folder) return
+    const { conversationId, projectFolder } = created.data
+    const other = { folderId: selection.data.folder.folderId }
+    expect(await backend.chat.openProjectFolder({ conversationId, folderId: projectFolder.folderId })).toEqual({ ok: true, data: { opened: true } })
+    expect(await backend.chat.openProjectFolder({ ...other, conversationId })).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(await backend.chat.openProjectFolder(other)).toEqual({ ok: true, data: { opened: true } })
   })
 
   it('2620-12: stages/removes dialog/paste/drop attachments without paths, checks limits & model vision compatibility, and selects project folder', async () => {

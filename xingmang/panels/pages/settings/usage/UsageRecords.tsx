@@ -36,6 +36,7 @@ interface UsageRecordsProps {
   onFilterChange(filter: UsageRecordsFilter): void
   onOpenConversation(id: string): void
   onCopy(text: string): void
+  exporting?: boolean
   onExport(): void
   onRetry(): void
 }
@@ -58,7 +59,7 @@ function DayDivider({ day, today, total }: { day: Day; today: Day; total: string
   return <div className="rec-day"><b>{describeRecentDay(day, today)}{!named && <span>{describeWeekday(day)}</span>}</b><span>{total}</span></div>
 }
 
-export function UsageRecords({ data, filter, sources, supportsConversations, currency, range, today, earliest, expandedId, onExpand, onRangeChange, onFilterChange, onOpenConversation, onCopy, onExport, onRetry }: UsageRecordsProps) {
+export function UsageRecords({ data, filter, sources, supportsConversations, currency, range, today, earliest, expandedId, onExpand, onRangeChange, onFilterChange, onOpenConversation, onCopy, exporting, onExport, onRetry }: UsageRecordsProps) {
   const page = data.status === 'ready' ? data.page : null
   const counted = page ?? (data.status === 'ready' ? null : data.known)
   const refine = (change: Parameters<typeof refineUsageFilter>[1]) => onFilterChange(refineUsageFilter(filter, change))
@@ -117,10 +118,11 @@ export function UsageRecords({ data, filter, sources, supportsConversations, cur
           )}
         />
         <SearchBox placeholder={supportsConversations ? '搜索对话或请求编号' : '搜索请求编号'} value={filter.search} onChange={(search) => refine({ search, conversationId: null })} />
-        <ExportButton disabled={!page?.total} onExport={onExport} />
+        <ExportButton disabled={!page?.total} exporting={exporting} onExport={onExport} />
       </div>
       <div className="rec-summary">
         <b>{counted ? formatSpent(counted.totalAmount, currency) : '—'}</b>
+        {exporting && <small role="status">正在导出</small>}
         <span>
           {counted && (focus ? `${focus}，` : counted.conversationCount === null ? '' : `${formatCount(counted.conversationCount)} 个对话，`)}{volume}
           {filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}

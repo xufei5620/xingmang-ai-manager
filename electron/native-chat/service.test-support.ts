@@ -45,7 +45,13 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
     }
     if (conversationId) operations.push(adapter)
     else readOptions(providerId)
-    return { adapter, beginTurn, endTurn, hasForwarded, lastRequestBytes, getSensitiveValues: () => [] }
+    return {
+      adapter, endTurn, hasForwarded, lastRequestBytes, getSensitiveValues: () => [],
+      async beginTurn(input) {
+        await beginTurn(input)
+        if (providerId === 'dsh') return { deepSeekGroupHash: 'a'.repeat(64) }
+      },
+    }
   }
   const listAccountModels = vi.fn(async () => ['fake-model-standard'])
   const services: NativeChatService[] = []

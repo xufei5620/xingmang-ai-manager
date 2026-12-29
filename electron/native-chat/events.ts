@@ -1,6 +1,7 @@
 import { redactDiagnosticText } from '../diagnostics-redaction'
 import { redactSecretShapes } from '../redaction-patterns'
 import { extractRelayErrorDetail } from '../relay-quota-failure'
+import type { HistoryFileChangeInput } from './history/transcript'
 import { normalizeNativeChatTokenUsage } from './options'
 import {
   NATIVE_CHAT_APPROVAL_DECISIONS,
@@ -8,6 +9,8 @@ import {
   mapErrorToNativeChatError,
   type ChatQuestionItem,
   type ChatQuestionOption,
+  type NativeChatActionCompletedEvent,
+  type NativeChatActionStartedEvent,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
   type NativeChatGuardEvent,
@@ -29,6 +32,38 @@ export interface ContentRedactionContext {
   readonly userHome: string
   readonly codexHome?: string
   readonly logFailure: (event: string, error: unknown, detail?: Record<string, unknown>) => void
+}
+
+type FileAction = NativeChatActionStartedEvent | NativeChatActionCompletedEvent
+
+// Diagnostic paths such as ~/... and [CODEX_HOME]/... are for display only.
+// Keep the exact names off the event, even across the guard's second whitelist
+// pass. An IPC copy or a lookalike event cannot retrieve the original paths.
+const liveCodexFiles = new WeakMap<FileAction, HistoryFileChangeInput[]>()
+
+export function readLiveCodexFileChanges(event: FileAction): HistoryFileChangeInput[] | undefined {
+  return liveCodexFiles.get(event)
+}
+
+function withCodexFiles(
+  event: FileAction, files: HistoryFileChangeInput[] | undefined, ctx: ContentRedactionContext, secrets: readonly string[],
+): FileAction {
+  if (!files || event.actionType !== 'file_change' || event.toolName !== 'fileChange'
+    || (event.type === 'action-started' ? event.server !== undefined : event.status !== 'completed')) return event
+  if (event.detailsTruncated || files.length > MAX_CONTENT_ITEMS) return { ...event, detailsTruncated: true }
+  // Never substitute a mask in a filename: it would point at a different file.
+  // The guard may know more secrets than the adapter did on its first pass.
+  function intact(name: string): boolean {
+    return redactDiagnosticText(redactChatContentText(name, secrets), { sensitiveValues: secrets }) === name
+  }
+  const safe = files.filter(file => intact(file.path) && (!file.previousPath || intact(file.previousPath)))
+  liveCodexFiles.set(event, safe.map(file => file.diff ? {
+    ...file,
+    diff: redactDiagnosticText(redactChatContentText(file.diff, secrets), {
+      userHome: ctx.userHome, codexHome: ctx.codexHome, sensitiveValues: secrets,
+    }),
+  } : file))
+  return event
 }
 
 export function createStreamBuffers(): NativeChatStreamBuffers {
@@ -441,6 +476,7 @@ export function buildWhitelistedAdapterEvent(
   raw: NativeChatAdapterEvent,
   buffers: NativeChatStreamBuffers,
   ctx: ContentRedactionContext,
+  codexFiles?: HistoryFileChangeInput[],
 ): NativeChatGuardEvent | null {
   const secrets = ctx.getSensitiveValues()
   const redactText = (text: string) => redactChatContentText(text, secrets)
@@ -468,7 +504,7 @@ export function buildWhitelistedAdapterEvent(
       return { ...base, type: 'message-ended', turnId: raw.turnId }
     case 'action-started': {
       const args = raw.arguments !== undefined ? redactStructuredContent(raw.arguments, secrets) : undefined
-      return {
+      return withCodexFiles({
         ...base,
         type: 'action-started',
         turnId: raw.turnId,
@@ -478,12 +514,12 @@ export function buildWhitelistedAdapterEvent(
         ...(raw.toolName !== undefined ? { toolName: redactText(raw.toolName) } : {}),
         ...(raw.server !== undefined ? { server: redactText(raw.server) } : {}),
         ...(args !== undefined ? { arguments: args.value } : {}),
-        ...(args?.truncated ? { detailsTruncated: true } : {}),
-      }
+        ...(raw.detailsTruncated || args?.truncated ? { detailsTruncated: true } : {}),
+      }, codexFiles ?? readLiveCodexFileChanges(raw), ctx, secrets)
     }
     case 'action-completed': {
       const output = raw.output !== undefined ? redactStructuredContent(raw.output, secrets) : undefined
-      return {
+      return withCodexFiles({
         ...base,
         type: 'action-completed',
         turnId: raw.turnId,
@@ -493,9 +529,9 @@ export function buildWhitelistedAdapterEvent(
         ...(raw.toolName !== undefined ? { toolName: redactText(raw.toolName) } : {}),
         status: raw.status,
         ...(output !== undefined ? { output: output.value } : {}),
-        ...(output?.truncated ? { detailsTruncated: true } : {}),
+        ...(raw.detailsTruncated || output?.truncated ? { detailsTruncated: true } : {}),
         ...(raw.error !== undefined ? { error: redactText(raw.error) } : {}),
-      }
+      }, codexFiles ?? readLiveCodexFileChanges(raw), ctx, secrets)
     }
     case 'approval-requested': {
       const filtered = Array.isArray(raw.allowedDecisions)

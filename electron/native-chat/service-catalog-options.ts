@@ -1,3 +1,4 @@
+import { deepSeekCatalogId, resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import { redactSecretPatterns } from '../redaction-patterns'
 import type {
   ChatAttachmentLimits,
@@ -10,7 +11,7 @@ import type {
   ChatSkillInvocationSupport,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
-import type { ServicePreferences, ServiceProviderId } from './service-model'
+import type { DeepSeekResume, IndexedConversation, ServicePreferences, ServiceProviderId } from './service-model'
 import { maxSkillsPerMessage } from './skill-names'
 import {
   isInteractionMode,
@@ -81,14 +82,40 @@ export function emptyProvider(id: ServiceProviderId, failure: CatalogFault): Cha
   }
 }
 
-function intersectModels(raw: NativeChatProviderOptions, accountModels: readonly string[]): ChatModelOption[] {
+export function sameChatModel(id: ServiceProviderId, before: string | null, after: string | null): boolean {
+  return before === after || (id === 'dsh' && before !== null && after !== null && deepSeekCatalogId(before) === deepSeekCatalogId(after))
+}
+
+export function deepSeekResumeFor(record: IndexedConversation | undefined, requested?: string): DeepSeekResume | undefined {
+  if (record?.providerId !== 'dsh' || !record.nativeSessionId || !record.modelId ||
+      (requested !== undefined && !sameChatModel('dsh', record.modelId, requested))) return undefined
+  return { modelId: record.modelId, deepSeekGroupHash: record.deepSeekGroupHash }
+}
+
+// The probe and account can see different spellings of the same Flash model.
+// The account decides the wire name. An old session can still require an
+// explicit payer choice before the exact name is known.
+export function offeredModels<T extends { readonly id: string; readonly displayName: string }>(
+  provider: ServiceProviderId, models: readonly T[], accountModels: readonly string[],
+): T[] {
   const remaining = new Set(accountModels)
-  const shared = raw.models.filter((model) => isCatalogModel(model.id) && remaining.delete(model.id))
-  const preferred = shared.find((model) => model.id === raw.defaultModelId) ?? shared.find((model) => model.isDefault) ?? shared[0]
+  return models.flatMap(model => {
+    if (!isCatalogModel(model.id)) return []
+    const id = provider === 'dsh' ? resolveOfferedDeepSeekModel(model.id, accountModels) : model.id
+    if (!id || !remaining.delete(id)) return []
+    return id === model.id ? [model] : [{ ...model, id, displayName: model.displayName === model.id ? id : model.displayName }]
+  })
+}
+
+function intersectModels(provider: ServiceProviderId, raw: NativeChatProviderOptions, accountModels: readonly string[]): ChatModelOption[] {
+  const shared = offeredModels(provider, raw.models, accountModels)
+  const defaultId = provider === 'dsh' && raw.defaultModelId
+    ? resolveOfferedDeepSeekModel(raw.defaultModelId, accountModels) : raw.defaultModelId
+  const preferred = shared.find((model) => model.id === defaultId) ?? shared.find((model) => model.isDefault) ?? shared[0]
   return shared.map((model) => {
     // A provider-level effort list and context size only describe the native default model.
     // Filtering that model out must not transfer its capabilities to another model.
-    const nativeDefault = model.id === raw.defaultModelId
+    const nativeDefault = model.id === defaultId
     const context = model.contextWindowTokens === undefined && nativeDefault ? raw.contextWindowTokens : model.contextWindowTokens
     const source = model.reasoningEfforts === undefined && nativeDefault ? raw.effortOptions : model.reasoningEfforts
     const efforts = model.supportsReasoningEffort ? source?.filter((effort) => isCatalogId(effort.id) && effort.id.length <= 64) : null
@@ -118,7 +145,7 @@ export function availableProvider(
   if (raw.providerId !== id && !(id === 'dsh' && raw.providerId === 'deepseek')) {
     throw new CatalogFault('PROVIDER_UNAVAILABLE')
   }
-  const models = intersectModels(raw, accountModels)
+  const models = intersectModels(id, raw, accountModels)
   if (!models.length) throw new CatalogFault('MODEL_UNAVAILABLE', '当前账号与这个工具没有共同可用的模型。')
   const modes = [...new Set(raw.permissionModes.filter(isPermissionMode))]
   if (!modes.length) throw new CatalogFault('PERMISSION_MODE_UNSUPPORTED', '当前工具没有可用的权限档位。')
@@ -174,13 +201,19 @@ export function resolvePreferences(
     if (execute || changes[field === 'model' ? 'modelId' : field] !== undefined) throw new CatalogFault(code)
     missingNotices.push({ field, previousValue: safeText(previousValue) ? previousValue : '原选项', fallbackValue, customerMessage })
   }
-  const model = provider.models.find((entry) => entry.id === saved.modelId) ?? provider.models.find((entry) => entry.isDefault)
-  if (!model) throw new CatalogFault('MODEL_UNAVAILABLE')
-  if (saved.modelId !== null && saved.modelId !== model.id) {
-    missing('model', saved.modelId, model.id, 'MODEL_UNAVAILABLE', '原默认模型已不可用，当前显示工具的可用默认模型。')
+  const requested = provider.id === 'dsh' && saved.modelId !== null
+    ? resolveOfferedDeepSeekModel(saved.modelId, provider.models.map((entry) => entry.id))
+    : saved.modelId
+  const pending = provider.id === 'dsh' && saved.modelId !== null && requested === undefined
+  const model = pending ? undefined
+    : provider.models.find((entry) => entry.id === requested) ?? provider.models.find((entry) => entry.isDefault)
+  if (!pending && !model) throw new CatalogFault('MODEL_UNAVAILABLE')
+  if (saved.modelId !== null && (!model || requested !== model.id)) {
+    missing('model', saved.modelId, model?.id ?? null, 'MODEL_UNAVAILABLE',
+      pending ? '原模型暂不可用，请重新选择模型后再发送。' : '原默认模型已不可用，当前显示工具的可用默认模型。')
   }
-  const effort = model.reasoningEfforts?.find((entry) => entry.id === saved.reasoningEffort)?.id ?? model.defaultReasoningEffort ?? null
-  if (saved.reasoningEffort !== null && saved.reasoningEffort !== effort) {
+  const effort = model?.reasoningEfforts?.find((entry) => entry.id === saved.reasoningEffort)?.id ?? model?.defaultReasoningEffort ?? null
+  if ((model || changes.reasoningEffort !== undefined) && saved.reasoningEffort !== null && saved.reasoningEffort !== effort) {
     missing('reasoningEffort', saved.reasoningEffort, effort, 'EFFORT_UNSUPPORTED', '原默认思考强度已不可用，当前显示模型默认值。')
   }
   const permission = provider.permissionSupport
@@ -203,7 +236,8 @@ export function resolvePreferences(
     missing('fastMode', String(saved.fastMode), null, 'FAST_MODE_UNSUPPORTED', '当前工具不支持快速档。')
   }
   return {
-    providerId: provider.id, modelId: model.id, reasoningEffort: effort, permissionMode, interactionMode, fastMode: null,
+    providerId: provider.id, modelId: model?.id ?? (isCatalogModel(saved.modelId) ? saved.modelId : null),
+    reasoningEffort: effort, permissionMode, interactionMode, fastMode: null,
     updatedAt: saved.updatedAt, missingNotices, attachmentWarnings: [],
   }
 }

@@ -13,7 +13,7 @@ import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '.
 import type { UiAccountLease, UiResult } from '../../../core/common'
 import type { ComposerAttachment } from '../../pages/home/types'
 import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts, UndoNotice } from '../../pages/group-chat/types'
-import { listUnrestored, toUndoNotice } from '../../pages/group-chat/group-chat-state'
+import { listUnrestored, needsRoundRead, toUndoNotice } from '../../pages/group-chat/group-chat-state'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
 import { createObservable, type Observable } from '../observable'
@@ -33,10 +33,18 @@ export interface GroupChatWork {
   readonly followUps: Readonly<Record<string, GroupChatFollowUpDraft>>
 }
 
-/** 一个窗口里只留一份，只属于最近登录的那个人。 */
+interface PendingStart {
+  /** 列表还没读完时已收到的群聊，旧列表里可能还没有它。 */
+  accepted?: GroupChatView
+  finish?: (group?: GroupChatView) => void
+}
+
+/** 跟着这一次登录走，切页时保留。 */
 export interface GroupChatKeeper {
   account: string | null
   work: GroupChatWork
+  pendingStart: PendingStart | null
+  startError: string | null
   /** 加过的图片。界面只画名字，发送时按编号换回来。 */
   images: Map<string, ChatMessageAttachmentInput>
   /** 同一份内容没发成，再点一次用同一个编号，主进程就不会算成两次。 */
@@ -53,6 +61,7 @@ export interface GroupChatStoreState extends GroupChatWork {
   readonly inspection: GroupChatFolderInspection | null
   readonly dialog: GroupChatDialog | null
   readonly busy: boolean
+  readonly starting: boolean
   readonly pictures: Readonly<Record<string, GroupChatPicture>>
   readonly files: Readonly<Record<string, readonly GroupChatVersionFile[]>>
   /** 前几轮的回复。 */
@@ -97,15 +106,17 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   /** 画的时候就能问：还没有就记下来，画完再去要。 */
   pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
   filesOf(groupId: string, version: GroupChatVersionRef): readonly GroupChatVersionFile[] | undefined
-  answersOf(groupId: string, round: number): GroupChatRoundTexts | undefined
+  answersOf(groupId: string, round: number, retry?: boolean): GroupChatRoundTexts | undefined
 }
 
 export const emptyFollowUp: GroupChatFollowUpDraft = { text: '', attachments: [] }
 const emptyWork: GroupChatWork = { currentGroupId: null, draft: null, followUps: {} }
 const loadingPicture: GroupChatPicture = { status: 'loading' }
+// 每轮在主进程还要分别读各家的记录，长群聊不能一次把所有轮都交过去。
+const maximumRoundReads = 4
 
 export function createGroupChatKeeper(): GroupChatKeeper {
-  return { account: null, work: emptyWork, images: new Map(), requests: new Map() }
+  return { account: null, work: emptyWork, pendingStart: null, startError: null, images: new Map(), requests: new Map() }
 }
 
 /** 默认勾上前两家能用的：一家算不上群聊，全勾上花得多。 */
@@ -149,6 +160,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     inspection: null,
     dialog: null,
     busy: false,
+    starting: false,
     pictures: {},
     files: {},
     rounds: {},
@@ -163,12 +175,21 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   let previewDestination: Parameters<GroupChatStore['previewAdoption']>[2]
   /** 这次打开以后要过的预览、文件清单和回复，一样只要一次。 */
   const asked = new Set<string>()
+  let visit = 0
+  const roundReads = new Map<number, { signature: string; pending: boolean }>()
+  const queuedRounds = new Map<number, () => Promise<void>>()
+  let readingRounds = 0
   /** 读列表的时候先到的事件和删除。 */
   const early: { groups: GroupChatView[]; removed: Set<string> } = { groups: [], removed: new Set() }
 
-  function set(change: Partial<GroupChatStoreState>): void {
+  function set(change: Partial<GroupChatStoreState> = {}): void {
     if (disposed) return
-    store.setState((state) => ({ ...state, ...change }))
+    store.setState((state) => {
+      const next = { ...state, ...change }
+      // 新建还在等回话时，可以照常看别的群聊。
+      const starting = keeper.pendingStart !== null && next.currentGroupId === null
+      return { ...next, starting, busy: blocking > 0 || starting }
+    })
     const { currentGroupId, draft, followUps, phase } = store.getState()
     if (phase === 'ready') keeper.work = { currentGroupId, draft, followUps }
   }
@@ -181,7 +202,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     } catch {
       // 抛出来的原文可能带路径或英文，不给客户看。
     }
-    if (disposed) return undefined
+    if (disposed || (!outcome && !fallback)) return undefined
     if (outcome?.ok) return { data: outcome.data }
     if (outcome?.error.code !== 'ACCOUNT_SWITCHED' && !(outcome && onError?.(outcome.error.code))) notify({ text: outcome?.error.customerMessage ?? fallback })
     return undefined
@@ -190,12 +211,18 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   async function once(key: string, work: () => Promise<void>, blocksPage = true): Promise<void> {
     if (disposed || inFlight.has(key)) return
     inFlight.add(key)
-    if (blocksPage) set({ busy: (blocking += 1) > 0 })
+    if (blocksPage) {
+      blocking += 1
+      set()
+    }
     try {
       await work()
     } finally {
       inFlight.delete(key)
-      if (blocksPage) set({ busy: (blocking -= 1) > 0 })
+      if (blocksPage) {
+        blocking -= 1
+        set()
+      }
     }
   }
 
@@ -215,12 +242,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
   function remove(groupId: string): void {
     const { groups, currentGroupId, dialog, followUps } = store.getState()
+    if (currentGroupId === groupId) invalidateReads()
     const { [groupId]: _gone, ...left } = followUps
     const dialogGroup = dialog?.kind === 'undo' ? dialog.groupId : dialog?.preview.groupId
     set({
       groups: groups.filter((group) => group.groupId !== groupId),
       followUps: left,
-      ...(currentGroupId === groupId ? { currentGroupId: null } : {}),
+      ...(currentGroupId === groupId ? { currentGroupId: null, rounds: {} } : {}),
       ...(dialogGroup === groupId ? { dialog: null } : {}),
     })
   }
@@ -231,15 +259,68 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     // 刚打开的一定问一次：顺带重查项目文件夹还在不在。
     if (asked.has(key) || !opened && !group.members.some(({ state, answer }) => state === 'ready' && answer === null)) return
     asked.add(key)
-    void ask(() => domain.readAnswers({ groupId: group.groupId }), '', () => true).then((result) => result && place(result.data))
+    const mine = visit
+    void ask(() => domain.readAnswers({ groupId: group.groupId }), '', () => true).then((result) => {
+      if (result && mine === visit) place(result.data)
+    })
+  }
+
+  function invalidateReads(): void {
+    visit += 1
+    asked.clear()
+    roundReads.clear()
+    queuedRounds.clear()
+  }
+
+  function drainRounds(): void {
+    for (const [round, read] of queuedRounds) {
+      if (readingRounds >= maximumRoundReads) break
+      queuedRounds.delete(round)
+      readingRounds += 1
+      void read().finally(() => {
+        readingRounds -= 1
+        drainRounds()
+      })
+    }
+  }
+
+  function roundSnapshot(groupId: string, round: number) {
+    const { currentGroupId, phase, groups } = store.getState()
+    if (disposed || phase !== 'ready' || currentGroupId !== groupId) return undefined
+    const group = groups.find((item) => item.groupId === groupId)
+    const turn = group?.rounds[round - 1]
+    if (!group || !turn) return undefined
+    // 留在旧轮、打开时还没读到的，和已经问了下一轮的，即使是同一家也得分开记。
+    const sources = turn.members.flatMap(({ providerId }) => {
+      const member = group.members.find((item) => item.providerId === providerId)
+      if (!member || !needsRoundRead(group, member, round)) return []
+      // 「继续」后又停下，轮号不变。旧的读取不能算作这次停下后读过。
+      const latest = member.round === round
+      return [{ providerId, latest, finishedAt: latest ? member.finishedAt : undefined }]
+    })
+    return { members: turn.members, settled: sources.map(({ providerId }) => providerId), signature: JSON.stringify(sources) }
   }
 
   function open(groupId: string | null): void {
     // 换一个群聊看，就把上一个的预览图放掉；没画出来的，回来时会再试一次。
-    asked.clear()
+    invalidateReads()
     set({ currentGroupId: groupId, pictures: {}, files: {}, rounds: {} })
     const group = store.getState().groups.find((item) => item.groupId === groupId)
     if (group) readMissingAnswers(group, true)
+    if (groupId === null && keeper.startError) {
+      notify({ text: keeper.startError })
+      keeper.startError = null
+    }
+  }
+
+  function finishStart(group?: GroupChatView): void {
+    if (disposed || store.getState().phase !== 'ready') return
+    const { groups, currentGroupId } = store.getState()
+    if (group) {
+      inspections += 1
+      set({ groups: placeGroup(groups, group), draft: null, inspection: null })
+    } else set()
+    if (currentGroupId === null) open(group?.groupId ?? null)
   }
 
   async function readProjects(): Promise<void> {
@@ -255,6 +336,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   }
 
   function changeDraft(change: Partial<GroupChatDraft>): void {
+    if (keeper.pendingStart) return
     const { draft, members } = store.getState()
     const current = draft ?? createEmptyDraft(members)
     // 换了文件夹，上一个文件夹里点过的同意不带过来。
@@ -290,7 +372,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     async load() {
       const mine = loads += 1
-      set({ phase: 'loading', failure: undefined })
+      invalidateReads()
+      set({ phase: 'loading', failure: undefined, rounds: {} })
       early.groups = []
       early.removed.clear()
       let failure = '群聊读取失败，请重试'
@@ -304,6 +387,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         }
         return undefined
       }
+      const starting = keeper.pendingStart
       const [snapshot, members] = await Promise.all([read(() => domain.getSnapshot()), read(() => domain.listMembers())])
       if (disposed || mine !== loads) return
       if (!snapshot || !members) {
@@ -312,6 +396,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       }
       const account = accountOf(snapshot.lease)
       if (keeper.account !== account) Object.assign(keeper, createGroupChatKeeper(), { account })
+      else if (starting?.accepted) early.groups.push(starting.accepted)
+      if (keeper.pendingStart) keeper.pendingStart.finish = finishStart
       const groups = early.groups.reduce(placeGroup, snapshot.groups).filter(({ groupId }) => !early.removed.has(groupId))
       const { currentGroupId, draft, followUps } = keeper.work
       set({ phase: 'ready', groups, members, unreadable: snapshot.unreadable, draft, followUps, currentGroupId: groups.some(({ groupId }) => groupId === currentGroupId) ? currentGroupId : null })
@@ -322,7 +408,9 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     dispose() {
       disposed = true
+      invalidateReads()
       unsubscribe()
+      if (keeper.pendingStart?.finish === finishStart) delete keeper.pendingStart.finish
     },
 
     openNew: () => open(null),
@@ -367,7 +455,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     start: () => once('start', async () => {
       const draft = store.getState().draft
-      if (!draft) return
+      if (!draft || keeper.pendingStart || store.getState().busy) return
       const available = store.getState().members.filter((member) => member.available).map(({ providerId }) => providerId)
       const input = {
         text: draft.text,
@@ -378,12 +466,27 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         downloadCloudFiles: draft.downloadCloudFiles,
         attachments: imagesOf(draft.attachments),
       }
-      const result = await ask(() => domain.start({ clientRequestId: requestIdFor('start', input), ...input }), '发送失败，请重试')
-      if (!result) return
-      keeper.requests.delete('start')
-      set({ groups: placeGroup(store.getState().groups, result.data), draft: null, inspection: null })
-      open(result.data.groupId)
-    }),
+      // 扫描大文件夹时页面可能已换过几次。回话先记在这一次登录下，再交给现在打开的页面。
+      const sending: PendingStart = { finish: finishStart }
+      keeper.pendingStart = sending
+      set()
+      let outcome: GroupChatOutcome<GroupChatView> | undefined
+      try {
+        outcome = await domain.start({ clientRequestId: requestIdFor('start', input), ...input })
+      } catch {
+        // 抛出的原文可能带路径，不给客户看。
+      }
+      if (keeper.pendingStart !== sending) return
+      keeper.pendingStart = null
+      if (outcome?.ok) {
+        keeper.requests.delete('start')
+        keeper.work = { ...keeper.work, draft: null, currentGroupId: keeper.work.currentGroupId ?? outcome.data.groupId }
+        sending.accepted = outcome.data
+      } else if (outcome?.error.code !== 'ACCOUNT_SWITCHED') {
+        keeper.startError = outcome?.error.customerMessage ?? '发送失败，请重试'
+      }
+      sending.finish?.(sending.accepted)
+    }, false),
 
     cancelStart: (groupId) => once(`cancel/${groupId}`, async () => {
       const group = store.getState().groups.find((item) => item.groupId === groupId)
@@ -402,11 +505,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     }, false),
 
     followUp: (groupId, followUp) => once(`send/${groupId}`, async () => {
+      const draft = store.getState().followUps[groupId]
       const input = { groupId, text: followUp.text, providerIds: followUp.providerIds, references: followUp.references, attachments: imagesOf(followUp.attachments) }
       const result = await ask(() => domain.followUp({ clientRequestId: requestIdFor(groupId, input), ...input }), '发送失败，请重试')
       if (!result) return
       keeper.requests.delete(groupId)
-      changeFollowUp(groupId, emptyFollowUp)
+      // 发送期间还可以写下一句。只清掉刚才交出去的那份。
+      if (store.getState().followUps[groupId] === draft) changeFollowUp(groupId, emptyFollowUp)
       place(result.data)
     }),
 
@@ -547,22 +652,35 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       return store.getState().files[key]
     },
 
-    answersOf(groupId, round) {
-      const group = store.getState().groups.find((item) => item.groupId === groupId)
-      const turn = group?.rounds[round - 1]
-      if (!group || !turn) return undefined
-      // 又有一家问了下一句，它在这一轮的回复才定下来，要再读一次。没读回来以前先用上一次读到的。
-      const settled = turn.members.filter(({ providerId }) => group.members.some((member) => member.providerId === providerId && member.round !== round)).length
+    answersOf(groupId, round, retry) {
+      const snapshot = roundSnapshot(groupId, round)
+      if (!snapshot || !snapshot.settled.length) return undefined
       const key = `${groupId}/${round}`
-      const known = `rounds/${key}/${settled}`
-      if (!asked.has(known)) {
-        asked.add(known)
-        queueMicrotask(async () => {
-          const result = await ask(() => domain.readRound({ groupId, round }), '', () => true)
-          if (store.getState().currentGroupId !== groupId) return
-          const texts = Object.fromEntries(turn.members.map(({ providerId }) => [providerId, result?.data.answers.find((answer) => answer.providerId === providerId)?.text ?? null]))
-          set({ rounds: { ...store.getState().rounds, [key]: texts } })
-        })
+      const cached = store.getState().rounds[key]
+      const known = roundReads.get(round)
+      const { members, settled, signature } = snapshot
+      if (known?.signature === signature && (known.pending || !retry || !settled.some((id) => cached?.[id] === null))) return cached
+
+      // 又有一家问了下一句，它在这一轮的回复才定下来。排队时和读完都要核对，旧的不能盖住新的。
+      const request = { signature, pending: true }
+      roundReads.set(round, request)
+      const current = () => roundReads.get(round) === request && roundSnapshot(groupId, round)?.signature === signature
+      if (!queuedRounds.size) queueMicrotask(drainRounds)
+      queuedRounds.set(round, async () => {
+        if (!current()) return
+        const result = await ask(() => domain.readRound({ groupId, round }), '', () => true)
+        if (!current()) return
+        const texts = Object.fromEntries(members.map(({ providerId }) => {
+          const text = result?.data.answers.find((answer) => answer.providerId === providerId)?.text
+          return [providerId, settled.includes(providerId) ? text ?? cached?.[providerId] ?? null : null]
+        }))
+        request.pending = false
+        set({ rounds: { ...store.getState().rounds, [key]: texts } })
+      })
+      // 只有点了重试才让失败的那几条显示“正在读取”。有效的文字和确实为空的回复都保留。
+      if (retry && cached) {
+        const kept = Object.fromEntries(Object.entries(cached).filter(([, text]) => text !== null))
+        set({ rounds: { ...store.getState().rounds, [key]: kept } })
       }
       return store.getState().rounds[key]
     },

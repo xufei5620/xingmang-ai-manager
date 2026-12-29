@@ -14,6 +14,7 @@ import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
 import { findConversation, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
 import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
+import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -32,7 +33,7 @@ function startTimer(callback: () => void, delayMs: number): () => void {
 
 type View = { readonly section: CodeSectionId } | { readonly projectId: string }
 
-interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onSignIn' | 'onOpenAgents' | 'onOpenSkills' | 'onUseProvider' | 'onOpenFolder' | 'onNotify'> {
+interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onOpenDisabledKeys' | 'onSignIn' | 'onOpenAgents' | 'onOpenSkills' | 'onUseProvider' | 'onOpenFolder' | 'onNotify'> {
   readonly code: CodeSession
   readonly opened: CodeSessionState['opened'][string] | undefined
   readonly projectId: string
@@ -188,6 +189,10 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
             openFeatures={cellFeatures}
             onNewConversation={() => void start(project.id, conversation.toolId)}
             onRecharge={() => navigate('recharge')}
+            onOpenDisabledKeys={() => {
+              settingsRequest.ask('api-keys')
+              navigate('settings')
+            }}
             onSignIn={() => notify(signInHint)}
             onOpenAgents={() => navigate('agents')}
             onOpenSkills={() => navigate('skills')}
@@ -230,9 +235,11 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
       <TasksPage
         {...frame}
         tasks={toCodeTasks(snapshot, now)}
+        assigning={state.assigning}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
+        addingTask={state.addingTask}
         onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
+import { updatesDomain } from '../../ui-bridge/domains/updates'
 import type { UpdateSnapshot } from '../../updater'
 import type { UiDomainEnvironment } from './types'
 import { buildUiUpdateSnapshot, createUpdatesRuntime } from './updates'
@@ -102,16 +103,43 @@ describe('updates domain', () => {
     expect(f.runtimeLog.exception).toHaveBeenCalledWith('updater', 'ui.check.failed', expect.any(Error))
   })
 
+  it('requires only a bounded version from the install button', () => {
+    const parse = updatesDomain.methods.install.input
+    expect(parse({ version: '1.0.1' })).toEqual({ version: '1.0.1' })
+    for (const input of [undefined, {}, { version: '' }, { version: 1 }, { version: 'a'.repeat(129) }, { version: '1.0.1', path: 'other' }]) {
+      expect(() => parse(input)).toThrow()
+    }
+  })
+
+  it('refuses a retry already replaced before the install request arrived', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2 })
+    await expect(f.service.install({ version: '1.0.1' })).resolves.toMatchObject({
+      ok: false, error: { code: 'NOT_READY', customerMessage: expect.stringMatching(/1\.0\.2.*重新点击/) },
+    })
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+  })
+
+  it('allows a fresh click to retry the same installation', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1,
+      failedStep: 'install', error: { code: 'x', message: '安装未完成' } })
+    await f.service.install({ version: '1.0.1' })
+    await settled()
+    expect(f.confirm).toHaveBeenCalledOnce()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+    expect(f.events).not.toHaveBeenCalled()
+  })
+
   it('installs only a finished download, and only after the unfinished work was confirmed', async () => {
     const early = createFixture({ phase: 'available', availableVersion: '1.0.1' })
-    await expect(early.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    await expect(early.service.install({ version: '1.0.1' })).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
     const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 }, false)
-    await refused.service.install()
+    await refused.service.install({ version: '1.0.1' })
     await settled()
     expect(refused.confirm).toHaveBeenCalledOnce()
     expect(refused.updater.install).not.toHaveBeenCalled()
     const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
-    await ready.service.install()
+    await ready.service.install({ version: '1.0.1' })
     await settled()
     expect(ready.updater.install).toHaveBeenCalledOnce()
   })
@@ -120,12 +148,12 @@ describe('updates domain', () => {
     const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     let answer: (confirmed: boolean) => void = () => undefined
     f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
-    for (let press = 0; press < 12; press += 1) await expect(f.service.install()).resolves.toMatchObject({ ok: true })
+    for (let press = 0; press < 12; press += 1) await expect(f.service.install({ version: '1.0.1' })).resolves.toMatchObject({ ok: true })
     expect(f.confirm).toHaveBeenCalledOnce()
     answer(false)
     await settled()
     expect(f.updater.install).not.toHaveBeenCalled()
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     expect(f.confirm).toHaveBeenCalledTimes(2)
     answer(true)
     await settled()
@@ -136,12 +164,31 @@ describe('updates domain', () => {
     const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     let answer: (confirmed: boolean) => void = () => undefined
     f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     f.push({ phase: 'not-available' })
     f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2 })
+    expect(f.events).toHaveBeenCalledTimes(2)
     answer(true)
     await settled()
     expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenCalledTimes(3)
+    expect(f.events).toHaveBeenLastCalledWith({
+      type: 'update-changed', installChangedFrom: '1.0.1',
+      snapshot: expect.objectContaining({ state: { status: 'ready', version: '1.0.2' } }),
+    })
+  })
+
+  it('does not prompt for a new click when the customer declined the original install', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2 })
+      return false
+    })
+    await f.service.install({ version: '1.0.1' })
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenCalledOnce()
+    expect(f.events.mock.calls[0][0]).not.toHaveProperty('installChangedFrom')
   })
 
   it('never installs after the settings domain was disposed during confirmation', async () => {
@@ -150,7 +197,7 @@ describe('updates domain', () => {
       f.dispose?.()
       return true
     })
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     await settled()
     expect(f.confirm).toHaveBeenCalledOnce()
     expect(f.updater.install).not.toHaveBeenCalled()
@@ -162,10 +209,11 @@ describe('updates domain', () => {
       f.push({ phase: 'downloaded', availableVersion: version, downloadId: 2 })
       return true
     })
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     await settled()
     expect(f.updater.install).not.toHaveBeenCalled()
-    await f.service.install()
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({ installChangedFrom: '1.0.1' }))
+    await f.service.install({ version })
     await settled()
     expect(f.confirm).toHaveBeenCalledTimes(2)
     expect(f.updater.install).toHaveBeenCalledOnce()
@@ -178,25 +226,25 @@ describe('updates domain', () => {
       f.push({ ...selected, checkedAt: 'later' })
       return true
     })
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     await settled()
     expect(f.updater.install).toHaveBeenCalledOnce()
     f.confirm.mockImplementationOnce(async () => {
       f.push({ ...selected, requiredVersion: '1.0.2' })
       return true
     })
-    await f.service.install()
+    await f.service.install({ version: '1.0.1' })
     await settled()
     expect(f.updater.install).toHaveBeenCalledOnce()
     expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
       snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.0.1' } }),
     }))
-    await expect(f.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    await expect(f.service.install({ version: '1.0.1' })).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
     expect(f.confirm).toHaveBeenCalledTimes(2)
     await f.service.check()
     expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
     f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2, requiredVersion: '1.0.2' })
-    await f.service.install()
+    await f.service.install({ version: '1.0.2' })
     await settled()
     expect(f.updater.install).toHaveBeenCalledTimes(2)
   })
@@ -309,7 +357,7 @@ describe('updates domain', () => {
     expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
       snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0', blockedMessage: recovery } }),
     }))
-    for (const run of [f.service.check, f.service.download, f.service.install]) {
+    for (const run of [f.service.check, f.service.download, () => f.service.install({ version: '1.2.0' })]) {
       await expect(run()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY', customerMessage: recovery } })
     }
     expect(f.updater.check).not.toHaveBeenCalled()

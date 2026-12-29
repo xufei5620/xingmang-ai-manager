@@ -44,7 +44,14 @@ export interface UpscaleState {
   readonly problem?: string
 }
 
-export interface CanvasViewState {
+interface PendingCreations {
+  /** 草稿第一次存盘才有编号。用画板自己的 key，存好以后仍认得刚才那次点击。 */
+  readonly duplicatingBoards: ReadonlySet<string>
+  readonly savingTemplates: ReadonlySet<string>
+  readonly usingTemplates: ReadonlySet<string>
+}
+
+export interface CanvasViewState extends PendingCreations {
   readonly section: CanvasSection
   readonly overview?: CanvasOverview
   /** 素材文件夹好好的、进来过一次。之后才坏的，手上正做着的那一页不收走。 */
@@ -100,8 +107,13 @@ const noOptions: CanvasGenerationOptions = { image: [], video: [] }
 const videoModelsNotRead = '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。'
 const idleEdit: EditState = { tool: 'mask', local: [], cutout: { running: false } }
 
+function idleCreations(): PendingCreations {
+  return { duplicatingBoards: new Set(), savingTemplates: new Set(), usingTemplates: new Set() }
+}
+
 function startState(): CanvasViewState {
   return {
+    ...idleCreations(),
     section: 'all', entered: false, choosingFolder: false, unsaved: [], online: typeof navigator === 'undefined' || navigator.onLine !== false, projects: [], classic: [], options: noOptions, readingOptions: false, selections: settleSelections(noOptions), submitting: false, unresolved: false,
     turns: { image: [], edit: [], kit: [], video: [] }, prompt: '', references: [], videoPrompt: '', frames: [], assets: [], edit: idleEdit, kit: {}, upscale: { running: false }, templates: [], prompts: { prompts: [], status: 'loading' }, assistantOpen: false,
   }
@@ -640,6 +652,22 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return { ok: false, error: { code, customerMessage, retryable: false } }
   }
 
+  /** 从存原件就开始等，画布菜单和模板页同用这一份。旧接口回来的时候不能放开新接口的按钮。 */
+  async function createOnce<T>(kind: keyof PendingCreations, id: string, work: (connection: CanvasApi) => Promise<T>): Promise<T | undefined> {
+    const connection = api
+    if (!connection || state[kind].has(id)) return
+    set({ [kind]: new Set(state[kind]).add(id) })
+    try {
+      return await work(connection)
+    } finally {
+      if (connection === api) {
+        const left = new Set(state[kind])
+        left.delete(id)
+        set({ [kind]: left })
+      }
+    }
+  }
+
   const board = {
     create: newBoard,
     open: (id: string) => void openBoard(id),
@@ -667,19 +695,27 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     async duplicate() {
       const current = session
       if (!current) return
-      const stillWanted = claimOpening()
-      const projectId = await current.save()
-      // 盘上是另一份，抄它抄不到手上的：手上的另存出来的那一张就是副本。
-      if (!projectId) return settleUnsaved(current)
-      await load((current) => current.duplicateProject({ projectId }), (project) => void (stillWanted() ? openBoard(project.projectId) : loadProjects()))
+      await createOnce('duplicatingBoards', current.read().key, async (connection) => {
+        const stillWanted = claimOpening()
+        const projectId = await current.save()
+        if (connection !== api) return
+        // 盘上是另一份，抄它抄不到手上的：手上的另存出来的那一张就是副本。
+        if (!projectId) return settleUnsaved(current)
+        let copyId: string | undefined
+        await load((latest) => latest.duplicateProject({ projectId }), (project) => { copyId = project.projectId })
+        if (copyId && connection === api) await (stillWanted() ? openBoard(copyId) : loadProjects())
+      })
     },
     async saveTemplate() {
       const current = session
       if (!current || current.read().history.present.nodes.length === 0) return notify({ text: '先在画布里放点内容，再保存为模板。' })
-      const projectId = await current.save()
-      if (!projectId) return current.read().saveProblem === 'changed-elsewhere' ? notify({ text: saveApartFirst('再保存为模板') }) : explainUnsaved(current)
-      await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
-      if (state.section === 'templates') await loadTemplates()
+      await createOnce('savingTemplates', current.read().key, async (connection) => {
+        const projectId = await current.save()
+        if (connection !== api) return
+        if (!projectId) return current.read().saveProblem === 'changed-elsewhere' ? notify({ text: saveApartFirst('再保存为模板') }) : explainUnsaved(current)
+        await load((latest) => latest.saveTemplate({ projectId, name: current.read().name }), () => notify({ text: '已保存为模板' }))
+        if (connection === api && state.section === 'templates') await loadTemplates()
+      })
     },
     async remove() {
       const current = session
@@ -1254,10 +1290,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   const templates = {
     use(templateId: string) {
-      const stillWanted = claimOpening()
-      return load((current) => current.useTemplate({ templateId }), (project) => {
-        if (stillWanted()) openSession(createSession(project))
-        void loadProjects()
+      return createOnce('usingTemplates', templateId, () => {
+        const stillWanted = claimOpening()
+        return load((current) => current.useTemplate({ templateId }), (project) => {
+          if (stillWanted()) openSession(createSession(project))
+          void loadProjects()
+        })
       })
     },
     saveCurrent: board.saveTemplate,
@@ -1356,7 +1394,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
     connect(next: CanvasApi) {
       const again = state.overview !== undefined
+      const replaced = api && api !== next
       api = next
+      if (replaced) set(idleCreations())
       // 接口换过以后，上一份里还在做的本机处理等不到结果了。
       const interrupted = '刚才没有做完，请再试一次。'
       if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })

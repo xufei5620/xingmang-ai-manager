@@ -69,7 +69,7 @@ function createTurnReporter(
   let turnId: string | undefined
   let last: ((toolClosed: boolean) => HostedChatEvent) | undefined
 
-  function onEvent(event: ChatDomainEvent): void {
+  function onEvent(event: ChatDomainEvent, receipt?: 'confirmed'): void {
     if (event.type === 'turn-started') turnId = event.turnId
     if (!turnId) return
     const scope = { origin, sessionRevision: lease.sessionRevision, conversationId, clientRequestId, turnId }
@@ -95,7 +95,7 @@ function createTurnReporter(
       }
       case 'interactive-request-resolved':
         if (openRequest === event.requestId) openRequest = undefined
-        return emit({ ...scope, type: 'request-closed', requestId: event.requestId })
+        return emit({ ...scope, type: 'request-closed', requestId: event.requestId, confirmed: receipt === 'confirmed' })
       case 'turn-completed':
         last = toolClosed => ({
           ...scope, type: 'completed', toolClosed, answer: event.message.content, contextUsage: event.contextUsage,

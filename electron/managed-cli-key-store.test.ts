@@ -855,6 +855,35 @@ describe('the keys the image skill last wrote', () => {
     }
   }
 
+  it('decrypts one record for usage and only includes listed tools and skill fingerprints for this account', async () => {
+    const storage = fakeSafeStorage()
+    const decrypt = vi.spyOn(storage, 'decryptString')
+    const store = new ManagedCliKeyStore(temporaryFilePath(), storage)
+    const codex = managedKey('codex')
+    const claude = managedKey('claude')
+    const other = managedKey('grok')
+    const image = skillKeys.image!
+    await store.save(42, [claude, { ...codex, key: 'sk-earlier-test-value' }])
+    await store.save(42, [claude, codex])
+    await store.saveSkillKeys(42, skillKeys)
+    await store.save(7, [other])
+    const listed = new Map([codex, other, image].map(({ id, group, name }) => [id, { group, name }]))
+    decrypt.mockClear()
+    const usage = await store.readUsage(42, listed)
+    expect(decrypt).toHaveBeenCalledOnce()
+    expect(usage).toEqual({
+      tools: [codex], skills: { image: { id: image.id, group: image.group, digest: managedKeyDigest(image.key) } },
+    })
+    expect(JSON.stringify(usage)).not.toContain(image.key)
+    await expect(store.readUsage(99, listed)).resolves.toEqual({ tools: [], skills: {} })
+    listed.set(codex.id, { group: 'other', name: codex.name })
+    listed.set(image.id, { group: image.group, name: 'changed' })
+    await expect(store.readUsage(42, listed)).resolves.toEqual({ tools: [], skills: {} })
+    decrypt.mockClear()
+    await expect(store.readUsage(42, new Map())).resolves.toEqual({ tools: [], skills: {} })
+    expect(decrypt).not.toHaveBeenCalled()
+  })
+
   it('remembers them across a restart without bumping the key revision, and keeps them through tool key saves', async () => {
     const filePath = temporaryFilePath()
     const storage = fakeSafeStorage()

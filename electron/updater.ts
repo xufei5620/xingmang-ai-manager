@@ -1150,6 +1150,7 @@ export async function installAfterConfirmation(
   updater: UpdaterService,
   confirm?: (() => Promise<boolean>) | null,
   disposed?: () => boolean,
+  onChanged?: (current: UpdateSnapshot) => void,
 ): Promise<{ accepted: true; postponed?: true }> {
   const selected = updater.getState()
   if (selected.phase !== 'downloaded' || selected.downloadId === undefined || isOutdatedDownload(selected)) {
@@ -1159,6 +1160,7 @@ export async function installAfterConfirmation(
   const current = updater.getState()
   if (current.phase !== 'downloaded' || current.downloadId !== selected.downloadId
     || current.availableVersion !== selected.availableVersion || isOutdatedDownload(current)) {
+    onChanged?.(current)
     return { accepted: true, postponed: true }
   }
   return updater.install()
@@ -2759,7 +2761,16 @@ export function createUpdaterService(
         const shortfall = await measureShortfall()
         if (disposed) return cloneSnapshot(snapshot)
         // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
-        if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion || isOutdatedUpdate(snapshot)) return cloneSnapshot(snapshot)
+        if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion) return cloneSnapshot(snapshot)
+        if (isOutdatedUpdate(snapshot)) {
+          // 退回后查目录会换掉手选的下载地址，check() 在量盘期间不能查。旧包已不达标，
+          // 由持有这次量盘的请求先放开地址，再补查一次，把新结果一并交回给等下载的界面。
+          if (rollbackHold && downloadInFlight === inFlightEntry && takeMinimumFollowUp(effectiveMinimum())) {
+            downloadInFlight = null
+            return scheduledCheckInternal(false)
+          }
+          return cloneSnapshot(snapshot)
+        }
         if (stopIfHeld()) return cloneSnapshot(snapshot)
         if (shortfall) {
           emit({ diskShortfall: shortfall, progress: null, error: null })
@@ -2912,6 +2923,8 @@ export function createUpdaterService(
   async function autoDownloadCandidate(allowFollowUp: boolean, developmentDeferred = false): Promise<UpdateSnapshot> {
     if (currentPhase() !== 'available' || snapshot.needsDownloadConfirmation || !autoDownload()) return cloneSnapshot(snapshot)
     if (isOutdatedUpdate(snapshot)) {
+      // check() 还在保护这次下载的地址，量盘结束时再用掉补查次数。
+      if (rollbackHold && downloadInFlight) return cloneSnapshot(snapshot)
       if (allowFollowUp && takeMinimumFollowUp(effectiveMinimum())) {
         return scheduledCheckInternal(false)
       }

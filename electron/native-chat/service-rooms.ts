@@ -3,6 +3,7 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
+import { readHistoryChangeAction } from './history/transcript'
 import type { ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { quotaFingerprint, settleStaleTurn } from './service-receipts'
@@ -337,8 +338,20 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const end = find()
     const start = Math.max(0, end - limit)
     const hasEarlier = start > 0 || room.earlier !== 'none'
+    const visible = messages.slice(start, end)
+    // Only offer a historical file action when the conversation has proofs
+    // and the entry has a recorded action. The exact file is checked on click.
     return {
-      messages: messages.slice(start, end),
+      messages: !room.record.fileChangeProofs?.length ? visible : visible.map(message => {
+        const changes = message.fileChanges
+        if (!changes) return message
+        const items = changes.items.map(item => {
+          if (!readHistoryChangeAction(item) || item.hasLaterUnconfirmedEdit) return item
+          const { fileActionUnavailable, ...available } = item
+          return available
+        })
+        return { ...message, fileChanges: { ...changes, items } }
+      }),
       historyPagination: { hasEarlier, nextBeforeMessageId: hasEarlier ? messages[start]?.messageId ?? null : null },
     }
   }

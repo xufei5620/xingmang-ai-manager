@@ -74,7 +74,7 @@ export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
     void operation.execute('download', async () => resource.setData(await api.downloadUpdate({ ignoreDiskSpace: true })), '')
   }
   function redownload() {
-    void operation.execute('download', async () => resource.setData(await redownloadUpdate(api)), '')
+    void operation.execute('download', async () => resource.setData(await redownloadUpdate(api, update)), '')
   }
   // 失败在哪一步，重试就从哪一步接着走；首页气泡走的是同一套（update-retry.ts）。
   const failure = updateFailureLabel(update?.failedStep)

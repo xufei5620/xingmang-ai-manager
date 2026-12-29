@@ -157,7 +157,7 @@ export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
 function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TeamworkTask {
   const { artifact } = task
   const written = artifact && files.find(({ relativeLocation }) => relativeLocation === artifact.location)
-  const summary = [task.resultSummary, task.uncheckedNotice].filter(Boolean).join('。')
+  const summary = [task.executionNotice ?? task.resultSummary, task.uncheckedNotice].filter(Boolean).join('。')
   return {
     id: task.taskId,
     title: task.title,
@@ -170,6 +170,7 @@ function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): T
     steps: task.steps.map(({ stepId, title, status }) => ({ id: stepId, title, status })),
     artifact: artifact ? { name: artifact.displayName, icon: artifactIcons[artifact.kind], exists: artifact.exists, undone: written?.rollbackStatus === 'rolled-back' } : undefined,
     resultSummary: summary || undefined,
+    executionNotice: task.executionNotice,
     customerNote: task.customerNote ?? undefined,
     reviews: task.reviews.map(({ reviewId, reviewerProviderId, verdict, summary: text }) => ({ id: reviewId, providerId: reviewerProviderId, verdict: verdict === 'unreadable' ? 'failed' : verdict, summary: text ?? undefined })),
   }
@@ -183,6 +184,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     request: snapshot.request,
     phase: phases[snapshot.status],
     coordinatorId: snapshot.coordinatorProviderId,
+    permissionMode: snapshot.permissionMode,
     folderLabel: snapshot.folderName,
     reviewEnabled: snapshot.reviewEnabled,
     reviewAvailable: snapshot.reviewAvailable,

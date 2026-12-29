@@ -301,6 +301,36 @@ describe('the conversation list', () => {
     take(await again.createConversation({ providerId: 'codex', permissionMode: 'ask' }))
   })
 
+  it('does not read or save a conversation twice while exporting and allows a retry after failure', async () => {
+    const f = fixture(answer)
+    const conversationId = await f.create()
+    await f.send(conversationId)
+    await f.idle()
+    await f.chat.dispose()
+    const history = record([said(1, 'user'), said(1, 'assistant')])
+    let opened!: () => void
+    const saving = new Promise<void>(resolve => { opened = resolve })
+    let fail!: (error: Error) => void
+    const dialog = new Promise<boolean>((_resolve, reject) => { fail = reject })
+    const saveExport = vi.fn(async () => true).mockImplementationOnce(() => {
+      opened()
+      return dialog
+    })
+    const chat = f.build({ saveExport, history })
+    const start = () => chat.exportConversation({ conversationId })
+    const first = start()
+    const repeated = start()
+    await saving
+    const replies = await Promise.all([repeated, start()])
+    fail(new Error('save failed'))
+    expect(await first).toMatchObject({ ok: false })
+    expect(saveExport).toHaveBeenCalledTimes(1)
+    expect(history).toHaveBeenCalledTimes(1)
+    for (const reply of replies) expect(reply).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('正在导出') } })
+    expect(take(await start())).toEqual({ canceled: false })
+    expect(saveExport).toHaveBeenCalledTimes(2)
+  })
+
   it('exports questions and answers without thoughts, output or where files are', async () => {
     const saveExport = vi.fn(async () => true)
     const f = fixture(answer)
@@ -487,10 +517,14 @@ describe('keeping the index small', () => {
     const old = { ...second, conversations: second.conversations.map(({
       titleSource: _a, pinned: _b, preview: _c, folderIdentity: _d, lastStopRequestSent: _e, ...item
     }) => item) }
-    expect(decodeNativeChatIndex(account, file(1, old))).toEqual(index)
+    // A v1 fixture predates the folder identity, even for a default workspace.
+    expect(index.conversations[0].folderIdentity).toMatch(/^\d+:\d+$/)
+    expect(decodeNativeChatIndex(account, file(1, old))).toEqual({
+      ...index, conversations: index.conversations.map(item => ({ ...item, folderIdentity: null })),
+    })
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
     expect(decodeNativeChatIndex(account, file(4, index))).toEqual(index)
-    expect(decodeNativeChatIndex(account, file(5, index))).toEqual(index)
+    expect(decodeNativeChatIndex(account, file(5, index))).toStrictEqual(index)
     expect(() => decodeNativeChatIndex(account, file(6, index))).toThrow()
     for (const reason of ['insufficient-balance', 'tool-exited'] as const) {
       const previous = structuredClone(index)
@@ -498,6 +532,12 @@ describe('keeping the index small', () => {
       expect(decodeNativeChatIndex(account, file(4, previous)).conversations[0])
         .toMatchObject({ lastStopReason: null, lastStopRequestSent: true })
     }
+    const bound = { ...index, conversations: index.conversations.map(item => ({
+      ...item, providerId: 'dsh', modelId: 'deepseek-flash', deepSeekGroupHash: 'a'.repeat(64),
+    })) }
+    expect(() => decodeNativeChatIndex(account, file(4, bound))).toThrow()
+    expect(decodeNativeChatIndex(account, file(5, bound))).toEqual(bound)
+    expect(() => decodeNativeChatIndex(account, file(6, bound))).toThrow()
   })
 })
 

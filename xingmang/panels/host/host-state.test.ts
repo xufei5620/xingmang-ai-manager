@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, type UiResult } from '../../core/index'
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
-import { createInitialHostState, mountHostSession, type HostUiState } from './host-state'
+import { createInitialHostState, followHostAccount, mountHostSession, type HostUiState } from './host-state'
 
 const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', reason: 'sessionExpired', customerMessage: '登录已过期' } as const
 
@@ -54,6 +54,31 @@ describe('host session', () => {
     expect(chat.disconnect).toHaveBeenCalledOnce()
   })
 
+  it('renews work left by a page only for the same owner, including the site, and ends it on disposal', async () => {
+    const fake = createFakeBridge()
+    const forSession = vi.spyOn(fake.bridge.domains, 'forSession')
+    const { session, chat } = mount(fake)
+    await settle()
+    const renew = vi.fn()
+    const owner = followHostAccount(chat, renew)
+    session.applySession(createFakeSession({ revision: 2 }))
+    expect(forSession).toHaveBeenCalledWith(2)
+    expect(renew).toHaveBeenCalledWith(forSession.mock.results[0]!.value)
+    expect(owner.aborted).toBe(false)
+    session.applySession(createFakeSession({ revision: 3, lease: { userId: 7, siteId: 'api', sessionRevision: 3 } }))
+    expect(owner.aborted).toBe(true)
+    session.applySession(createFakeSession({ revision: 4 }))
+    expect(renew).toHaveBeenCalledOnce()
+    const returned = followHostAccount(chat, renew)
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 5, lease: null })
+    expect(returned.aborted).toBe(true)
+    session.applySession(createFakeSession({ revision: 6 }))
+    const last = followHostAccount(chat, renew)
+    session.dispose()
+    expect(last.aborted).toBe(true)
+    expect(fake.listenerCount()).toBe(0)
+  })
+
   it('shows the name the customer chose although the sign-in only carries the login name', async () => {
     const nameless = createFakeSession()
     const session = { ...nameless, account: { ...nameless.account!, displayName: null } }
@@ -85,6 +110,15 @@ describe('host session', () => {
     answerWindow(uiOk(fakeWindowState))
     await settle()
     expect(view.state).toMatchObject({ maximized: true, theme: 'dark', themeChoice: 'dark' })
+  })
+
+  it('takes a window that no longer says it is full screen as not full screen', async () => {
+    const fake = createFakeBridge({ window: { getState: async () => uiOk({ ...fakeWindowState, fullScreen: true }) } })
+    const { view } = mount(fake)
+    await settle()
+    expect(view.state.fullScreen).toBe(true)
+    fake.emit.window({ type: 'state-changed', state: fakeWindowState })
+    expect(view.state.fullScreen).toBe(false)
   })
 
   it('says it is busy while words are waiting to be sent, once per change', async () => {

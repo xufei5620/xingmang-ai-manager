@@ -10,7 +10,7 @@ function LoginPreview({ login, context }: { login: LoginFixtureConfig; context: 
   /** 登录成功先让小鸟高兴一下，再进首页，提示条跟着过去。 */
   async function enter(answer: LoginActionResult | Promise<LoginActionResult> = {}): Promise<LoginActionResult> {
     const result = await answer
-    if (result.ok) window.setTimeout(() => context.restart('', { text: result.toast ?? '欢迎回来' }), 900)
+    if (result.ok) window.setTimeout(() => context.restart('', result.toast === undefined ? undefined : { text: result.toast }), 900)
     return result
   }
   return (

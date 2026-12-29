@@ -23,10 +23,13 @@ interface AppShellProps {
   version: VersionBarProps
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   children: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
+  /** 打开「设置 › 数据隐私」。 */
+  onOpenPrivacy?(): void
 }
 
 /** 比这个窄，左侧栏自动收成图标，主面板才放得下输入框。 */
@@ -76,10 +79,12 @@ export function AppShell(props: AppShellProps) {
       collapsed={collapsed}
       windowActions={props.windowActions}
       maximized={props.maximized}
+      fullScreen={props.fullScreen}
       overlayRef={overlayRoot}
       overlays={props.overlays}
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
+      onOpenPrivacy={props.onOpenPrivacy}
     >
       <Sidebar {...props.sidebar} accountRef={props.accountRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
       <TopBar {...props.topBar} platform={props.platform} messagesRef={props.messagesRef} windowActions={props.windowActions} maximized={props.maximized} />

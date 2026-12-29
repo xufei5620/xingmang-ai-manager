@@ -116,7 +116,7 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
         canRemember: !event.request.questions.some(({ secretInput }) => secretInput),
       }
     case 'request-closed':
-      return { conversationId, type: 'resolved' }
+      return { conversationId, type: 'resolved', requestId: event.requestId }
     case 'completed':
       return { conversationId, clientRequestId: event.clientRequestId, type: 'completed', text: event.answer, stillOpen: !event.toolClosed }
     case 'stopped':

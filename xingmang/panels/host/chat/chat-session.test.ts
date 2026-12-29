@@ -56,6 +56,290 @@ describe('deriveTitle', () => {
   })
 })
 
+describe('DeepSeek model selection', () => {
+  const flash = 'deepseek-flash'
+  const oldFlash = 'deepseek-v4-flash'
+  const pro = 'deepseek-v4-pro'
+
+  function catalog(...ids: string[]) {
+    return createFakeCatalog([createFakeProvider('dsh', {
+      displayName: 'DeepSeek',
+      models: ids.map((id, index) => ({ id, displayName: id, isDefault: index === 0, supportsImages: id !== pro, supportsReasoningEffort: false })),
+    })])
+  }
+
+  it.each([false, true])('merges a late default with just the permission changed at home (removed: %s)', async removed => {
+    const saved = { ...emptyChoice, providerId: 'dsh', modelId: flash, permissionMode: 'ask', missingNotices: [], attachmentWarnings: [], updatedAt: '' } as const
+    const updateDefaults = vi.fn(async () => uiOk(saved))
+    let release!: () => void
+    const delayed = new Promise<void>(resolve => { release = resolve })
+    const { session, sent, createConversation } = await open({
+      listProviders: async () => uiOk(removed ? catalog(pro) : catalog(pro, oldFlash)),
+      getDefaults: async () => {
+        await delayed
+        return uiOk(saved)
+      },
+      updateDefaults,
+    })
+    session.setHomeText('保留我的选择')
+    session.changeHomeSelection({ permissionId: 'auto' })
+    expect(updateDefaults.mock.calls).toEqual([[{ providerId: 'dsh', permissionMode: 'auto' }]])
+    await session.sendFromHome()
+    expect(createConversation).not.toHaveBeenCalled()
+    release()
+    await settle()
+    expect(session.getState().choices.dsh).toMatchObject({ modelId: removed ? flash : oldFlash, permissionMode: 'auto' })
+    createConversation.mockResolvedValueOnce(uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: oldFlash })))
+    await session.sendFromHome()
+    if (removed) {
+      expect(createConversation).not.toHaveBeenCalled()
+      expect(session.getState().homeText).toBe('保留我的选择')
+      expect(sent).toEqual([])
+    } else {
+      expect(sent).toEqual([expect.objectContaining({ modelId: oldFlash, permissionMode: 'auto', text: '保留我的选择' })])
+    }
+  })
+
+  it('keeps the home model unselected on a failed read until the customer chooses it', async () => {
+    const { session, sent, createConversation, emit } = await open({
+      listProviders: async () => uiOk(catalog(pro, flash)),
+      getDefaults: async () => uiErr('NETWORK_ERROR', '读取失败'),
+    })
+    session.setHomeText('默认选项没有读到')
+    await session.sendFromHome()
+    expect(createConversation).not.toHaveBeenCalled()
+    session.changeHomeSelection({ permissionId: 'auto' })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro, flash) })
+    await settle()
+    await session.sendFromHome()
+    expect(session.getState()).toMatchObject({ homeText: '默认选项没有读到', choices: { dsh: { modelId: null, permissionMode: 'auto' } } })
+    expect(createConversation).not.toHaveBeenCalled()
+    session.changeHomeSelection({ modelId: flash })
+    createConversation.mockResolvedValueOnce(uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: flash })))
+    await session.sendFromHome()
+    expect(sent).toEqual([expect.objectContaining({ modelId: flash, permissionMode: 'auto' })])
+  })
+
+  it('keeps a refused DeepSeek message and its file separate until a different model is explicitly retried', async () => {
+    const file = { attachmentId: 'file-1', name: '订单.txt', kind: 'text', mimeType: 'text/plain', sizeBytes: 9 } as const
+    const limits = { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['text'] } as const
+    const { session, sent, sendMessage, stored, view } = await open({
+      listProviders: async () => uiOk(catalog(flash, pro)),
+      selectAttachments: async () => uiOk({ canceled: false, added: [file], limits }),
+    })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    await session.addAttachments('old', 'dialog')
+    session.setText('old', '请看附件')
+    sendMessage.mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '模型暂不可用'))
+    session.send('old')
+    session.setText('old', '接着写的新话')
+    await settle()
+    expect(view('old')).toMatchObject({
+      text: '接着写的新话', outgoing: { text: '请看附件' }, outgoingAttachments: [file],
+      selectingRetry: true, retryChoice: { modelId: null },
+    })
+    session.changeSelection('old', { permissionId: 'auto' })
+    session.changeSelection('old', { modelId: flash })
+    session.resend('old')
+    expect(sent).toHaveLength(1)
+    session.changeSelection('old', { modelId: pro })
+    expect(sent).toHaveLength(1)
+    expect(session.choiceFor('old')).toMatchObject({ modelId: pro, permissionMode: 'auto' })
+    session.resend('old')
+    session.resend('old')
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ text: '请看附件', attachments: [file], modelId: pro, permissionMode: 'auto' })
+    expect(view('old')).toMatchObject({ text: '接着写的新话', attachments: [] })
+  })
+
+  it('does not offer the refused payer again under a different spelling of Flash', async () => {
+    let current = catalog(flash)
+    const { session, sent, sendMessage, stored, view } = await open({ listProviders: async () => uiOk(current) })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    sendMessage.mockImplementationOnce(async () => {
+      current = catalog(oldFlash)
+      return uiErr('MODEL_UNAVAILABLE', '模型暂不可用')
+    })
+    session.setText('old', '不换到别的分组')
+    session.send('old')
+    await settle()
+    session.changeSelection('old', { modelId: oldFlash })
+    session.resend('old')
+    expect(sent).toHaveLength(1)
+    expect(session.choiceFor('old').modelId).toBeNull()
+    expect(view('old')?.outgoing?.text).toBe('不换到别的分组')
+  })
+
+  it('gets the original model only for its own conversation and waits for another click after payment selection is cancelled', async () => {
+    const getProviderOptions: ChatBridgeService['getProviderOptions'] = async ({ providerId, conversationId }) => {
+      if (conversationId !== 'old') return uiErr('CONVERSATION_NOT_FOUND', '没有这条对话')
+      return uiOk({
+        ...catalog(pro, oldFlash).providers[0], providerId, selectedModelId: oldFlash, selectedPermissionMode: 'ask',
+        selectedInteractionMode: 'default', selectedReasoningEffort: null, selectedFastMode: null,
+        attachmentWarnings: [], attachmentLimits: catalog(pro).attachmentLimits,
+      })
+    }
+    const { session, sent, sendMessage, stored, view } = await open({ listProviders: async () => uiOk(catalog(pro)), getProviderOptions })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    expect(session.getState().providers[0].models.map(model => model.id)).toEqual([pro])
+    expect(session.choiceFor('old').modelId).toBe(oldFlash)
+    sendMessage.mockResolvedValueOnce(uiErr('MODEL_TEMPORARILY_UNAVAILABLE', '未选择付款分组', { actionHint: 'choose-other-payment' }))
+    session.setText('old', '按选择的分组继续')
+    session.send('old')
+    await settle()
+    expect(sent).toEqual([expect.objectContaining({ modelId: oldFlash, text: '按选择的分组继续' })])
+    expect(view('old')).toMatchObject({ outgoing: { status: { kind: 'unsent' } }, retryChoice: { modelId: oldFlash } })
+    session.setText('old', '保留下一句')
+    session.resend('old')
+    session.resend('old')
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ modelId: oldFlash, text: '按选择的分组继续' })
+    expect(view('old')?.text).toBe('保留下一句')
+  })
+
+  it('does not offer a replacement that cannot take the image on the original message', async () => {
+    const picture = { attachmentId: 'image-1', name: '照片.png', kind: 'image', sizeBytes: 10 } as const
+    const limits = { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['image'] } as const
+    const { session, sent, sendMessage, stored, view } = await open({
+      listProviders: async () => uiOk(catalog(flash, pro)),
+      selectAttachments: async () => uiOk({ canceled: false, added: [picture], limits }),
+    })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    await session.addAttachments('old', 'dialog')
+    session.setText('old', '看图')
+    sendMessage.mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '原模型暂不可用'))
+    session.send('old')
+    await settle()
+    session.changeSelection('old', { modelId: pro })
+    expect(session.choiceFor('old').modelId).toBeNull()
+    session.resend('old')
+    expect(sent).toHaveLength(1)
+    expect(view('old')?.outgoingAttachments).toEqual([picture])
+  })
+
+  it('does not send a draft or continue an old Flash conversation on Pro until the customer selects it', async () => {
+    const { session, sent, stored, view, notes } = await open({ listProviders: async () => uiOk(catalog(pro)) })
+    const original = createFakeConversation('old', { providerId: 'dsh', modelId: flash })
+    stored.set('old', original)
+    session.open('old')
+    await settle()
+    session.setText('old', '保留这句话')
+    session.changeSelection('old', { permissionId: 'auto' })
+    await session.reloadCatalog()
+    session.say('old', '继续')
+    session.send('old')
+    expect(sent).toEqual([])
+    expect(notes.at(-1)).toContain('选择模型')
+    expect(view('old')).toMatchObject({ text: '保留这句话', detail: { modelId: flash } })
+    expect(view('old')?.outgoing).toBeUndefined()
+    session.changeSelection('old', { modelId: pro })
+    session.send('old')
+    expect(sent).toEqual([expect.objectContaining({ conversationId: 'old', modelId: pro, text: '保留这句话', permissionMode: 'auto' })])
+  })
+
+  it('waits for an explicit model on a conversation with no verified DeepSeek choice', async () => {
+    const { session, stored, view, sent } = await open({ listProviders: async () => uiOk(catalog(pro, flash)) })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: null }))
+    session.open('old')
+    await settle()
+    session.setText('old', '继续写')
+    session.changeSelection('old', { permissionId: 'auto' })
+    session.send('old')
+    expect(sent).toEqual([])
+    expect(view('old')?.text).toBe('继续写')
+    session.changeSelection('old', { modelId: flash })
+    session.send('old')
+    expect(sent).toEqual([expect.objectContaining({ modelId: flash, permissionMode: 'auto', text: '继续写' })])
+  })
+
+  it('sends the currently listed Flash alias and stops retries once that model disappears', async () => {
+    const { session, sent, stored, sendMessage, emit, view } = await open({ listProviders: async () => uiOk(catalog(pro, oldFlash)) })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '网络连接失败'))
+    session.say('old', '继续')
+    await settle()
+    expect(sent).toEqual([expect.objectContaining({ modelId: oldFlash })])
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+    session.resend('old')
+    expect(sent).toHaveLength(1)
+    expect(view('old')?.outgoing?.text).toBe('继续')
+    expect(view('old')?.detail?.modelId).toBe(flash)
+  })
+
+  it('keeps a missing home choice through refreshes and does not create a conversation with another model', async () => {
+    const { session, sent, createConversation } = await open({
+      listProviders: async () => uiOk(catalog(flash)),
+      getDefaults: async ({ providerId }) => uiOk({ ...emptyChoice, providerId, modelId: pro, permissionMode: 'ask', missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
+    })
+    session.setHomeText('先不发送')
+    await session.reloadCatalog()
+    await session.reloadCatalog()
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).not.toHaveBeenCalled()
+    expect(session.getState().homeText).toBe('先不发送')
+    session.changeHomeSelection({ modelId: flash })
+    createConversation.mockResolvedValueOnce(uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: flash })))
+    await expect(session.sendFromHome()).resolves.toBe('new')
+    expect(sent).toEqual([expect.objectContaining({ modelId: flash, text: '先不发送' })])
+  })
+
+  it('keeps the first message as a draft when Flash disappears while creating a conversation', async () => {
+    const { session, emit, sent, createConversation, view } = await open({
+      listProviders: async () => uiOk(catalog(flash)),
+      getDefaults: async ({ providerId }) => uiOk({ ...emptyChoice, providerId, permissionMode: 'ask', missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
+    })
+    createConversation.mockImplementationOnce(async () => {
+      emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+      return uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: flash }))
+    })
+    session.setHomeText('先保留')
+    await expect(session.sendFromHome()).resolves.toBe('new')
+    expect(createConversation).toHaveBeenCalledWith(expect.objectContaining({ modelId: flash }))
+    expect(sent).toEqual([])
+    expect(view('new')?.text).toBe('先保留')
+  })
+
+  it('does not restore the old menu when a folder picker returns after a catalog change', async () => {
+    const { session, emit, sent, createConversation } = await open({
+      listProviders: async () => uiOk(catalog(pro, flash)),
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    session.changeHomeSelection({ modelId: flash })
+    session.setHomeText('整理订单')
+    const picking = session.browseFolder()
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+    await picking
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).not.toHaveBeenCalled()
+    expect(sent).toEqual([])
+    expect(session.getState()).toMatchObject({ folderId: 'folder-1', homeText: '整理订单', choices: { dsh: { modelId: flash } } })
+  })
+
+  it('checks the latest menu again before retrying creation without a title', async () => {
+    const { session, emit, sent, createConversation } = await open({ listProviders: async () => uiOk(catalog(pro, flash)) })
+    session.changeHomeSelection({ modelId: flash })
+    session.setHomeText('整理订单')
+    createConversation.mockImplementationOnce(async () => {
+      emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+      return uiErr('INVALID_INPUT', '无法使用这个名字')
+    })
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).toHaveBeenCalledOnce()
+    expect(sent).toEqual([])
+    expect(session.getState()).toMatchObject({ creating: false, homeText: '整理订单' })
+  })
+})
+
 describe('words that were not sent', () => {
   const owner = { siteId: 'xm', userId: 7 } as const
 
@@ -307,6 +591,96 @@ describe('words that were not sent', () => {
       // 又关了一次，记着的还是一样。
       if (outgoing) expect(again.handed).toEqual([])
     }
+  })
+
+  it('never clears the last saved words on the way to a refused send when the shelf is full', async () => {
+    const id = 'talk-1'
+    const original = { conversationId: id, text: '再做一张表' }
+    const { session, stored, handed, saveDraft, sendMessage, view } = await openWithDrafts([original])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    saveDraft.mockImplementation(async draft => uiOk(draft.unconfirmedText || draft.continuation
+      ? { kept: false, problem: 'no-room' as const } : { kept: true }))
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.send(id)
+    await settle()
+    expect(view(id)?.outgoing?.status).toMatchObject({ code: 'CONVERSATION_IN_USE' })
+    expect(handed).toEqual([
+      { conversationId: id, text: '', unconfirmedText: original.text },
+      { conversationId: id, text: '', continuation: expect.objectContaining({ retryText: original.text }) },
+      original,
+    ])
+    expect(session.hasUnsentWords()).toBe(true)
+  })
+
+  it('never rolls a late no-room reply back over the next draft', async () => {
+    const id = 'talk-1'
+    const { session, stored, saveDraft, handed, sendMessage } = await openWithDrafts([{ conversationId: id, text: '第一句' }])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    let refuse!: () => void
+    saveDraft.mockResolvedValueOnce(uiOk({ kept: true })).mockReturnValueOnce(new Promise(resolve => {
+      refuse = () => resolve(uiOk({ kept: false, problem: 'no-room' }))
+    }))
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.send(id)
+    await settle()
+    session.setText(id, '第二句')
+    refuse()
+    await settle()
+    expect(handed.at(-1)).toMatchObject({ text: '第二句', continuation: { retryText: '第一句' } })
+  })
+
+  it('saves the next draft as soon as a retry is accepted even when reloading history stalls', async () => {
+    const id = 'talk-1'
+    const getConversation = vi.fn(async () => uiOk(createFakeConversation(id)))
+    const { session, sendMessage, handed, view, sent } = await openWithDrafts([{
+      conversationId: id, text: '接着写', continuation: { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '第一句' },
+    }], { getConversation })
+    session.open(id)
+    await settle()
+    getConversation.mockReturnValueOnce(new Promise(() => undefined))
+    sendMessage.mockImplementationOnce(async input => accepted(input, 'first'))
+    session.resend(id)
+    await settle()
+    expect(sent).toHaveLength(1)
+    expect(getConversation).toHaveBeenCalledTimes(2)
+    expect(view(id)?.outgoing).toBeUndefined()
+    expect(handed.at(-1)).toEqual({ conversationId: id, text: '接着写' })
+    session.resend(id)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('retires an accepted retry before and after paging back to its question', async () => {
+    const id = 'talk-1'
+    const question = createFakeMessage('new:user', 'new', 'user', '再整理一次')
+    const replies = Array.from({ length: 100 }, (_, i) => createFakeMessage('answer-' + i, 'new', 'assistant', '回复'))
+    const getConversation = vi.fn(async () => uiOk(createFakeConversation(id)))
+    const { session, sendMessage, sent, handed, view } = await openWithDrafts([], { getConversation })
+    session.open(id)
+    await settle()
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText(id, question.content)
+    session.send(id)
+    await settle()
+    session.setText(id, '下一句')
+    sendMessage.mockImplementationOnce(async input => accepted(input, 'new'))
+    getConversation.mockResolvedValueOnce(uiOk(createFakeConversation(id, {
+      historyPagination: { hasEarlier: true, nextBeforeMessageId: replies[0].messageId }, messages: replies,
+    }))).mockResolvedValueOnce(uiOk(createFakeConversation(id, { messages: [question] })))
+    session.resend(id)
+    await settle()
+    expect(view(id)?.detail?.messages).toHaveLength(100)
+    expect.soft(view(id)?.outgoing).toBeUndefined()
+    expect.soft(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+    await session.loadEarlier(id)
+    expect(view(id)?.detail?.messages[0]).toEqual(question)
+    expect.soft(view(id)?.outgoing).toBeUndefined()
+    expect.soft(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+    session.resend(id)
+    expect(sent).toEqual([sent[0], sent[0]])
   })
 
   it.each([true, false])('checks the receipt when an occupied retry pushes the same question off the page (accepted: %s)', async confirmed => {
@@ -915,6 +1289,33 @@ describe('words that were not sent', () => {
       expect(createConversation).not.toHaveBeenCalled()
     })
 
+    it.each([true, false])('preserves a shared skill on the next draft only if it was selected for both questions (both: %s)', async both => {
+      const id = 'talk-1'
+      const original = { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '做第一周', retryExtras: [skill] } as const
+      const { session, stored, handed, sent, view } = await openWithChoices([{
+        conversationId: id, text: '做第二周', extras: both ? [skill] : undefined, continuation: original,
+      }])
+      stored.set(id, createFakeConversation(id))
+      session.open(id)
+      await settle()
+      session.toggleSkill(id, skill.name)
+      session.resend(id)
+      await settle()
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ text: original.retryText, skillIds: [skill.name] })
+      expect(view(id)?.text).toBe('做第二周')
+      expect(handed.at(-1)?.extras).toEqual(both ? [skill] : undefined)
+      const reopened = await openWithChoices([handed.at(-1)!])
+      reopened.stored.set(id, createFakeConversation(id))
+      reopened.session.open(id)
+      await settle()
+      reopened.session.send(id)
+      expect(reopened.sent).toHaveLength(both ? 0 : 1)
+      session.send(id)
+      expect(sent[1].text).toBe('做第二周')
+      expect(sent[1].skillIds).toEqual(both ? [skill.name] : undefined)
+    })
+
     it('does not lose the blocked question when the next draft has only a skill name', async () => {
       const id = 'talk-2'
       const first = await openWithChoices()
@@ -1206,6 +1607,16 @@ describe('skills that go with one message', () => {
 })
 
 describe('chat session on the home page', () => {
+  it('deduplicates folder clicks only within the same conversation', async () => {
+    const openProjectFolder = vi.fn<ChatBridgeService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
+    const { session } = await open({ openProjectFolder })
+    await Promise.all([session.openFolder('shared', 'first'), session.openFolder('shared', 'first'), session.openFolder('shared', 'next')])
+    expect(openProjectFolder.mock.calls).toEqual([
+      [{ folderId: 'shared', conversationId: 'first' }],
+      [{ folderId: 'shared', conversationId: 'next' }],
+    ])
+  })
+
   it('opens a folder once per sign-in while pending, and never lets the old reply unlock the new one', async () => {
     let finishOld: () => void = () => undefined
     let finishNew: () => void = () => undefined
@@ -1814,6 +2225,30 @@ describe('chat session in a conversation', () => {
 })
 
 describe('chat session across sign-ins', () => {
+  it('keeps old text on screen without vouching for it until the refreshed body arrives', async () => {
+    const id = 'talk-1'
+    const old = createFakeConversation(id, { messages: [createFakeMessage('first', 'one', 'assistant', '旧回答')] })
+    const fresh = { ...old, messages: [...old.messages, createFakeMessage('last', 'two', 'assistant', '新回答')] }
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>()
+      .mockResolvedValueOnce(uiOk(old))
+      .mockResolvedValueOnce(uiErr('CONVERSATION_NOT_FOUND', '没读到'))
+      .mockResolvedValueOnce(uiOk(fresh))
+    const { session, view, emit } = await open({ getConversation })
+    session.open(id)
+    await settle()
+    session.signIn('xm:7')
+    expect(view(id).detail?.messages).toEqual(old.messages)
+    expect(view(id).detailStale).toBe(true)
+    await settle()
+    expect(view(id).detailStale).toBe(true)
+    emit({ type: 'conversation-status-changed', sessionRevision: 2, conversationId: id })
+    expect(view(id).detailStale).toBe(true)
+    session.open(id)
+    await settle()
+    expect(view(id).detail?.messages).toEqual(fresh.messages)
+    expect(view(id).detailStale).toBeFalsy()
+  })
+
   it('keeps the words and rereads the talk when the same person signs in again', async () => {
     const { session, stored, view } = await open()
     stored.set('talk-1', createFakeConversation('talk-1'))
@@ -2222,6 +2657,85 @@ describe('attachments', () => {
     await session.reselectRetryAttachments(id)
     session.resend(id)
     expect(sent[0]?.attachments?.map(file => file.attachmentId)).toEqual(['file-1', 'second', 'report'])
+  })
+
+  it('does not send two files in an inferred order when their saved names were shortened to the same prefix', async () => {
+    const id = 'talk-1'
+    const prefix = '图'.repeat(120)
+    const files = ['乙', '甲'].map(label => ({ ...picture, attachmentId: label, name: prefix + label + '.png' }))
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: {
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '先原图再修改图',
+          retryExtras: files.map(() => ({ kind: 'attachment' as const, name: prefix })),
+        },
+      }] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: files, limits }),
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id)
+    expect(view(id)?.outgoingAttachments).toEqual(files)
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    const stale = session.retryOrder(id)!
+    stale.onReset()
+    await session.reselectRetryAttachments(id)
+    stale.onConfirm()
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    session.retryOrder(id)!.onConfirm()
+    expect(sent).toHaveLength(0)
+    session.resend(id)
+    expect(sent[0].attachments).toEqual(files)
+    expect(view(id)?.text).toBe('下一句')
+  })
+
+  it('keeps distinct files in place and rejects ambiguous or stale picks for a single retry position', async () => {
+    const id = 'talk-1'
+    const name = '照片.png'
+    const first = { ...picture, attachmentId: 'first', name }
+    const second = { ...first, attachmentId: 'second' }
+    const report = { ...picture, attachmentId: 'report', name: '说明.txt', kind: 'text' as const, mimeType: 'text/plain' }
+    const batch = [{ ...second, attachmentId: 'b' }, { ...first, attachmentId: 'a' }, report]
+    const wrong = { ...picture, attachmentId: 'wrong', name: '其他.png' }
+    const extra = { ...first, attachmentId: 'extra' }
+    const picks = [batch, [], [wrong], [first], [second, extra], [second]]
+    const removed: string[] = []
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: {
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '按顺序处理',
+          retryExtras: [first, report, second].map(({ name }) => ({ kind: 'attachment' as const, name })),
+        },
+      }] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+      removeAttachment: async ({ attachmentId }) => {
+        removed.push(attachmentId)
+        return uiOk({ attachmentId, removed: true as const })
+      },
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id)
+    expect(view(id)?.outgoingAttachments).toEqual([report])
+    const stale = session.retryOrder(id)!
+    for (const position of [1, 1, 1, 3, 3]) {
+      expect(session.retryOrder(id)?.nextPosition).toBe(position)
+      await session.reselectRetryAttachments(id)
+    }
+    expect(removed).toEqual(['b', 'a', 'wrong', 'second', 'extra'])
+    stale.onReset()
+    stale.onConfirm()
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    session.retryOrder(id)!.onConfirm()
+    expect(sent).toHaveLength(0)
+    session.resend(id)
+    expect(sent[0].attachments).toEqual([first, report, second])
+    expect(view(id)?.text).toBe('下一句')
   })
 
   it('does not guess between two files with the same name when retrying a restored question', async () => {

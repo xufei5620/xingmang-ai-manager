@@ -33,25 +33,29 @@ function assertPrivatePath(file: string): void {
   if (findReparseComponent(file)) throw new Error('项目显示设置的保存位置无效')
 }
 
-export function createChatProjectStore<T>(dataDirectory: string, decode: (value: unknown) => T, empty: () => T) {
+export function createChatProjectStore<T>(
+  dataDirectory: string, decode: (value: unknown) => T, empty: () => T,
+  section: 'projects' | 'toolColumns' | 'projectFolders' = 'projects',
+) {
   if (!path.isAbsolute(dataDirectory) || dataDirectory.includes('\0') || dataDirectory.split(/[\\/]/).includes('..')
     || path.resolve(dataDirectory) === path.parse(dataDirectory).root
     || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(dataDirectory))) throw new Error('项目显示设置的保存位置无效')
   const root = resolveRelocatedPath(dataDirectory)
+  const filename = { projects: 'projects.json', toolColumns: 'tool-columns.json', projectFolders: 'project-folders.json' }[section]
 
   async function access(lease: UiAccountLease, edit?: ProjectEdit<T>): Promise<T> {
     const { siteId, userId, sessionRevision } = lease
     if ((siteId !== 'xm' && siteId !== 'api') || !Number.isSafeInteger(userId) || userId <= 0
       || !Number.isSafeInteger(sessionRevision) || sessionRevision < 0) throw new Error('账号无效')
-    const file = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'projects.json')
+    const file = path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, filename)
 
     function parse(content: string): T {
       const record: unknown = JSON.parse(content)
       // A duplicate key must not silently discard a name, a removal or a newer version.
       if (!isRecord(record) || record.version !== 1 || record.siteId !== siteId || record.userId !== userId
-        || !Object.hasOwn(record, 'projects') || Object.keys(record).length !== 4
+        || !Object.hasOwn(record, section) || Object.keys(record).length !== 4
         || JSON.stringify(record) !== content) throw new Error('项目显示设置无效')
-      return decode(record.projects)
+      return decode(record[section])
     }
 
     return enqueue(file, async () => {
@@ -73,7 +77,7 @@ export function createChatProjectStore<T>(dataDirectory: string, decode: (value:
       edit.change(draft)
       edit.check()
       try {
-        const content = JSON.stringify({ version: 1, siteId, userId, projects: draft })
+        const content = JSON.stringify({ version: 1, siteId, userId, [section]: draft })
         if (Buffer.byteLength(content) > maximumBytes) throw new Error('项目显示设置过大')
         parse(content)
         assertPrivatePath(file)

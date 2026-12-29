@@ -12,7 +12,7 @@ import { managedCliKeyProfiles, providerBaseUrls } from './catalog'
 import { codexImagegenSkillPath } from './codex-builtin-imagegen'
 import { writeCodexDesktopLocale } from './codex-desktop-locale'
 import { classifyCodexConfigProfile, codexConfigSnapshotPaths, saveProviderConfig, switchProviderToOfficialAccount } from './config-files'
-import type { ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
+import { managedKeyDigest, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
 import { NewApiSessionChangedError } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
@@ -21,6 +21,7 @@ import {
   GEMINI_IMAGE_MODEL_PATTERN,
   GROK_IMAGE_MODEL_PATTERN,
   OPENAI_IMAGE_MODEL_PATTERN,
+  XINGMANG_AI_BUNDLED_FILES,
   XINGMANG_AI_CODEX_SKILL_STATE_FILE,
   XINGMANG_AI_CONFIG_FILE,
   XINGMANG_AI_MANAGED_MANIFEST_FILE,
@@ -46,6 +47,7 @@ import {
   type XingmangAiSkillRouteAccount,
   describeImageMcpWarnings,
   describeXingmangAiSkillStaleCopy,
+  inspectXingmangAiSkillKeyIds,
   inspectXingmangAiSkillStaleCopies,
   parseXingmangAiSkillConfig,
   publicXingmangAiSkillConfig,
@@ -2278,6 +2280,58 @@ describe('followXingmangAiSkillRoute', () => {
     await writeFile(file, content)
     return file
   }
+
+  it('checks skill usage against the installed copy after failed writes, edits and logout without changing it', async () => {
+    const userHome = await temporaryHome()
+    const usage = {
+      image: { id: image.id, group: image.group, digest: managedKeyDigest(image.key) },
+      codex: { id: codex.id, group: codex.group, digest: managedKeyDigest(codex.key) },
+    }
+    const inspect = () => inspectXingmangAiSkillKeyIds(userHome, 'solov', usage)
+    await expect(inspect()).resolves.toEqual([])
+    const file = await writeSkillConfig(userHome, JSON.stringify({ ...config, ...codexConfig }))
+    await expect(inspect()).resolves.toEqual([])
+    const directory = path.dirname(file)
+    await mkdir(path.join(directory, 'scripts'))
+    for (const relative of XINGMANG_AI_BUNDLED_FILES) await writeFile(path.join(directory, relative), 'fixture')
+    await expect(inspect()).resolves.toEqual([image.id, codex.id])
+    const first = await readFile(file, 'utf8')
+    expect(first).toBe(JSON.stringify({ ...config, ...codexConfig }))
+    for (const changed of [
+      { ...config, keyId: 99 }, { ...config, apiKey: 'sk-unrelated-test-value' }, { ...config, group: 'another' },
+      { ...config, baseUrl: historyOrigin }, { ...config, unsupported: true }, { group: config.group }, { ...config, keyId: undefined },
+      { group: config.group, ...codexConfig, codexApiKey: image.key }, { ...config, ...codexConfig, codexKeyId: 999 },
+    ]) {
+      const raw = JSON.stringify(changed)
+      await writeFile(file, raw)
+      await expect(inspect()).resolves.toEqual([])
+      expect(await readFile(file, 'utf8')).toBe(raw)
+    }
+    await writeFile(file, '{')
+    await expect(inspect()).resolves.toEqual([])
+    await writeFile(file, JSON.stringify(config))
+    await expect(inspect()).resolves.toEqual([image.id])
+    await writeFile(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '{}')
+    await expect(inspect()).resolves.toEqual([])
+  })
+
+  it('only recognizes the history site image slot in a managed skill usage check', async () => {
+    const userHome = await temporaryHome()
+    const file = await writeSkillConfig(userHome, JSON.stringify(historyConfig))
+    const directory = path.dirname(file)
+    await mkdir(path.join(directory, 'scripts'))
+    for (const relative of XINGMANG_AI_BUNDLED_FILES) await writeFile(path.join(directory, relative), 'fixture')
+    const usage = {
+      image: { id: historyImage.id, group: historyImage.group, digest: managedKeyDigest(historyImage.key) },
+      codex: { id: codex.id, group: codex.group, digest: managedKeyDigest(codex.key) },
+    }
+    const inspect = () => inspectXingmangAiSkillKeyIds(userHome, 'solov-api', usage)
+    await expect(inspect()).resolves.toEqual([historyImage.id])
+    await writeFile(file, JSON.stringify({ ...historyConfig, ...codexConfig }))
+    await expect(inspect()).resolves.toEqual([])
+    await writeFile(file, JSON.stringify({ ...historyConfig, baseUrl: undefined }))
+    await expect(inspect()).resolves.toEqual([])
+  })
 
   it('moves only the address when both bound keys belong to this account and role', async () => {
     const userHome = await temporaryHome()

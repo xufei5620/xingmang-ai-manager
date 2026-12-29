@@ -1578,6 +1578,7 @@ export function createSystemService(
 
   const harnessRuntime = createHarnessRuntimeService(context, {
     userDataPath: serviceOptions.managerDataDirectory,
+    readDiskSpace: serviceOptions.readDiskSpace,
     inspectNetworkRegion,
     installNodeInQueue: installHarnessNodeInQueue,
   })

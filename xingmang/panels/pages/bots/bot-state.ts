@@ -68,9 +68,9 @@ export interface HeaderActions {
   readonly resume: boolean
 }
 
-export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
+export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'schedulePaused' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
   if (bot.state === 'setup-required') return { run: false, pause: false, resume: false }
-  if (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer')) return { run: false, pause: false, resume: true }
+  if (bot.schedulePaused || (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer'))) return { run: false, pause: false, resume: true }
   const tone = resolveTone(bot)
   if (tone === 'failed') return { run: false, pause: false, resume: false }
   const blocked = tone === 'running' || bot.state === 'paused' || bot.state === 'awaiting-answer' || bot.state === 'awaiting-confirmation' || bot.newFiles.length > 0
@@ -96,6 +96,24 @@ export function describeFrequency(schedule: CompanionSchedule): string {
   if (schedule.frequency === 'weekly') return `每周${weekdayNames[schedule.weekday - 1]}`
   if (schedule.frequency === 'monthly') return `每月 ${schedule.day} 日`
   return schedule.frequency === 'daily' ? '每天' : '工作日'
+}
+
+/** 只有主进程知道上次停在什么时候，以及下一次实际排到了哪一天。 */
+export function resolvePresetSchedule(bot: CompanionDetail) {
+  const { news, schedule, nextRunAt } = bot
+  const ready = bot.state !== 'setup-required' && (bot.kind === 'tidy'
+    ? bot.folder?.allowed === true
+    : news !== null && news.topics.length > 0 && (news.sites.length > 0 || (news.recommendedSources.available && news.recommendedSources.enabled)))
+  // 旧版没有开关字段，能看到下一次运行时间就说明已经开着。
+  const enabled = bot.scheduleEnabled ?? (ready && nextRunAt !== null)
+  const when = `${describeFrequency(schedule)} ${formatTime(schedule.time)}`
+  const next = nextRunAt ? new Date(nextRunAt) : null
+  const hint = !enabled
+    ? `开启后从明天起，${when} 自动运行，不补跑开启前的任务。`
+    : next && Number.isFinite(next.getTime())
+      ? `${when} 自动运行。下次运行 ${formatDate(next)} ${formatClock(next)}。`
+      : `已设为${when} 自动运行，暂未安排下次运行。`
+  return { ready, enabled, hint }
 }
 
 export function changeFrequency(schedule: CompanionSchedule, frequency: CompanionSchedule['frequency']): CompanionSchedule {

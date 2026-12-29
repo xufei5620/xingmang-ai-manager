@@ -124,7 +124,49 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('已恢复未完成的内容').waitFor()
     assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).inputValue(), '每天整理订单')
     await dialog.getByRole('button', { name: '清空' }).click()
+    const question = page.getByRole('dialog', { name: '清空草稿' })
+    assert.equal(await question.count(), 1)
+    assert.match(await question.innerText(), /任务内容.*无法恢复/)
+    assert.equal(await question.getByRole('button', { name: '取消' }).evaluate((button) => button === document.activeElement), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).inputValue(), '每天整理订单')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).inputValue(), '每天整理订单')
+    await dialog.getByRole('button', { name: '清空' }).click()
+    await question.getByRole('button', { name: '清空', exact: true }).click()
     assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).inputValue(), '')
+    assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).evaluate((box) => box === document.activeElement), true)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    assert.equal(await dialog.getByRole('textbox', { name: '任务内容' }).inputValue(), '')
+    assert.equal(await dialog.getByText('已恢复未完成的内容').count(), 0)
+  })
+
+  check('deleting a task asks about the saved task and keeps changes on cancel and undo available on delete', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openPage()
+    const card = page.getByRole('button', { name: /^编辑 昨日订单检查/ })
+    await card.press('Enter')
+    const editor = page.getByRole('dialog', { name: '编辑任务' })
+    const remove = editor.getByRole('button', { name: '删除', exact: true })
+    const question = page.getByRole('dialog', { name: '删除自动任务' })
+    await editor.getByRole('textbox', { name: '任务名称' }).fill('还没保存的新名字')
+    await remove.click()
+    assert.equal(await question.count(), 1)
+    assert.match(await question.innerText(), /昨日订单检查.*不再.*执行.*未保存/)
+    assert.equal(await question.getByRole('button', { name: '取消' }).evaluate((button) => button === document.activeElement), true)
+    await question.getByRole('button', { name: '删除', exact: true }).dispatchEvent('click', { detail: 2 })
+    assert.equal(await question.count(), 1)
+    await question.getByRole('button', { name: '取消' }).click()
+    assert.equal(await editor.getByRole('textbox', { name: '任务名称' }).inputValue(), '还没保存的新名字')
+    await remove.click()
+    await question.getByRole('button', { name: '删除', exact: true }).click()
+    await page.getByText('已删除 昨日订单检查').waitFor()
+    assert.equal(await editor.count(), 0)
+    assert.equal(await card.count(), 0)
+    await page.getByRole('button', { name: '撤销' }).click()
+    await card.waitFor()
   })
 
   check('the switch on a card turns the task off without opening the editor', async (page) => {
@@ -136,6 +178,39 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByRole('dialog').count(), 0)
     await page.getByRole('button', { name: /^编辑 昨日订单检查/ }).click({ position: { x: 20, y: 120 } })
     assert.equal(await page.getByRole('dialog', { name: '编辑任务' }).count(), 1)
+  })
+
+  check('turning off the schedule leaves the current run on the card until explicitly stopped', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openPage()
+    const card = page.locator('.automations-card', { hasText: '竞品价格监测' })
+    const toggle = card.getByRole('switch')
+    const stop = card.getByRole('button', { name: '停止本次 竞品价格监测' })
+    await toggle.click()
+    await page.getByRole('button', { name: '继续 竞品价格监测' }).click()
+    await stop.waitFor()
+    await toggle.click()
+    await page.getByRole('status').getByText('不影响本次运行').waitFor()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    const row = page.locator('.automations-run', { hasText: '竞品价格监测' })
+    await row.getByText('进行中').waitFor()
+    await stop.click()
+    await row.getByText('结果未确认，请查看对话').waitFor()
+    assert.equal(await stop.count(), 0)
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    assert.equal(await page.getByRole('dialog').count(), 0)
+  })
+
+  check('a disabled schedule keeps the question and a way to stop only this run', async (page) => {
+    await openPage('自动任务_待回答')
+    const card = page.locator('.automations-card', { hasText: '每日销售报表' })
+    const toggle = card.getByRole('switch')
+    await toggle.click()
+    await page.getByRole('status').getByText('不影响本次运行').waitFor()
+    await page.getByRole('button', { name: '回答 每日销售报表' }).waitFor()
+    await card.getByRole('button', { name: '停止本次 每日销售报表' }).click()
+    await page.locator('.automations-run', { hasText: '每日销售报表' }).getByText('已停止').waitFor()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
   })
 
   check('changes to a saved task are not lost by a click outside the editor', async (page) => {
@@ -272,6 +347,58 @@ export default function register({ check, open, visit }) {
     await entry.click()
     await page.getByRole('button', { name: '前往更新' }).click()
     await page.getByRole('dialog').getByText('版本更新').first().waitFor()
+  }))
+
+  check('trial timeouts leave the daily schedule enabled and an uncertain result view-only', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: null, nextRunAt: '2026-12-27T01:00:00.000Z' }
+      const runs = ['unconfirmed', 'paused'].map((status) => ({
+        ...sampleOverview.runs[0], taskId: task.taskId, title: task.title, trigger: 'trial', runId: status, status,
+        pauseReason: 'ran-too-long', resume: status === 'paused' ? 'continue' : null, folderName: '日常汇报'.repeat(30),
+      }))
+      window.xingmangUi.domains.forSession(1).automations.getOverview = async () => ({
+        ok: true, data: { ...sampleOverview, tasks: [task], runs, attentionCount: 0 },
+      })
+    })
+    await entry.click()
+    await page.locator('.automations-card').waitFor()
+    assert.equal(await page.locator('.automations-card .automations-attention, .automations-resume').count(), 0)
+    const rows = page.locator('.automations-run')
+    assert.deepEqual(await rows.locator('.automations-run-state').allInnerTexts(), ['试运行结果未确认', '试运行已停止'])
+    assert.deepEqual(await rows.first().getByRole('button').allInnerTexts(), ['查看'])
+    assert.deepEqual(await rows.last().getByRole('button').allInnerTexts(), ['继续'])
+    for (const row of await rows.all()) {
+      assert.match(await row.locator('small').innerText(), /满 1 小时，计划照常执行/)
+      assert.equal(await row.locator('.automations-run-state span span').evaluate((label) => label.scrollWidth <= label.clientWidth), true)
+    }
+  }))
+
+  check('resuming a paused schedule never retries its unconfirmed run', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const api = window.xingmangUi.domains.forSession(1).automations
+      const task = { ...sampleOverview.tasks[0], taskId: 'scheduled', enabled: true, attentionRunId: 'last', pause: { id: 'hold', reason: 'ran-too-long' } }
+      const run = { ...sampleOverview.runs[0], runId: 'last', taskId: task.taskId, status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null }
+      const overview = { ...sampleOverview, tasks: [task], runs: [run] }
+      window.taskActions = []
+      api.getOverview = async () => ({ ok: true, data: overview })
+      api.continueRun = async () => { window.taskActions.push('sent') }
+      api.setEnabled = async (input) => {
+        window.taskActions.push(input)
+        return { ok: true, data: { ...task, pause: undefined, attentionRunId: null } }
+      }
+    })
+    await entry.click()
+    await page.locator('.automations-card').waitFor()
+    assert.deepEqual(await page.locator('.automations-run').getByRole('button').allInnerTexts(), ['查看'])
+    const resume = page.getByRole('button', { name: /^继续计划/ })
+    assert.equal(await resume.count(), 1)
+    await resume.click()
+    await page.getByText('已继续计划，从下次开始执行').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.taskActions), [{ taskId: 'scheduled', enabled: true, resumePauseId: 'hold' }])
   }))
 
   check('a new task left unfinished survives a renewed or expired login of the same person, and never reaches another', (shared) => withHost(shared, async (page, entry) => {

@@ -694,6 +694,44 @@ describe('usage adapter', () => {
     expect(await service.getOverview({ span: week })).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
   })
 
+  it('opens just one usage save dialog while loading or saving, and unlocks on cancellation', async () => {
+    const { service, save } = setup({ records: [record(1, now)] })
+    let finish!: (name: null) => void
+    const dialog = new Promise<null>(resolve => { finish = resolve })
+    save.mockReturnValueOnce(dialog)
+    const start = () => service.exportRecords({ span: week })
+    const first = start()
+    const repeated = start()
+    await vi.waitFor(() => expect(save).toHaveBeenCalled())
+    const duringSave = start()
+    const replies = await Promise.all([repeated, duringSave])
+    finish(null)
+    expect(valueOf(await first)).toEqual({ saved: false, reason: 'canceled' })
+    expect(save).toHaveBeenCalledTimes(1)
+    for (const reply of replies) expect(reply).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('正在导出') } })
+    expect(valueOf(await start())).toMatchObject({ saved: true })
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an old save dialog from blocking or completing the next account export', async () => {
+    const { service, save, state, adapter } = setup({ records: [record(1, now)] })
+    let finish!: () => void
+    const dialog = new Promise<void>(resolve => { finish = resolve })
+    save.mockImplementationOnce(async (_document, canProceed) => {
+      await dialog
+      canProceed()
+      return 'old.csv'
+    })
+    const first = service.exportRecords({ span: week })
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
+    state.userId++
+    state.revision++
+    adapter.resetForAccountSwitch()
+    expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true })
+    finish()
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+  })
+
   it('exports every filtered row and keeps names from turning into formulas', async () => {
     const { service, saved } = setup({ records: [
       record(1, new Date(2026, 11, 22, 9, 5, 7), { tokenName: '=HYPERLINK("http://x","y")' }),

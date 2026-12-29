@@ -127,6 +127,8 @@ export interface TeamworkTask {
   readonly artifact: TeamworkArtifact | null
   /** 做完时说的一句。 */
   readonly resultSummary: string | null
+  /** 有未获同意的操作时，文件实况优先于 AI 的说法。 */
+  readonly executionNotice?: string
   readonly customerNote: string | null
   readonly reviews: readonly TeamworkReviewRound[]
   readonly interruption: TeamworkInterruption | null
@@ -223,6 +225,13 @@ export interface TeamworkTarget {
   readonly revision: number
 }
 
+/** 隔离窗口截出的图片，不把网页或本地地址交给界面。 */
+export interface TeamworkResultPicture {
+  readonly url: string
+  readonly width: number
+  readonly height: number
+}
+
 export interface TeamworkTaskTarget extends TeamworkTarget {
   readonly taskId: string
 }
@@ -300,6 +309,8 @@ export interface TeamworkDomainService {
   stop(input: { readonly teamworkId: string }): TeamworkReply
   /** 在电脑自己的文件夹窗口里指给客户看，不替客户打开。location 是文件在文件夹里的位置，null 就打开整个文件夹。 */
   showInFolder(input: { readonly teamworkId: string; readonly location: string | null }): Promise<UiResult<null, TeamworkErrorCode>>
+  /** 只看当前版本的网页成果。不能预览时返回 null。 */
+  getResultPicture(input: TeamworkTarget): Promise<UiResult<TeamworkResultPicture | null, TeamworkErrorCode>>
   resume(input: TeamworkTarget): TeamworkReply
   subscribe(listener: (event: TeamworkEvent) => void): UiUnsubscribe
 }

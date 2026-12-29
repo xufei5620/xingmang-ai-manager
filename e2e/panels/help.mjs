@@ -5,7 +5,7 @@ function focusIsInside(locator) {
 }
 
 // 正式入口配本地假主程序。只把文字交给页面外的临时存档，重开时没有原来的截图。
-function installSupportHost() {
+function installSupportHost(restoring) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED' } })) })
@@ -71,7 +71,10 @@ function installSupportHost() {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({
-      getSession: async () => ok(session),
+      getSession: async () => ok(restoring ? {
+        ...session, authenticated: false, account: null, lease: null,
+        restoring: { userId: 7, retrying: true, customerMessage: '暂时连不上账号服务' },
+      } : session),
       subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
       listSavedAccounts: async () => ok([{ savedAccountId: 's8', username: 'other', displayName: '另一位', isCurrent: false, sessionExpired: false }]),
       switchSavedAccount: async () => { window.accountCalls.push('switch'); return ok({ switched: true }) },
@@ -86,7 +89,7 @@ function installSupportHost() {
 export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
-  function checkDraft(name, run) {
+  function checkDraft(name, run, { restoring = false } = {}) {
     check(name, async (shared) => {
       await openPage('帮助与客服1_首页')
       const origin = new URL(shared.url()).origin
@@ -100,7 +103,7 @@ export default function register({ check, open, visit }) {
           byAccount.set(owner, value.text ? value : null)
           writes.push(value)
         })
-        await page.addInitScript(installSupportHost)
+        await page.addInitScript(installSupportHost, restoring)
         const start = async () => {
           await visit(page, '/xingmang/panels/host/index.html', '.composer')
           await page.keyboard.press('F1')
@@ -120,6 +123,46 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  checkDraft('signing out during recovery warns about the password and drops the question once signed in', async ({ page, dialog }) => {
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '正在登录 的账号' }).click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    await ask.waitFor({ timeout: 5000 })
+    assert.match(await ask.innerText(), /正在恢复登录.*重新输入密码/)
+    assert.doesNotMatch(await ask.innerText(), /截图/)
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+    await page.evaluate(() => window.switchSupportAccount(7))
+    await page.getByRole('button', { name: '示例7 的账号' }).waitFor()
+    assert.equal(await ask.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+  }, { restoring: true })
+
+  checkDraft('signing out during recovery asks once about the password and the support screenshot and keeps it on cancel', async ({ page, dialog, shot, reopen }) => {
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    async function signOut() {
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: '正在登录 的账号' }).click()
+      await page.getByRole('menuitem', { name: '退出登录' }).click()
+      await ask.waitFor({ timeout: 5000 })
+      assert.match(await ask.innerText(), /正在恢复登录.*重新输入密码/)
+      assert.match(await ask.innerText(), /客服截图.*退出登录后不会保留/)
+      assert.deepEqual(await page.evaluate(() => window.accountCalls), [])
+    }
+    await signOut()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await reopen()
+    await shot.waitFor()
+    await signOut()
+    await ask.getByRole('button', { name: '退出登录' }).click()
+    await page.waitForFunction(() => window.accountCalls.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.accountCalls), ['logout'])
+  }, { restoring: true })
 
   checkDraft('support guards a screenshot across pages and stops asking after removal', async ({ page, dialog, text, shot, reopen }) => {
     await text.fill('保存好的文字')

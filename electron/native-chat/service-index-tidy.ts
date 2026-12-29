@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { nativeChatIndexLimits } from './service-index-codec'
+import { isFileChangeProof, nativeChatIndexLimits, validateFileChangeProofs } from './service-index-codec'
 import type { ChatSkillTurn, IndexedConversation, NativeChatIndex } from './service-model'
 
 const recentConversations = 100
@@ -50,6 +50,19 @@ function newestFirst(a: IndexedConversation, b: IndexedConversation): number {
   return b.updatedAt.localeCompare(a.updatedAt)
 }
 
+/** The newest occurrence wins. A bad optional proof must never stop a receipt from settling. */
+export function noteFileChangeProofs(item: IndexedConversation, proofs: readonly string[] | undefined): void {
+  if (!Array.isArray(proofs) || !proofs.length) return
+  const newest = new Set<string>()
+  for (const batch of [proofs, item.fileChangeProofs ?? []]) {
+    for (let i = batch.length - 1; i >= 0 && newest.size < nativeChatIndexLimits.fileChangeProofsPerConversation; i--) {
+      const proof = batch[i]
+      if (isFileChangeProof(proof)) newest.add(proof)
+    }
+  }
+  if (newest.size) item.fileChangeProofs = [...newest].reverse()
+}
+
 /**
  * Keeps the last few receipts in full. The page reuses a number only until it
  * learns that the message was accepted. Whoever asks on behalf of the customer
@@ -62,6 +75,7 @@ export function tidyNativeChatIndex(index: NativeChatIndex): void {
   if (index.conversations.length > nativeChatIndexLimits.conversations) return
   let left = maximumRetired
   let skillsLeft = maximumSkills
+  let proofsLeft = nativeChatIndexLimits.fileChangeProofs
   for (const [position, item] of [...index.conversations].sort(newestFirst).entries()) {
     const keep = position < recentConversations ? recentReceipts : olderReceipts
     let spare = item.receipts.filter(receipt => receipt.status === 'accepted').length - keep
@@ -78,6 +92,17 @@ export function tidyNativeChatIndex(index: NativeChatIndex): void {
       const { kept, size } = newestThatFit(item.skillTurns, skillsLeft)
       item.skillTurns = kept
       skillsLeft -= size
+    }
+    // Validate before eviction, including the entries that will not fit.
+    // Leave accessors and hidden properties for the strict record check.
+    const field = Object.getOwnPropertyDescriptor(item, 'fileChangeProofs')
+    if (field?.enumerable && 'value' in field) {
+      const proofs: unknown = field.value
+      validateFileChangeProofs(proofs, nativeChatIndexLimits.fileChangeProofs)
+      const count = Math.min(proofs.length, proofsLeft, nativeChatIndexLimits.fileChangeProofsPerConversation)
+      if (!count) delete item.fileChangeProofs
+      else if (count < proofs.length) item.fileChangeProofs = proofs.slice(-count)
+      proofsLeft -= count
     }
     if (typeof item.retiredRequests !== 'string') continue
     if (item.retiredRequests.length > left) item.retiredRequests = left ? item.retiredRequests.slice(-left) : ''

@@ -34,7 +34,7 @@ export default function register({ check, open }) {
     // 窗口窄的时候左侧栏自己收起来，没有“展开”那一种。
     const besideSidebar = [['beside the open sidebar', undefined, 228], ['beside the collapsed sidebar', 'data-collapsed', 60]].slice(width < 1000 ? 1 : 0)
     for (const [place, attribute, contentLeft] of [...besideSidebar, ['on the sign-in screen', 'data-signed-out', 0]]) {
-      check(`a notice with a long file name stays inside the window and off the window buttons ${place} at ${width}x${height}`, async (page) => {
+      check(`a notice with a long file name stays at the bottom of the window and off the version number ${place} at ${width}x${height}`, async (page) => {
         await page.setViewportSize({ width, height })
         await page.emulateMedia({ reducedMotion: 'reduce' })
         await open('提示条', '.xm-toast')
@@ -43,13 +43,12 @@ export default function register({ check, open }) {
           document.querySelector('.xm-toast > span').textContent = text
           // 名字中间没有空格，断不了行的时候最容易伸出去。
         }, [attribute, `已导出 1,204 条，文件名 ${'quarterly-sales-report_'.repeat(9)}.csv`])
-        const [toast, action, controls] = [await boxOf(page.locator('.xm-toast')), await boxOf(page.locator('.xm-toast > button')), await boxOf(page.locator('.xm-window-controls').first())]
-        const measured = JSON.stringify({ toast, action, controls })
-        // 登录页的提示跟窗口按钮并排，让在它左边；别处在最上面那一条下面。
-        assert.ok(toast.left >= contentLeft && toast.right <= width && (toast.right <= controls.left || toast.top >= controls.bottom), measured)
-        // 最上面那一条占 44，提示从它下面开始，最低也就跟着低这么多。
-        const lowest = attribute === 'data-signed-out' ? 96 : 96 + 44
-        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom - toast.top <= 84 && toast.bottom <= lowest, measured)
+        const [toast, action, version] = [await boxOf(page.locator('.xm-toast')), await boxOf(page.locator('.xm-toast > button')), await boxOf(page.locator('.xm-versionbar > button'))]
+        const measured = JSON.stringify({ toast, action, version })
+        // 提示在最底下，登录页没有版本号，别处让在版本号左边。
+        assert.ok(toast.left >= contentLeft && toast.right <= (attribute === 'data-signed-out' ? width : version.left) && toast.bottom <= height, measured)
+        // 最多三行，从底下往上长，不会长到页面中间去。
+        assert.ok(action.right <= toast.right && action.bottom <= toast.bottom && toast.bottom - toast.top <= 66, measured)
       })
     }
   }

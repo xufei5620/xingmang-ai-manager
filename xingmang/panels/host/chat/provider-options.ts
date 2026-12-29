@@ -62,15 +62,21 @@ const permissions: Readonly<Record<ChatPermissionMode, ComposerPermission>> = {
 
 /** 各家自己的叫法，跟官方软件里一样，客户对得上。 */
 const permissionNames: Readonly<Record<string, Readonly<Partial<Record<ChatPermissionMode, Partial<ComposerPermission>>>>>> = {
-  dsh: { ask: { name: '每次询问' } },
+  dsh: {
+    ask: { name: '每次询问', description: '修改文件和运行命令前需要确认' },
+    'accept-edits': { description: '直接修改项目文件并运行命令，访问项目外的文件时需要确认（仅读取时可能不询问）' },
+    'full-access': { description: '可直接读写本机文件和运行命令，无需确认' },
+  },
   codex: {
-    ask: { name: '请求审批', description: '可直接修改和删除项目文件，联网或访问外部文件时需要确认' },
+    ask: { name: '请求审批', description: '可直接修改和删除项目文件，联网、修改项目外的文件或运行高风险命令通常需要确认。可能读到这台电脑上的其他文件' },
     auto: { name: '替我审批', description: '自动审核请求，有风险时需要确认' },
-    'full-access': { name: '完全访问权限' },
+    'full-access': { name: '完全访问权限', description: '可直接读写本机文件、运行命令和联网，无需确认' },
   },
   claude: {
     ask: { name: '手动', description: '修改文件和运行命令前需要确认' },
-    'full-access': { name: '跳过权限' },
+    'accept-edits': { description: '自动修改项目内和已授权的文件，修改其他文件或运行命令前需要确认' },
+    auto: { description: '自动放行低风险操作，拦截高风险操作' },
+    'full-access': { name: '跳过权限', description: '可直接读写本机文件和运行命令，提问和计划仍需您确认' },
   },
 }
 
@@ -84,10 +90,9 @@ function supportsPlan({ interactionModeSupport }: ChatProviderOption): boolean {
   return interactionModeSupport.supported && interactionModeSupport.modes.includes('plan')
 }
 
-function listPermissions(option: ChatProviderOption): ReadonlyArray<ComposerPermission> {
-  if (!option.permissionSupport.supported) return []
-  const listed = option.permissionSupport.modes.map((mode) => ({ ...permissions[mode], ...permissionNames[option.id]?.[mode] }))
-  if (option.id !== 'claude' || !supportsPlan(option)) return listed
+export function buildPermissionOptions(providerId: string, modes: readonly ChatPermissionMode[], canPlan = false): ReadonlyArray<ComposerPermission> {
+  const listed = modes.map((mode) => ({ ...permissions[mode], ...permissionNames[providerId]?.[mode] }))
+  if (providerId !== 'claude' || !canPlan) return listed
   // 位置照官方菜单：排在“自动”和“跳过权限”前面。
   const before = listed.findIndex(({ id }) => id === 'auto' || id === 'full-access')
   return before < 0 ? [...listed, planPermission] : [...listed.slice(0, before), planPermission, ...listed.slice(before)]
@@ -108,7 +113,7 @@ export function toComposerProvider(option: ChatProviderOption): ComposerProvider
     logo: resolveProviderLogo(option.id),
     models,
     effortsByModel: Object.fromEntries(option.models.map((model) => [model.id, (model.supportsReasoningEffort ? model.reasoningEfforts ?? [] : []).map(toEffort)])),
-    permissions: listPermissions(option),
+    permissions: option.permissionSupport.supported ? buildPermissionOptions(option.id, option.permissionSupport.modes, supportsPlan(option)) : [],
     ...(option.availability === 'ready' ? {} : { stateLabel: stateLabels[option.availability] ?? '暂不可用', unavailable: true }),
     ...(option.availability === 'not-installed' ? { installable: true } : {}),
     ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
@@ -164,16 +169,29 @@ export function toSelection(provider: ComposerProvider, choice: ChatChoice, used
   }
 }
 
-/** 客户在菜单上点的一下，改出新的一份。换模型以后强度可能没有了，一并定好。 */
+/** 只记录菜单上确实点过的选项。用来显示的缺省值不能盖掉主程序还没读回的型号。 */
+export function chosenOptions(provider: ComposerProvider, change: Partial<ComposerSelection>): ChoiceChanges {
+  const fields: ChoiceChanges = {}
+  if (change.modelId !== undefined) fields.modelId = change.modelId
+  if (change.effortId !== undefined) fields.reasoningEffort = change.effortId
+  if (change.fast !== undefined) fields.fastMode = change.fast
+  if (change.planMode !== undefined) fields.interactionMode = change.planMode ? 'plan' : 'default'
+  if (change.permissionId === planPermissionId) fields.interactionMode = 'plan'
+  else if (isPermissionMode(change.permissionId)) {
+    fields.permissionMode = change.permissionId
+    if (listsPlanAsPermission(provider)) fields.interactionMode = 'default'
+  }
+  return fields
+}
+
 export function applySelectionChange(provider: ComposerProvider, choice: ChatChoice, change: Partial<ComposerSelection>): ChatChoice {
-  let next = choice
-  if (change.modelId !== undefined) next = { ...next, modelId: change.modelId }
-  if (change.effortId !== undefined) next = { ...next, reasoningEffort: change.effortId }
-  if (change.fast !== undefined) next = { ...next, fastMode: change.fast }
-  if (change.planMode !== undefined) next = { ...next, interactionMode: change.planMode ? 'plan' : 'default' }
-  if (change.permissionId === planPermissionId) next = { ...next, interactionMode: 'plan' }
-  else if (isPermissionMode(change.permissionId)) next = { ...next, permissionMode: change.permissionId, ...(listsPlanAsPermission(provider) ? { interactionMode: 'default' as const } : {}) }
-  return settleChoice(provider, next)
+  return settleChoice(provider, { ...choice, ...chosenOptions(provider, change) })
+}
+
+/** DeepSeek 的选项没读到、还没选型号，不能拿列表里的第一项代客户选付款分组。 */
+export function settleHomeChoice(provider: ComposerProvider, choice: ChatChoice): ChatChoice {
+  const settled = settleChoice(provider, choice)
+  return provider.id === 'dsh' && choice.modelId === null ? { ...settled, modelId: null, reasoningEffort: null } : settled
 }
 
 export type ChoiceChanges = Partial<ChatChoice>

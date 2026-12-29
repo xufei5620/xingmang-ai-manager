@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { BillingCapabilities, SubscriptionBillingPreference, SubscriptionPaymentInput, SubscriptionPlan, SubscriptionSelfSnapshot, TopupPaymentMethod } from '../../../../core/billing-contract'
 import { useLatestRequest } from '../../latest-request'
 import { balancePaymentId, SubscriptionPage, type PlanOption, type SubscriptionData } from '../../../pages/settings/subscription/SubscriptionPage'
@@ -23,13 +23,14 @@ interface SubscriptionSource {
   readonly capabilities: BillingCapabilities
   readonly plans: readonly SubscriptionPlan[]
   readonly self: SubscriptionSelfSnapshot | null
+  readonly preferenceUnverified?: boolean
   readonly methods: readonly TopupPaymentMethod[]
 }
 
 function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   const { billing, showToast, openSection } = props
   const today = useToday()
-  const { balance, read: readBalance } = useBalance(billing)
+  const { balance, read: readBalance, refresh: refreshBalance } = useBalance(billing)
   const load = useCallback(async () => {
     const capabilities = await billing.getCapabilities()
     if (!capabilities.ok) return capabilities
@@ -54,7 +55,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       if (current()) setChecked(before)
     }
   }, [latest, load, purchases])
-  const { data: loaded, refresh, retry } = useLoaded<SubscriptionSource, string>(read)
+  const { data: loaded, refresh, refreshAfterWrite, retry } = useLoaded<SubscriptionSource, string>(read)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
   const refreshing = checked !== receipts
@@ -83,12 +84,15 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   )
   const [pickedPlanId, setPickedPlanId] = useState<string | null>(null)
   const [pickedMethodId, setPickedMethodId] = useState<string | null>(null)
-  const [preference, setPreference] = useState<SubscriptionBillingPreference | null>(null)
-  useEffect(() => setPreference(null), [value])
+  const [pendingPreference, setPendingPreference] = useState<SubscriptionBillingPreference | null>(null)
+  const savingPreference = useRef(false)
+  const preferenceRequest = useLatestRequest()
 
   const plan = plans.find(({ id }) => id === pickedPlanId) ?? plans[0] ?? null
   const methodId = plan?.paymentMethods.some(({ id }) => id === pickedMethodId) ? pickedMethodId : plan?.paymentMethods[0]?.id ?? null
   const flow = usePaymentFlow(props, {
+    siteId: value?.capabilities.siteId ?? null,
+    methods: value?.methods ?? [],
     balance,
     today,
     readBalance,
@@ -146,10 +150,23 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   }
 
   async function changePreference(next: SubscriptionBillingPreference) {
-    setPreference(next)
+    if (savingPreference.current || (!value?.preferenceUnverified && next === value?.self?.billingPreference)) return
+    savingPreference.current = true
+    const current = preferenceRequest.begin()
+    setPendingPreference(next)
     const result = await settle(() => billing.subscription.updateBillingPreference({ preference: next }))
-    if (!result.ok) showToast({ text: result.error.customerMessage })
-    refresh()
+    savingPreference.current = false
+    if (!current()) return
+    setPendingPreference(null)
+    if (!result.ok) {
+      showToast({ text: result.error.customerMessage })
+      // 没收到回执也可能已保存。回查失败时保留标记，直到读到新快照或客户明确改选成功。
+      refreshAfterWrite((shown) => ({ ...shown, preferenceUnverified: true }))
+      return
+    }
+    refreshAfterWrite((shown) => shown.self
+      ? { ...shown, preferenceUnverified: false, self: { ...shown.self, billingPreference: result.data.billingPreference } }
+      : shown)
   }
 
   const data: SubscriptionData = !value
@@ -158,7 +175,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         status: 'ready',
         plans,
         subscriptions,
-        preference: value.capabilities.supportsSubscriptionPreference ? preference ?? value.self?.billingPreference ?? null : null,
+        preference: value.capabilities.supportsSubscriptionPreference ? pendingPreference ?? value.self?.billingPreference ?? null : null,
+        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? 'unverified' : undefined,
         recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
@@ -181,7 +199,12 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onShowOrders={() => openSection('orders')}
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
-        onRetry={retry}
+        onRetry={() => {
+          if (value?.preferenceUnverified) return refresh()
+          retry()
+          refreshBalance()
+          refreshOrders()
+        }}
       />
       {flow.dialog}
     </>

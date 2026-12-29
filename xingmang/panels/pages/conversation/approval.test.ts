@@ -48,8 +48,40 @@ describe('what an approval card may offer', () => {
 
   it('warns about files outside the project once', () => {
     const outside = [{ ...file, outsideProjectFolder: true }]
+    expect(describeApproval(details({ kind: 'edit-file', complete: true, files: outside }))).toMatchObject({
+      canAllow: false, statement: { text: '在项目文件夹以外，不能批准' },
+    })
     expect(describeApproval(details({ kind: 'edit-file', files: outside })).tags).toEqual([{ label: '涉及项目以外的文件夹', warning: true }])
     expect(describeApproval(details({ kind: 'edit-file', files: outside, showCommandReasons: [{ code: 'outside-project-folder' }] })).tags).toHaveLength(1)
+  })
+
+  it('does not claim an unknown edit location is outside or offer approval', () => {
+    const unknown = details({ kind: 'edit-file', complete: false, command: undefined, aiPurpose: '保存修改' })
+    expect(describeApproval(unknown)).toMatchObject({
+      canAllow: false, tags: [], statement: { text: '没法确认文件位置', from: 'incomplete' },
+    })
+    expect(describeApproval({ ...unknown, files: [file] }).statement?.text).toBe('内容不完整，无法批准')
+  })
+
+  it('never counts the known outside files as the whole patch', () => {
+    const outside = { displayName: 'outside.html', outsideProjectFolder: true }
+    const another = { ...outside, displayName: 'outside.css' }
+    for (const files of [[outside], [outside, another], [file, outside], [outside, file]]) {
+      const view = describeApproval(details({ kind: 'edit-file', complete: false, files, command: undefined }))
+      expect(view).toMatchObject({ title: '修改文件', canAllow: false, files, statement: { text: '在项目文件夹以外，不能批准' } })
+    }
+    expect(describeApproval(details({ kind: 'edit-file', files: [file] }))).toMatchObject({ title: '修改 1 个文件', canAllow: true })
+  })
+
+  it('explains a blocked move even when its file list cannot be shown safely', () => {
+    const blocked = details({ kind: 'edit-file', complete: false, command: undefined, showCommandReasons: [{ code: 'outside-project-folder' }] })
+    expect(describeApproval(blocked)).toMatchObject({
+      canAllow: false, files: [], statement: { text: '在项目文件夹以外，不能批准' },
+      tags: [{ label: '涉及项目以外的文件夹', warning: true }],
+    })
+    const command = describeApproval({ ...blocked, kind: 'command', command: 'npm test' })
+    expect(command.statement?.text).toBe('内容不完整，无法批准')
+    expect(command.commandForced).toBe(true)
   })
 
   it('says what a patch of several kinds does, and warns before something is covered', () => {

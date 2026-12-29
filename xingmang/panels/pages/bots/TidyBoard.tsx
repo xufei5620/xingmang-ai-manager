@@ -1,10 +1,9 @@
 import type { CompanionDetail, CompanionTidyFile, CompanionTidyPlan } from '../../../core/companion-contract'
-import { useRef, useState, type ReactNode } from 'react'
+import { useRef, useState } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
-import { ScrollArea } from '../../ui/ScrollArea'
 import { ActionButton, usePending } from './ActionButton'
 import { Bird, Notice } from './BotParts'
 import { countTidyFiles, groupTidyFiles, resolveFileLook, resolveFolderIcon, type TidyGroup } from './bot-state'
@@ -163,41 +162,37 @@ export function TidyBoard({ bot, plan, actions }: { bot: CompanionDetail; plan: 
 
 const placeNames = { downloads: '下载', desktop: '桌面' } as const
 
-/** 还没选文件夹，或者正在看里面有什么。 */
-export function TidyStart({ bot, notice, history, actions }: { bot: CompanionDetail; notice?: ReactNode; history?: ReactNode; actions: BotsActions }) {
+/** 选文件夹只在本机数文件。旧版把空目录提示放在运行记录里，仍然能看见。 */
+export function TidyStart({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   const [pending, run] = usePending()
   const listing = bot.state === 'running' || bot.state === 'queued'
-  const choiceHint = (bot.state === 'idle' || bot.state === 'paused') && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
+  const { folder, tidyFileCount } = bot
+  const previousHint = tidyFileCount === undefined && (bot.state === 'idle' || bot.state === 'paused') && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
     ? bot.currentRun.summary
     : null
-  const ai = bot.aiOptions.find(({ family }) => family === bot.ai)?.displayName ?? '所选 AI'
+  const choiceHint = tidyFileCount === 0
+    ? '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    : tidyFileCount != null ? `可整理 ${tidyFileCount} 个文件` : previousHint
   return (
-    <ScrollArea>
-      <div className="bots-tidy-start">
-        {notice && <div className="bots-tidy-extra">{notice}</div>}
-        <div className="bots-scene rounded"><Bird avatar={bot.avatar} pose={listing ? 'fly' : 'rest'} scale={1.9} /></div>
-        <h1>{listing ? '分析文件中' : '选择要整理的文件夹'}</h1>
-        <p role="status">{listing ? '仅读取文件名称、大小和日期' : choiceHint ?? '执行前先确认整理方案，完成后可一键还原'}</p>
-        {!listing && (
-          <>
-            <div className="bots-places">
-              {bot.tidyPlaces.map(({ place, fileCount }) => (
-                <button key={place} type="button" className="bots-card" disabled={pending} onClick={() => run(() => actions.onChooseTidyFolder(bot.companionId, place))}>
-                  <span className="bots-setting-icon"><Icon name={place === 'downloads' ? 'download' : 'monitor'} size={22} /></span>
-                  <b>{placeNames[place]}</b>
-                  {fileCount !== null && <small>{fileCount} 个文件</small>}
-                </button>
-              ))}
-              <button type="button" className="bots-card" disabled={pending} onClick={() => run(() => actions.onChooseTidyFolder(bot.companionId, 'other'))}>
-                <span className="bots-setting-icon"><Icon name="folder-open" size={22} /></span>
-                <b>选择其他文件夹</b>
-              </button>
-            </div>
-            <p className="bots-sending">选择后，文件名、大小和日期会发送给 {ai}</p>
-            {history && <div className="bots-tidy-extra">{history}</div>}
-          </>
-        )}
-      </div>
-    </ScrollArea>
+    <div className="bots-tidy-start">
+      <div className="bots-scene rounded"><Bird avatar={bot.avatar} pose={listing ? 'fly' : 'rest'} scale={1.9} /></div>
+      <h1>{listing ? '分析文件中' : folder ? `已选择“${folder.displayName}”` : '选择要整理的文件夹'}</h1>
+      <p role="status">{listing ? folder?.displayName : choiceHint ?? (folder ? '文件数量待确认，可重新选择文件夹查看' : '选择文件夹只在本机统计文件，运行后可查看整理方案')}</p>
+      {!listing && (
+        <div className="bots-places">
+          {bot.tidyPlaces.map(({ place, fileCount }) => (
+            <button key={place} type="button" className="bots-card" disabled={pending} onClick={() => run(() => actions.onChooseTidyFolder(bot.companionId, place))}>
+              <span className="bots-setting-icon"><Icon name={place === 'downloads' ? 'download' : 'monitor'} size={22} /></span>
+              <b>{placeNames[place]}</b>
+              {fileCount !== null && <small>{fileCount} 个文件</small>}
+            </button>
+          ))}
+          <button type="button" className="bots-card" disabled={pending} onClick={() => run(() => actions.onChooseTidyFolder(bot.companionId, 'other'))}>
+            <span className="bots-setting-icon"><Icon name="folder-open" size={22} /></span>
+            <b>选择其他文件夹</b>
+          </button>
+        </div>
+      )}
+    </div>
   )
 }

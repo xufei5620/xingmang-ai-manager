@@ -116,6 +116,47 @@ describe('native chat project folders', () => {
     expect(await service.verify(xm, item)).toBe(false)
   })
 
+  it('reconfirms only the selected legacy conversation and rejects a later workspace replacement', async () => {
+    const { deps, save, chooseFolder, store } = fixture()
+    const first = await save('one')
+    await save('two')
+    await store.update(xm, draft => {
+      for (const item of draft.conversations) item.folderIdentity = null
+    })
+    const restarted = createNativeChatFolders(deps)
+    chooseFolder.mockResolvedValue(first.projectPath)
+    const result = await restarted.selectProjectFolder({ conversationId: 'one' })
+    expect(result).toEqual({ ok: true, data: { canceled: false, folder: first.projectFolder } })
+    const { conversations } = await store.read(xm)
+    expect(conversations.map(item => item.folderIdentity)).toEqual([first.folderIdentity, null])
+    fs.renameSync(first.projectPath, first.projectPath + '-moved')
+    fs.mkdirSync(first.projectPath)
+    const after = createNativeChatFolders(deps)
+    await expect(after.confirm(xm, conversations[0], { existingOnly: true })).rejects.toThrow('PROJECT_FOLDER_NOT_FOUND')
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['account', 'directory', 'conversation'])('drops confirmation when the %s changes during the dialog', async change => {
+    const { deps, save, chooseFolder, store, state } = fixture()
+    const first = await save('one')
+    await store.update(xm, draft => { draft.conversations[0].folderIdentity = null })
+    const restarted = createNativeChatFolders(deps)
+    chooseFolder.mockImplementationOnce(async () => {
+      if (change === 'account') state.lease = { ...xm, siteId: 'api' }
+      if (change === 'directory') {
+        fs.renameSync(first.projectPath, first.projectPath + '-moved')
+        fs.mkdirSync(first.projectPath)
+      }
+      if (change === 'conversation') {
+        await store.update(xm, draft => { draft.conversations[0].projectFolder = { ...first.projectFolder, folderId: 'different' } })
+      }
+      return first.projectPath
+    })
+    expect(await restarted.selectProjectFolder({ conversationId: 'one' })).toMatchObject(change === 'account' ? switched : { ok: false })
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+    expect((await store.read(xm)).conversations[0].folderIdentity).toBeNull()
+  })
+
   it('rejects OS paths, mock input and unknown fields before entering the native chooser', async () => {
     const { service, project, chooseFolder, state } = fixture()
     const getter = vi.fn(() => 'first')
@@ -259,6 +300,47 @@ describe('native chat project folders', () => {
     const { folderId } = await select()
     for (let i = 0; i < 2; i += 1) expect(service.locate(xm, folderId)).toEqual({ ok: true, data: project })
     expect(await service.resolve(xm, folderId)).toMatchObject({ ok: true })
+  })
+
+  it('requires a live choice or binding for a saved path unless the host allows remembered folders', async () => {
+    const { service, deps, save, select, project, chooseFolder, defaultProjectPath } = fixture()
+    const saved = await save('first', (await select()).folderId)
+    const target = { owner: { ...xm }, projectPath: project, folderIdentity: saved.folderIdentity! }
+    expect(service.inspectProject(xm, target)).toBe(project)
+    const restarted = createNativeChatFolders(deps)
+    const remembered = createNativeChatFolders({ ...deps, rememberFolders: true })
+    expect(restarted.inspectProject(xm, target)).toBeNull()
+    expect(remembered.inspectProject(xm, target)).toBe(project)
+    const picked = await restarted.selectProjectFolder()
+    if (!picked.ok || !picked.data.folder) throw new Error('expected a selected folder')
+    expect(restarted.inspectProject(xm, target)).toBe(project)
+    expect(restarted.locate(xm, picked.data.folder.folderId)).toEqual({ ok: true, data: project })
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000)
+    expect(restarted.inspectProject(xm, target)).toBeNull()
+    expect(service.inspectProject(xm, target)).toBe(project)
+    expect(chooseFolder).toHaveBeenCalledTimes(2)
+    expect(defaultProjectPath).not.toHaveBeenCalled()
+  })
+
+  it('never follows a junction to the original directory or accepts another directory in its place', async () => {
+    const { deps, save, select, project, root } = fixture()
+    const saved = await save('first', (await select()).folderId)
+    const target = { owner: xm, projectPath: project, folderIdentity: saved.folderIdentity! }
+    const remembered = createNativeChatFolders({ ...deps, rememberFolders: true })
+    fc.assert(fc.property(fc.string(), folderIdentity => {
+      fc.pre(folderIdentity !== target.folderIdentity)
+      expect(remembered.inspectProject(xm, { ...target, folderIdentity })).toBeNull()
+    }))
+    const moved = path.join(root, 'moved')
+    fs.renameSync(project, moved)
+    expect(remembered.inspectProject(xm, target)).toBeNull()
+    expect(fs.existsSync(project)).toBe(false)
+    fs.symlinkSync(moved, project, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    expect(remembered.inspectProject(xm, target)).toBeNull()
+    fs.unlinkSync(project)
+    fs.mkdirSync(project)
+    expect(remembered.inspectProject(xm, target)).toBeNull()
   })
 
   it('says whether a chosen folder is gone, closed to this user, swapped for another, or chosen too long ago', async () => {

@@ -24,6 +24,38 @@ function render(change: Partial<AutomationsPageProps> = {}): string {
 }
 
 describe('automations page', () => {
+  it('does not promise a future run after an unsaved, disabled or separately paused task times out in a trial', () => {
+    const task = { ...sampleOverview.tasks[0], enabled: false, nextRunAt: null, attentionRunId: null }
+    const trial = {
+      ...sampleOverview.runs[0], taskId: task.taskId, trigger: 'trial', status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null,
+    } as const
+    const paused = { ...task, enabled: true, pause: { id: 'p', reason: 'failed-repeatedly' } } as const
+    for (const tasks of [[], [task], [paused]]) {
+      const html = render({ overview: { ...sampleOverview, tasks, runs: [{ ...trial, taskId: tasks.length ? task.taskId : null }] } })
+      expect(html).toContain('试运行结果未确认')
+      expect(html).not.toContain('计划照常执行')
+      expect(html.includes('已暂停')).toBe(tasks[0] === paused)
+      expect(html.includes('继续计划')).toBe(tasks[0] === paused)
+    }
+  })
+
+  it('separates continuing the schedule from retrying a run with no known result', () => {
+    const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: 'r', pause: { id: 'p', reason: 'ran-too-long' } } as const
+    const run = { ...sampleOverview.runs[0], taskId: task.taskId, runId: 'r', title: task.title, status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null } as const
+    const html = render({ overview: { ...sampleOverview, tasks: [task], runs: [run] } })
+    expect(html).toContain('继续计划')
+    expect(html).toContain('>已暂停</button>')
+    expect(html).toContain('结果未确认，运行满 1 小时，已暂停')
+    expect(html).toContain(`aria-label="查看 ${task.title}"`)
+    expect(html).not.toContain(`aria-label="继续 ${task.title}"`)
+    expect(html).not.toContain(`aria-label="重试 ${task.title}"`)
+    const waiting = { ...run, status: 'awaiting-answer', pauseReason: null } as const
+    expect(render({ overview: { ...sampleOverview, tasks: [task], runs: [waiting] } })).not.toContain('继续计划')
+    const missing = render({ overview: { ...sampleOverview, tasks: [task], runs: [{ ...run, conversationId: null }] } })
+    expect(missing).toContain('>已暂停</span>')
+    expect(missing).not.toContain('>已暂停</button>')
+  })
+
   it('lists tasks, recommendations and runs', () => {
     const html = render()
     for (const text of ['昨日订单检查', '每日单词', '执行记录', '2 笔订单待退款', '运行满 1 小时，已暂停']) expect(html).toContain(text)
@@ -39,9 +71,28 @@ describe('automations page', () => {
     expect(html).not.toContain('允许')
   })
 
+  it('keeps a separate stop on the active task card even when its schedule is off', () => {
+    const [task, other] = sampleOverview.tasks
+    const run = { ...sampleOverview.runs[0], taskId: task.taskId, title: task.title, status: 'running' } as const
+    for (const enabled of [true, false]) {
+      const overview = { ...sampleOverview, tasks: [{ ...task, enabled }, other], runs: [run] }
+      const html = render({ overview })
+      expect(html).toContain(`aria-label="停止本次 ${task.title}"`)
+      expect(html).not.toContain(`aria-label="停止本次 ${other.title}"`)
+      expect(html).toContain(`aria-label="停止 ${task.title}"`)
+    }
+    expect(render()).not.toContain('停止本次')
+  })
+
   it('marks the task that is waiting for an answer', () => {
     expect(render()).not.toContain('automations-attention')
     expect(render({ overview: waitingAnswerOverview })).toContain('automations-attention')
+  })
+
+  it('still allows stopping this run after it pauses to ask a question', () => {
+    const html = render({ overview: waitingAnswerOverview })
+    expect(html).toContain('aria-label="停止本次 每日销售报表"')
+    expect(html).toContain('aria-label="回答 每日销售报表"')
   })
 
   it('explains an unfinished update and offers to continue even when the task had not sent yet', () => {

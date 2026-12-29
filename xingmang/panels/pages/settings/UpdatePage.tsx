@@ -73,7 +73,7 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'available': return <Button variant="primary" onClick={handlers.onDownload}>下载更新</Button>
     case 'downloading': return handlers.onCancelDownload ? <Button onClick={handlers.onCancelDownload}>取消</Button> : <Button disabled>正在下载</Button>
     case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
-    case 'outdated': return state.blockedMessage ? null : <Button variant="primary" onClick={handlers.onCheck}>重新检查</Button>
+    case 'outdated': return state.blockedMessage ? null : <Button variant="primary" onClick={handlers.onCheck}>检查更新</Button>
     case 'failed':
       if (state.manualInstallOnly) return null
       return state.failedStep === 'install'

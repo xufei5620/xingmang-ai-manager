@@ -15,6 +15,13 @@ export interface StoredBot {
   readonly avatar: CompanionAvatar
   readonly description: string
   readonly schedule: CompanionSchedule
+  /** 新版预设第一次设好才有。旧版选目录、填主题就写入的 after 不能代表客户开启过定时。 */
+  readonly preset?: {
+    readonly tidyFileCount: number | null
+    readonly scheduleNeedsConfirmation?: true
+    /** 只在主进程核对，同一路径下新建的目录不能沿用旧的定时。 */
+    readonly tidyFolderIdentity?: string
+  }
   /** 只跑比它晚的时间点；null 是还没开始定时。 */
   readonly after: LocalSlot | null
   /** 电脑时间调错过、换算以后才有，见 schedule.ts 的 SlotMark。 */
@@ -271,7 +278,7 @@ const isTidy = shape({
   journal: nullable(isJournal),
   notMoved: list(isProblem, tidyLimits.files), notRestored: list(isProblem, tidyLimits.files),
 })
-const isBot = shape({
+const botFields = {
   version: oneOf(1), botId: isBotId, kind: oneOf('news', 'tidy', 'custom'), name: text(20), avatar: oneOf('owl', 'crane', 'pink', 'mail', 'news', 'tidy'),
   description: text(200), schedule: isAutomationSchedule, after: nullable(isLocalSlot), before: nullable(isLocalSlot), ai: isFamily, paused: oneOf(true, false),
   stopReason: oneOf(null, 'customer', 'insufficient-balance', 'failed-repeatedly', 'ran-too-long', 'ai-unavailable', 'folder-unavailable', 'result-unknown'),
@@ -285,13 +292,23 @@ const isBot = shape({
   question: nullable(shape({ requestId: isId, createdAt: isMoment, items: list(isQuestionItem, 1) })),
   result: nullable((value) => isCustomResult(value) || isNewsResult(value)), draft: nullable(isDraft),
   requests: list(shape({ id: text(80), action: text(200) }), botLimits.requests), removedAt: nullable(isMoment),
+}
+const isBot = shape(botFields)
+const presetCount = { tidyFileCount: nullable(isCount) }
+const isPreset = shape(presetCount)
+const needsConfirmation = shape({ ...presetCount, scheduleNeedsConfirmation: oneOf(true) })
+const hasFolderIdentity = shape({
+  ...presetCount, tidyFolderIdentity: (value) => typeof value === 'string' && /^\d{1,40}:[1-9]\d{0,39}:-?\d{1,40}$/.test(value),
+})
+const isConfiguredPreset = shape({
+  ...botFields, kind: oneOf('news', 'tidy'), preset: (value) => isPreset(value) || needsConfirmation(value) || hasFolderIdentity(value),
 })
 
 /** 读不懂的一律不认，也不猜着修。 */
 export function parseStoredBot(content: string): StoredBot | null {
   try {
     const value: unknown = JSON.parse(content)
-    return isBot(value) ? value as StoredBot : null
+    return isBot(value) || isConfiguredPreset(value) ? value as StoredBot : null
   } catch {
     return null
   }

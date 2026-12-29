@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
-import { attachUiCloseChoice } from '../../platform/close-choice-bridge'
+import { attachUiCloseChoice, type UiCloseChoiceRequest } from '../../platform/close-choice-bridge'
 import { supportDraftLabels } from '../../quit-blocking-tasks'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { CloseWindowDomainService, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
@@ -56,13 +56,13 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
     for (const listener of listeners) listener(event)
   }
 
-  function ask({ runningTaskCount }: { readonly runningTaskCount: number }): Promise<WindowCloseChoice | null> {
+  function ask({ runningTaskCount, quitWarning }: UiCloseChoiceRequest): Promise<WindowCloseChoice | null> {
     // 主程序传来的是开框时的总数。重问时只更新草稿和画布，不能再从任务里减一遍。
     const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0)
-    return showPrompt(Math.max(0, tasks))
+    return showPrompt(Math.max(0, tasks), quitWarning)
   }
 
-  function showPrompt(runningTaskCount: number): Promise<WindowCloseChoice | null> {
+  function showPrompt(runningTaskCount: number, quitWarning?: string): Promise<WindowCloseChoice | null> {
     const window = environment.mainWindow()
     if (!window || window.isDestroyed()) return Promise.resolve(null)
     const contents = window.webContents
@@ -87,7 +87,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
           if (!answered) publish({ type: 'close-withdrawn', requestId })
           // 截图可能在客户选退出时才回来。只为还没提醒过的内容重问，新编号让旧框的连点失效。
           if (choice?.decision === 'quit' && supportDraft && supportDraft !== warnedDraft && warnedDraft !== 'both') {
-            resolve(showPrompt(runningTaskCount))
+            resolve(showPrompt(runningTaskCount, quitWarning))
             return
           }
           resolve(choice)
@@ -97,7 +97,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       contents.on('render-process-gone', abandon)
       contents.on('did-start-loading', abandon)
       pending = request
-      publish({ type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards, ...(warnedDraft ? { supportDraft: warnedDraft } : {}) })
+      publish({ type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards, ...(quitWarning && { quitWarning }), ...(warnedDraft ? { supportDraft: warnedDraft } : {}) })
     })
   }
 

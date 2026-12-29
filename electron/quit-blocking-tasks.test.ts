@@ -6,6 +6,7 @@ import { isKeepAwakeInstallKey } from './install-keep-awake'
 import { codexRemoteLaunchQueueKey } from './provider-launch-service'
 import {
   buildChatReplyQuitPrompt,
+  buildCloseWindowWarning,
   buildUnfinishedRestartWorkPrompt,
   confirmQuitInterruptions,
   confirmUpdateRestart,
@@ -316,6 +317,37 @@ describe('confirming a computer restart from the restart dialog', () => {
     expect(host.log).not.toHaveBeenCalled()
   })
 
+  it('requires an explicit choice from a direct restart button even when idle', async () => {
+    const host = steps({ confirmWork: vi.fn(async () => false) })
+    await expect(confirmWindowsRestartWork(host, 'button')).resolves.toBe(false)
+    expect(host.confirmWork).toHaveBeenCalledExactlyOnceWith({
+      kinds: [],
+      message: '要重启整台电脑吗？',
+      detail: '请先保存其他软件里的文件。确认后，电脑将在约 15 秒后重启。',
+      buttons: ['取消', '重启电脑'],
+    })
+    const agreed = steps()
+    await expect(confirmWindowsRestartWork(agreed, 'button')).resolves.toBe(true)
+    expect(agreed.confirmWork).toHaveBeenCalledTimes(1)
+  })
+
+  it('combines the computer warning and existing work details in one question', async () => {
+    const host = steps({ unfinishedWork: () => work })
+    await expect(confirmWindowsRestartWork(host, 'button')).resolves.toBe(true)
+    expect(host.confirmWork).toHaveBeenCalledExactlyOnceWith({
+      ...work,
+      message: '要重启整台电脑吗？',
+      detail: expect.stringContaining('请先保存其他软件里的文件。'),
+    })
+    expect(host.confirmWork).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.stringContaining(work.detail) }))
+  })
+
+  it('never treats a busy queue as consent from a direct button', async () => {
+    const host = steps({ queueBusy: () => true })
+    await expect(confirmWindowsRestartWork(host, 'button')).resolves.toBe(false)
+    expect(host.confirmWork).not.toHaveBeenCalled()
+  })
+
   it('asks the same question as restarting to install an update, naming what is running', async () => {
     const host = steps({ unfinishedWork: () => work })
     await expect(confirmWindowsRestartWork(host)).resolves.toBe(true)
@@ -335,6 +367,17 @@ describe('confirming a computer restart from the restart dialog', () => {
     await expect(confirmWindowsRestartWork(host)).resolves.toBe(true)
     expect(unfinishedWork).not.toHaveBeenCalled()
     expect(host.confirmWork).not.toHaveBeenCalled()
+  })
+})
+
+describe('warnings in the close window question', () => {
+  it('distinguishes paid work, interrupted installs and unrelated work', () => {
+    const paid = { label: '对话', count: 1, mayCost: true }
+    const local = { label: '文件整理', count: 1, mayCost: false }
+    expect(buildCloseWindowWarning([local, { ...paid, count: 0 }], false)).toBeUndefined()
+    expect(buildCloseWindowWarning([paid], false)).toBe('正在进行的任务可能已扣费。')
+    expect(buildCloseWindowWarning([local], true)).toBe('安装会中断，下次需要重新下载并安装。')
+    expect(buildCloseWindowWarning([paid], true)).toBe('正在进行的任务可能已扣费。安装会中断，下次需要重新下载并安装。')
   })
 })
 

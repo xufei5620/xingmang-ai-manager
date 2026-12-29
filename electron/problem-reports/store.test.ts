@@ -7,11 +7,38 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { buildSync } from 'esbuild'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installTargetCodes } from '../install-failure-codes'
 import { problemReasonCodes } from './codes'
 import { createProblemStore } from './store'
 import type { ProblemReport } from './types'
+
+const disk = vi.hoisted(() => ({ tries: 0, held: undefined as Promise<void> | undefined, writing: false }))
+
+vi.mock('../recovery-lock', async (load) => {
+  const real = await load<typeof import('../recovery-lock')>()
+  return {
+    ...real,
+    tryRecoveryLock(...args: Parameters<typeof real.tryRecoveryLock>) {
+      disk.tries += 1
+      return real.tryRecoveryLock(...args)
+    }
+  }
+})
+
+vi.mock('../safe-local-data', async (load) => {
+  const real = await load<typeof import('../safe-local-data')>()
+  return {
+    ...real,
+    async writeAtomicSafeUtf8File(...args: Parameters<typeof real.writeAtomicSafeUtf8File>) {
+      if (disk.held) {
+        disk.writing = true
+        await disk.held
+      }
+      return real.writeAtomicSafeUtf8File(...args)
+    }
+  }
+})
 
 const report: ProblemReport = {
   schema: 1, count: 1, day: '20261228', version: '1.0.0', os: 'windows', code: 'P01-cx-dl-cut',
@@ -37,10 +64,35 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  Object.assign(disk, { held: undefined, writing: false })
   await rm(directory, { force: true, recursive: true })
 })
 
 describe('problem report store', () => {
+  it('starts its next save only after the one before it, however slow that write is', async () => {
+    let finish: () => void = () => { throw new Error('not writing') }
+    disk.held = new Promise(resolve => { finish = resolve })
+    disk.tries = 0
+    const store = open()
+    const saved = Promise.all([store.record(report), store.record(second)])
+    await vi.waitFor(() => expect(disk.writing).toBe(true))
+    // Long enough for a second save to try the lock several times.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(disk.tries).toBe(1)
+    finish()
+    expect(await saved).toEqual([true, true])
+    expect((await store.reserveDetail())?.report).toEqual(report)
+    expect((await store.reserveDetail())?.report).toEqual(second)
+  })
+
+  it('still saves the next report after one of its own saves failed', async () => {
+    const store = open()
+    await writeFile(file, 'not a queue')
+    await expect(store.record(report)).rejects.toThrow()
+    await rm(file)
+    expect(await store.record(report)).toBe(true)
+  })
+
   it('deduplicates an entire UTC day across reopenings and reserves each channel independently', async () => {
     expect(await open().record(report)).toBe(true)
     expect(await open().record({ ...report, version: '1.0.1' })).toBe(false)

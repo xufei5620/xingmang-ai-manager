@@ -74,6 +74,23 @@ describe('AgentsPage', () => {
     expect(card(html, 'Grok')).not.toContain('安装</button>')
   })
 
+  it('shows required free space only before installing DeepSeek, keeping resume actions and reasons', () => {
+    for (const [status, label, reason] of [
+      [{ kind: 'not-installed' }, '安装', '管理 DeepSeek Harness'],
+      [{ kind: 'not-installed', interrupted: true }, '继续安装', '上次没装完'],
+      [{ kind: 'not-installed', needsAuthorization: true }, '继续安装', '需要 Windows 授权'],
+    ] as const) {
+      const tools = agentTools.map((tool) => ({ ...tool, status }))
+      const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} moreTools={[]} />)
+      const deepSeek = card(html, 'DeepSeek Harness')
+      expect(deepSeek).toContain('至少 1 GB 可用空间')
+      expect(deepSeek).toContain(`>${label}</button>`)
+      expect(deepSeek).toContain(reason)
+      expect(html.match(/1 GB/g)).toHaveLength(1)
+    }
+    expect(renderToStaticMarkup(<AgentsPage {...base} />)).not.toContain('1 GB')
+  })
+
   it('keeps a manual WorkBuddy setup out of bulk installation', () => {
     const tools = withStatus(withStatus(agentTools, 'antigravity', { status: { kind: 'installed' } }), 'workbuddy', { status: { kind: 'not-installed' } })
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)

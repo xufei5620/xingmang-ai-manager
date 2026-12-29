@@ -6,6 +6,8 @@ type Words = Omit<ChatDraft, 'conversationId'>
 
 interface Handed {
   readonly words: Words
+  /** 恢复时要接回两段的首页。保留原稿的分界和末尾排版，直到能存成一段。 */
+  readonly homeBase?: string
   /** 等这一版写入或清除的回执，旧版本的回执不算。 */
   readonly pending: boolean
   /** 主程序没替客户留住：太长、存满了，或者这一次没交成。 */
@@ -43,6 +45,31 @@ const handAgainDelay = 10_000
 export function joinWords(returned: string, draft: string): string {
   if (returned.trim() === '') return draft
   return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
+}
+
+function comparableHomeText(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n')
+  let end = lines.length
+  while (end && lines[end - 1] === '\n') end -= 1
+  return lines.slice(0, end)
+}
+
+/** 输入框可能换掉换行格式。同一段沿用存档的原排版，缩进和段落不同的仍保留两段。 */
+export function joinHomeWords(saved: string, typed: string): string {
+  if (saved === typed || comparableHomeText(saved) === comparableHomeText(typed)) return saved
+  return joinWords(saved, typed)
+}
+
+/** 只拆恢复时接起来的两段。客户也改过前半段时，必须能按原样拼回输入框。 */
+function splitHomeWords(merged: string, original: string, limit: number): Pick<Words, 'text' | 'homeOverflow'> | undefined {
+  const first = original.trimEnd()
+  const unchanged = merged.startsWith(first + '\n')
+  const split = unchanged ? first.length : merged.lastIndexOf('\n', limit)
+  if (split <= 0 || merged.length - split - 1 > limit) return
+  const text = unchanged ? original : merged.slice(0, split)
+  const homeOverflow = merged.slice(split + 1)
+  if (!text.trim() || !homeOverflow.trim() || joinWords(text, homeOverflow) !== merged) return
+  return { text, homeOverflow }
 }
 
 /** 还没写字也记下选过的附件和技能名称，下次提醒客户重新选择。 */
@@ -108,7 +135,7 @@ function isEmpty({ text, unconfirmedText, extras, continuation, heldQuestions }:
  */
 export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskChange }: DraftKeeperOptions) {
   /** 读回来以前是 null。这之前一个字都不交，不然会盖掉上次存的。 */
-  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength'> | null = null
+  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> | null = null
   let round = 0
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
@@ -136,10 +163,14 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     }
     const { owner, maxTextLength } = kept
     const before = handed.get(id)
-    const tooLong = words.text.length > maxTextLength || (words.unconfirmedText?.length ?? 0) > maxTextLength || (words.continuation?.retryText?.length ?? 0) > maxTextLength
-    const entry: Handed = { words, tooLong, pending: !tooLong, lost: tooLong || (before?.lost ?? false) }
+    const homeBase = id === null && words.text.length > maxTextLength ? before?.homeBase : undefined
+    const parts = kept.supportsHomeOverflow && homeBase !== undefined ? splitHomeWords(words.text, homeBase, maxTextLength) : undefined
+    const tooLong = (!parts && words.text.length > maxTextLength) || (words.unconfirmedText?.length ?? 0) > maxTextLength || (words.continuation?.retryText?.length ?? 0) > maxTextLength
+    const entry: Handed = { words, homeBase: parts?.text ?? homeBase, tooLong, pending: !tooLong, lost: tooLong || (before?.lost ?? false) }
     handed.set(id, entry)
     if (tooLong && !before?.tooLong) notify(tooLongMessage)
+    // 两段也放不下时保留上次的存档，不能把超长当成主动删空。
+    if (tooLong && homeBase !== undefined) return reportRisk()
     // 下一句超长时也要保留之前被挡下的原话。
     if (tooLong && before?.tooLong && words.heldQuestions === before.words.heldQuestions && !words.continuation && !before.words.continuation) return
     reportRisk()
@@ -148,8 +179,20 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       ...(words.heldQuestions && { heldQuestions: words.heldQuestions }),
       ...(words.continuation?.retryText && words.continuation.retryText.length <= maxTextLength && { continuation: words.continuation }),
     }
-    const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? short : words) }).catch(() => undefined)
+    const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? short : words), ...parts }).catch(() => undefined)
     if (tooLong || handed.get(id) !== entry) return
+    // 普通草稿刚转成待核对，随后明确被占用挡下。若带上重试选项就放不下，
+    // 把原话和名字放回普通草稿。没拿到明确结果或另有新稿时绝不能这样做。
+    const retry = words.continuation
+    const pending = before?.words
+    let restored = false
+    if (saved?.ok && saved.data.problem === 'no-room' && retry?.retryText && !words.text && !words.extras?.length
+      && pending?.unconfirmedText === retry.retryText && !pending.continuation && !pending.text && !pending.extras?.length) {
+      const original = toWords(retry.retryText, retry.retryExtras ?? noExtras)
+      const result = await chat.saveDraft({ owner, conversationId: id, ...original, ...(words.heldQuestions && { heldQuestions: words.heldQuestions }) }).catch(() => undefined)
+      if (handed.get(id) !== entry) return
+      restored = !!result?.ok && result.data.kept
+    }
     const lost = !saved?.ok || !saved.data.kept
     handed.set(id, { ...entry, pending: false, lost })
     // 刚点了发送、只有那一句没记下的不说：它还在屏幕上，说了像是没发成。
@@ -159,7 +202,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       if (typed && !toldNotWritten) notify(notWrittenMessages[saved.data.cause ?? 'unknown'])
       toldNotWritten ||= typed
     } else if (saved?.ok) {
-      if (lost && !entry.lost) notify(noRoomMessage)
+      if (lost && !entry.lost) notify(restored ? '草稿空间不足，已保留原话。重开后请核对模型和权限再发送' : noRoomMessage)
       // 清掉一段不用占地方，短的一段也可能正好写得下。都写进去了才算好了，不然隔一会儿就说一遍。
       if (typed && !lostSomething()) toldNotWritten = false
     } else if (saved?.error.code === 'INVALID_INPUT' && words.heldQuestions?.length && !entry.lost) {
@@ -219,14 +262,17 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     const isNew = (id: string | null) => kept === null || unread.has(id)
     const found = drafts.filter(({ conversationId }) => isNew(conversationId))
     unread = new Set(left.filter(isNew))
-    for (const draft of found) {
-      const { conversationId, ...words } = draft
-      handed.set(conversationId, { words, tooLong: false, pending: false, lost: notWritten })
+    const restored = found.map(draft => {
+      const { conversationId, homeOverflow, ...words } = draft
+      const homeBase = conversationId === null && (homeOverflow !== undefined || getState().homeText.length > 0) ? words.text : undefined
+      if (homeOverflow !== undefined) words.text = joinWords(words.text, homeOverflow)
+      handed.set(conversationId, { words, homeBase, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
-    }
-    onRestore(found)
+      return { conversationId, ...words }
+    })
+    onRestore(restored)
     // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
-    kept = { owner: { siteId, userId }, maxTextLength }
+    kept = { owner: { siteId, userId }, maxTextLength, supportsHomeOverflow: result.data.supportsHomeOverflow }
     follow()
     // 主程序手里有、电脑里还没有的，再交一遍才知道写进去了没有。
     handLost()

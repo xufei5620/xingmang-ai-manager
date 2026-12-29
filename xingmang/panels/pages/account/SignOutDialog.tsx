@@ -11,6 +11,7 @@ import './account.css'
 
 interface SignOutDialogProps {
   name: string
+  restoring?: boolean
   avatarUrl?: string
   runningTaskCount: number
   /** 还没存上的画布，退出就没了。 */
@@ -20,14 +21,15 @@ interface SignOutDialogProps {
   onClose(): void
 }
 
-export function SignOutDialog({ name, avatarUrl, runningTaskCount, unsavedBoardCount = 0, supportDraft, onSignOut, onClose }: SignOutDialogProps) {
+export function SignOutDialog({ name, restoring, avatarUrl, runningTaskCount, unsavedBoardCount = 0, supportDraft, onSignOut, onClose }: SignOutDialogProps) {
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
   const { guard, question } = useAccountLeave('before-open')
   const lost = [
+    ...(restoring ? ['正在恢复登录。现在退出，下次登录需要重新输入密码。'] : []),
     ...(supportDraft ? [describeSupportLoss(supportDraft, '退出登录')] : []),
     ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
-    ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，重新登录后需手动继续。`] : []),
+    ...(runningTaskCount > 0 ? [`${runningTaskCount} 个进行中的任务将停止，可能已扣费。重新登录后需手动继续。`] : []),
   ]
 
   async function signOut() {

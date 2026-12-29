@@ -42,8 +42,12 @@ export const remoteControlDomain = defineUiDomain<RemoteControlDomainService>()(
     setEnabled: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['channel', 'enabled'], '遥控开关')
-        return { channel: requireEnumValue(input.channel, channelIds, '遥控渠道'), enabled: requireBoolean(input.enabled, '遥控开关') }
+        const input = requirePlainObject(value, ['channel', 'enabled', 'confirmedTaskId'], '遥控开关')
+        const channel = requireEnumValue(input.channel, channelIds, '遥控渠道')
+        const enabled = requireBoolean(input.enabled, '遥控开关')
+        if (!Object.hasOwn(input, 'confirmedTaskId')) return { channel, enabled }
+        if (enabled) fail('开启遥控时无需确认任务')
+        return { channel, enabled, confirmedTaskId: requireSingleLineId(input.confirmedTaskId, '手机任务编号') }
       },
     },
     startPairing: { log: 'normal', input: parseChannel },

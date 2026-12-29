@@ -77,18 +77,30 @@ export function VersionCard(props: VersionCardProps) {
   // 内容里已经写着的，标题下面不再写一遍。
   const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? '修改中' : adopted && group.adoption && layout === 'plain' ? '已采用' : requestOf(group, member)
 
+  const reply = layout === 'featured' && props.reply && !busy && (
+    <div className="group-chat-reply" role="status">
+      {logo && <ProviderBadge name={logo} />}
+      <span className="xm-spacer">{props.reply}</span>
+      <IconButton icon="x" iconSize={16} label="关闭" onClick={props.onReplyClose} />
+    </div>
+  )
   let body: ReactNode
   if (hasVersion) {
     body = (
       <div className={classNames('group-chat-view', busy && 'editing')} role="group" aria-label={picture.status === 'none' ? `${name} 的文件` : `${name} 做的网页`}>
         <ScrollArea>{picture.status === 'none' ? <VersionFiles files={files} onOpenFile={props.onOpenFile} /> : <Picture picture={picture} device={device} name={name} />}</ScrollArea>
-        {unfinished && <div className="group-chat-strip" role="status"><span className="xm-spacer"><b>{unfinished.title}</b>{unfinished.detail}</span><Button small onClick={resume}>{unfinished.actionLabel}</Button></div>}
+        {unfinished && (
+          <div className="group-chat-feedback">
+            <div className="group-chat-strip" role="status"><span className="xm-spacer"><b>{unfinished.title}</b>{unfinished.detail}</span><Button small onClick={resume}>{unfinished.actionLabel}</Button></div>
+            {reply}
+          </div>
+        )}
       </div>
     )
   } else if (unfinished) {
     body = <div className="group-chat-center"><b>{unfinished.title}</b>{unfinished.detail && <span>{unfinished.detail}</span>}<Button onClick={resume}>{unfinished.actionLabel}</Button></div>
   } else if (answerOnly) {
-    body = <div className="group-chat-view"><ScrollArea><p className="group-chat-text">{member.answer ?? '未读取到回复'}</p></ScrollArea></div>
+    body = <div className="group-chat-view"><ScrollArea><p className="group-chat-text">{member.answer === '' ? '没有文字回复' : member.answer ?? '未读取到回复'}</p></ScrollArea></div>
   } else {
     body = <div className="group-chat-skeleton" role="status"><i /><i /><i /><i /><i /><span>{member.state === 'stopping' ? '正在停止' : member.state === 'preparing' ? `准备文件中${member.preparePercent > 0 ? ` ${member.preparePercent}%` : ''}` : member.state === 'awaiting' ? '等待确认' : member.activity ?? '思考中'}</span></div>
   }
@@ -129,8 +141,8 @@ export function VersionCard(props: VersionCardProps) {
           : <Button onClick={(event) => props.onAdopt(event.currentTarget)}>{adoptLabel(group, member)}</Button>}</footer>
       )}
       {layout === 'aside' && adoptable && !unfinished && <footer><Button variant="quiet" onClick={props.onUseColors}>使用此配色</Button><Button variant="quiet" onClick={(event) => props.onAdopt(event.currentTarget)}>改用此版本</Button></footer>}
-      {answerOnly && member.answer !== null && <footer><Button onClick={() => props.onCopy(member.answer ?? '')}><Icon name="copy" size={16} />复制</Button></footer>}
-      {layout === 'featured' && props.reply && !busy && <div className="group-chat-reply" role="status">{logo && <ProviderBadge name={logo} />}<span className="xm-spacer">{props.reply}</span><IconButton icon="x" iconSize={16} label="关闭" onClick={props.onReplyClose} /></div>}
+      {answerOnly && member.answer && <footer><Button onClick={() => props.onCopy(member.answer ?? '')}><Icon name="copy" size={16} />复制</Button></footer>}
+      {!(hasVersion && unfinished) && reply}
     </section>
   )
 }

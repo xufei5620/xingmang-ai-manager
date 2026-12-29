@@ -146,6 +146,27 @@ describe('1.0 UI bridge sandbox preload', () => {
     ])
   })
 
+  it('forwards project IDs and partial tool column changes without adding folder or account fields', async () => {
+    const { api, invoke } = loadPreloadInSandbox()
+    const projectId = 'a'.repeat(64)
+    await api.chat.createConversation({ providerId: 'codex', projectId })
+    await api.chat.openProjectFolder({ folderId: 'folder-1' })
+    await api.chat.openProjectFolder({ projectId })
+    await api.chat.getProjectFolderStatus({ projectId })
+    await api.chat.getToolColumnPreferences({ providerId: 'claude' })
+    await api.chat.updateToolColumnPreferences({ providerId: 'dsh', collapsed: false })
+    await api.chat.updateToolColumnPreferences({ providerId: 'codex', order: 'time' })
+    expect(invoke.mock.calls).toEqual([
+      ['xingmang-ui:chat.createConversation', { providerId: 'codex', projectId }],
+      ['xingmang-ui:chat.openProjectFolder', { folderId: 'folder-1' }],
+      ['xingmang-ui:chat.openProjectFolder', { projectId }],
+      ['xingmang-ui:chat.getProjectFolderStatus', { projectId }],
+      ['xingmang-ui:chat.getToolColumnPreferences', { providerId: 'claude' }],
+      ['xingmang-ui:chat.updateToolColumnPreferences', { providerId: 'dsh', collapsed: false }],
+      ['xingmang-ui:chat.updateToolColumnPreferences', { providerId: 'codex', order: 'time' }],
+    ])
+  })
+
   it('forwards invoke calls cleanly without appending empty undefined arguments', async () => {
     const { api, invoke } = loadPreloadInSandbox()
     await api.window.getState()

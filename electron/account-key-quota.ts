@@ -13,13 +13,47 @@ import type { AccountKey, AccountKeyUpdateInput } from './ipc-contract'
 // half a million times larger than the user typed.
 export type AccountKeyQuotaSite = 'solov' | 'solov-api'
 
+// Use the decimal digits carried by JSON. Multiplying as doubles can turn
+// an exact half unit (0.000249 × 500000) into 124.49999999999999.
+// Callers bound values below 1e21, so only small numbers use an exponent.
+function quotaDecimal(value: number) {
+  const [mantissa, exponent = '0'] = String(value).split('e')
+  const [whole, fraction = ''] = mantissa.split('.')
+  return { digits: BigInt(whole + fraction), scale: fraction.length - Number(exponent) }
+}
+
+function roundedKeyQuota(amount: number, quotaPerUnit: number): number {
+  const dollars = quotaDecimal(amount)
+  const ratio = quotaDecimal(quotaPerUnit)
+  const divisor = 10n ** BigInt(dollars.scale + ratio.scale)
+  return Number((dollars.digits * ratio.digits + divisor / 2n) / divisor)
+}
+
 /** 用户填的金额 → 后端的额度单位;不限额时后端只看 unlimitedQuota,额度填 0。 */
 export function accountKeyQuota(amount: number, quotaPerUnit: number, siteId: AccountKeyQuotaSite, unlimited: boolean): number {
   if (unlimited) return 0
   if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(quotaPerUnit) || quotaPerUnit <= 0) throw new Error('请填写大于 0 的有效额度。')
-  const quota = siteId === 'solov-api' ? amount : Math.round(amount * quotaPerUnit)
+  if (amount > Number.MAX_SAFE_INTEGER || (siteId === 'solov' && quotaPerUnit > Number.MAX_SAFE_INTEGER)) throw new Error('额度超出可用范围。')
+  const quota = siteId === 'solov-api' ? amount : roundedKeyQuota(amount, quotaPerUnit)
   if (!Number.isFinite(quota) || quota <= 0 || quota > Number.MAX_SAFE_INTEGER) throw new Error('额度超出可用范围。')
   return quota
+}
+
+function historicalUnits(value: number): bigint | null {
+  if (!Number.isFinite(value) || value < 0 || value >= 1e12) return null
+  const { digits, scale } = quotaDecimal(value)
+  return scale > 8 ? null : digits * 10n ** BigInt(8 - scale)
+}
+
+/** 历史账号只改额度时写回 decimal(20,8) 总额。转成 JSON 数字后也必须一位不差。 */
+export function resolveHistoricalKeyTotal(remaining: number, used: number): number | null {
+  const left = historicalUnits(remaining)
+  const spent = historicalUnits(used)
+  if (left === null || left === 0n || spent === null) return null
+  const total = left + spent
+  if (total >= 10n ** 20n) return null
+  const quota = Number(`${total}e-8`)
+  return historicalUnits(quota) === total ? quota : null
 }
 
 /** 后端的额度单位 → 用户看到的金额;后端没给可用数字时返回 null,由界面显示「暂未读到」。 */

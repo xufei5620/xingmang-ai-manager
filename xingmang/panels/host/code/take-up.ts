@@ -1,3 +1,4 @@
+import type { ChatErrorCode } from '../../../core/chat-contract'
 import { buildTurn, groupTurns } from '../../pages/conversation/transcript'
 import { describeStop, resumeAction, type NoticeActionId, type StopCause } from '../../pages/conversation/stop-notice'
 import type { OpenConversation } from '../chat/chat-session'
@@ -18,29 +19,44 @@ function offers(cause: Omit<StopCause, 'providerName'>, action: NoticeActionId):
   return describeStop({ ...cause, providerName: '' }).actions.some(({ id }) => id === action)
 }
 
-/**
- * 断掉的那段对话怎么接着做。跟对话页给哪个按钮用同一套算法，两处说的不会不一样。
- * hasProgress 是列表里记着的那一份：重新打开软件以后对话里的内容没有了，只能靠它。
- */
+// 对话里的兜底卡片也有按钮，但从列表点进来还没看过提示，不能把未知错误当成可以再发。
+const resumableErrors: ReadonlySet<ChatErrorCode> = new Set([
+  'NETWORK_ERROR', 'APP_RESTARTED', 'TOOL_EXITED', 'PROVIDER_UNAVAILABLE', 'PROVIDER_RESPONSE_FAILED',
+  'INSUFFICIENT_BALANCE', 'MODEL_TEMPORARILY_UNAVAILABLE', 'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'TOOL_NOT_CONFIGURED',
+])
+
+/** 列表记的进度只能用来提示重新输入。是否能接着做，要看刚读回来的最后一轮。 */
 export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<OpenConversation, 'detail' | 'outgoing' | 'rechargedBalanceLabel'>, hasProgress?: boolean): TakeUp {
   if (!detail || detail.activeTurnId !== null || (detail.runState !== 'idle' && detail.runState !== 'failed')) return { kind: 'look' }
   if (outgoing) {
     const { status } = outgoing
     if (status.kind === 'unsent') return { kind: 'resend' }
-    return status.kind === 'blocked' && offers({ code: status.code, hasProgress: false }, 'retry') ? { kind: 'resend' } : { kind: 'look' }
+    if (status.kind !== 'blocked' || !resumableErrors.has(status.code)) return { kind: 'look' }
+    return offers({ code: status.code, hasProgress: false }, 'retry') ? { kind: 'resend' } : { kind: 'look' }
   }
   const last = groupTurns(detail.messages).at(-1)
-  const { stop } = buildTurn(last ?? { turnId: '', messages: [] }, { active: false, lastStop: detail })
-  if (!stop) {
-    if (last) return { kind: 'look' }
-    // 没记着做没做过事的，说不准，当作做过。
-    return { kind: hasProgress === false ? 'retype' : 'continue' }
-  }
+  const { stop, user } = buildTurn(last ?? { turnId: '', messages: [] }, { active: false, lastStop: detail })
+  if (!stop) return { kind: !last && hasProgress === false && !detail.lastStopRequestSent ? 'retype' : 'look' }
+  if (stop.code ? !resumableErrors.has(stop.code) : !stop.reason) return { kind: 'look' }
   const recharged = rechargedBalanceLabel !== undefined && (stop.code === 'INSUFFICIENT_BALANCE' || stop.reason === 'insufficient-balance')
   const action = resumeAction(stop.hasProgress)
   if (!stop.byCustomer && !recharged && !offers(stop, action)) return { kind: 'look' }
-  if (action === 'continue') return { kind: 'continue' }
+  const requestSent = stop.requestSent || detail.lastStopRequestSent
+  if (action === 'continue') {
+    if (!last) return { kind: 'look' }
+    // 工具只记下问题时也会补一条空回复，继承整轮防重发的标记。只有缺少整轮记录的
+    // 旧版失败消息，才单独采信它自己明确记下的进度。
+    const worked = last.messages.some(message => {
+      if (message.activity) return true
+      if (message.role !== 'assistant' && message.role !== 'reasoning') return false
+      if (message.content.trim()) return true
+      return user && message.failure && message.hasProgress && detail.lastStopHasProgress === undefined
+    })
+    // 直接点停止时，批准过的步骤可能没写进记录。发出后尚未确认的不能走这里。
+    const stoppedByCustomer = user && stop.reason === 'user-stopped' && !requestSent
+    return { kind: worked || stoppedByCustomer ? 'continue' : 'look' }
+  }
   // 请求已经发出去的，再发一次可能再扣一次钱。那句话写在对话里的卡片上，由客户看过再点。
-  if (stop.requestSent) return { kind: 'look' }
-  return last?.messages.some(({ role }) => role === 'user') ? { kind: 'retry', turnId: last.turnId } : { kind: 'retype' }
+  if (requestSent) return { kind: 'look' }
+  return user ? { kind: 'retry', turnId: user.turnId } : { kind: 'retype' }
 }

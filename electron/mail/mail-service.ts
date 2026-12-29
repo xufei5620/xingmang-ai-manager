@@ -100,7 +100,7 @@ interface Session {
   /** 一个邮箱一个：断开时，它的收信、正在发的草稿和翻译一起停。 */
   readonly mailboxControllers: Map<string, AbortController>
   readonly connecting: Set<MailProviderId>
-  readonly requests: Map<string, Promise<unknown>>
+  readonly requests: Map<string, { readonly key: string; readonly work: Promise<unknown> }>
   /** 同一次点击只开始一次，桥重发也一样。 */
   readonly started: Map<string, string>
   aiOptions: readonly MailAiOption[]
@@ -1097,13 +1097,16 @@ export function createMailService(options: MailServiceOptions): MailService {
     })
   }
 
-  /** 连点几下只发一次；失败、结果不明都不自动再发。 */
+  /** 每封信同时只写一份草稿，相同要求共用结果，翻译互不影响。失败、结果不明都不自动再发。 */
   function request<T>(session: Session, input: MailRequest<T>): Promise<T> {
-    const id = `${input.mail.mailId}\n${input.key}`
-    const running = session.requests.get(id) as Promise<T> | undefined
-    if (running) return running
+    const id = `${input.mail.mailId}\n${input.key === 'translate' ? 'translate' : 'draft'}`
+    const running = session.requests.get(id)
+    if (running) {
+      if (running.key !== input.key) throw new MailFailure('RUN_IN_PROGRESS', '正在起草回信，请稍候')
+      return running.work as Promise<T>
+    }
     const work = sendRequest(session, input).finally(() => { session.requests.delete(id) })
-    session.requests.set(id, work)
+    session.requests.set(id, { key: input.key, work })
     return work
   }
 

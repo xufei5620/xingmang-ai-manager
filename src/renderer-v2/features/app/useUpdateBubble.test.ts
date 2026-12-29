@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AppSettingsV2, UpdateSnapshot } from '../../../../electron/ipc-contract'
+import { updateBubbleTitle } from '../../registry/business'
 import { updateHidesRetryAction, updateRetryButtonLabel } from './update-retry'
 import { resolveUpdateBubbleState } from './useUpdateBubble'
 
@@ -30,6 +31,23 @@ const manualSettings: AppSettingsV2 = {
 }
 
 describe('resolveUpdateBubbleState', () => {
+  it('names the replacement version and offers a manual download despite a saved automatic preference', () => {
+    for (const offer of [
+      snapshot({ phase: 'available', requiredVersion: null, pausedAfterRollback: true, autoUpdateSupported: false }),
+      snapshot({ phase: 'available', requiredVersion: null, needsDownloadConfirmation: true }),
+    ]) {
+      const bubble = resolveUpdateBubbleState({
+        update: offer,
+        settings: { ...manualSettings, autoUpdate: true },
+        page: 'home',
+        settingsGroup: null,
+        dismissedFor: 0,
+      })
+      expect(updateBubbleTitle(offer)).toContain('1.0.2')
+      expect(bubble).toMatchObject({ showUpdate: true, autoUpdateOn: false, offerDownload: true, offerInstall: false })
+    }
+  })
+
   it('hides ordinary update bubble and blocks offerInstall/offerDownload when below requiredVersion', () => {
     const staleDownloaded = resolveUpdateBubbleState({
       update: snapshot(),

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DirectoryEntryLimitError, readDirectoryEntries } from '../bounded-directory'
 import { resolveRelocatedPath } from '../relocated-folders'
-import { assertNoReparseComponents } from '../safe-local-data'
+import { assertNoReparseComponents, findReparseComponent } from '../safe-local-data'
 import { classifyWorkspace } from '../workspace-guard'
 import { BotStepError } from './bot-errors'
 
@@ -119,6 +119,18 @@ export function isRealFolder(folder: string): boolean {
   }
 }
 
+/** 只用于认出上次选过的目录。仍须照常核对目录和清点内容，取不到编号就不沿用定时。 */
+export function inspectTidyFolderIdentity(folder: string): string | null {
+  try {
+    assertNoReparseComponents(folder, '文件夹')
+    const stats = fs.lstatSync(folder, { bigint: true })
+    if (!stats.isDirectory() || stats.isSymbolicLink() || stats.ino <= 0n || stats.dev < 0n) return null
+    return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
+  } catch {
+    return null
+  }
+}
+
 /** 存得下来、三个系统上都只指这一层的一个文件。Mac 和 Linux 的文件名里可以有反斜杠，那种不碰。 */
 export function isPlainFileName(name: string): boolean {
   return name.length > 0 && name.length <= 255 && !/[/\\\0]/.test(name) && name !== '.' && name !== '..'
@@ -169,6 +181,25 @@ function describeMovedFolder(resolved: string, context: FolderGuardContext): str
   return describeForbiddenFolder(resolved, { ...context, home, ownFolders: context.ownFolders.map(readRealPath) })
 }
 
+export function createTidyFolderReadError(error: unknown, context: FolderGuardContext, fallback = '无法读取这个文件夹'): BotStepError {
+  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : null
+  const denied = context.platform === 'darwin' && (code === 'EPERM' || code === 'EACCES')
+  return new BotStepError('folder-unavailable', '读取文件夹', denied
+    ? '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许星芒访问这个文件夹，再试一次。'
+    : fallback)
+}
+
+/** 只区分离线的盘和系统拒绝访问。真正读取前仍由 resolveTidyFolder 核对路径。 */
+export function requireTidyShortcut(folder: string | null, name: string, context: FolderGuardContext): string {
+  const missing = `没有找到“${name}”文件夹，请检查所在的硬盘是否接好，或选择其他文件夹`
+  try {
+    if (folder && fs.statSync(folder).isDirectory()) return folder
+  } catch (error) {
+    throw createTidyFolderReadError(error, context, missing)
+  }
+  throw new BotStepError('folder-unavailable', '读取文件夹', missing)
+}
+
 /** 搬过盘的“下载”先换成实际位置，再照原样严查。 */
 export function resolveTidyFolder(folder: string, context: FolderGuardContext): string {
   const resolved = resolveRelocatedPath(folder)
@@ -176,8 +207,19 @@ export function resolveTidyFolder(folder: string, context: FolderGuardContext): 
   if (problem) throw new BotStepError('folder-not-allowed', '选择文件夹', problem)
   try {
     assertNoReparseComponents(resolved, '文件夹')
-  } catch {
-    throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
+  } catch (error) {
+    // 路径检查不保留系统错误码。只在 Mac 上核实被拦的那一级，不沿着链接往下走，核实成功也仍然拒绝。
+    if (context.platform === 'darwin') {
+      const blocked = findReparseComponent(resolved)
+      if (blocked?.target === null) {
+        try {
+          if (!fs.lstatSync(blocked.component).isSymbolicLink()) fs.realpathSync(blocked.component)
+        } catch (cause) {
+          throw createTidyFolderReadError(cause, context)
+        }
+      }
+    }
+    throw createTidyFolderReadError(error, context)
   }
   return resolved
 }
@@ -190,7 +232,7 @@ export async function listTidyFiles(folder: string, context: FolderGuardContext,
     entries = await readDirectoryEntries(resolved, tidyLimits.entries, '文件夹')
   } catch (error) {
     if (error instanceof DirectoryEntryLimitError) throw new BotStepError('folder-not-allowed', '读取文件夹', '文件夹里的文件太多，请先选择小一些的文件夹')
-    throw new BotStepError('folder-unavailable', '读取文件夹', '无法读取这个文件夹')
+    throw createTidyFolderReadError(error, context)
   }
   if (looksLikeProject(entries.map(({ name }) => name))) throw new BotStepError('folder-not-allowed', '选择文件夹', '这是一个软件项目的文件夹，移动文件会让它无法使用')
   const hidden = await readHiddenNames(resolved, context)

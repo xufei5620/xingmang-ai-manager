@@ -83,6 +83,8 @@ type StopOutcome = 'closed' | 'left-open' | 'refused'
 
 interface PhoneTurn {
   readonly channel: RemoteChannelId
+  /** 重试可能复用发送编号，关闭确认只认这一次，且不把发送编号交给界面。 */
+  readonly taskId: string
   readonly number: string
   readonly text: string
   readonly imageRefs: readonly string[]
@@ -123,6 +125,7 @@ export interface PhoneDesk {
   phoneChanged(channel: RemoteChannelId): void
   /** 这个渠道关了：它发起的那一轮停下，等着的卡片作废。 */
   channelClosed(channel: RemoteChannelId): Promise<void>
+  activeTaskId(channel: RemoteChannelId): string | undefined
   runningCount(): number
   dispose(): Promise<void>
 }
@@ -758,7 +761,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
 
   function start(input: Pick<PhoneTurn, 'channel' | 'number' | 'text' | 'imageRefs' | 'images' | 'conversation'>): void {
     const turn: PhoneTurn = {
-      ...input, startedAt: now(), phase: 'preparing', outcome: null, result: null, hasProgress: false,
+      ...input, taskId: options.createNonce(), startedAt: now(), phase: 'preparing', outcome: null, result: null, hasProgress: false,
       stopping: null, stopAsked: false, toolClosed: true, turnId: null, seen: false,
       abort: new AbortController(), timers: [], approvals: null, questions: null, progress: null,
     }
@@ -1045,6 +1048,7 @@ export function createPhoneDesk(options: PhoneDeskOptions): PhoneDesk {
       if (active?.channel === channel) await closeTurn(active)
       await closingCards
     },
+    activeTaskId: (channel) => active?.channel === channel ? active.taskId : undefined,
     runningCount: () => (active ? 1 : 0),
     async dispose() {
       const turn = active

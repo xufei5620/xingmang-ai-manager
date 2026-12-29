@@ -305,16 +305,23 @@ interface ManageDialogProps {
   autoStart: boolean | null
   onAutoStartChange(checked: boolean): void
   onChangePhone(): void
-  onTurnOff(): void
+  onTurnOff(confirmedTaskId?: string): void
   onDisconnect(): void
   onClose(): void
 }
 
 export function ManageDialog({ channel, busy, autoStart, onAutoStartChange, onChangePhone, onTurnOff, onDisconnect, onClose }: ManageDialogProps) {
-  const [asking, setAsking] = useState(false)
+  const [asking, setAsking] = useState<'disconnect' | { taskId: string } | null>(null)
   const name = channelNames[channel.channel]
   const bound = channel.boundPerson
   const running = channel.state === 'connected' || channel.state === 'connecting' || channel.state === 'reconnecting'
+  const confirming = asking && asking !== 'disconnect' && asking.taskId === channel.activeTaskId && bound && running
+
+  function turnOff() {
+    if (channel.activeTaskId) setAsking({ taskId: channel.activeTaskId })
+    else onTurnOff()
+  }
+
   return (
     <Dialog label={name} width={480} className="phone-dialog" onClose={onClose}>
       <h2>{name}</h2>
@@ -326,16 +333,26 @@ export function ManageDialog({ channel, busy, autoStart, onAutoStartChange, onCh
       ) : <p>尚未绑定手机。</p>}
       {bound && autoStart !== null && <AutoStartRow checked={autoStart} onChange={onAutoStartChange} />}
       <div className="phone-manage-actions">
-        <Button variant="quiet" className="phone-disconnect" disabled={busy} onClick={() => setAsking(true)}>断开</Button>
-        {bound && running && <Button disabled={busy} onClick={onTurnOff}>暂时关闭</Button>}
+        <Button variant="quiet" className="phone-disconnect" disabled={busy} onClick={() => setAsking('disconnect')}>断开</Button>
+        {bound && running && <Button disabled={busy} onClick={turnOff}>暂时关闭</Button>}
         <Button data-autofocus variant="primary" onClick={onClose}>完成</Button>
       </div>
-      {asking && (
-        <Dialog label={`断开${name}`} width={400} className="phone-dialog" onClose={() => setAsking(false)}>
+      {confirming && (
+        <Dialog label={`暂时关闭${name}遥控`} width={400} className="phone-dialog" onClose={() => setAsking(null)}>
+          <h2>暂时关闭{name}遥控？</h2>
+          <p>从{name}发起的手机任务正在运行。关闭后，任务会中断，待确认的卡片会作废，已产生的费用不退。</p>
+          <div className="xm-dialog-actions">
+            <Button data-autofocus onClick={() => setAsking(null)}>取消</Button>
+            <Button variant="danger" disabled={busy} onClick={() => onTurnOff(asking.taskId)}>停止任务并关闭</Button>
+          </div>
+        </Dialog>
+      )}
+      {asking === 'disconnect' && (
+        <Dialog label={`断开${name}`} width={400} className="phone-dialog" onClose={() => setAsking(null)}>
           <h2>断开{name}？</h2>
           <p>断开后需重新配对。</p>
           <div className="xm-dialog-actions">
-            <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+            <Button data-autofocus onClick={() => setAsking(null)}>取消</Button>
             <Button variant="danger" disabled={busy} onClick={onDisconnect}>断开</Button>
           </div>
         </Dialog>

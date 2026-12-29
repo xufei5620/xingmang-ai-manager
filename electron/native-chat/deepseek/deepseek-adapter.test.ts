@@ -2,6 +2,7 @@ import { createServer, request as httpRequest, type IncomingMessage, type Server
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { assertNoReparseComponents } from '../../safe-local-data'
 import type {
@@ -41,7 +42,7 @@ function createMockCodexhostHost(overrides: {
   onResume?: (input: CodexhostResumeInput) => Promise<CodexhostSessionResult>
   onSend?: (input: CodexhostSendInput, emit: (ev: CodexhostHostEvent) => void) => Promise<CodexhostSendResult>
   onStop?: (sessionId: string) => Promise<{ readonly sessionId: string; readonly stopped: boolean }>
-  onRespondApproval?: (input: CodexhostApprovalDecisionInput) => Promise<void>
+  onRespondApproval?: CodexhostHost['respondApproval']
   onRespondQuestion?: (input: CodexhostQuestionResponseInput) => Promise<void>
   onClose?: (sessionId?: string, timeoutMs?: number) => Promise<{ readonly closed: boolean }>
   onForceTerminateSession?: (sessionId: string) => Promise<void>
@@ -141,7 +142,7 @@ function createMockCodexhostHost(overrides: {
     },
     respondApproval: async (input) => {
       calls.approvals.push(input)
-      await overrides.onRespondApproval?.(input)
+      if (overrides.onRespondApproval) return await overrides.onRespondApproval(input)
       return { approvalId: input.approvalId, decision: input.decision }
     },
     respondQuestion: async (input) => {
@@ -840,6 +841,50 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     })
     await vi.waitFor(() => expect(events.slice(idx2).some((e) => e.type === 'turn-completed')).toBe(true))
     expect(upstreamHits).toBe(3)
+  })
+
+  it.each(['deny', 'allow-once'] as const)('accepts only an exact host approval receipt for %s and never resends', async decision => {
+    let finish!: (result: CodexhostSendResult) => void
+    let receipt: unknown
+    const mock = createMockCodexhostHost({
+      onSend: async () => new Promise<CodexhostSendResult>(resolve => { finish = resolve }),
+      // The worker can return malformed data despite the host's static type.
+      onRespondApproval: async () => receipt as Awaited<ReturnType<CodexhostHost['respondApproval']>>,
+    })
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host,
+      userHome: makeTempDir(),
+      resolveRuntime: async () => ({ models: ['deepseek-chat'] }),
+      resolveUpstream: async () => { throw new Error('unexpected upstream request') },
+    })
+    cleanups.push(() => adapter.close().then(() => undefined))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: makeTempDir(), permissionMode: 'ask' })
+    await adapter.sendMessage({ nativeSessionId, requestId: 'r1', text: 'edit', permissionMode: 'ask' })
+    const expected = decision === 'allow-once' ? 'allow' : 'deny'
+    const approvalId = 'approval-1'
+    async function check(reply: unknown, accepted: boolean) {
+      receipt = reply
+      const before = mock.calls.approvals.length
+      mock.emit({ type: 'approvalRequest', sessionId: nativeSessionId, approvalId, toolName: 'edit', summary: 'Edit file', source: 'adapter' })
+      const input = { nativeSessionId, approvalId, decision }
+      const pending = adapter.respondApproval(input)
+      await expect(adapter.respondApproval(input)).rejects.toMatchObject({ code: 'INTERACTIVE_REQUEST_EXPIRED' })
+      const result = await pending
+      expect(result.accepted, JSON.stringify(reply)).toBe(accepted)
+      if (accepted) expect(result).toMatchObject({ approvalId, decision })
+      await expect(adapter.respondApproval(input)).rejects.toMatchObject({ code: 'INTERACTIVE_REQUEST_EXPIRED' })
+      expect(mock.calls.approvals.slice(before)).toEqual([{ approvalId, decision: expected }])
+    }
+    await check({ approvalId, decision: expected }, true)
+    await check({ approvalId: 'another', decision: expected }, false)
+    await check({ approvalId, decision: expected === 'deny' ? 'allow' : 'deny' }, false)
+    await check({ approvalId, decision: 'allow-once' }, false)
+    await check(null, false)
+    await fc.assert(fc.asyncProperty(fc.string(), async value => {
+      await check({ approvalId: value, decision: expected }, value === approvalId)
+      await check({ approvalId, decision: value }, value === expected)
+    }))
+    finish({ sessionId: nativeSessionId, turnId: 't1', outcome: 'succeeded', text: 'done' })
   })
 
   it('2681-15 & 2681-16: disconnects cleanly on sessionClosed/interactionClosed (closing gateway, deleting temp attachment dir, canceling pending cards, rejecting late responses, and allowing resume)', async () => {

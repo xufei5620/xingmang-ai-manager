@@ -57,10 +57,11 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
   }, [showToast])
 
   function restart(asked: UiUpdateState): void {
-    // “重新安装”的那一版不会再变成“已下载”，照旧交给主进程。
-    const changed = asked.status === 'ready' ? describeChangedUpdate(asked.version, heardLast.current) : null
+    const retry = asked.status === 'failed' && asked.failedStep === 'install' && !asked.manualInstallOnly
+    if (asked.status !== 'ready' && !retry) return
+    const changed = describeChangedUpdate(asked.version, heardLast.current, retry)
     if (changed) return showToast({ text: changed })
-    void start(() => updates.install())
+    void start(() => updates.install({ version: asked.version }))
   }
 
   if (update.status !== 'ready' || settings.status !== 'ready') {

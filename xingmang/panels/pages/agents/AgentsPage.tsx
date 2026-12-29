@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog, LaunchButtons } from './AgentDialog'
 import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -76,6 +76,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
 
 function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
+  const spaceHint = status.kind === 'not-installed' && installSpaceHint(tool.id)
   return (
     <article className="agents-card agents-command-line" data-tool={tool.id} aria-label={tool.name}>
       <div className="agents-cover" style={tool.cover && { backgroundImage: `url(${agentCovers[tool.cover]})` }}><AgentTile logo={tool.logo} size={58} /></div>
@@ -88,6 +89,7 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
           </>}
         </div>
         <div className="agents-actions"><CommandLineActions tool={tool} {...actions} /></div>
+        {spaceHint && <p className="agents-install-space">{spaceHint}</p>}
       </div>
     </article>
   )

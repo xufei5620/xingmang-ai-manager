@@ -125,7 +125,11 @@ export function ApprovalCard({ approval, providerName, providerLogo, busy, onOpe
       onAllow={onAllow}
     >
       {view.tags.length > 0 && <div className="conversation-prompt-tags">{view.tags.map(({ label, warning }) => <span key={label} className={classNames(warning && 'warning')}>{warning && <Icon name="triangle-alert" size={14} />}{label}</span>)}</div>}
-      {view.files.length > 0 && <div className="conversation-prompt-files" tabIndex={view.files.length > 7 ? 0 : undefined}>{view.files.map((file, index) => <ApprovalFile key={index} file={file} deleting={view.danger} />)}</div>}
+      {view.files.length > 0 && <div className="conversation-prompt-files" tabIndex={view.files.length > 7 ? 0 : undefined}>
+        {view.files.map((file, index) => approval.kind === 'edit-file' && file.outsideProjectFolder
+          ? <FileRow key={index} name={file.displayName} sizeLabel="不能修改" />
+          : <ApprovalFile key={index} file={file} deleting={view.danger} />)}
+      </div>}
       {showCommand && <div className={classNames('conversation-prompt-command', incomplete && 'incomplete')} tabIndex={0} role="group" aria-label="命令">{revealHidden(command)}{incomplete && ' …'}</div>}
     </PromptCard>
   )

@@ -3,7 +3,7 @@ import { redactCommandText } from '../command-runner'
 import type { ChatDomainEvent, ChatErrorCode, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import {
   CODE_WORKBENCH_LIMITS as limits, type CodeWorkbenchChanges, type CodeWorkbenchConversationState, type CodeWorkbenchDomainEvent,
-  type CodeWorkbenchDomainService, type CodeWorkbenchErrorCode, type CodeWorkbenchProviderId,
+  type CodeWorkbenchDomainService, type CodeWorkbenchErrorCode, type CodeWorkbenchProviderId, type CodeWorkbenchTask,
 } from '../ui-bridge/core/code-workbench-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import type { CodeWorkbenchChat } from './chat-host'
@@ -61,9 +61,11 @@ interface Session {
   account: WorkbenchAccount
   data: WorkbenchData | null
   loading: Promise<WorkbenchData> | null
+  readonly addingTasks: Map<string, Promise<CodeWorkbenchTask>>
   /** 对话服务已经认得的。true 是以前开的、这次接回来的。 */
   readonly opened: Map<string, boolean>
   readonly reads: Map<string, ChangesRead>
+  readonly assigning: Map<string, { providerId: CodeWorkbenchProviderId; opening: Promise<StoredConversation> }>
   version: number
   savedVersion: number
   saving: Promise<void>
@@ -151,8 +153,9 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       return session
     }
     session = {
-      owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(),
+      owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(), assigning: new Map(),
       version: 0, savedVersion: 0, saving: Promise.resolve(), choosing: false,
+      addingTasks: new Map(),
     }
     return session
   }
@@ -209,12 +212,23 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     save(target).catch((error: unknown) => options.onError('save', error))
   }
 
+  // 离开智能编程页不会取消主进程的指派。重新打开和收到其他任务的更新时，都要看见同一份等待状态。
+  function workspaceSnapshot(data: WorkbenchData, target: Session) {
+    const snapshot = toSnapshot(data, homeDirectory)
+    if (!target.assigning.size) return snapshot
+    const tasks = snapshot.tasks.map((task) => {
+      const pending = target.assigning.get(task.taskId)
+      return pending && !task.conversationId ? { ...task, assigningTo: pending.providerId } : task
+    })
+    return { ...snapshot, tasks }
+  }
+
   function emit(target: Session): void {
     if (!target.data || !isLive(target)) return
     cancelProgress?.()
     cancelProgress = null
     const event: CodeWorkbenchDomainEvent = {
-      type: 'workspace-changed', sessionRevision: target.account.lease.sessionRevision, snapshot: toSnapshot(target.data, homeDirectory),
+      type: 'workspace-changed', sessionRevision: target.account.lease.sessionRevision, snapshot: workspaceSnapshot(target.data, target),
     }
     for (const listener of [...listeners]) listener(event)
   }
@@ -280,20 +294,24 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     emit(target)
   }
 
-  async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, title?: string): Promise<StoredConversation> {
+  async function startConversation(target: Session, project: StoredProject, providerId: CodeWorkbenchProviderId, task?: StoredTask): Promise<StoredConversation> {
+    const title = task ? deriveTitle(task.title) ?? undefined : undefined
     // 对话服务不替客户定权限：客户在首页定过的用那一个，没定过的用这个工具最稳妥的一档，开出来以后格子里能改。
     const options = await chat.getProviderOptions({ providerId })
     if (!options.ok) refuseChat(options.error)
     if (!isLive(target)) refuse('OPEN_FAILED', true)
     const { selectedPermissionMode, permissionSupport } = options.data
     const permissionMode = selectedPermissionMode ?? (permissionSupport.supported ? permissionSupport.defaultMode : undefined)
-    const input = async () => {
+    const create = async (name?: string) => {
       const folder = await chat.hosted.grantFolder(project.path)
-      return folder.ok ? { providerId, permissionMode, projectFolderId: folder.data.folderId } : refuseChat(folder.error)
+      if (!isLive(target)) refuse('OPEN_FAILED', true)
+      if (!folder.ok) refuseChat(folder.error)
+      const input = { providerId, permissionMode, projectFolderId: folder.data.folderId }
+      return chat.createConversation(name === undefined ? input : { ...input, title: name })
     }
-    let created = await chat.createConversation(title === undefined ? await input() : { ...await input(), title })
+    let created = await create(title)
     // 对话服务对名字查得更细，名字不合适不该让对话开不了。新开一段不花钱，许可要重新拿。
-    if (!created.ok && created.error.code === 'INVALID_INPUT' && title !== undefined && isLive(target)) created = await chat.createConversation(await input())
+    if (!created.ok && created.error.code === 'INVALID_INPUT' && title !== undefined && isLive(target)) created = await create()
     if (!created.ok) refuseChat(created.error)
     const { conversationId } = created.data
     const time = now()
@@ -304,6 +322,8 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     project.conversations.push(conversation)
     project.lastUsedAt = time
     target.opened.set(conversationId, false)
+    // 对话和任务一起保存、通知，不能让界面先看到一段没有任务的对话，也不能改掉等待期间勾上的完成状态。
+    if (task) Object.assign(task, { providerId, conversationId, updatedAt: time })
     // 对话已经开好了，写不进文件也照样能用，下一次改动会再写。
     touch(target)
     emit(target)
@@ -384,13 +404,19 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       case 'turn-completed':
         settle(conversation, 'done')
         break
-      case 'turn-stopped':
-        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, event.hasProgress)
-        else settle(conversation, 'failed', stopTexts[event.reason], event.hasProgress)
+      case 'turn-stopped': {
+        const progress = event.sendUnconfirmed ? undefined : event.hasProgress
+        if (event.reason === undefined) settle(conversation, 'stopped')
+        else if (event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, progress)
+        else settle(conversation, 'failed', stopTexts[event.reason], progress)
         break
-      case 'turn-failed':
-        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), event.hasProgress)
+      }
+      case 'turn-failed': {
+        // 失败事件仍会报网络中断。未确认时不存进度，重开后也只允许从列表查看。
+        const unconfirmed = event.sendUnconfirmed || event.error.code === 'SEND_UNCONFIRMED'
+        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), unconfirmed ? undefined : event.hasProgress)
         break
+      }
       default:
         return
     }
@@ -421,7 +447,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   const service: CodeWorkbenchDomainService = {
-    getWorkspace: () => using((data) => toSnapshot(data, homeDirectory)),
+    getWorkspace: () => using(workspaceSnapshot),
 
     addProject: () => using(async (data, target) => {
       // 选择框还开着时又点了一次。
@@ -544,14 +570,21 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       return { viewed }
     }),
 
-    addTask: ({ projectId, title }) => using(async (data, target) => {
+    addTask: ({ projectId, title }) => using((data, target) => {
       findProject(data, projectId)
+      // 只合并同一项目里还没存完的同名任务。存完后客户仍能再加一条。
+      const key = JSON.stringify([projectId, title])
+      const pending = target.addingTasks.get(key)
+      if (pending) return pending
       makeRoom(data, () => data.tasks.length >= limits.maxTasks)
       if (data.tasks.length >= limits.maxTasks) refuse('LIMIT_REACHED')
       const task: StoredTask = { taskId: options.createId(), projectId, title, done: false, updatedAt: now() }
       data.tasks.unshift(task)
-      await commit(target, () => { data.tasks.splice(data.tasks.indexOf(task), 1) })
-      return toTask(task)
+      const saving = commit(target, () => { data.tasks.splice(data.tasks.indexOf(task), 1) })
+        .then(() => toTask(task))
+        .finally(() => target.addingTasks.delete(key))
+      target.addingTasks.set(key, saving)
+      return saving
     }),
 
     setTaskDone: ({ taskId, done }) => using(async (data, target) => {
@@ -565,10 +598,27 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     assignTask: ({ taskId, providerId }) => using(async (data, target) => {
       const task = findTask(data, taskId)
       const { projectId } = task
-      const { conversationId } = await startConversation(target, findProject(data, projectId), providerId, deriveTitle(task.title) ?? undefined)
-      Object.assign(task, { providerId, conversationId, done: false, updatedAt: now() })
-      touch(target)
-      emit(target)
+      const project = findProject(data, projectId)
+      // 迟到的指派不能再开一段，也不能把旧对话当成新开的交给界面填草稿。
+      if (task.done || task.conversationId !== undefined) {
+        const customerMessage = task.done ? '该任务已完成。' : '该任务已指派，请查看已有对话。'
+        throw new Refusal({ code: 'OPEN_FAILED', customerMessage, retryable: false })
+      }
+      let pending = target.assigning.get(taskId)
+      if (pending && pending.providerId !== providerId) {
+        throw new Refusal({ code: 'OPEN_FAILED', customerMessage: '该任务正在指派给其他工具，请等待指派结果。', retryable: false })
+      }
+      if (!pending) {
+        const opening = startConversation(target, project, providerId, task).finally(() => {
+          target.assigning.delete(taskId)
+          // 成功时对话和任务已经一起通知过了。失败也要让重新进入的页面恢复选择。
+          if (!task.conversationId) emit(target)
+        })
+        pending = { providerId, opening }
+        target.assigning.set(taskId, pending)
+        emit(target)
+      }
+      const { conversationId } = await pending.opening
       return { projectId, conversationId }
     }),
 

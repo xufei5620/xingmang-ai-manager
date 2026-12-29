@@ -87,7 +87,7 @@ function parseQueue(raw: Buffer): Queue {
   return { batch: value.batch, day: value.day, rows }
 }
 
-async function locked<T>(directory: string, run: (file: string, root: string) => Promise<T>): Promise<T> {
+async function lockedOnce<T>(directory: string, run: (file: string, root: string) => Promise<T>): Promise<T> {
   const root = ownershipProbeRoot(directory)
   ensureSafeDataDirectory(root, label)
   const lock = join(root, '.problem-reports.lock')
@@ -151,6 +151,17 @@ async function finishDiscard(file: string, root: string) {
 }
 
 export function createProblemStore(options: StoreOptions) {
+  let last: Promise<unknown> = Promise.resolve()
+
+  // The one second in lockedOnce is meant for another process. Our own calls take turns
+  // first: on a slow disk they would otherwise use it up waiting for each
+  // other, and the report that gave up is lost.
+  function locked<T>(directory: string, run: (file: string, root: string) => Promise<T>): Promise<T> {
+    const turn = last.then(() => lockedOnce(directory, run))
+    last = turn.catch(() => undefined)
+    return turn
+  }
+
   async function update<T>(change: (queue: Queue, oldest: string) => T, receiptBatch?: string): Promise<T | null> {
     const batch = options.readBatch()
     if (!validBatch(batch) || (receiptBatch && receiptBatch !== batch)) return null

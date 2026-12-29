@@ -54,6 +54,7 @@
 .agents-command-line-body :is(button.agents-note, .agents-failure) { font-size: 12px; letter-spacing: -.2px; margin: 0 -7px 0 -4px; }
 .agents-command-line-body .agents-failure:first-child { margin-left: 2px; }
 .agents-actions { display: flex; align-items: center; gap: 4px; min-height: 36px; margin-left: -2px; }
+.agents-install-space { margin-top: 6px; font-size: 13px; color: var(--ink-2); }
 .agents-actions:has(.agents-launch) { flex-wrap: wrap; }
 .agents-launch { display: flex; flex-basis: 100%; gap: 8px; }
 .agents-launch .xm-button:not(:only-child) { padding: 0 8px; }

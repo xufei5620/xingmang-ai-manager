@@ -1,5 +1,5 @@
 import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
-import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
+import type { TeamworkResultPicture, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createObservable } from '../../observable'
 import { findRestorable } from './to-teamwork'
@@ -61,11 +61,13 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function readRollback(): Promise<void> {
-    const taskId = store.getState().snapshot?.teamworkId
+    const { snapshot, rollback } = store.getState()
+    const taskId = snapshot?.teamworkId
     if (taskId === undefined) return
     // 还没动过文件时没有这一份，不用告诉客户。
     const reply = await taskRollback.getTaskSnapshot({ taskId }).catch(() => undefined)
-    if (reply?.ok) showRollback(reply.data)
+    // 读取期间已收到撤销或恢复事件，不能把画面退回到原来的文件清单。
+    if (reply?.ok && store.getState().rollback === rollback) showRollback(reply.data)
   }
 
   async function read(): Promise<void> {
@@ -127,6 +129,18 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
       if (!snapshot) return
       const { teamworkId } = snapshot
       await once(`show:${JSON.stringify([teamworkId, location])}`, () => look(() => teamwork.showInFolder({ teamworkId, location })))
+    },
+
+    /** undefined 表示已经换了画面，null 表示这一版只能在文件夹里看。 */
+    async readResultPicture(): Promise<TeamworkResultPicture | null | undefined> {
+      const { snapshot, rollback } = store.getState()
+      if (!open || snapshot?.status !== 'completed') return undefined
+      const { teamworkId, revision } = snapshot
+      const reply = await teamwork.getResultPicture({ teamworkId, revision }).catch(() => undefined)
+      const latest = store.getState()
+      if (!open || latest.snapshot?.teamworkId !== teamworkId || latest.snapshot.revision !== revision || latest.rollback?.updatedAt !== rollback?.updatedAt) return undefined
+      const picture = reply?.ok ? reply.data : null
+      return picture?.url.startsWith('data:image/webp;base64,') ? picture : null
     },
 
     async openUndo(): Promise<void> {

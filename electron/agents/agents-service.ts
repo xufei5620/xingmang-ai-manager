@@ -8,7 +8,7 @@ import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
 import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
-import { measureDiskShortage } from '../first-run/install-failure'
+import { resolveInstallDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
 import { InstallCancelledError, isInstallCancelledError, onInstallReady, type InstallCancellationOutcome } from '../install-cancellation'
 import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
@@ -382,7 +382,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   async function describeFailure(error: unknown, task: 'install' | 'update', id: AgentToolId): Promise<AgentToolFailure> {
     const failure = describeInstallFailure(error, task, agentTools[id].target)
-    const diskSpace = failure.reason === 'disk-space' && deps.readInstallDiskSpace ? await measureDiskShortage(deps.readInstallDiskSpace) : null
+    if (failure.reason !== 'disk-space') return failure
+    const diskSpace = await resolveInstallDiskShortage(error, id === 'deepseek' ? undefined : deps.readInstallDiskSpace)
     return diskSpace ? { ...failure, diskSpace } : failure
   }
 

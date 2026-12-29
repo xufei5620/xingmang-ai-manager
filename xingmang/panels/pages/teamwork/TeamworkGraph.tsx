@@ -66,7 +66,7 @@ export function TeamworkGraph(props: TeamworkGraphProps) {
   const layout = useMemo(() => buildGraphLayout(stages, area), [stages, area])
   const coordinator = findProvider(providers, props.coordinatorId)
   const primary = findPrimaryTask(props)
-  const result = props.result ?? { title: primary?.artifact?.name ?? '成果', icon: primary?.artifact?.icon ?? 'file', detail: primary?.resultSummary }
+  const result = props.result ?? { title: primary?.artifact?.name ?? '成果', icon: primary?.artifact?.icon ?? 'file', detail: primary?.executionNotice ?? primary?.resultSummary }
 
   useLayoutEffect(() => {
     const element = frame.current

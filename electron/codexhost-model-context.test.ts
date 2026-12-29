@@ -19,6 +19,18 @@ afterEach(() => {
 })
 
 describe('codexhost-model-context', () => {
+  it('uses the Flash limits for the legacy relay name with and without a bundled catalog', () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-flash-ctx-'))
+    tempDirs.push(empty)
+    for (const appRoot of [repoRoot, empty]) {
+      expect(resolveCodexhostModelContext('xingmang-deepseek/deepseek-v4-flash', { appRoot }))
+        .toEqual({ contextWindow: 1_048_576, maxTokens: 393_216 })
+      expect(resolveCodexhostModelContext('deepseek-v4-flash', { appRoot, explicitMaxTokens: 100 }))
+        .toEqual({ contextWindow: 1_048_576, maxTokens: 100 })
+      expect(resolveCodexhostModelContext('deepseek-v4-flash-other', { appRoot })).toEqual({})
+    }
+  })
+
   it('reads deepseek-codex-models and codex-models bundled catalogs accurately', () => {
     expect(resolveCodexhostModelContext('deepseek-flash', { appRoot: repoRoot })).toEqual({
       contextWindow: 1_048_576,

@@ -9,6 +9,7 @@ import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyNa
 import { resolveChineseServerMessage } from './new-api-messages'
 import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
 import type { KeyQuotaChangeInput, KeyQuotaChangeResult, RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
+import { KeyQuotaReadError } from './relay-backend'
 import { relaySites } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, requestDiagnosticsOf, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
 import { parseNewApiUsagePricing, parseUsageBillingSource } from './usage-pricing-parser'
@@ -1882,6 +1883,12 @@ export interface StripeTopupCandidate extends NewApiTopupOrder {
   userId: number | null
 }
 
+/** 空白和 unknown 都等于没写渠道。 */
+function normalizeTopupChannel(value: string): string {
+  const name = value.trim().toLowerCase()
+  return name === 'unknown' ? '' : name
+}
+
 /** 最近一页订单。不是要的那一页、条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
 export function parseRecentTopups(payload: unknown): StripeTopupCandidate[] | null {
   if (!isRecord(payload) || !Array.isArray(payload.items)) return null
@@ -1914,10 +1921,11 @@ export function findNewStripeTopup(
   const ids = new Map(before.map(({ id, tradeNo }) => [tradeNo, id]))
   if (after.some(({ id, tradeNo }) => (tradeNos.get(id) ?? tradeNo) !== tradeNo || (ids.get(tradeNo) ?? id) !== id)) return null
   const latestId = Math.max(0, ...before.map(({ id }) => id))
-  const newer = after.filter((order) => order.id > latestId)
-  // 分不清渠道的那一行可能正是自己这笔，不能当别的渠道跳过去。
-  if (newer.some((order) => !order.paymentProvider && !order.paymentMethod)) return null
-  const added = newer.filter((order) => order.paymentProvider === 'stripe' || order.paymentMethod === 'stripe')
+  // 只有写明是别的渠道的才跳过；分不清渠道的那一行可能正是自己这笔。
+  const added = after.filter(({ id, paymentProvider, paymentMethod }) => {
+    const channels = [normalizeTopupChannel(paymentProvider), normalizeTopupChannel(paymentMethod)]
+    return id > latestId && (channels.includes('stripe') || channels.every((name) => name === ''))
+  })
   if (added.length !== 1) return null
   const [order] = added
   if (order.paymentProvider !== 'stripe' || order.paymentMethod !== 'stripe') return null
@@ -2550,7 +2558,7 @@ function parseMaskedTokenKey(value: unknown): string {
     : ''
 }
 
-// 编辑不能用列表的展示默认值。只取 UpdateToken 会覆盖的字段和恢复判断用的状态，不复制 key。
+// 编辑不能用列表的展示默认值。已用量只供读回核对，缺失时不能假定为零。
 function quotaChangeRecord(data: unknown, id: number, owner: number) {
   if (!isRecord(data) || data.id !== id || (data.user_id !== undefined && data.user_id !== owner)
     || typeof data.status !== 'number' || ![1, 2, 3, 4].includes(data.status)
@@ -2563,10 +2571,25 @@ function quotaChangeRecord(data: unknown, id: number, owner: number) {
     || typeof data.cross_group_retry !== 'boolean') return null
   return {
     id, status: data.status, name: data.name, group: data.group, expired_time: data.expired_time,
+    used_quota: typeof data.used_quota === 'number' && Number.isSafeInteger(data.used_quota) && data.used_quota >= 0 ? data.used_quota : null,
     remain_quota: data.remain_quota, unlimited_quota: data.unlimited_quota,
     model_limits_enabled: data.model_limits_enabled, model_limits: data.model_limits,
     allow_ips: data.allow_ips, cross_group_retry: data.cross_group_retry,
   }
+}
+
+type QuotaChangeRecord = NonNullable<ReturnType<typeof quotaChangeRecord>>
+
+function matchesQuotaReadback(before: QuotaChangeRecord, after: QuotaChangeRecord, remaining: number, unlimited: boolean): boolean {
+  if (after.unlimited_quota !== unlimited || after.name !== before.name || after.group !== before.group
+    || after.expired_time !== before.expired_time || after.allow_ips !== before.allow_ips
+    || after.model_limits_enabled !== before.model_limits_enabled || after.model_limits !== before.model_limits
+    || after.cross_group_retry !== before.cross_group_retry) return false
+  if (unlimited || after.remain_quota === remaining) return true
+  // 写完到读回之间还可能消费。只认已用量刚好增加的那一笔；比较差值，以免合计超出安全整数。
+  return after.remain_quota >= 0 && after.remain_quota < remaining
+    && before.used_quota !== null && after.used_quota !== null
+    && after.used_quota - before.used_quota === remaining - after.remain_quota
 }
 
 export function parseAccountKey(payload: unknown): NewApiAccountKey | null {
@@ -2981,6 +3004,15 @@ export interface NewApiExistingCliKeyMatch {
 
 const chatKeyNameSuffix = '对话'
 
+export const chatKeyDisabledMessage = '对话用的 API Key 被你停用了'
+
+export class ChatKeyDisabledError extends Error {
+  constructor() {
+    super(chatKeyDisabledMessage)
+    this.name = 'ChatKeyDisabledError'
+  }
+}
+
 // 分组名很长时，50 字节一截「-对话」就没了，可能跟同组工具那把同名：这种不用，照旧用随机的 xingmang-chat-*。
 function buildChatKeyName(username: string, group: string): string | null {
   const name = buildAccountKeyName(username, group, chatKeyNameSuffix)
@@ -2991,6 +3023,15 @@ function buildChatKeyName(username: string, group: string): string | null {
 // 历史账号那套固定叫 xingmang-chat。对话缓存里不是这几种的，是以前按分组复用拿到的工具那把（#1077）。
 export function isChatKeyName(name: string, username: string, group: string): boolean {
   return name === buildChatKeyName(username, group) || /^xingmang-chat(?:-|$)/.test(name)
+}
+
+// 本机没有缓存时也要尊重停用。只有能证明可用的那把更新，才能越过同组对话的停用记录。
+function hasDisabledChatKey(records: readonly unknown[], group: string, isChatName: (name: string) => boolean, usableId = 0): boolean {
+  return records.some((entry) => {
+    if (!isRecord(entry) || entry.group !== group || entry.status !== 2 || !isChatName(asString(entry.name, ''))) return false
+    const id = entry.id
+    return typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || id >= usableId
+  })
 }
 
 // reusable: which names this caller may take over. Matching on group alone
@@ -4461,9 +4502,12 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (!input || !Number.isSafeInteger(input.id) || input.id <= 0 || typeof input.unlimitedQuota !== 'boolean'
       || !Number.isSafeInteger(input.remainQuota) || (input.unlimitedQuota ? input.remainQuota !== 0 : input.remainQuota <= 0)) return 'refused'
     const { id, remainQuota, unlimitedQuota } = input
+    // 首次读取遇到 401 时，续期在回调外执行。把这段也计入写前读取，读到结果即结束。
+    let readingBeforeWrite = false
     return withReadSession(async (current): Promise<KeyQuotaChangeResult> => {
       const read = async () => {
         const raw = await performRequest(ctx, tokenIdPath(id), { method: 'GET', headers: authHeaders(current) }, '密钥读取')
+        if (raw.ok && isRecord(raw.payload) && raw.payload.success !== true) return null
         return quotaChangeRecord(unwrapEnvelope(raw, '密钥读取', [current.accessToken]), id, current.userId)
       }
       // 只有写入前的读取能走登录续期重试。写入和后续确认都必须就地收口，不能让一次 401 重跑整个操作。
@@ -4476,28 +4520,50 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         return raw.payload.success === true ? 'saved' : 'unconfirmed'
       }
       assertCurrent()
+      readingBeforeWrite = true
       const before = await read()
+      readingBeforeWrite = false
       assertCurrent()
       if (!before) return 'refused'
-      const { status, ...fields } = before
+      const { status, used_quota: _used, ...fields } = before
       const result = await write(tokenCollectionPath, {
         ...fields, remain_quota: unlimitedQuota ? fields.remain_quota : remainQuota, unlimited_quota: unlimitedQuota,
       })
       if (result !== 'saved') return result
       const after = await read().catch(() => null)
       assertCurrent()
-      if (!after || after.unlimited_quota !== unlimitedQuota || (!unlimitedQuota && after.remain_quota !== remainQuota)) return 'unconfirmed'
+      if (!after || !matchesQuotaReadback(before, after, remainQuota, unlimitedQuota)) return 'unconfirmed'
       const expired = (seconds: number) => seconds !== -1 && seconds <= Math.floor(Date.now() / 1000)
+      if (!after.unlimited_quota && after.remain_quota <= 0) return 'saved'
       if (status !== 4 || after.status === 2 || after.status === 3 || expired(fields.expired_time) || expired(after.expired_time)) return 'saved'
       if (after.status === 1) return 'enabled'
       // 通用 enableKey 也能开启用户手动停用的密钥。这里只接受两次读取都仍为额度用完。
       if (await write(`${tokenCollectionPath}?status_only=true`, { id, status: 1 }) !== 'saved') return 'needs-enable'
       const final = await read().catch(() => null)
       assertCurrent()
-      return final?.status === 1 && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
+      return final?.status === 1 && matchesQuotaReadback(after, final, after.remain_quota, unlimitedQuota)
+        && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
         ? 'enabled' : 'needs-enable'
+    }).catch((cause: unknown) => {
+      // 续期成功后查询仍被拒绝，诊断里也有 401，但登录仍有效，且尚未发送 PUT。
+      if (!readingBeforeWrite || cause instanceof NewApiAuthenticationError || cause instanceof NewApiSessionChangedError
+        || cause instanceof NewApiCredentialPersistenceError) throw cause
+      assertCurrent()
+      throw new KeyQuotaReadError(cause)
     })
   }
+
+  const disableKey = (id: number, assertCurrent: () => void): Promise<void> => (
+    withSession(async (current) => {
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error('密钥 ID 格式错误')
+      assertCurrent()
+      // 与网页的停用相同，只写状态。回应丢失时让客户核对列表，不覆盖之后的手动启用。
+      const raw = await performRequestOnce(ctx, `${tokenCollectionPath}?status_only=true`,
+        { method: 'PUT', body: { id, status: 2 }, headers: authHeaders(current) }, '密钥停用')
+      assertCurrent()
+      if (!raw.ok || !isRecord(raw.payload) || raw.payload.success !== true) throw new Error('未能确认是否停用，请刷新列表后核对')
+    })
+  )
 
   // The server refuses an enable only while the key is still marked expired
   // (status 3) or used up (status 4) AND is still past its expiry / out of
@@ -4507,8 +4573,8 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   // ValidateUserToken) -- reporting 「已启用」 for that would send the customer
   // off with a key that still does not work. So both conditions are checked
   // here first, on the same Unix-seconds boundary hasStoppedCliKey uses, and
-  // the customer is told what to change before trying again. A key that is
-  // already enabled is left as it is.
+  // the customer is told what to change before trying again. Status 1 can
+  // also be stale until first use, so it only skips the write.
   const enableKey = (id: number): Promise<void> => (
     withSession(async (current) => {
       if (!Number.isInteger(id) || id <= 0) throw new Error('密钥 ID 格式错误')
@@ -4528,11 +4594,11 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       ) {
         throw new Error('未能获取该密钥的当前状态，暂未启用。请稍后重试。')
       }
-      if (existing.status === 1) return
       if (existing.expired_time !== -1 && existing.expired_time <= Math.floor(Date.now() / 1_000)) {
         throw new Error(accountKeyEnableExpiredMessage)
       }
       if (!existing.unlimited_quota && existing.remain_quota <= 0) throw new Error(accountKeyEnableUsedUpMessage)
+      if (existing.status === 1) return
       const raw = await performRequest(
         ctx,
         `${tokenCollectionPath}?status_only=true`,
@@ -4717,6 +4783,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
           ? (candidate: string) => isChatKeyName(candidate, current.profile.username, group)
           : (candidate: string) => names.includes(candidate) || candidate.startsWith('xingmang-desktop-')
         const existing = input.fresh ? null : findNewestUsableCliKeyByGroup(records, group, reusable)
+        if (chat && hasDisabledChatKey(records, group, reusable, existing?.id)) throw new ChatKeyDisabledError()
         // Only a usable key under this very name, newer than the used-up cap,
         // outranks it. A capped key being created never lifts a cap, so it is
         // not stopped. A newer username-group key does not count as that reset:
@@ -4726,7 +4793,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
           throw new Error(managedKeyQuotaExhaustedMessage)
         }
         // 网页上停用了、到期了的那把（D3）同样不拿新 Key 顶上。fresh 是撤销一把在用的 Key 以后照抄原限制换新，
-        // 那把是用户自己撤的；对话那把归 chat-credential-coordinator.ts 管。
+        // 那把是用户自己撤的。对话的停用已在上面按新旧两种名字单独检查。
         if (!chat && !input.fresh && hasStoppedCliKey(records, names, group, existing?.id ?? 0)) {
           throw new Error(managedKeyStoppedMessage)
         }
@@ -4938,6 +5005,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     updateKey,
     changeKeyQuota,
     enableKey,
+    disableKey,
     changePassword,
     listLoginSessions,
     revokeLoginSession,

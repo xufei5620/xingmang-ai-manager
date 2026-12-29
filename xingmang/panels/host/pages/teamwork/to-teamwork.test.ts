@@ -39,6 +39,11 @@ function labels(state: TeamworkSnapshot): string[] {
 }
 
 describe('teamwork on screen', () => {
+  it.each(['ask', 'accept-edits', 'auto', 'full-access'] as const)('uses the saved %s permission for the plan', (permissionMode) => {
+    const plan = toTeamwork(snapshot({ status: 'awaiting-start', permissionMode }), null)
+    expect(plan.permissionMode).toBe(permissionMode)
+  })
+
   it('shows a command as it is and answers only with the choices it was given', () => {
     const [{ request, commands }] = listRequests(snapshot({ approvals: [command] }))
     expect(request).toMatchObject({ title: '运行命令？', command: 'npm test', providerId: 'codex' })

@@ -2,12 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFakeNativeChatAdapter, type FakeNativeChatAdapter } from '../native-chat/fake-adapter.test-support'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { connectHostedChats } from '../native-chat/internal/hosted-chats'
+import { createChatDomain } from '../native-chat/service'
+import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
-import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
-import type { StoredGroup } from './store'
+import { createGroupChatService, listPreviewPages, memberRequestId, type GroupChatService, type GroupChatServiceOptions } from './service'
+import { GroupChatStore, type StoredGroup } from './store'
 import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
 
 let root: string
@@ -31,7 +35,8 @@ function createService(options: Partial<GroupChatServiceOptions> = {}): GroupCha
 }
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-')))
+  // The Windows runner's temp folder is an 8.3 alias, which the real chat service refuses as a project path.
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-')))
   port = new FakeGroupChatPort()
   folders = new FakeFolders(path.join(root, 'projects'))
   lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
@@ -152,6 +157,72 @@ describe('sending to several AIs at once', () => {
     await until(() => expect(port.sends).toHaveLength(3))
     expect(await service.start({ ...input, text: '换一句' })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     expect(port.sends).toHaveLength(3)
+  })
+
+  it('refuses a new group for the same account while checking disk space, then accepts it', async () => {
+    folders.add('shop', { a: 'x' })
+    let release: () => void = () => undefined
+    const freeBytes = vi.fn(async () => Number.MAX_SAFE_INTEGER).mockImplementationOnce(() => new Promise<number>((resolve) => {
+      release = () => resolve(Number.MAX_SAFE_INTEGER)
+    }))
+    service.dispose()
+    service = createService({ freeBytes })
+    const input = startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    const first = service.start(input)
+    await until(() => expect(freeBytes).toHaveBeenCalledTimes(1))
+    const replay = service.start(input)
+    const next = startInput({ text: '换一句', providerIds: ['claude'] })
+    const [changed, repeated, edited] = await Promise.all([
+      service.start({ ...input, text: '换一句' }),
+      service.start({ ...input, clientRequestId: nextRequest() }),
+      service.start(next),
+    ]).finally(release)
+    const group = data(await first)
+    expect(data(await replay).groupId).toBe(group.groupId)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    for (const result of [repeated, edited]) expect(result).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    expect(data(await service.getSnapshot()).groups).toHaveLength(1)
+    await until(() => expect(port.sends).toHaveLength(1))
+    expect(data(await service.start(next)).groupId).not.toBe(group.groupId)
+    await until(() => expect(port.sends).toHaveLength(2))
+  })
+
+  it('keeps group creation separate by account and releases the first after failure', async () => {
+    const input = startInput({ providerIds: ['codex'] })
+    const members = await port.listMembers()
+    let release: () => void = () => undefined
+    const listing = vi.spyOn(port, 'listMembers').mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve(members)
+    }))
+    const first = service.start(input)
+    await until(() => expect(listing).toHaveBeenCalledTimes(1))
+    lease = { siteId: 'api', userId: 7, sessionRevision: 2 }
+    const other = data(await service.start(input).finally(release))
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    await until(() => expect(port.sends).toHaveLength(1))
+    expect(port.sends[0].lease).toEqual(lease)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(data(await service.start(startInput({ providerIds: ['claude'] }))).groupId).not.toBe(other.groupId)
+    await until(() => expect(port.sends).toHaveLength(2))
+  })
+
+  it('shares a failed group start with a replay arriving as the member check finishes', async () => {
+    const input = startInput({ providerIds: ['codex'] })
+    let finish: () => void = () => undefined
+    const listing = vi.spyOn(port, 'listMembers').mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve([])
+    }))
+    const first = service.start(input)
+    await until(() => expect(listing).toHaveBeenCalledTimes(1))
+    finish()
+    // 查完成员，第一句还没回到界面，恰好又送到一次。
+    await Promise.resolve()
+    const replay = service.start(input)
+    for (const result of await Promise.all([first, replay])) expect(result).toMatchObject({ ok: false, error: { code: 'MEMBER_UNAVAILABLE' } })
+    expect(listing).toHaveBeenCalledTimes(1)
+    expect(data(await service.getSnapshot()).groups).toHaveLength(0)
+    data(await service.start(input))
+    await until(() => expect(port.sends).toHaveLength(1))
   })
 
   it('accepts a turn that finishes before the send call returns', async () => {
@@ -499,9 +570,12 @@ describe('project folder checks', () => {
 
   it('starts over after quitting halfway through copying', async () => {
     folders.add('shop', { a: 'whole' })
-    port.beforeOpen = () => new Promise(() => undefined)
+    const opening = vi.fn(() => new Promise<void>(() => undefined))
+    port.beforeOpen = opening
     const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
     const groupRoot = path.join(root, 'data', 'xm-7', group.groupId)
+    // 副本出现时旧任务可能还没走到 beforeOpen。等它真的停住再松开新服务的入口。
+    await until(() => expect(opening).toHaveBeenCalledWith('codex'))
     await until(() => expect(fs.existsSync(path.join(groupRoot, 'work', 'codex', 'a'))).toBe(true))
     // 退出那一刻：base 只有半份，清单还没写。
     fs.rmSync(path.join(groupRoot, 'base.json'))
@@ -578,6 +652,170 @@ describe('stopping', () => {
 })
 
 describe('approvals', () => {
+  it.each(['delivery error', 'wrong receipt', 'unconfirmed receipt'] as const)('stops only the affected AI when the native queue closes without confirming a refusal: %s', async (failure) => {
+    const tools = new Map<string, FakeNativeChatAdapter>()
+    const currentLease = () => lease
+    const chat = createChatDomain({
+      currentLease, store: createNativeChatIndexStore(path.join(root, 'chats')),
+      chooseFolder: async () => null, defaultProjectPath: () => path.join(root, 'workspace'),
+      listAccountModels: async () => ['fake-model-standard'],
+      createRuntime({ providerId, conversationId }) {
+        const adapter = createFakeNativeChatAdapter({
+          providerId: providerId === 'dsh' ? 'deepseek' : providerId,
+          defaultScript: providerId === 'claude' ? {
+            requireApproval: { approvalId: 'write', toolName: 'write', summary: '写文件', arguments: { file_path: '../outside.html', content: 'x' } },
+          } : { completionText: '已完成' },
+        })
+        if (conversationId) tools.set(providerId, adapter)
+        if (providerId === 'claude') {
+          if (failure === 'delivery error') adapter.setRespondApprovalError(new Error('offline'))
+          else if (failure === 'unconfirmed receipt') vi.spyOn(adapter, 'respondApproval').mockImplementation(async ({ approvalId, decision }) => ({ accepted: false, approvalId, decision }))
+          else vi.spyOn(adapter, 'respondApproval').mockResolvedValue({ accepted: true, approvalId: 'other', decision: 'deny' })
+        }
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
+      },
+    })
+    const chats = connectHostedChats({ currentLease, home: chat, hidden: chat })
+    const native = chats.port('group')
+    const receipts: boolean[] = []
+    native.subscribe(event => {
+      if (event.type === 'request-closed') receipts.push(event.confirmed === true)
+    })
+    const hosted = createHostedGroupChatPort({ port: native, readImage: vi.fn() })
+    const stop = vi.spyOn(hosted, 'stop')
+    const log = vi.fn()
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() }, log })
+    try {
+      const { groupId } = data(await service.start(startInput({ providerIds: ['claude', 'codex'] })))
+      await until(() => expect(log).toHaveBeenCalledWith('respond', 'REQUEST_EXPIRED'))
+      expect(receipts).toEqual([false])
+      expect(stop).toHaveBeenCalledTimes(1)
+      const group = await untilStates(groupId, { claude: 'stopped', codex: 'ready' })
+      expect(group.members[0]).toMatchObject({
+        pendingRequest: null, failure: { customerMessage: expect.stringContaining('未能确认') },
+      })
+      expect(tools.get('claude')?.getCalls().stopTurn).toHaveLength(1)
+      expect(tools.get('codex')?.getCalls().stopTurn).toHaveLength(0)
+      for (const adapter of tools.values()) expect(adapter.getCalls().sendMessage).toHaveLength(1)
+    } finally {
+      await service.prepareToQuit()
+      hosted.dispose()
+      await chats.dispose()
+    }
+  })
+
+  async function hostedApprovals(providerIds: string[]) {
+    const chats = createFakeHostedChatPort({ origin: 'group', lease })
+    const hosted = createHostedGroupChatPort({ port: chats.port, readImage: vi.fn() })
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    const shown: string[] = []
+    service.subscribe((event) => {
+      if (event.type !== 'group-updated') return
+      for (const member of event.group.members) if (member.pendingRequest) shown.push(member.pendingRequest.requestId)
+    })
+    const project = folders.add('shop', { 'index.html': 'old' })
+    const input = startInput({ providerIds, folder: { kind: 'project', folderId: 'shop' } })
+    const { groupId } = data(await service.start(input))
+    await until(() => expect(chats.turns).toHaveLength(providerIds.length))
+    return { chats, groupId, project, shown, clientRequestId: input.clientRequestId }
+  }
+
+  it('refuses outside writes without asking and lets both AIs finish, preview and adopt their pages in the same turns', async () => {
+    const providerIds = ['codex', 'claude']
+    const { chats, groupId, project, shown, clientRequestId } = await hostedApprovals(providerIds)
+    for (const providerId of providerIds) {
+      const turn = chats.turns.find(({ input }) => input.clientRequestId === memberRequestId(clientRequestId, providerId))!
+      const work = chats.opened().find((input) => input.providerId === providerId)?.projectPath
+      if (!work) throw new Error('missing work folder')
+      const refused = turn.askApproval({
+        approval: { kind: 'edit-file', complete: false, files: [
+          { displayName: 'index.html', outsideProjectFolder: false },
+          { displayName: 'other.html', outsideProjectFolder: true },
+        ] },
+      })
+      expect(shown).toEqual([])
+      expect(await refused).toEqual({ decision: 'deny', reason: expect.stringContaining('只能写在当前文件夹里') })
+      const absolutePath = path.join(work, 'index.html')
+      expect(await turn.askApproval({ writeTargets: [{ absolutePath, change: 'modify' }] })).toEqual({ decision: 'allow-once' })
+      fs.writeFileSync(absolutePath, `<p>${providerId}</p>`)
+      turn.complete('已完成')
+    }
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    expect(chats.turns).toHaveLength(2)
+    expect(shown).toEqual([])
+    const page = path.join(project, 'index.html')
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    for (const providerId of providerIds) {
+      expect(data(await service.getPagePicture({ groupId, providerId, version: 1, device: 'desktop' }))).toMatchObject({ providerId, version: 1 })
+      expect(data(await adoptVersion(groupId, providerId)).adoption).toEqual({ providerId, version: 1 })
+      expect(fs.readFileSync(page, 'utf8')).toBe(`<p>${providerId}</p>`)
+    }
+  })
+
+  it('refuses outside moves but keeps commands, deletions and uncertain edits with the customer and ignores a supplied reason', async () => {
+    const { chats, groupId } = await hostedApprovals(['dsh'])
+    const [turn] = chats.turns
+    const outside = { code: 'outside-project-folder' } as const
+    const moved = turn.askApproval({ approval: { kind: 'edit-file', complete: false, files: [], showCommandReasons: [outside] } })
+    expect((await view(groupId)).members[0].pendingRequest).toBeNull()
+    expect(await moved).toEqual({ decision: 'deny', reason: expect.stringContaining('只能写在当前文件夹里') })
+    for (const kind of ['command', 'delete-file', 'edit-file'] as const) {
+      const decision = turn.askApproval({
+        approval: {
+          kind, complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: kind !== 'edit-file' }],
+          showCommandReasons: kind === 'edit-file' ? [] : [outside],
+        },
+      })
+      const { pendingRequest, state } = (await view(groupId)).members[0]
+      expect(state).toBe('awaiting')
+      data(await service.respond({ groupId, providerId: 'dsh', response: {
+        kind: 'permission', conversationId: turn.input.conversationId, requestId: pendingRequest!.requestId, decision: 'deny', reason: '界面给的理由',
+      } }))
+      expect(await decision).toEqual({ decision: 'deny' })
+    }
+    turn.complete()
+  })
+
+  it('keeps working when the tool already confirmed the refusal before the reply failed', async () => {
+    const { chats, groupId, shown } = await hostedApprovals(['claude'])
+    const { respondApproval } = chats.port
+    vi.spyOn(chats.port, 'respondApproval').mockImplementationOnce(async (input) => {
+      await respondApproval(input)
+      throw new Error('late failure')
+    })
+    const [turn] = chats.turns
+    const decision = turn.askApproval({
+      approval: { kind: 'edit-file', complete: false, files: [{ displayName: 'other.html', outsideProjectFolder: true }] },
+    })
+    expect(await decision).toMatchObject({ decision: 'deny' })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(states(await view(groupId))).toEqual({ claude: 'running' })
+    expect(shown).toEqual([])
+    turn.complete()
+  })
+
+  it.each(['rejected', 'unanswered'])('stops only that AI when an outside refusal is %s and never offers it to the customer', async (failure) => {
+    const { groupId } = await startRunning({ providerIds: ['claude', 'codex'] })
+    const send = port.last('claude')
+    const respond = vi.spyOn(port, 'respond')
+    if (failure === 'rejected') respond.mockRejectedValueOnce(new Error('closed'))
+    else respond.mockImplementationOnce(() => new Promise<void>(() => undefined))
+    const shown: string[] = []
+    service.subscribe((event) => {
+      if (event.type === 'group-updated' && event.group.members[0].pendingRequest) shown.push(event.group.members[0].pendingRequest.requestId)
+    })
+    port.emit(send, {
+      type: 'request-opened', request: { kind: 'permission', requestId: 'other', conversationId: send.conversationId },
+      writeTargets: { paths: [path.join(port.workFolder('codex'), 'index.html')] },
+    })
+    await untilStates(groupId, { claude: 'stopped', codex: 'running' })
+    expect(shown).toEqual([])
+    expect(port.stops).toEqual([send.conversationId])
+    expect(port.sends).toHaveLength(2)
+  })
+
   it('answers writes inside the own copy, refuses other places, and shows the rest', async () => {
     const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
     const send = port.last('codex')
@@ -637,6 +875,392 @@ describe('versions', () => {
   async function answersOf(groupId: string, round: number) {
     return Object.fromEntries(data(await service.readRound({ groupId, round })).answers.map(({ providerId, text }) => [providerId, text]))
   }
+
+  it.each(['before sending', 'on rejection'])('preserves the saved prefix when retrying a continuation that failed %s', async (failure) => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    const prefix = '前'.repeat(500)
+    port.emit(port.last('codex'), { type: 'text', delta: prefix })
+    data(await service.stop({ groupId }))
+    expect(await answersOf(groupId, 1)).toEqual({ codex: prefix })
+    // 等之前的写入结束，只让这次续写的发送记录失败。
+    await reopen(groupId)
+    if (failure === 'before sending') {
+      const persist = GroupChatStore.prototype.save
+      const block = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, group) {
+        if (group.members[0].sendUnsettled) throw new Error('disk full')
+        await persist.call(this, group)
+      })
+      try {
+        data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+        await untilStates(groupId, { codex: 'failed' })
+        expect(port.sends).toHaveLength(1)
+      } finally {
+        block.mockRestore()
+      }
+    } else {
+      port.outcome = () => ({ status: 'rejected', failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+      data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+      await untilStates(groupId, { codex: 'failed' })
+      port.outcome = null
+    }
+    await reopen(groupId)
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(failure === 'before sending' ? 2 : 3))
+    expect(port.last('codex').text).toContain('继续')
+    port.finish('codex', {}, '后段结尾')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: `${prefix}\n\n后段结尾` })
+  })
+
+  it('publishes the failed state again when a stopped fragment still cannot be saved', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const updates: GroupChatView[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.emit(port.last('codex'), { type: 'text', delta: '暂存这段' })
+      data(await service.stop({ groupId }))
+      await untilStates(groupId, { codex: 'failed' })
+      updates.length = 0
+      expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+      expect(updates.at(-1)?.members[0]).toMatchObject({ state: 'failed', hasProgress: true, answer: '暂存这段', failure: { code: 'STORAGE_FAILED' } })
+    } finally {
+      write.mockRestore()
+      unsubscribe()
+    }
+    await service.prepareToQuit()
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({ state: 'stopped', answer: '暂存这段' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('allows an explicit new question after checking an unrecoverable answer, without losing its files or resending', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', { 'a.txt': '留下文件' }, '无法恢复的原文')
+      await untilStates(groupId, { codex: 'failed' })
+      await service.prepareToQuit()
+      service.dispose()
+    } finally {
+      write.mockRestore()
+    }
+    service = createService()
+    const next = { groupId, clientRequestId: nextRequest(), text: '只发新问题', providerIds: ['codex'] }
+    expect(await service.followUp(next)).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({
+        ok: false, error: { code: 'STORAGE_FAILED', customerMessage: expect.stringContaining('追问') },
+      })
+    }
+    expect(port.sends).toHaveLength(1)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect(await service.followUp(next)).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    const accepted = data(await service.followUp(next))
+    expect(accepted.members[0].versions).toMatchObject([{ number: 1, added: 1 }])
+    await until(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toBe(next.text)
+    port.finish('codex', {}, '第二轮回复')
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await answersOf(groupId, 2)).toEqual({ codex: '第二轮回复' })
+    expect(port.sends).toHaveLength(2)
+  })
+
+  it('saves the completed work just once when quit preparation overlaps', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValueOnce(new Error('disk full'))
+    const updates: GroupChatView[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    try {
+      port.finish('codex', { 'a.txt': '完整作品' }, '已经做完')
+      await untilStates(groupId, { codex: 'failed' })
+      updates.length = 0
+      await Promise.all([service.prepareToQuit(), service.prepareToQuit()])
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(updates.map((group) => group.members[0].state)).toEqual(['ready'])
+    } finally {
+      write.mockRestore()
+      unsubscribe()
+    }
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({
+      state: 'ready', answer: '已经做完', versions: [{ number: 1, added: 1 }],
+    })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('shows the original request when returning to a known first-round version after more questions', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'a.txt': '初稿' })
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '后面一问', ['codex'])
+    port.finish('codex', { 'a.txt': '终稿' })
+    await untilStates(groupId, { codex: 'ready' })
+    const selected = data(await service.selectVersion({ groupId, providerId: 'codex', version: 1 }))
+    expect(selected.members[0].versions[0].request).toBe(selected.rounds[0].text)
+  })
+
+  it('does not overwrite a saved continuation with the latest fragment when the history read fails', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.emit(port.last('codex'), { type: 'text', delta: '前半段' })
+    data(await service.stop({ groupId }))
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '后半段')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    port.storedAnswers.set(port.last('codex').conversationId, '后半段')
+    const read = vi.spyOn(GroupChatStore.prototype, 'readAnswer').mockRejectedValueOnce(new Error('busy'))
+    try {
+      data(await service.readAnswers({ groupId }))
+      expect(await answersOf(groupId, 1)).toEqual({ codex: '前半段\n\n后半段' })
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('distinguishes an empty stopped round from a fragment that could not be read', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.emit(port.last('codex'), { type: 'stopped', hasProgress: false })
+    port.emit(port.last('claude'), { type: 'stopped', hasProgress: true })
+    await untilStates(groupId, { codex: 'stopped', claude: 'stopped' })
+    await followUp(groupId, '只问第一家', ['codex'])
+    const read = vi.spyOn(GroupChatStore.prototype, 'readAnswer').mockRejectedValue(new Error('busy'))
+    try {
+      expect(await answersOf(groupId, 1)).toEqual({ codex: null, claude: null })
+    } finally {
+      read.mockRestore()
+    }
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '', claude: '' })
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('uses the recorded time of an old first version only when it identifies the question', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '只聊聊')
+    await untilStates(groupId, { codex: 'ready' })
+    const second = '请按这次的问题写文件' + '字'.repeat(210)
+    await followUp(groupId, second, ['codex'])
+    port.finish('codex', { 'a.txt': '首次出文件' })
+    await untilStates(groupId, { codex: 'ready' })
+    await service.prepareToQuit()
+    service.dispose()
+    const file = path.join(root, 'data', 'xm-7', groupId, 'group.json')
+    const record = JSON.parse(fs.readFileSync(file, 'utf8')) as StoredGroup
+    const { round: _round, ...version } = record.members[0].versions[0]
+    record.members[0].versions[0] = version
+    fs.writeFileSync(file, JSON.stringify(record))
+    service = createService()
+    expect((await view(groupId)).members[0].versions[0].request).toBe(second)
+    service.dispose()
+    record.members[0].versions[0] = { ...version, createdAt: 'unknown' }
+    fs.writeFileSync(file, JSON.stringify(record))
+    service = createService()
+    expect((await view(groupId)).members[0].versions[0].request).toBeNull()
+  })
+
+  it('keeps a paid answer until it is saved, and only retries saving on continue', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', { 'a.txt': '作品' }, '已经付费的回答')
+      const group = await untilStates(groupId, { codex: 'failed' })
+      expect(group.members[0]).toMatchObject({
+        answer: '已经付费的回答', hasProgress: true, failure: { code: 'STORAGE_FAILED', customerMessage: expect.stringContaining('回复') },
+      })
+      expect(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '第二句', providerIds: ['codex'] })).toMatchObject({ ok: false })
+      expect((await view(groupId)).rounds).toHaveLength(1)
+      expect(write).toHaveBeenCalledTimes(1)
+    } finally {
+      write.mockRestore()
+    }
+    const resume = { groupId, providerId: 'codex', clientRequestId: nextRequest() }
+    await Promise.all([service.resume(resume), service.resume(resume)]).then((results) => results.forEach(data))
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].versions).toHaveLength(1)
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '已经付费的回答' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('can recover an unsaved completed answer after restarting without asking the AI again', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', {}, '仍然能找回的回复')
+      await untilStates(groupId, { codex: 'failed' })
+      await reopen(groupId)
+    } finally {
+      write.mockRestore()
+    }
+    port.storedAnswers.set(port.last('codex').conversationId, '上次的回复')
+    expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: null })
+    port.storedAnswers.set(port.last('codex').conversationId, '仍然能找回的回复')
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '仍然能找回的回复' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('offers to save a stopped fragment before continuing and preserves the stop', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.emit(port.last('codex'), { type: 'text', delta: '先到这里' })
+      data(await service.stop({ groupId }))
+      expect(await answersOf(groupId, 1)).toEqual({ codex: null })
+      expect((await view(groupId)).members[0]).toMatchObject({ state: 'failed', failure: { code: 'STORAGE_FAILED' }, answer: '先到这里' })
+    } finally {
+      write.mockRestore()
+    }
+    const resumed = data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    expect(resumed.members[0]).toMatchObject({ state: 'stopped', failure: null })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '先到这里' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('rejects an unrecorded follow-up without changing the group, then accepts the same request once', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '原先的回复')
+    const before = await untilStates(groupId, { codex: 'ready' })
+    const input = { groupId, clientRequestId: nextRequest(), text: '改成蓝色\n再写一行', providerIds: ['codex', 'claude'] }
+    const save = GroupChatStore.prototype.save
+    const blocked = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.rounds?.length === 2) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      await save.call(this, record)
+    })
+    try {
+      expect(await service.followUp(input)).toMatchObject({ ok: false, error: { code: 'INSUFFICIENT_SPACE' } })
+      expect(await view(groupId)).toEqual(before)
+      expect(port.sends).toHaveLength(1)
+    } finally {
+      blocked.mockRestore()
+    }
+    await Promise.all([service.followUp(input), service.followUp(input)]).then((results) => results.forEach(data))
+    await until(() => expect(port.sends).toHaveLength(3))
+    port.finish('codex', {}, '新回复')
+    port.finish('claude', {}, '也收到了')
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    await reopen(groupId)
+    expect(data(await service.followUp(input)).rounds.map(({ text }) => text)).toEqual([before.requestText, input.text])
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '原先的回复' })
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('keeps a parallel member update while a follow-up is being saved', async () => {
+    service.dispose()
+    let day = 1
+    service = createService({ now: () => new Date(Date.UTC(2026, 11, day)) })
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.finish('codex', {}, '甲')
+    await untilStates(groupId, { codex: 'ready' })
+    const save = GroupChatStore.prototype.save
+    const interleaved = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (day === 1 && record.rounds?.length === 2) {
+        day = 2
+        port.emit(port.last('claude'), { type: 'stopped', hasProgress: true })
+      }
+      await save.call(this, record)
+    })
+    try {
+      const group = data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '第二轮', providerIds: ['codex'] }))
+      expect(group.members[1]).toMatchObject({ round: 1, state: 'stopped' })
+      expect(group.updatedAt).toBe('2026-12-02T00:00:00.000Z')
+    } finally {
+      interleaved.mockRestore()
+    }
+  })
+
+  it('does not publish a follow-up or start a turn before its write is confirmed', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '已写入')
+    const before = await untilStates(groupId, { codex: 'ready' })
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let writing = false
+    const save = GroupChatStore.prototype.save
+    const slow = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.rounds?.length === 2) {
+        writing = true
+        await gate
+      }
+      await save.call(this, record)
+    })
+    const input = { groupId, clientRequestId: nextRequest(), text: '第二句', providerIds: ['codex'] }
+    let acknowledged = false
+    const pending = service.followUp(input).then((result) => { acknowledged = true; return result })
+    try {
+      await until(() => expect(writing).toBe(true))
+      expect(acknowledged).toBe(false)
+      expect(await view(groupId)).toEqual(before)
+      expect(port.sends).toHaveLength(1)
+      lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+      await service.handleAccountChange()
+    } finally {
+      release()
+      slow.mockRestore()
+    }
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(data(await service.getSnapshot()).groups).toEqual([])
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'interrupted', round: 2 })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('uses the full question that produced each version even when the first turn had no file', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '先来讨论一下')
+    await untilStates(groupId, { codex: 'ready' })
+    const first = '第一版\n' + '甲'.repeat(230) + '保留第一版的结尾'
+    const second = '下一版\n' + '乙'.repeat(230) + '保留这一次的结尾'
+    for (const text of [first, second]) {
+      await followUp(groupId, text, ['codex'])
+      port.finish('codex', { 'text.txt': text })
+      await untilStates(groupId, { codex: 'ready' })
+    }
+    await reopen(groupId)
+    expect((await view(groupId)).members[0].versions.map(({ request }) => request)).toEqual([first, second])
+    const record = JSON.parse(fs.readFileSync(path.join(root, 'data', 'xm-7', groupId, 'group.json'), 'utf8'))
+    expect(record.members[0].versions).toMatchObject([{ round: 2 }, { round: 3 }])
+  })
+
+  it('replaces a failed fragment on a fresh retry instead of appending it to the new reply', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.emit(port.last('codex'), { type: 'text', delta: '这次失败了' })
+    port.emit(port.last('codex'), { type: 'failed', hasProgress: false, failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+    await untilStates(groupId, { codex: 'failed' })
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '这次失败了' })
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '新的回复')
+    expect((await untilStates(groupId, { codex: 'ready' })).members[0].answer).toBe('新的回复')
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '新的回复' })
+  })
+
+  it('keeps a chat layout when only a member without an answer is asked again', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.finish('codex', {}, '')
+    port.emit(port.last('claude'), { type: 'stopped', hasProgress: false })
+    expect((await untilStates(groupId, { codex: 'ready', claude: 'stopped' })).presentation).toBe('answers')
+    await followUp(groupId, '接着问', ['claude'])
+    expect((await view(groupId)).presentation).toBe('answers')
+  })
+
+  it('keeps an empty answer distinct from an unreadable one after another round and a restart', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '')
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '下一句', ['codex'])
+    port.finish('codex', {}, '新回复')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '' })
+  })
 
   it('keeps every question with the answers it got, also after a restart', async () => {
     const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })

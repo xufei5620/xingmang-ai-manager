@@ -760,7 +760,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
 
   // 1.0 的首次盘点不能调用 inspect()。经典版会在探测时异步迁移旧设置。
   // 工作台只核对本机缓存，选了 Google 来源也没有证据证明已登录或订阅有效。
-  async function workbenchConfiguration(): Promise<WorkbenchToolConfiguration> {
+  async function workbenchConfiguration(cachedAccountKey?: { owner: string; key: string }): Promise<WorkbenchToolConfiguration> {
     try {
       const owner = deps.accountOwner?.()
       const baseUrl = deps.gatewayBaseUrl()
@@ -770,7 +770,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       }
       if (!antigravityEnvironmentLine(values)) return 'custom'
       if (!owner || officialSelected() || !deps.cachedAccountKeys || deps.gatewayRouteSettled?.() === false) return 'unknown'
-      const keys = await deps.cachedAccountKeys()
+      // 密钥列表已读过当前账号的缓存。换了人就放弃这次比对，不能再去取新账号的那一把。
+      if (cachedAccountKey && cachedAccountKey.owner !== owner) return 'unknown'
+      const keys = cachedAccountKey ? [cachedAccountKey.key] : await deps.cachedAccountKeys()
       if (owner !== deps.accountOwner?.() || baseUrl !== deps.gatewayBaseUrl() || officialSelected()) return 'unknown'
       return isAntigravityEnvironmentCurrent(values, baseUrl, keys) ? 'xingmang' : 'unknown'
     } catch {
@@ -801,11 +803,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
-  async function inspectForWorkbench(options?: { cliOnPath: boolean }): Promise<{ cli: WorkbenchToolState, desktop: WorkbenchToolState }> {
+  async function inspectForWorkbench(options?: { cliOnPath?: boolean; cachedAccountKey?: { owner: string; key: string } }): Promise<{ cli: WorkbenchToolState, desktop: WorkbenchToolState }> {
     const [localCli, desktop] = await Promise.all([inspectWorkbenchTarget('cli'), inspectWorkbenchTarget('desktop')])
     // 客户的 agy 可以装在默认目录以外。PATH 命中不越过平台和提权会话的读取限制。
     const cli = localCli === 'not-detected' && options?.cliOnPath === true ? 'installed' : localCli
-    const configuration = cli === 'installed' || desktop === 'installed' ? await workbenchConfiguration() : 'unknown'
+    const configuration = cli === 'installed' || desktop === 'installed' ? await workbenchConfiguration(options?.cachedAccountKey) : 'unknown'
     const state = (installation: WorkbenchToolInstallation): WorkbenchToolState => ({
       installation, configuration: installation === 'installed' ? configuration : 'unknown', officialCredentials: 'unknown',
     })

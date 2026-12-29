@@ -8,7 +8,7 @@ import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { readReducedMotion } from '../../ui/reduced-motion'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { EmptyResult, FileChangeList } from './FileChanges'
+import { EmptyResult, FileChangeList, ResultInFolder } from './FileChanges'
 import { PlanCard, type PlanActions } from './PlanCard'
 import { TaskDetail, type TaskActions } from './TaskDetail'
 import { describeProgress, findPrimaryTask, findProvider } from './task-state'
@@ -94,7 +94,7 @@ function useStickToBottom(content: unknown) {
 }
 
 export function TeamworkPage(props: TeamworkPageProps) {
-  const { teamwork, tab, onTabChange } = props
+  const { teamwork, onTabChange } = props
   const page = useRef<HTMLDivElement>(null)
   const planRows = useRef<ReadonlyMap<string, DOMRect>>(new Map())
   const coordinator = findProvider(teamwork.providers, teamwork.coordinatorId)
@@ -103,6 +103,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const progress = describeProgress(teamwork)
   const selected = teamwork.tasks.find(({ id }) => id === props.selectedTaskId)
   const finished = teamwork.phase === 'completed'
+  const tab = props.tab === 'result' && !finished ? 'graph' : props.tab
   const count = teamwork.tasks.filter(({ status }) => status !== 'skipped').length
   const primary = findPrimaryTask(teamwork)
 
@@ -202,7 +203,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
         </header>
         <div className={classNames('teamwork-panel-body', tab)}>
           {tab === 'files' && <FileChangeList changes={teamwork.changes} providers={teamwork.providers} onOpen={props.onOpenChange} />}
-          {tab === 'result' && <ScrollArea>{primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" /> : props.result ?? <EmptyResult label="此文件暂不支持预览" />}</ScrollArea>}
+          {tab === 'result' && <ScrollArea>{primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" /> : props.result ?? <ResultInFolder onOpenFolder={props.onOpenFolder} />}</ScrollArea>}
           {tab === 'graph' && (selected
             ? <TaskDetail key={selected.id} {...props} task={selected} onBack={() => props.onSelectTask(undefined)} />
             : <TeamworkGraph {...teamwork} finished={finished} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}

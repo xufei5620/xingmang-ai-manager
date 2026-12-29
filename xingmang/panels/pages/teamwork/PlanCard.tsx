@@ -64,7 +64,7 @@ export function PlanCard({ teamwork, onChangeProvider, onRemoveTask, onReviewCha
       {consent !== null && (
         <div className="teamwork-plan-consent">
           <p>{consent}</p>
-          <p>写入其他文件、删除文件和运行命令前，仍需您确认</p>
+          <p>{teamwork.permissionMode === 'ask' ? '写入其他文件、删除文件和运行命令前，仍需您确认' : '删除文件和运行命令前，仍需您确认'}</p>
         </div>
       )}
       {startBlockedReason && <div className="teamwork-plan-notice" role="status"><Icon name="info" size={15} />{startBlockedReason}</div>}

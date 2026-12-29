@@ -12,10 +12,13 @@ export interface SignedOutShellProps {
   overHero?: boolean
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   children: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
+  /** 打开「设置 › 数据隐私」。 */
+  onOpenPrivacy?(): void
 }
 
 const focusableSelector = [
@@ -85,9 +88,11 @@ export function SignedOutShell(props: SignedOutShellProps) {
       overHero={props.overHero}
       windowActions={props.windowActions}
       maximized={props.maximized}
+      fullScreen={props.fullScreen}
       overlays={props.overlays}
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
+      onOpenPrivacy={props.onOpenPrivacy}
       onKeyDown={containSignedOutKeyboardFocus}
     >
       <main className={classNames('xm-signed-out', props.overHero && 'over-hero')}>

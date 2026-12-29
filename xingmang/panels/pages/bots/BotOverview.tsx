@@ -1,7 +1,7 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
 import type { UiDomainError } from '../../../core/common'
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -14,8 +14,8 @@ import type { ActionResult, BotsActions, MailBot, RequestDraft, SuggestedKind } 
 
 export const suggestedBots: Readonly<Record<SuggestedKind, { readonly name: string; readonly description: string; readonly action: string }>> = {
   mail: { name: '邮件助手', description: '每天早上汇总待回复和即将到期的邮件', action: '连接邮箱' },
-  news: { name: '每日资讯', description: '按关注主题每日精选资讯，附原文链接', action: '设置关注主题' },
-  tidy: { name: '文件整理', description: '自动整理文件夹，执行前先确认方案', action: '选择文件夹' },
+  news: { name: '每日资讯', description: '按关注主题精选资讯，附原文链接', action: '设置关注主题' },
+  tidy: { name: '文件整理', description: '生成整理方案，你确认后再移动文件', action: '选择文件夹' },
 }
 
 const examples = ['每天 21:30 汇总销售表', '每天生成 10 道口算题', '每月 1 日汇总支出']
@@ -25,7 +25,8 @@ interface DescribeBoxProps {
   failedRequest?: string
   requestDraft?: RequestDraft
   voiceButton?: ReactNode
-  onDescribe(request: string): ActionResult
+  describing?: boolean
+  actions: BotsActions
 }
 
 type RequestStatus =
@@ -49,13 +50,15 @@ function sameRequest(text: string, returned: string): boolean {
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, actions, requestDraft, describing }: DescribeBoxProps) {
   // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
   const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
   const [request, setRequest] = useState(returned ?? '')
   const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
   const [readAttempt, setReadAttempt] = useState(0)
   const latestWrite = useRef<Promise<boolean> | null>(null)
+  const cancelSubmit = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => () => { cancelSubmit.current?.() }, [])
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
@@ -80,7 +83,8 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       if (!reply.ok) {
         setStatus({ kind: 'unreadable', reason: requestFailure(reply.error) })
       } else if (returned !== undefined && (reply.data === null || !sameRequest(reply.data, returned))) {
-        change(returned)
+        setRequest(returned)
+        void save(drafts, returned)
       } else {
         setRequest(reply.data ?? '')
         setStatus({ kind: 'saved' })
@@ -107,6 +111,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
   }
 
   function change(text: string) {
+    if (describing) actions.onEditRequest?.()
     setRequest(text)
     if (!requestDraft || (status.kind === 'unreadable' && text.trim() === '' && returned === undefined)) return
     void save(requestDraft, text)
@@ -125,13 +130,21 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (!busy && !empty) run(async () => {
+    if (!busy && !empty && !describing) run(async () => {
       // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
       if (requestDraft && status.kind !== 'saved') {
         const writing = latestWrite.current ?? save(requestDraft, request)
-        if (!await writing) return
+        // 切页仍然保存原文，但不能等到客户已经离开才开始生成。
+        cancelSubmit.current = () => {
+          cancelSubmit.current = null
+          actions.onNotify({ text: '已取消生成配置，未发送请求。' })
+        }
+        const saved = await writing
+        if (!cancelSubmit.current) return
+        cancelSubmit.current = null
+        if (!saved) return
       }
-      await onDescribe(request.trim())
+      await actions.onDescribe(request.trim())
     })
   }
   return (
@@ -139,8 +152,9 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       <form className="bots-describe" onSubmit={submit}>
         <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
         {voiceButton}
-        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
+        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy || describing}><Icon name="arrow-up" size={20} /></button>
       </form>
+      {describing && <p role="status">正在生成配置，请稍候。</p>}
       {status.kind === 'unreadable' && (
         <p role="status">上次的描述没有读出来。{status.reason} <Button disabled={busy} onClick={() => {
           setStatus({ kind: 'reading' })
@@ -181,7 +195,7 @@ export function SuggestedBots({ kinds, onAdd }: { kinds: ReadonlyArray<Suggested
 export const presetKinds: ReadonlyArray<SuggestedKind> = ['mail', 'news', 'tidy']
 
 /** 一个 Bot 都没有时看到的：现成的几只已经站好了。 */
-export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft }) {
+export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describing }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft; describing?: boolean }) {
   const birds = kinds.map((kind): PerchedBird => ({ id: kind, avatar: kind, pose: 'rest', name: suggestedBots[kind].name, tone: 'quiet', statusLabel: suggestedBots[kind].action, onOpen: () => actions.onAddSuggested(kind) }))
   return (
     <ScrollArea>
@@ -201,7 +215,7 @@ export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kind
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
+          <DescribeBox voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
         </div>
       </div>
     </ScrollArea>

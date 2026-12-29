@@ -281,7 +281,7 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
     turn.pending = null
     emit({
       origin, sessionRevision: turn.input.lease.sessionRevision, conversationId: turn.input.conversationId, turnId: turn.turnId,
-      clientRequestId: turn.input.clientRequestId, type: 'request-closed', requestId: pending.request.requestId,
+      clientRequestId: turn.input.clientRequestId, type: 'request-closed', requestId: pending.request.requestId, confirmed: true,
     })
     pending.reply(value as never)
   }

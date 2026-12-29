@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useFading } from './use-fading'
 
 export interface ToastMessage {
   text: string
@@ -10,9 +11,15 @@ export interface ToastMessage {
   important?: boolean
   /** 同一份监听函数代表同一个有效期，到期时连排队的也一起撤回。 */
   until?(remove: () => void): () => void
+  /** 只有绑定了归属的操作才传。失效时收走这一条，不能连带关掉后来弹出的提示。 */
+  signal?: AbortSignal
 }
 
-const visibleMilliseconds = 4200
+/** 字多的多留一会儿，带按钮的再多留一点：提示在窗口最底下，客户要先看见它，再读完，再挪过去点。 */
+export function readingMilliseconds({ text, detail = '', actionLabel }: ToastMessage): number {
+  const reading = 1400 + Array.from(text + detail).length * 140
+  return Math.min(12_000, Math.max(4200, reading) + (actionLabel ? 1800 : 0))
+}
 
 /** 引号里的名字太长时收短中间：开头认得出是哪个，结尾留着文件类型，后面的原因也还在提示条里。 */
 export function shortenQuotedNames(text: string): string {
@@ -36,15 +43,17 @@ export const emptyToastLine: ToastLine = { waiting: [] }
  * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
+  if (message.signal?.aborted) return line
   const { shown, waiting } = line
   if (message.actionLabel) return { shown: message, waiting: shown?.important && !shown.actionLabel ? [shown, ...waiting] : waiting }
   if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
-  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important)) return line
+  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important && toast.signal === message.signal)) return line
   const before = message.important ? waiting.findIndex((item) => !item.important) : -1
   return { shown, waiting: before < 0 ? [...waiting, message] : [...waiting.slice(0, before), message, ...waiting.slice(before)] }
 }
 
-export function dismissToast({ waiting: [shown, ...waiting] }: ToastLine): ToastLine {
+export function dismissToast(line: ToastLine): ToastLine {
+  const [shown, ...waiting] = line.waiting.filter((toast) => !toast.signal?.aborted)
   return { shown, waiting }
 }
 
@@ -94,26 +103,26 @@ export function useToast() {
   const [queue] = useState(() => createToastQueue(setToast))
   useEffect(() => queue.dispose, [queue])
   const dismiss = useCallback(() => { if (toast) queue.dismiss(toast.key) }, [queue, toast])
+  useEffect(() => {
+    const signal = toast?.signal
+    if (!signal) return
+    if (signal.aborted) return dismiss()
+    signal.addEventListener('abort', dismiss)
+    return () => signal.removeEventListener('abort', dismiss)
+  }, [toast, dismiss])
   return { toast, show: queue.show, dismiss }
 }
 
-/** 鼠标或键盘停在上面时不收走，来得及点“撤销”。 */
+/** 在窗口最底下那一条里，不压着页面。 */
 export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss(): void }) {
-  const [held, setHeld] = useState(false)
-  useEffect(() => {
-    if (held) return undefined
-    const timer = window.setTimeout(onDismiss, visibleMilliseconds)
-    return () => window.clearTimeout(timer)
-  }, [held, onDismiss])
+  const fading = useFading(readingMilliseconds(message), onDismiss)
   return (
-    <div className="xm-toast" role="status" onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
+    <div className="xm-toast" role="status" {...fading}>
       <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>
         {message.important ? message.text : shortenQuotedNames(message.text)}
         {message.detail && <span style={{ display: 'block' }}>{message.detail}</span>}
       </span>
-      {message.actionLabel
-        ? <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>
-        : <i />}
+      {message.actionLabel && <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>}
     </div>
   )
 }

@@ -1232,7 +1232,8 @@ export function createDeepSeekNativeChatAdapter(
   async function respondApproval(
     input: NativeChatRespondApprovalInput,
   ): Promise<NativeChatRespondApprovalResult> {
-    const trackedSessionId = approvalToSessionId.get(input.approvalId)
+    const { approvalId, decision } = input
+    const trackedSessionId = approvalToSessionId.get(approvalId)
     const session = trackedSessionId ? sessions.get(trackedSessionId) : undefined
     if (!session || session.closing || trackedSessionId !== input.nativeSessionId) {
       throw new NativeChatAdapterError(
@@ -1240,20 +1241,22 @@ export function createDeepSeekNativeChatAdapter(
         NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
       )
     }
-    const decision = input.decision === 'allow-once' ? 'allow' : 'deny'
-    await deps.codexhostHost.respondApproval({
-      approvalId: input.approvalId,
-      decision,
+    const hostDecision = decision === 'allow-once' ? 'allow' : 'deny'
+    // The host may act before it replies. Even a lost or mismatched receipt
+    // must not make this approval available for a second dispatch.
+    approvalToSessionId.delete(approvalId)
+    session.activeTurn?.pendingApprovals.delete(approvalId)
+    const receipt = await deps.codexhostHost.respondApproval({
+      approvalId,
+      decision: hostDecision,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     })
-    approvalToSessionId.delete(input.approvalId)
-    session.activeTurn?.pendingApprovals.delete(input.approvalId)
     return {
-      approvalId: input.approvalId,
-      decision: input.decision,
-      accepted: true,
+      approvalId,
+      decision,
+      accepted: receipt?.approvalId === approvalId && receipt.decision === hostDecision,
     }
   }
 

@@ -54,7 +54,7 @@ export function resolveUpdateBubbleState({
   )
   // 「自动更新」勾选跟着提示气泡走：用户第一次看到「有新版本」时就能看到它、改它。
   // 这台电脑的更新通道不支持自动更新时不显示，免得勾了没用。
-  const autoUpdateToggle = Boolean(update?.autoUpdateSupported && settings && !update.error && !update.rollback)
+  const autoUpdateToggle = Boolean(update?.autoUpdateSupported && settings && !update.error && !update.rollback && !update.needsDownloadConfirmation)
   const autoUpdateOn = autoUpdateToggle && settings?.autoUpdate !== false
   const updateDiskText = belowRequired ? null : updateDiskShortfallText(update, autoUpdateOn)
   // 气泡上直接给下一步要点的那颗按钮（「侧栏改」第 2 条）：下好了就「重启并安装」，没开自动下载就「下载更新」。
@@ -115,7 +115,7 @@ export function useUpdateBubble({ native, update, setUpdate, settings, page, set
   }
   const retryUpdate = () => retryFailedUpdateStep(update?.failedStep, {
     check: () => runUpdate('重试更新', () => native.checkForUpdates()),
-    redownload: () => runUpdate('重试更新', () => redownloadUpdate(native)),
+    redownload: () => runUpdate('重试更新', () => redownloadUpdate(native, update)),
     confirmInstall: belowRequired
       ? () => runUpdate('检查更新', () => native.checkForUpdates())
       : openInstallConfirm,

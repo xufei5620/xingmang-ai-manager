@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { readBoundedFileDigest } from '../bounded-file'
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import {
@@ -25,6 +26,7 @@ const asidePrefix = 'after-'
 const noWords = '{"version":1,"draft":null}\n'
 // The read limit applies to the complete file, including the version, wrapper and newline.
 const draftEnvelopeBytes = Buffer.byteLength(noWords) - 'null'.length
+const replacementMarkerBytes = Buffer.byteLength(',"instead":""') + 64
 const maximumTextLength = 200_000
 const maximumDrafts = 500
 const maximumExtras = 64
@@ -76,13 +78,18 @@ interface Aside {
   readonly instead: string
 }
 
+/** Only the digest is needed while a newer file replaces this one. */
+interface ReplacedFile {
+  readonly sha256: string
+}
+
 interface Slot {
   readonly conversationId: string | null
   readonly file: string
   /** The newest words, null without any. */
   entry: Entry | null
   /** What is in the file, null without one. Undefined when that is not known, or nothing this version can read. */
-  written: string | null | undefined
+  written: string | ReplacedFile | null | undefined
   /** Undefined without a second file. */
   aside: Aside | undefined
   /** Read budget reserved for the second file while it counts or is being written. */
@@ -123,9 +130,10 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft): Entry {
+function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft, limit = maximumBytes): Entry {
   const draft: ChatDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(homeOverflow !== undefined && { homeOverflow }),
     ...(continuation && { continuation: packContinuation(continuation) }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
     ...(unconfirmedText ? {
@@ -133,11 +141,21 @@ function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras
     } : {}),
   }
   const json = JSON.stringify(draft)
-  return { draft, json, bytes: Buffer.byteLength(json) + draftEnvelopeBytes }
+  const bytes = Buffer.byteLength(json) + draftEnvelopeBytes
+  if (bytes <= limit || text !== '' || draft.extras || !unconfirmedText) return { draft, json, bytes }
+  // Changing a typed sentence into a pending send must fit even on a full shelf.
+  // This disk-only tuple saves enough for the largest safe repeat count without
+  // dropping any names, held questions or choices. A new typed draft never uses it.
+  const compact = JSON.stringify([conversationId, unconfirmedText, unconfirmedRepeats ?? 0, {
+    extras: draft.unconfirmedExtras, continuation: draft.continuation, heldQuestions: draft.heldQuestions,
+  }])
+  return { draft, json: compact, bytes: Buffer.byteLength(compact) + draftEnvelopeBytes }
 }
 
 /** A conversation does not list its folder. One where something has been typed since was not just begun when the app was killed. */
 function hasArrived(typed: ChatDraft, { text, unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
+  // A matching first part cannot account for the separate words typed offline.
+  if (typed.homeOverflow !== undefined) return false
   function listOf(extras: ChatDraft['extras']): string {
     return JSON.stringify((extras ?? []).flatMap(({ kind, name }) => kind === 'folder' ? [] : [[kind, name]]).sort())
   }
@@ -192,12 +210,27 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
 
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
+  const { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
+  if (homeOverflow !== undefined && (conversationId !== null || !isText(homeOverflow) || !text.trim() || !homeOverflow.trim()
+    || text.trimEnd().length + 1 + homeOverflow.length <= maximumTextLength
+    || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) return null
   if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
   if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+}
+
+/** Accept both versions of the disk record, never the compact form over IPC. */
+function parseStoredDraft(value: unknown): ChatDraft | null {
+  if (!Array.isArray(value)) return parseDraft(value)
+  const [conversationId, sent, repeats, details] = value
+  if (value.length !== 4 || !isText(sent) || !sent || typeof repeats !== 'number' || !isRecord(details)
+    || Object.keys(details).some(key => !['extras', 'continuation', 'heldQuestions'].includes(key))) return null
+  return parseDraft({
+    conversationId, text: '', unconfirmedText: sent, unconfirmedRepeats: repeats,
+    unconfirmedExtras: details.extras, continuation: details.continuation, heldQuestions: details.heldQuestions,
+  })
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -232,8 +265,8 @@ function asideOf(file: string): string {
   return path.join(path.dirname(file), asidePrefix + path.basename(file))
 }
 
-function digest(content: string): string {
-  return createHash('sha256').update(content).digest('hex')
+function digest(content: string | ReplacedFile): string {
+  return typeof content === 'string' ? createHash('sha256').update(content).digest('hex') : content.sha256
 }
 
 function contentOf({ entry }: Pick<Slot, 'entry'>): string | null {
@@ -248,6 +281,7 @@ function counts({ written, aside }: Slot): boolean {
 /** What a restart would find. Undefined when that is not known. */
 function foundIn(slot: Slot): string | null | undefined {
   const found = counts(slot) ? slot.aside?.content : slot.written
+  if (found && typeof found !== 'string') return undefined
   return found === noWords ? null : found
 }
 
@@ -258,7 +292,7 @@ function isKept(slot: Slot): boolean {
 /** Whether the words on their way are on the disk. What has been typed since does not matter here. */
 function isSentKept(slot: Slot): boolean {
   const sent = slot.entry?.draft.unconfirmedText
-  return !sent || parseDraft(parseFile(foundIn(slot) ?? null)?.draft)?.unconfirmedText === sent
+  return !sent || parseStoredDraft(parseFile(foundIn(slot) ?? null)?.draft)?.unconfirmedText === sent
 }
 
 /** With the names of all files for one that has yet to be read. */
@@ -366,12 +400,14 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
       }
     }
     // The same words as back then, once more: the second file would count again.
-    if (content !== null && content !== slot.written && slot.aside?.instead === digest(content)) {
+    const unchanged = slot.written && typeof slot.written !== 'string'
+      ? content !== null && slot.written.sha256 === digest(content) : content === slot.written
+    if (content !== null && !unchanged && slot.aside?.instead === digest(content)) {
       // The only one left has to say something newer first.
       if (counts(slot)) return false
       await dropAside(slot)
     }
-    if (content !== slot.written) await store(slot.file, content)
+    if (!unchanged) await store(slot.file, content)
     slot.written = content
     await dropAside(slot)
     return true
@@ -396,6 +432,7 @@ async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): 
   try {
     await store(asideOf(slot.file), file)
     slot.aside = { content, instead }
+    if (written !== null) slot.written = { sha256: instead }
     slot.asideBytes = entry ? bytes : undefined
   } catch (error) {
     slot.asideBytes = previous
@@ -406,25 +443,41 @@ async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): 
 
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
-  const content = await readFile(slot.file, limit)
   const second = slot.aside ? await readFile(asideOf(slot.file), limit) : null
   const beside = parseFile(second)
   const unpack = (value: unknown) => {
-    const draft = parseDraft(value)
-    return draft?.conversationId === slot.conversationId ? pack(draft) : null
+    const draft = parseStoredDraft(value)
+    return draft?.conversationId === slot.conversationId ? pack(draft, Array.isArray(value) ? 0 : maximumBytes) : null
   }
+  const entry = unpack(beside?.draft)
+  const instead = typeof beside?.instead === 'string' ? beside.instead : ''
+  // Only an explicit null means deleted. A damaged record must not clear a valid original.
+  const validAside = (entry !== null || beside?.draft === null) && typeof beside?.instead === 'string'
+    && (instead === '' || /^[0-9a-f]{64}$/.test(instead))
+  const content = await readFile(slot.file, limit).catch(async error => {
+    // A long obsolete file must not consume the space of its short replacement.
+    // The digest reader verifies the file identity and the absolute size limit,
+    // without bringing all the old words into memory. A mismatch stays unread.
+    if (!(error instanceof SafeDataReadLimitError) || !validAside || !instead || findReparseComponent(slot.file)) throw error
+    const { sha256 } = await readBoundedFileDigest(slot.file, maximumBytes, label)
+    if (sha256 !== instead) throw error
+    return { sha256 }
+  })
   // Forgotten while it was being read.
   if (slot.settled) return
   if (slot.aside) {
-    const entry = unpack(beside?.draft)
-    slot.aside = { content: contentOf({ entry }), instead: typeof beside?.instead === 'string' ? beside.instead : '' }
-    if (beside && (content === null || slot.aside.instead === digest(content))) {
+    // A missing primary lets its replacement stand alone. An unsafe or
+    // oversized primary also reads as null, but cannot be assumed missing.
+    if (validAside && content === null && (findReparseComponent(slot.file) || assertSafeDataFile(slot.file, label))) throw new Error('unread')
+    slot.aside = { content: contentOf({ entry }), instead: validAside ? instead : '' }
+    if (validAside && (content === null || instead === digest(content))) {
       slot.entry = entry
       slot.asideBytes = entry && second ? Buffer.byteLength(second) : undefined
-      slot.written = content
+      slot.written = content === null ? null : { sha256: instead }
       return
     }
   }
+  if (content !== null && typeof content !== 'string') throw new Error('unread')
   slot.entry = unpack(parseFile(content)?.draft)
   slot.written = slot.entry || content === noWords ? content : undefined
 }
@@ -559,8 +612,9 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
-      const next = draft.text.trim() || draft.unconfirmedText || draft.extras?.length || draft.continuation?.retryText || draft.heldQuestions?.length ? pack(draft) : null
       const room = roomFor(shelf, slot)
+      const limit = room.bytes - (slot.asideBytes ? replacementMarkerBytes : 0)
+      const next = draft.text.trim() || draft.unconfirmedText || draft.extras?.length || draft.continuation?.retryText || draft.heldQuestions?.length ? pack(draft, limit) : null
       // Refusing an edit must not schedule a deletion or replace a pending write.
       if (next && (room.drafts <= 0 || next.bytes > room.bytes)) return { kept: false, problem: 'no-room' }
       const settles = !next || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
@@ -602,14 +656,14 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
       const index = await store.read(lease).catch(() => null)
       const gone = index ? found.drafts.flatMap(({ conversationId: id }) => id !== null && !index.conversations.some(({ conversationId }) => conversationId === id) ? [id] : []) : []
       if (gone.length) await drafts.forget(owner, gone)
-      return { ...found, owner, maxTextLength: maximumTextLength, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
+      return { ...found, owner, maxTextLength: maximumTextLength, supportsHomeOverflow: true, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
     }),
     // Goes by whose words they are and not by the login of the moment. Somebody
     // whose login has run out is still typing into their own page; once another
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

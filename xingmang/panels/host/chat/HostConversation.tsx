@@ -5,7 +5,7 @@ import type { ConversationHeader } from '../../pages/conversation/ConversationFr
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
-import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { canHoldQuestion, isMissingImage, retryImageConflict, retryProvider, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -27,6 +27,7 @@ export interface HostConversationProps {
   onChooseFolder?(): Promise<void>
   onNewConversation(): void
   onRecharge(): void
+  onOpenDisabledKeys(): void
   onSignIn(): void
   /** 去安装、配置 AI 的那一页。 */
   onOpenAgents(): void
@@ -37,8 +38,10 @@ export interface HostConversationProps {
   onNotify(text: string): void
 }
 
-/** 系统里双击就能打开看的。程序、脚本不在里面，免得 AI 写的东西被一点就运行。 */
-const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
+/** 仅供没有主程序判定的旧记录使用。 */
+function legacySystemOpenable(path: string): boolean {
+  return /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i.test(path)
+}
 
 export function HostConversation(props: HostConversationProps) {
   return <ConversationVisit key={props.conversationId} {...props} />
@@ -51,32 +54,39 @@ function ConversationVisit(props: HostConversationProps) {
   const view = state.conversations[id]
   const detail = view?.detail
   const movingFolder = state.folderMove?.from === id
+  const deepSeek = state.providers.find(candidate => candidate.id === 'dsh')
 
   useEffect(() => {
     chat.open(id)
-  }, [chat, id])
+  }, [chat, id, deepSeek])
   useFreshSkills(chat, id)
 
   const known = detail ?? state.list.items.find(({ conversationId }) => conversationId === id) ?? props.summary
   const providerId = known?.providerId ?? state.providerId
-  const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
+  const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
   const imageConflict = view && retryImageConflict(view, provider)
-  const retryHint = retry && (imageConflict
-    ? '请换一个能看图片的模型，或点「不重试了」'
+  const replacement: 'none' | 'ready' | 'choose' | undefined = view?.outgoing?.refusedModel
+    ? !provider.models.length ? 'none' : chat.choiceFor(id).modelId ? 'ready' : 'choose'
+    : undefined
+  const retryHint = retry && (replacement === 'none' ? '消息未发送，原话和附件仍在上方'
+    : replacement === 'choose' ? '请选择其他模型，再重试原消息'
+    : imageConflict ? '请换一个能看图片的模型，或点「不重试了」'
     : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
 
   function retryControls(item?: ChatHeldQuestion) {
     const missing = (item ? chat.heldMissing(item) : view?.outgoingMissing) ?? []
     const needsImage = missing.some(isMissingImage)
     return {
+      order: chat.retryOrder(id, item),
       missing: describeMissing(missing),
       onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
       onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
-      onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
+      replacement: item ? undefined : replacement,
+      onChangeModel: !item && (imageConflict || replacement === 'choose') ? () => chat.selectRetryModel(id) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
   }
@@ -122,7 +132,7 @@ function ConversationVisit(props: HostConversationProps) {
       questionLog={view?.questionLog}
       rechargedBalanceLabel={view?.rechargedBalanceLabel}
       diffs={view?.diffs ?? {}}
-      isSystemOpenable={(path) => openableExtensions.test(path)}
+      isSystemOpenable={legacySystemOpenable}
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
@@ -154,6 +164,7 @@ function ConversationVisit(props: HostConversationProps) {
               if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
               return chat.resend(id)
             case 'recharge': return props.onRecharge()
+            case 'enable-key': return props.onOpenDisabledKeys()
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()

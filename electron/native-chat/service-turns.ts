@@ -11,7 +11,9 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { changes, checkRoom, indexEntry, preferences, updated } from './service-conversations'
+import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
+import { changes, checkRoom, indexEntry, needsDeepSeekSelection, preferences, updated } from './service-conversations'
+import { fileChangeProofs } from './service-files'
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
 import type { ChatRoom, ChatRooms } from './service-rooms'
@@ -20,6 +22,8 @@ import type { NativeChatAttachments } from './service-attachments'
 import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServicePreferences, ServiceProviderId } from './service-model'
+import type { NativeChatAccountModels } from './service-runtime-groups'
+import { DeepSeekGroupChoiceRequired } from './service-runtime-errors'
 import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -54,7 +58,7 @@ export interface NativeChatTurnExtras {
   /** Already checked by the caller. */
   readonly images?: readonly { readonly mimeType: NativeChatSupportedImageMime; readonly bytes: Buffer }[]
   /** Exactly the events of this turn, also while the account is being changed. */
-  onEvent?(event: ChatDomainEvent): void
+  onEvent?(event: ChatDomainEvent, receipt?: 'confirmed'): void
   onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null): void
   /** The last call for this turn. Only `toolClosed` proves that the tool can no longer touch a file. */
   onSettled?(result: { readonly toolClosed: boolean; readonly progress: boolean }): void
@@ -68,7 +72,9 @@ interface TurnDeps {
   catalog: NativeChatCatalog
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
+  selectDeepSeekGroup?: NativeChatAccountModels['selectDeepSeekGroup']
   openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log']
+  onUnrecognizedApproval?(providerId: ServiceProviderId, signature: string): void
   onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
 }
@@ -192,6 +198,7 @@ function begin(
   let progress = false
   let toolClosed = false
   let answer = ''
+  let proofs: string[] | undefined
   let terminal: NativeChatStreamResult | undefined
   let closing: Promise<void> | undefined
   let stopWork: Promise<void> | undefined
@@ -218,8 +225,8 @@ function begin(
     })
   }
 
-  function observe(event: ChatDomainEvent) {
-    try { extras.onEvent?.(structuredClone(event)) } catch { /* A caller cannot stop a turn by failing. */ }
+  function observe(event: ChatDomainEvent, receipt?: 'confirmed') {
+    try { extras.onEvent?.(structuredClone(event), receipt) } catch { /* A caller cannot stop a turn by failing. */ }
   }
 
   function measured(step: NativeChatTiming['step']) {
@@ -307,6 +314,7 @@ function begin(
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
+              fileChangeProofs: proofs,
               nativeTurnId, reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
               failure: result?.status === 'failed' ? result.error : undefined, startedAt,
             })
@@ -344,7 +352,9 @@ function begin(
     answer = stream.answer()
     progress = stream.hasProgress()
     room.failed = result.status === 'failed'
-    room.messages.push(...stream.messages())
+    const messages = stream.messages()
+    proofs = fileChangeProofs(room.record, messages)
+    room.messages.push(...messages)
     room.usage = stream.usage()
     // An older answer must not pass for the result of this turn.
     room.answer = result.status === 'completed' ? { text: stream.answer(), turnId: room.live.turnId } : undefined
@@ -406,13 +416,26 @@ function begin(
     await unlessStopped(folders.confirm(lease, record))
     check()
     const { providerId, projectPath } = record
-    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
+    if (needsDeepSeekSelection(record) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
+    let resume = deepSeekResumeFor(record, input.modelId)
+    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath, resume)))
     check()
     if (input.skillIds && !options.skillSupport.supported) reject('SKILL_UNSUPPORTED')
     const selection = preferences(options, scope.now())
-    const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
     const attached = deps.attachments.sizeOf(lease, request.attachmentIds) + attachments.reduce((total, item) => total + item.sizeBytes, 0)
     if (!sizes.fits(conversationId, input.text, attached)) reject('ATTACHMENT_LIMIT_EXCEEDED', conversationTooLargeMessage)
+    if (resume && !resume.deepSeekGroupHash && deps.selectDeepSeekGroup) {
+      if (!selection.modelId || !sameChatModel(providerId, resume.modelId, selection.modelId)) reject('MODEL_UNAVAILABLE')
+      const picked = await unlessStopped(deps.selectDeepSeekGroup({
+        lease, origin, signal: controller.signal, modelId: selection.modelId,
+      }))
+      check()
+      if (!picked) throw new DeepSeekGroupChoiceRequired()
+      if (!sameChatModel(providerId, resume.modelId, picked.modelId)) reject('MODEL_UNAVAILABLE')
+      resume = picked
+      selection.modelId = picked.modelId
+    }
+    const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
@@ -426,14 +449,19 @@ function begin(
       files.set(ref.attachmentId, content)
     }
     runtime = deps.createRuntime({
-      lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal,
+      lease, providerId, conversationId, deepSeekResume: resume, isCurrent: () => current() && !stopping && !terminal,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues, log: deps.openLog(providerId),
     })
-    await unlessStopped(runtime.beginTurn({ requestId, modelId }))
+    const previousGroup = sameChatModel(providerId, record.modelId, modelId)
+      ? record.deepSeekGroupHash ?? resume?.deepSeekGroupHash : undefined
+    const binding = await unlessStopped(runtime.beginTurn({
+      requestId, modelId, ...(previousGroup ? { deepSeekGroupHash: previousGroup } : {}),
+      ...(resume && (!previousGroup || resume.requireSingleDeepSeekGroup) ? { requireSingleDeepSeekGroup: true } : {}),
+    }))
     check()
     await unlessStopped(folders.confirm(lease, record))
     check()
@@ -462,9 +490,17 @@ function begin(
     startedAt = scope.now()
     stream = createNativeChatStream({
       ...context, providerId,
+      ...(origin === 'home' ? { projectPath } : {}),
       isCurrent: () => room.live?.turnId === turnId,
-      emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
-      contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
+      emit: event => {
+        // A failure can precede the send receipt. Keep the original reason and
+        // the anti-replay progress flag, but distinguish them from acceptance.
+        const update = !acknowledged && (event.type === 'turn-failed' || event.type === 'turn-stopped')
+          ? { ...event, sendUnconfirmed: true as const } : event
+        observe(update)
+        if (scope.isCurrent(lease)) scope.emit(update)
+      },
+      contextWindowTokens: options.models.find(model => sameChatModel(providerId, model.id, modelId))?.contextWindowTokens,
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: startedAt, status: 'completed',
         ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),
@@ -474,8 +510,9 @@ function begin(
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       unattended: origin === 'remote' || origin === 'automation', plans: origin === 'home',
-      emit: event => { observe(event); scope.emit(event) },
+      emit: (event, receipt) => { observe(event, receipt); scope.emit(event) },
       onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
+      onUnrecognizedApproval: signature => deps.onUnrecognizedApproval?.(providerId, signature),
       onQuestion: (request, given, state) => {
         const message = buildQuestionNote(request, given, `${turnId}-question-${request.requestId}`, state)
         stream?.note(message)
@@ -504,7 +541,7 @@ function begin(
           (nativeTurnId && result.turnId !== nativeTurnId)) reject('TURN_MISMATCH')
       nativeTurnId = result.turnId
     }
-    await log.write('accepted', { nativeTurnId })
+    await log.write('accepted', { nativeTurnId, ...binding })
     acknowledged = true
     if (current()) {
       stream.start()

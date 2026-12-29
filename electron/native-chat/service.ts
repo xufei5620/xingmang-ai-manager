@@ -1,5 +1,6 @@
 import os from 'node:os'
 import path from 'node:path'
+import { createPendingActions } from '../pending-actions'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { resolveHarnessDirectories } from '../harness-directories'
@@ -8,6 +9,8 @@ import { createNativeChatGuard, type NativeChatGuard, type NativeChatGuardOption
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
+  ChatConversationDetail,
+  ChatCreateConversationInput,
   ChatDomainService,
   ChatInteractiveResponseInput,
   ChatInteractiveResponseResult,
@@ -18,7 +21,8 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, createConversations } from './service-conversations'
 import { buildConversationMarkdown, exportFileName } from './service-export'
-import { createNativeChatFolders } from './service-folders'
+import { createChatFileMethods } from './service-files'
+import { createNativeChatFolders, type NativeChatProjectTarget } from './service-folders'
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
@@ -34,13 +38,17 @@ import {
 import type { NativeChatTiming } from './types'
 
 export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
+export type { ChooseDeepSeekGroup } from './service-runtime-groups'
 
-/** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
+/** Main process only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   /** What the customer has picked, without using the selection up. Carries the full path. */
   inspectFolder(folderId: string | null): Promise<ChatResult<{ projectPath: string; projectFolder: ChatProjectFolderRef }>>
+  checkProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ available: boolean }>>
+  openProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ opened: true }>>
+  createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): Promise<ChatResult<ChatConversationDetail>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
@@ -100,9 +108,11 @@ export interface NativeChatService extends ChatDomainService {
 
 interface Host {
   currentLease(): UiAccountLease | null
-  chooseFolder(): Promise<string | null>
+  chooseFolder(confirmWorkspace?: string): Promise<string | null>
   /** Shows a folder in the file manager of the system. */
   openFolder?(directory: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
+  openFile?(file: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
+  revealFile?(file: string): void | Promise<void>
   /** Shows the save dialog and writes the file. False if the customer changed their mind. */
   saveExport?(fileName: string, markdown: string): Promise<boolean>
   /** Without it no files can be added to a message. */
@@ -110,7 +120,7 @@ interface Host {
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
-  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
+  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'selectDeepSeekGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
     /** Conversations that must never show up in the list on the home page keep their own index. */
     hidden?: boolean
     /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
@@ -160,6 +170,8 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   return createChatDomain({
     currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport,
     openFolder: options.openFolder && (directory => options.openFolder!(directory, options.windowsExecutionMode)),
+    openFile: options.openFile && (file => options.openFile!(file, options.windowsExecutionMode)),
+    revealFile: options.revealFile,
     attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
     drafts: options.hidden ? undefined : createNativeChatDrafts(root),
@@ -168,7 +180,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
     store: createNativeChatIndexStore(options.hidden ? hiddenRoot : root),
     keepRecords: options.hidden ? hiddenRecords : undefined,
-    listAccountModels: models.listAccountModels,
+    listAccountModels: models.listAccountModels, selectDeepSeekGroup: models.selectDeepSeekGroup,
     createRuntime: createNativeChatRuntimeFactory({
       ...options, ...models, claudeTools,
       // What the customer wrote for their own conversations is not meant for the ones the app runs by itself.
@@ -183,6 +195,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
 interface ChatDependencies extends Host {
   store: NativeChatIndexStore
   listAccountModels: NativeChatCatalogDeps['listAccountModels']
+  selectDeepSeekGroup?: NativeChatRuntimeDependencies['selectDeepSeekGroup']
   defaultProjectPath(lease: UiAccountLease): string
   createRuntime: NativeChatRuntimeFactory
   keepRecords?: number
@@ -204,6 +217,7 @@ async function unsupported(): Promise<ChatResult<never>> {
 export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const { store, createRuntime } = deps
   const scope = createChatScope(deps.currentLease, deps.now)
+  const exportOnce = createPendingActions()
   const attachments = createNativeChatAttachments(scope, deps.attachments)
   const checks = new Set<NativeChatGuard>()
   function openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log'] {
@@ -228,9 +242,9 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       checkRoom(entry, room)
       return folders.verify(lease, entry)
     },
-    async readOptions(lease, providerId, projectFolder) {
+    async readOptions(lease, providerId, projectFolder, deepSeekResume) {
       scope.check(lease)
-      const runtime = createRuntime({ lease, providerId, conversationId: null, isCurrent: () => scope.isCurrent(lease) })
+      const runtime = createRuntime({ lease, providerId, conversationId: null, deepSeekResume, isCurrent: () => scope.isCurrent(lease) })
       const guard = createNativeChatGuard(runtime.adapter, { initialSessionRevision: lease.sessionRevision })
       checks.add(guard)
       try {
@@ -243,8 +257,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming })
-  const { restore, ...conversations } = createConversations({
+  const turns = createTurns({
+    scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming,
+    selectDeepSeekGroup: deps.selectDeepSeekGroup,
+    onUnrecognizedApproval(providerId, reason) {
+      try { deps.log?.('native-chat.approval.unrecognized', { providerId, reason }) } catch { /* The card must still open. */ }
+    },
+  })
+  const { restore, createProjectConversation, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
     async forkSession(lease, conversationId, projectFolder, source) {
       // No beginTurn: the copy must never acquire a credential or be able to ask the model.
@@ -275,10 +295,22 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     const found = validId(id) ? rooms.rooms.get(id) : undefined
     return found ?? reject('CONVERSATION_NOT_FOUND')
   }
+  async function openFolder(directory: string) {
+    if (!deps.openFolder) reject('UNSUPPORTED')
+    try {
+      await deps.openFolder(directory)
+    } catch {
+      reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
+    }
+    return { opened: true as const }
+  }
   const hosted: NativeChatHostedAccess = {
     submitTurn: turns.submitTurn, respond: turns.respond,
     grantFolder: projectPath => scope.scoped(async lease => take(folders.grant(lease, projectPath))),
     inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
+    checkProjectFolder: target => scope.scoped(async lease => ({ available: folders.inspectProject(lease, target) !== null })),
+    openProjectFolder: target => scope.scoped(lease => openFolder(folders.inspectProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND'))),
+    createProjectConversation,
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
@@ -333,34 +365,30 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, store, drafts),
-    openProjectFolder: input => scope.scoped(async lease => {
-      checkFields(input, ['folderId'])
-      if (!deps.openFolder) reject('UNSUPPORTED')
-      const directory = take(folders.locate(lease, validId(input.folderId) ? input.folderId : reject('INVALID_INPUT')))
-      try {
-        await deps.openFolder(directory)
-      } catch {
-        reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
-      }
-      return { opened: true as const }
-    }),
+    ...createChatFileMethods({ scope, rooms, folders, store, openFolder: deps.openFolder, openFile: deps.openFile, revealFile: deps.revealFile }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
-      if (!deps.saveExport) reject('UNSUPPORTED')
-      const opened = validId(input.conversationId) ? await rooms.open(lease, input.conversationId) : undefined
-      if (!opened) reject('CONVERSATION_NOT_FOUND')
-      const all: ChatMessageRecord[] = []
-      let before: string | undefined
-      do {
-        const { messages, historyPagination } = await rooms.page(lease, opened, before, 200)
-        all.unshift(...messages)
-        before = historyPagination?.nextBeforeMessageId ?? undefined
-        if (all.length > 20_000) reject('CONVERSATION_READ_FAILED', '这段对话过长，暂时无法导出。')
-      } while (before)
-      scope.check(lease)
-      const { title, projectPath } = opened.record
-      const markdown = buildConversationMarkdown(title, all, buildHistoryPathScope([projectPath], deps.homeFolder ?? os.homedir()))
-      return { canceled: !await deps.saveExport(exportFileName(title), markdown) }
+      const { saveExport } = deps
+      if (!saveExport) reject('UNSUPPORTED')
+      const { conversationId } = input
+      if (!validId(conversationId)) reject('CONVERSATION_NOT_FOUND')
+      const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, conversationId])
+      return exportOnce(key, async () => {
+        const opened = await rooms.open(lease, conversationId)
+        if (!opened) reject('CONVERSATION_NOT_FOUND')
+        const all: ChatMessageRecord[] = []
+        let before: string | undefined
+        do {
+          const { messages, historyPagination } = await rooms.page(lease, opened, before, 200)
+          all.unshift(...messages)
+          before = historyPagination?.nextBeforeMessageId ?? undefined
+          if (all.length > 20_000) reject('CONVERSATION_READ_FAILED', '这段对话过长，暂时无法导出。')
+        } while (before)
+        scope.check(lease)
+        const { title, projectPath } = opened.record
+        const markdown = buildConversationMarkdown(title, all, buildHistoryPathScope([projectPath], deps.homeFolder ?? os.homedir()))
+        return { canceled: !await saveExport(exportFileName(title), markdown) }
+      }, () => reject('BACKEND_GUARD_BLOCKED', '正在导出这段对话，请稍等。'))
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
@@ -420,7 +448,6 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       attachments.clear()
     },
     ...attachments.methods,
-    getFileChangeDiff: unsupported, openFileChangeInSystemApp: unsupported, revealFileChangeInFolder: unsupported,
     openInNativeApp: unsupported, compactContext: unsupported,
     getVoiceInputState: unsupported, downloadVoiceModel: unsupported, cancelVoiceModelDownload: unsupported,
     openSystemMicrophoneSettings: unsupported, startVoiceInput: unsupported, stopVoiceInput: unsupported,

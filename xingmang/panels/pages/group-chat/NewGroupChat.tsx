@@ -26,18 +26,19 @@ interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'on
   draft: GroupChatDraft
   inspection: GroupChatFolderInspection | null
   busy?: boolean
+  starting?: boolean
 }
 
-export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, onDraftChange, onBrowseFolder, onUpload, onPasteFiles, onStart, onVoice }: NewGroupChatProps) {
+export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, starting, onDraftChange, onBrowseFolder, onUpload, onPasteFiles, onStart, onVoice }: NewGroupChatProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const folderButton = useRef<HTMLButtonElement>(null)
-  const box = useRef<HTMLDivElement>(null)
+  const box = useRef<HTMLFieldSetElement>(null)
   const { folder } = draft
   const project = folder.kind === 'project' ? projects.find(({ id }) => id === folder.folderId) : undefined
   const folderName = folder.kind === 'none' ? '不使用文件夹' : folder.kind === 'new' ? '新建文件夹' : project?.name ?? (inspection?.folderId === folder.folderId ? inspection.name : '所选文件夹')
   const notices = describeFolder(draft, inspection)
   const block = findStartBlock(draft, members, inspection)
-  const ready = block === undefined && !busy
+  const ready = block === undefined && !busy && !starting
 
   function sendOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
@@ -47,10 +48,10 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
 
   return (
     <div className="group-chat-new">
-      <h1>一次提问，多个 AI 同时作答</h1>
-      <div className="composer" ref={box}>
+      <h1>{starting ? <span role="status">正在发送</span> : '一次提问，多个 AI 同时作答'}</h1>
+      <fieldset className="composer" ref={box} disabled={starting} style={{ border: 0, minWidth: 0 }}>
         <AttachmentChips attachments={draft.attachments} onChange={(attachments) => onDraftChange({ attachments })} />
-        <div className="composer-input"><textarea value={draft.text} placeholder="输入你的需求" aria-label="输入你的需求" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, () => onPasteFiles(null))} /></div>
+        <div className="composer-input"><textarea value={draft.text} disabled={starting} placeholder="输入你的需求" aria-label="输入你的需求" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, () => onPasteFiles(null))} /></div>
         <MemberPicker named members={members} chosenIds={draft.providerIds} onChange={(providerIds) => onDraftChange({ providerIds })} />
         {notices.map((notice) => (
           <div key={notice.kind} className={classNames('group-chat-folder-notice', notice.kind === 'secrets' && 'quiet')} role="status">
@@ -74,14 +75,14 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
           {openFeatures.has('voice') && <IconButton icon="mic" iconSize={19} label="语音输入" onClick={() => onVoice(null)} />}
           <button type="button" className="composer-send" title={block ?? '发送'} aria-label="发送" disabled={!ready} onClick={onStart}><Icon name="arrow-up" size={20} /></button>
         </div>
-      </div>
-      {notices.length === 0 && (
+      </fieldset>
+      {!starting && notices.length === 0 && (
         <div className="group-chat-examples">
           {examples.map((example) => <button key={example} type="button" onClick={() => onDraftChange({ text: example })}>{example}</button>)}
         </div>
       )}
       <div className="group-chat-fan" aria-hidden="true">{samplePages.map((url) => <img key={url} src={url} alt="" />)}</div>
-      {menuOpen && (
+      {!starting && menuOpen && (
         <Popover compact anchor={folderButton} boundary={box} width={316} label="项目文件夹" onClose={() => setMenuOpen(false)}>
           <PopoverCard>
             <FolderMenu projects={projects} selected={folder} onBrowse={() => { setMenuOpen(false); onBrowseFolder() }} onSelect={(chosen) => { setMenuOpen(false); onDraftChange({ folder: chosen, includeSecretFiles: false, downloadCloudFiles: false }) }} />

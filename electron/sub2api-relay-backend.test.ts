@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createBillingAdapter } from './adapters/billing'
 import { createAccountWorkGate } from './account-work-gate'
 import { createSub2ApiRelayBackend } from './sub2api-relay-backend'
+import { KeyQuotaReadError } from './relay-backend'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
 import { sub2ApiManagedCliKeyProfiles } from './catalog'
 import { buildManagedCliKeyLimitUpdate, resolveManagedCliKeyLimits, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
@@ -432,6 +433,28 @@ describe('changeKeyQuota', () => {
     return { ...f, record, change: f.client.changeKeyQuota!, writes }
   }
 
+  it('preserves network and service failures from the initial read and sends no write', async () => {
+    const { state, change, writes } = await prepare()
+    const failure = new Error('read failed')
+    state.override = () => { throw failure }
+    const error = await change(input, vi.fn()).catch((cause: unknown) => cause)
+    expect(error).toMatchObject({ cause: { code: 'NETWORK', cause: failure } })
+    expect(error).toBeInstanceOf(KeyQuotaReadError)
+    state.override = () => new Response('', { status: 503 })
+    await expect(change(input, vi.fn())).rejects.toMatchObject({ cause: { code: 'UNAVAILABLE' } })
+    expect(writes()).toEqual([])
+  })
+
+  it('does not label a network failure after the PUT as a retryable read failure', async () => {
+    const { state, change, writes } = await prepare()
+    state.override = ({ init }) => {
+      if (init.method === 'GET' && writes().length > 0) throw new Error('lost readback')
+      return undefined
+    }
+    await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+    expect(writes()).toEqual([{ quota: 5.75 }])
+  })
+
   it.each([false, true])('sends only the fresh USD total, then verifies automatic recovery (unlimited %s)', async (unlimitedQuota) => {
     const { record, calls, state, change, writes } = await prepare({
       group_id: null, expires_at: '2034-03-04T05:06:07.321Z', quota_used: 4,
@@ -503,6 +526,12 @@ describe('changeKeyQuota', () => {
     const { change, writes } = await prepare({ status: 'active', quota_used: 0.1 })
     await expect(change({ ...input, remainQuota: 0.2 }, vi.fn())).resolves.toBe('saved')
     expect(writes()).toEqual([{ quota: 0.3 }])
+  })
+
+  it('preserves a representable decimal total even when binary subtraction loses cents', async () => {
+    const { change, writes } = await prepare({ status: 'active', quota_used: 999_999_999_999 })
+    await expect(change({ ...input, remainQuota: 0.1 }, vi.fn())).resolves.toBe('saved')
+    expect(writes()).toEqual([{ quota: 999_999_999_999.1 }])
   })
 
   it('does not replay an uncertain edit or trust the status from the PUT alone', async () => {

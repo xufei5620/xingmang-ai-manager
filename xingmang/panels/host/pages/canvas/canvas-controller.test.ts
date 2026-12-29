@@ -187,6 +187,95 @@ function shown(controller: Awaited<ReturnType<typeof open>>['controller']): (str
 
 const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], task: 'image', fromIds: [], referenceAssetIds: [], center: { x: 0, y: 0 } }
 
+describe('canvas controller, creating copies and templates once', () => {
+  it('guards the initial save and both template entry points, then allows retry after cancellation or failure', async () => {
+    const { controller, fake, texts } = await open()
+    controller.board.create()
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'a', { x: 0, y: 0 })], []) }))
+    const key = controller.getState().board!.key
+    fake.service.duplicateProject.mockResolvedValueOnce(uiErr('CANCELLED', '已取消'))
+    fake.service.saveTemplate.mockResolvedValueOnce(uiErr('WRITE_FAILED', '没有存上'))
+    const copying = controller.board.duplicate()
+    const saving = controller.board.saveTemplate()
+    expect(controller.getState().duplicatingBoards.has(key)).toBe(true)
+    expect(controller.getState().savingTemplates.has(key)).toBe(true)
+    controller.open('templates')
+    await Promise.all([copying, controller.board.duplicate(), saving, controller.templates.saveCurrent()])
+    expect(fake.service.duplicateProject).toHaveBeenCalledTimes(1)
+    expect(fake.service.saveTemplate).toHaveBeenCalledTimes(1)
+    expect(texts()).toEqual(['没有存上'])
+    expect(controller.getState().duplicatingBoards.has(key)).toBe(false)
+    expect(controller.getState().savingTemplates.has(key)).toBe(false)
+    await controller.templates.saveCurrent()
+    await controller.board.duplicate()
+    expect(fake.service.duplicateProject).toHaveBeenCalledTimes(2)
+    expect(fake.service.saveTemplate).toHaveBeenCalledTimes(2)
+    expect(texts()).toEqual(['没有存上', '已保存为模板'])
+  })
+
+  it('guards a template by id and lets another template open while the first one is waiting', async () => {
+    const { controller, fake } = await open()
+    controller.open('templates')
+    let release!: () => void
+    const first = fake.service.useTemplate.getMockImplementation()!
+    fake.service.useTemplate.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return first(input)
+    })
+    const pending = controller.templates.use('first')
+    await controller.templates.use('first')
+    await controller.templates.use('second')
+    expect(fake.service.useTemplate.mock.calls).toEqual([[{ templateId: 'first' }], [{ templateId: 'second' }]])
+    expect([...controller.getState().usingTemplates]).toEqual(['first'])
+    const opened = shown(controller)
+    release()
+    await pending
+    expect(shown(controller)).toEqual(opened)
+    expect(controller.getState().usingTemplates.size).toBe(0)
+    await controller.templates.use('first')
+    expect(fake.service.useTemplate).toHaveBeenCalledTimes(3)
+  })
+
+  it('never finishes an old board action through a replacement connection', async () => {
+    const { controller, fake, disconnect } = await open()
+    controller.board.open(fake.addProject('旧画布'))
+    await settleWork()
+    const pending = controller.board.duplicate()
+    const replacement = createFakeCanvas()
+    disconnect()
+    controller.connect(replacement.service)
+    await pending
+    expect(replacement.service.duplicateProject).not.toHaveBeenCalled()
+    expect(controller.getState().duplicatingBoards.size).toBe(0)
+  })
+
+  it('does not release the new connection’s template when the old answer arrives', async () => {
+    const { controller, disconnect, texts } = await open()
+    controller.open('templates')
+    const previous = controller.templates.use('poster')
+    disconnect()
+    const next = createFakeCanvas()
+    let release!: () => void
+    next.service.useTemplate.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return uiErr('CANCELLED', '已取消')
+    })
+    controller.connect(next.service)
+    const pending = controller.templates.use('poster')
+    await previous
+    expect(controller.getState().section).toBe('templates')
+    expect(controller.getState().usingTemplates.has('poster')).toBe(true)
+    await controller.templates.use('poster')
+    expect(next.service.useTemplate).toHaveBeenCalledTimes(1)
+    release()
+    await pending
+    expect(texts()).toEqual([])
+    await controller.templates.use('poster')
+    expect(next.service.useTemplate).toHaveBeenCalledTimes(2)
+    expect(controller.getState().section).toBe('board')
+  })
+})
+
 describe('canvas controller, boards that could not be stored', () => {
   const full = () => uiErr('WRITE_FAILED', '没有存上，请看看硬盘空间，再试一次。')
   const noFolder = () => uiErr('FOLDER_NOT_READY', '素材文件夹还不能用')

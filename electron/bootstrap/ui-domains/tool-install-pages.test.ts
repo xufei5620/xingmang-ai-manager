@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CustomerNotification } from '../../desktop-notifications'
+import * as disk from '../../disk-space'
 import type { FirstRunProvider } from '../../first-run/default-tool'
+import { assertHarnessDiskSpace } from '../../harness-install'
 import type { InstallationQueueWaitNotice } from '../../installation-queue'
 import { installationQueueWaitingMessage } from '../../installation-queue-copy'
 import type { RendererMessageTarget } from '../../system-service'
@@ -196,6 +198,100 @@ function openApp(computer: ReturnType<typeof createComputer>) {
 }
 
 describe('installing a tool while two pages show it', () => {
+  it.each([
+    ['relocated app data', 'D:\\private\\data', 'D 盘', 700],
+    ['a tighter temporary volume', 'E:\\private\\app', 'E 盘', 400],
+    ['an unidentified volume', '/private/app', null, 400],
+  ] as const)('keeps the DeepSeek preflight reading on both pages with %s', async (_case, measuredPath, volumeLabel, otherMiB) => {
+    const computer = createComputer()
+    computer.chosen = 'claude'
+    computer.openedBefore = true
+    const app = openApp(computer)
+    const reading = { measuredPath, availableBytes: 700 * 1024 ** 2, totalBytes: 10 * 1024 ** 3, deviceId: 2 }
+    const read = vi.spyOn(disk, 'readDiskSpace').mockResolvedValue({
+      ...reading, measuredPath: 'C:\\private\\temp', availableBytes: otherMiB * 1024 ** 2,
+    })
+    app.systemService.harnessRuntime.install = () => assertHarnessDiskSpace({
+      userDataDirectory: computer.userDataDirectory, windowsExecutionMode: 'same-user',
+    }, async () => reading)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.agents.service.install({ toolIds: ['deepseek'] })
+      await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'failed', reason: 'disk-space' }))
+      const agent = await app.onAgents('deepseek')
+      const home = await app.onHomeOther('dsh')
+      const diskSpace = { availableBytes: reading.availableBytes, requiredBytes: 1024 ** 3, volumeLabel }
+      expect(agent).toMatchObject({ diskSpace })
+      expect(home).toMatchObject({ phase: 'failed', failureKind: 'disk-space', retryPage: 'agents', diskSpace })
+      expect(JSON.stringify([agent, home])).not.toContain('private')
+      expect(read).not.toHaveBeenCalled()
+    } finally {
+      read.mockRestore()
+      await app.quit()
+    }
+  })
+
+  it.each(['deepseek', 'codex'] as const)('only falls back to the shared disk check for a generic installer failure on %s', async (id) => {
+    const app = openApp(createComputer())
+    const read = vi.spyOn(disk, 'readDiskSpace').mockResolvedValue({
+      measuredPath: 'C:\\private\\temp', availableBytes: 400 * 1024 ** 2, totalBytes: 10 * 1024 ** 3, deviceId: 1,
+    })
+    try {
+      await app.detected()
+      await app.agents.service.install({ toolIds: [id] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new Error('ENOSPC'))
+      await vi.waitFor(async () => expect(await app.onAgents(id)).toMatchObject({ kind: 'failed', reason: 'disk-space' }))
+      const status = await app.onAgents(id)
+      if (id === 'deepseek') expect(status).not.toHaveProperty('diskSpace')
+      else expect(status).toMatchObject({ diskSpace: { volumeLabel: 'C 盘', availableBytes: 400 * 1024 ** 2 } })
+    } finally {
+      read.mockRestore()
+      await app.quit()
+    }
+  })
+
+  it('checks the private DeepSeek volume before starting a home install even when temp is tighter', async () => {
+    const computer = createComputer()
+    const app = openApp(computer)
+    const root = path.join(computer.userDataDirectory, 'harness', 'dsh')
+    const read = vi.spyOn(disk, 'readDiskSpace').mockImplementation(async (target) => ({
+      measuredPath: target === root ? 'D:\\private\\data' : 'C:\\private\\temp',
+      availableBytes: (target === root ? 700 : 400) * 1024 ** 2, totalBytes: 10 * 1024 ** 3, deviceId: 1,
+    }))
+    try {
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'disk-space' }))
+      expect(await app.onHome()).toMatchObject({
+        providerId: 'dsh', problemCode: 'P01-ds-ck-disk',
+        diskSpace: { volumeLabel: 'D 盘', requiredBytes: 1024 ** 3, availableBytes: 700 * 1024 ** 2 },
+      })
+      expect(app.installs).toEqual([])
+    } finally {
+      read.mockRestore()
+      await app.quit()
+    }
+  })
+
+  it('keeps the second DeepSeek space check if the install volume fills after the home check', async () => {
+    const computer = createComputer()
+    const app = openApp(computer)
+    const free = { measuredPath: 'D:\\private\\data', availableBytes: 3 * 1024 ** 3, totalBytes: 10 * 1024 ** 3, deviceId: 2 }
+    const read = vi.spyOn(disk, 'readDiskSpace').mockResolvedValue(free)
+    app.systemService.harnessRuntime.install = () => assertHarnessDiskSpace({
+      userDataDirectory: computer.userDataDirectory, windowsExecutionMode: 'same-user',
+    }, async () => ({ ...free, availableBytes: 700 * 1024 ** 2 }))
+    try {
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'disk-space' }))
+      expect(await app.onHome()).toMatchObject({
+        diskSpace: { volumeLabel: 'D 盘', requiredBytes: 1024 ** 3, availableBytes: 700 * 1024 ** 2 },
+      })
+    } finally {
+      read.mockRestore()
+      await app.quit()
+    }
+  })
+
   it.each(['home', 'agents'] as const)('counts only the final failure on the page that owns the install (%s)', async (page) => {
     const computer = createComputer()
     computer.installed.add('deepseek')

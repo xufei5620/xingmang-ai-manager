@@ -61,6 +61,9 @@ const uiBridgeInvokeChannels = {
   chatRemoveAttachment: 'xingmang-ui:chat.removeAttachment',
   chatSelectProjectFolder: 'xingmang-ui:chat.selectProjectFolder',
   chatOpenProjectFolder: 'xingmang-ui:chat.openProjectFolder',
+  chatGetProjectFolderStatus: 'xingmang-ui:chat.getProjectFolderStatus',
+  chatGetToolColumnPreferences: 'xingmang-ui:chat.getToolColumnPreferences',
+  chatUpdateToolColumnPreferences: 'xingmang-ui:chat.updateToolColumnPreferences',
   chatListDrafts: 'xingmang-ui:chat.listDrafts',
   chatSaveDraft: 'xingmang-ui:chat.saveDraft',
   chatListConversations: 'xingmang-ui:chat.listConversations',
@@ -138,7 +141,7 @@ const uiDomainMethods = {
   // 多 AI 分工（teamwork）
   teamwork: [
     'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
-    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume',
   ],
 
   // AI 群聊（groupChat）
@@ -232,7 +235,7 @@ const uiDomainMethods = {
   avatars: ['getAvatar', 'setAvatar', 'listSavedAvatars', 'importLegacyAvatars'],
 
   // API Key（access）
-  access: ['list', 'listModelScopes', 'create', 'changeQuota', 'enable', 'remove', 'copyContent', 'copyAddress', 'test'],
+  access: ['list', 'listModelScopes', 'create', 'changeQuota', 'enable', 'disable', 'saveGroups', 'remove', 'copyContent', 'copyAddress', 'test'],
 
   // 占用空间、工具配置备份、运行日志（deviceData）
   deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses'],
@@ -353,6 +356,9 @@ const api: XingmangUiApi = {
     removeAttachment: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatRemoveAttachment, input),
     selectProjectFolder: (input) => invokeOptional(uiBridgeInvokeChannels.chatSelectProjectFolder, input),
     openProjectFolder: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatOpenProjectFolder, input),
+    getProjectFolderStatus: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetProjectFolderStatus, input),
+    getToolColumnPreferences: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetToolColumnPreferences, input),
+    updateToolColumnPreferences: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatUpdateToolColumnPreferences, input),
     listDrafts: () => ipcRenderer.invoke(uiBridgeInvokeChannels.chatListDrafts),
     saveDraft: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatSaveDraft, input),
     listConversations: (input) => invokeOptional(uiBridgeInvokeChannels.chatListConversations, input),

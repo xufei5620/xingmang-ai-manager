@@ -288,6 +288,25 @@ describe('first run journey', () => {
     expect((await state()).installState).not.toHaveProperty('problemCode')
   })
 
+  it.each([
+    ['permission-timeout', 'DeepSeek Harness 安装目录权限核对超时', '核对安装权限超时，请稍后重试。', 'P01-ds-in-time'],
+    ['runtime-timeout', 'DeepSeek Harness 运行环境版本检查超时', '检查运行环境超时，请稍后重试。', 'P01-ds-in-time'],
+    ['network', '下载安装包时请求超时', '网络连接超时，请检查网络后重试。', 'P01-ds-dl-time'],
+  ])('distinguishes %s from other timeouts during runtime setup', async (failureKind, text, customerMessage, problemCode) => {
+    const { world, state, service } = createWorld()
+    await state()
+    world.installs[0].progress({ phase: 'installing-runtime', step: 'runtime' })
+    world.installs[0].done.reject(new Error(text, { cause: { code: 'ETIMEDOUT' } }))
+    await settle()
+    const { installState } = await state()
+    expect(installState).toMatchObject({ phase: 'failed', failureKind, customerMessage, problemCode, retryable: true, actionHint: 'retry' })
+    if (failureKind === 'network') expect(installState).toHaveProperty('networkTimeout', true)
+    else expect(installState).not.toHaveProperty('networkTimeout')
+    expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState }))
+    expect((await service.retryDefaultToolInstall()).ok).toBe(true)
+    expect((await state()).installState).not.toHaveProperty('networkTimeout')
+  })
+
   it('keeps the outer network error ahead of an earlier timeout in the cause', async () => {
     const { world, state } = createWorld()
     await state()

@@ -105,6 +105,13 @@ describe('finished turns', () => {
     expect(build([message({ content: '好', fileChanges })]).fileChanges).toBeUndefined()
     expect(build([message({ content: '好', fileChanges: { ...fileChanges, totalCount: 2 } })], true).fileChanges).toBeUndefined()
   })
+
+  it('keeps an incomplete list with no confirmed files once the turn has ended', () => {
+    const fileChanges = { turnId: 't1', items: [], totalCount: 0, complete: false }
+    const reply = message({ fileChanges })
+    expect(build([reply]).fileChanges).toEqual(fileChanges)
+    expect(build([reply], true).fileChanges).toBeUndefined()
+  })
 })
 
 describe('stopped turns', () => {

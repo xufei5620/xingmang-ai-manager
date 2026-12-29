@@ -6,11 +6,13 @@ import { BotOverview, BotWelcome, presetKinds } from './BotOverview'
 import type { BotsPageProps } from './types'
 import './bots.css'
 
-export function BotsPage({ view, overview, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions, requestDraft }: BotsPageProps) {
+export function BotsPage({ view, overview, memoryRetryIds, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions, requestDraft, describing }: BotsPageProps) {
   const empty = overview.companions.length === 0 && mail === null
+  const joined = view.page === 'detail' && (view.bot.kind === 'custom' || overview.companions.some(({ companionId }) => companionId === view.bot.companionId))
   const column = (
     <BotColumn
       bots={overview.companions}
+      memoryRetryIds={memoryRetryIds}
       mail={mail}
       activeId={view.page === 'detail' ? view.bot.companionId : null}
       onOpenOverview={actions.onOpenOverview}
@@ -23,10 +25,10 @@ export function BotsPage({ view, overview, mail, mailOpen = true, now, newCompan
       <AppLayout appId="bots" back={back} column={column}>
         <div className="bots-body">
           {view.page === 'overview' && (empty
-            ? <BotWelcome kinds={mailOpen ? presetKinds : presetKinds.filter((kind) => kind !== 'mail')} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} />
+            ? <BotWelcome kinds={mailOpen ? presetKinds : presetKinds.filter((kind) => kind !== 'mail')} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
             : <BotOverview overview={overview} mail={mail} now={now} newCompanionId={newCompanionId} actions={actions} />)}
-          {view.page === 'create' && <BotCreate draft={view.draft} request={view.request} suggestedKinds={overview.suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} />}
-          {view.page === 'detail' && <BotDetail key={view.bot.companionId} bot={view.bot} startsAtLogin={overview.runsWithoutOpening} now={now} actions={actions} />}
+          {view.page === 'create' && <BotCreate draft={view.draft} request={view.request} suggestedKinds={overview.suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />}
+          {view.page === 'detail' && <BotDetail key={view.bot.companionId} bot={view.bot} joined={joined} startsAtLogin={overview.runsWithoutOpening} now={now} actions={actions} />}
         </div>
       </AppLayout>
     </div>

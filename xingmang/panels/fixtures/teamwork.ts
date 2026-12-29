@@ -156,6 +156,7 @@ function buildTeamwork(sample: TeamworkSample, { phase, progress = {}, entries =
     request: sample.request,
     phase,
     coordinatorId: 'deepseek',
+    permissionMode: 'ask',
     folderLabel: sample.folderLabel,
     folderContents: sample.folderContents,
     reviewEnabled: true,

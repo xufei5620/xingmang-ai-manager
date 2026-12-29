@@ -8,6 +8,7 @@ import { createCliInstaller, createHarnessInstaller, type FirstRunInstaller } fr
 import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createFirstRunUnsentStore } from '../../first-run/unsent-store'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
+import { readHarnessDiskSpace } from '../../harness-install'
 import type { ToolInstallBoard } from '../../tool-install-board'
 import type { AgentToolId } from '../../ui-bridge/core/agents-contract'
 import type { ChatDraft } from '../../ui-bridge/core/chat-contract'
@@ -125,7 +126,9 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
-    readInstallDiskSpace: () => readInstallDiskSpace(environment.userDataDirectory),
+    readInstallDiskSpace: (providerId) => providerId === 'dsh'
+      ? readHarnessDiskSpace({ userDataDirectory: environment.userDataDirectory, windowsExecutionMode: systemService.windowsExecutionMode ?? 'trusted-only' })
+      : readInstallDiskSpace(environment.userDataDirectory),
     dispatch: createFirstRunDispatcher({
       chat: ports.chat,
       // 第一版不收附件，界面上也没有上传入口；带了就不发，不能少带一个还照样扣钱。

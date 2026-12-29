@@ -18,12 +18,13 @@ interface InstallBarProps {
 
 /** 首页输入框底边那一条。它只说装到哪了，不拦打字，也不拦发送。 */
 export function InstallBar({ target, view, platform, actions }: InstallBarProps) {
-  const copy = describeInstall(view, target.name, platform)
+  const copy = describeInstall(view, target.name, platform, target.id)
   return (
     <div className={classNames('first-run-bar', copy.tone)}>
       {copy.icon === 'provider' ? <ProviderLogo name={target.logo} size={18} /> : <Icon name={copy.icon} size={18} className="first-run-tone" />}
       <span className="first-run-bar-text" role="status">
         <b>{copy.title}</b>
+        {copy.spaceHint && <span>{copy.spaceHint}</span>}
         {/* 在一条里，一句话后面不带句号。 */}
         {copy.detail && <span>{copy.detail.replace(/。$/, '')}</span>}
       </span>

@@ -3,6 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
+import type { RealmAccountOwner } from '../../realm-account'
+import type { RealmAccountService } from '../../realm-account-service'
 import type { WorksDomainEvent, WorksOverview } from '../../ui-bridge/core/works-contract'
 import { worksDomain } from '../../ui-bridge/domains/works'
 import { buildWorkStorageKey } from '../../work-storage'
@@ -51,9 +53,23 @@ describe('works domain', () => {
       },
       ...overrides,
     }
-    const fixture = createDomainFixture({ definition: worksDomain, create: (environment) => createWorksRuntime(environment, dependencies) })
+    const expiry = new Set<(owner: RealmAccountOwner) => void>()
+    const realmAccounts = {
+      onSessionExpired(listener: (owner: RealmAccountOwner) => void) {
+        expiry.add(listener)
+        return () => { expiry.delete(listener) }
+      },
+    } as RealmAccountService
+    const fixture = createDomainFixture({
+      definition: worksDomain,
+      create: (environment) => createWorksRuntime({ ...environment, hostOptions: { ...environment.hostOptions, realmAccounts } }, dependencies),
+    })
     return {
       ...fixture, views, data, readMedia, clearStorage, deleteStorage,
+      expire(owner: RealmAccountOwner = { realmId: 'xm-account', userId: '7' }) {
+        for (const listener of expiry) listener(owner)
+        fixture.finishSwitch(null)
+      },
       viewEvents: () => (fixture.events() as WorksDomainEvent[]).filter((event) => event.type === 'view'),
       overview: async () => (await fixture.call('getWorks') as { data: WorksOverview }).data,
     }
@@ -347,12 +363,107 @@ describe('works domain', () => {
       expect(fixture.views).toHaveLength(1)
     })
 
+    it('keeps an expired page hidden through unmount and failed sign-in until its owner opens that page again', async () => {
+      const fixture = createFixture({ choose: async () => writePage('<script src="https://cdn.example.test/vue.js"></script>') })
+      const { workId, view } = await openPage(fixture)
+      const slow = deferred<string | null>()
+      view.capture.mockReturnValueOnce(slow.promise)
+      const asked = fixture.call('captureWork')
+      await vi.waitFor(() => expect(view.capture).toHaveBeenCalledOnce())
+
+      // 过期不经“正在切换”。主程序先藏起来，随后作品页卸载，照常来关一次。
+      fixture.expire()
+      expect(view.place.mock.lastCall).toEqual([{ ...place, visible: false }])
+      await fixture.call('closeWork')
+      await fixture.call('placeWork', place)
+      fixture.beginSwitch()
+      fixture.finishSwitch(null)
+      fixture.beginSwitch()
+      fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 4 })
+      // 刚登上时，登录框可能还在。旧界面的挪位置、清理、截屏、快捷键都不能接回或销毁网页。
+      expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: false } })
+      await fixture.call('closeWork')
+      expect(await fixture.call('captureWork')).toEqual({ ok: true, data: { picture: null } })
+      view.options.onShortcut('settings')
+      expect(fixture.events()).not.toContainEqual(expect.objectContaining({ type: 'shortcut' }))
+      expect(view.place.mock.calls.every(([given]) => given.visible === false)).toBe(true)
+      expect(view.close).not.toHaveBeenCalled()
+
+      const moved = { ...place, bounds: { ...place.bounds, width: 500 } }
+      expect(await fixture.call('openWork', { workId, ...moved })).toEqual({ ok: true, data: { opening: true } })
+      expect(view.place.mock.lastCall).toEqual([moved])
+      expect(fixture.viewEvents().at(-1)).toEqual({ type: 'view', workId, state: 'open', wantsInternet: true, sessionRevision: 4 })
+      expect(fixture.views).toHaveLength(1)
+      slow.resolve('data:image/jpeg;base64,BB==')
+      expect(JSON.stringify(await asked)).not.toContain('base64')
+      expect(await fixture.call('captureWork')).toEqual({ ok: true, data: { picture: 'data:image/jpeg;base64,AA==' } })
+      view.options.onShortcut('settings')
+      expect(fixture.events().at(-1)).toEqual({ type: 'shortcut', workId, shortcut: 'settings', sessionRevision: 4 })
+      await fixture.call('closeWork')
+      expect(view.close).toHaveBeenCalledOnce()
+      expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: false } })
+    })
+
+    it('opens a fresh view if the hidden page failed or the owner chose another work instead', async () => {
+      const folder = writePage()
+      for (const crashed of [true, false]) {
+        const fixture = createFixture({ choose: async () => folder })
+        const { workId, view } = await openPage(fixture)
+        const next = crashed ? workId : await importPage(fixture)
+        fixture.expire()
+        await fixture.call('closeWork')
+        if (crashed) view.options.onFailed('crashed')
+        fixture.beginSwitch()
+        fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 3 })
+        await fixture.call('openWork', { workId: next, ...place })
+        if (!crashed) expect(view.close).toHaveBeenCalledOnce()
+        expect(view.place.mock.calls.every(([given]) => given.visible === false)).toBe(true)
+        await vi.waitFor(() => expect(fixture.views).toHaveLength(2))
+        fixture.views[1].options.onOpen()
+        expect(fixture.viewEvents().at(-1)).toEqual({ type: 'view', workId: next, state: 'open', sessionRevision: 3 })
+      }
+    })
+
+    it('discards an expired page on a different account, including the same user number at another site', async () => {
+      const folder = writePage()
+      for (const next of [{ siteId: 'xm', userId: 8 }, { siteId: 'api', userId: 7 }] as const) {
+        const fixture = createFixture({ choose: async () => folder })
+        const { workId, view } = await openPage(fixture)
+        fixture.expire()
+        await fixture.call('closeWork')
+        expect(view.close).not.toHaveBeenCalled()
+        fixture.beginSwitch()
+        fixture.finishSwitch({ ...next, sessionRevision: 3 })
+        expect(view.close).toHaveBeenCalledOnce()
+        expect(await fixture.call('placeWork', place)).toEqual({ ok: true, data: { placed: false } })
+        expect(await fixture.call('captureWork')).toEqual({ ok: true, data: { picture: null } })
+        expect(await fixture.call('openWork', { workId, ...place })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+        expect(view.place.mock.calls.every(([given]) => given.visible === false)).toBe(true)
+      }
+    })
+
+    it('does not keep a page on an unrelated expiry or when the renderer is released', async () => {
+      const folder = writePage()
+      for (const owner of [{ realmId: 'api-account', userId: '7' }, { realmId: 'xm-account', userId: '8' }] as const) {
+        const fixture = createFixture({ choose: async () => folder })
+        const { view } = await openPage(fixture)
+        fixture.expire(owner)
+        expect(view.close).toHaveBeenCalledOnce()
+      }
+      const fixture = createFixture({ choose: async () => folder })
+      const { view } = await openPage(fixture)
+      fixture.expire()
+      expect(view.close).not.toHaveBeenCalled()
+      fixture.host.onRendererReleased()
+      expect(view.close).toHaveBeenCalledOnce()
+    })
+
     it('takes the page down for good, without ever showing it again, once somebody else is in or nobody is', async () => {
       const folder = writePage()
       for (const [next, starts] of [
         [{ siteId: 'xm', userId: 8, sessionRevision: 3 }, true],
         [null, true],
-        // 登录过期没有“正在切换”那一段，直接就没有人了。
+        // 没收到当前账号的过期通知，不能把一次身份不明的退出当作可以接回的网页。
         [null, false],
       ] as const) {
         const fixture = createFixture({ choose: async () => folder })

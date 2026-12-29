@@ -74,6 +74,16 @@ describe('the conversation page', () => {
   it('lists changed files after an interruption too', () => {
     expect(render('对话状态23_网络中断')).toContain('已修改 4 个文件')
   })
+
+  it('warns in both the turn and the panel when the only recorded edit is incomplete', () => {
+    const fileChanges = { turnId: 't1', complete: false, items: [], totalCount: 0 }
+    const reply = { messageId: 'answer', turnId: 't1', role: 'assistant', content: '', createdAt: '2025-12-26T06:32:00.000Z', status: 'completed', fileChanges } as const
+    const html = renderToStaticMarkup(<ConversationPreview scenario={{ workPanelOpen: true, detail: { messages: [reply] } }}
+      openFeatures={allFeatures} back={{ label: '历史对话', onBack: () => undefined }} onNotify={() => undefined} />)
+    expect(html.match(/可能还有其他改动/g)).toHaveLength(2)
+    expect(html).not.toContain('已修改 0 个文件')
+    expect(html).not.toContain('查看改动')
+  })
 })
 
 describe('what an AI wrote', () => {

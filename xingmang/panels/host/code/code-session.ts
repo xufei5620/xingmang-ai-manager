@@ -2,6 +2,7 @@ import type { CodeWorkbenchDomainService, CodeWorkbenchProject, CodeWorkbenchPro
 import type { UiResult } from '../../../core/index'
 import type { ChangesState } from '../../pages/code/ChangesPanel'
 import { openProject, openWindow, type CodeWorkspaceState } from '../../pages/code/workspace-state'
+import { createHostActionRunner } from '../../pages/shared/host-action'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
 import { createObservable } from '../observable'
@@ -20,10 +21,12 @@ export type OpenedConversation =
 export interface CodeSessionState {
   readonly status: 'loading' | 'failed' | 'ready'
   readonly snapshot: CodeWorkbenchSnapshot
+  readonly addingTask: boolean
   /** 这次打开以后摆过的。没有的照存着的那一份。 */
   readonly layouts: Readonly<Record<string, CodeWorkspaceState>>
   readonly changes: Readonly<Record<string, ChangesState>>
   readonly opened: Readonly<Record<string, OpenedConversation>>
+  readonly assigning: ReadonlySet<string>
 }
 
 export interface CodeSessionOptions {
@@ -35,7 +38,8 @@ export interface CodeSessionOptions {
 }
 
 export const emptyCodeState: CodeSessionState = {
-  status: 'loading', snapshot: { projects: [], tasks: [] }, layouts: {}, changes: {}, opened: {},
+  status: 'loading', snapshot: { projects: [], tasks: [] }, layouts: {}, changes: {}, opened: {}, assigning: new Set(),
+  addingTask: false,
 }
 
 const unfinishedMessage = '操作未完成，请重试'
@@ -56,8 +60,10 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   const drafts = new Map<string, string>()
   /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
   const changeReads = new Map<string, symbol>()
+  const additions = createHostActionRunner((busy) => update({ addingTask: busy.size > 0 }))
   let api: CodingApi | null = null
   const folders = createOpenActions()
+  const assignments = createHostActionRunner((assigning) => update({ assigning }))
   let reads = 0
   let choosing = false
   let starting = false
@@ -131,7 +137,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     const known = opening.get(conversationId)
     if (known) return known
     noteOpened(conversationId, { status: 'opening' })
-    const run = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
+    const run: Promise<boolean> = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
+      // 换登录时已撤下的指派，不能把原来的草稿写进新登录的输入框。
+      if (opening.get(conversationId) !== run) return false
       noteOpened(conversationId, result.ok ? { status: 'ready', resumed: result.data.resumed } : { status: 'failed', text: result.error.customerMessage })
       if (!result.ok) {
         // 对话已经删掉的，这一格跟着没了，得说一声。
@@ -143,7 +151,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       drafts.delete(conversationId)
       if (draft !== undefined) chat.setText(conversationId, draft)
       return true
-    }).finally(() => opening.delete(conversationId))
+    }).finally(() => {
+      if (opening.get(conversationId) === run) opening.delete(conversationId)
+    })
     opening.set(conversationId, run)
     return run
   }
@@ -187,8 +197,12 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
         if (api === next) {
+          for (const id of drafts.keys()) opening.delete(id)
+          drafts.clear()
+          additions.reset()
           api = null
           folders.reset()
+          assignments.reset()
         }
       }
     },
@@ -224,17 +238,27 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       return conversationId
     },
 
-    /** 让断在半路的接着做：做过事的说「继续」，没做过事的把原话再发一次。点一次只发一句，正在接的时候再点不算。 */
+    /** 先打开再核对，读不到本轮的结果就让客户自己看。正在接的时候再点不算。 */
     async resume(projectId: string, conversationId: string): Promise<void> {
       if (resuming.has(conversationId)) return
       resuming.add(conversationId)
       try {
+        const previous = chat.getState().conversations[conversationId]?.detail
+        const connection = api
         show(projectId, conversationId)
         if (!await prepare(projectId, conversationId)) return
+        const pending = chat.getState().conversations[conversationId]?.outgoing?.status
         await chat.reload(conversationId)
+        if (api !== connection) return
         const view = chat.getState().conversations[conversationId]
         if (view?.status !== 'ready') return notify(unfinishedMessage)
+        // 对话服务读失败会保留正在显示的旧内容，它不能证明这次仍可继续。
+        if (previous && view.detail === previous) return
+        // 重新读取时可能刚好核对上那一句，清掉了待确认的提示。这次点击仍然只打开给客户看。
+        if (pending?.kind === 'sending' || (pending?.kind === 'blocked' && pending.code === 'SEND_UNCONFIRMED')) return
         const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
+        // 点下去时还是“继续”，读完时可能已经变成“查看对话”。旧按钮不能替客户确认再发。
+        if ((known?.state === 'failed' || known?.state === 'stopped') && known.hasProgress === undefined) return
         const next = decideTakeUp(view, known?.hasProgress)
         if (next.kind === 'continue') chat.say(conversationId, '继续')
         else if (next.kind === 'retry') chat.retry(conversationId, next.turnId)
@@ -263,7 +287,16 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     },
 
     async addTask(projectId: string, title: string): Promise<boolean> {
-      return take(await ask((coding) => coding.addTask({ projectId, title }))) !== undefined
+      const coding = api
+      if (!coding) return false
+      const result = await additions.run('add', async () => {
+        const reply = await coding.addTask({ projectId, title })
+        if (reply.ok) return { ok: true }
+        if (reply.error.code === 'ACCOUNT_SWITCHED') return { ok: false, canceled: true }
+        return { ok: false, message: reply.error.customerMessage }
+      }, unfinishedMessage)
+      if (result && !result.ok) notify(result.message)
+      return result?.ok === true
     },
 
     async setTaskDone(taskId: string, done: boolean): Promise<void> {
@@ -272,14 +305,22 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
     /** 开一段新对话，把任务写进输入框。发不发由客户定。 */
     async assignTask(taskId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
-      const title = store.getState().snapshot.tasks.find((task) => task.taskId === taskId)?.title
-      const assigned = take(await ask((coding) => coding.assignTask({ taskId, providerId })))
-      if (!assigned) return undefined
-      const { projectId, conversationId } = assigned
-      if (title !== undefined) drafts.set(conversationId, title)
-      show(projectId, conversationId)
-      await prepare(projectId, conversationId)
-      return projectId
+      const task = store.getState().snapshot.tasks.find((entry) => entry.taskId === taskId)
+      const coding = api
+      if (!coding || task?.state !== 'todo' || task.assigningTo) return undefined
+      // 从菜单点下到草稿打开，离开任务页再回来也算同一次。
+      const result = await assignments.run<{ ok: true; projectId: string }>(taskId, async () => {
+        const reply = await coding.assignTask({ taskId, providerId })
+        if (api !== coding || !reply.ok && reply.error.code === 'ACCOUNT_SWITCHED') return { ok: false, canceled: true }
+        if (!reply.ok) return { ok: false, message: reply.error.customerMessage }
+        const { projectId, conversationId } = reply.data
+        drafts.set(conversationId, task.title)
+        show(projectId, conversationId)
+        await prepare(projectId, conversationId)
+        return { ok: true, projectId }
+      }, unfinishedMessage)
+      if (result && !result.ok) notify(result.message)
+      return result?.ok ? result.projectId : undefined
     },
   }
 }

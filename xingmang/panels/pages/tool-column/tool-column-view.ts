@@ -1,7 +1,7 @@
 import { mostUrgent, type MarkStatus } from '../../ui/marks'
 import { formatClock } from '../conversation/format'
 import { formatUpdatedAt } from '../history/history-list'
-import type { ToolConversation, ToolConversations, ToolProject } from './types'
+import type { ColumnTool, TalkMarks, ToolConversation, ToolConversations, ToolProject } from './types'
 
 const firstCount = 5
 
@@ -10,9 +10,23 @@ export function pickShown({ conversations }: ToolProject, showsAll: boolean, act
   return showsAll ? conversations : conversations.filter(({ id }, index) => index < firstCount || id === activeId)
 }
 
-/** 文件夹收着时亮出里面最急的一件。 */
-export function readProjectStatus({ status, conversations }: ToolProject): MarkStatus | undefined {
-  return mostUrgent([status, ...conversations.map((conversation) => conversation.status)])
+/** 选中对话时回答可能还在屏幕外，收起的文件夹也要等到真正看过才灭。 */
+export function readProjectMarks({ status, conversations }: ToolProject): TalkMarks {
+  return {
+    status: mostUrgent([status, ...conversations.map((each) => each.status)]),
+    openInNativeApp: conversations.some(({ openInNativeApp }) => openInNativeApp),
+    unread: conversations.some(({ unread }) => unread),
+  }
+}
+
+/** 换工具的菜单收着时也要知道别的工具在等：先说等客户处理的，再说有新回答的。只是正在做的不用客户过去，不亮。 */
+export function readOtherTools(tools: ReadonlyArray<ColumnTool>, currentId: string): { marks: TalkMarks; label: string } | undefined {
+  const others = tools.filter(({ id }) => id !== currentId)
+  const waiting = others.filter(({ status }) => status === 'waiting')
+  const answered = others.filter(({ unread }) => unread)
+  const describe = (found: ReadonlyArray<ColumnTool>, what: string) => `${found.map(({ name }) => name).join('、')} ${what}`
+  if (waiting.length > 0) return { marks: { status: 'waiting' }, label: describe(waiting, '待确认') }
+  return answered.length > 0 ? { marks: { unread: true }, label: describe(answered, '有新回答') } : undefined
 }
 
 /** 正在做的、等客户处理的，移走以后就没地方看、没地方答了。 */

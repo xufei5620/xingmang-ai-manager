@@ -34,6 +34,14 @@ function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {
   return { domain: methods as unknown as GroupChatDomain, listeners, emit: (event: GroupChatEvent) => [...listeners].forEach((listener) => listener(event)) }
 }
 
+function holdStart() {
+  let finish: (result: unknown) => void = () => undefined
+  const pending = new Promise((resolve) => { finish = resolve })
+  const start = vi.fn((_input: { clientRequestId: string }) => pending)
+  const events = createDomain({ start, inspectFolder: async () => ok(mockGroupChatInspection) })
+  return { ...events, start, finish }
+}
+
 let store: GroupChatStore | undefined
 let toasts: ToastMessage[] = []
 
@@ -47,6 +55,30 @@ async function open(domain: GroupChatDomain, keeper: GroupChatKeeper = createGro
 
 function later(change: Partial<GroupChatView>, updatedAt = '2030-01-01T00:00:00.000Z'): GroupChatView {
   return { ...group, ...change, updatedAt }
+}
+
+function historyGroup(latest: number, codexRound = latest): GroupChatView {
+  const members = [createMockGroupChatMember('dsh', { round: latest }), createMockGroupChatMember('codex', { round: codexRound })]
+  const rounds = Array.from({ length: latest }, (_, i) => ({
+    number: i + 1, text: String(i + 1), attachments: [], askedAt: group.createdAt,
+    members: members.filter(({ round }) => round > i).map(({ providerId, round }) => ({ providerId, end: round === i + 1 ? null : 'ready' as const })),
+  }))
+  return createMockGroupChatView({ members, rounds })
+}
+
+function roundResult(dsh: string | null, codex: string | null) {
+  return ok({ answers: [{ providerId: 'dsh', text: dsh }, { providerId: 'codex', text: codex }] })
+}
+
+async function openHistory(history: GroupChatView, readRound: GroupChatDomain['readRound'], other: Partial<GroupChatDomain> = {}) {
+  const events = createDomain({ readRound, readAnswers: async () => ok(history), getSnapshot: async () => ok({ lease, groups: [history], unreadable: 0 }), ...other })
+  const live = await open(events.domain)
+  live.openGroup(history.groupId)
+  return { live, emit: events.emit }
+}
+
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
 afterEach(() => store?.dispose())
@@ -96,6 +128,40 @@ describe('the group chat page on real data', () => {
     expect(start.mock.calls.map(([input]) => input.clientRequestId)).toEqual(['request-1', 'request-1', 'request-2', 'request-3'])
   })
 
+  it('keeps the follow-up text and pictures on failure and retries the same submission', async () => {
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
+    const followUp = vi.fn(async (): Promise<unknown> => ok(group))
+      .mockResolvedValueOnce(failed('STORAGE_FAILED'))
+      .mockRejectedValueOnce(new Error('failed'))
+    const live = await open(createDomain({ followUp, chooseImages: async () => ok({ images: [image] }) }).domain)
+    live.changeFollowUp(group.groupId, { text: '保留这张图片' })
+    await live.addImages(group.groupId)
+    const draft = live.getState().followUps[group.groupId]
+    const input = { ...draft, providerIds: ['codex'], references: [] }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await live.followUp(group.groupId, input)
+      expect(live.getState().followUps[group.groupId]).toEqual(draft)
+      expect(live.getState().busy).toBe(false)
+    }
+    await live.followUp(group.groupId, input)
+    expect(followUp).toHaveBeenCalledTimes(3)
+    for (const attempt of [1, 2, 3]) {
+      expect(followUp).toHaveBeenNthCalledWith(attempt, { ...input, groupId: group.groupId, clientRequestId: 'request-1', attachments: [image] })
+    }
+    expect(live.getState().followUps[group.groupId]).toEqual({ text: '', attachments: [] })
+  })
+
+  it('does not erase a newer draft when an earlier follow-up is accepted', async () => {
+    let accept: (result: unknown) => void = () => undefined
+    const live = await open(createDomain({ followUp: () => new Promise((resolve) => { accept = resolve }) }).domain)
+    live.changeFollowUp(group.groupId, { text: '已发送' })
+    const pending = live.followUp(group.groupId, { text: '已发送', attachments: [], providerIds: ['codex'], references: [] })
+    live.changeFollowUp(group.groupId, { text: '下一句' })
+    accept(ok(group))
+    await pending
+    expect(live.getState().followUps[group.groupId]?.text).toBe('下一句')
+  })
+
   it('counts a double click once', async () => {
     const start = vi.fn(async () => ok(group))
     const live = await open(createDomain({ start }).domain)
@@ -103,6 +169,134 @@ describe('the group chat page on real data', () => {
     await Promise.all([live.start(), live.start()])
     expect(start).toHaveBeenCalledTimes(1)
     expect(live.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+  })
+
+  it('keeps one start across page changes even if the text and members are changed', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页', folder: { kind: 'project', folderId: mockGroupChatInspection.folderId } })
+    const sent = first.getState().draft
+    const pending = first.start()
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    again.changeDraft({ text: '做网页！', providerIds: ['claude', 'codex'] })
+    const duplicate = again.start()
+    expect(events.start).toHaveBeenCalledTimes(1)
+    expect(again.getState()).toMatchObject({ draft: sent, busy: true, starting: true })
+    events.emit({ type: 'group-updated', sessionRevision: 1, group: later({ title: '已开始' }) })
+    events.finish(ok(group))
+    await Promise.all([pending, duplicate])
+    expect(again.getState()).toMatchObject({ draft: null, currentGroupId: group.groupId, groups: [{ title: '已开始' }], busy: false, starting: false })
+    expect(keeper.requests.has('start')).toBe(false)
+  })
+
+  it('opens a start accepted while away on the next visit without asking to send it again', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    first.dispose()
+    events.finish(ok(group))
+    await pending
+    expect(keeper.work).toMatchObject({ currentGroupId: group.groupId, draft: null })
+    expect(keeper.requests.has('start')).toBe(false)
+    expect(events.domain.readAnswers).not.toHaveBeenCalled()
+    const again = await open(events.domain, keeper)
+    expect(again.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+    expect(events.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a start accepted after the returning page asked for an older list', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    first.dispose()
+    let finishList: (result: unknown) => void = () => undefined
+    const next = open(createDomain({ getSnapshot: () => new Promise((resolve) => { finishList = resolve }) }).domain, keeper)
+    events.finish(ok(group))
+    await pending
+    finishList(ok({ lease, groups: [], unreadable: 0 }))
+    expect((await next).getState()).toMatchObject({ currentGroupId: group.groupId, groups: [group], draft: null, busy: false })
+  })
+
+  it('keeps a newer event through a renewed session even when its snapshot and the start arrive late', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    events.emit({ type: 'group-updated', sessionRevision: 1, group })
+    expect(first.getState()).toMatchObject({ starting: true, currentGroupId: null })
+    first.dispose()
+    let finishList: (result: unknown) => void = () => undefined
+    const renewed = createDomain({ getSnapshot: () => new Promise((resolve) => { finishList = resolve }) })
+    const returning = open(renewed.domain, keeper)
+    renewed.emit({ type: 'group-updated', sessionRevision: 2, group: later({ title: '已经开始' }) })
+    finishList(ok({ lease: { ...lease, sessionRevision: 2 }, groups: [group], unreadable: 0 }))
+    const live = await returning
+    expect(live.getState()).toMatchObject({ starting: true, groups: [{ title: '已经开始' }] })
+    events.finish(ok(group))
+    await pending
+    expect(live.getState()).toMatchObject({ draft: null, starting: false, currentGroupId: group.groupId, groups: [{ title: '已经开始' }] })
+    expect(events.domain.readAnswers).not.toHaveBeenCalled()
+    expect(renewed.domain.readAnswers).toHaveBeenCalledOnce()
+  })
+
+  it('restores the failed start on return and retries with the same request number', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页', folder: { kind: 'project', folderId: mockGroupChatInspection.folderId }, includeSecretFiles: true })
+    const sent = first.getState().draft
+    const pending = first.start()
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    again.changeDraft({ text: '另一句' })
+    events.finish(failed('STORAGE_FAILED', '没发出去，请重试'))
+    await pending
+    expect(again.getState()).toMatchObject({ currentGroupId: null, busy: false, draft: sent })
+    expect(toasts).toEqual([{ text: '没发出去，请重试' }])
+    events.start.mockResolvedValueOnce(ok(group))
+    await again.start()
+    expect(events.start.mock.calls[1]).toEqual(events.start.mock.calls[0])
+    expect(again.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+  })
+
+  it('does not leave another group when a new one is accepted', async () => {
+    const events = holdStart()
+    const live = await open(events.domain)
+    live.changeDraft({ text: '做网页' })
+    const pending = live.start()
+    live.openGroup(group.groupId)
+    events.finish(ok({ ...group, groupId: 'new' }))
+    await pending
+    expect(live.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+    expect(live.getState().groups.map(({ groupId }) => groupId)).toContain('new')
+  })
+
+  it.each([{ ...lease, userId: 8 }, { ...lease, siteId: 'api' }])('never applies an old start to a different account with its own request on $siteId', async (otherLease) => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '第一份' })
+    const pending = first.start()
+    first.dispose()
+    const other = holdStart()
+    const live = await open(createDomain({ start: other.start, getSnapshot: async () => ok({ lease: otherLease, groups: [], unreadable: 0 }) }).domain, keeper)
+    expect(live.getState()).toMatchObject({ busy: false, draft: null })
+    live.changeDraft({ text: '第二份' })
+    const own = live.start()
+    events.finish(ok(group))
+    await pending
+    expect(live.getState()).toMatchObject({ draft: { text: '第二份' }, groups: [], busy: true })
+    expect(keeper.requests.has('start')).toBe(true)
+    other.finish(failed('STORAGE_FAILED'))
+    await own
+    expect(live.getState()).toMatchObject({ draft: { text: '第二份' }, busy: false })
   })
 
   it('forgets a consent about files as soon as another folder is chosen', async () => {
@@ -340,6 +534,194 @@ describe('the group chat page on real data', () => {
     expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: null })
     await vi.waitFor(() => expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '一甲', codex: '一乙' }))
     expect(readRound).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a missed earlier reply even if the member skipped all following rounds', async () => {
+    const history = historyGroup(2, 1)
+    const missing = { ...history, members: history.members.map((member) => ({ ...member, answer: null })) }
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '补回了'))
+      .mockResolvedValueOnce(roundResult('甲', null))
+    const { live } = await openHistory(missing, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '补回了' })
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 1])
+  })
+
+  it.each(['stopped', 'failed', 'interrupted'] as const)('reads a skipped %s partial reply in place and retries only that round without sending', async (state) => {
+    const history = historyGroup(2, 1)
+    const [first, second] = history.members
+    const skipped = { ...second, state, answer: null, hasProgress: true }
+    const missing = { ...history, members: [first, skipped] }
+    const resume = vi.fn<GroupChatDomain['resume']>()
+    const followUp = vi.fn<GroupChatDomain['followUp']>()
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult(null, '写到一半的原文'))
+      .mockResolvedValueOnce(roundResult('完整回答', null))
+    const { live } = await openHistory(missing, readRound, { resume, followUp })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '完整回答', codex: null })
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '完整回答', codex: '写到一半的原文' })
+    expect(live.getState().groups[0].members[1]).toEqual(skipped)
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 1])
+    expect(resume).not.toHaveBeenCalled()
+    expect(followUp).not.toHaveBeenCalled()
+  })
+
+  it.each(['during', 'after'] as const)('refreshes a skipped reply when a stale read returns %s another attempt at the same round', async (when) => {
+    const history = historyGroup(2, 1)
+    const [first, second] = history.members
+    const stopped = { ...second, state: 'stopped' as const, answer: null, hasProgress: true, finishedAt: history.updatedAt }
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '已保存的半段'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory({ ...history, members: [first, stopped] }, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    // 点「继续」后切到成品页，期间不再渲染问答。又停下时仍需读这一轮。
+    emit({ type: 'group-updated', sessionRevision: 1, group: later({ ...history, members: [first, { ...stopped, state: 'running', finishedAt: undefined }] }) })
+    if (when === 'during') finish(roundResult('甲', null))
+    await nextTask()
+    const ended = '2030-01-01T00:00:01.000Z'
+    emit({ type: 'group-updated', sessionRevision: 1, group: later({ ...history, members: [first, { ...stopped, finishedAt: ended }] }, ended) })
+    if (when === 'after') finish(roundResult('甲', null))
+    await nextTask()
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '已保存的半段' })
+    expect(readRound).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not reuse a pending read when a missing current answer is restored and then becomes history', async () => {
+    const history = historyGroup(2, 1)
+    const missing = { ...history, members: history.members.map((member) => ({ ...member, answer: null })) }
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory(missing, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    emit({ type: 'group-updated', sessionRevision: 1, group: later(history) })
+    finish(roundResult('甲', null))
+    await nextTask()
+    emit({ type: 'group-updated', sessionRevision: 1, group: later(historyGroup(2), '2031-01-01T00:00:00.000Z') })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+  })
+
+  it('ignores a late answer from before another member moved on', async () => {
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory(historyGroup(2, 1), readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(1)
+    emit({ type: 'group-updated', sessionRevision: 1, group: { ...historyGroup(2), updatedAt: '2030-01-01T00:00:00.000Z' } })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+    finish(roundResult('旧的', null))
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+  })
+
+  it.each(['reopen', 'account change'])('discards reads from a previous visit after %s even for the same group id', async (mode) => {
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('新的', '乙'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const history = historyGroup(2)
+    let userId = 7
+    const { live } = await openHistory(history, readRound, { getSnapshot: async () => ok({ lease: { ...lease, userId }, groups: [history], unreadable: 0 }) })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    if (mode === 'account change') {
+      userId += 1
+      await live.load()
+    } else live.openNew()
+    live.openGroup(group.groupId)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    finish(roundResult('旧的', null))
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '新的', codex: '乙' })
+  })
+
+  it('drops cached replies and late reads when a group is removed', async () => {
+    let finish: (value: ReturnType<typeof ok<GroupChatView>>) => void = () => undefined
+    const history = historyGroup(2)
+    const { live, emit } = await openHistory(history, async () => roundResult('甲', '乙'), {
+      readAnswers: () => new Promise((resolve) => { finish = resolve }),
+    })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '乙' })
+    emit({ type: 'group-removed', sessionRevision: 1, groupId: group.groupId })
+    finish(ok(history))
+    await nextTask()
+    expect(live.getState()).toMatchObject({ groups: [], currentGroupId: null })
+    expect(live.getState().rounds).toEqual({})
+  })
+
+  it('retries only the requested failed round, keeping valid and empty replies', async () => {
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult(null, '补回'))
+      .mockResolvedValueOnce(roundResult('', null))
+      .mockResolvedValueOnce(roundResult('甲', '乙'))
+      .mockRejectedValueOnce(new Error('failed'))
+    const { live } = await openHistory(historyGroup(3), readRound)
+    live.answersOf(group.groupId, 1)
+    live.answersOf(group.groupId, 2)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: null })
+    expect(live.answersOf(group.groupId, 2, true)).toEqual({ dsh: '甲', codex: '乙' })
+    live.answersOf(group.groupId, 1, true)
+    live.answersOf(group.groupId, 1, true)
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '' })
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: null })
+    expect(toasts).toEqual([])
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '', codex: '补回' })
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 2, 1, 1])
+  })
+
+  it('defers and bounds history reads, drains the queue and cancels unopened rounds when leaving', async () => {
+    let release: () => void = () => undefined
+    let gate = new Promise<void>((resolve) => { release = resolve })
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => {
+      await gate
+      return roundResult('甲', '乙')
+    })
+    const { live } = await openHistory(historyGroup(13), readRound)
+    const readAll = () => {
+      for (let round = 1; round <= 12; round += 1) {
+        live.answersOf(group.groupId, round)
+        live.answersOf(group.groupId, round)
+      }
+    }
+    readAll()
+    expect(readRound).not.toHaveBeenCalled()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(4)
+    release()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(12)
+    expect(Object.keys(live.getState().rounds)).toHaveLength(12)
+    live.openGroup(group.groupId)
+    gate = new Promise<void>((resolve) => { release = resolve })
+    readAll()
+    await nextTask()
+    live.openNew()
+    release()
+    await nextTask()
+    expect(readRound).toHaveBeenCalledTimes(16)
+    expect(live.getState().rounds).toEqual({})
   })
 
   it('takes pasted pictures from the clipboard, and says so when there is none', async () => {

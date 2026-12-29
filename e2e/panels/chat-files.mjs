@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict'
+
+export default function register({ check, visit, open }) {
+  check('file previews and open buttons work independently by keyboard in the transcript and side panel', async (page) => {
+    await open('对话状态08_回答完成', '.conversation-files')
+    await page.getByRole('button', { name: '文件和过程' }).click()
+    for (const list of [page.locator('.conversation-files'), page.locator('.conversation-panel')]) {
+      const preview = list.getByRole('button', { name: /客户名单\.csv/ })
+      const launch = list.getByTitle('打开 客户名单.csv', { exact: true })
+      assert.equal(await launch.count(), 1)
+      await preview.press('Enter')
+      await list.getByText('小满工作室').waitFor()
+      assert.equal(await list.locator('.conversation-diff i').first().innerText(), '41')
+      await page.keyboard.press('Tab')
+      assert.ok(await launch.evaluate((element) => element === document.activeElement))
+      await page.keyboard.press('Enter')
+      await page.getByText('示例数据，不会真的执行').first().waitFor()
+      assert.equal(await preview.getAttribute('aria-expanded'), 'true')
+      await preview.press('Space')
+      assert.equal(await preview.getAttribute('aria-expanded'), 'false')
+    }
+  })
+
+  check('home chat opens its own folder by id and shows a failure without losing the draft', async (page) => {
+    await visit(page, '/xingmang/panels/preview/home-host.html', '.composer-model-bar .model')
+    await page.locator('.composer textarea').fill('整理文件')
+    await page.locator('.composer-send').click()
+    await page.locator('.conversation-turn').first().waitFor()
+    const draft = page.locator('.conversation textarea').first()
+    await draft.fill('下一句')
+    const problem = '找不到这段对话的项目文件夹，请重新选择。'
+    await page.evaluate(text => { window.homeHost.folderProblem = text }, problem)
+    await page.locator('.conversation').getByRole('button', { name: '更多', exact: true }).click()
+    await page.getByRole('menuitem', { name: '打开文件夹' }).click()
+    await page.getByText(problem).waitFor()
+    const opened = await page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'open-folder'))
+    const conversationId = await page.evaluate(() => window.homeHost.calls.find(([name]) => name === 'send')[1].conversationId)
+    assert.ok(conversationId)
+    assert.deepEqual(opened, [['open-folder', { folderId: 'default', conversationId }]])
+    assert.equal(await draft.inputValue(), '下一句')
+  })
+}

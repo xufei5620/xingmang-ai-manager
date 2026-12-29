@@ -160,6 +160,8 @@ export interface AppSettings {
    * settings:save 不收这一项。
    */
   standingInstructions?: string
+  /** 只记 API Key 页面三组的开合，不记账号、密钥或搜索词。 */
+  accessKeyGroups?: { local: boolean; other: boolean; stopped: boolean }
   /**
    * 切回官方账号时问过客户「要不要让官方 Claude Code 先问再执行？」（Fable 复查第一轮 3）。只问一次，点哪个都算问过，
    * 只落 true。只经 config:answer-claude-command-confirmation 记，settings:save 不收这一项。
@@ -300,6 +302,7 @@ export interface AppSettingsUpdate {
   claudeHidesCommitAttribution?: boolean
   /** '' 清空。只由 config:save-standing-instructions 带，settings:save 的解析不收。 */
   standingInstructions?: string
+  accessKeyGroups?: AppSettings['accessKeyGroups']
   /** true is sticky and false is ignored, like trayHintShown. */
   claudeCommandConfirmationAnswered?: boolean
   /** false removes it; absent keeps what is on disk. */
@@ -509,6 +512,13 @@ function parseStandingInstructions(value: unknown): string | undefined {
   return text && [...text].length <= 2000 ? text : undefined
 }
 
+function parseAccessKeyGroups(value: unknown): AppSettings['accessKeyGroups'] {
+  if (!isRecord(value)) return undefined
+  const { local, other, stopped } = value
+  if (typeof local !== 'boolean' || typeof other !== 'boolean' || typeof stopped !== 'boolean') return undefined
+  return { local, other, stopped }
+}
+
 function parseSeededToolDefaults(value: unknown): SeededToolDefault[] {
   if (!Array.isArray(value)) return []
   return seededToolDefaultIds.filter((entry) => value.includes(entry))
@@ -563,6 +573,7 @@ function parseSettingsValue(value: unknown): AppSettings {
   const seededToolDefaults = parseSeededToolDefaults(value.seededToolDefaults)
   const relayModelsBeforeOfficial = parseRelayModelsBeforeOfficial(value.relayModelsBeforeOfficial)
   const standingInstructions = parseStandingInstructions(value.standingInstructions)
+  const accessKeyGroups = parseAccessKeyGroups(value.accessKeyGroups)
   const workspaceChosenAt = parseWorkspaceChosenAt(value.workspaceChosenAt)
   return {
     version: 2,
@@ -586,6 +597,7 @@ function parseSettingsValue(value: unknown): AppSettings {
     ...(optionalBoolean(value.claudeWritesInsideProject, false) ? { claudeWritesInsideProject: true as const } : {}),
     ...(optionalBoolean(value.claudeHidesCommitAttribution, false) ? { claudeHidesCommitAttribution: true as const } : {}),
     ...(standingInstructions ? { standingInstructions } : {}),
+    ...(accessKeyGroups ? { accessKeyGroups } : {}),
     ...(value.claudeCommandConfirmationAnswered === true ? { claudeCommandConfirmationAnswered: true as const } : {}),
     ...(value.antigravityOfficial === true ? { antigravityOfficial: true as const } : {}),
     // Only the explicit opt-out survives a round trip; anything else (absent,
@@ -917,6 +929,7 @@ export function mergeAppSettings(base: AppSettings, update: AppSettingsUpdate): 
     ? base.standingInstructions
     : parseStandingInstructions(update.standingInstructions)
   const crashReporting = update.crashReporting ?? base.crashReporting
+  const accessKeyGroups = parseAccessKeyGroups(update.accessKeyGroups ?? base.accessKeyGroups)
   // Both sides are re-parsed, unlike the fields above which trust the base:
   // this one decides whether Codex starts with a local debugging port, so an
   // unrecognized value from either side must read as "not asked yet" (E-S3).
@@ -961,6 +974,7 @@ export function mergeAppSettings(base: AppSettings, update: AppSettingsUpdate): 
     ...(claudeWritesInsideProject === true ? { claudeWritesInsideProject: true as const } : {}),
     ...(claudeHidesCommitAttribution === true ? { claudeHidesCommitAttribution: true as const } : {}),
     ...(standingInstructions ? { standingInstructions } : {}),
+    ...(accessKeyGroups ? { accessKeyGroups } : {}),
     ...(update.claudeCommandConfirmationAnswered === true || base.claudeCommandConfirmationAnswered === true ? { claudeCommandConfirmationAnswered: true as const } : {}),
     ...((update.antigravityOfficial ?? base.antigravityOfficial) === true ? { antigravityOfficial: true as const } : {}),
     ...(crashReporting === false ? { crashReporting: false as const } : {}),

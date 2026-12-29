@@ -2,10 +2,12 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
-import type { ChatConversationDetail, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
+import type { UiAccessChangedEvent } from '../../core/access-contract'
+import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
+import type { FeatureId } from '../app/features'
 import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
-import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession } from '../host/fake-bridge'
+import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession, fakeWindowState } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 import type { HostPage } from '../host/pages/define'
@@ -24,6 +26,7 @@ declare global {
       refuseSkills: boolean
       /** 发送时主程序说没发出去。 */
       refuseSend: boolean
+      disabledChatKey: boolean
       /** 新建对话时主程序先不回话，叫它才回。 */
       holdCreate: boolean
       releaseCreate(): void
@@ -33,6 +36,14 @@ declare global {
       goneFolder: string | null
       /** 读一个工具的对话名单时主程序说读不出来。地址里写 `lists=refused` 就一打开就是这样。 */
       refuseLists: boolean
+      /** 主程序说不出哪条看没看过、在不在原版里开着。 */
+      refuseStatus: boolean
+      /** 刷新正文时可以先挂起或让它失败，名单和未读状态仍正常。 */
+      beforeRead?(): Promise<boolean>
+      /** 退出期间做完的只留在存档里，重新登录后才读到。 */
+      finish(conversationId: string, text?: string, whileAway?: boolean): void
+      /** Mac 上进了、出了全屏。 */
+      setFullScreen(fullScreen: boolean): void
       signIn(userId: number): void
       setCodexInstalled(installed: boolean): void
     }
@@ -63,6 +74,7 @@ let person = readStored<number | null>('person', 7)
 let revision = 1
 
 const sampleProviders: Readonly<Record<SampleToolId, string>> = { codex: 'codex', 'claude-code': 'claude', deepseek: 'dsh' }
+const switchAccounts = new URLSearchParams(location.search).has('switchAccounts')
 
 function toSampleConversation(providerId: string, { id, title, status, updatedAt, projectName }: ToolConversation, pinned: boolean): ChatConversationDetail {
   const stopped = { running: 'running', waiting: 'awaiting-answer', failed: 'failed' } as const
@@ -71,28 +83,50 @@ function toSampleConversation(providerId: string, { id, title, status, updatedAt
     // 示例里的时间是某一天的，挪到现在。
     updatedAt: new Date(Date.parse(updatedAt) + Date.now() - toolNow.getTime()).toISOString(),
     runState: status ? stopped[status] : 'idle',
+    activeTurnId: switchAccounts && status === 'running' ? `active-${id}` : null,
     projectFolder: projectName === undefined ? { folderId: `workspace-${id}`, displayName: '默认工作区', isDefaultWorkspace: true } : { folderId: `folder-${id}`, displayName: projectName, isDefaultWorkspace: false },
     messages: [createFakeMessage(`ask-${id}`, `turn-${id}`, 'user', title), createFakeMessage(`answer-${id}`, `turn-${id}`, 'assistant', '已完成')],
     ...(status === 'waiting' ? { hasPendingRequest: true, pendingRequestKind: 'question' as const } : {}),
   })
 }
 
+interface Sample {
+  readonly detail: ChatConversationDetail
+  readonly status: TalkStatus
+}
+
+/** 主程序另外记着的：最后一次回答、什么时候看过、在不在原版里开着。 */
+type TalkStatus = Pick<ChatConversationStatus, 'nativeState' | 'answeredAt' | 'readAt'>
+
 /** 地址里写 `talks=sample` 时，一打开就有几个工具、十来个项目的对话。 */
-function loadSamples(): Array<[string, ChatConversationDetail]> {
+function listSamples(): ReadonlyArray<Sample> {
   if (new URLSearchParams(location.search).get('talks') !== 'sample') return []
-  const tools = Object.keys(sampleTalks) as SampleToolId[]
-  return tools.flatMap((tool) => {
+  return (Object.keys(sampleTalks) as SampleToolId[]).flatMap((tool) => {
     const { pinned, projects } = sampleTalks[tool]
-    const details = [...pinned.map((each) => toSampleConversation(sampleProviders[tool], each, true)), ...projects.flatMap(({ conversations: talks }) => talks.map((each) => toSampleConversation(sampleProviders[tool], each, false)))]
-    return details.map((detail) => [detail.conversationId, detail] as [string, ChatConversationDetail])
+    const draw = (talk: ToolConversation, isPinned: boolean): Sample => {
+      const detail = toSampleConversation(sampleProviders[tool], talk, isPinned)
+      return { detail, status: { nativeState: talk.openInNativeApp ? 'open' : 'unknown', answeredAt: talk.unread ? detail.updatedAt : null, readAt: null } }
+    }
+    return [...pinned.map((talk) => draw(talk, true)), ...projects.flatMap(({ conversations: talks }) => talks.map((talk) => draw(talk, false)))]
   })
 }
 
 function loadConversations() {
-  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, loadSamples()))
+  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, listSamples().map(({ detail }) => [detail.conversationId, detail])))
+}
+
+function loadStatuses() {
+  return new Map(readStored<Array<[string, TalkStatus]>>(`statuses:${person}`, listSamples().map(({ detail, status }) => [detail.conversationId, status])))
 }
 
 let conversations = loadConversations()
+let statuses = loadStatuses()
+
+function keepStatus(id: string, change: Partial<TalkStatus>) {
+  statuses.set(id, { nativeState: 'unknown', answeredAt: null, readAt: null, ...statuses.get(id), ...change })
+  writeStored(`statuses:${person}`, [...statuses])
+  fake.emit.chat({ type: 'conversation-status-changed', sessionRevision: revision, conversationId: id })
+}
 
 function projectIdOf({ projectFolder }: Pick<ChatConversationSummary, 'projectFolder'>): string {
   return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`
@@ -121,12 +155,18 @@ function changeConversation(id: string, change: Partial<ChatConversationDetail>)
   return ok(changed)
 }
 
+function currentSession() {
+  const session = createFakeSession({ userId: person, revision })
+  return { ...session, capabilities: { ...session.capabilities, supportsSavedAccountSwitch: switchAccounts } }
+}
+
 function changePerson(next: number | null) {
   person = next
   revision += 1
   writeStored('person', person)
   conversations = loadConversations()
-  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+  statuses = loadStatuses()
+  fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: currentSession() })
   if (person !== null) fake.emit.chat({ type: 'account-scope-reset', sessionRevision: revision, lease: { siteId: 'xm', userId: person, sessionRevision: revision } })
 }
 
@@ -150,7 +190,8 @@ function answer({ conversationId, clientRequestId, text, skillIds }: ChatSendMes
 
 const fake = createFakeBridge({
   account: {
-    getSession: async () => ok(createFakeSession({ userId: person, revision })),
+    getSession: async () => ok(currentSession()),
+    listSavedAccounts: async () => ok([]),
     async logout() {
       changePerson(null)
       return ok({ loggedOut: true as const, sessionRevision: revision })
@@ -167,6 +208,20 @@ const fake = createFakeBridge({
       return ok({ items: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), nextCursor: null })
     },
     listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings())),
+    async getConversationStatus() {
+      if (window.homeHost.refuseStatus) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话状态读不出来')
+      const items = [...conversations.values()].map(({ conversationId, providerId }) => {
+        const { nativeState = 'unknown', answeredAt = null, readAt = null } = statuses.get(conversationId) ?? {}
+        return { conversationId, readSessionId: `session-${revision}`, providerId, nativeState, canOpenInNativeApp: false, readAt, answeredAt, unread: answeredAt !== null && (readAt === null || answeredAt > readAt) }
+      })
+      return ok({ items, tools: [] })
+    },
+    async markConversationRead(input: ChatMarkReadInput) {
+      calls.push(['read', input])
+      if ((statuses.get(input.conversationId)?.answeredAt ?? null) !== input.answeredAt) return ok({ marked: false })
+      keepStatus(input.conversationId, { readAt: new Date().toISOString() })
+      return ok({ marked: true })
+    },
     async updateProject(input: ChatUpdateProjectInput) {
       calls.push(['project', input])
       const settings = readProjectSettings()
@@ -219,7 +274,10 @@ const fake = createFakeBridge({
       fake.emit.chat({ type: 'conversation-created', sessionRevision: revision, conversation: detail })
       return ok(detail)
     },
-    getConversation: async ({ conversationId }: { conversationId: string }) => ok(conversations.get(conversationId)),
+    async getConversation({ conversationId }: { conversationId: string }) {
+      if (window.homeHost.beforeRead && !await window.homeHost.beforeRead()) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话内容读不出来')
+      return ok(conversations.get(conversationId))
+    },
     listDrafts: async () => person === null
       ? refused('UNAUTHENTICATED', '请先登录')
       : ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts: readStored<ChatDraft[]>(`drafts:${person}`, []) }),
@@ -234,6 +292,7 @@ const fake = createFakeBridge({
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
       const { goneFolder, refuseSend } = window.homeHost
+      if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
       if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
@@ -263,9 +322,22 @@ const agents = {
 }
 
 /** 只看走没走到那一页，不搬整页过来。 */
-function examplePage(id: 'agents' | 'skills', title: string): HostPage {
+function examplePage(id: FeatureId, title: string): HostPage {
   return { id, requires: [], render: () => <div className="page-surface"><h1>{title}</h1></div> }
 }
+
+/** 跟装好的星芒一样的左侧栏：少写一个，截出来的图就少一个入口，看图的人会当成软件里没有了。 */
+const examplePages = [
+  examplePage('apps', '应用中心页'),
+  examplePage('automations', '自动任务页'),
+  examplePage('skills', '技能插件页'),
+  examplePage('coding', '智能编程页'),
+  examplePage('canvas', '无限画布页'),
+  examplePage('bots', 'Bot 页'),
+  examplePage('group-chat', 'AI 群聊页'),
+  examplePage('mail', '邮件汇报页'),
+  examplePage('agents', 'AI 智能体页'),
+]
 
 window.homeHost = {
   calls,
@@ -276,11 +348,33 @@ window.homeHost = {
   folderProblem: null,
   refuseSkills: false,
   refuseSend: false,
+  disabledChatKey: false,
   holdCreate: false,
   releaseCreate: () => undefined,
   holdSend: false,
   goneFolder: null,
   refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',
+  refuseStatus: new URLSearchParams(location.search).get('status') === 'refused',
+  finish(id, text = '全部做完了', whileAway = false) {
+    const detail = conversations.get(id)
+    if (!detail) return
+    const turnId = detail.activeTurnId ?? `finished-${detail.messages.length}`
+    const message = createFakeMessage(`answer-${turnId}`, turnId, 'assistant', text)
+    const now = new Date().toISOString()
+    const change = { messages: [...detail.messages, message], runState: 'idle' as const, activeTurnId: null, hasPendingRequest: false, pendingRequestKind: undefined, updatedAt: now }
+    if (whileAway) {
+      keepConversation({ ...detail, ...change })
+      statuses.set(id, { nativeState: 'unknown', answeredAt: now, readAt: null })
+      writeStored(`statuses:${person}`, [...statuses])
+      return
+    }
+    fake.emit.chat({ type: 'turn-completed', sessionRevision: revision, conversationId: id, turnId, message, contextUsage: detail.contextUsage })
+    changeConversation(id, change)
+    keepStatus(id, { answeredAt: now })
+  },
+  setFullScreen(fullScreen) {
+    fake.emit.window({ type: 'state-changed', state: { ...fakeWindowState, platform: 'macos', fullScreen } })
+  },
   signIn: changePerson,
   setCodexInstalled(installed) {
     catalog = createFakeCatalog(listProviders(installed), 'dsh')
@@ -288,9 +382,37 @@ window.homeHost = {
   },
 }
 
+const accessListeners = new Set<(event: UiAccessChangedEvent) => void>()
+const access = {
+  async list() {
+    return ok({
+      entries: [{
+        entryId: '3', name: '我的对话', tail: 'X123', usedAmount: 0, remainingAmount: 3, unlimited: false, expiresAt: null,
+        status: window.homeHost.disabledChatKey ? 'disabled' : 'enabled', usage: { consumers: ['首页对话（GPT 模型）'], automatic: true },
+      }],
+      incomplete: false, canEnable: true, sessionRevision: revision,
+      expandedGroups: { local: true, other: true, stopped: false },
+    })
+  },
+  async enable(input: { readonly entryId: string }) {
+    calls.push(['enable', input])
+    window.homeHost.disabledChatKey = false
+    for (const listener of accessListeners) listener({ type: 'access-changed', sessionRevision: revision })
+    return ok({ enabled: true })
+  },
+  async saveGroups() {
+    calls.push(['saveGroups'])
+    return ok({ saved: true })
+  },
+  subscribe(listener: (event: UiAccessChangedEvent) => void) {
+    accessListeners.add(listener)
+    return () => { accessListeners.delete(listener) }
+  },
+}
+
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['skills', 'agents'], failed: [] }), forSession: () => ({ skills, agents }) },
+  domains: { list: async () => ok({ ready: ['skills', 'agents', 'access'], failed: [] }), forSession: () => ({ skills, agents, access }) },
 } as unknown as XingmangUiBridgeApi
 
-createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={[examplePage('skills', '技能插件页'), examplePage('agents', 'AI 智能体页')]} />)
+createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={examplePages} />)

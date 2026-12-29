@@ -53,7 +53,7 @@
   align-items: center;
 }
 
-[data-platform='macos'] .login-brand {
+[data-platform='macos']:not([data-full-screen]) .login-brand {
   top: clamp(40px, 5cqb, 48px);
 }
 
@@ -680,4 +680,11 @@
   .login-footer {
     bottom: 14px;
   }
+}
+
+/* 登录表单在右边，提示条放在左边那幅画底下的中间，不压着“联系客服”。宽度跟最上面的 --login-panel-width 对应。 */
+.xm-app:has(.login-panel) > .xm-overlay-root > .xm-toast {
+  --login-panel-width: clamp(436px, 41.111111%, 620px);
+  left: calc((100% - var(--login-panel-width) - 16px) / 2);
+  max-width: calc(100% - var(--login-panel-width) - 48px);
 }

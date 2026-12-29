@@ -15,12 +15,15 @@ export interface ShellOverlayRootProps {
   overHero?: boolean
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   overlayRef?: RefObject<HTMLDivElement | null>
   onKeyDown?(event: KeyboardEvent<HTMLDivElement>): void
   children: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
+  /** 打开「设置 › 数据隐私」。 */
+  onOpenPrivacy?(): void
 }
 
 function ignoreDismiss() {}
@@ -44,7 +47,7 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
       <DialogWindowContext.Provider value={dialogWindow}>
-        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
+        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-full-screen={props.fullScreen || undefined} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
           {props.children}
           <div
             className="xm-overlay-root"
@@ -52,9 +55,10 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
             data-collapsed={props.collapsed}
             data-signed-out={props.signedOut ? 'true' : undefined}
           >
-            <ProblemReportingNotice />
             {props.overlays}
-            {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
+            {props.toast
+              ? <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />
+              : <ProblemReportingNotice onOpenPrivacy={props.onOpenPrivacy} />}
           </div>
         </div>
       </DialogWindowContext.Provider>

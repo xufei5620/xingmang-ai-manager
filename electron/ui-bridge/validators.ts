@@ -1,5 +1,5 @@
 import { isRecord } from '../input-guards'
-import { isChatProjectDisplayName } from './core/chat-contract'
+import { CHAT_PROJECT_CONVERSATION_FIELDS, isChatProjectDisplayName } from './core/chat-contract'
 import type {
   AccountChangePasswordInput,
   AccountEmailCodeInput,
@@ -26,6 +26,7 @@ import type {
   ChatInteractiveResponseInput,
   ChatMarkReadInput,
   ChatMessageAttachmentInput,
+  ChatOpenProjectFolderInput,
   ChatPermissionMode,
   ChatPlanDecision,
   ChatRemoveAttachmentInput,
@@ -41,6 +42,7 @@ import type {
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
   ChatUpdateProjectInput,
+  ChatUpdateToolColumnPreferencesInput,
   SubscriptionBillingPreference,
   SubscriptionPaymentInput,
   SubscriptionPaymentProvider,
@@ -99,6 +101,7 @@ const CHAT_ATTACHMENT_KINDS = new Set<ChatAttachmentKind>(['image', 'text', 'fil
 const CHAT_PERMISSION_DECISIONS = new Set(['allow-once', 'allow-always', 'deny'] as const)
 const CHAT_PLAN_DECISIONS = new Set<ChatPlanDecision>(['continue-refining', 'start-execution'])
 const CHAT_PROJECT_PROVIDERS = new Set(['codex', 'claude', 'dsh'] as const)
+const CHAT_TOOL_COLUMN_ORDERS = new Set(['project', 'time'] as const)
 const CLIENT_REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 const WINDOW_RESTART_WORK = new Set(['chat', 'video-compose', 'video-image'] as const)
 const WINDOW_THEME_CHOICES = new Set<UiThemeChoice>(['light', 'dark', 'auto'])
@@ -556,9 +559,12 @@ function validateSelectProjectFolder(args: readonly unknown[]): ChatSelectProjec
   return conversationId !== undefined ? { conversationId } : {}
 }
 
-function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderId: string } {
-  const obj = requirePlainObject(requireSingleArg(args), ['folderId'], '打开文件夹参数')
-  return { folderId: requireIdentifier(obj.folderId, '文件夹标识') }
+function validateOpenProjectFolder(args: readonly unknown[]): ChatOpenProjectFolderInput {
+  const raw = requireSingleArg(args)
+  if (isRecord(raw) && 'projectId' in raw) return validateProjectIdOnly(args)
+  const obj = requirePlainObject(raw, ['folderId', 'conversationId'], '打开文件夹参数')
+  const folderId = requireIdentifier(obj.folderId, '文件夹标识')
+  return obj.conversationId === undefined ? { folderId } : { folderId, conversationId: requireIdentifier(obj.conversationId, '对话标识') }
 }
 
 /** 写那段字时还带着哪几样。名字里的位置由对话服务去掉。 */
@@ -610,12 +616,15 @@ function parseHeldQuestions(value: unknown): ChatHeldQuestion[] {
 
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
-  const { text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = obj
+  const { text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = obj
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
+  if (homeOverflow !== undefined && (obj.conversationId !== null || typeof homeOverflow !== 'string' || homeOverflow.length > 200_000
+    || !text.trim() || !homeOverflow.trim() || text.trimEnd().length + 1 + homeOverflow.length <= 200_000
+    || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
   const continuation = obj.continuation === undefined ? undefined : parseDraftContinuation(requirePlainObject(obj.continuation, continuationFields, '接续选项'))
   if (continuation && (obj.conversationId === null || (continuation.retryText && unconfirmedText !== undefined))) fail('接续选项格式错误')
@@ -626,6 +635,7 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
     ...(obj.heldQuestions !== undefined && { heldQuestions: parseHeldQuestions(obj.heldQuestions) }),
     conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
     text,
+    ...(homeOverflow !== undefined && { homeOverflow }),
     ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),
     ...(unconfirmedText !== undefined ? { unconfirmedText } : {}),
     ...(unconfirmedExtras !== undefined ? { unconfirmedExtras: parseDraftExtras(unconfirmedExtras) } : {}),
@@ -699,9 +709,27 @@ function validateUpdateProject(args: readonly unknown[]): ChatUpdateProjectInput
   return { action, projectId, providerId }
 }
 
-function validateReselectProjectFolder(args: readonly unknown[]): { readonly projectId: string } {
-  const obj = requirePlainObject(requireSingleArg(args), ['projectId'], '重新选择项目目录参数')
+function validateProjectIdOnly(args: readonly unknown[]): { readonly projectId: string } {
+  const obj = requirePlainObject(requireSingleArg(args), ['projectId'], '项目目录参数')
   return { projectId: requireChatProjectId(obj.projectId) }
+}
+
+function validateGetToolColumnPreferences(args: readonly unknown[]): { readonly providerId: string } {
+  const obj = requirePlainObject(requireSingleArg(args), ['providerId'], '工具栏设置参数')
+  return { providerId: requireEnumValue(obj.providerId, CHAT_PROJECT_PROVIDERS, '工具标识') }
+}
+
+function validateUpdateToolColumnPreferences(args: readonly unknown[]): ChatUpdateToolColumnPreferencesInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['providerId', 'collapsed', 'order'], '工具栏设置参数')
+  const providerId = requireEnumValue(obj.providerId, CHAT_PROJECT_PROVIDERS, '工具标识')
+  const collapsed = optionalBoolean(obj.collapsed, '收起状态')
+  const order = obj.order === undefined ? undefined : requireEnumValue(obj.order, CHAT_TOOL_COLUMN_ORDERS, '排序方式')
+  if (collapsed === undefined && order === undefined) fail('请选择要修改的工具栏设置')
+  return {
+    providerId,
+    ...(collapsed !== undefined ? { collapsed } : {}),
+    ...(order !== undefined ? { order } : {}),
+  }
 }
 
 function validateConversationIdOnly(args: readonly unknown[]): { readonly conversationId: string } {
@@ -731,9 +759,15 @@ function validateFileChangeRef(args: readonly unknown[]): ChatFileChangeRefInput
 function validateCreateConversation(args: readonly unknown[]): ChatCreateConversationInput {
   const obj = requirePlainObject(
     requireSingleArg(args),
-    ['providerId', 'billingSourceKind', 'title', 'modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'projectLabel', 'projectFolderId'],
+    [...CHAT_PROJECT_CONVERSATION_FIELDS, 'projectFolderId'],
     '新建对话参数',
   )
+  // 显式传 null 也表示选了默认目录，不能与已有项目同时指定。
+  if ('projectId' in obj && 'projectFolderId' in obj) fail('请只选择一个项目或文件夹')
+  const projectId = 'projectId' in obj ? requireChatProjectId(obj.projectId) : undefined
+  const providerId = projectId === undefined
+    ? requireProviderId(obj.providerId)
+    : requireEnumValue(obj.providerId, CHAT_PROJECT_PROVIDERS, '工具标识')
   const billingSourceKind = obj.billingSourceKind === undefined
     ? undefined
     : requireEnumValue(obj.billingSourceKind, CHAT_BILLING_SOURCES, '计费来源')
@@ -754,7 +788,7 @@ function validateCreateConversation(args: readonly unknown[]): ChatCreateConvers
     ? obj.projectFolderId
     : requireIdentifier(obj.projectFolderId, '项目目录标识')
   return {
-    providerId: requireProviderId(obj.providerId),
+    providerId,
     ...(billingSourceKind !== undefined ? { billingSourceKind } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(modelId !== undefined ? { modelId } : {}),
@@ -764,6 +798,7 @@ function validateCreateConversation(args: readonly unknown[]): ChatCreateConvers
     ...(fastMode !== undefined ? { fastMode } : {}),
     ...(projectLabel !== undefined ? { projectLabel } : {}),
     ...(projectFolderId !== undefined ? { projectFolderId } : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
   }
 }
 
@@ -1080,6 +1115,9 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.removeAttachment': validateRemoveAttachment,
   'xingmang-ui:chat.selectProjectFolder': validateSelectProjectFolder,
   'xingmang-ui:chat.openProjectFolder': validateOpenProjectFolder,
+  'xingmang-ui:chat.getProjectFolderStatus': validateProjectIdOnly,
+  'xingmang-ui:chat.getToolColumnPreferences': validateGetToolColumnPreferences,
+  'xingmang-ui:chat.updateToolColumnPreferences': validateUpdateToolColumnPreferences,
   'xingmang-ui:chat.listDrafts': assertNoArgs,
   'xingmang-ui:chat.saveDraft': validateSaveDraft,
   'xingmang-ui:chat.listConversations': validateListConversations,
@@ -1087,7 +1125,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.getConversationStatus': validateGetConversationStatus,
   'xingmang-ui:chat.markConversationRead': validateMarkConversationRead,
   'xingmang-ui:chat.updateProject': validateUpdateProject,
-  'xingmang-ui:chat.reselectProjectFolder': validateReselectProjectFolder,
+  'xingmang-ui:chat.reselectProjectFolder': validateProjectIdOnly,
   'xingmang-ui:chat.getConversation': validateGetConversation,
   'xingmang-ui:chat.getFileChangeDiff': validateFileChangeRef,
   'xingmang-ui:chat.openFileChangeInSystemApp': validateFileChangeRef,

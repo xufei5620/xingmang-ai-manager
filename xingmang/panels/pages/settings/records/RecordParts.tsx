@@ -14,8 +14,8 @@ export function SearchBox({ placeholder, value, onChange }: { placeholder: strin
   )
 }
 
-export function ExportButton({ disabled, onExport }: { disabled: boolean; onExport(): void }) {
-  return <IconButton icon="download" label="导出" className="rec-export" disabled={disabled} onClick={onExport} />
+export function ExportButton({ disabled, exporting, onExport }: { disabled: boolean; exporting?: boolean; onExport(): void }) {
+  return <IconButton icon={exporting ? 'loader-circle' : 'download'} label={exporting ? '正在导出' : '导出'} className="rec-export" aria-busy={exporting || undefined} disabled={disabled || exporting} onClick={onExport} />
 }
 
 export function EmptyRecords({ title, short, children }: { title: string; short?: boolean; children?: ReactNode }) {

@@ -53,6 +53,13 @@ describe('teamwork page', () => {
     expect(render(teamworkSamples.planned)).not.toContain('teamwork-plan-consent')
   })
 
+  it.each(['accept-edits', 'auto', 'full-access'] as const)('does not promise approval for other writes in %s mode', (permissionMode) => {
+    const html = render({ ...teamworkSamples.consenting, permissionMode })
+    expect(html).toContain('将修改 2026 年汇总.xlsx，并新建以上 4 个文件')
+    expect(html).toContain('<p>删除文件和运行命令前，仍需您确认</p>')
+    expect(html).not.toContain('写入其他文件')
+  })
+
   it('cannot start while something is missing, and says what', () => {
     const html = render({ ...teamworkSamples.planned, startBlockedReason: '请为“核对同行价格”选择 AI' })
     expect(html).toContain('请为“核对同行价格”选择 AI')
@@ -96,6 +103,25 @@ describe('teamwork page', () => {
     const html = render({ ...finished, tasks: finished.tasks.map((task) => task.id === 'orders' ? { ...task, reviews: [] } : task) })
     expect(html).toContain('3 项检查通过，1 项未检查')
     expect(html).not.toContain('全部通过')
+  })
+
+  it('offers a folder action in the result tab when a picture is unavailable', () => {
+    const html = render(teamworkSamples.finished, { tab: 'result' })
+    expect(html).toContain('请在文件夹中打开')
+    expect(html).toMatch(/<button[^>]*>打开文件夹<\/button>/)
+    expect(html).not.toContain('此文件暂不支持预览')
+  })
+
+  it('does not count a denied check as passed or repeat a conflicting model answer', () => {
+    const { finished } = teamworkSamples
+    const tasks = finished.tasks.map((task) => task.id === 'orders'
+      ? { ...task, resultSummary: '尚未完成', executionNotice: '已修改 style.css。未同意运行命令。' }
+      : task)
+    const html = render({ ...finished, tasks })
+    expect(html).toContain('已修改 style.css')
+    expect(html).not.toContain('尚未完成')
+    expect(html).not.toContain('全部通过')
+    expect(html).toContain('3 项检查通过')
   })
 
   it('offers to restore instead of undo after an undo', () => {

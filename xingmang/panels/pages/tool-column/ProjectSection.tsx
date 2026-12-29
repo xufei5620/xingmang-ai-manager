@@ -3,11 +3,11 @@ import { classNames } from '../../ui/class-names'
 import { Button, MenuRow } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
-import { StatusMark } from '../../ui/marks'
 import { RenameInput } from '../history/RenameInput'
 import { ConversationRow } from './ConversationRow'
 import { RowMenu, useRowMenu } from './RowMenu'
-import { isProjectBusy, pickShown, readProjectStatus } from './tool-column-view'
+import { isProjectBusy, pickShown, readProjectMarks } from './tool-column-view'
+import { TrailingMark } from './TrailingMark'
 import type { ColumnTool, ToolColumnActions, ToolProject } from './types'
 
 function RemoveProjectDialog({ project: { name, total }, toolName, busy, onClose, onConfirm }: { project: ToolProject; toolName: string; busy: boolean; onClose(): void; onConfirm(): void }) {
@@ -48,7 +48,8 @@ export function ProjectSection({ project, tool, open, activeId, choosingFolder, 
   // 收起来就回到只列最近几条，下次展开不会又是长长一串。
   if (!open && showsAll) setShowsAll(false)
 
-  const status = readProjectStatus(project)
+  const marks = readProjectMarks(project)
+  const marked = !open && Boolean(marks.status || marks.openInNativeApp || marks.unread)
   const shown = pickShown(project, showsAll, activeId)
   const rest = total - shown.length
   return (
@@ -63,7 +64,7 @@ export function ProjectSection({ project, tool, open, activeId, choosingFolder, 
             <button ref={opener} type="button" className="tool-project-name" aria-expanded={open} onClick={onToggle}>
               <span className="tool-project-icon"><Icon name={loose ? 'message-circle' : open ? 'folder-open' : 'folder'} size={16} /><Icon name="chevron-right" size={14} className="arrow" /></span>
               <span className="tool-label">{name}</span>
-              {missing ? <span className="tool-project-missing">不存在</span> : !open && status ? <StatusMark status={status} /> : pinned && <span className="tool-pin" role="img" aria-label="已置顶"><Icon name="pin" size={13} /></span>}
+              {missing ? <span className="tool-project-missing">不存在</span> : marked ? <TrailingMark marks={marks} toolName={tool.name} /> : pinned && <span className="tool-pin" role="img" aria-label="已置顶"><Icon name="pin" size={13} /></span>}
             </button>
           )}
         {!renaming && (

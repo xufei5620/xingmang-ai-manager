@@ -1,16 +1,18 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
+import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
 import type {
   ChatConversationDetail,
   ChatConversationSummary,
+  ChatCreateConversationInput,
   ChatDomainService,
   ChatProviderOptionsSnapshot,
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import type { NativeChatFolders } from './service-folders'
+import type { NativeChatFolders, NativeChatProjectTarget, PreparedProject } from './service-folders'
 import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
 import { checkFields, describeUnsent, reject, ServiceFault, take, validId, type ChatScope } from './service-scope'
@@ -59,13 +61,19 @@ export function indexEntry(index: NativeChatIndex, id: string): IndexedConversat
   return entry
 }
 
+// A missing payer is checked against the account at send time. A missing
+// model, however, must never be inferred from the tool's current default.
+export function needsDeepSeekSelection(record: IndexedConversation): boolean {
+  return record.providerId === 'dsh' && record.modelId === null
+}
+
 export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
   const current = room.record
   if (entry.billingSourceKind !== 'xingmang-account' || current.billingSourceKind !== entry.billingSourceKind ||
       current.providerId !== entry.providerId || current.nativeSessionId !== entry.nativeSessionId ||
       current.projectPath !== entry.projectPath || current.projectFolder.folderId !== entry.projectFolder.folderId ||
       current.conversationId !== entry.conversationId || current.permissionMode !== entry.permissionMode ||
-      current.modelId !== entry.modelId || current.reasoningEffort !== entry.reasoningEffort ||
+      current.modelId !== entry.modelId || current.deepSeekGroupHash !== entry.deepSeekGroupHash || current.reasoningEffort !== entry.reasoningEffort ||
       current.interactionMode !== entry.interactionMode || current.fastMode !== entry.fastMode) reject('BACKEND_GUARD_BLOCKED')
 }
 
@@ -152,6 +160,7 @@ type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConvers
   | 'updateConversation' | 'removeConversation' | 'resetConversationRecords' | 'forkConversationToCli'>
 
 interface HostedConversations {
+  createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): ReturnType<Conversations['createConversation']>
   /** Brings a conversation back after a restart, with the folder it was opened with. */
   restore(lease: UiAccountLease, conversationId: string, projectPath: string | null): Promise<IndexedConversation>
 }
@@ -189,15 +198,17 @@ export function createConversations({
     await folders.confirm(lease, room.record)
     scope.check(lease)
     const r = room.record
+    if (needsDeepSeekSelection(r) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
     const options = take(await catalog.resolve(lease, r.providerId, r, {
       ...changes(r.providerId, input), pendingAttachmentIds: input.pendingAttachmentIds,
-    }, r.projectPath))
+    }, r.projectPath, deepSeekResumeFor(r, input.modelId)))
     const patch = preferences(options, scope.now())
     room.record = await store.update(lease, draft => {
       scope.check(lease)
       const entry = indexEntry(draft, r.conversationId)
       checkRoom(entry, room)
       settleStaleTurn(entry, scope.now())
+      if (!sameChatModel(entry.providerId, entry.modelId, patch.modelId)) delete entry.deepSeekGroupHash
       Object.assign(entry, patch)
       return structuredClone(entry)
     })
@@ -273,7 +284,54 @@ export function createConversations({
     return conversationId
   }
 
+  async function create(lease: UiAccountLease, input: ChatCreateConversationInput, prepared?: PreparedProject) {
+    checkFields(input, ['providerId', 'billingSourceKind', 'title', 'projectLabel', ...optionFields, ...(prepared ? [] : ['projectFolderId'])])
+    const id = provider(input.providerId)
+    if (input.billingSourceKind !== undefined && input.billingSourceKind !== 'xingmang-account') reject('UNSUPPORTED')
+    const title = input.title === undefined ? '新对话' : customerTitle(input.title) ?? reject('INVALID_INPUT', titleHint)
+    const projectLabel = input.projectLabel == null ? null : projectName(input.projectLabel)
+    if (projectLabel && /[\\/]|^(?:[a-z]:|file:|\.{1,2}$)/i.test(projectLabel)) reject('INVALID_INPUT')
+    const selected = changes(id, input)
+    const conversationId = scope.nextId()
+    const project = prepared?.project ?? take(await folders.resolve(lease, input.projectFolderId, conversationId))
+    let record: IndexedConversation
+    let dropped: string[]
+    try {
+      scope.check(lease)
+      const defaults = (await store.read(lease)).defaults[id] ?? null
+      scope.check(lease)
+      prepared?.check()
+      const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
+      const createdAt = scope.now()
+      record = {
+        ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
+        title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [], retiredRequests: '', skillTurns: [],
+        nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+      }
+      dropped = await store.update(lease, draft => {
+        scope.check(lease)
+        prepared?.check()
+        return insert(draft, record)
+      })
+    } catch (error) {
+      // The network may have been down. Nobody should have to pick the folder again for that.
+      if (!prepared) folders.release(lease, conversationId)
+      throw error instanceof ServiceFault ? new ServiceFault(describeUnsent(error.detail)) : error
+    }
+    scope.check(lease)
+    prepared?.bind(conversationId)
+    await forget(lease, dropped)
+    scope.check(lease)
+    const room = newRoom(record)
+    rooms.rooms.set(conversationId, room)
+    scope.emit({ type: 'conversation-created', sessionRevision: lease.sessionRevision, conversation: describe(lease, room) })
+    return detail(lease, room)
+  }
+
   return {
+    createProjectConversation(target, input) {
+      return scope.scoped(lease => create(lease, input, folders.prepareProject(lease, target)))
+    },
     async restore(lease, conversationId, projectPath) {
       const record = indexEntry(await store.read(lease), conversationId)
       scope.check(lease)
@@ -299,45 +357,7 @@ export function createConversations({
       })
     },
     createConversation(input) {
-      return scope.scoped(async lease => {
-        checkFields(input, ['providerId', 'billingSourceKind', 'title', 'projectLabel', 'projectFolderId', ...optionFields])
-        const id = provider(input.providerId)
-        if (input.billingSourceKind !== undefined && input.billingSourceKind !== 'xingmang-account') reject('UNSUPPORTED')
-        const title = input.title === undefined ? '新对话' : customerTitle(input.title) ?? reject('INVALID_INPUT', titleHint)
-        const projectLabel = input.projectLabel == null ? null : projectName(input.projectLabel)
-        if (projectLabel && /[\\/]|^(?:[a-z]:|file:|\.{1,2}$)/i.test(projectLabel)) reject('INVALID_INPUT')
-        const selected = changes(id, input)
-        const conversationId = scope.nextId()
-        const project = take(await folders.resolve(lease, input.projectFolderId, conversationId))
-        let record: IndexedConversation
-        let dropped: string[]
-        try {
-          scope.check(lease)
-          const defaults = (await store.read(lease)).defaults[id] ?? null
-          scope.check(lease)
-          const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
-          const createdAt = scope.now()
-          record = {
-            ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
-            title, titleSource: input.title === undefined ? 'default' : 'customer', pinned: false, preview: null, projectLabel, billingSourceKind: 'xingmang-account', receipts: [], retiredRequests: '', skillTurns: [],
-            nativeSessionId: null, activeTurnId: null, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
-          }
-          dropped = await store.update(lease, draft => {
-            scope.check(lease)
-            return insert(draft, record)
-          })
-        } catch (error) {
-          // The network may have been down. Nobody should have to pick the folder again for that.
-          folders.release(lease, conversationId)
-          throw error instanceof ServiceFault ? new ServiceFault(describeUnsent(error.detail)) : error
-        }
-        scope.check(lease)
-        await forget(lease, dropped)
-        const room = newRoom(record)
-        rooms.rooms.set(conversationId, room)
-        scope.emit({ type: 'conversation-created', sessionRevision: lease.sessionRevision, conversation: describe(lease, room) })
-        return detail(lease, room)
-      })
+      return scope.scoped(lease => create(lease, input))
     },
     listConversations(input = {}) {
       return scope.scoped(async lease => {

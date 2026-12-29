@@ -85,10 +85,24 @@ export const BUNDLED_DEEPSEEK_CODEX_MODEL_CATALOG_RELATIVE_PATH = ['bundled-cata
 
 // DeepSeek 文档「型号与价格」注 1（2026-12-01）：旧名字 deepseek-v4-flash、deepseek-v4-flash-vision-exp
 // 照样收，由 deepseek-flash 背后同一个型号回答。中转要是按旧名字上架，照样给它 deepseek-flash 那份资料。
+const legacyFlash = 'deepseek-v4-flash'
+const currentFlash = 'deepseek-flash'
 const codexModelAliases: ReadonlyMap<string, string> = new Map([
-  ['deepseek-v4-flash', 'deepseek-flash'],
-  ['deepseek-v4-flash-vision-exp', 'deepseek-flash'],
+  [legacyFlash, currentFlash],
+  ['deepseek-v4-flash-vision-exp', currentFlash],
 ])
+
+// Codex 借用资料的实验型号不在 Harness 的可选名单里。只有这两个名字能互相续聊。
+export function deepSeekCatalogId(model: string): string {
+  return model === legacyFlash ? currentFlash : model
+}
+
+/** 两个名字同在一个分组时优先用新名。只借用能力资料，发请求必须用分组实际提供的名字。 */
+export function resolveOfferedDeepSeekModel(model: string, offered: readonly string[]): string | undefined {
+  const id = deepSeekCatalogId(model)
+  if (offered.includes(id)) return id
+  return id === currentFlash && offered.includes(legacyFlash) ? legacyFlash : undefined
+}
 
 /** 不带 base_instructions 的型号资料从这一版起才读得懂（openai_models.rs @ rust-v0.147.0）。 */
 export const codexModelCatalogMinimumCliVersion = '0.147.0'

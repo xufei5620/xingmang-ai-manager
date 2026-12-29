@@ -212,6 +212,34 @@ describe('automations runtime', () => {
     await until(async () => expect(await fixture.tasks()).toMatchObject({ tasks: [{ title: '日报' }], runs: [{ status: 'stopped' }] }))
   })
 
+  it.each(['xm', 'api'] as const)('returns the new account or its version error on the very first read after switching from %s', async siteId => {
+    const owner = { ...alice, siteId }
+    const next: UiAccountLease = { ...alice, sessionRevision: 2, siteId: siteId === 'xm' ? 'api' : 'xm' }
+    const fixture = await createFixture({}, createDirectory(), owner)
+    const { service } = fixture.runtime
+    const { realmId, userId } = ownerOfLease(next)
+    const folder = path.join(fixture.userDataDirectory, 'automations', 'v1', realmId, `user-${userId}`)
+    fs.mkdirSync(folder, { recursive: true })
+    const newer = safeStorage.encryptString(JSON.stringify({ version: 2, realmId, userId })).toString('base64')
+    const file = path.join(folder, 'state.dat')
+    fs.writeFileSync(file, newer)
+    try {
+      await service.tryTask({ taskId: null, draft, clientRequestId: number })
+      await until(() => expect(fixture.chats.turns).toHaveLength(1))
+      await fixture.switchTo(next)
+      expect(await service.getOverview()).toMatchObject({
+        ok: false, error: { code: 'STORAGE_NEWER', customerMessage: expect.stringContaining('请更新星芒 AI') },
+      })
+      expect(fs.readFileSync(file, 'utf8')).toBe(newer)
+      await fixture.switchTo({ ...owner, sessionRevision: 3 })
+      expect(await service.getOverview()).toMatchObject({ ok: true, data: { runs: [{ title: draft.title, requestCount: 1 }] } })
+      expect(fixture.chats.turns).toHaveLength(1)
+    } finally {
+      await fixture.runtime.prepareToQuit?.()
+      fixture.runtime.dispose?.()
+    }
+  })
+
   it('opens the next account without waiting for a missing receipt once the switch has settled', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime

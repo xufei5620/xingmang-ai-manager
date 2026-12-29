@@ -27,10 +27,11 @@ export type BotsView =
   | { readonly page: 'overview' }
   /** 只在刚提交或主动点「重新描述」「停止」时带上原话。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
-  | { readonly page: 'detail'; readonly bot: CompanionDetail }
+  | { readonly page: 'detail'; readonly bot: BotDetailView }
 
 export interface SettingsChange {
   readonly schedule?: CompanionSchedule
+  readonly scheduleEnabled?: boolean
   readonly ai?: CompanionAiFamily
   readonly folderAllowed?: boolean
   readonly webAllowed?: boolean
@@ -38,7 +39,7 @@ export interface SettingsChange {
   readonly addSite?: string
 }
 
-export interface DraftChange extends SettingsChange {
+export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled'> {
   readonly name?: string
   readonly avatar?: CompanionAvatar
   readonly description?: string
@@ -60,17 +61,30 @@ export type SuggestedKind = CompanionOverview['suggestedKinds'][number]
  */
 export type ActionResult = Promise<boolean> | void
 
+export interface MemoryRetry {
+  readonly companionId: string
+  readonly memoryId: string
+  readonly text: string
+  retry(): Promise<boolean>
+}
+
+export interface BotDetailView extends CompanionDetail {
+  readonly memoryRetries?: readonly MemoryRetry[]
+}
+
 export interface BotsActions {
   onOpenOverview(): void
   onOpenBot(companionId: string): ActionResult
   onOpenMail(): void
   onCreate(): void
-  /** 点推荐里的那几个：还没有就加上，再打开它。邮件的去连接邮箱。 */
+  /** 打开推荐的 Bot，设置完成才加入“我的 Bot”。邮件的去连接邮箱。 */
   onAddSuggested(kind: SuggestedKind): ActionResult
   onChangeStartAtLogin(enabled: boolean): void
   onRecharge(): void
 
   onDescribe(request: string): ActionResult
+  /** 只在客户改了描述时通知，读回原文不算。 */
+  onEditRequest?(): void
   onChangeDraft(change: DraftChange): ActionResult
   /** 不要这张了，从头描述。正在生成配置的也停下。 */
   onDiscardDraft(): ActionResult
@@ -125,8 +139,11 @@ export interface RequestDraft {
 
 export interface BotsPageProps {
   readonly requestDraft?: RequestDraft
+  readonly describing?: boolean
   readonly view: BotsView
   readonly overview: CompanionOverview
+  /** 左栏只需要知道哪些 Bot 还有记忆没恢复。 */
+  readonly memoryRetryIds?: ReadonlySet<string>
   readonly mail: MailBot | null
   /** 邮件还没开放、停用了、不知道连没连时写 false，不请客户去连邮箱。 */
   readonly mailOpen?: boolean

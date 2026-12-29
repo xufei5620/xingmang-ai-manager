@@ -155,7 +155,7 @@ function buildPaymentMethods(scenario: MockChatScenarioId, siteId: UiSiteId): re
     if (scenario !== 'failure') {
       methods.push({ type: 'wxpay', displayName: '微信支付', provider: 'epay', minTopup: 10 })
     }
-    methods.push({ type: 'stripe', displayName: '国际银行卡', provider: 'stripe', minTopup: 20 })
+    methods.push({ type: 'stripe', displayName: 'Stripe', provider: 'stripe', minTopup: 20 })
     return methods
   }
   const methods: TopupPaymentMethod[] = [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 10 }]
@@ -694,7 +694,7 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       const siteId = reader.getSiteId()
       const info = buildTopupInfo(scenario, siteId)
       const matchedMethod = info.paymentMethods.find((m) => m.type === methodType)
-      if (!matchedMethod || matchedMethod.provider !== 'epay') {
+      if (!matchedMethod || (matchedMethod.provider !== 'epay' && (matchedMethod.provider !== 'stripe' || siteId !== 'xm'))) {
         return uiErr('PAYMENT_METHOD_UNAVAILABLE', '该付款方式已暂停使用或不支持按量充值，请更换其他付款方式。', {
           actionHint: 'choose-other-payment',
         })

@@ -25,6 +25,16 @@ describe('app update', () => {
     for (const state of [{ status: 'current' }, { status: 'checking' }, { status: 'available', version: '1.0.1' }, downloading, { status: 'ready', version: '1.0.2' }, { status: 'failed', version: '1.0.2', message: '下载失败' }] as const) expect(readInstallOutcome('1.0.1', snapshot(state))).toBe('over')
   })
 
+  it('accepts installation retries only for the same retryable version', () => {
+    const failed = { status: 'failed', failedStep: 'install', version: '1.0.1', message: '安装未完成' } as const
+    expect(describeChangedUpdate('1.0.1', snapshot(failed), true)).toBeNull()
+    expect(describeChangedUpdate('1.0.1', snapshot({ ...failed, version: '1.0.2' }), true)).toMatch(/1\.0\.2.*重新安装/)
+    expect(describeChangedUpdate('1.0.1', snapshot({ ...failed, manualInstallOnly: true }), true)).not.toBeNull()
+    expect(describeChangedUpdate('1.0.1', snapshot({ status: 'outdated', version: '1.0.1' }), true)).toMatch(/检查更新/)
+    expect(describeChangedUpdate('1.0.1', snapshot({ status: 'available', version: '1.0.2' }), true)).toMatch(/1\.0\.2/)
+    expect(describeChangedUpdate('1.0.1', snapshot({ status: 'current' }), true)).toMatch(/不能安装/)
+  })
+
   it('installs only the version the customer agreed to', () => {
     expect(describeChangedUpdate('1.0.1', snapshot({ status: 'ready', version: '1.0.1' }))).toBeNull()
     expect(describeChangedUpdate('1.0.1', snapshot({ status: 'ready', version: '1.0.2' }))).toBe('更新已换成 1.0.2，请重新点击“重启更新”')

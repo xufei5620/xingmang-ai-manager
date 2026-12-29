@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { describeSupportLoss, useSupportWarning } from '../pages/account/SupportDraftWarning'
 import { Avatar } from '../ui/Avatar'
 import { Button, MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
@@ -16,6 +17,7 @@ interface AccountMenuProps {
   /** 没在里面的那一行不显示；一组全没有时整张卡片不显示。外观和退出登录一直都在。 */
   openFeatures: OpenFeatures
   account: SidebarAccount
+  restoring?: boolean
   /** 左侧栏收成图标时看不到余额，菜单里补一行。 */
   showBalance: boolean
   subscriptionLabel?: string
@@ -25,7 +27,8 @@ interface AccountMenuProps {
   onThemeChange(theme: ThemeChoice): void
   onOpen(target: AccountMenuTarget): void
   onSwitchAccount(): void
-  onSignOut(): void
+  hasRunningConversations?: boolean
+  onSignOut(warned?: PendingSupportDraft): void
 }
 
 const themeOptions: ReadonlyArray<SegmentedOption<ThemeChoice>> = [
@@ -44,7 +47,9 @@ interface AccountMenuEntry {
 
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
-  const { pending } = useSupportWarning()
+  const { pending: supportDraft } = useSupportWarning()
+  // 恢复登录中，截图和重新输入密码放到同一个退出确认框里。
+  const pending = props.restoring ? undefined : supportDraft
   const { guard, question, cancelSignOut } = useAccountLeave('after-menu')
   const [asking, setAsking] = useState(false)
   const confirm = useDeliberateClick()
@@ -61,10 +66,10 @@ export function AccountMenu(props: AccountMenuProps) {
     )
   }
 
-  // 客服提醒在菜单里先问完。等 Bot 保存后直接交给页面，避免菜单和编辑框先后问同一笔失败。
+  // 还有对话在回答时，把客服提醒交给同一个退出框。菜单里已经问过的内容不用再问。
   function signOut() {
     setAsking(false)
-    guard(props.onSignOut)
+    guard(() => props.onSignOut(asking ? pending : undefined))
   }
 
   if (asking && pending) {
@@ -113,7 +118,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending ? setAsking(true) : signOut()} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending && !props.hasRunningConversations ? setAsking(true) : signOut()} />
       </PopoverCard>
     </>
   )

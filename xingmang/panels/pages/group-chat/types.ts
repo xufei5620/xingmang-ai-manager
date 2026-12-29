@@ -75,8 +75,8 @@ export interface GroupChatFollowUp {
   references: ReadonlyArray<GroupChatVersionRef>
 }
 
-/** 以前那一轮里各家说了什么。没有回复，或者没读到，是 null。 */
-export type GroupChatRoundTexts = Readonly<Record<string, string | null>>
+/** 以前那一轮里各家说了什么。正在读的没有这一项，没读到是 null，确实没有文字是空串。 */
+export type GroupChatRoundTexts = Readonly<Partial<Record<string, string | null>>>
 
 export interface GroupChatActions {
   onNew(): void
@@ -135,12 +135,14 @@ export interface GroupChatPageProps extends GroupChatActions {
   inspection: GroupChatFolderInspection | null
   /** 正在把上一次的操作交给主进程，再点不算。 */
   busy?: boolean
+  /** 新群聊还没收到主程序的回话。 */
+  starting?: boolean
   voice: VoiceInputState
   dialog: GroupChatDialog | null
   tuning?: GroupChatTuning
   pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
-  /** 前几轮的回复，还没读到是 undefined。还停在那一轮的看成员自己的 answer。 */
-  answersOf(groupId: string, round: number): GroupChatRoundTexts | undefined
+  /** 前几轮的回复，还在读取是 undefined。retry 只重读指定轮，不重新提问。还停在那一轮的优先看成员自己的 answer。 */
+  answersOf(groupId: string, round: number, retry?: boolean): GroupChatRoundTexts | undefined
   /** 还没读到是 undefined。 */
   filesOf(groupId: string, version: GroupChatVersionRef): ReadonlyArray<GroupChatVersionFile> | undefined
 }
