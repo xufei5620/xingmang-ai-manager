@@ -47,6 +47,17 @@ describe('search matching', () => {
     }
   })
 
+  it('only offers the controls available for the current usage view', () => {
+    const requestsOnly = new Set(['supportsConversations'])
+    for (const query of ['按对话', '按请求', '搜索对话或请求编号']) {
+      expect(matchSearchEntries(pageSearchEntries, allFeatures, query, requestsOnly), query).toEqual([])
+    }
+    expect(matchSearchEntries(pageSearchEntries, allFeatures, '搜索请求编号', requestsOnly)[0]?.label).toBe('搜索请求编号')
+    for (const query of ['按请求', '按对话', '搜索对话或请求编号']) {
+      expect(matchSearchEntries(pageSearchEntries, allFeatures, query)[0]?.label).toBe(query)
+    }
+  })
+
   it('uses the actual settings pages, device and account capabilities instead of a shared feature flag', () => {
     const features = Object.assign(new Set(allFeatures), {
       settingsSections: new Set(['general', 'profile', 'orders', 'privacy']),

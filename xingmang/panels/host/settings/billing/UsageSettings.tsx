@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { settingTarget } from '../../../app/settings-search-context'
+import { settingsSearch, settingTarget } from '../../../app/settings-search-context'
 import { uiOk } from '../result'
 import type { UsageConversationsPage, UsageRequestsPage, UsageSourceId } from '../../../../core/usage-contract'
 import { addDays, resolveDayRange } from '../../../pages/settings/records/calendar'
@@ -33,6 +33,7 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const { usage } = domains
   const today = useToday()
   const target = useContext(settingTarget)
+  const { setUsageConversations } = useContext(settingsSearch)
   const [state, setState] = useState<UsagePageState>(target?.tab === 'records' ? { ...defaultState, tab: 'records' } : defaultState)
   const [earliest, setEarliest] = useState<string | null>(null)
   const range = resolveDayRange(state.range, today)
@@ -54,7 +55,11 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const { data: overview, retry: retryOverview } = useLoaded<OverviewValue, string>(loadOverview)
   const ready = overview.status === 'ready' ? overview.value.overview : null
   const supportsConversations = ready?.capabilities.supportsConversations ?? false
-  useEffect(() => { if (ready) setEarliest(ready.earliestDay) }, [ready])
+  useEffect(() => {
+    if (!ready) return
+    setEarliest(ready.earliestDay)
+    setUsageConversations(ready.capabilities.supportsConversations)
+  }, [ready, setUsageConversations])
 
   // 用过哪些 AI 只往上加：换个短一点的日期，菜单里的选项不会跟着少。
   const [sources, setSources] = useState<readonly UsageSourceId[]>([])

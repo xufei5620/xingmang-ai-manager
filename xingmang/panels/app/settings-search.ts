@@ -53,8 +53,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     ...[
       block('使用记录', '.xm-settings-header [role="radiogroup"]', '用量记录'),
       block('全部 AI', '.rec-chip[aria-label^="AI，"]'), block('全部扣费方式', '.rec-chip[aria-label^="扣费方式，"]', '未扣费 不确定 退款'),
-      block('搜索对话或请求编号', '.rec-search', '搜索请求编号'), block('导出', '.rec-export', '导出用量'),
-      block('按对话', '.rec-summary', '按请求'),
+      block('导出', '.rec-export', '导出用量'),
     ].map((setting) => ({ ...setting, tab: 'records' as const })),
   ],
   orders: [
@@ -116,6 +115,17 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
   ],
 }
 
+function usageSearchOptions(supportsConversations: boolean): Setting[] {
+  const options = supportsConversations
+    ? [
+        block('搜索对话或请求编号', '.rec-search input', '搜索请求编号'),
+        block('按对话', '.rec-summary [role="radio"][aria-label="按对话"]'),
+        block('按请求', '.rec-summary [role="radio"][aria-label="按请求"]'),
+      ]
+    : [block('搜索请求编号', '.rec-search input')]
+  return options.map((option) => ({ ...option, tab: 'records' }))
+}
+
 function normalized(value: string): string {
   return value.replace(/\s+/g, '').toLowerCase()
 }
@@ -123,13 +133,16 @@ function normalized(value: string): string {
 export function matchSettingTargets(features: OpenFeatures, query: string, unavailable: ReadonlySet<string>, only?: ReadonlySet<SettingsSectionId>): SettingMatch[] {
   const wanted = normalized(query)
   if (!wanted) return []
+  const available = (key: string) => !unavailable.has(key) && !features.unavailableSettings?.has(key)
   const results: { match: SettingMatch; rank: number }[] = []
   for (const section of settingsSectionIds) {
     if (!isSettingsSectionOpen(section, features) || (only && !only.has(section))) continue
     const { label } = settingsSections[section]
     const page = block(label, '.xm-settings-header h1')
-    for (const item of [page, ...items[section]]) {
-      if (item.requires && (unavailable.has(item.requires) || features.unavailableSettings?.has(item.requires))) continue
+    const targets = [page, ...items[section]]
+    if (section === 'usage') targets.push(...usageSearchOptions(available('supportsConversations')))
+    for (const item of targets) {
+      if (item.requires && !available(item.requires)) continue
       const name = normalized(item.label)
       const aliases = item.aliases?.toLowerCase().split(' ') ?? []
       let rank: number

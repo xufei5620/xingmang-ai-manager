@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { settingTarget } from '../../../app/settings-search-context'
 import type { TopupInfo } from '../../../../core/billing-contract'
 import { uiOk } from '../result'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
@@ -86,6 +87,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const { data: loaded, retry } = useLoaded(load)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
+  const locatingOrders = useContext(settingTarget)?.label === '充值记录'
 
   const info = loaded.status === 'ready' ? loaded.value.info : null
   const siteId = loaded.status === 'ready' ? loaded.value.capabilities.siteId : null
@@ -135,6 +137,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     <>
       <RechargePage
         data={data}
+        orderStatus={locatingOrders ? orders.status : undefined}
         today={today}
         amountCurrency={info ? resolveTopupCurrency(info) : accountCurrency}
         balance={balance}

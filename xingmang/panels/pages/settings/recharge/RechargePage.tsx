@@ -27,6 +27,8 @@ export type RechargeData =
 
 export interface RechargePageProps {
   data: RechargeData
+  /** 仅定位充值记录时等订单读完，其他设置项不必等这次请求。 */
+  orderStatus?: 'loading' | 'ready' | 'failed'
   today: Day
   /** 充值金额用的货币；实付一律是人民币。 */
   amountCurrency: Currency
@@ -54,7 +56,7 @@ export function RechargePage(props: RechargePageProps) {
   const { data, today, amountCurrency, balance, balanceCurrency, choice, customAmount, methodId, quote, paying } = props
   const customInput = useRef<HTMLInputElement>(null)
   if (data.status === 'loading') return <SettingsPage section="recharge"><RecordsSkeleton rows={6} /></SettingsPage>
-  if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed onRetry={props.onRetry} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="recharge"><div role="alert"><RecordsFailed onRetry={props.onRetry} /></div></SettingsPage>
 
   const { amounts, minimum, methods, supportsCodes, recentOrders } = data
   const method = methods.find(({ id }) => id === methodId) ?? null
@@ -108,6 +110,8 @@ export function RechargePage(props: RechargePageProps) {
               </PayPanel>
             </div>
           )}
+      {props.orderStatus === 'loading' && <RecordsSkeleton rows={3} />}
+      {props.orderStatus === 'failed' && <p role="alert">暂时读不到充值记录，请稍后再试。</p>}
       <RecentOrders title="充值记录" orders={recentOrders} today={today} onShowAll={props.onShowOrders} onOpenOrder={props.onOpenOrder} onContinuePayment={props.onContinuePayment} />
     </SettingsPage>
   )

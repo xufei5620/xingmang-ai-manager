@@ -17,12 +17,14 @@ const profileOptions = ['supportsChangePassword', 'supportsRememberLogin', 'supp
 export function HostSettingsSearch({ account, children }: { account?: AccountDomainService; children: ReactNode }) {
   const [requested, setRequested] = useState<SettingMatch | null>(null)
   const [hidden, setHiddenPreferences] = useState<readonly string[]>([])
+  const [usageConversations, setUsageConversations] = useState(false)
   const [capabilities, setCapabilities] = useState<AccountCapabilities | null>(null)
   useEffect(() => {
     if (!account) return
     let current = true
     const unsubscribe = account.subscribe((event) => {
       if (event.type !== 'session-changed' && event.type !== 'session-expired' && event.type !== 'account-scope-reset') return
+      setUsageConversations(false)
       if (event.type === 'account-scope-reset' && event.lease !== null) return
       current = false
       setCapabilities(event.type === 'session-changed' ? event.session.capabilities : null)
@@ -37,12 +39,14 @@ export function HostSettingsSearch({ account, children }: { account?: AccountDom
     }
   }, [account])
   const unavailable = new Set([...hidden, ...profileOptions.filter((key) => !capabilities?.[key])])
+  // 只有打开过用量页、确认这次登录能按对话查看，才列出切换项。搜索本身不请求用量。
+  if (!usageConversations) unavailable.add('supportsConversations')
   if (!capabilities?.supportsChangePassword && !capabilities?.supportsRememberLogin) unavailable.add('security')
   function request(match: SettingMatch | null) {
     if (match) settingsRequest.ask(match.section)
     setRequested(match)
   }
-  return <settingsSearch.Provider value={{ requested, request, unavailable, setHiddenPreferences }}>{children}</settingsSearch.Provider>
+  return <settingsSearch.Provider value={{ requested, request, unavailable, setHiddenPreferences, setUsageConversations }}>{children}</settingsSearch.Provider>
 }
 
 export interface OpenSettings {
