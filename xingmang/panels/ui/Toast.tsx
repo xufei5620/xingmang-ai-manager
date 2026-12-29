@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useFading } from './use-fading'
 
 export interface ToastMessage {
   text: string
@@ -14,7 +15,11 @@ export interface ToastMessage {
   signal?: AbortSignal
 }
 
-const visibleMilliseconds = 4200
+/** 字多的多留一会儿，带按钮的再多留一点：提示在窗口最底下，客户要先看见它，再读完，再挪过去点。 */
+export function readingMilliseconds({ text, detail = '', actionLabel }: ToastMessage): number {
+  const reading = 1400 + Array.from(text + detail).length * 140
+  return Math.min(12_000, Math.max(4200, reading) + (actionLabel ? 1800 : 0))
+}
 
 /** 引号里的名字太长时收短中间：开头认得出是哪个，结尾留着文件类型，后面的原因也还在提示条里。 */
 export function shortenQuotedNames(text: string): string {
@@ -108,23 +113,16 @@ export function useToast() {
   return { toast, show: queue.show, dismiss }
 }
 
-/** 鼠标或键盘停在上面时不收走，来得及点“撤销”。 */
+/** 在窗口最底下那一条里，不压着页面。 */
 export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss(): void }) {
-  const [held, setHeld] = useState(false)
-  useEffect(() => {
-    if (held) return undefined
-    const timer = window.setTimeout(onDismiss, visibleMilliseconds)
-    return () => window.clearTimeout(timer)
-  }, [held, onDismiss])
+  const fading = useFading(readingMilliseconds(message), onDismiss)
   return (
-    <div className="xm-toast" role="status" onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
+    <div className="xm-toast" role="status" {...fading}>
       <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>
         {message.important ? message.text : shortenQuotedNames(message.text)}
         {message.detail && <span style={{ display: 'block' }}>{message.detail}</span>}
       </span>
-      {message.actionLabel
-        ? <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>
-        : <i />}
+      {message.actionLabel && <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>}
     </div>
   )
 }

@@ -35,19 +35,20 @@ export function describeFailure({ code, customerMessage, actionHint, problemCode
 export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn }: LoginActionsOptions): Required<Pick<LoginPageProps, 'onSubmit' | 'onVerifyCode' | 'onSendCode' | 'onSelectSavedAccount'>> {
   let rememberPassword = true
 
-  function finish(session: AccountSessionSnapshot, toast: string): LoginActionResult {
+  /** 平常登录不用再说一句“欢迎回来”，进到首页就知道成了；密码重置、注册成功这些才说。 */
+  function finish(session: AccountSessionSnapshot, toast?: string): LoginActionResult {
     onSignedIn(session)
-    return { ok: true, toast }
+    return toast === undefined ? { ok: true } : { ok: true, toast }
   }
 
   function settleLogin(outcome: AccountLoginOutcome): LoginActionResult {
-    if (outcome.status === 'authenticated') return finish(outcome.session, '欢迎回来')
+    if (outcome.status === 'authenticated') return finish(outcome.session)
     return { nextStep: 'code', codePurpose: '2fa', error: null, focusField: 'c6' }
   }
 
   async function submitTwoFactor(twoFactorCode: string, field: 'c6' | 'bk'): Promise<LoginActionResult> {
     const result = await account.submitTwoFactorCode({ twoFactorCode })
-    if (result.ok) return finish(result.data, '欢迎回来')
+    if (result.ok) return finish(result.data)
     // 等太久了，验证码再对也没用，得从密码重新来。
     if (result.error.code === 'TWO_FACTOR_EXPIRED') return {
       nextStep: 'in', nextMode: 'pwd', codePurpose: '', focusField: 'pwd',
@@ -126,7 +127,7 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
 
     async onSelectSavedAccount(savedAccountId) {
       const result = await account.switchSavedAccount({ savedAccountId })
-      return result.ok ? finish(result.data, '欢迎回来') : describeFailure(result.error, 'pwd')
+      return result.ok ? finish(result.data) : describeFailure(result.error, 'pwd')
     },
   }
 }
