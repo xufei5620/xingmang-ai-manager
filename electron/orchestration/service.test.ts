@@ -2085,6 +2085,58 @@ describe('teamwork interruptions', () => {
     expect(next.prompt.split('数目已对齐')).toHaveLength(mode === 'resume' ? 1 : 2)
   })
 
+  it('hands over a rewritten earlier draft once when the waiting item goes on in its own conversation', async () => {
+    let draft = '旧稿全文'
+    let polished = 0
+    let firstSession: string | undefined
+    const world = create(behaveWell(plan({ title: '起草' }, { title: '润色', after: [1] }), {
+      work: (turn) => {
+        firstSession ??= turn.sessionId
+        // 两稿的一句话说明一样，只有正文不同。
+        if (turn.sessionId === firstSession) return turn.finish({ summary: '写好了' }, draft)
+        polished += 1
+        // 第二次刚交出去就断了，一个字都没答，不算收到新稿。
+        if (polished !== 2) turn.say('润色到一半')
+        if (polished <= 3) return turn.fail('insufficient-balance', polished !== 2)
+        turn.finish({ summary: '润色好了' })
+      },
+      message: (turn) => turn.finish({ reply: '只重写第一项', tasks: [1] }),
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ tasks }) => tasks[1].status === 'interrupted')
+    draft = '新稿全文'
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'rewrite', text: '只重写第一项' }))
+    await until(world, ({ tasks }) => tasks[0].status === 'completed' && rounds(world, 'work').filter(({ sessionId }) => sessionId === firstSession).length === 2)
+    const polishing = () => rounds(world, 'work').filter(({ sessionId }) => sessionId !== firstSession)
+    for (let round = 2; round <= 4; round += 1) {
+      const { revision } = await until(world, ({ tasks }) => tasks[1].status === 'interrupted' && polishing().length === round - 1)
+      unwrap(await world.domain.actOnTask({ teamworkId, revision, taskId: 't2', action: { kind: 'resume' } }))
+    }
+    await until(world, ({ status }) => status === 'completed')
+    expect(polishing().map(({ prompt }) => [prompt.includes('旧稿全文'), prompt.split('新稿全文').length - 1])).toEqual([[true, 0], [false, 1], [false, 1], [false, 0]])
+    expect(new Set(polishing().map(({ sessionId }) => sessionId)).size).toBe(1)
+  })
+
+  it('writes a requirement added while an item waits for the balance only once', async () => {
+    let empty = true
+    const world = create(behaveWell(plan({ title: '撰写' }), {
+      work: (turn) => {
+        turn.say('写了开头')
+        if (empty) turn.fail('insufficient-balance', true)
+        else turn.finish({ summary: '写好了' })
+      },
+      message: (turn) => turn.finish({ reply: '已转告', tasks: [1] }),
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    empty = false
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'note', text: '保留小标题' }))
+    const { revision } = await until(world, ({ entries, coordinatorBusy }) => !coordinatorBusy && entries.some(({ kind }) => kind === 'coordinator-message'))
+    unwrap(await world.domain.actOnTask({ teamworkId, revision, taskId: 't1', action: { kind: 'resume' } }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work').at(-1)!.prompt.split('保留小标题')).toHaveLength(2)
+  })
+
   it('carries the assignment and the work already done when the customer continues after topping up', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
       work: async (turn) => {

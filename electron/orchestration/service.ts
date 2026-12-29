@@ -35,6 +35,7 @@ import {
   buildReviewPrompt,
   buildSummaryPrompt,
   buildWorkPrompt,
+  digestEarlierResults,
 } from './prompts'
 import {
   activeTasks,
@@ -126,6 +127,8 @@ interface LiveRound {
   readonly round: StoredRound
   readonly sessionId: string
   readonly notesAtSend: number
+  /** 发这一轮时，前面几项是哪一稿。 */
+  readonly earlierAtSend?: string
   text: string
   readonly resultStream?: ReturnType<typeof createResultStream>
   readonly granted: Map<string, GrantedAction>
@@ -568,6 +571,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       lives.set(opened.sessionId, {
         lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', resultStream,
         notesAtSend: input.task?.notes.length ?? 0, granted: new Map(),
+        ...input.task && round.purpose !== 'review' ? { earlierAtSend: digestEarlierResults(team, input.task) } : {},
       })
       try {
         await commit(team)
@@ -801,7 +805,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     if (task && live.round.purpose !== 'review') {
       locks.stopWaiting(holderOf(team, task))
-      if (live.text) task.lastText = stripAnswerBlock(live.text, live.round.blockId)
+      if (live.text) {
+        task.lastText = stripAnswerBlock(live.text, live.round.blockId)
+        // 答了话才算收到这一稿。没收下就断的，下次照样再交。
+        task.earlierSeen = live.earlierAtSend
+      }
       if (live.round.state !== 'completed' && !task.plan.writes.length) {
         task.partialText = live.resultStream?.interrupted(live.round.blockId, task.partialText)
       }
