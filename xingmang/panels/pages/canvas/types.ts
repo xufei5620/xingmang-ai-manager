@@ -196,6 +196,8 @@ export interface CanvasAsset {
 
 export interface PromptSample {
   id: string
+  /** 预览里没标来源的都是现成的提示词。 */
+  origin?: 'mine' | 'official'
   category: string
   title: string
   text: string

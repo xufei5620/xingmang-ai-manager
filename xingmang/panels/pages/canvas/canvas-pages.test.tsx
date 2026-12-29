@@ -31,7 +31,7 @@ function button(html: string, label: string): string {
 function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<BoardNode> = [picture]): string {
   const props: CanvasBoardProps = {
     platform: 'windows', clipboard: { current: null }, name: '香水新品', features: everything, history: startHistory({ nodes, edges: [] }), onHistoryChange: nothing, prompt: '改成傍晚', onPromptChange: nothing, options, initialSelection: ['a'], assistantOpen: false,
-    assistant: { prompts: samplePrompts, onFavorite: nothing }, onSavePrompt: nothing,
+    assistant: { prompts: samplePrompts, onFavorite: nothing, onDeletePrompt: nothing }, onSavePrompt: nothing,
     onAssistantToggle: nothing, onRetrySave: nothing, onRename: nothing, onDuplicate: nothing, onSaveTemplate: nothing, onDelete: nothing, onGenerate: nothing, onRetryNode: nothing, onCheckNode: nothing, onImport: nothing,
     onEditImage: nothing, onUpscaleImage: nothing, onExport: nothing, onNotify: nothing, ...change,
   }
@@ -266,19 +266,32 @@ describe('canvas board', () => {
   })
 
   it('lets prompts be kept', () => {
-    const html = draw(<PromptLibraryPage prompts={samplePrompts.map((prompt, index) => ({ ...prompt, favorite: index === 0 }))} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
+    const html = draw(<PromptLibraryPage prompts={samplePrompts.map((prompt, index) => ({ ...prompt, favorite: index === 0 }))} onUse={nothing} onCopy={nothing} onFavorite={nothing} onDeletePrompt={nothing} />)
     expect(html.match(/aria-label="取消收藏"/g)).toHaveLength(1)
     expect(sampleTurns().length).toBeGreaterThan(0)
   })
 })
 
 describe('canvas prompts', () => {
-  const assistant = (change: Partial<ComponentProps<typeof CreationAssistant>> = {}) => draw(<CreationAssistant prompts={samplePrompts} onFavorite={nothing} onAdd={nothing} onClose={nothing} {...change} />)
+  const assistant = (change: Partial<ComponentProps<typeof CreationAssistant>> = {}) => draw(<CreationAssistant prompts={samplePrompts} onFavorite={nothing} onDeletePrompt={nothing} onAdd={nothing} onClose={nothing} {...change} />)
 
   it('offers the prompts beside the board without any button that pays', () => {
     const html = assistant()
     expect(html.match(/aria-label="添加到画布，/g)).toHaveLength(samplePrompts.length)
     expect(html).not.toMatch(/生成 \d 张|扣费|发送/)
+  })
+
+  it('distinguishes deleting saved words from unfavoriting a preset in both lists', () => {
+    const prompts = [
+      { id: 'own', origin: 'mine' as const, title: '自己写的', category: '场景', text: '湖面', favorite: true },
+      { id: 'preset', origin: 'official' as const, title: '现成的', category: '我的', text: '海边', favorite: true },
+    ]
+    const list = { prompts, onFavorite: nothing, onDeletePrompt: nothing }
+    for (const html of [assistant(list), draw(<PromptLibraryPage {...list} onUse={nothing} onCopy={nothing} />)]) {
+      expect(html.match(/aria-label="删除提示词"/g)).toHaveLength(1)
+      expect(html.match(/aria-label="取消收藏"/g)).toHaveLength(1)
+      expect(html.indexOf('aria-label="删除提示词"')).toBeLessThan(html.indexOf('现成的'))
+    }
   })
 
   it('can be opened on an empty board', () => {
@@ -295,7 +308,7 @@ describe('canvas prompts', () => {
   })
 
   it('writes the words on a card that has no picture', () => {
-    const html = draw(<PromptLibraryPage prompts={[{ id: 'a', category: '插画', title: '水彩小镇', text: '水彩插画，依山而建' }]} onUse={nothing} onCopy={nothing} onFavorite={nothing} />)
+    const html = draw(<PromptLibraryPage prompts={[{ id: 'a', category: '插画', title: '水彩小镇', text: '水彩插画，依山而建' }]} onUse={nothing} onCopy={nothing} onFavorite={nothing} onDeletePrompt={nothing} />)
     expect(html).toContain('class="words"')
     expect(html).not.toContain('<img')
   })

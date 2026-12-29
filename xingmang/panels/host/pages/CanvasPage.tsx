@@ -68,6 +68,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     status: state.prompts.status,
     onReload: controller.prompts.reload,
     onFavorite: ({ id }, favorite) => controller.prompts.setFavorite(id, favorite),
+    onDeletePrompt: ({ id }) => controller.prompts.remove(id),
   }
 
   function editable(assetId: string | undefined): EditableImage | undefined {
