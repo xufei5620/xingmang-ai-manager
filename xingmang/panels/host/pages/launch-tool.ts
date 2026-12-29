@@ -25,7 +25,7 @@ export async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToa
   pending.add(key)
 
   const unsubscribe = agents.subscribe((event) => {
-    if (event.type === 'snapshot-changed' || event.toolId !== toolId || event.conversationId !== conversationId) return
+    if (event.type === 'snapshot-changed' || event.type === 'change-cancelled' || event.toolId !== toolId || event.conversationId !== conversationId) return
     if (event.type === 'launch-cancelled') finish()
     // 只有失败和主程序标出的额外提醒需要排在前面。普通成功让位给下一条重要提示。
     else if (event.action === 'launch') finish(event.message, event.tone === 'problem' || event.warning === true)

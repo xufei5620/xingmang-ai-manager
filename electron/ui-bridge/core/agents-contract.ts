@@ -85,6 +85,8 @@ export interface AgentToolSnapshot {
   readonly source: AgentSourceId | null
   /** 只报主进程已核实的结果，不给界面另一账号的身份。 */
   readonly usesAnotherAccount?: true
+  /** 旧版 Codex 已有的来源，只读展示，不能用 setSource 选回。 */
+  readonly codexDeepSeek?: true
   /** 仅提示客户重新选择来源，不传文件内容。 */
   readonly configIssue?: 'broken' | 'incomplete'
   /** 改过来源或型号时工具还开着，重新打开才生效。 */
@@ -160,6 +162,12 @@ export type AgentsDomainEvent =
       readonly sessionRevision: number
       readonly toolId: AgentToolId
       readonly conversationId?: string
+    }
+  /** 客户在确认框里取消了更改，只结束等待，不显示提示。 */
+  | {
+      readonly type: 'change-cancelled'
+      readonly sessionRevision: number
+      readonly toolId: AgentToolId
     }
   /** 做完了、没做成，或者要客户自己动手的一句话。 */
   | {

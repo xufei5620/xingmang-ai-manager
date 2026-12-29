@@ -92,6 +92,7 @@ async function installFakeHost({ platform, payments }) {
   world.launchSucceeded = (toolId, message, warning) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message, warning })
   world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
   world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
+  world.cancelChange = (toolId) => agentEvents.emit({ type: 'change-cancelled', sessionRevision: 1, toolId })
   world.sourceChanged = (toolId, message = '账号已切换', extra = {}) => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message, ...extra })
   world.deferAgentTask = () => {
     world.task = () => new Promise((resolve, reject) => {
@@ -1328,6 +1329,24 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ }).click()
     assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'official' }])
   }
+
+  check('cancelling the native confirmation ends the wait, so the same source can be chosen again', (shared) => withHost(shared, async (page) => {
+    const official = page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ })
+    const asked = async () => (await calls(page)).filter(([name]) => name === 'setSource').length
+    await chooseOfficial(page, 'accepted')
+    await page.evaluate(() => window.world.cancelChange('codex'))
+    await official.click()
+    assert.equal(await asked(), 2)
+    // 离开这一页以后才取消的，回来照样能再选。
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    await page.evaluate(() => window.world.cancelChange('codex'))
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    await official.click()
+    assert.equal(await asked(), 3)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
 
   for (const kind of ['source', 'model']) {
     check(`an accepted ${kind} change follows the customer home exactly once and releases its listener`, (shared) => withHost(shared, async (page) => {

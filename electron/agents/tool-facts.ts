@@ -2,7 +2,7 @@
 import type { DeepSeekDesktopStatus } from './deepseek-desktop'
 import type { AntigravityStatus } from '../antigravity-service'
 import type { ActiveProviderId } from '../catalog'
-import { configRepairIssue } from '../account-tool-setup-plan'
+import { configRepairIssue, resolveToolKeySource } from '../account-tool-setup-plan'
 import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
 import type { HarnessRuntimeStatus } from '../harness-runtime-service'
 import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemService, SystemSnapshot, ToolStatus } from '../system-service'
@@ -206,9 +206,13 @@ export async function readChatToolInstallations(
   ]
 }
 
-function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): AgentSourceId | null {
+type DetectedSource = AgentSourceId | 'deepseek' | null
+
+function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): DetectedSource {
   const config = facts.config?.providers[provider]
   if (!config || config.configReadFailed || facts.config?.ownershipPending) return null
+  // 两端共用的实际配置优先于旧的官方账号偏好。自带的 DeepSeek 密钥不能当成自填中转密钥。
+  if (provider === 'codex' && resolveToolKeySource(config, provider) === 'deepseek') return 'deepseek'
   // 已选中的来源不能再点。Grok 主配置确实坏了时，允许重新选同一来源来修复。
   if (provider === 'grok' && config.configBroken) return null
   if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
@@ -217,7 +221,7 @@ function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): Agen
   return config.configurationOwnership === 'account' || config.configurationAccountMatched === true ? 'account' : null
 }
 
-export function currentSource(id: AgentToolId, facts: AgentToolFacts): AgentSourceId | null {
+export function currentSource(id: AgentToolId, facts: AgentToolFacts): DetectedSource {
   const { target } = agentTools[id]
   switch (target.kind) {
     case 'cli': return providerSource(target.provider, facts)
@@ -321,7 +325,8 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
     status,
     ...(id === 'deepseek-desktop' && facts.deepSeekDesktop?.supported === false ? { desktopUnsupported: true } : {}),
     sources,
-    source,
+    source: source === 'deepseek' ? null : source,
+    ...(source === 'deepseek' ? { codexDeepSeek: true } : {}),
     ...(installed && usesAnotherAccount(id, facts) ? { usesAnotherAccount: true } : {}),
     needsRestart: installed && options.needsRestart.has(id),
     ...(configIssue ? { configIssue } : {}),

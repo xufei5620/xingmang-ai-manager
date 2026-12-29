@@ -5,6 +5,7 @@ import type { UiDomainEnvironment } from './types'
 
 const state = vi.hoisted(() => ({
   focus: new Set<(event?: unknown, window?: object) => void>(),
+  confirmSwitch: undefined as (() => Promise<boolean>) | undefined,
   run: vi.fn(),
   desktop: vi.fn(),
   terminal: vi.fn(),
@@ -21,7 +22,8 @@ vi.mock('electron', () => ({
   shell: {}, dialog: { showMessageBox: state.confirm },
 }))
 vi.mock('../../agents/host-operations', () => ({
-  createHostOperations: () => {
+  createHostOperations: (_options: unknown, _ready: unknown, confirmSwitch: typeof state.confirmSwitch) => {
+    state.confirmSwitch = confirmSwitch
     state.order.push('bound')
     return { run: state.run, confirmNewLaunchWorkspace: state.confirm, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
   },
@@ -139,6 +141,19 @@ describe('agents runtime', () => {
       defaultId: 2, cancelId: 2,
     }))
     expect(state.run.mock.calls.map(([name]) => name)).not.toContain('cli:launch')
+    runtime.dispose?.()
+  })
+
+  it('requires a deliberate choice to start charging the account instead of DeepSeek', async () => {
+    const { runtime, main } = createFixture(true)
+    expect(state.confirmSwitch).toBeTypeOf('function')
+    state.confirm.mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 })
+    expect(await state.confirmSwitch!()).toBe(false)
+    expect(state.confirm).toHaveBeenCalledWith(main, expect.objectContaining({
+      buttons: ['取消', '切换到星芒账号'], defaultId: 0, cancelId: 0,
+      detail: expect.stringMatching(/DeepSeek.*星芒余额/),
+    }))
+    expect(await state.confirmSwitch!()).toBe(true)
     runtime.dispose?.()
   })
 

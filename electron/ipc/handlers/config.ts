@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { validateStandingInstructions } from '../../standing-instructions'
 import { apiKeyDigest, type ConfigRestoreGuard } from '../../backups'
 import { isActiveProviderId, type ProviderId } from '../../catalog'
@@ -14,7 +15,7 @@ import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
 import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
-import type { AccountSwitchWrite, FilePlan } from '../../config-files'
+import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, type AccountSwitchWrite, type FilePlan } from '../../config-files'
 import { assertSafeConfigPath, providerConfigPaths, requireRawConfigBytes, resolveConfigWriteBlocker } from '../../config-files-context'
 import { defaultProviderConfigRoots, providerConfigRoot, type ProviderConfigRoots } from '../../codex-home'
 import { resolveRelocatedPath } from '../../relocated-folders'
@@ -29,7 +30,7 @@ import type { IpcHandlerContext } from './context'
 // The backup predates two model lookups. Compare the actual bytes, including preferences
 // outside the provider summary. After commit use the write plan, never a later disk read
 // that might already contain another editor's work. Digests stay in this invocation.
-function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, started: () => void) {
+function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, started: () => void, checkDeepSeek = false) {
   const sourceRoot = providerConfigRoot(provider, roots)
   const paths = providerConfigPaths(provider, roots)
   function version(file: string) {
@@ -38,6 +39,14 @@ function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, 
     return content === null ? null : createHash('sha256').update(content).digest('hex')
   }
   const versions = new Map(paths.map(file => [resolveRelocatedPath(file), version(file)]))
+  // A renderer snapshot can be stale. Read the live source after capturing the
+  // files so an edit during detection or consent invalidates the whole switch.
+  const includeDeepSeekSnapshot = checkDeepSeek && provider === 'codex' && inspectProviderConfig(provider, roots).codexDeepSeek === true
+  if (includeDeepSeekSnapshot) {
+    const snapshot = path.join(sourceRoot, codexDeepSeekConfigSnapshotName)
+    paths.push(snapshot)
+    versions.set(resolveRelocatedPath(snapshot), version(snapshot))
+  }
   function writtenVersion(plan: FilePlan) {
     return 'remove' in plan ? null : createHash('sha256').update(plan.content).digest('hex')
   }
@@ -66,7 +75,7 @@ function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, 
   }
   function restoreGuard(preSaveFingerprint: string): ConfigRestoreGuard {
     return {
-      provider, sourceRoot, preSaveFingerprint,
+      provider, sourceRoot, preSaveFingerprint, includeDeepSeekSnapshot,
       assertCurrent() {
         if (paths.some(file => !versions.has(resolveRelocatedPath(file)))) throw new AccountSourceConfigChangedError()
       },
@@ -76,10 +85,14 @@ function observeAccountSwitch(provider: ProviderId, roots: ProviderConfigRoots, 
       },
     }
   }
-  return { write, restoreGuard, sourceRoot }
+  return { write, restoreGuard, sourceRoot, includeDeepSeekSnapshot }
 }
 
-export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 'agents' = 'main'): () => void {
+export function registerConfigHandlers(
+  ctx: IpcHandlerContext,
+  caller: 'main' | 'agents' = 'main',
+  confirmDeepSeekSwitch?: () => Promise<boolean>,
+): () => void {
   const {
     options, registerTrustedHandler, startupGate, service, accountService, externalShell,
     logManagedCliFailures, automaticProvisioning, currentBackupAccountId, readBackupAccountContext,
@@ -324,6 +337,18 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     let switchWrite: AccountSwitchWrite | undefined
     let restorePreviousOwnership: (() => Promise<void>) | undefined
     let restoreGuard: ConfigRestoreGuard | undefined
+    const started = () => { saveStarted = true }
+    let observed: ReturnType<typeof observeAccountSwitch> | undefined
+    if (caller === 'agents' && provider === 'codex' && target === 'account' && !options.previewOnboarding) {
+      if (!options.providerRoots) throw new Error('未能核对 Codex 配置，请重新检测。')
+      observed = observeAccountSwitch(provider, options.providerRoots, started, true)
+      if (observed.includeDeepSeekSnapshot) {
+        // Only the host-only agents handler can return a cancellation. Consent
+        // comes from the native dialog, never from an IPC argument.
+        if (!confirmDeepSeekSwitch || !await confirmDeepSeekSwitch()) return null
+        if (!identity || currentBackupAccountId() !== identity) throw new Error('账号已更换，请重新选择账号来源。')
+      }
+    }
     const result = await switchAccountSource({
       writeStarted: () => saveStarted,
       configWriteBlocker: (id) => {
@@ -359,14 +384,17 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
         if (guarded && (identity !== currentBackupAccountId() || !service.getConfig(options.previewOnboarding).providers[id].usesAnotherAccount)) {
           throw new Error('工具的账号来源已变化，请重新检测后再试。')
         }
-        const files = options.providerRoots && !options.previewOnboarding
-          ? observeAccountSwitch(id, options.providerRoots, () => { saveStarted = true }) : undefined
-        const backup = options.backupStore.create(id, 'pre-save', undefined, context)
+        observed?.write.assertOriginal()
+        const files = observed ?? (options.providerRoots && !options.previewOnboarding
+          ? observeAccountSwitch(id, options.providerRoots, started) : undefined)
+        const backup = files?.includeDeepSeekSnapshot
+          ? options.backupStore.create(id, 'pre-save', undefined, context, true)
+          : options.backupStore.create(id, 'pre-save', undefined, context)
         if (files) {
           files.write.assertOriginal()
           switchWrite = files.write
           if (guarded) switchWrite.rememberOtherAccount = restore => { restorePreviousOwnership = restore }
-          const fingerprint = options.backupStore.preSaveFingerprint?.(backup.id, id, files.sourceRoot)
+          const fingerprint = options.backupStore.preSaveFingerprint?.(backup.id, id, files.sourceRoot, files.includeDeepSeekSnapshot)
           if (fingerprint) restoreGuard = files.restoreGuard(fingerprint)
         }
         return backup
