@@ -16,7 +16,8 @@ import type { CanvasLibrary } from './canvas-library'
 import type { CanvasPictureOutcome } from './canvas-picture-sender'
 import type { CanvasVideoSender } from './canvas-video-sender'
 import {
-  appendTurn, buildTurnView, customerReason, describeOutput, isOpenStatus, outputMessages, turnsFormat, updateOutput,
+  appendTurn, buildTurnView, conflictingClicks, customerReason, describeOutput, inspectBackupTurns, isOpenStatus, outputMessages,
+  recoverPromptOverflow, turnsFormat, updateOutput,
   type LiveState, type OutputEnding, type StoredOutput, type StoredTurn,
 } from './canvas-turns'
 import { readKeptJson, writeKeptJson } from './kept-json-file'
@@ -117,28 +118,53 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       ...turnsFormat,
       // 通过完整的轮次校验，点击、图片和操作编号都在。另存过的画布仍要按原来的 deskProjectId 查账。
       canRecoverText: ({ turns }) => turns.every((turn) => turn.place === place && turn.projectId === projectId),
+      recoverOverflow: recoverPromptOverflow,
       assertConsistent(current, previous) {
-        // 重做可以共用操作编号，但每张图只属于一次点击。账本没有点击编号，不能猜哪份是对的。
-        const clicks = new Map<string, string>()
-        for (const { turnId, outputs } of [...previous.turns, ...current.turns]) {
-          for (const { outputId } of outputs) {
-            const known = clicks.get(outputId)
-            if (known && known !== turnId) {
-              throw new CanvasFailure('DAMAGED', '生成记录和备份不一致。为避免重复扣费，这次没有重新发送，请联系客服。')
-            }
-            clicks.set(outputId, turnId)
-          }
+        if (conflictingClicks(current, previous)) {
+          throw new CanvasFailure('DAMAGED', '生成记录和备份不一致。为避免重复扣费，这次没有重新发送，请联系客服。')
         }
       },
     }
   }
 
-  async function readHistory(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, writing = false) {
+  /** 仅在客户主动生成时恢复。账本没有点击编号，不能按张数、描述或先后次序猜。 */
+  async function restoreCheckedBackup(
+    account: CanvasAccount, root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, text: string,
+  ): Promise<boolean> {
+    const history = inspectBackupTurns(text)
+    if (!history) return false
+    const deskProjectId = projectId ?? await account.desk.standaloneProject(account.userId)
+    const { requests, uncertain } = await known(account, deskProjectId)
+    if (uncertain) return false
+    const matched = new Set<string>()
+    for (const turn of history.turns) {
+      if (turn.place !== place || turn.projectId !== projectId || turn.deskProjectId !== deskProjectId) return false
+      for (const { outputId, operationId } of turn.outputs) {
+        if (matched.has(outputId) || requests.get(outputId)?.operationId !== operationId) return false
+        matched.add(outputId)
+      }
+    }
+    if (matched.size !== requests.size) return false
+    await account.folder.change(async (current) => {
+      if (current.rootId !== root.rootId || current.generation !== root.generation) throw new CanvasFailure('FOLDER_NOT_READY', canvasMessages.folderMoving)
+      await writeKeptJson(turnsPath(current, place, projectId), history, recordFormat(place, projectId), account.folder.assertCurrent, { checkedBackup: text })
+    })
+    return true
+  }
+
+  async function readHistory(
+    root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, mode: 'read' | 'write' | { beforeStart: CanvasAccount } = 'read',
+  ) {
     const beforeStops = stopRevision
-    const kept = await readKeptJson(turnsPath(root, place, projectId), recordFormat(place, projectId))
+    const load = () => readKeptJson(turnsPath(root, place, projectId), recordFormat(place, projectId))
+    let kept = await load()
+    if (typeof mode === 'object' && place !== 'video' && kept.state === 'newer-version' && kept.newerBackupText
+      && await restoreCheckedBackup(mode.beforeStart, root, place, projectId, kept.newerBackupText)) {
+      kept = await load()
+    }
     if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '生成记录是用更新的版本存的，请先更新星芒。')
     // 上一份可以用来找回已有结果，但它不能证明后来没发过。账本只有图片编号，不能反推出点击编号。
-    if (writing && place !== 'video' && (kept.state === 'damaged' || (kept.state === 'ready' && kept.fromBackup))) {
+    if (mode === 'write' && place !== 'video' && (kept.state === 'damaged' || (kept.state === 'ready' && kept.fromBackup))) {
       throw new CanvasFailure('DAMAGED', '生成记录不完整，无法核对上一次是否已发送。为避免重复扣费，这次没有重新发送，请联系客服。')
     }
     if (kept.state === 'ready') return { turns: kept.value.turns, incomplete: kept.fromBackup === true, beforeStops }
@@ -146,7 +172,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   async function readTurns(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, writing = false): Promise<readonly StoredTurn[]> {
-    return (await readHistory(root, place, projectId, writing)).turns
+    return (await readHistory(root, place, projectId, writing ? 'write' : 'read')).turns
   }
 
   async function changeTurns(
@@ -221,12 +247,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
             title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
           })
         } catch (error) {
-          if (!(error instanceof CanvasFailure) || error.code !== 'WRITE_FAILED') throw error
+          const reason = error instanceof CanvasFailure && error.code === 'WRITE_FAILED' ? error.message : null
+          if (turn.video && !reason) throw error
           account.folder.assertCurrent()
           options.log?.('canvas.turn.settle-failed', error)
           // 原图已经存好。保留完成状态和编号供客户另存，清单能写后重读记录会再补登记。
           outputs ??= [...shown.outputs]
-          outputs[index] = { ...output, customerMessage: `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${error.message}` }
+          const help = reason ?? '请点「保存图片」另存原图，稍后再打开画布。'
+          outputs[index] = { ...output, customerMessage: `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${help}` }
           continue
         }
         if (account.isCurrent()) account.assetsChanged()
@@ -261,9 +289,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }) }
   }
 
-  async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
+  async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null, submitted?: StoredTurn): Promise<CanvasTurn> {
     const { turns, incomplete, beforeStops } = await account.folder.read((root) => readHistory(root, place, projectId))
     const turn = turns.find((entry) => entry.turnId === turnId)
+    // 刚发出去的那一轮还在手上。盘上的点击编号变了，仍能用实际发出的图片编号查回原图，不改写有分歧的记录。
+    if (!turn && submitted && !submitted.video && turns.some((entry) => entry.deskProjectId === submitted.deskProjectId
+      && submitted.outputs.every(({ outputId }) => entry.outputs.some((item) => item.outputId === outputId)))) {
+      return showTurn(account, submitted, await shownFacts(account, submitted), true, beforeStops)
+    }
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
     return showTurn(account, turn, await shownFacts(account, turn), incomplete, beforeStops)
   }
@@ -283,7 +316,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   async function announce(account: CanvasAccount, turn: StoredTurn, note?: { readonly outputId: string; readonly message: string }): Promise<boolean> {
     let shown: CanvasTurn
     try {
-      shown = await refresh(account, turn.turnId, turn.place, turn.projectId)
+      shown = await refresh(account, turn.turnId, turn.place, turn.projectId, turn)
     } catch (error) {
       if (!account.isCurrent()) return false
       options.log?.('canvas.turn.refresh-failed', error)
@@ -619,9 +652,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       outputs: outputs.map(({ outputId, operationId, kitItem }) => ({ outputId, operationId, kitItem: kitItem ?? null, settled: false, ending: null, message: null })),
     }
     // 先存这一条再发。存不上就停在这里，什么都没发。
-    // 同一格可以重试多次，不能凭相同的操作编号猜哪张是这次的图。把轮次和实际请求的对应关系也留在备份里。
-    const boardRetry = turn.place === 'board' && outputs.some(({ operationId, outputId }) => operationId !== outputId)
-    await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored), boardRetry ? 'current' : 'previous')
+    // 第一张图也要有独立的点击凭据，不能等到图回来才备份。视频另有接单记录。
+    await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored), turn.video ? 'previous' : 'current')
     if (!account.isCurrent()) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
     for (const output of outputs) {
       const entry: Live = { turnId: turn.turnId, outputId: output.outputId, operationId: output.operationId, controller: new AbortController(), state: 'queued' }
@@ -721,8 +753,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   return {
-    async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null): Promise<readonly CanvasTurn[]> {
-      const read = () => account.folder.read((root) => readHistory(root, place, projectId))
+    async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, beforeStart = false): Promise<readonly CanvasTurn[]> {
+      const read = () => account.folder.read((root) => readHistory(root, place, projectId, beforeStart ? { beforeStart: account } : 'read'))
       const history = await read()
       const restored = (place === 'video' && await regain(account, history.turns))
         || (place === 'board' && projectId && !history.incomplete && await restoreCopiedRetries(account, projectId, history.turns))

@@ -131,6 +131,43 @@ describe('canvas service: generating pictures', () => {
     }
   })
 
+  it.each(['solov', 'solov-api'] as const)('offers the original after node removal even when the library backup cannot be read on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service, host, events } = f.open()
+    const { projectId, revision } = dataOf(await service.createProject({}))
+    const file = path.join(f.account(), 'projects', 'v1', 'library.json')
+    const previous = '{"version":1,"assets":[]}'
+    if (siteId === 'solov') fs.writeFileSync(file, previous)
+    fs.writeFileSync(file + '.bak', previous)
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { outputs: [{ outputId }] } = dataOf(await service.generateImages(draw({ projectId })))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const picture = { id: 'one', kind: 'image', title: '图', x: 0, y: 0, width: 80, height: 80, state: 'running', operationId: outputId } as const
+    const saved = dataOf(await service.saveProject({ projectId, baseRevision: revision, document: { nodes: [picture], edges: [] } }))
+    dataOf(await service.saveProject({ projectId, baseRevision: saved.revision, document: { nodes: [], edges: [] } }))
+    const open = fs.promises.open.bind(fs.promises)
+    const lock = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (args[0] === file + '.bak') throw Object.assign(new Error('private system details'), { code: 'EACCES' })
+      return open(...args)
+    })
+    const bytes = await solidPng(8, 8)
+    answer.release(relayAnswer({ data: [{ b64_json: bytes.toString('base64') }] }))
+    await f.idle(host)
+    const output = lastTurn(events).outputs[0]
+    expect(output).toMatchObject({ status: 'done', assetId: expect.any(String), customerMessage: expect.stringMatching(/已生成.*我的素材.*保存图片/) })
+    expect(output.customerMessage).not.toContain('private')
+    f.dialogs.pickSavePath.mockResolvedValueOnce('saved.png')
+    expect(dataOf(await service.exportPictures({ assetIds: [output.assetId!] })).saved).toBe(1)
+    expect(f.dialogs.writePicture).toHaveBeenCalledWith('saved.png', bytes)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
+    lock.mockRestore()
+    const again = f.open()
+    await Promise.all(Array.from({ length: 4 }, () => again.service.listTurns({ place: 'board', projectId }).then(dataOf)))
+    expect(dataOf(await again.service.listAssets({ limit: 20 })).assets).toMatchObject([{ assetId: output.assetId }])
+    expect(f.relay).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['ready', 'missing'])('offers the saved picture with a locked backup and a %s library, then registers it once after recovery', async (primary) => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
@@ -163,6 +200,73 @@ describe('canvas service: generating pictures', () => {
       expect(dataOf(await reopened.listAssets({ limit: 20 })).assets.map(({ assetId }) => assetId)).toEqual([output.assetId])
     }
     expect(fixture.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('checks the ledger before using the only newer history backup on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const input = draw({ projectId })
+    const { outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.idle(first.host)
+    const { assetId } = lastTurn(first.events).outputs[0]
+    const newer = fs.readFileSync(file + '.bak', 'utf8').replace('"version":1', '"version":2')
+    if (place === 'board') fs.writeFileSync(file, '{')
+    else fs.unlinkSync(file)
+    const again = f.open()
+    // 旧单在账本里，但备份没有这一笔、操作编号不符或归属不符时，即使点重做也不重发。
+    for (const uncertain of ['{"version":2,"turns":[]}', newer.replace(`"operationId":"${outputId}"`, `"operationId":"${randomUUID()}"`),
+      newer.replace(`"place":"${place}"`, '"place":"edit"')]) {
+      fs.writeFileSync(file + '.bak', uncertain)
+      expect(await again.service.generateImages({ ...input, startNew: true })).toMatchObject({ ok: false })
+      expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(uncertain)
+    }
+    expect(f.relay).toHaveBeenCalledOnce()
+    fs.writeFileSync(file + '.bak', newer)
+    const restored = dataOf(await again.service.generateImages(input))
+    expect(restored.outputs).toMatchObject([{ outputId, assetId, status: 'done' }])
+    expect(f.relay).toHaveBeenCalledOnce()
+    const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.basename(file) + '.newer-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), kept[0]), 'utf8')).toBe(newer)
+    dataOf(await again.service.generateImages(draw({ projectId })))
+    await f.idle(again.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(dataOf(await again.service.listTurns({ place, projectId }))).toHaveLength(2)
+  })
+
+  it.each(['solov', 'solov-api'] as const)('only starts with an empty newer backup after ruling out old charges on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const page = f.open()
+    const { projectId } = dataOf(await page.service.createProject({}))
+    const file = path.join(f.account(), 'projects', 'v1', projectId, 'turns.json')
+    const newer = '{"version":10,"turns":[]}'
+    const input = draw({ projectId })
+    fs.writeFileSync(file + '.bak', newer)
+    const list = vi.spyOn(page.desk, 'list').mockResolvedValueOnce({ requests: [], damaged: 1 })
+    expect(await page.service.generateImages(input)).toMatchObject({ ok: false })
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+    expect(f.relay).not.toHaveBeenCalled()
+    const changed = '{"version":11,"turns":[]}'
+    list.mockImplementationOnce(async () => {
+      fs.writeFileSync(file + '.bak', changed)
+      return { requests: [], damaged: 0 }
+    })
+    expect(await page.service.generateImages(input)).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(changed)
+    expect(f.relay).not.toHaveBeenCalled()
+    list.mockRestore()
+    dataOf(await page.service.generateImages(input))
+    await f.idle(page.host)
+    expect(f.relay).toHaveBeenCalledOnce()
+    fs.writeFileSync(file, newer)
+    expect(await page.service.generateImages(draw({ projectId }))).toMatchObject({ ok: false, error: { code: 'NEWER_VERSION' } })
+    expect(fs.readFileSync(file, 'utf8')).toBe(newer)
+    expect(f.relay).toHaveBeenCalledOnce()
   })
 
   it.each(['solov', 'solov-api'] as const)('recovers the exact paid retry after losing the main board history on %s', async (siteId) => {
@@ -376,6 +480,82 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['solov', 'returning'], ['solov-api', 'returning'], ['solov', 'current'], ['solov-api', 'current'],
+    ['solov', 'intact'], ['solov-api', 'intact'],
+  ] as const)('checks both click ids before merging the %s picture histories (%s)', async (siteId, conflict) => {
+    const f = await canvasServiceFixture({ siteId })
+    const another = path.join(f.base, '新盘')
+    const unplugged = path.join(f.base, '断开')
+    const file = (root: string) => path.join(f.account(root), 'projects', 'v1', 'turns-image.json')
+    async function generate(root: string, change: boolean) {
+      const page = f.open()
+      const input = draw()
+      const { turnId, outputs: [{ outputId }] } = dataOf(await page.service.generateImages(input))
+      await f.idle(page.host)
+      const { assetId } = lastTurn(page.events).outputs[0]
+      expect(assetId).toEqual(expect.any(String))
+      const backup = fs.readFileSync(file(root) + '.bak', 'utf8')
+      const changed = randomUUID()
+      if (change) fs.writeFileSync(file(root), fs.readFileSync(file(root), 'utf8').replace(turnId, changed))
+      return { input, outputId, assetId, changed, backup }
+    }
+    const old = await generate(f.mediaRoot, conflict === 'returning')
+    await vi.waitFor(() => fs.renameSync(f.mediaRoot, unplugged))
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, another)
+    await f.switchAccount()
+    const current = await generate(another, conflict === 'current')
+    await vi.waitFor(() => fs.renameSync(unplugged, f.mediaRoot))
+    await f.switchAccount()
+    await f.inbox.mediaRoots.move(f.state.userId, f.mediaRoot)
+
+    const page = f.open()
+    const target = conflict === 'current' ? current : old
+    const replay = await page.service.generateImages(target.input)
+    await f.idle(page.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(dataOf(await page.service.listAssets({ limit: 10 })).assets.map(({ assetId }) => assetId).sort())
+      .toEqual([old.assetId, current.assetId].sort())
+    if (conflict === 'intact') {
+      expect(dataOf(replay).outputs).toMatchObject([{ outputId: old.outputId, assetId: old.assetId, status: 'done' }])
+    } else {
+      expect(replay).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+      expect(fs.readFileSync(file(f.mediaRoot) + '.bak', 'utf8')).toBe(target.backup)
+      expect(JSON.parse(fs.readFileSync(file(f.mediaRoot), 'utf8')).turns).toContainEqual(expect.objectContaining({ turnId: target.changed }))
+    }
+  })
+
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('keeps independent evidence when the first click changes before the picture arrives on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const input = draw({ projectId })
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { turnId, outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const original = fs.readFileSync(file, 'utf8')
+    const changed = original.replace(turnId, randomUUID())
+    fs.writeFileSync(file, changed)
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await f.idle(first.host)
+    const again = f.open()
+    const repeated = await again.service.generateImages(input)
+    await f.idle(again.host)
+    expect(f.relay).toHaveBeenCalledOnce()
+    expect(repeated).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+    const desk = projectId ?? await again.desk.standaloneProject(f.state.userId)
+    const { requests } = await again.desk.list(f.state.userId, desk)
+    expect(requests).toMatchObject([{ requestId: outputId, phase: 'saved' }])
+    expect(lastTurn(first.events)).toMatchObject({ turnId, outputs: [{ outputId, status: 'done', assetId: requests[0].assets[0].objectId }] })
+    expect(dataOf(await again.service.listAssets({ limit: 10 })).assets).toMatchObject([{ assetId: requests[0].assets[0].objectId }])
+    expect(fs.readFileSync(file, 'utf8')).toBe(changed)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(original)
+  })
+
   it('answers a repeated click with the first round instead of sending again', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()
@@ -500,6 +680,44 @@ describe('canvas service: generating pictures', () => {
     const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.parse(file).name + '.damaged-'))
     expect(kept).toHaveLength(1)
     expect(fs.readFileSync(path.join(path.dirname(file), kept[0]))).toEqual(broken)
+  })
+
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('recovers a full prompt with the high bit of its leading byte lost on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const prompt = '首' + '甲'.repeat(7996) + 'i\ufffd尾'
+    const input = draw({ projectId, prompt })
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { turnId, outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const broken = fs.readFileSync(file)
+    const at = broken.indexOf(prompt)
+    expect(at).toBeGreaterThan(0)
+    broken[at] ^= 0x80
+    expect(JSON.parse(broken.toString()).turns[0].prompt).toHaveLength(8002)
+    fs.writeFileSync(file, broken)
+    // 升级前的备份还没有这一轮。只能靠损坏的原件和请求记录找它。
+    fs.writeFileSync(file + '.bak', '{"version":1,"turns":[]}')
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await f.idle(first.host)
+    const again = f.open()
+    const checked = dataOf(await again.service.checkOutput({ turnId, outputId, projectId }))
+    const replay = dataOf(await again.service.generateImages(input))
+    await f.idle(again.host)
+    const { assetId } = checked.outputs[0]
+    expect(assetId).toEqual(expect.any(String))
+    expect(replay).toMatchObject({ turnId, prompt: '\ufffd' + prompt.slice(1), outputs: [{ outputId, status: 'done', assetId }] })
+    expect(dataOf(await again.service.listTurns({ place, projectId }))).toHaveLength(1)
+    expect(dataOf(await again.service.listAssets({ limit: 10 })).assets).toMatchObject([{ assetId }])
+    expect(f.relay).toHaveBeenCalledOnce()
+    const saved = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.parse(file).name + '.damaged-'))
+    expect(saved).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), saved[0]))).toEqual(broken)
   })
 
   it('can still identify the click if writing the recovered turns fails', async () => {
@@ -1355,6 +1573,29 @@ describe('canvas service: boards, templates and the classic canvas', () => {
     const aside = fs.readdirSync(directory).filter((name) => name.startsWith('project.json.newer-'))
     expect(aside).toHaveLength(1)
     expect(fs.readFileSync(path.join(directory, aside[0]), 'utf8')).toBe(newer)
+  })
+
+  it.each([
+    ['solov', '2.0'], ['solov-api', '2.0'], ['solov', '2e0'], ['solov-api', '2e0'],
+  ] as const)('preserves both prompt files on %s with a broken body after version %s', async (siteId, version) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service } = f.open()
+    const file = path.join(f.account(), 'projects', 'v1', 'prompts.json')
+    const prompt = { title: '我的', text: '甲', category: '我的' }
+    dataOf(await service.savePrompt(prompt))
+    dataOf(await service.savePrompt({ ...prompt, text: '乙\n下一行' }))
+    const backup = fs.readFileSync(file + '.bak')
+    const newer = fs.readFileSync(file, 'utf8').replace('"version":1', '"version":' + version)
+    const broken = newer.replace('\\n', '\\q')
+    expect(() => JSON.parse(broken)).toThrow()
+    const update = { ok: false, error: { code: 'NEWER_VERSION' } }
+    for (const text of [newer, broken]) {
+      fs.writeFileSync(file, text)
+      expect(await service.listPrompts()).toMatchObject(update)
+      expect(await service.savePrompt({ ...prompt, text: '丙' })).toMatchObject(update)
+      expect(fs.readFileSync(file, 'utf8')).toBe(text)
+      expect(fs.readFileSync(file + '.bak')).toEqual(backup)
+    }
   })
 
   it.each(['solov', 'solov-api'] as const)('protects the newer prompt shelf when a damaged escape breaks JSON parsing on %s', async (siteId) => {

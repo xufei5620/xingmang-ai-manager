@@ -157,6 +157,18 @@ describe('the two files of a list', () => {
     expect(await combine([listed(two)], [newer, listed(one)])).toEqual({ aside: { side: 'other', file: main } })
   })
 
+  it('keeps both folders intact when two different backups are needed to verify clicks', async () => {
+    const file = 'projects/v1/turns-image.json'
+    const disputed = (item: StoredTurn) => [item, { ...item, turnId: randomUUID() }]
+      .map((entry) => JSON.stringify({ version: 1, turns: [entry] }))
+    const [here, earlier] = disputed(turn('甲', 1))
+    const [there, prior] = disputed(turn('乙', 2))
+    await expect(combine([here, earlier], [there, prior], file)).rejects.toThrow('保留两个素材文件夹')
+    const merged = await combine([here], [there, prior], file)
+    expect(merged?.previous).toBe(prior)
+    expect(await combine([merged?.text, prior], [there, prior], file)).toBeNull()
+  })
+
   it('keeps both when one list cannot hold them', async () => {
     const many = (name: string, count: number) => JSON.stringify({ version: 1, turns: range(count, (index) => turn(name, index, undecided)) })
     const file = 'projects/v1/turns-image.json'

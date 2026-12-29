@@ -13,7 +13,7 @@ export type KeptReading<T> =
   | { readonly state: 'newer-version' }
   | { readonly state: 'damaged' }
 
-export type KeptFile<T> = KeptReading<T> & { readonly fromBackup?: true } | { readonly state: 'missing' }
+export type KeptFile<T> = KeptReading<T> & { readonly fromBackup?: true; readonly newerBackupText?: string } | { readonly state: 'missing' }
 
 export interface KeptJsonFormat<T> {
   readonly label: string
@@ -21,6 +21,8 @@ export interface KeptJsonFormat<T> {
   read(text: string): KeptReading<T>
   /** 仅用于正文损坏但结构、编号仍完整的生成记录。其他文件不能把替代字符当成原文。 */
   canRecoverText?(value: T): boolean
+  /** 正文因错误解码而超长时，原始字节可用于核对损坏位置。 */
+  recoverOverflow?(bytes: Buffer): KeptReading<T>
   /** 轮换备份会抹掉两份记录之间的分歧。持锁核对后才能替换任意一份。 */
   assertConsistent?(current: T, previous: T): void
 }
@@ -61,6 +63,7 @@ async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<S
     let decoded = format.read(text)
     if (decoded.state === 'damaged' && format.canRecoverText && text.includes('\ufffd\ufffd')) {
       decoded = format.read(decodeBrokenText(bytes))
+      if (decoded.state === 'damaged' && format.recoverOverflow) decoded = format.recoverOverflow(bytes)
     }
     if (decoded.state !== 'ready') return decoded
     return format.canRecoverText?.(decoded.value)
@@ -91,7 +94,11 @@ async function readOne<T>(file: string, format: KeptJsonFormat<T>): Promise<Kept
 export async function readKeptJson<T>(file: string, format: KeptJsonFormat<T>): Promise<KeptFile<T>> {
   const latest = await readOne(file, format)
   if (latest.state === 'ready' || latest.state === 'newer-version') return latest
-  const previous = await readOne(backupPath(file), format)
+  const source = await readSource(backupPath(file), format)
+  const previous = typeof source === 'string' ? format.read(source) : readable(source)
+  if (previous.state === 'newer-version' && typeof source === 'string') {
+    return { ...previous, fromBackup: true, newerBackupText: source }
+  }
   if (previous.state === 'ready' || previous.state === 'newer-version') return { ...previous, fromBackup: true }
   return latest.state === 'missing' && previous.state === 'missing' ? latest : { state: 'damaged' }
 }
@@ -137,7 +144,7 @@ function backupRenameProblem(error: unknown): string {
  */
 export async function writeKeptJson<T>(
   file: string, value: T, format: KeptJsonFormat<T>, assertCurrent: () => void,
-  backupVersion: 'previous' | 'current' = 'previous',
+  backupVersion: 'previous' | 'current' | { readonly checkedBackup: string } = 'previous',
 ): Promise<void> {
   const text = JSON.stringify(value)
   if (Buffer.byteLength(text) > format.maximumBytes) throw new Error(`${format.label}超过了能存的大小`)
@@ -154,24 +161,31 @@ export async function writeKeptJson<T>(
   const backupBefore = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false })
   const prior = await readSource(backup, format)
   const previous = typeof prior === 'string' ? format.read(prior) : prior
+  // 查账不能占着文件夹锁。拿到锁以后只能恢复核对过的原件，不能覆盖期间修好的正本。
+  const restoring = typeof backupVersion === 'object'
+  if (restoring && (prior !== backupVersion.checkedBackup || previous.state !== 'newer-version' || readable(reading).state === 'ready')) {
+    throw new CanvasFailure('DAMAGED', `${format.label}已经变化，请重新核对。`)
+  }
   if (format.assertConsistent) {
     const current = readable(reading)
     const earlier = readable(previous)
     if (current.state === 'ready' && earlier.state === 'ready') format.assertConsistent(current.value, earlier.value)
   }
-  if (previous.state === 'damaged' || previous.state === 'newer-version') {
+  function preserveBackup(reason: 'damaged' | 'newer-version') {
     try {
-      setAside(backup, format.label, backupBefore, assertCurrent, previous.state)
+      setAside(backup, format.label, backupBefore, assertCurrent, reason)
     } catch (error) {
       assertCurrent()
       throw new CanvasFailure('WRITE_FAILED', `${format.label}没有存上，${backupRenameProblem(error)}`)
     }
   }
+  if (!restoring && (previous.state === 'damaged' || previous.state === 'newer-version')) preserveBackup(previous.state)
 
   function replace(target: string, content: string, ready: boolean, snapshot: fs.BigIntStats | undefined) {
     return writeAtomicSafeUtf8File(target, content, format.label, {
       beforeReplace() {
         assertCurrent()
+        if (restoring && target === file) assertSameSource(backup, format.label, backupBefore)
         if (ready) assertSameSource(target, format.label, snapshot)
         else if (localPathPresentSync(target)) throw new Error(`${format.label}没有存上`)
       },
@@ -197,6 +211,8 @@ export async function writeKeptJson<T>(
     if (reading.state === 'damaged') setAside(file, format.label, before, assertCurrent, 'damaged')
     await replace(file, text, reading.state === 'ready', before)
   }
-  // 付费重试在下一次写盘前就会发出去。两份都记下这次的编号以后，调用方才能发。
-  if (backupVersion === 'current') await replace(backup, text, previous.state === 'ready', backupBefore)
+  // 备用文件是唯一的证据。正本落盘后才能移走，否则断电重开会误以为从来没有发过。
+  if (restoring) preserveBackup('newer-version')
+  // 两份都记下这次的编号以后，调用方才能发出付费请求。
+  if (backupVersion !== 'previous') await replace(backup, text, previous.state === 'ready', backupBefore)
 }
