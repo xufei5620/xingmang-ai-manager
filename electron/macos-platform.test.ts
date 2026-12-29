@@ -196,6 +196,22 @@ describe('macOS terminal launcher', () => {
     expect(fs.existsSync(launcher)).toBe(false)
   })
 
+  it('overrides the login shell notification scope only for an explicit CLI launch', () => {
+    const plan = {
+      executable: '/usr/local/bin/codex',
+      argv: [],
+      workspace: '/workspace',
+      launcherPath: '/tmp/launcher',
+      env: { HOME: '/Users/tester', PATH: '/usr/bin', XINGMANG_CLI_NOTIFICATION_SCOPE: 'a'.repeat(32) },
+    }
+    const scope = 'b'.repeat(32)
+    const script = buildMacosTerminalScript({ ...plan, cliNotificationScope: scope })
+    expect(script).toContain(`export XINGMANG_CLI_NOTIFICATION_SCOPE='${scope}'\n`)
+    expect(script).not.toContain('a'.repeat(32))
+    expect(buildMacosTerminalScript({ ...plan, cliNotificationScope: null })).toContain('\nunset XINGMANG_CLI_NOTIFICATION_SCOPE\n')
+    expect(buildMacosTerminalScript(plan)).not.toContain('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
+
   it('carries the system certificate trust switch into the terminal', () => {
     const script = buildMacosTerminalScript({
       executable: '/usr/local/bin/claude',

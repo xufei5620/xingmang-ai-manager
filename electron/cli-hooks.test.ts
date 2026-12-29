@@ -546,6 +546,24 @@ describe('bundled hook script', () => {
     expect(JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))).toMatchObject({ tool: 'codex', event: 'finished', session: 't1' })
   })
 
+  it('takes only a well-formed notification scope from the launcher, never from the CLI payload', () => {
+    const scope = '0123456789abcdef'.repeat(2)
+    const input = JSON.stringify({ hook_event_name: 'StopFailure', error: 'billing_error', notificationScope: 'b'.repeat(32) })
+    for (const value of [scope, scope.toUpperCase(), 'untrusted', undefined]) {
+      const directory = temporaryDirectory()
+      execFileSync(process.execPath, [bundledScript, 'claude', directory], {
+        input,
+        env: { XINGMANG_CLI_NOTIFICATION_SCOPE: value },
+        timeout: 3000,
+      })
+      const [name] = fs.readdirSync(directory)
+      expect(JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))).toEqual({
+        version: 1, tool: 'claude', event: 'failed', reason: 'billing', session: '', at: expect.any(Number),
+        ...(value === scope ? { notificationScope: scope } : {}),
+      })
+    }
+  })
+
   it('prints nothing and exits cleanly even when it cannot write', () => {
     const output = execFileSync(process.execPath, [bundledScript, 'claude', 'relative/dir'], {
       input: JSON.stringify({ hook_event_name: 'Stop' }),

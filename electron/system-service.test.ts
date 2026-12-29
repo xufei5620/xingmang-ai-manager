@@ -4344,6 +4344,16 @@ describe('Darwin CLI launch planning', () => {
 })
 
 describe('variables kept from tools opened on every platform', () => {
+  it('keeps inherited notification scopes away from CLI discovery and version probes', () => {
+    const env = { XingMang_Cli_Notification_Scope: 'a'.repeat(32), KEEP_THIS: 'yes' }
+    for (const provider of providerIds) {
+      const child = providerCommandEnvironment(provider, env, env)
+      expect(child).not.toHaveProperty('XingMang_Cli_Notification_Scope')
+      expect(child.KEEP_THIS).toBe('yes')
+    }
+    expect(env.XingMang_Cli_Notification_Scope).toBe('a'.repeat(32))
+  })
+
   // #1081：Key 和配置目录这两个原来只有 Mac 的启动脚本去掉，现在三个平台一样。
   it('keeps the key, config folder and model choices from Claude Code only while it is on the Xingmang account', () => {
     expect(launchExcludedEnvironmentVariables('claude', 'relay')).toEqual(['ANTHROPIC_API_KEY', 'CLAUDE_CONFIG_DIR', ...claudeForeignModelEnvKeys, ...claudePlatformSwitches])
@@ -6549,6 +6559,22 @@ describe('opening a CLI on Linux', () => {
     return { userHome, workspace }
   }
 
+  it('limits the notification scope to the Linux launcher script, not a reusable terminal server', async () => {
+    vi.stubEnv('XINGMANG_CLI_NOTIFICATION_SCOPE', 'a'.repeat(32))
+    const { userHome, workspace } = project('xingmang-linux-open-scope-')
+    const launchLinuxTerminal = vi.fn<NonNullable<SystemServiceOptions['launchLinuxTerminal']>>(async () => ({
+      terminal: { id: 'gnome-terminal', label: 'GNOME 终端', executable: '/usr/bin/gnome-terminal' },
+      attempts: [],
+    }))
+    const service = linuxLaunchService(userHome, launchLinuxTerminal, undefined, {}, {
+      readCliNotificationScope: () => 'b'.repeat(32),
+    })
+    await service.launchProvider('claude', workspace)
+    const plan = launchLinuxTerminal.mock.calls[0][0]
+    expect(plan.cliNotificationScope).toBe('b'.repeat(32))
+    expect(plan.env).not.toHaveProperty('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
+
   it.runIf(process.platform !== 'win32')('hands the resolved tool, the folder and a titled window to the Linux launcher', async () => {
     const { userHome, workspace } = project('xingmang-linux-open-')
     const launchLinuxTerminal = vi.fn<NonNullable<SystemServiceOptions['launchLinuxTerminal']>>(async () => ({
@@ -6768,6 +6794,7 @@ describe('opening a CLI on macOS', () => {
     account: Partial<NativeConfigInspection> = {},
     open: NonNullable<SystemServiceOptions['launchMacosTerminal']> = async () => undefined,
     runtimeLog?: SystemServiceOptions['runtimeLog'],
+    readCliNotificationScope?: SystemServiceOptions['readCliNotificationScope'],
   ) {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
     temporaryDirectories.push(userHome)
@@ -6802,10 +6829,23 @@ describe('opening a CLI on macOS', () => {
       })),
       resolveCliCommand: vi.fn(async () => ({ executable: path.join(userHome, '.local', 'bin', 'claude'), argv: [] })),
       findExecutable: vi.fn(async () => null),
+      runCommand: versionProbeRunner(),
+      readCliNotificationScope,
       launchMacosTerminal,
     })
     return { launch: () => service.launchProvider('claude', workspace), launchMacosTerminal }
   }
+
+  it('gives the macOS launcher an explicit notification scope, including a logout', async () => {
+    vi.stubEnv('XINGMANG_CLI_NOTIFICATION_SCOPE', 'a'.repeat(32))
+    let scope: string | null = 'b'.repeat(32)
+    const { launch, launchMacosTerminal } = macosLaunch('xingmang-macos-open-scope-', {}, undefined, undefined, () => scope)
+    await launch()
+    scope = null
+    await launch()
+    expect(launchMacosTerminal.mock.calls.map(([plan]) => plan.cliNotificationScope)).toEqual(['b'.repeat(32), null])
+    for (const [plan] of launchMacosTerminal.mock.calls) expect(plan.env).not.toHaveProperty('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
 
   // 已知45：用星芒账号时，Mac 启动脚本把客户 shell 里的 Key、配置目录和选型号的变量都 unset 掉。
   it.runIf(process.platform !== 'win32')('tells the Terminal launcher to drop the login-shell settings that would take Claude Code off the Xingmang account', async () => {
@@ -6932,6 +6972,35 @@ describe('opening a CLI on Windows', () => {
     fs.mkdirSync(workspace)
     return { userHome, workspace }
   }
+
+  it.each(['claude', 'codex', 'grok'] as const)('binds the notification scope to the original %s launch before project checks can switch accounts', async (provider) => {
+    vi.stubEnv('xingmang_cli_notification_scope', 'a'.repeat(32))
+    const { userHome, workspace } = project('xingmang-windows-open-scope-')
+    const launch = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
+    let scope = 'b'.repeat(32)
+    const readCliNotificationScope = vi.fn(() => scope)
+    const service = windowsLaunchService(userHome, launch, undefined, {}, {
+      readCliNotificationScope,
+      resolveWindowsMachinePaths: () => testMachinePaths,
+      readWindowsLivePath: async () => null,
+    })
+    await service.launchProvider(provider, workspace, 'new', null, undefined, async () => { scope = 'c'.repeat(32) })
+    const env = launch.mock.calls[0][0].env ?? {}
+    expect(env.XINGMANG_CLI_NOTIFICATION_SCOPE).toBe('b'.repeat(32))
+    expect(Object.keys(env).filter((key) => /^XINGMANG_CLI_NOTIFICATION_SCOPE$/i.test(key))).toEqual(['XINGMANG_CLI_NOTIFICATION_SCOPE'])
+    expect(readCliNotificationScope).toHaveBeenCalledTimes(1)
+    expect(process.env.xingmang_cli_notification_scope).toBe('a'.repeat(32))
+  })
+
+  it.each([undefined, null, 'A'.repeat(32), 'a'.repeat(31), 'a'.repeat(32) + '\n'])('never reuses an inherited notification scope when the supplied one is %j', async (scope) => {
+    vi.stubEnv('XINGMANG_CLI_NOTIFICATION_SCOPE', 'a'.repeat(32))
+    const { userHome } = project('xingmang-windows-open-no-scope-')
+    const launch = vi.fn<NonNullable<SystemServiceOptions['launchCliPowerShell']>>(async () => undefined)
+    await windowsLaunchService(userHome, launch, undefined, {}, {
+      readCliNotificationScope: scope === undefined ? undefined : () => scope,
+    }).launchProvider('claude', userHome)
+    expect(launch.mock.calls[0][0].env).not.toHaveProperty('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
 
   // 客户的代理软件开着、却不转发星芒：直接连得上星芒时，这一次让工具对星芒不走代理；连不上就照旧。
   it.each([[true], [false]])('sends the tool straight to Xingmang past a running proxy only when that works (%s)', async (reachable) => {

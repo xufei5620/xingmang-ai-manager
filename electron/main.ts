@@ -74,7 +74,7 @@ import { createRendererRelease, type RendererRelease, type RendererReleaseLogEve
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
 import { createEmptyBalanceRecordStore } from './empty-balance-alert'
-import { attachRendererDelivery, captureNotificationAccount, detachRendererDelivery, setNotificationAccount, type NotificationAccount } from './platform/renderer-delivery-bridge'
+import { attachRendererDelivery, captureNotificationAccount, currentCliNotificationScope, detachRendererDelivery, setNotificationAccount, type NotificationAccount } from './platform/renderer-delivery-bridge'
 import { resolveUsableSubscription } from './subscription-summary'
 import { createApplicationTray, resolveTrayUpdateEntry, trayKeepAwakeLabel, trayRemoteControlOpenFailedTitle, traySubscriptionLabel, type ApplicationTrayController } from './application-tray'
 import { createWindowsTaskbarThemeReader, WINDOWS_SETTING_CHANGE_MESSAGE } from './windows-taskbar-theme'
@@ -1574,6 +1574,7 @@ if (!hasSingleInstanceLock) {
         status: () => readAccountSiteId() === 'solov' ? toolRouteStatusBoard.status(toolRouteController.snapshot()) : undefined,
       },
       getExternalClientAccountId: () => readExternalClientAccountId(),
+      readCliNotificationScope: currentCliNotificationScope,
       getExternalClientSessionRevision: () => readAccountRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
@@ -1919,6 +1920,7 @@ if (!hasSingleInstanceLock) {
     })
     const cliHookEvents = createCliHookEventMonitor({
       directory: cliHookEventsDirectory(managerDataDirectory),
+      readNotificationScope: currentCliNotificationScope,
       notify: (terminal, eventKey) => { hostNotifier()({ terminal, eventKey }) },
       onEvent: (event) => cliKeepAwake.observe(event),
       log: (level, event, message, detail) => runtimeLog.log(level, 'config', event, message, detail),
@@ -2484,6 +2486,14 @@ if (!hasSingleInstanceLock) {
       const existing = alertsByAccount.get(account)
       if (existing) return existing
       const alerts = createBalanceAlerts({
+        subscription: uiShell.activeUi === '1.0' && accountService.capabilities.supportsSubscriptions ? {
+          read: () => accountWork.run(() => accountService.getSubscriptionSelf()),
+          isCurrent: account.isCurrent,
+          publish: (self) => {
+            latestTraySubscription = self
+            applicationTray?.updateSnapshot()
+          },
+        } : undefined,
         notify: (kind, eventKey, notice) => {
           if (account.isCurrent()) hostNotifier()({ activity: kind, eventKey, ...(notice ? { detail: notice } : {}) })
         },
@@ -2519,9 +2529,9 @@ if (!hasSingleInstanceLock) {
         quotaPerUnit: balance.quotaPerUnit,
         at,
         supportsUsage: accountService.capabilities.supportsUsage,
-        // 订阅跟着余额读回来以后才读（界面那边），换账号时清空：还没读到就是 null，不当作没有。
+        // 经典界面的订阅走 IPC 回调。1.0 由提醒服务跟这次余额一起核对，不能沿用前一次的判断。
         subscribed: !accountService.capabilities.supportsSubscriptions ? false
-          : latestTraySubscription === null ? null
+          : uiShell.activeUi === '1.0' || latestTraySubscription === null ? null
             : resolveUsableSubscription(latestTraySubscription, { now: at, quotaPerUnit: balance.quotaPerUnit }) !== null,
       }).catch((cause: unknown) => runtimeLog.exception('account', 'balance-alert.failed', cause))
     }
@@ -3627,6 +3637,12 @@ if (!hasSingleInstanceLock) {
       invoicePortalWindow,
       hiddenPaymentMethods,
       onAccountBalance: observeAccountBalance,
+      onAccountSubscription: (subscription) => {
+        const account = captureNotificationAccount()
+        if (!account) return
+        void balanceAlertsFor(account).observeSubscription(subscription)
+          .catch((cause: unknown) => runtimeLog.exception('account', 'balance-alert.failed', cause))
+      },
       onRendererActivity: (activity) => {
         const work = activity.work.filter((item): item is RendererRestartWork => (
           item === 'chat' || item === 'video-compose' || item === 'video-image'

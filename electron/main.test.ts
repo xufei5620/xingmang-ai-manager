@@ -3,16 +3,19 @@ import path from 'node:path'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAccountWorkGate } from './account-work-gate'
 import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
+import { createBalanceAlerts } from './balance-alerts'
 import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
-import { ipcEventChannels } from './ipc-contract'
-import { captureNotificationAccount, setNotificationAccount } from './platform/renderer-delivery-bridge'
+import { ipcEventChannels, type AccountSubscriptionSelf } from './ipc-contract'
+import { captureNotificationAccount, currentCliNotificationScope, setNotificationAccount } from './platform/renderer-delivery-bridge'
 import { isRollbackInstall } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
+import { resolveUsableSubscription } from './subscription-summary'
 import { selectQuitUpdate } from './update-install-prompt'
 import type { LaunchInstallNotice, UpdateSnapshot } from './updater'
 import { createWindowLifecycle } from './window-lifecycle'
@@ -23,6 +26,82 @@ function mainSource() {
 }
 
 describe('main process window events', () => {
+  it('checks the subscription on a 1.0 balance refresh even without opening the plans page', async () => {
+    const { source } = mainSource()
+    const observe = startupCallback(source).getText(source)
+    const start = observe.indexOf('const alertsByAccount =')
+    const end = observe.indexOf('readBillingAccountScope = () =>', start)
+    expect(start).toBeGreaterThan(0)
+    expect(end).toBeGreaterThan(start)
+    const empty: AccountSubscriptionSelf = { billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }
+    const getSubscriptionSelf = vi.fn(async () => empty)
+    const show = vi.fn()
+    const context = {
+      latestTrayBalance: null, latestTrayBalanceAt: null, latestTraySubscription: null,
+      applicationTray: { updateSnapshot: vi.fn() }, uiShell: { activeUi: '1.0' },
+      accounts: { getSiteId: () => 'solov' },
+      accountService: {
+        getSessionState: () => ({ authenticated: true, account: { userId: 7 } }),
+        capabilities: { supportsUsage: false, supportsSubscriptions: true }, getSubscriptionSelf,
+      },
+      accountWork: createAccountWorkGate({ assertReady() {}, revision: () => 1 }),
+      captureNotificationAccount, createBalanceAlerts, resolveUsableSubscription,
+      BrowserWindow: { getFocusedWindow: () => null }, hostNotifier: () => show,
+      runtimeLog: { exception: vi.fn() }, spendRecords: {},
+      emptyRecord: { claim: vi.fn(async () => true), release: vi.fn(async () => {}) },
+    }
+    const script = ts.transpileModule(`${observe.slice(start, end)}\nobserveAccountBalance`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } })
+    const read = vm.runInNewContext(script.outputText, context) as (balance: { quota: number; quotaPerUnit: number }) => void
+    try {
+      setNotificationAccount('xm:7', () => true)
+      read({ quota: 0, quotaPerUnit: 500_000 })
+      await new Promise(resolve => setImmediate(resolve))
+      expect(show).toHaveBeenCalledExactlyOnceWith({ activity: 'balance', eventKey: expect.stringMatching(/^balance-empty:7:/) })
+      expect(getSubscriptionSelf).toHaveBeenCalledOnce()
+      expect(context.latestTraySubscription).toEqual(empty)
+      expect(context.runtimeLog.exception).not.toHaveBeenCalled()
+    } finally {
+      setNotificationAccount(null)
+    }
+  })
+
+  it('uses the same per-login notification scope at CLI launch and when consuming hook events', () => {
+    const { source } = mainSource()
+    const startup = startupCallback(source)
+    const reads: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ts.isCallExpression(node.parent.parent)) {
+        const owner = node.parent.parent.expression.getText(source)
+        const name = node.name.getText(source)
+        if ((owner === 'createSystemService' && name === 'readCliNotificationScope')
+          || (owner === 'createCliHookEventMonitor' && name === 'readNotificationScope')) reads.push(node.initializer.getText(source))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(startup)
+    expect(reads).toEqual(['currentCliNotificationScope', 'currentCliNotificationScope'])
+    let busy = false
+    try {
+      setNotificationAccount('xm:7', () => !busy)
+      const first = currentCliNotificationScope()
+      expect(first).toMatch(/^[0-9a-f]{32}$/)
+      busy = true
+      expect(currentCliNotificationScope()).toBeNull()
+      busy = false
+      setNotificationAccount('xm:7', () => true)
+      expect(currentCliNotificationScope()).toBe(first)
+      setNotificationAccount('api:7', () => true)
+      const other = currentCliNotificationScope()
+      expect(other).not.toBe(first)
+      setNotificationAccount(null)
+      expect(currentCliNotificationScope()).toBeNull()
+      setNotificationAccount('xm:7', () => true)
+      expect([first, other, null]).not.toContain(currentCliNotificationScope())
+    } finally {
+      setNotificationAccount(null)
+    }
+  })
+
   it('binds restored accounts and drops balance and spend callbacks that outlive their owner', () => {
     // 从真正的启动代码取回调，避免引入 main.ts 启动 Electron。
     const { source } = mainSource()

@@ -6,6 +6,7 @@ import { managedNodeRuntimeBinDirectory, managedNpmBinDirectory } from './manage
 import type { CommandSpec, RunCommandOptions } from './command-runner'
 import type { StaleProxyVariableName } from './stale-proxy-environment'
 import {
+  buildCliNotificationScopeLines,
   captureLauncherIdentity,
   cleanupStaleTerminalDirectoriesOnce,
   quotePosixArgument,
@@ -25,6 +26,8 @@ export interface MacosTerminalScriptPlan {
   workspace: string
   launcherPath: string
   env: NodeJS.ProcessEnv
+  /** 只供这次 CLI 的提醒脚本使用。null 清掉旧标记，缺省为其他用途的启动。 */
+  cliNotificationScope?: string | null
   /**
    * 客户的登录 shell 可能带进来、这次不能交给工具的变量（provider-launch-service.ts 的 macosShellOverrideVariables）。
    * 先 unset，再写 env 里星芒自己的值。缺省 = 不 unset（旧行为）。
@@ -354,6 +357,7 @@ export function buildMacosTerminalScript(plan: MacosTerminalScriptPlan): string 
     ...buildMacosClosedProxyGuard(),
     // 代理开着却不转发星芒时，工具照样直接连得上星芒（relay-no-proxy.ts）。
     ...buildMacosRelayNoProxyLines(plan.noProxyHosts ?? []),
+    ...buildCliNotificationScopeLines(plan.cliNotificationScope),
     // 不再 exec：工具退出后还要留在这个脚本里补一句中文，告诉用户下一步。
     // set -e 下工具非零退出会直接结束脚本，所以用 || 接住退出码。trap 让 zsh
     // 在用户按 Ctrl+C 时不跟着工具一起被打断；它是 shell 函数处理器不是忽略，
