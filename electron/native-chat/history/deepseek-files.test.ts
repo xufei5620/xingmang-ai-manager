@@ -226,6 +226,87 @@ describe('DeepSeek recorded file changes', () => {
       expect(files.items.map(readChangePreview)).toEqual([undefined, { diffText: '-one\n+two', truncated: false }])
     })
 
+    const nextTurn = { type: 'turn/start', data: { turn: 2 } }
+    const patch = (files: string[]) => ({
+      type: 'tool/call', data: { callId: 'second', name: 'apply_patch', arguments: {
+        input: ['*** Begin Patch', ...files.map(file => '*** Update File: ' + file + '\n@@\n-middle\n+final'), '*** End Patch'].join('\n'),
+      } },
+    })
+
+    it.each(['note.txt', 'appendix.txt'])('checks every patch target independently of the primary path %s', primary => {
+      const call = patch(['./note.txt', 'appendix.txt'])
+      const appendix = { path: 'appendix.txt', oldText: 'middle', newText: 'final' }
+      const result = { type: 'tool/result', data: { message, meta: { path: primary, diffs: [appendix] } } }
+      for (const split of [false, true]) {
+        const messages = replayRows([...initial, ...(split ? [end, nextTurn] : []), call, result, end])
+        const last = messages.at(-1)!.fileChanges!
+        expect(last.complete).toBe(false)
+        expect(readChangePreview(last.items.find(item => item.relativePath === 'appendix.txt')!)?.diffText).toBe('-middle\n+final')
+        const panel = collectChanges(structuredClone(messages))
+        expect(panel.complete).toBe(false)
+        const note = panel.items.find(item => item.relativePath === 'note.txt')!
+        expect(note.diffAvailable).toBe(false)
+        expect(note).not.toHaveProperty('linesAdded')
+        expect(note).not.toHaveProperty('linesRemoved')
+        expect(panel.items.filter(item => item.diffAvailable).map(item => item.relativePath).sort()).toEqual(['appendix.txt', 'other.txt'])
+        const original = messages.find(row => row.fileChanges)!.fileChanges!.items[0]
+        expect(readChangePreview(original)?.diffText).toBe(split ? '-before\n+middle' : undefined)
+      }
+      const full = { ...result, data: { message, meta: { path: primary, diffs: [appendix, { ...appendix, path: target }] } } }
+      const restored = replayRows([...initial, end, nextTurn, call, full, end]).at(-1)!.fileChanges!
+      expect(restored.complete).toBe(true)
+      expect(restored.items.map(item => readChangePreview(item)?.diffText)).toEqual(['-middle\n+final', '-middle\n+final'])
+    })
+
+    it.each([
+      { label: 'a blank path', meta: { path: '   ', diffs: [] } },
+      { label: 'an unnamed fragment', meta: { path: target, diffs: [{ oldText: 'middle' }] } },
+      { label: 'a primary file missing from the result', meta: { path: target, diffs: [{ path: 'new.txt', oldText: 'a', newText: 'b' }] } },
+    ])('uses the known target to retire old comparisons for $label', ({ meta }) => {
+      for (const split of [false, true]) {
+        const rows = [...initial, ...(split ? [end, nextTurn] : []), second, { type: 'tool/result', data: { message, meta } }, end]
+        const panel = collectChanges(structuredClone(replayRows(rows)))
+        expect(panel.complete).toBe(false)
+        expect(panel.items.find(item => item.relativePath === 'note.txt')?.diffAvailable).toBe(false)
+        expect(panel.items.find(item => item.relativePath === 'other.txt')?.diffAvailable).toBe(true)
+      }
+    })
+
+    it('checks the actual tool call when the earlier announcement did not list the targets', () => {
+      const part = { type: 'tool-call', id: 'second', name: 'apply_patch', arguments: {} }
+      const announcement = { type: 'assistant/message', data: { message: { content: [part] } } }
+      const meta = { path: 'appendix.txt', diffs: [{ path: 'appendix.txt', oldText: 'middle', newText: 'final' }] }
+      const call = patch(['note.txt', 'appendix.txt'])
+      const messages = replayRows([...initial, end, nextTurn, announcement, call, { type: 'tool/result', data: { message, meta } }, end])
+      const panel = collectChanges(structuredClone(messages))
+      expect(panel.complete).toBe(false)
+      expect(panel.items.map(item => item.diffAvailable)).toEqual([true, false, true])
+    })
+
+    it('uses the patch targets after a torn result without changing the earlier transcript', async () => {
+      const result = { type: 'tool/result', data: { message, meta: { diffs: [{ path: target, oldText: 'middle', newText: 'final' }] } } }
+      const frames = [...initial, end, nextTurn, patch(['note.txt']), result]
+        .map(row => zlib.zstdCompressSync(Buffer.from(JSON.stringify(row) + '\n')))
+      const record = await decompressZstdFrames(Buffer.concat(frames).subarray(0, -4), 64 * 1024)
+      expect(record.truncated).toBe(true)
+      const parser = createDeepSeekTranscriptParser(scope)
+      await forEachJsonLine(record.content, { maximumLineBytes: 4096 }, parser.row)
+      const { messages } = parser.finish()
+      expect(messages.at(-1)?.fileChanges).toMatchObject({ complete: false, items: [] })
+      const old = messages.find(row => row.fileChanges)!.fileChanges!
+      expect(readChangePreview(old.items[0])?.diffText).toBe('-before\n+middle')
+      expect(collectChanges(structuredClone(messages)).items.map(item => item.diffAvailable)).toEqual([false, true])
+    })
+
+    it('withdraws earlier sidebar comparisons if no file can be identified at all', () => {
+      const unknown = { type: 'tool/call', data: { callId: 'second', name: 'apply_patch', arguments: {} } }
+      const messages = replayRows([...initial, end, nextTurn, unknown, end])
+      expect(collectChanges(structuredClone(messages))).toMatchObject({
+        complete: false, items: [{ relativePath: 'note.txt', diffAvailable: false }, { relativePath: 'other.txt', diffAvailable: false }],
+      })
+      expect(messages.find(row => row.fileChanges)!.fileChanges!.items.every(item => readChangePreview(item))).toBe(true)
+    })
+
     it('leaves a confirmed preview intact after a failed or rejected edit', () => {
       for (const tail of [
         [{ type: 'tool/result', data: { message: { ...message, isError: true } } }],

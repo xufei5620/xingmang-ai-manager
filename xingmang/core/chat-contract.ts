@@ -487,6 +487,8 @@ export interface ChatFileChangeItem {
   readonly diffAvailable: boolean
   /** 本轮的对比仍可查看，但后续修改记录不全，不能拿它代表最新改动。 */
   readonly hasLaterUnconfirmedEdit?: true
+  /** 没有可用的打开或定位操作，已保存的文字对比仍可查看。 */
+  readonly fileActionUnavailable?: true
   /** 主进程按共用名单给出的按钮提示。真正打开前仍须核对文件。 */
   readonly systemOpenable?: boolean
   readonly outsideProjectFolder: boolean

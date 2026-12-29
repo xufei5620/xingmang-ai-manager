@@ -120,7 +120,7 @@ export function ChangeRow({ item, diffs, isSystemOpenable, onRequestDiff, onOpen
       diff={diffs[item.changeId]}
       openLabel={openable ? '打开' : '定位'}
       openHint={openable ? `打开 ${name}` : `在文件夹中显示 ${name}`}
-      onOpen={available ? () => open(item.changeId) : undefined}
+      onOpen={available && !item.fileActionUnavailable && !item.hasLaterUnconfirmedEdit ? () => open(item.changeId) : undefined}
       onExpand={() => onRequestDiff(item.changeId)}
     />
   )

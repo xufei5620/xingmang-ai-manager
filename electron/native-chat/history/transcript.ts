@@ -253,7 +253,7 @@ function makePreview(diff: string, added: boolean, scope: HistoryPathScope): Cha
   return { diffText: bytes.toString('utf8', 0, end), truncated: truncated || end < bytes.length || lines.length > maxDiffPreviewLines }
 }
 
-function changeLocation(filePath: string, scope: HistoryPathScope) {
+export function changeLocation(filePath: string, scope: HistoryPathScope) {
   const { name, outside } = describeHistoryFile(filePath, scope)
   // Outside entries disclose only the basename. Using it as an identity
   // would let unrelated files erase each other or a real project change.
@@ -265,7 +265,7 @@ export function mergeFileChange(
   changes: Map<string, HistoryFileChangeItem>,
   change: HistoryFileChangeInput,
   scope: HistoryPathScope,
-): HistoryFileChangeItem | undefined {
+): Draft<HistoryFileChangeItem> | undefined {
   const file = changeLocation(change.path, scope)
   const previous = change.previousPath ? changeLocation(change.previousPath, scope) : null
   const source = previous && changes.get(previous.key)
@@ -414,7 +414,10 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope, lates
         for (const file of result.incompleteFilePaths ?? []) markIncompleteFile(file)
         for (const change of result.fileChanges ?? []) {
           const item = mergeFileChange(changes, change, scope)
-          if (item && actionId) historyActions.set(item, actionId)
+          if (!item) continue
+          // The transcript alone cannot say that an open action is available.
+          item.fileActionUnavailable = true
+          if (actionId) historyActions.set(item, actionId)
         }
       }
     },
@@ -439,11 +442,16 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope, lates
       if (end.kind === 'completed' && closing?.content.trim() && last && last !== closing) tailsAfterAnswer.add(last)
       if (closing) {
         if (hasFileReport) {
-          // 只标记同一文件上一次的原件，保留该轮的对比和操作凭据。残片自己不能新增可操作的文件。
-          for (const key of incompleteFiles) {
-            if (key === null || changes.has(key)) continue
-            const prior = latestFiles?.get(key)
-            if (prior) prior.hasLaterUnconfirmedEdit = true
+          // 只影响侧栏，不改旧轮正文。完全不知涉及哪份文件时，旧对比都不能再当成最新结果。
+          if (latestFiles && incompleteFiles.has(null)) {
+            for (const prior of latestFiles.values()) prior.hasLaterUnconfirmedEdit = true
+            latestFiles.clear()
+          } else {
+            for (const key of incompleteFiles) {
+              if (key === null || changes.has(key)) continue
+              const prior = latestFiles?.get(key)
+              if (prior) prior.hasLaterUnconfirmedEdit = true
+            }
           }
           // 残缺的片段可能在另一条工具记录里，等整轮收齐再判断。新对象不带原来的预览。
           const items = [...changes].map(([key, item]) => {
@@ -451,8 +459,6 @@ export function createHistoryTurn(turnId: string, scope: HistoryPathScope, lates
             if (incompleteFiles.has(null) || incompleteFiles.has(key)) {
               const { linesAdded, linesRemoved, ...rest } = item
               file = { ...rest, diffAvailable: false }
-              const action = historyActions.get(item)
-              if (action) historyActions.set(file, action)
             }
             if (!file.outsideProjectFolder) latestFiles?.set(key, file)
             return file

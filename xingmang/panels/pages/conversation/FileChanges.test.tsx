@@ -42,6 +42,20 @@ describe('file actions in a conversation', () => {
     }
   })
 
+  it('renders a name without a dead button when the file action is unavailable', () => {
+    for (const systemOpenable of [true, false]) {
+      for (const flags of [{ fileActionUnavailable: true }, { hasLaterUnconfirmedEdit: true }] as const) {
+        const row = renderRow({ ...flags, systemOpenable, diffAvailable: false })
+        expect(row).toContain('说明.md')
+        expect(row).not.toContain('<button')
+        const preview = renderRow({ ...flags, systemOpenable })
+        expect(preview.match(/<button /g)).toHaveLength(1)
+        expect(preview).toContain('aria-expanded="false"')
+        expect(preview).not.toMatch(/打开|定位/)
+      }
+    }
+  })
+
   it('marks an unnumbered excerpt and preserves the truncation notice', () => {
     const html = renderToStaticMarkup(<DiffView diff={{ status: 'ready', text: '-旧\n+新', truncated: true }} />)
     expect(html).toContain('片段')

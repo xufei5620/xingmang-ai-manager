@@ -132,6 +132,7 @@ export function createLiveFileChanges(projectPath: string, turnId: string) {
           liveFiles.set(item, { actionId: event.actionId, turnId: event.turnId, identity })
         } catch {
           // A preview is still useful. Never bind a later file on first click.
+          item.fileActionUnavailable = true
         }
       }
     },

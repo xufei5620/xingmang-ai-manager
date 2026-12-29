@@ -204,6 +204,23 @@ describe('files changed by a home conversation', () => {
     expect(host.revealFile).not.toHaveBeenCalled()
   })
 
+  it('does not offer file actions for legacy history with no recorded file proofs', async () => {
+    const { items } = await reopened(true)
+    expect(items[0]).toMatchObject({ diffAvailable: true, fileActionUnavailable: true })
+    expect(items[1]).toMatchObject({ diffAvailable: false, fileActionUnavailable: true })
+  })
+
+  it('keeps the live preview but omits the open action when no file was observed', () => {
+    const live = createLiveFileChanges(path.resolve('missing-project'), 'turn-1')
+    const action = { nativeSessionId: 's', turnId: 'turn-1', actionType: 'toolExecution', actionId: 'edit', toolName: 'edit' }
+    const args = { file_path: 'note.txt', old_string: 'before', new_string: 'after' }
+    live.accept({ ...action, type: 'action-started', title: 'edit', arguments: args })
+    live.accept({ ...action, type: 'action-completed', status: 'completed' })
+    const item = live.finish()!.items[0]
+    expect(item).toMatchObject({ diffAvailable: true, fileActionUnavailable: true })
+    expect(readChangePreview(item)?.diffText).toBe('-before\n+after')
+  })
+
   it.each(['live', 'reopened'] as const)('keeps the original file identity with a %s change', async state => {
     const host = fileHost()
     const changes = [{ path: '结果.txt', kind: { type: 'add' }, diff: '原文' }]
@@ -300,7 +317,9 @@ describe('files changed by a home conversation', () => {
   })
 
   it('opens allowed documents, reveals programs and opens the bound default directory by id', async () => {
-    const { chat, host, target, projectPath, refs, folderId } = await reopened()
+    const { chat, host, target, projectPath, refs, folderId, items } = await reopened()
+    expect(items[0]).not.toHaveProperty('fileActionUnavailable')
+    expect(items[1]).not.toHaveProperty('fileActionUnavailable')
     const script = path.join(projectPath, 'build.cmd')
     expect(take(await chat.openFileChangeInSystemApp(refs[0]))).toEqual({ ...refs[0], action: 'opened-in-system-app' })
     expect(take(await chat.openFileChangeInSystemApp(refs[1]))).toMatchObject({ ...refs[1], action: 'revealed-in-folder' })
