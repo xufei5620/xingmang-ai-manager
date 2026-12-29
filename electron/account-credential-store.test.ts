@@ -87,6 +87,78 @@ describe('AccountCredentialStore', () => {
     await expect(store.read()).resolves.toBeNull()
   })
 
+  it('keeps a site-specific owner with the encrypted v1 record and out of autofill', async () => {
+    const file = tempFilePath()
+    const storage = fakeStorage()
+    const store = new AccountCredentialStore(file, storage)
+    const owner = { realmId: 'api-account', userId: '8' } as const
+    await store.save(record.identifier, record.password, owner)
+    const restarted = new AccountCredentialStore(file, storage)
+    await expect(restarted.read('profile')).resolves.toEqual({ ...record, owner })
+    await expect(restarted.read()).resolves.toEqual(record)
+    const save = restarted.save(record.identifier, record.password, { ...owner, userId: '9' })
+    const clear = restarted.clear((identifier, current) => {
+      if (identifier !== record.identifier || current?.userId !== owner.userId) throw new Error('different login')
+    })
+    await save
+    await expect(clear).rejects.toThrow('different login')
+    await expect(restarted.read('profile')).resolves.toMatchObject({ owner: { userId: '9' } })
+  })
+
+  it('does not treat invalid owner metadata as an older unbound record', async () => {
+    const file = tempFilePath()
+    const storage = fakeStorage()
+    const store = new AccountCredentialStore(file, storage)
+    for (const owner of [null, {}, { realmId: 'xm-account', userId: '0' }, { realmId: 'unknown', userId: '7' }]) {
+      const bytes = storage.encryptString(JSON.stringify({ ...record, owner })).toString('base64')
+      fs.writeFileSync(file, bytes)
+      await expect(store.read('profile')).rejects.toThrow()
+      expect(fs.readFileSync(file, 'utf8')).toBe(bytes)
+    }
+  })
+
+  it('does not overwrite an old record replaced or removed while its owner was being confirmed', async () => {
+    const file = tempFilePath()
+    const store = new AccountCredentialStore(file, fakeStorage())
+    const other = new AccountCredentialStore(file, fakeStorage())
+    const owner = { realmId: 'xm-account', userId: '7' } as const
+    for (const removed of [false, true]) {
+      await store.save(record.identifier, record.password)
+      await expect(store.bindOwner(record, async () => {
+        if (removed) await other.clear()
+        else await other.save(record.identifier, 'replacement')
+        return owner
+      })).resolves.toBe(false)
+      await expect(store.read('profile')).resolves.toEqual(removed ? null : { ...record, password: 'replacement' })
+    }
+  })
+
+  it('preserves the original v1 bytes when the upgraded record cannot be read back', async () => {
+    const file = tempFilePath()
+    const original = encodePersistedAccountCredentials(record, fakeStorage())
+    fs.writeFileSync(file, original)
+    const store = new AccountCredentialStore(file, fakeStorage({ encryptString: () => Buffer.from('bad') }))
+    await store.bindOwner(record, async () => ({ realmId: 'api-account', userId: '7' }))
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('leaves the old bytes alone when the owner is uncertain or the new file would exceed the read limit', async () => {
+    const file = tempFilePath()
+    const storage = fakeStorage()
+    const store = new AccountCredentialStore(file, storage)
+    // Fill the 64 KiB base64 limit exactly, leaving no room for a new field.
+    const overhead = storage.encryptString(JSON.stringify({ ...record, password: '' })).length
+    const large = { ...record, password: 'x'.repeat(64 * 1024 * 3 / 4 - overhead) }
+    const bytes = encodePersistedAccountCredentials(large, storage)
+    expect(bytes).toHaveLength(64 * 1024)
+    fs.writeFileSync(file, bytes)
+    await expect(store.bindOwner(large, async () => null)).resolves.toBe(false)
+    expect(fs.readFileSync(file, 'utf8')).toBe(bytes)
+    await store.bindOwner(large, async () => ({ realmId: 'xm-account', userId: '7' }))
+    expect(fs.readFileSync(file, 'utf8')).toBe(bytes)
+    expect((await store.read('profile'))?.identifier).toBe(record.identifier)
+  })
+
   it('checks the identifier inside the write queue so a pending save cannot be cleared by the previous owner', async () => {
     const store = new AccountCredentialStore(tempFilePath(), fakeStorage())
     await store.save('alice', 'first')

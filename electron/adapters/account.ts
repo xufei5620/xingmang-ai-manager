@@ -1,6 +1,6 @@
 import type { AccountCredentialStore } from '../account-credential-store'
 import { NewApiLoginRejectedError, NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, validateLoginSessionId, type NewApiLoginInput, type NewApiPasswordChangeOutcome } from '../new-api-client'
-import { accountRealms, RealmAccountError, realmForExplicitSite } from '../realm-account'
+import { accountRealms, RealmAccountError, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
 import type { RealmAccountLoginResult, RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
 import { normalizeRealmLoginIdentifier, type RealmLoginHintSummary } from '../realm-account-vault'
 import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
@@ -89,6 +89,7 @@ export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertRe
 }
 
 type RememberedCredentialStore = Pick<AccountCredentialStore, 'read' | 'save' | 'clear'>
+  & Partial<Pick<AccountCredentialStore, 'bindOwner'>>
 
 export interface AccountAdapterOptions {
   readonly realmAccounts: AccountRealmPort
@@ -580,14 +581,15 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     identifier: string,
     password: string,
     rememberLogin: boolean | undefined,
-    sessionOnly: boolean,
+    session: AccountSessionSnapshot,
   ): Promise<void> {
     if (rememberLogin === undefined) return
-    if (!rememberLoginSupported(sessionOnly)) return
+    if (!rememberLoginSupported(session.sessionOnly)) return
     const store = options.credentialsStore?.(siteId)
     if (!store) return
     if (rememberLogin) {
-      await store.save(identifier, password).catch(() => undefined)
+      if (!session.lease || session.lease.siteId !== toUiSiteId(siteId)) return
+      await store.save(identifier, password, { realmId: realmForExplicitSite(siteId), userId: String(session.lease.userId) }).catch(() => undefined)
       return
     }
     await store.clear().catch(() => undefined)
@@ -836,10 +838,16 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   // 只有改密后更新旧记录时才传入用户名作兼容。资料页必须查到本站的归属，不能靠名字推断。
-  async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, legacyUsername: string | null): Promise<boolean | null> {
+  async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, legacyUsername: string | null, saved?: RealmAccountOwner): Promise<boolean | null> {
     const normalized = normalizeRealmLoginIdentifier(identifier)
     const realmId = realmForExplicitSite(siteId)
     const owner = await realmAccounts.loginHintOwner?.(normalized, realmId)
+    // A downgrade can lose the secondary site's hint. Only use the proof
+    // saved with this credential if it agrees with all available evidence.
+    if (saved) {
+      if (saved.realmId !== realmId || (owner && (owner.realmId !== realmId || owner.userId !== saved.userId))) return null
+      return saved.userId === String(userId)
+    }
     if (owner) return owner.realmId === realmId && owner.userId === String(userId)
     return legacyUsername === null ? null : normalizeRealmLoginIdentifier(legacyUsername) === normalized
   }
@@ -848,28 +856,37 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return rejectAccount('SERVER_ERROR', '暂时无法确认是否已记住密码，请重新打开账号资料。')
   }
 
-  async function matchesProfile(owner: ActiveOwner, identifier: string): Promise<boolean> {
-    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, null).catch(() => null)
+  async function matchesProfile(owner: ActiveOwner, identifier: string, saved?: RealmAccountOwner): Promise<boolean> {
+    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, null, saved).catch(() => null)
     assertCurrentOwner(owner)
     return matches ?? unknownRememberedLogin()
   }
 
-  async function readRememberedIdentifier(store: RememberedCredentialStore | undefined, owner: ActiveOwner | null): Promise<string | null> {
+  async function readRememberedIdentifier(store: RememberedCredentialStore | undefined, owner: ActiveOwner | null, purpose: 'display' | 'clear'): Promise<string | null> {
     if (!owner) return (await store?.read().catch(() => null))?.identifier ?? null
     if (!store) return unknownRememberedLogin()
     const remembered = await store.read('profile').catch(unknownRememberedLogin)
     if (!remembered) return null
-    return await matchesProfile(owner, remembered.identifier) ? remembered.identifier : null
+    if (!await matchesProfile(owner, remembered.identifier, remembered.owner)) return null
+    // 旧版留下的记录只有在本站确认归属后才能补记。退回旧版再升级时，账号库可能只剩另一站的记录。
+    if (purpose === 'display' && !remembered.owner && store.bindOwner) {
+      const confirmed = await store.bindOwner(remembered, async () => {
+        if (!await matchesProfile(owner, remembered.identifier)) return null
+        return { realmId: realmForExplicitSite(owner.siteId), userId: String(owner.userId) }
+      }).catch(unknownRememberedLogin)
+      if (!confirmed) return unknownRememberedLogin()
+    }
+    return remembered.identifier
   }
 
   // 密码已经改了（或可能改了）才走到这里，所以不抛错：记住密码没跟上，不能把改成了说成没改成。
   async function replaceRememberedPassword(owner: Pick<ActiveOwner, 'siteId' | 'userId' | 'username'>, password: string | null): Promise<void> {
     const store = options.credentialsStore?.(owner.siteId)
-    const remembered = await store?.read().catch(() => null)
+    const remembered = await store?.read('profile').catch(() => null)
     if (!store || !remembered) return
-    if (!await rememberedLoginMatches(owner.siteId, remembered.identifier, owner.userId, owner.username).catch(() => false)) return
+    if (!await rememberedLoginMatches(owner.siteId, remembered.identifier, owner.userId, owner.username, remembered.owner).catch(() => false)) return
     if (password === null) await store.clear().catch(() => undefined)
-    else await store.save(remembered.identifier, password).catch(() => store.clear().catch(() => undefined))
+    else await store.save(remembered.identifier, password, remembered.owner).catch(() => store.clear().catch(() => undefined))
   }
 
   // 重置以后原密码肯定不能用了：本机记着的若是这个邮箱的那份，就清掉。
@@ -975,10 +992,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       await replaceRememberedPassword({ siteId: held.siteId, userId, username }, null)
     }
     if (applied.kind === 'applied') {
-      await persistRememberedLogin(held.siteId, held.email, newPassword, rememberLogin, applied.snapshot.sessionOnly)
+      await persistRememberedLogin(held.siteId, held.email, newPassword, rememberLogin, applied.snapshot)
     } else if (applied.kind === 'temporary' && rememberLogin === true) {
       // 勾了记住密码：账号眼下认的是这串临时密码，记下它，下次打开还登得上。
-      await persistRememberedLogin(held.siteId, held.email, held.password, true, applied.snapshot.sessionOnly)
+      await persistRememberedLogin(held.siteId, held.email, held.password, true, applied.snapshot)
     }
   }
 
@@ -1219,7 +1236,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (committed.kind === 'done') {
           return committed.result
         }
-        await persistRememberedLogin(siteId, identifier, password, parsed.rememberLogin, committed.snapshot.sessionOnly)
+        await persistRememberedLogin(siteId, identifier, password, parsed.rememberLogin, committed.snapshot)
         return accountOk<AccountLoginOutcome>({ status: 'authenticated', session: committed.snapshot })
       } catch (cause) {
         return toAccountFailure(cause)
@@ -1327,9 +1344,9 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('SERVER_ERROR', applied.authenticated ? temporaryPasswordSignedInMessage : temporaryPasswordSignedOutMessage)
         }
         if (committed.rememberChoice === true && committed.rememberPassword !== null) {
-          await persistRememberedLogin(siteId, committed.identifier, committed.rememberPassword, true, committed.snapshot.sessionOnly)
+          await persistRememberedLogin(siteId, committed.identifier, committed.rememberPassword, true, committed.snapshot)
         } else if (committed.rememberChoice === false) {
-          await persistRememberedLogin(siteId, committed.identifier, '', false, committed.snapshot.sessionOnly)
+          await persistRememberedLogin(siteId, committed.identifier, '', false, committed.snapshot)
         }
         return accountOk(committed.snapshot)
       } catch (cause) {
@@ -1397,7 +1414,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('UNSUPPORTED', '当前环境不支持安全记住登录凭据。')
         }
         const owner = authenticated ? requireActiveOwner() : null
-        const identifier = await readRememberedIdentifier(options.credentialsStore?.(siteId), owner)
+        const identifier = await readRememberedIdentifier(options.credentialsStore?.(siteId), owner, 'display')
         assertNotDisposed()
         if (scope.revision() !== startRevision || activeSiteId() !== siteId || (owner && !isActiveOwner(siteId, owner.userId))) {
           return accountErr('ACCOUNT_SWITCHED')
@@ -1420,15 +1437,15 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (!store) {
           return accountErr('UNSUPPORTED', '当前环境不支持安全记住登录凭据。')
         }
-        const identifier = await readRememberedIdentifier(store, owner)
+        const identifier = await readRememberedIdentifier(store, owner, 'clear')
         assertCurrentOwner(owner)
         if (!identifier) {
           return accountErr('ACCOUNT_SWITCHED', '无法确认当前账号记住的密码，请重新打开账号资料。')
         }
-        await store.clear(async current => {
+        await store.clear(async (current, saved) => {
           assertCurrentOwner(owner)
           // 排到这次清除时，同一个登录名对应的账号也可能已经变了。
-          if (current !== identifier || !await matchesProfile(owner, current)) rejectAccount('ACCOUNT_SWITCHED')
+          if (current !== identifier || !await matchesProfile(owner, current, saved)) rejectAccount('ACCOUNT_SWITCHED')
         })
         assertCurrentOwner(owner)
         return accountOk({ cleared: true })

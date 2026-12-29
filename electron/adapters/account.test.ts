@@ -1,4 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
@@ -29,7 +31,8 @@ import { createRealmAccountVault, RealmVaultStorageError, type RealmLoginHintSum
 import { networkFailureMessages, proxyAuthRequiredMessage, type NetworkFailureReason } from '../network-failure'
 import type { RelayBackendCapabilities, RelayBackendClient } from '../relay-backend'
 import type { SavedAccountSummary } from '../saved-accounts'
-import { createAccountAdapter, type AccountRealmPort } from './account'
+import { AccountCredentialStore } from '../account-credential-store'
+import { createAccountAdapter, type AccountAdapterOptions, type AccountRealmPort } from './account'
 import { accountDiskFullMessage, accountStorageUnreadableMessage, macKeychainRefusedMessage, toAccountFailure } from './account-scope'
 
 interface FixtureState {
@@ -49,7 +52,7 @@ interface FixtureState {
   savedAccounts: SavedAccountSummary[]
   hints: Map<string, RealmAccountOwner>
   latestHint: RealmLoginHintSummary | null
-  remembered: Record<RealmAccountSiteId, { identifier: string; password: string } | null>
+  remembered: Record<RealmAccountSiteId, { identifier: string; password: string; owner?: RealmAccountOwner } | null>
 }
 
 function createStatus(overrides: Partial<NewApiAccountStatus> = {}): NewApiAccountStatus {
@@ -184,8 +187,8 @@ function createAccountFixture(initialSite: RealmAccountSiteId = 'solov') {
       storeCalls.save(siteId, identifier, password)
       state.remembered[siteId] = { identifier, password }
     },
-    clear: async (assertCurrent?: (identifier: string | null) => void | Promise<void>) => {
-      await assertCurrent?.(state.remembered[siteId]?.identifier ?? null)
+    clear: async (assertCurrent?: (identifier: string | null, owner?: RealmAccountOwner) => void | Promise<void>) => {
+      await assertCurrent?.(state.remembered[siteId]?.identifier ?? null, state.remembered[siteId]?.owner)
       storeCalls.clear(siteId)
       state.remembered[siteId] = null
     },
@@ -465,6 +468,20 @@ describe('M1-03b part1 main-process account adapter', () => {
       .mockResolvedValue({ realmId: 'xm-account', userId: '8' })
     await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
     expect(f.storeCalls.clear).not.toHaveBeenCalled()
+  })
+
+  it('preserves remembered logins if the saved owner disagrees with the site or a newer login', async () => {
+    const f = createAccountFixture()
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.hints.set('alice', { realmId: 'xm-account', userId: '7' })
+    for (const owner of [{ realmId: 'api-account', userId: '7' }, { realmId: 'xm-account', userId: '8' }] as const) {
+      f.state.remembered.solov = { identifier: 'alice', password: 'local-only', owner }
+      await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
+      await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+      expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    }
   })
 
   it('does not infer ownership from the profile name alone when the site has no record', async () => {
@@ -897,13 +914,19 @@ function createInMemoryVaultFixture() {
   }
   return {
     vault: createRealmAccountVault(storage),
+    rewriteWithPreviousVersion() {
+      // The previous reader reconstructs only these fields on any session refresh.
+      if (!content) throw new Error('Expected a saved vault')
+      const { version, activeId, accounts, legacyMigrated, loginHints } = JSON.parse(Buffer.from(content, 'base64').toString('utf8'))
+      content = Buffer.from(JSON.stringify({ version, activeId, accounts, legacyMigrated, loginHints })).toString('base64')
+    },
     setFailWrites: (value: boolean) => {
       failWrites = value
     },
   }
 }
 
-function createRealServiceAdapterFixture() {
+function createRealServiceAdapterFixture(credentialsStore?: AccountAdapterOptions['credentialsStore']) {
   const vaultDisk = createInMemoryVaultFixture()
   let nowMs = Date.now()
   let quiesceImpl: () => Promise<void> = async () => undefined
@@ -1000,7 +1023,7 @@ function createRealServiceAdapterFixture() {
   const onCredentialCommitted = vi.fn()
   adapter = createAccountAdapter({
     realmAccounts: realmService,
-    credentialsStore: siteId => ({
+    credentialsStore: credentialsStore ?? (siteId => ({
       read: async () => (remembered[siteId] ? { version: 1 as const, ...remembered[siteId]! } : null),
       save: async (identifier, password) => {
         if (saveHandler) {
@@ -1012,7 +1035,7 @@ function createRealServiceAdapterFixture() {
         await assertCurrent?.(remembered[siteId]?.identifier ?? null)
         remembered[siteId] = null
       },
-    }),
+    })),
     supportsRememberLogin: () => true,
     now: () => nowMs,
     onCredentialCommitted,
@@ -1069,6 +1092,43 @@ describe('M1-03b part1 real RealmAccountService regressions (2692-1..2692-3)', (
     await expect(f.service.getRememberedLogin()).resolves.toEqual(own)
     await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
     await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+  })
+
+  it.each(['existing', 'new'])('keeps both sites manageable after a downgrade (first credential: %s)', async (kind) => {
+    const directory = mkdtempSync(join(tmpdir(), 'xingmang-remembered-'))
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+    const storage = {
+      isEncryptionAvailable: () => true,
+      encryptString: (value: string) => Buffer.from(value),
+      decryptString: (value: Buffer) => value.toString('utf8'),
+    }
+    const stores = {
+      solov: new AccountCredentialStore(join(directory, 'xm.dat'), storage),
+      'solov-api': new AccountCredentialStore(join(directory, 'api.dat'), storage),
+    }
+    const f = createRealServiceAdapterFixture(site => stores[site])
+    cleanups.push(() => { f.unsubscribe(); f.adapter.dispose() })
+    const identifier = 'shared@example.test'
+    const input = { identifier, loginPassword: 'pw', rememberLogin: true }
+    if (kind === 'existing') {
+      await stores.solov.save(identifier, 'pw')
+      await f.realmService.login({ siteId: 'solov', username: identifier, password: 'pw' })
+      await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: true, data: { hasStoredCredential: true } })
+    } else {
+      await expect(f.service.login(input)).resolves.toMatchObject({ ok: true })
+    }
+    const [xm] = await f.realmService.listSavedAccounts()
+    await f.realmService.login({ siteId: 'solov-api', username: identifier, password: 'pw' })
+    await expect(f.service.login(input)).resolves.toMatchObject({ ok: true })
+    const api = (await f.realmService.listSavedAccounts()).find(entry => entry.id !== xm.id)!
+    f.vaultDisk.rewriteWithPreviousVersion()
+    await expect(f.vaultDisk.vault.loginHintOwner(identifier, 'xm-account')).resolves.toBeNull()
+    for (const site of [xm, api]) {
+      await f.realmService.switchSavedAccount(site.id)
+      await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier, hasStoredCredential: true } })
+      await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+      await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+    }
   })
 
   it('can return to either site and clear its own remembered login independently', async () => {
