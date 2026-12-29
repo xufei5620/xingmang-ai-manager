@@ -1,6 +1,6 @@
 import { libraryFormat, maximumListed, type StoredAsset } from './canvas-library'
 import { mergePrompts, promptsFormat } from './canvas-prompts'
-import { keptTurns, maximumTurns, turnsFormat, type StoredTurn } from './canvas-turns'
+import { conflictingClicks, keptTurns, maximumTurns, turnsFormat, type StoredTurn } from './canvas-turns'
 import type { KeptJsonFormat } from './kept-json-file'
 
 /**
@@ -123,35 +123,59 @@ interface ReadList<T> {
   readonly text: string
   readonly value: T
   readonly file: string
+  readonly conflict?: { readonly text: string; readonly value: T }
 }
 
 /** 跟页面读的时候一样：正本坏了看上一份，更新的版本存的不碰（kept-json-file.ts）。 */
-async function readList<T>(format: KeptJsonFormat<T>, files: ListFiles, side: ListSide, main: string): Promise<ReadList<T> | null> {
+async function readList<T>(
+  format: KeptJsonFormat<T>, files: ListFiles, side: ListSide, main: string, conflicts?: (a: T, b: T) => boolean,
+): Promise<ReadList<T> | null> {
+  let selected: ReadList<T> | null = null
   for (const file of [main, main + '.bak']) {
     const size = files.size(side, file)
     if (size === undefined || size > format.maximumBytes) continue
     const text = (await files.read(side, file, format.maximumBytes)).toString('utf8')
     const reading = format.read(text)
-    if (reading.state === 'ready') return { text, value: reading.value, file }
-    if (reading.state === 'newer-version') return null
+    if (reading.state === 'newer-version') break
+    if (reading.state !== 'ready') continue
+    if (!selected) {
+      selected = { text, value: reading.value, file }
+      if (!conflicts) break
+    } else if (conflicts?.(selected.value, reading.value)) {
+      return { ...selected, conflict: { text, value: reading.value } }
+    }
   }
-  return null
+  return selected
 }
 
 async function combine<T>(
   format: KeptJsonFormat<T>, merge: (kept: T, other: T) => T | null, files: ListFiles, main: string,
+  conflicts?: (a: T, b: T) => boolean,
 ): Promise<CombinedList | null> {
-  const kept = await readList(format, files, 'kept', main)
-  const other = await readList(format, files, 'other', main)
+  const kept = await readList(format, files, 'kept', main, conflicts)
+  const other = await readList(format, files, 'other', main, conflicts)
   function original(side: ListSide) {
     return { side, file: files.size(side, main) === undefined ? main + '.bak' : main }
   }
   if (!other) return { aside: original('other') }
   // 留下来用的那边读不出：用读得出的这份，页面照样能用。
-  if (!kept) return { text: other.text, aside: original('kept') }
+  if (!kept) return { text: other.text, previous: other.conflict?.text, aside: original('kept') }
   const merged = merge(kept.value, other.value)
   const text = merged && JSON.stringify(merged)
-  if (!text || Buffer.byteLength(text) > format.maximumBytes || format.read(text).state !== 'ready') return { aside: original('other') }
+  const fits = text && Buffer.byteLength(text) <= format.maximumBytes && format.read(text).state === 'ready'
+  // 合并也会轮换备份。保留有分歧的那份，让重开后的写入核对仍能拦住重发。
+  // 两份备份都得留、或者合并会挤掉冲突那一轮时，原地保留两个文件夹。
+  const conflict = kept.conflict ?? other.conflict
+  if (conflict) {
+    if ((kept.conflict && other.conflict && kept.conflict.text !== other.conflict.text)
+      || !fits || !conflicts?.(merged, conflict.value)) {
+      throw new Error('生成记录和备份不一致，已停止搬家。请保留两个素材文件夹并联系客服。')
+    }
+    if (text === kept.text && kept.conflict) return null
+    const damaged = kept.file !== main && files.size('kept', main) !== undefined
+    return { text, previous: conflict.text, ...(damaged ? { aside: original('kept') } : {}) }
+  }
+  if (!fits) return { aside: original('other') }
   if (kept.file === main) return text === kept.text ? null : { text, previous: kept.text }
   const damaged = files.size('kept', main) !== undefined
   return { text, previous: kept.text, ...(damaged ? { aside: original('kept') } : {}) }
@@ -169,5 +193,5 @@ export function combineCanvasList(main: string, files: ListFiles, parted: number
   return combine(turnsFormat, (kept, other) => {
     const turns = mergeTurns(kept.turns, other.turns)
     return turns && { version: kept.version, turns }
-  }, files, main)
+  }, files, main, main.endsWith('/turns-video.json') ? undefined : conflictingClicks)
 }

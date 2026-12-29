@@ -83,6 +83,19 @@ export function isTurn(value: unknown): value is StoredTurn {
     && isArrayOf(value.outputs, 1, 8, isOutput) && isUnique(value.outputs.map(({ outputId }) => outputId))
 }
 
+/** 重做可以共用操作编号，但同一张图只属于一次点击。账本没有点击编号，不能猜哪份是对的。 */
+export function conflictingClicks(current: StoredTurns, previous: StoredTurns): boolean {
+  const clicks = new Map<string, string>()
+  for (const { turnId, outputs } of [...previous.turns, ...current.turns]) {
+    for (const { outputId } of outputs) {
+      const known = clicks.get(outputId)
+      if (known && known !== turnId) return true
+      clicks.set(outputId, turnId)
+    }
+  }
+  return false
+}
+
 export const turnsFormat: KeptJsonFormat<StoredTurns> = {
   label: '生成记录',
   maximumBytes: 16 * 1024 * 1024,

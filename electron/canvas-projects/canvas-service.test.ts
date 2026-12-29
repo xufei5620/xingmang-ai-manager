@@ -376,6 +376,51 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['solov', 'returning'], ['solov-api', 'returning'], ['solov', 'current'], ['solov-api', 'current'],
+    ['solov', 'intact'], ['solov-api', 'intact'],
+  ] as const)('checks both click ids before merging the %s picture histories (%s)', async (siteId, conflict) => {
+    const f = await canvasServiceFixture({ siteId })
+    const another = path.join(f.base, '新盘')
+    const unplugged = path.join(f.base, '断开')
+    const file = (root: string) => path.join(f.account(root), 'projects', 'v1', 'turns-image.json')
+    async function generate(root: string, change: boolean) {
+      const page = f.open()
+      const input = draw()
+      const { turnId, outputs: [{ outputId }] } = dataOf(await page.service.generateImages(input))
+      await f.idle(page.host)
+      const { assetId } = lastTurn(page.events).outputs[0]
+      expect(assetId).toEqual(expect.any(String))
+      const backup = fs.readFileSync(file(root) + '.bak', 'utf8')
+      const changed = randomUUID()
+      if (change) fs.writeFileSync(file(root), fs.readFileSync(file(root), 'utf8').replace(turnId, changed))
+      return { input, outputId, assetId, changed, backup }
+    }
+    const old = await generate(f.mediaRoot, conflict === 'returning')
+    await vi.waitFor(() => fs.renameSync(f.mediaRoot, unplugged))
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, another)
+    await f.switchAccount()
+    const current = await generate(another, conflict === 'current')
+    await vi.waitFor(() => fs.renameSync(unplugged, f.mediaRoot))
+    await f.switchAccount()
+    await f.inbox.mediaRoots.move(f.state.userId, f.mediaRoot)
+
+    const page = f.open()
+    const target = conflict === 'current' ? current : old
+    const replay = await page.service.generateImages(target.input)
+    await f.idle(page.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(dataOf(await page.service.listAssets({ limit: 10 })).assets.map(({ assetId }) => assetId).sort())
+      .toEqual([old.assetId, current.assetId].sort())
+    if (conflict === 'intact') {
+      expect(dataOf(replay).outputs).toMatchObject([{ outputId: old.outputId, assetId: old.assetId, status: 'done' }])
+    } else {
+      expect(replay).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+      expect(fs.readFileSync(file(f.mediaRoot) + '.bak', 'utf8')).toBe(target.backup)
+      expect(JSON.parse(fs.readFileSync(file(f.mediaRoot), 'utf8')).turns).toContainEqual(expect.objectContaining({ turnId: target.changed }))
+    }
+  })
+
   it('answers a repeated click with the first round instead of sending again', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()
