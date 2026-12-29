@@ -353,13 +353,13 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onContinuePayment={flow.resume}
         onRetry={() => {
           if (loaded.status === 'ready' && methods.length > 0) {
-            if (balanceFailure) void refreshBalance()
-            if (orderFailure) void refreshOrders()
+            if (balanceFailure) void refreshBalance('if-idle')
+            if (orderFailure) void refreshOrders('if-idle')
             return
           }
           if (!retry()) return
           refreshBalance()
-          refreshOrders()
+          void refreshOrders('if-idle')
         }}
       />
       {flow.dialog}

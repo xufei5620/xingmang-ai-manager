@@ -34,6 +34,7 @@ export async function settle<T, TCode extends string>(call: () => Promise<UiResu
  * 读一份数据。`load` 变了就重新读，旧的那次晚回来也不算（AGENTS.md T6）。
  * `refresh` 是后台重读：读到之前照旧显示原来的，读不到另给 `refreshFailure`，不换掉原来的数据。`retry` 从转圈开始。
  * `onRefreshingChange` 只跟随最新一次后台查询，超时也算结束。
+ * 手动补读用 `refresh('if-idle')`，正在读就等这次。到账、兑换等写入后的核对仍用 `refresh()`，必须拿到写入后的结果。
  * `refreshAfterWrite` 先把已确认写入的部分更新到当前值，再后台核对，避免慢查询或失败让旧操作重新可用。
  * 只有可安全重读的远端查询才开启 retryOnReconnect，且仅重试允许重试的网络错误。
  * retry 返回是否开始了新读取，供同页关联查询去重。换人用 reset，到账推送用 replace，两者都作废旧请求。
@@ -52,7 +53,7 @@ export function useLoaded<T, TCode extends string>(
     const quiet = reason === 'refresh' || reason === 'online'
     const current = latest.begin()
     onRefreshingChange?.(quiet)
-    reconnect.current = reason === 'online' ? 'retrying' : retryOnReconnect ? 'reading' : 'idle'
+    reconnect.current = reason === 'online' ? 'retrying' : 'reading'
     // 后台重读开始时旧数据还没有核实，不能提前撤掉上一次的失败提示。
     if (!quiet) {
       setRefreshFailure(undefined)
@@ -84,19 +85,29 @@ export function useLoaded<T, TCode extends string>(
       setData({ status: 'loading' })
       return
     }
+    // 补读时重复收到 online 不算又连了一次。确实再断开，才等下一次 online。
+    function offline() {
+      if (reconnect.current === 'retrying' || reconnect.current === 'reconnected') reconnect.current = 'reading'
+    }
     function online() {
       if (reconnect.current === 'failed') void read('online')
       else if (reconnect.current === 'reading') reconnect.current = 'reconnected'
     }
     void read('initial')
     if (!retryOnReconnect) return latest.invalidate
+    window.addEventListener('offline', offline)
     window.addEventListener('online', online)
     return () => {
+      window.removeEventListener('offline', offline)
       window.removeEventListener('online', online)
       latest.invalidate()
     }
   }, [enabled, latest, read, retryOnReconnect])
-  const refresh = useCallback(() => read('refresh'), [read])
+  const canRetry = useCallback(() => enabled && (reconnect.current === 'idle' || reconnect.current === 'failed'), [enabled])
+  const refresh = useCallback((mode?: 'if-idle') => {
+    if (mode === 'if-idle' && !canRetry()) return Promise.resolve(null)
+    return read('refresh')
+  }, [canRetry, read])
   const replace = useCallback((value: T) => {
     latest.invalidate()
     reconnect.current = 'idle'
@@ -110,9 +121,9 @@ export function useLoaded<T, TCode extends string>(
   }, [read])
   const reset = useCallback(() => { void read('initial') }, [read])
   const retry = useCallback(() => {
-    if (!enabled || reconnect.current === 'retrying' || reconnect.current === 'reading' || reconnect.current === 'reconnected') return false
+    if (!canRetry()) return false
     void read('retry')
     return true
-  }, [enabled, read])
+  }, [canRetry, read])
   return { data, refreshFailure, refresh, replace, refreshAfterWrite, retry, reset }
 }

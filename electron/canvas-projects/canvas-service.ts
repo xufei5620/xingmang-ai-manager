@@ -280,8 +280,20 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return `${lease.siteId}/${lease.userId}/${lease.sessionRevision}`
   }
 
+  function modelSourceFor(account: Account, prepareForGeneration = false): CanvasModelSource {
+    const source = account.business.models
+    return {
+      listGroups: () => source.listGroups(),
+      listModels(group) {
+        // 分组名单回来时可能已换人。再读下一组之前就停下，不能等整份结果回来才作废。
+        if (!account.isCurrent()) throw new Error('账号正在切换')
+        return prepareForGeneration && source.prepareModels ? source.prepareModels(group) : source.listModels(group)
+      },
+    }
+  }
+
   function requireModel(account: Account, modelId: string, task: CanvasGenerationTask): Promise<CanvasImageModel> {
-    return models.require(modelOwner(account), account.business.models, modelId, task)
+    return models.require(modelOwner(account), modelSourceFor(account, true), modelId, task)
   }
 
   function requireResolution<T extends ImageResolution | MiniMaxVideoResolution>(model: { readonly resolutions: readonly T[] }, value: string | undefined): T | undefined {
@@ -369,7 +381,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     if (!features.video) return { video: [] }
     if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
     try {
-      const video = buildVideoProviders(await videoModels.load(modelOwner(account), account.business.models))
+      const video = buildVideoProviders(await videoModels.load(modelOwner(account), modelSourceFor(account)))
       return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
     } catch (error) {
       if (!account.isCurrent()) throw error
@@ -650,8 +662,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return null
     }),
 
-    getGenerationOptions: () => read('models', async (account) => {
-      const [image, video] = await Promise.all([models.load(modelOwner(account), account.business.models), videoOptions(account)])
+    getGenerationOptions: (input) => read('models', async (account) => {
+      const catalog = modelSourceFor(account, input?.prepareForGeneration === true)
+      const [image, video] = await Promise.all([models.load(modelOwner(account), catalog), videoOptions(account)])
       return { ...buildGenerationOptions(image), ...video }
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
@@ -722,7 +735,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!features.video || !videoSender) throw new CanvasFailure('MODEL_UNAVAILABLE', videoMessages.accountUnsupported)
       const before = await startedBefore(account, clientRequestId, 'video', null)
       if (before) return before
-      const model: CanvasVideoModel = await videoModels.require(modelOwner(account), account.business.models, input.modelId)
+      const model: CanvasVideoModel = await videoModels.require(modelOwner(account), modelSourceFor(account), input.modelId)
       const resolution = requireResolution(model, input.resolution)
       // 秒数决定扣多少钱。这几档每个列出来的型号都收，见 describeVideoModel；别的一律不发，也不换成相近的。
       if (!canvasVideoSeconds.includes(seconds)) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个时长，请换一档再试。')

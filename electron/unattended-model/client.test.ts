@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { createAiChatService } from '../ai-chat-service'
 import { AI_CHAT_LIMITS } from '../ai-chat-protocol'
@@ -44,6 +45,30 @@ describe('unattended model client', () => {
     expect(options.find(({ family }) => family === 'gemini')?.unavailableReason).toBe('暂未开放')
     await client.listOptions()
     expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('never reads a second group after the account changes during a successful or failed lookup', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 20 }), fc.boolean(), async (userId, failed) => {
+      const { client, listModels, setAccount, fetch } = setup(async () => sse(''))
+      listModels.mockImplementationOnce(async () => {
+        setAccount({ userId, epoch: 2 })
+        if (failed) throw new Error('offline')
+        return []
+      })
+      const pending = client.complete(request()).catch((error: unknown) => error)
+      const outcome = await pending
+      expect(listModels).toHaveBeenCalledOnce()
+      expect(outcome).toMatchObject({ kind: 'not-sent', reason: 'canceled' })
+      expect(fetch).not.toHaveBeenCalled()
+    }))
+  })
+
+  it('does not start a catalog lookup for an already canceled request', async () => {
+    const { client, listGroups, listModels, fetch } = setup(async () => sse(''))
+    await expect(client.complete(request({ signal: AbortSignal.abort() }))).rejects.toMatchObject({ kind: 'not-sent', reason: 'canceled' })
+    expect(listGroups).not.toHaveBeenCalled()
+    expect(listModels).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
   })
 

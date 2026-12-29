@@ -233,9 +233,11 @@ function installFakeBridge() {
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
-    getGenerationOptions: record('getGenerationOptions', async () => disk.modelsUnread
-      ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
-      : ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] })),
+    getGenerationOptions: record('getGenerationOptions', async (input) => {
+      if (disk.modelsUnread) return fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+      if (disk.needsPreparation && !input?.prepareForGeneration) return fail('MODEL_UNAVAILABLE', '请点「生成」准备模型。')
+      return ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] })
+    }),
     listPrompts: async () => ok({
       prompts: [{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }],
       recovery: disk.promptRecovery,
@@ -595,12 +597,32 @@ export default function register({ check, open, visit }) {
         window.dispatchEvent(new Event('online'))
       })
       await retry.waitFor({ state: 'detached' })
-      assert.equal((await called(page, 'getGenerationOptions')).length, 2)
+      assert.deepEqual(await called(page, 'getGenerationOptions'), [[], []])
       assert.equal(await prompt.inputValue(), '雨后的小路')
       assert.equal(await page.locator('.canvas-prompt-tools > .xm-button').isEnabled(), true)
       assert.deepEqual(await called(page, 'generateImages'), [])
     })
   }
+
+  check('canvas model recovery waits for Generate before preparing a legacy account and never submits the draft', async (page) => {
+    await openHost(page, { paid: { turns: [] }, needsPreparation: true })
+    await openCanvas(page)
+    const retry = page.getByRole('button', { name: '重新读取', exact: true })
+    await retry.click()
+    await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('窗前的猫')
+    assert.deepEqual(await called(page, 'getGenerationOptions'), [[], []])
+    const bar = page.locator('.canvas-prompt')
+    await bar.getByText(/不会直接出图/).waitFor()
+    const generate = bar.getByRole('button', { name: '生成', exact: true })
+    await generate.dblclick()
+    await retry.waitFor({ state: 'detached' })
+    await bar.getByRole('button', { name: 'GPT Image 2', exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'getGenerationOptions'), [[], [], [{ prepareForGeneration: true }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+    assert.equal(await prompt.inputValue(), '窗前的猫')
+  })
 
   check('a failed canvas folder read shows its cause and retries without reopening the page', async (page) => {
     await openHost(page, { folder: 'missing', folderReadFails: true })

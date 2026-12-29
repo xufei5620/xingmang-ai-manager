@@ -113,7 +113,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       if (payment.planId !== null) setPickedPlanId(String(payment.planId))
       showToast({ text: '请重新选择套餐和付款方式，核对后再付款。' })
     },
-    onSettled: refresh,
+    onSettled: () => { void refresh() },
     refreshOrders,
   })
   const paying = flow.state.placing || placing || refreshing
