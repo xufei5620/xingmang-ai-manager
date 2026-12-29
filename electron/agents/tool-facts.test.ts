@@ -3,7 +3,7 @@ import type { ExternalClientStatus } from '../external-client-contract'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
 import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
-import { buildAgentsSnapshot, cliUpdateTarget, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
+import { buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
 
 const home = 'C:\\Users\\zhang'
 
@@ -245,6 +245,14 @@ describe('agent tool facts', () => {
     expect(describeLocation('D:\\AI', home, 'win32')).toBe('D:\\AI')
     expect(describeLocation('C:\\Program Files\\WindowsApps\\OpenAI.Codex_1', home, 'win32')).toBeNull()
     expect(JSON.stringify(tool('codex', facts()))).not.toContain('zhang')
+  })
+
+  it('selects no account while Antigravity runs on settings from elsewhere', () => {
+    const status = { supported: true, cliInstalled: true, desktopInstalled: true, configured: false } as const
+    for (const id of ['antigravity', 'antigravity-desktop'] as const) {
+      expect(currentSource(id, facts({ rest: { antigravity: { ...status, external: true } } }))).toBeNull()
+      expect(currentSource(id, facts({ rest: { antigravity: { ...status, official: true } } }))).toBe('official')
+    }
   })
 
   it('lists only the tools this computer can run', () => {
