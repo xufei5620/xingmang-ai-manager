@@ -79,5 +79,6 @@ export function describeAttention(presentation: AppPresentation, attention: AppA
   if (!attention) return null
   if (attention.kind === 'error') return attention.message || null
   if (attention.count <= 0) return null
-  return `${attention.count > 99 ? '99+' : attention.count} ${presentation.waitingUnit}`
+  const count = presentation.appId !== 'mail' && attention.count > 99 ? '99+' : attention.count
+  return `${count} ${presentation.waitingUnit}`
 }

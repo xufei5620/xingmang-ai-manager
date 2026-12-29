@@ -9,6 +9,7 @@ import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import type { UiResult } from '../../../core/common'
 import type { UiDomainApi } from '../bridge'
+import { createLatestRequest } from '../latest-request'
 import { workLooks } from '../works/HostWork'
 import { workPageId, type WorksView } from '../works/use-works'
 import { unavailableAdvice } from '../../pages/error/FeatureUnavailable'
@@ -55,15 +56,18 @@ function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, n
 
   useEffect(() => {
     let current = true
+    const mailCard = createLatestRequest()
     // 读的这一会儿客户改了，晚到的那份是旧的，不能盖上去。
     let changes = 0
     function accept(next: readonly AppCenterAppDescriptor[]) {
       saver.accept(next)
       setApps({ status: 'ready', data: next })
       for (const { appId } of openApps(next, openFeatures)) {
+        const isLatest = appId === 'mail' ? mailCard.begin() : undefined
         // 读不到就不标，不当成“没有等着处理的”写出来。
         void appCenter.getAppResumeSnapshot({ appId }).then((result) => {
-          if (current && result.ok) setSnapshots((known) => ({ ...known, [appId]: result.data }))
+          if (!current || (isLatest && !isLatest())) return
+          if (result.ok) setSnapshots((known) => ({ ...known, [appId]: result.data }))
         }).catch(() => undefined)
       }
     }
@@ -84,6 +88,8 @@ function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, n
         saver.accept(event.apps)
         setApps({ status: 'ready', data: event.apps })
       } else if (event.type === 'app-resume-updated') {
+        // 收信过程中可能刚出故障，先前读取的待回复封数不能盖掉新提醒。
+        if (event.snapshot.appId === 'mail') mailCard.invalidate()
         setSnapshots((known) => ({ ...known, [event.snapshot.appId]: event.snapshot }))
       }
     })

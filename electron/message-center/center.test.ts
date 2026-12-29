@@ -300,6 +300,59 @@ describe('message read store', () => {
 })
 
 describe('what arrives while the app is open', () => {
+  it.each(['records-unavailable', 'settings-lost', 'storage-unavailable'])('announces a newly discovered %s once, even on the first successful mail read', async (key) => {
+    const failure = message(key, { category: 'waiting', at: null, target: { kind: 'page', page: 'mail' } })
+    const old = [message('report:2026-12-27'), message('stopped:earlier', { category: 'waiting' }), message('mailbox:old', { category: 'waiting', at: null })]
+    const mail = createSource([failure, ...old])
+    mail.read.mockRejectedValueOnce(new Error('still starting'))
+    const fixture = createFixture({ mail })
+    expect((await readItems(fixture)).unreadCount).toBe(4)
+    expect(fixture.arrived).toHaveBeenCalledExactlyOnceWith('mail', [failure])
+    mail.push([failure, ...old])
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(fixture.arrived).toHaveBeenCalledTimes(1)
+    fixture.center.dispose()
+
+    const reopened = createFixture({ mail }, fixture.saved)
+    expect((await readItems(reopened)).unreadCount).toBe(4)
+    expect(reopened.arrived).not.toHaveBeenCalled()
+    reopened.switchTo({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    await readItems(reopened)
+    expect(reopened.arrived).toHaveBeenCalledExactlyOnceWith('mail', [failure])
+    reopened.switchTo({ siteId: 'xm', userId: 7, sessionRevision: 3 })
+    await readItems(reopened)
+    expect(reopened.arrived).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits for saved mail history when asked to follow the same account twice during startup', async () => {
+    const mail = createSource([message('settings-lost', { category: 'waiting', at: null })])
+    const fixture = createFixture({ mail })
+    let finish: (record: MessageRecord) => void = () => undefined
+    vi.mocked(fixture.store.read).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    fixture.center.follow()
+    fixture.center.follow()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mail.read).not.toHaveBeenCalled()
+    const at = '2026-12-25T00:00:00.000Z'
+    finish({ read: [], firstSeen: { 'mail:settings-lost': at } })
+    expect((await readItems(fixture)).items).toMatchObject([{ at, unread: true }])
+    expect(fixture.arrived).not.toHaveBeenCalled()
+  })
+
+  it('keeps a read mail failure quiet and ignores late results from the previous account', async () => {
+    const failure = message('settings-lost', { category: 'waiting', at: null })
+    const mail = createSource([failure])
+    let finish: (result: readonly SourceMessage[]) => void = () => undefined
+    mail.read.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const fixture = createFixture({ mail }, new Map([['xm-8', { read: ['mail:settings-lost'], firstSeen: {} }]]))
+    fixture.center.follow()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.switchTo({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    finish([message('records-unavailable', { category: 'waiting', at: null })])
+    expect((await readItems(fixture)).unreadCount).toBe(0)
+    expect(fixture.arrived).not.toHaveBeenCalled()
+  })
+
   it('tells each new one once, not what was there before', async () => {
     const bots = createSource([message('old')])
     const fixture = createFixture({ bots })

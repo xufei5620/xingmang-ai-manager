@@ -68,6 +68,7 @@ function byNewest(left: StoredMail, right: StoredMail): number {
 /** 新的一份接着同一天那份往下写：收过的信一封不丢，结论、草稿、客户改过的都带过来。 */
 export function mergeReceived(
   report: StoredReport, previous: StoredReport | null, outcomes: readonly MailboxOutcome[], findKnown: (mailId: string) => KnownMail | undefined, rules: MailRuleSettings,
+  only?: ReadonlySet<string>,
 ): StoredReport {
   const merged = new Map<string, StoredMail | StoredFilteredMail>()
   const rechecks = new Map(previous?.rechecks?.map((mail) => [mail.mailId, mail]))
@@ -107,11 +108,13 @@ export function mergeReceived(
     }
     const review = reviewMail(mail, rules)
     if (review !== 'allowed' && review !== 'unverifiable') filtered.push(toFilteredMail(mail, review, rules))
-    else mails.push(mail.state === 'unsent' ? { ...mail, state: 'waiting' } : mail)
+    else mails.push(mail.state === 'unsent' && (!only || only.has(mail.mailboxId)) ? { ...mail, state: 'waiting' } : mail)
   }
-  const failed = outcomes.filter(({ failure }) => failure !== null).map(({ mailboxId }) => mailboxId)
+  const failed = previous?.failedMailboxIds.filter((id) => only && !only.has(id)) ?? []
+  for (const { mailboxId, failure } of outcomes) if (failure !== null) failed.push(mailboxId)
   function counts(key: 'skipped' | 'undated'): Record<string, number> {
     const result: Record<string, number> = {}
+    if (only) for (const [id, amount] of Object.entries(previous?.[key] ?? {})) if (!only.has(id)) result[id] = amount
     for (const outcome of outcomes) {
       const { mailboxId, failure } = outcome
       const amount = failure === null || outcome.skipped > 0 ? outcome[key] : previous?.[key]?.[mailboxId]

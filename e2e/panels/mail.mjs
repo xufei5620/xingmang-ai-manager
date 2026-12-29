@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
-function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false } = {}) {
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, holdMailCard = false } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -77,6 +77,17 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   const appCenter = service({
     subscribe: (listener) => { appListeners.add(listener); return () => appListeners.delete(listener) },
     listApps,
+    async getAppResumeSnapshot({ appId }) {
+      const snapshot = { appId, recentAlerts: [], pendingApprovals: [] }
+      if (appId !== 'mail' || !holdMailCard) return ok(snapshot)
+      return new Promise((resolve) => {
+        window.releaseMailCard = () => resolve(ok({ ...snapshot, mailPendingReplyCount: 3 }))
+        window.updateMailCard = (summary, mailPendingReplyCount) => {
+          const pendingApprovals = summary ? [{ appId, summary }] : []
+          for (const listener of appListeners) listener({ type: 'app-resume-updated', sessionRevision: 1, snapshot: { ...snapshot, pendingApprovals, mailPendingReplyCount } })
+        }
+      })
+    },
     setMyApps: async ({ appIds }) => {
       myAppIds = appIds
       const saved = await listApps()
@@ -93,7 +104,7 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
+    domains: { list: async () => ok({ ready: refusal === null && !holdMailCard ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
   }
 }
 
@@ -483,6 +494,33 @@ export default function register({ check, open, visit }) {
       await page.evaluate(() => { window.signInAs(7, 4) })
       await openReply()
       assert.equal(await instruction.inputValue(), '')
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('mail card keeps a new warning over a late reply count and clears it on recovery', async (shared) => {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installFakeHost, { holdMailCard: true })
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+      await page.waitForFunction(() => !!window.updateMailCard)
+      const card = page.getByRole('button', { name: /^打开邮件汇报/ })
+      const warning = '邮件记录读取失败，自动整理已暂停，请检查本机存储后重试'
+      await page.evaluate((text) => window.updateMailCard(text, 3), warning)
+      const notice = card.locator('.app-card-notice.error')
+      await notice.waitFor()
+      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1), true)
+      await page.evaluate(() => {
+        window.releaseMailCard()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await card.getAttribute('aria-label'), `打开邮件汇报，${warning}`)
+      await page.evaluate(() => window.updateMailCard(null, 2))
+      await page.getByRole('button', { name: '打开邮件汇报，2 封待回复', exact: true }).waitFor()
+      await page.evaluate(() => window.updateMailCard(null, 0))
+      await page.getByRole('button', { name: '打开邮件汇报', exact: true }).waitFor()
     } finally {
       await page.close()
     }

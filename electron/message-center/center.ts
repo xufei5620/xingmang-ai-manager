@@ -19,6 +19,8 @@ const coalesceMs = 500
 /** 有一块迟迟不回时，先把别的给客户看。 */
 const firstReadMs = 5_000
 const retryDelaysMs = [2_000, 10_000, 60_000]
+/** 只有打开邮件记录时才能发现，第一次读到也可能是刚出的故障。 */
+const mailReadFailures = new Set(['records-unavailable', 'settings-lost', 'storage-unavailable'])
 
 export interface MessageCenterTicket {
   readonly lease: UiAccountLease
@@ -31,7 +33,7 @@ export interface MessageCenterOptions {
   /** 现在接上了的几块。各块都建好以后才问。 */
   readonly sources: () => ReadonlyMap<MessageSource, SourceMessages>
   readonly onError: (step: string, error: unknown) => void
-  /** 打开软件以后新来的、还没读过的，一次读到几条就一起给。一打开就在那里的不算。 */
+  /** 新来的、还没读过的，一次读到几条就一起给。首读只报这次才发现的邮件读取故障。 */
   readonly onArrived?: (source: MessageSource, messages: readonly SourceMessage[]) => void
 }
 
@@ -168,14 +170,18 @@ export function createMessageCenter({ store, captureAccount, sources, onError, o
   function accept(state: AccountState, id: MessageSource, messages: readonly SourceMessage[]): void {
     const source = state.sources.get(id)!
     const { known } = source
-    const arrived = known ? messages.filter(({ key }) => !known.has(key)) : []
+    // 此前见过但没读的也不重弹。要在 noteFirstSeen 把本次的时间写进去之前判断。
+    const arrived = known ? messages.filter(({ key }) => !known.has(key))
+      : id === 'mail' && !state.storeBroken ? messages.filter(({ key, category, at }) => (
+        category === 'waiting' && at === null && mailReadFailures.has(key) && !state.firstSeen[toMessageId(id, key)]
+      )) : []
     source.known = known ?? new Set()
     for (const { key } of messages) source.known.add(key)
     Object.assign(source, { messages, failed: false, attempts: 0 })
     noteFirstSeen(state, id, messages)
     publish(state)
     const unread = arrived.filter(({ key, read }) => !(read ?? state.readIds.includes(toMessageId(id, key))))
-    if (unread.length === 0) return
+    if (unread.length === 0 || !isLive(state)) return
     try {
       onArrived?.(id, unread)
     } catch (error) {
@@ -338,7 +344,8 @@ export function createMessageCenter({ store, captureAccount, sources, onError, o
       const state = active
       const next = currentState()
       // 换账号那几秒里的变化没收，还是同一个人时补读一遍。
-      if (next && next === state) for (const id of next.sources.keys()) schedule(next, id, 0)
+      // 已读记录没回来时，readFirst 随后就会读，提前读会把已知故障当作新消息。
+      if (next && next === state && next.recordRead) for (const id of next.sources.keys()) schedule(next, id, 0)
     },
     reset,
     dispose() {

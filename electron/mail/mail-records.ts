@@ -20,6 +20,8 @@ export interface StoredMailbox {
   /** 只跟着整份加密文件走，不进日志，也没有任何方法把它返回去（I3）。 */
   readonly credential: string
   readonly health: MailboxHealth
+  /** 跟授权失效一样要暂停连接，但客户要先去邮箱网页开启收信服务。 */
+  readonly serviceOff?: boolean
   /** 上一次收信收到什么时候，用来接上两次之间空出来的那几分钟。 */
   readonly receivedUntil: string | null
   /** 上一次没连上，或者没收完：从什么时候起的信还没收到。下次从这里接着看，全收完了才去掉。 */
@@ -54,8 +56,10 @@ export interface StoredProfile {
   readonly before?: LocalSlot
   /** 登录过期后即使先退出软件，也只从重新登录以后的时间点开始收。 */
   readonly skipCatchUp?: boolean
-  /** 领了号、信还没收到的那一次。没碰过 AI，重开软件、网络恢复以后可以再收。 */
+  /** 领了号、还有信没收到的那一次。重开软件、网络恢复以后可以再收。 */
   readonly owed: string | null
+  /** 部分邮箱已经收好时只补剩下的。新一轮定时收信和旧版记录没有这张名单。 */
+  readonly owedMailboxIds?: readonly string[]
   readonly mailboxes: readonly StoredMailbox[]
   /** 这一份是上一份读不懂以后重新建的：那时候的邮箱编号，它们的汇报先留着，断开同一家邮箱时一起删。 */
   readonly former?: readonly string[]
@@ -278,7 +282,7 @@ function parse<T>(read: () => T): T | null {
 }
 
 function readMailbox(value: unknown): StoredMailbox {
-  const { mailboxId, connectionId, providerId, address, credential, health, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
+  const { mailboxId, connectionId, providerId, address, credential, health, serviceOff, receivedUntil, missedSince, retryMailIds, failingSince, senders } = record(value)
   return {
     mailboxId: identifier(mailboxId),
     ...readConnection(connectionId),
@@ -286,6 +290,7 @@ function readMailbox(value: unknown): StoredMailbox {
     address: normalizeMailAddress(text(address, 254)) ?? fail(),
     credential: text(credential, 64),
     health: oneOf(health, healths),
+    ...(serviceOff === undefined ? {} : { serviceOff: flag(serviceOff) }),
     receivedUntil: optional(receivedUntil, moment),
     ...(missedSince === undefined ? {} : { missedSince: moment(missedSince) }),
     ...(retryMailIds === undefined ? {} : { retryMailIds: list(retryMailIds, MAX_RETRY_IDS, identifier) }),
@@ -323,6 +328,7 @@ export function parseMailProfile(value: unknown): StoredProfile | null {
       ...(before === undefined ? {} : { before: slot(before) }),
       ...(profile.skipCatchUp === undefined ? {} : { skipCatchUp: flag(profile.skipCatchUp) }),
       owed: optional(profile.owed, moment),
+      ...(profile.owedMailboxIds === undefined ? {} : { owedMailboxIds: list(profile.owedMailboxIds, MAIL_LIMITS.maxMailboxes, identifier) }),
       mailboxes: list(profile.mailboxes, MAIL_LIMITS.maxMailboxes, readMailbox),
       ...(former === undefined ? {} : { former: list(former, 100, identifier) }),
     }

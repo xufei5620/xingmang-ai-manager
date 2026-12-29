@@ -27,9 +27,27 @@ describe('app center host model', () => {
   })
 
   it('says one thing per app: waiting first, then an unseen error', () => {
-    expect(attentionOf({ pendingApprovals: [approval], recentAlerts: [alert] })).toEqual({ kind: 'waiting', count: 1 })
-    expect(attentionOf({ pendingApprovals: [], recentAlerts: [{ ...alert, severity: 'info' }, alert] })).toEqual({ kind: 'error', message: '没能完成' })
-    expect(attentionOf({ pendingApprovals: [], recentAlerts: [{ ...alert, acknowledged: true }] })).toBeUndefined()
+    expect(attentionOf({ appId: 'compare', pendingApprovals: [approval], recentAlerts: [alert] })).toEqual({ kind: 'waiting', count: 1 })
+    expect(attentionOf({ appId: 'compare', pendingApprovals: [], recentAlerts: [{ ...alert, severity: 'info' }, alert] })).toEqual({ kind: 'error', message: '没能完成' })
+    expect(attentionOf({ appId: 'compare', pendingApprovals: [], recentAlerts: [{ ...alert, acknowledged: true }] })).toBeUndefined()
+  })
+
+  it('explains mail failures before showing any real replies', () => {
+    const failure = { ...approval, appId: 'mail', summary: 'QQ 邮箱连接失败，请检查网络' } as const
+    const mail = { appId: 'mail', pendingApprovals: [failure], recentAlerts: [] } as const
+    const problem = { kind: 'error', message: failure.summary }
+    expect(attentionOf(mail)).toEqual(problem)
+    expect(attentionOf({ ...mail, mailPendingReplyCount: 3 })).toEqual(problem)
+    expect(attentionOf({ ...mail, pendingApprovals: [], recentAlerts: [{ ...alert, appId: 'mail' }], mailPendingReplyCount: 3 }))
+      .toEqual({ kind: 'error', message: alert.customerMessage })
+  })
+
+  it('shows a reply count only for mail with pending replies in the latest report', () => {
+    const mail = { appId: 'mail', pendingApprovals: [], recentAlerts: [] } as const
+    expect(attentionOf({ ...mail, mailPendingReplyCount: 3 })).toEqual({ kind: 'waiting', count: 3 })
+    expect(attentionOf({ ...mail, mailPendingReplyCount: 0 })).toBeUndefined()
+    expect(attentionOf(mail)).toBeUndefined()
+    expect(attentionOf({ ...mail, appId: 'compare', mailPendingReplyCount: 3 })).toBeUndefined()
   })
 
   it('keeps the sidebar order fixed and maps pages back to apps', () => {
