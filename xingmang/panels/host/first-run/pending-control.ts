@@ -2,6 +2,7 @@ import type { FirstRunDomainService, FirstRunInstallPhase, FirstRunPendingSendDr
 import { mergePendingText, readSendFailure } from '../../pages/first-run/pending-send'
 import { findSendBlock } from '../../pages/home/composer-state'
 import type { UiDomainApi } from '../bridge'
+import { createObservable } from '../observable'
 import { toComposerAttachment, type ChatSession } from '../chat/chat-session'
 import { describeMissingProvider, emptyChoice, toExplicitOptions, toSelection, type ExplicitOptions } from '../chat/provider-options'
 
@@ -41,6 +42,24 @@ export function createPendingControl(options: PendingControlOptions) {
   const { firstRun, chat, notify } = options
   /** 已经退回输入框的，事件和返回值都会说一遍，只填一次。 */
   const returned = new Set<string>()
+  // 首页和待发页共用这个控制器。未按回车的字只属于当前账号下的这一条，不提前提交。
+  const addition = createObservable<{ id: string; text: string } | null>(null)
+  let retrying = false
+  let confirmed: { id: string; permission: ExplicitOptions['permissionMode'] } | undefined
+
+  function readAddition(): string {
+    const value = addition.getState()
+    return value && value.id === current()?.pendingSendId ? value.text : ''
+  }
+
+  function setAddition(text: string): void {
+    const id = current()?.pendingSendId
+    if (id) addition.setState(() => text ? { id, text } : null)
+  }
+
+  function clearAddition(id: string | null, text: string): void {
+    addition.setState(value => value?.id === id && value.text === text ? null : value)
+  }
 
   async function ask<T extends Answer>(run: () => Promise<T>): Promise<T | undefined> {
     try {
@@ -70,6 +89,24 @@ export function createPendingControl(options: PendingControlOptions) {
     return toExplicitOptions(chat.getState().choices[providerId] ?? emptyChoice)
   }
 
+  function checkedOptions(draft: FirstRunPendingSendDraft): ExplicitOptions | null {
+    const chosen = chosenOptions(draft.providerId)
+    if (draft.providerId !== 'codex' && draft.providerId !== 'claude') return chosen
+    const mode = chosen.permissionMode
+    const shown = chat.getState().providers.find(({ id }) => id === draft.providerId)?.permissions
+    const selectedHere = confirmed && confirmed.id === current()?.pendingSendId && confirmed.permission === mode
+    // 名单刷新后可能换回「每次询问」，也可能读到另一份默认值。不能沿用已看不见的权限，
+    // 也不能把新读到的较宽默认值当成客户刚在这条消息上点过的选择。
+    if ((!mode && draft.permissionMode && draft.permissionMode !== 'ask')
+      || (mode && mode !== 'ask' && (!shown?.some(item => item.id === mode) || (mode !== draft.permissionMode && !selectedHere)))) {
+      notify('请重新选择这条消息的权限后再发送')
+      options.onOpenPending()
+      if (!shown?.length) void chat.reloadCatalog()
+      return null
+    }
+    return chosen
+  }
+
   async function sendNow(): Promise<void> {
     // 名单还是装好之前读的，先换成新的，不然会用空着的型号去发。
     await chat.reloadCatalog()
@@ -92,6 +129,42 @@ export function createPendingControl(options: PendingControlOptions) {
     return (await ask(() => firstRun.commitEditPendingSend({ pendingSendId, text, ...change })))?.ok ?? false
   }
 
+  async function append(text: string): Promise<boolean> {
+    const draft = waitingDraft()
+    const chosen = draft && checkedOptions(draft)
+    return draft && chosen ? commit(mergePendingText(draft.text, text), chosen) : false
+  }
+
+  /** 两处重试都要先交补充和当前权限。提交失败、撤回或换人后不能只发原话。 */
+  async function retrySetupWithAddition(text: string): Promise<boolean> {
+    const pending = current()
+    if (retrying || !pending?.pendingSendId || !pending.draft || pending.phase !== 'paused-on-install-failed') return false
+    const { pendingSendId, draft } = pending
+    const chosen = checkedOptions(draft)
+    if (!chosen) return false
+    retrying = true
+    try {
+      const updated = mergePendingText(draft.text, text)
+      if (updated !== draft.text || !matchesDraft(draft, chosen)) {
+        if (!pending.canEdit || !await commit(updated, chosen)) return false
+        clearAddition(pendingSendId, text)
+      }
+      if (options.isCurrentOwner?.() === false || current()?.pendingSendId !== pendingSendId
+        || options.getSnapshot()?.installState.actionHint !== 'configure-tool') return true
+      // 保存到重试之间还可能改选或继续打字。已经存好的留着，等客户再次确认。
+      const latest = checkedOptions(draft)
+      if (!latest) return true
+      if (latest.permissionMode !== chosen.permissionMode || readAddition().trim()) {
+        notify('权限或补充要求已变更，请确认后重试')
+        return true
+      }
+      await ask(() => firstRun.retryDefaultToolInstall({}))
+      return true
+    } finally {
+      retrying = false
+    }
+  }
+
   async function withdraw(addition = ''): Promise<void> {
     const pendingSendId = current()?.pendingSendId
     if (!pendingSendId || returned.has(pendingSendId)) return
@@ -110,6 +183,10 @@ export function createPendingControl(options: PendingControlOptions) {
   }
 
   return {
+    readAddition,
+    setAddition,
+    clearAddition,
+    subscribeAddition: addition.subscribe,
     async send(): Promise<void> {
       const { homeText, homeSkills, providerId, folderId } = chat.getState()
       if (homeText.trim() === '') return
@@ -139,7 +216,11 @@ export function createPendingControl(options: PendingControlOptions) {
     },
 
     async saveEdit(text: string): Promise<void> {
-      await commit(text)
+      const pending = current()
+      if (!pending?.draft) return
+      const chosen = checkedOptions(pending.draft)
+      const extra = readAddition()
+      if (chosen && await commit(mergePendingText(text, extra), chosen)) clearAddition(pending.pendingSendId, extra)
     },
 
     /** 工具已经就绪时不能按原文存回去：存回去就会发，客户点的是取消，不能扣钱。 */
@@ -147,21 +228,27 @@ export function createPendingControl(options: PendingControlOptions) {
       const pending = current()
       if (!pending?.draft) return
       if (options.getSnapshot()?.installState.phase === 'ready') return withdraw(addition)
-      await commit(pending.draft.text)
+      const chosen = checkedOptions(pending.draft)
+      if (!chosen) return withdraw(addition)
+      await commit(pending.draft.text, chosen)
     },
 
     withdraw,
 
     /** 等着的时候又补了一句，并进同一条，只算一次钱。 */
-    async append(text: string): Promise<boolean> {
-      const draft = waitingDraft()
-      return draft ? commit(mergePendingText(draft.text, text), chosenOptions(draft.providerId)) : false
-    },
+    append,
+
+    retrySetupWithAddition,
 
     /** 还在装的时候改了型号、权限：跟着改那一条。 */
-    async changeOptions(): Promise<void> {
+    async changeOptions(permissionChanged = false): Promise<void> {
+      const pending = current()
+      if (permissionChanged && pending?.pendingSendId && pending.draft) {
+        confirmed = { id: pending.pendingSendId, permission: chosenOptions(pending.draft.providerId).permissionMode }
+      }
       const draft = waitingDraft()
-      if (draft) await commit(draft.text, chosenOptions(draft.providerId))
+      const chosen = draft && checkedOptions(draft)
+      if (draft && chosen) await commit(draft.text, chosen)
     },
 
     /** 客户点了“重新发送”。补充的字和新选的型号、权限一起交，只发一次。 */
@@ -170,7 +257,8 @@ export function createPendingControl(options: PendingControlOptions) {
       if (!pending?.pendingSendId || !pending.draft || pending.phase !== 'dispatch-failed') return false
       const { pendingSendId, draft } = pending
       const failure = readSendFailure(pending)
-      const chosen = chosenOptions(draft.providerId)
+      const chosen = checkedOptions(draft)
+      if (!chosen) return false
       if (failure === 'model' && chosen.modelId === undefined) {
         notify('请先选择模型')
         return false
@@ -193,7 +281,12 @@ export function createPendingControl(options: PendingControlOptions) {
     },
 
     async install(providerId?: string): Promise<void> {
+      if (retrying) return
       const state = options.getSnapshot()?.installState
+      if (providerId === undefined && state?.actionHint === 'configure-tool' && current()?.phase === 'paused-on-install-failed') {
+        await retrySetupWithAddition(readAddition())
+        return
+      }
       const elevationConfirmed = providerId === undefined && (state?.phase === 'waiting-elevation' || state?.failureKind === 'elevation-declined')
       await ask(() => firstRun.retryDefaultToolInstall({ ...(providerId === undefined ? {} : { providerId }), ...(elevationConfirmed ? { elevationConfirmed } : {}) }))
     },
@@ -207,7 +300,8 @@ export function createPendingControl(options: PendingControlOptions) {
       const { pendingSendId, draft } = pending
       if (!pending.restoreToComposer || !pendingSendId || !draft || returned.has(pendingSendId)) return
       returned.add(pendingSendId)
-      chat.returnToHome(draft.text, draft.folderId, draft.skillIds)
+      const extra = addition.getState()
+      chat.returnToHome(mergePendingText(draft.text, extra?.id === pendingSendId ? extra.text : ''), draft.folderId, draft.skillIds)
       if (pending.customerMessage) notify(pending.customerMessage)
       options.onLeavePending()
       await firstRun.withdrawPendingSend({ pendingSendId }).catch(() => undefined)

@@ -121,6 +121,28 @@ describe('changing the waiting message', () => {
     expect(chat.returnToHome).toHaveBeenCalledWith('做周报', null, [])
   })
 
+  it('does not restore an older permission when cancelling an edit during configuration', async () => {
+    const pending = pendingOf({ phase: 'editing', canEdit: false, draft: { ...draft, permissionMode: 'full-access' } })
+    const { control, firstRun } = setup(snapshotOf('verifying', pending, { step: 'configure' }), { choice: chosen })
+    await control.cancelEdit()
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledWith(expect.objectContaining({ text: '做周报', permissionMode: 'ask' }))
+  })
+
+  it('waits for another retry when the permission changes while the addition is saved', async () => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed', draft: { ...draft, permissionMode: 'auto' } })
+    const { control, firstRun, chat, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool' }), { choice: chosen })
+    Object.assign(chat.getState().choices, { codex: { ...chosen, permissionMode: 'auto' } })
+    firstRun.commitEditPendingSend.mockImplementationOnce(async () => {
+      Object.assign(chat.getState().choices, { codex: chosen })
+      return { ok: true, data: pendingOf() }
+    })
+    control.setAddition('补上一句')
+    await control.install()
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledOnce()
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    expect(page.notify).toHaveBeenCalledWith(expect.stringContaining('权限'))
+  })
+
   it('returns the words once although both the event and the answer say so', async () => {
     const { control, firstRun, chat } = setup(snapshotOf('checking'))
     const withdrawing = control.withdraw()
@@ -206,6 +228,51 @@ describe('sending again', () => {
     expect(await control.append('加上日期')).toBe(true)
     expect(firstRun.commitEditPendingSend).toHaveBeenCalledExactlyOnceWith({ pendingSendId: 'p1', text: '做周报\n加上日期' })
     expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('keeps the addition local if saving it fails and never starts setup for a different message', async () => {
+    const snapshot = snapshotOf('failed', pendingOf({ phase: 'paused-on-install-failed' }), { actionHint: 'configure-tool' })
+    const { firstRun, control } = setup(snapshot)
+    firstRun.commitEditPendingSend.mockImplementationOnce(refused('SERVER_ERROR'))
+    expect(await control.retrySetupWithAddition('补一句')).toBe(false)
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    firstRun.commitEditPendingSend.mockImplementationOnce(async () => {
+      Object.assign(snapshot, { pendingSend: pendingOf({ pendingSendId: 'p2' }) })
+      return { ok: true, data: pendingOf() }
+    })
+    expect(await control.retrySetupWithAddition('补一句')).toBe(true)
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+  })
+
+  it('stops a setup retry when the previously selected permission is no longer visible', async () => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed', draft: { ...draft, permissionMode: 'full-access' } })
+    const { control, firstRun, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool' }))
+    await control.install()
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    expect(page.notify).toHaveBeenCalledWith(expect.stringContaining('权限'))
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('does not accept a more permissive home default on behalf of a waiting message', async () => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed', draft: { ...draft, permissionMode: 'ask' } })
+    const { control, firstRun, chat, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool' }), { choice: chosen })
+    Object.assign(chat.getState().choices, { codex: { ...chosen, permissionMode: 'full-access' } })
+    await control.install()
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    expect(page.notify).toHaveBeenCalledWith(expect.stringContaining('权限'))
+  })
+
+  it('keeps later typing if the first save takes time and never clears a different message', async () => {
+    const snapshot = snapshotOf('failed', pendingOf({ phase: 'editing' }), { actionHint: 'configure-tool' })
+    const { control, firstRun } = setup(snapshot)
+    control.setAddition('第一句')
+    const saving = control.saveEdit('改好了')
+    control.setAddition('第二句')
+    await saving
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledExactlyOnceWith({ pendingSendId: 'p1', text: '改好了\n第一句' })
+    expect(control.readAddition()).toBe('第二句')
+    Object.assign(snapshot, { pendingSend: pendingOf({ pendingSendId: 'p2' }) })
+    expect(control.readAddition()).toBe('')
   })
 
   it('carries the permission the customer chose', async () => {

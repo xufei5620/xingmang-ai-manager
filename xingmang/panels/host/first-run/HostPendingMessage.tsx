@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import type { DesktopPlatform } from '../../app/types'
 import { ConversationComposer } from '../../pages/conversation/ConversationComposer'
@@ -23,9 +23,9 @@ interface HostPendingMessageProps {
 
 /** 装好之前就点了发送的那一条，看起来就是一段对话。真的发出去以后换成那条对话。 */
 export function HostPendingMessage({ home, chat, state, platform, openFeatures, header, onRecharge, onOpenConversation }: HostPendingMessageProps) {
-  const [text, setText] = useState('')
   const [appending, setAppending] = useState(false)
   const { control, snapshot: { pendingSend } } = home
+  const text = useSyncExternalStore(control.subscribeAddition, control.readAddition, control.readAddition)
   const message = readPendingMessage(pendingSend, [])
   if (!message || !pendingSend.draft) return null
   const { providerId, folderId } = pendingSend.draft
@@ -46,7 +46,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
     setAppending(true)
     const accepted = await action(text)
     setAppending(false)
-    if (accepted) setText((current) => current === text ? '' : current)
+    if (accepted) control.clearAddition(pendingSend.pendingSendId, text)
   }
 
   return (
@@ -71,10 +71,10 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
           sendBlockedBy={sendBlockedBy}
           folders={state.folders}
           folderId={folderId}
-          onTextChange={setText}
+          onTextChange={control.setAddition}
           onSelectionChange={(change) => {
             chat.changeHomeSelection(change, providerId)
-            void control.changeOptions()
+            void control.changeOptions(change.permissionId !== undefined)
           }}
           onSend={() => void submit(control.append)}
           onStop={() => undefined}
