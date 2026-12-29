@@ -210,6 +210,96 @@ describe('chat projects in the main window', () => {
     expect(openFolder).toHaveBeenLastCalledWith(original)
   })
 
+  it.each(['other', 'demo'])('never treats the last legacy alias (%s) as the selected folder after upgrade', async aliasName => {
+    let chosen = ''
+    const openFolder = vi.fn(async (_directory: string) => {})
+    const f = chatFixture({}, { chooseFolder: async () => chosen, openFolder, rememberFolders: true })
+    const load = () => createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.build() })
+    const original = path.join(f.root, 'first', 'demo')
+    const alias = path.join(f.root, 'second', aliasName)
+    const namesake = path.join(f.root, 'third', 'demo')
+    for (const directory of [original, alias, namesake]) await fs.mkdir(directory, { recursive: true })
+    chosen = original
+    await startProjectChat(f.chat)
+    const { projectId } = take(await load().listProjects()).items[0]
+    chosen = alias
+    const otherChat = await startProjectChat(f.chat)
+    const other = take(await load().listProjects()).items.find(item => item.conversationIds.includes(otherChat))!
+    chosen = namesake
+    await startProjectChat(f.chat)
+
+    // The old build kept the alias in place when the customer picked the original again.
+    const file = path.join(f.root, 'native-chat', 'v1', 'xm', 'user-314', 'projects.json')
+    const old = JSON.stringify({ version: 1, siteId: account.siteId, userId: account.userId, projects: {
+      [projectId]: { linked: { ids: [other.projectId], displayName: 'demo' } },
+    } })
+    await fs.writeFile(file, old)
+    const projects = load()
+    const item = take(await projects.listProjects()).items.find(entry => entry.projectId === projectId)
+    const input = { projectId, providerId: 'codex', permissionMode: 'ask' as const }
+    const missing = { error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: expect.stringContaining('重新选择') } }
+    expect({
+      status: take(await projects.getProjectFolderStatus({ projectId })),
+      open: await projects.openProjectFolder({ projectId }),
+      create: await projects.createConversation(input),
+    }).toMatchObject({ status: { available: false }, open: missing, create: missing })
+    expect(item).toMatchObject({ displayName: 'demo', conversationCount: 2 })
+    expect(item).not.toHaveProperty('parentName')
+    expect(openFolder).not.toHaveBeenCalled()
+    expect((await f.store.read(account)).conversations).toHaveLength(3)
+    expect(await fs.readFile(file, 'utf8')).toBe(old)
+
+    chosen = original
+    take(await projects.reselectProjectFolder({ projectId }))
+    const restored = load()
+    expect(take(await restored.listProjects()).items.find(entry => entry.projectId === projectId)?.parentName).toBe('first')
+    take(await restored.openProjectFolder({ projectId }))
+    expect(openFolder).toHaveBeenCalledExactlyOnceWith(original)
+    const next = take(await restored.createConversation(input))
+    const records = (await f.store.read(account)).conversations
+    expect(records.find(entry => entry.conversationId === next.conversationId)?.projectPath).toBe(original)
+    expect(records.find(entry => entry.conversationId === otherChat)?.projectPath).toBe(alias)
+  })
+
+  it('remembers a reselected folder after removing its last chat while another folder still has a chat', async () => {
+    let chosen = ''
+    const openFolder = vi.fn(async (_directory: string) => {})
+    const f = chatFixture({}, { chooseFolder: async () => chosen, openFolder, rememberFolders: true })
+    const load = () => createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.build() })
+    const original = path.join(f.root, 'first')
+    const other = path.join(f.root, 'second')
+    await fs.mkdir(original)
+    await fs.mkdir(other)
+    chosen = original
+    const first = await startProjectChat(f.chat)
+    const projects = load()
+    const { projectId } = take(await projects.listProjects()).items[0]
+    const input = { projectId, providerId: 'codex', permissionMode: 'ask' as const }
+    chosen = other
+    take(await projects.reselectProjectFolder({ projectId }))
+    const second = take(await projects.createConversation(input))
+    chosen = original
+    take(await projects.reselectProjectFolder({ projectId }))
+    take(await f.chat.removeConversation({ conversationId: first }))
+    expect(take(await projects.getProjectFolderStatus({ projectId }))).toEqual({ available: true })
+
+    const restored = load()
+    expect(take(await restored.listProjects()).items).toMatchObject([{ projectId, displayName: 'first', conversationIds: [second.conversationId] }])
+    take(await restored.openProjectFolder({ projectId }))
+    expect(openFolder).toHaveBeenCalledExactlyOnceWith(original)
+    const next = take(await restored.createConversation(input))
+    const records = (await f.store.read(account)).conversations
+    expect(records.find(entry => entry.conversationId === second.conversationId)?.projectPath).toBe(other)
+    expect(records.find(entry => entry.conversationId === next.conversationId)?.projectPath).toBe(original)
+    take(await f.chat.removeConversation({ conversationId: next.conversationId }))
+    await fs.rename(original, original + '-moved')
+    await fs.mkdir(original)
+    expect(take(await load().getProjectFolderStatus({ projectId }))).toEqual({ available: false })
+    expect(await load().openProjectFolder({ projectId })).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(await load().createConversation(input)).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(openFolder).toHaveBeenCalledTimes(1)
+  })
+
   it('does not use a project outside its current owner or an old path with no directory identity', async () => {
     const f = chatFixture({}, { rememberFolders: true })
     const directory = path.join(f.root, 'path-only')

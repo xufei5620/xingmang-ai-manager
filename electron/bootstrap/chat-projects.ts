@@ -49,8 +49,8 @@ function isProjectId(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)
 }
 
-// A new selection may not have a conversation in the index yet. Keep its
-// location in the host's private account store, never in display preferences.
+// A selected folder can outlive its last chat. Keep its location in the
+// host's private account store, never in display preferences.
 function decodeLocations(value: unknown): Locations {
   if (!isRecord(value)) reject('INVALID_INPUT')
   const locations: Locations = {}
@@ -78,9 +78,11 @@ function parentName(directory: string): string | undefined {
   return isFolderName(parent) && !/\b(?:sk-|gh[pousr]_|AKIA|Bearer\s+)/i.test(parent) ? parent : undefined
 }
 
-function currentDirectoryId(settings: Preferences, projectId: string): string {
+function currentDirectoryId(settings: Preferences, projectId: string): string | undefined {
   const linked = settings[projectId]?.linked
-  return linked?.currentId ?? linked?.ids.at(-1) ?? projectId
+  // Legacy aliases record membership, not selection order. Picking the
+  // original folder again did not change the list, even for namesakes.
+  return linked ? linked.currentId : projectId
 }
 
 function isPreference(value: unknown): value is ChatProjectPreference {
@@ -268,6 +270,7 @@ export function createChatProjects(
     // An older chat can be more recent than the one in the reselected folder.
     // Never fall back to that old location when the active folder is missing.
     const targetId = currentDirectoryId(settings, projectId)
+    if (!targetId) return null
     let entry: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> | undefined =
       members.find(record => identify(record) === targetId)
     if (!entry && settings[projectId]?.linked?.currentId) {
@@ -323,7 +326,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, input.projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
         return take(await chat.hosted.openProjectFolder(target))
       })
     },
@@ -335,7 +338,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
         return take(await chat.hosted.createProjectConversation(target, options))
       })
     },
@@ -366,7 +369,9 @@ export function createChatProjects(
           }
         }
         const page = buildChatProjectPage(conversations, { providerId, cursor, limit }, identify, settings, (id, record) => {
-          const directory = settings[id]?.linked ? paths.get(currentDirectoryId(settings, id)) : record.projectPath
+          const targetId = currentDirectoryId(settings, id)
+          if (!targetId) return undefined
+          const directory = settings[id]?.linked ? paths.get(targetId) : record.projectPath
           return directory ? parentName(directory) : undefined
         })
         return page ?? reject('INVALID_INPUT')
@@ -430,7 +435,7 @@ export function createChatProjects(
         const { folderIdentity } = inspectProjectDirectory(selected.projectPath)
         const target = identify({ ...selected, folderIdentity })
         const keep = new Set<string>()
-        let remember = !initial.conversations.some(record => identify(record) === target)
+        let locationSaved = false
         await preferences.update(lease, settings => {
           resolveOldProjectIds(settings, initial.conversations, identify)
           const current = settings[projectId] ?? {}
@@ -450,13 +455,13 @@ export function createChatProjects(
           scope.check(lease)
           // Publish the reference only after its location is durable. Retain
           // every still-published target through a failed commit or a retry.
-          if (remember) {
+          if (!locationSaved) {
             await locations.update(lease, draft => {
               for (const id of Object.keys(draft)) if (!keep.has(id)) delete draft[id]
               draft[target] = { projectPath: selected.projectPath, folderIdentity }
             }, () => scope.check(lease))
             scope.check(lease)
-            remember = false
+            locationSaved = true
           }
           const verified = take(await chat.hosted.inspectFolder(folder.folderId))
           scope.check(lease)
