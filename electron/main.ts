@@ -1577,6 +1577,7 @@ if (!hasSingleInstanceLock) {
       getExternalClientSessionRevision: () => readAccountRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
+      preserveExternalClientAccount: uiShell.activeUi === '1.0',
       getToolRouteRewriteMode: () => toolRouteRewriteMode,
       // 历史账号的工具配置跟应用线路：因为连不上换了、整份写入跟过去以后，照星芒账号那样提示重开（#1061 第 2 条）。
       relayRouteLastChange: (siteId) => relayRouteController.lastChange(siteId),

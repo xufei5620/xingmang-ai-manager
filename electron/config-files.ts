@@ -222,6 +222,8 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
   configurationOwnership?: 'account' | 'manual' | 'unknown' | 'missing' | 'changed'
   /** Exact current-account cache match for display; never grants automatic write consent. */
   configurationAccountMatched?: boolean
+  /** 仅提示这份配置仍在用另一个账号。来源仍按 unknown 保护，不授予写入权限。 */
+  usesAnotherAccount?: true
   /**
    * 只给 Claude Code，而且只在它的配置没填密钥、没填地址（用官方账号或还没设置）时读：本机有没有
    * 它的官方登录（inspectOfficialLogin）。它的邮箱不在读得到的配置里（Mac 上令牌在钥匙串），配置框、
@@ -324,6 +326,8 @@ export interface NativeConfigWriteHooks {
 
 export interface AccountSwitchWrite extends NativeConfigWriteHooks {
   assertOriginal(): void
+  /** 仅用于从另一账号切换失败时，跟配置一起还原原来的托管记录。 */
+  rememberOtherAccount?(restore: () => Promise<void>): void
 }
 
 export type FilePlan = FileWritePlan | FileRemovePlan

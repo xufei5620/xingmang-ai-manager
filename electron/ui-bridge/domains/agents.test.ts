@@ -60,6 +60,16 @@ describe('agents domain input', () => {
     }
   })
 
+  it('takes the other-account guard only for an explicit switch to the current account', () => {
+    const request = { toolId: 'claude', source: 'account', onlyIfAnotherAccount: true }
+    expect(methods.setSource.input(request)).toEqual(request)
+    expect(() => methods.setSource.input({ ...request, source: 'official' })).toThrow()
+    for (const value of [false, null, 1, 'true', {}, undefined]) {
+      expect(() => methods.setSource.input({ ...request, onlyIfAnotherAccount: value })).toThrow()
+    }
+    expect(() => methods.launch.input({ toolId: 'claude', onlyIfAnotherAccount: true })).toThrow()
+  })
+
   it('checks the account source and the model', () => {
     expect(methods.setSource.input({ toolId: 'claude', source: 'official' })).toEqual({ toolId: 'claude', source: 'official' })
     for (const value of [{ toolId: 'claude' }, { toolId: 'claude', source: 'customer-own-credential' }, { toolId: 'claude', source: 'account', apiKey: 'x' }]) {

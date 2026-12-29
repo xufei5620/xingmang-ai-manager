@@ -35,6 +35,22 @@ function card(html: string, name: string): string {
 }
 
 describe('AgentsPage', () => {
+  it('keeps the original launch next to a switch only on installed cards using another account', () => {
+    const tools = agentTools.map((tool) => tool.id === 'claude' ? tool : { ...tool, sourceId: undefined, usesAnotherAccount: true as const })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    for (const name of ['Codex', 'Codex 桌面端']) {
+      const shown = card(html, name)
+      expect(shown).toContain('正在使用另一个账号')
+      expect(shown).toContain('>换成当前账号</button>')
+      expect(shown).toContain('>打开原版</button>')
+      expect(shown).toContain('>在星芒里用</button>')
+      expect(shown).toContain(`管理 ${name}`)
+    }
+    for (const name of ['Claude Code', 'Antigravity', 'Antigravity 桌面端']) {
+      expect(card(html, name)).not.toMatch(/正在使用另一个账号|换成当前账号/)
+    }
+  })
+
   it('offers open for installed tools and update only when there is one', () => {
     const html = renderToStaticMarkup(<AgentsPage {...base} />)
     expect(card(html, 'Codex')).toContain('更新')

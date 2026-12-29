@@ -38,6 +38,7 @@ async function installFakeHost(platform) {
       id, status: agentStatus[id] ?? (installed[provider] ? { kind: 'installed', version: '1.0.0', updateVersion: null } : { kind: 'not-installed' }),
       sources: id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
       source: ownKeySources.has(id) ? 'customer-own-credential' : 'account',
+      ...(world.otherAccounts?.has(id) ? { source: null, usesAnotherAccount: true } : {}),
       needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
     })),
   })
@@ -820,6 +821,84 @@ export default function register({ check, open, visit }) {
   }
 
   const restartHint = '如果 Codex 桌面端还开着，请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
+
+  async function openOtherAccountCards(page) {
+    await page.evaluate(async () => {
+      window.world.otherAccounts = new Set(['codex', 'codex-desktop'])
+      window.world.addDesktop()
+      await window.world.finish('codex')
+      await window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = (name) => page.getByRole('article', { name, exact: true })
+    await card('Codex 桌面端').getByText('正在使用另一个账号', { exact: true }).waitFor()
+    return [card('Codex'), card('Codex 桌面端')]
+  }
+
+  check('account reminders fit large text and both Codex cards wait for the requested switch', (shared) => withHost(shared, async (page) => {
+    await resize(page, { width: 960, height: 560 })
+    const [cli, desktop] = await openOtherAccountCards(page)
+    await page.evaluate(async () => {
+      document.querySelector('.xm-app').dataset.largeText = 'true'
+      const sizes = [...document.querySelectorAll('.agents-card :is(b, button, .agents-account-reminder)')].map((node) => [node, parseFloat(getComputedStyle(node).fontSize)])
+      for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
+      await document.fonts.ready
+    })
+    const useCurrent = (card) => card.getByRole('button', { name: '换成当前账号' })
+    const switching = (card) => card.getByRole('button', { name: '正在切换' })
+    for (const card of [cli, desktop]) {
+      assert.ok(await card.getByRole('button', { name: '打开原版' }).isEnabled())
+      assert.ok(await useCurrent(card).isEnabled())
+      assert.deepEqual(await findCut(card), [])
+    }
+    assert.ok(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth <= view.clientWidth))
+    await useCurrent(desktop).evaluate((button) => { button.click(); button.click() })
+    await page.evaluate(() => window.world.sourceChanged('codex', '其他操作已完成'))
+    for (const card of [cli, desktop]) assert.ok(await switching(card).isDisabled())
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setSource'), [['setSource', { toolId: 'codex-desktop', source: 'account', onlyIfAnotherAccount: true }]])
+    await page.evaluate(() => window.world.sourceChanged('codex-desktop', '未能切换，请重试', { tone: 'problem' }))
+    await useCurrent(cli).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'account', onlyIfAnotherAccount: true }])
+    await page.evaluate(async () => {
+      window.world.otherAccounts.clear()
+      await window.world.finish('codex')
+      window.world.sourceChanged('codex')
+    })
+    await page.getByText('正在使用另一个账号', { exact: true }).first().waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.agents-account-reminder').count(), 0)
+    await desktop.getByRole('button', { name: '打开原版' }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['launch', { toolId: 'codex-desktop' }])
+  }))
+
+  check('a refused account switch can be retried and a late rejection stays with the old login', (shared) => withHost(shared, async (page) => {
+    const [cli] = await openOtherAccountCards(page)
+    const switchButton = cli.getByRole('button', { name: '换成当前账号' })
+    await page.evaluate(() => {
+      window.world.changeSource = () => new Promise((resolve) => {
+        window.world.refuse = () => resolve({ ok: false, error: { code: 'TOOL_BUSY', customerMessage: '工具正在使用中，请稍后再试。', retryable: true } })
+      })
+    })
+    await switchButton.click()
+    await page.evaluate(() => window.world.refuse())
+    await page.getByText('工具正在使用中，请稍后再试。', { exact: true }).waitFor()
+    await switchButton.click()
+    await page.evaluate(() => {
+      window.world.switchAccount()
+      window.world.sourceChanged('codex', '旧账号的操作完成了')
+    })
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.refuse())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  check('choosing the account from management still sends an ordinary source change', (shared) => withHost(shared, async (page) => {
+    const [cli] = await openOtherAccountCards(page)
+    await cli.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Codex', exact: true })
+    await dialog.getByRole('radio', { name: /星芒账号/ }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'account' }])
+  }))
 
   async function chooseOfficial(page, reply) {
     await page.evaluate(async (mode) => {

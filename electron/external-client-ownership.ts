@@ -1,8 +1,10 @@
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { isExternalToolId } from './external-client-contract'
+import { readDirectoryEntries } from './bounded-directory'
+import { isActiveExternalToolId, isExternalToolId } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
-import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { resolveRelocatedPath } from './relocated-folders'
+import { assertNoReparseComponents, ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8File, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 
 /**
  * 客户端里这把 Key 是从哪来的（#1113）：configured = 用某个工具当前那把，account = 从账号里挑的，
@@ -31,16 +33,34 @@ function digest(value: unknown): string {
 
 function invalid(): never { throw new Error('外部客户端配置归属参数无效') }
 
-function ownershipIdentity(tool: ExternalToolId, owner: string | null, baseUrl: string, apiKey: string) {
+function ownershipFilename(tool: ExternalToolId, owner: string | null): string {
   if (!isExternalToolId(tool) || typeof owner !== 'string' || !owner.trim() || owner !== owner.trim()
     || owner.length > 1024 || /[\u0000-\u001f\u007f]/.test(owner)) invalid()
+  return `${digest([tool, owner])}.json`
+}
+
+function ownershipIdentity(tool: ExternalToolId, owner: string | null, baseUrl: string, apiKey: string) {
+  const filename = ownershipFilename(tool, owner)
   if (typeof apiKey !== 'string' || !apiKey || apiKey.length > 16384 || /\s|[\u0000-\u001f\u007f]/.test(apiKey)) invalid()
   if (typeof baseUrl !== 'string' || !baseUrl.trim() || baseUrl.length > 2048 || /[\u0000-\u001f\u007f]/.test(baseUrl)) invalid()
   let endpoint: URL
   try { endpoint = new URL(baseUrl.trim()) } catch { return invalid() }
   if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) invalid()
   const normalizedBaseUrl = endpoint.toString().replace(/\/+$/, '')
-  return { filename: `${digest([tool, owner])}.json`, identity: digest([normalizedBaseUrl, apiKey]) }
+  return { filename, identity: digest([normalizedBaseUrl, apiKey]) }
+}
+
+function parseOwnershipRecord(raw: string | null): OwnershipRecord | null {
+  if (raw === null) return null
+  const value: unknown = JSON.parse(raw)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const entry = value as OwnershipRecord
+  if (entry.version !== 1 || !isExternalToolId(entry.tool) || typeof entry.identity !== 'string' || !entry.identity) return null
+  return {
+    version: 1, tool: entry.tool, identity: entry.identity,
+    ...(typeof entry.source === 'string' && keySources.includes(entry.source) ? { source: entry.source } : {}),
+    ...(typeof entry.next === 'string' && entry.next ? { next: entry.next } : {}),
+  }
 }
 
 /** Account ownership is local evidence of an explicit configuration, not a credential vault. */
@@ -58,6 +78,36 @@ export class ExternalClientOwnershipStore {
       const entry = this.read(tool, expected.filename)
       if (!entry || (entry.identity !== expected.identity && entry.next !== expected.identity)) return null
       return entry.source ? { source: entry.source } : {}
+    } catch { return null }
+  }
+
+  /**
+   * 1.0 换号只提示、不替换。原账号的密钥缓存可能已清掉，归属文件名仍能排除当前账号，内容能核对工具、地址和密钥。
+   * 一轮检测只读一次。当前账号、手填或没记来源的记录也对得上时，不能断定归别的账号。只用于提示，不能授权写入。
+   */
+  async readOtherAccountMatcher(owner: string): Promise<((tool: ExternalToolId, baseUrl: string, apiKey: string) => boolean) | null> {
+    try {
+      const directory = resolveRelocatedPath(this.directory)
+      assertNoReparseComponents(directory, '外部客户端配置归属目录')
+      const entries = await readDirectoryEntries(directory, 256, '外部客户端配置归属目录')
+      const managed = new Set<string>()
+      const ambiguous = new Set<string>()
+      for (const entry of entries) {
+        if (!/^[a-f0-9]{64}\.json$/.test(entry.name)) continue
+        const record = parseOwnershipRecord(await readSafeUtf8File(path.join(directory, entry.name), '外部客户端配置归属', 4096))
+        if (!record || !isActiveExternalToolId(record.tool)) continue
+        const other = entry.name !== ownershipFilename(record.tool, owner) && (record.source === 'account' || record.source === 'configured')
+        const target = other ? managed : ambiguous
+        target.add(`${record.tool}:${record.identity}`)
+        if (record.next) target.add(`${record.tool}:${record.next}`)
+      }
+      if (!managed.size) return null
+      return (tool, baseUrl, apiKey) => {
+        try {
+          const key = `${tool}:${ownershipIdentity(tool, owner, baseUrl, apiKey).identity}`
+          return managed.has(key) && !ambiguous.has(key)
+        } catch { return false }
+      }
     } catch { return null }
   }
 
@@ -94,16 +144,8 @@ export class ExternalClientOwnershipStore {
 
   private read(tool: ExternalToolId, filename: string): OwnershipRecord | null {
     const raw = readSafeUtf8FileSync(path.join(this.directory, filename), '外部客户端配置归属', 4096)
-    if (raw === null) return null
-    const value: unknown = JSON.parse(raw)
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-    const entry = value as OwnershipRecord
-    if (entry.version !== 1 || entry.tool !== tool || typeof entry.identity !== 'string' || !entry.identity) return null
-    return {
-      version: 1, tool, identity: entry.identity,
-      ...(typeof entry.source === 'string' && keySources.includes(entry.source) ? { source: entry.source } : {}),
-      ...(typeof entry.next === 'string' && entry.next ? { next: entry.next } : {}),
-    }
+    const entry = parseOwnershipRecord(raw)
+    return entry?.tool === tool ? entry : null
   }
 
   // 读不出原来那份（没有、坏了、被换成了链接）就当没记来源：换线路、换 Key 本身照旧做。

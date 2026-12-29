@@ -27,7 +27,20 @@ export const agentCovers: Readonly<Record<AgentCover, string>> = {
 /** 收着时露三行。 */
 const moreToolsShown = 15
 
-type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer'>
+type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer' | 'onSourceChange' | 'switchingAccountIds'>
+
+function AccountReminder({ tool, onSourceChange, switchingAccountIds }: { tool: AgentTool } & Pick<CardActions, 'onSourceChange' | 'switchingAccountIds'>) {
+  if (tool.status.kind !== 'installed' || !tool.usesAnotherAccount) return null
+  const busy = switchingAccountIds?.has(tool.id)
+  return (
+    <div className="agents-account-reminder">
+      <span>正在使用另一个账号</span>
+      <Button small variant="quiet" disabled={busy} onClick={() => onSourceChange(tool.id, 'account', { onlyIfAnotherAccount: true })}>
+        {busy ? '正在切换' : '换成当前账号'}
+      </Button>
+    </div>
+  )
+}
 
 function ManageButton({ tool, onOpenTool }: { tool: AgentTool } & Pick<CardActions, 'onOpenTool'>) {
   return <IconButton icon="ellipsis" label={`管理 ${tool.name}`} title="管理" onClick={() => onOpenTool(tool.id)} />
@@ -89,6 +102,7 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
           </>}
         </div>
         <div className="agents-actions"><CommandLineActions tool={tool} {...actions} /></div>
+        <AccountReminder tool={tool} {...actions} />
         {spaceHint && <p className="agents-install-space">{spaceHint}</p>}
       </div>
     </article>
@@ -130,6 +144,7 @@ function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
         {status.kind === 'failed' && <button type="button" className="agents-failure" title={status.detail} onClick={() => actions.onOpenTool(tool.id)}>{status.shortLabel}</button>}
       </div>
       <span className="agents-desktop-actions"><DesktopActions tool={tool} {...actions} /></span>
+      <AccountReminder tool={tool} {...actions} />
     </article>
   )
 }

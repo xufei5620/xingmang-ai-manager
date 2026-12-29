@@ -80,6 +80,12 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     macCodexLaunchTime: async () => 'stopped',
     macCodexSettings: async () => 'unknown',
     homeDirectory: '/home/x',
+    launchChoiceDirectory: '',
+    confirmAnotherAccount: async () => 'cancel',
+    async inspectExternalClient(tool) {
+      const statuses = await handlers['external-clients:scan']([], { isDestroyed: () => false, send: vi.fn() })
+      return (statuses as import('../external-client-contract').ExternalClientStatus[]).find(entry => entry.tool === tool)!
+    },
     operations: { run: run as never, assertInstallAccount, launchProject },
     system: {
       scan, cliInstalled,
@@ -971,6 +977,211 @@ describe('agents service', () => {
     answer.resolve(false)
     await new Promise((resolve) => { setTimeout(resolve, 5) })
     expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:install')
+  })
+
+  describe('managed configuration from another account', () => {
+    function anotherAccount() {
+      return { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown', usesAnotherAccount: true }
+    }
+
+    async function launch(app: ReturnType<typeof createFixture>, toolId: AgentToolId) {
+      const finished = new Promise<void>(resolve => {
+        const stop = app.service.subscribe(event => {
+          if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
+          stop()
+          resolve()
+        })
+      })
+      expect(await app.service.launch({ toolId })).toMatchObject({ ok: true })
+      await finished
+    }
+
+    it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy'] as const)(
+      'asks before opening %s, with cancellation leaving both the tool and the configuration alone',
+      async (toolId) => {
+        const ask = vi.fn(async () => 'cancel' as const)
+        const open = vi.fn()
+        const app = createFixture({
+          'config:get': () => ({ providers: { claude: anotherAccount(), codex: anotherAccount(), grok: anotherAccount() } }),
+          'external-clients:scan': () => ['workbuddy', 'claudeDesktop'].map(tool => ({
+            tool, installed: true, configurationSource: 'other', configured: false, usesAnotherAccount: true,
+          })),
+          'cli:launch': open, 'desktop:launch-codex': open, 'external-clients:launch': open,
+        }, undefined, { confirmAnotherAccount: ask })
+        app.installed.add(toolId)
+        await app.ready()
+        const result = await app.service.getSnapshot()
+        expect(result.ok && result.data.tools.find(entry => entry.id === toolId)).toMatchObject({ usesAnotherAccount: true, source: null })
+        expect(ask).not.toHaveBeenCalled()
+        await launch(app, toolId)
+        expect(app.events.at(-1)).toEqual({ type: 'launch-cancelled', toolId, sessionRevision: 1 })
+        expect(ask).toHaveBeenCalledOnce()
+        expect(open).not.toHaveBeenCalled()
+        expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+      },
+    )
+
+    it('remembers an explicit keep for just this account and tool across logins and restarts', async () => {
+      const directory = fs.realpathSync(temporaryHome())
+      onTestFinished(removeTemporaryHomes)
+      const ask = vi.fn(async () => 'keep' as const)
+      const open = vi.fn()
+      function start() {
+        const app = createFixture({
+          'config:get': () => ({ providers: { claude: anotherAccount(), codex: anotherAccount() } }),
+          'cli:launch': open,
+        }, undefined, { confirmAnotherAccount: ask, launchChoiceDirectory: directory })
+        onTestFinished(() => app.service.dispose())
+        return app
+      }
+      const first = start()
+      await first.ready()
+      await launch(first, 'claude')
+      const app = start()
+      await app.ready()
+      await launch(app, 'claude')
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(ask).toHaveBeenCalledOnce()
+      await launch(app, 'codex')
+      app.switchUser()
+      await launch(app, 'claude')
+      expect(open).toHaveBeenCalledTimes(4)
+      expect(ask).toHaveBeenCalledTimes(3)
+      for (const instance of [first, app]) expect(instance.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+    })
+
+    it.each(['manual', 'account', 'switch-failed', 'still-other'] as const)(
+      'does not open the previous configuration when a switch cannot be verified (%s)', async reason => {
+        let current = anotherAccount()
+        const switchSource = vi.fn(() => {
+          if (reason === 'switch-failed') throw new Error('未能切换，已恢复到切换前的配置。')
+          return { message: '已写入' }
+        })
+        const app = createFixture({
+          'config:get': () => ({ providers: { claude: current } }),
+          'config:switch-account-source': switchSource,
+        }, undefined, {
+          async confirmAnotherAccount() {
+            if (reason === 'manual') current = { ...current, usesAnotherAccount: false, configurationOwnership: 'manual' }
+            if (reason === 'account') app.switchUser()
+            return 'replace'
+          },
+        })
+        await app.ready()
+        await launch(app, 'claude')
+        expect(app.events.at(-1)).toMatchObject({ action: 'launch', tone: 'problem', sessionRevision: 1 })
+        expect(switchSource).toHaveBeenCalledTimes(reason === 'manual' || reason === 'account' ? 0 : 1)
+        expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+      },
+    )
+
+    it('switches through the existing configuration service before opening and verifies the result', async () => {
+      const ask = vi.fn(async () => 'replace' as const)
+      let switched = false
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: switched ? { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account' } : anotherAccount() } }),
+        'config:switch-account-source': () => { switched = true; return { message: '已换成当前账号' } },
+      }, undefined, { confirmAnotherAccount: ask })
+      await app.ready()
+      await launch(app, 'claude')
+      expect(app.notices()).toHaveLength(1)
+      expect(ask).toHaveBeenCalledOnce()
+      const calls = app.run.mock.calls.map(([channel]) => channel)
+      expect(calls.filter(channel => channel === 'config:switch-account-source' || channel === 'cli:launch'))
+        .toEqual(['config:switch-account-source', 'cli:launch'])
+      expect(app.run).toHaveBeenCalledWith('config:switch-account-source', ['claude', 'account', true], expect.anything())
+      expect(calls.lastIndexOf('config:get')).toBeGreaterThan(calls.indexOf('config:switch-account-source'))
+      expect(app.notices()).toEqual(['已打开 Claude Code'])
+    })
+
+    it.each(['workbuddy', 'claude-desktop'] as const)('reconnects %s with the current account and its existing model before opening', async toolId => {
+      const tool = toolId === 'workbuddy' ? 'workbuddy' : 'claudeDesktop'
+      const model = tool === 'workbuddy' ? 'gpt-6' : 'claude-opus-5'
+      let switched = false
+      const open = vi.fn()
+      const save = vi.fn(() => { switched = true })
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: anotherAccount(), codex: anotherAccount(), grok: anotherAccount() } }),
+        'external-clients:scan': () => [{ tool, model, installed: true, configured: switched, usesAnotherAccount: !switched, configurationSource: switched ? 'xingmang' : 'other' }],
+        'external-clients:switch-source': () => ({ outcome: 'reconnect' }),
+        'account:list-keys': () => ({ keys: [{ id: 3, status: 1, name: 'current', group: 'standard' }] }),
+        'account:list-groups': () => [{ name: 'standard' }],
+        'account:get-key-options': () => ({ automatic: null }),
+        'account:list-key-models': () => [model],
+        'config:configure-external-tool': save,
+        'external-clients:launch': open,
+      }, undefined, { confirmAnotherAccount: async () => 'replace' })
+      await app.ready()
+      await launch(app, toolId)
+      expect(app.notices()).toHaveLength(1)
+      expect(save).toHaveBeenCalledExactlyOnceWith([tool, { credential: { kind: 'account', keyId: 3 }, model }, true], expect.anything())
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('external-clients:switch-source')
+      expect(open).toHaveBeenCalledOnce()
+      expect(save.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[0])
+    })
+
+    it('uses the current running state on the next open after switching an external tool', async () => {
+      let running = true
+      let switched = false
+      const open = vi.fn()
+      const app = createFixture({
+        'external-clients:scan': () => [{ tool: 'claudeDesktop', installed: true, running, configured: switched, usesAnotherAccount: !switched }],
+        'models:list-configured': () => ['claude-opus-5'],
+        'config:configure-external-tool': () => { switched = true },
+        'external-clients:launch': open,
+      }, undefined, { confirmAnotherAccount: async () => 'replace' })
+      await app.ready()
+      await launch(app, 'claude-desktop')
+      expect(app.notices()[0]).toContain('完全退出')
+      expect(open).not.toHaveBeenCalled()
+      running = false
+      await launch(app, 'claude-desktop')
+      expect(open).toHaveBeenCalledOnce()
+    })
+
+    it('does not overwrite a manual edit made while the card was visible', async () => {
+      let current = anotherAccount()
+      const write = vi.fn(() => ({ message: '已换成当前账号' }))
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: current } }),
+        'config:switch-account-source': write,
+      })
+      await app.ready()
+      current = { ...current, configurationOwnership: 'manual', usesAnotherAccount: false }
+      const finished = new Promise<void>(resolve => app.service.subscribe(event => {
+        if (event.type === 'notice' && event.action === 'change') resolve()
+      }))
+      expect(await app.service.setSource({ toolId: 'claude', source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+      await finished
+      expect(app.notices()).toHaveLength(1)
+      expect(write).not.toHaveBeenCalled()
+      expect(app.notices()[0]).toContain('重新检测')
+    })
+
+    it('rechecks the lending tool inside the host before a guarded desktop switch', async () => {
+      const configure = vi.fn()
+      const config = { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown' }
+      const handlers = new Map<string, (...args: unknown[]) => unknown>()
+      const ctx = {
+        registerTrustedHandler: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
+        options: { previewOnboarding: false },
+        accountService: { getSessionState: () => ({ authenticated: true, account: { userId: 7 } }) },
+        service: { getConfig: () => ({ providers: { codex: config } }), revealApiKey: () => 'fixture-only', configureExternalTool: configure },
+      } as unknown as IpcHandlerContext
+      const request = { credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6' }
+      const save = (guard: unknown, input: object = request) => handlers.get('config:configure-external-tool')!({}, 'workbuddy', input, guard)
+      registerConfigHandlers(ctx)
+      await expect(save(true)).rejects.toThrow()
+      registerConfigHandlers(ctx, 'agents')
+      for (const invalid of ['yes', 1, null, false]) await expect(save(invalid)).rejects.toThrow()
+      await expect(save(true, { ...request, automatic: true })).rejects.toThrow()
+      await expect(save(true, { ...request, credential: { kind: 'manual', apiKey: 'fixture-only' } })).rejects.toThrow()
+      await expect(save(true)).rejects.toThrow('当前账号')
+      expect(configure).not.toHaveBeenCalled()
+      config.configurationOwnership = 'account'
+      await save(true)
+      expect(configure).toHaveBeenCalledExactlyOnceWith('workbuddy', expect.objectContaining({ model: request.model }), expect.any(Function), 'configured', { onlyIfAnotherAccount: true })
+    })
   })
 
   it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {

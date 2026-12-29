@@ -93,6 +93,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       status: toAgentStatus(tool.status, platform),
       sources: toSources(tool, snapshot.accountLabel),
       configIssue: tool.configIssue,
+      usesAnotherAccount: tool.usesAnotherAccount,
       sourceId: tool.configIssue ? undefined : tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
       needsRestart: tool.needsRestart,
       models: listed.map((id) => ({ id, label: id })),

@@ -55,6 +55,7 @@ describe('external client snapshot cache', () => {
     scanned[0].routePending = true
     scanned[0].routeRecheck = true
     scanned[0].keyPending = true
+    scanned[1].usesAnotherAccount = true
     const content = serializeExternalClientSnapshotCache(scanned, new Date('2026-10-05T10:00:05.000Z'))
     const parsed = parseExternalClientSnapshotCache(content!)
 
@@ -63,6 +64,7 @@ describe('external client snapshot cache', () => {
     expect(parsed?.[0]).not.toHaveProperty('routePending')
     expect(parsed?.[0]).not.toHaveProperty('routeRecheck')
     expect(parsed?.[0]).not.toHaveProperty('keyPending')
+    expect(parsed?.[1]).not.toHaveProperty('usesAnotherAccount')
   })
 
   // 同命令行工具：开机先摆的上次结果不下「被 CC Switch 接管」的结论，真的检测回来再说。
