@@ -20,6 +20,7 @@ function resolveDescribeScale(avatar: CompanionAvatar): number {
 
 interface DescribePageProps {
   requestDraft?: RequestDraft
+  describing?: boolean
   failed: CompanionDraft | null
   request?: string
   suggestedKinds: ReadonlyArray<SuggestedKind>
@@ -27,7 +28,7 @@ interface DescribePageProps {
   actions: BotsActions
 }
 
-function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, requestDraft }: DescribePageProps) {
+function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, requestDraft, describing }: DescribePageProps) {
   return (
     <ScrollArea>
       <div className="bots-describe-page">
@@ -35,7 +36,7 @@ function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, r
         <div className="bots-own">
           <h1>新建 Bot</h1>
           {failed && <Notice tone="failed" icon="triangle-alert" title="没有生成配置" detail={failed.failureMessage ?? '请稍后重试。'} />}
-          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} onDescribe={actions.onDescribe} onNotify={actions.onNotify} requestDraft={requestDraft} />
+          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
           {suggestedKinds.length > 0 && <><h2 className="bots-heading spacious">推荐模板</h2><SuggestedBots kinds={suggestedKinds} onAdd={actions.onAddSuggested} /></>}
         </div>
       </div>
@@ -198,6 +199,7 @@ const pageTitles: Readonly<Record<CompanionDraft['phase'], string>> = { writing:
 
 interface BotCreateProps {
   requestDraft?: RequestDraft
+  describing?: boolean
   draft: CompanionDraft | null
   request?: string
   suggestedKinds: ReadonlyArray<SuggestedKind>
@@ -206,9 +208,9 @@ interface BotCreateProps {
 }
 
 /** 新建：说一句话，写成一张工牌；权限由客户自己点开；试运行满意了再启用。 */
-export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions, requestDraft }: BotCreateProps) {
+export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions, requestDraft, describing }: BotCreateProps) {
   if (draft === null || (draft.phase === 'failed' && draft.failedAt === 'writing')) {
-    return <DescribePage failed={draft} request={request} suggestedKinds={suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} />
+    return <DescribePage failed={draft} request={request} suggestedKinds={suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
   }
   return (
     <ScrollArea>

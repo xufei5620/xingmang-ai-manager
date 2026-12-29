@@ -170,6 +170,7 @@ describe('unsent bot requests', () => {
     release()
     const result = await starting
     expect(result).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(result).toMatchObject({ error: { customerMessage: expect.stringMatching(/已取消生成配置.*未发送请求/) } })
     expect(unwrap(await service.getOverview()).draft).toBeNull()
     expect(complete).not.toHaveBeenCalled()
     await service.dispose()
@@ -197,6 +198,7 @@ describe('unsent bot requests', () => {
     const draft = await untilDraft(draftId, ({ phase }) => phase !== 'writing')
     expect(dispatch).not.toHaveBeenCalled()
     expect(draft).toMatchObject({ phase: 'failed', failureMessage: expect.stringContaining('已取消生成配置') })
+    expect(draft.failureMessage).toContain('未发送请求')
     await service.dispose()
     service = start()
     expect(await readRequest()).toBe('周五记账')

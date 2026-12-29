@@ -5,7 +5,7 @@ import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine } from './bot-input'
 import type { BotStore } from './bot-store'
 
-const changedRequest = '任务描述已更改，已取消生成配置。请确认后再生成。'
+const changedRequest = '任务描述已更改，已取消生成配置，未发送请求。请确认后再生成。'
 
 /** 交过来的字按当时的账号排队。切页再读、退出、切回同一账号，都要等前面的写入。 */
 export function createRequestDrafts(store: Pick<BotStore, 'readRequest' | 'writeRequest'>) {

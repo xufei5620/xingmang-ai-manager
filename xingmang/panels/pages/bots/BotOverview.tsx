@@ -25,8 +25,8 @@ interface DescribeBoxProps {
   failedRequest?: string
   requestDraft?: RequestDraft
   voiceButton?: ReactNode
-  onDescribe(request: string): ActionResult
-  onNotify: BotsActions['onNotify']
+  describing?: boolean
+  actions: BotsActions
 }
 
 type RequestStatus =
@@ -50,7 +50,7 @@ function sameRequest(text: string, returned: string): boolean {
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, onNotify, requestDraft }: DescribeBoxProps) {
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, actions, requestDraft, describing }: DescribeBoxProps) {
   // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
   const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
   const [request, setRequest] = useState(returned ?? '')
@@ -83,7 +83,8 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       if (!reply.ok) {
         setStatus({ kind: 'unreadable', reason: requestFailure(reply.error) })
       } else if (returned !== undefined && (reply.data === null || !sameRequest(reply.data, returned))) {
-        change(returned)
+        setRequest(returned)
+        void save(drafts, returned)
       } else {
         setRequest(reply.data ?? '')
         setStatus({ kind: 'saved' })
@@ -110,6 +111,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
   }
 
   function change(text: string) {
+    if (describing) actions.onEditRequest?.()
     setRequest(text)
     if (!requestDraft || (status.kind === 'unreadable' && text.trim() === '' && returned === undefined)) return
     void save(requestDraft, text)
@@ -128,21 +130,21 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (!busy && !empty) run(async () => {
+    if (!busy && !empty && !describing) run(async () => {
       // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
       if (requestDraft && status.kind !== 'saved') {
         const writing = latestWrite.current ?? save(requestDraft, request)
         // 切页仍然保存原文，但不能等到客户已经离开才开始生成。
         cancelSubmit.current = () => {
           cancelSubmit.current = null
-          onNotify({ text: '已取消生成配置，未发送请求。' })
+          actions.onNotify({ text: '已取消生成配置，未发送请求。' })
         }
         const saved = await writing
         if (!cancelSubmit.current) return
         cancelSubmit.current = null
         if (!saved) return
       }
-      await onDescribe(request.trim())
+      await actions.onDescribe(request.trim())
     })
   }
   return (
@@ -150,8 +152,9 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       <form className="bots-describe" onSubmit={submit}>
         <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
         {voiceButton}
-        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
+        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy || describing}><Icon name="arrow-up" size={20} /></button>
       </form>
+      {describing && <p role="status">正在生成配置，请稍候。</p>}
       {status.kind === 'unreadable' && (
         <p role="status">上次的描述没有读出来。{status.reason} <Button disabled={busy} onClick={() => {
           setStatus({ kind: 'reading' })
@@ -192,7 +195,7 @@ export function SuggestedBots({ kinds, onAdd }: { kinds: ReadonlyArray<Suggested
 export const presetKinds: ReadonlyArray<SuggestedKind> = ['mail', 'news', 'tidy']
 
 /** 一个 Bot 都没有时看到的：现成的几只已经站好了。 */
-export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft }) {
+export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describing }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft; describing?: boolean }) {
   const birds = kinds.map((kind): PerchedBird => ({ id: kind, avatar: kind, pose: 'rest', name: suggestedBots[kind].name, tone: 'quiet', statusLabel: suggestedBots[kind].action, onOpen: () => actions.onAddSuggested(kind) }))
   return (
     <ScrollArea>
@@ -212,7 +215,7 @@ export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kind
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} onNotify={actions.onNotify} requestDraft={requestDraft} />
+          <DescribeBox voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
         </div>
       </div>
     </ScrollArea>

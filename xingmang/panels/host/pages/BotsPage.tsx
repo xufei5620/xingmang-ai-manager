@@ -52,7 +52,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
       onChangeStartAtLogin: () => open('settings', '请在设置中更改开机自动启动'),
     })
   })
-  const { view, overview, loadFailed, newCompanionId } = useSyncExternalStore(controller.subscribe, controller.getState)
+  const { view, overview, loadFailed, newCompanionId, describing } = useSyncExternalStore(controller.subscribe, controller.getState)
   const leave = useLeaveGuard()
   const [now, setNow] = useState(() => new Date())
   // 邮件是另一个应用，没接通时 Bot 照样能用，所以不写进 requires。
@@ -73,6 +73,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   return (
     <BotsPage
       requestDraft={requestDraft}
+      describing={describing}
       view={view}
       overview={offersMail ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
       mail={mail}

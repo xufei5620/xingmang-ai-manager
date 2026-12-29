@@ -64,10 +64,11 @@ function installFakeHost() {
         if (window.delayDraft) await new Promise((resolve) => { window.finishDescribe = resolve })
         const draft = { ...(await bots()).salesDraft, request }
         if (!window.writeLater) return ok(draft)
-        window.failWriting = () => {
+        window.failWriting = (failureMessage = null) => {
           window.failedRequest = request
-          notifyBot({ type: 'draft-changed', sessionRevision: 1, draft: { ...draft, revision: 2, phase: 'failed', failedAt: 'writing' } })
+          notifyBot({ type: 'draft-changed', sessionRevision: 1, draft: { ...draft, revision: 2, phase: 'failed', failedAt: 'writing', failureMessage } })
         }
+        window.finishWriting = () => notifyBot({ type: 'draft-changed', sessionRevision: 1, draft: { ...draft, revision: 2 } })
         return ok({ ...draft, phase: 'writing' })
       },
       // 模拟停下来的那一步成功了，但主程序没能把原话写回。
@@ -492,6 +493,58 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.calls), [])
     await confirm.getByRole('button', { name: '取消' }).click()
   }, () => { window.noBots = true; window.delaySave = true })
+
+  const slowGeneration = () => { window.delayDraft = true; window.writeLater = true; window.canKeepRequest = true }
+  async function reopenDescription(page, empty = false) {
+    if (empty) await page.evaluate(() => { window.noBots = true })
+    await goTo(page, /^Bot/)
+    if (!empty) await goTo(page, '新建 Bot')
+    await editableRequest(page).fill(draftText)
+    await goTo(page, '生成配置')
+    await page.waitForFunction(() => Boolean(window.finishDescribe))
+    await goTo(page, '全部 Bot')
+    if (!empty) await goTo(page, '新建 Bot')
+    await page.getByText('正在生成配置，请稍候。').waitFor()
+    assert.equal(await page.getByRole('button', { name: '生成配置', exact: true }).isDisabled(), true)
+  }
+
+  for (const empty of [false, true]) {
+    checkHost(`bot generation resumes after visiting the ${empty ? 'empty' : 'populated'} overview without edits`, async (page) => {
+      await reopenDescription(page, empty)
+      await page.evaluate(() => window.finishDescribe())
+      await page.getByRole('button', { name: '停止', exact: true }).waitFor()
+      if (empty) {
+        await page.evaluate(() => window.failWriting('没有收到 AI 的回复，本次可能已经扣费'))
+        await page.getByText('没有生成配置').waitFor()
+        await page.getByText(/本次可能已经扣费/).waitFor()
+        assert.equal(await editableRequest(page).inputValue(), draftText)
+      } else {
+        await page.evaluate(() => window.finishWriting())
+        await page.getByRole('heading', { name: '确认配置' }).waitFor()
+        assert.equal(await page.getByRole('button', { name: '生成配置' }).count(), 0)
+      }
+      assert.deepEqual(await page.evaluate(() => window.submissions), [{ request: draftText, stored: draftText }])
+    }, slowGeneration)
+  }
+
+  for (const [edit, reason, notice] of [
+    ['周五记账', '没有收到 AI 的回复，本次可能已经扣费', /本次可能已经扣费/],
+    ['', '任务描述已更改，已取消生成配置，未发送请求。请确认后再生成。', /已取消生成配置.*未发送请求/],
+    [draftText, '没有收到 AI 的回复，本次可能已经扣费', /本次可能已经扣费/],
+  ]) {
+    checkHost(`bot generation reports the earlier outcome after ${edit === draftText ? 'retyping' : edit ? 'editing' : 'clearing'} the request`, async (page) => {
+      await reopenDescription(page)
+      if (edit === draftText) await editableRequest(page).fill('')
+      await editableRequest(page).fill(edit)
+      await page.evaluate(() => window.finishDescribe())
+      await page.waitForFunction(() => Boolean(window.failWriting))
+      await page.evaluate((message) => window.failWriting(message), reason)
+      await page.getByText(notice).waitFor()
+      assert.equal(await editableRequest(page).inputValue(), edit)
+      assert.equal(await storedRequest(page), edit || null)
+      assert.equal(await page.evaluate(() => window.submissions.length), 1)
+    }, slowGeneration)
+  }
 
   for (const route of ['overview', 'home']) {
     for (const edit of ['周五记账', '']) {
