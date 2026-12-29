@@ -312,6 +312,7 @@ const notInNewInterface: ReadonlyArray<readonly [files: readonly string[], names
   [['diagnostics-network-checks.ts'], ['设置 → 时间和语言 → 日期和时间', '自动设置时间', '系统设置 → 通用 → 日期与时间', '自动设置时间和日期', '日期和时间', '自动设置日期和时间'], '系统的时间设置里的'],
   [['linux-deb-update.ts'], ['软件安装'], 'Linux 自带的安装程序'],
   [['macos-command-line-tools.ts'], ['同意'], 'Xcode 弹窗上的按钮'],
+  [['bootstrap/ui-domains/agents.ts'], ['照旧打开'], '「确认使用的账号」那个系统弹框自己的按钮'],
   [['macos-desktop-app-installer.ts'], ['App 管理'], 'Mac 系统设置里的'],
 ]
 
