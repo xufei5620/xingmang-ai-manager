@@ -218,6 +218,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   let accountUpdatedByEvent = false
   // 只用于核对离线时的首页草稿。恢复中的账号没有登录权限，也不能提前读写草稿。
   let restoringOwner: string | null = null
+  let startupRead: { siteId: UiSiteId; revision: number } | null = null
   let balanceRead = 0
   let ready = false
   let reportedBusy: boolean | undefined
@@ -248,20 +249,39 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     else balanceRead += 1
   }
 
-  function acceptSnapshot(session: AccountSessionSnapshot) {
+  function acceptSnapshot(session: AccountSessionSnapshot, fromEvent = false) {
     if (disposed) return
+    const siteId = sessionSite(session)
     if (session.restoring) {
       const id = session.restoring.userId
+      if (startupRead && (startupRead.siteId !== siteId || startupRead.revision !== session.sessionRevision)) {
+        options.chat?.signIn(null)
+        startupRead = null
+      }
       // 本机账号库还没读完时没有编号。只认读到的身份，不因为重试又缺编号就给草稿换人。
       if (id !== null) {
-        const next = ownerOf({ siteId: sessionSite(session), accountUserId: id })
+        startupRead = null
+        const next = ownerOf({ siteId, accountUserId: id })
         if (restoringOwner !== null && restoringOwner !== next) options.chat?.signIn(null)
         restoringOwner = next
+      } else if (state.phase === 'starting' && !session.restoring.retrying) {
+        startupRead = { siteId, revision: session.sessionRevision }
       }
-    } else if (state.phase === 'restoring' && !session.authenticated && !session.expiredNotice) {
-      // 主动退出就清掉。启动时发现登录已过期则等手动登录后再核对是不是同一个人。
-      options.chat?.signIn(null)
-      restoringOwner = null
+    } else {
+      // restoreActive 在读库前就推进代次，直接成功时可能只通知最终身份。
+      // 手动登录和切换账号会另起一次，不能把下一次登录当成本次恢复。
+      const { lease, account } = session
+      if (startupRead && fromEvent && state.phase === 'restoring' && session.authenticated && lease && account
+        && startupRead.siteId === lease.siteId && startupRead.revision === session.sessionRevision
+        && lease.sessionRevision === session.sessionRevision && lease.userId === account.userId) {
+        restoringOwner = ownerOf({ siteId, accountUserId: account.userId })
+      }
+      startupRead = null
+      if (state.phase === 'restoring' && !session.authenticated && !session.expiredNotice) {
+        // 主动退出就清掉。启动时发现登录已过期则等手动登录后再核对是不是同一个人。
+        options.chat?.signIn(null)
+        restoringOwner = null
+      }
     }
     applyAccount((current) => applySessionSnapshot(current, session))
   }
@@ -310,7 +330,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     bridge.account.subscribe((event: AccountDomainEvent) => {
       if (event.type === 'session-changed') {
         accountUpdatedByEvent = true
-        acceptSnapshot(event.session)
+        acceptSnapshot(event.session, true)
       } else if (event.type === 'session-expired') {
         accountUpdatedByEvent = true
         applyAccount((current) => current.accountUserId === null ? current : expireSession(current, event.notice))

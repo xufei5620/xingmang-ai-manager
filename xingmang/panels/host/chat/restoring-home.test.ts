@@ -12,7 +12,13 @@ function offline(userId: number | null = 7) {
   return createFakeSession({ userId: null, restoring: { userId, retrying: true, customerMessage: '正在重试' } })
 }
 
-async function start(initial = offline()) {
+function readingLogin(siteId: 'xm' | 'api' = 'xm'): AccountSessionSnapshot {
+  const session = createFakeSession({ userId: null, restoring: { userId: null, retrying: false, customerMessage: '正在恢复上次登录' } })
+  return { ...session, capabilities: { ...session.capabilities, accountKind: siteId === 'api' ? 'legacy' : 'xingmang' } }
+}
+
+async function start(initial = offline(), maxTextLength = 200) {
+  const draftOwner = initial.capabilities.accountKind === 'legacy' ? { ...owner, siteId: 'api' as const } : owner
   const reads: Array<(drafts: readonly ChatDraft[]) => void> = []
   const listDrafts = vi.fn(() => new Promise<readonly ChatDraft[]>(resolve => { reads.push(resolve) }))
   const saveDraft = vi.fn(async (_input: ChatSaveDraftInput) => uiOk({ kept: true }))
@@ -20,11 +26,12 @@ async function start(initial = offline()) {
     account: { getSession: async () => uiOk(initial) },
     chat: {
       selectAttachments: async () => uiOk({ canceled: false, added: [picture], limits: createFakeCatalog([]).attachmentLimits }),
-      listDrafts: async () => uiOk({ owner, maxTextLength: 200, drafts: await listDrafts() }),
+      listDrafts: async () => uiOk({ owner: draftOwner, maxTextLength, drafts: await listDrafts() }),
       saveDraft,
     },
   })
-  const chat = createChatSession({ chat: fake.bridge.chat, createId: () => 'id', now: () => new Date(), notify: vi.fn() })
+  const notify = vi.fn()
+  const chat = createChatSession({ chat: fake.bridge.chat, createId: () => 'id', now: () => new Date(), notify })
   const host = mountHostSession(fake.bridge, { chat, updateState: () => undefined, scheduleReadyFrame: () => () => undefined })
   await settle()
   chat.returnToHome('离线写的', null, ['整理'])
@@ -34,11 +41,119 @@ async function start(initial = offline()) {
   expect(saveDraft).not.toHaveBeenCalled()
   const change = (session: AccountSessionSnapshot) =>
     fake.emit.account({ type: 'session-changed', sessionRevision: session.sessionRevision, session })
-  const resetScope = () => fake.emit.account({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
-  return { chat, host, change, resetScope, listDrafts, saveDraft, answer: (drafts: readonly ChatDraft[]) => reads.shift()!(drafts) }
+  const resetScope = (lease: AccountSessionSnapshot['lease'] = null) =>
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 2, lease })
+  return { chat, host, change, resetScope, listDrafts, saveDraft, notify, answer: (drafts: readonly ChatDraft[]) => reads.shift()!(drafts) }
 }
 
 describe('home while restoring the saved login', () => {
+  it('leaves the saved draft intact while the merged text is too long and saves as soon as it fits', async () => {
+    const { chat, host, change, saveDraft, notify, answer } = await start(offline(), 200_000)
+    const saved = '原'.repeat(199_998)
+    chat.setHomeText('新字')
+    change(createFakeSession())
+    answer([{ conversationId: null, text: saved }])
+    await settle()
+    expect(chat.getState().homeText).toBe(saved + '\n新字')
+    expect(chat.hasUnsentWords()).toBe(true)
+    chat.setHomeText(saved + '\n新字又改')
+    change(createFakeSession({ revision: 2 }))
+    await settle()
+    expect(saveDraft).not.toHaveBeenCalled()
+    expect(notify.mock.calls.filter(([message]) => message.includes('太长'))).toHaveLength(1)
+
+    const shortened = saved.slice(1) + '\n新字'
+    chat.setHomeText(shortened)
+    await settle()
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ owner, conversationId: null, text: shortened, extras })
+    expect(chat.hasUnsentWords()).toBe(false)
+    host.dispose()
+  })
+
+  it.each([
+    ['文'.repeat(100_000) + '\n', '文'.repeat(100_000)],
+    ['第一行\r\n第二行\r\n', '第一行\n第二行'],
+    ['第一行\n第二行', '第一行\r第二行\n'],
+  ])('keeps the original formatting when only line endings differ (case %#)', async (saved, typed) => {
+    const { chat, host, change, saveDraft, answer } = await start(offline(), 200_000)
+    chat.setHomeText(typed)
+    change(createFakeSession())
+    answer([{ conversationId: null, text: saved, extras }])
+    await settle()
+    expect(chat.getState().homeText.length).toBe(saved.length)
+    expect(chat.getState().homeText).toBe(saved)
+    expect(saveDraft).not.toHaveBeenCalled()
+    expect(chat.hasUnsentWords()).toBe(false)
+    host.dispose()
+  })
+
+  it('does not collapse a change in indentation or an internal blank line', async () => {
+    const { chat, host, change, saveDraft, answer } = await start()
+    chat.setHomeText('  甲\n\n乙')
+    change(createFakeSession())
+    answer([{ conversationId: null, text: '甲\n乙' }])
+    await settle()
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ owner, conversationId: null, text: '甲\n乙\n  甲\n\n乙', extras })
+    host.dispose()
+  })
+
+  it.each(['xm', 'api'] as const)('binds a direct startup success on %s even without an intermediate user id', async siteId => {
+    const initial = readingLogin(siteId)
+    const { chat, host, change, resetScope, listDrafts, saveDraft, answer } = await start(initial)
+    const lease = { siteId, userId: 7, sessionRevision: initial.sessionRevision }
+    const signedIn = createFakeSession({ lease, capabilities: initial.capabilities })
+    resetScope(lease)
+    change(signedIn)
+    expect(chat.getState().homeText).toBe('离线写的')
+    change(signedIn)
+    answer(siteId === 'xm' ? [{ conversationId: null, text: '旧稿' }] : [])
+    await settle()
+    const text = siteId === 'xm' ? '旧稿\n离线写的' : '离线写的'
+    expect(chat.getState()).toMatchObject({ homeText: text, homeAttachments: [picture], homeSkills: [{ id: '整理' }] })
+    expect(listDrafts).toHaveBeenCalledOnce()
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ owner: { ...owner, siteId }, conversationId: null, text, extras })
+    host.dispose()
+  })
+
+  it.each([
+    ['a later sign-in', createFakeSession({ revision: 2, userId: 8 })],
+    ['a different site', createFakeSession({ lease: { siteId: 'api', userId: 7, sessionRevision: 1 } })],
+    ['a mismatched lease', createFakeSession({ userId: 8, lease: { ...owner, sessionRevision: 1 } })],
+    ['a missing lease', createFakeSession({ lease: null })],
+  ] as const)('never binds an unidentified startup draft to %s', async (_, session) => {
+    const { chat, host, change, saveDraft } = await start(readingLogin())
+    change(session)
+    expect(chat.getState()).toMatchObject({ homeText: '', homeAttachments: [], homeSkills: [] })
+    expect(saveDraft).not.toHaveBeenCalled()
+    host.dispose()
+  })
+
+  it('does not treat a manual sign-in as a direct startup result', async () => {
+    const { chat, host, saveDraft } = await start(readingLogin())
+    host.applySession(createFakeSession())
+    expect(chat.getState()).toMatchObject({ homeText: '', homeAttachments: [], homeSkills: [] })
+    expect(saveDraft).not.toHaveBeenCalled()
+    host.dispose()
+  })
+
+  it('clears unbound input before a different site reports its saved account', async () => {
+    const { chat, host, change, saveDraft } = await start(readingLogin('api'))
+    change(offline())
+    expect(chat.getState()).toMatchObject({ homeText: '', homeAttachments: [], homeSkills: [] })
+    change(createFakeSession())
+    expect(saveDraft).not.toHaveBeenCalled()
+    host.dispose()
+  })
+
+  it('never forgets the known owner when another recovery snapshot lacks a user id', async () => {
+    const { chat, host, change, saveDraft } = await start()
+    change(readingLogin())
+    change(createFakeSession({ userId: 8 }))
+    expect(chat.getState()).toMatchObject({ homeText: '', homeAttachments: [], homeSkills: [] })
+    expect(saveDraft).not.toHaveBeenCalled()
+    host.dispose()
+  })
+
   it('keeps the live choices and merges the previous draft once, including edits made during the read', async () => {
     const { chat, host, change, listDrafts, saveDraft, answer } = await start()
     change(offline())

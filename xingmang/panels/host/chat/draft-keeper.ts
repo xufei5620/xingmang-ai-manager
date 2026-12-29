@@ -6,6 +6,8 @@ type Words = Omit<ChatDraft, 'conversationId'>
 
 interface Handed {
   readonly words: Words
+  /** 刚从存档读到的首页，输入框里还有客户等待读取时输入的内容。 */
+  readonly mergingHome?: boolean
   /** 等这一版写入或清除的回执，旧版本的回执不算。 */
   readonly pending: boolean
   /** 主程序没替客户留住：太长、存满了，或者这一次没交成。 */
@@ -43,6 +45,19 @@ const handAgainDelay = 10_000
 export function joinWords(returned: string, draft: string): string {
   if (returned.trim() === '') return draft
   return draft.trim() === '' ? returned : `${returned.trimEnd()}\n${draft}`
+}
+
+function comparableHomeText(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n')
+  let end = lines.length
+  while (end && lines[end - 1] === '\n') end -= 1
+  return lines.slice(0, end)
+}
+
+/** 输入框可能换掉换行格式。同一段沿用存档的原排版，缩进和段落不同的仍保留两段。 */
+export function joinHomeWords(saved: string, typed: string): string {
+  if (saved === typed || comparableHomeText(saved) === comparableHomeText(typed)) return saved
+  return joinWords(saved, typed)
 }
 
 /** 还没写字也记下选过的附件和技能名称，下次提醒客户重新选择。 */
@@ -140,6 +155,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     const entry: Handed = { words, tooLong, pending: !tooLong, lost: tooLong || (before?.lost ?? false) }
     handed.set(id, entry)
     if (tooLong && !before?.tooLong) notify(tooLongMessage)
+    // 合并超长不是客户主动删空。空稿会删除原存档，等客户把框里的两段删短再交。
+    if (tooLong && before?.mergingHome) return reportRisk()
     // 下一句超长时也要保留之前被挡下的原话。
     if (tooLong && before?.tooLong && words.heldQuestions === before.words.heldQuestions && !words.continuation && !before.words.continuation) return
     reportRisk()
@@ -221,7 +238,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     unread = new Set(left.filter(isNew))
     for (const draft of found) {
       const { conversationId, ...words } = draft
-      handed.set(conversationId, { words, tooLong: false, pending: false, lost: notWritten })
+      const mergingHome = conversationId === null && getState().homeText.length > 0
+      handed.set(conversationId, { words, mergingHome, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
     }
     onRestore(found)

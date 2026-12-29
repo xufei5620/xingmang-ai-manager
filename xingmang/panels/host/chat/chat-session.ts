@@ -30,7 +30,7 @@ import { findSendBlock } from '../../pages/home/composer-state'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { describeMissing, joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
-import { createDraftKeeper, joinWords, outgoingExtrasOf } from './draft-keeper'
+import { createDraftKeeper, joinHomeWords, joinWords, outgoingExtrasOf } from './draft-keeper'
 import { replayEvents } from './pending-events'
 import type { UiDomainApi } from '../bridge'
 import type { SkillList } from './skill-props'
@@ -626,7 +626,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const home = saved.find(({ conversationId }) => conversationId === null)
     if (home) store.setState((current) => ({
       ...current,
-      homeText: home.text === current.homeText ? current.homeText : joinWords(home.text, current.homeText),
+      homeText: joinHomeWords(home.text, current.homeText),
       homeMissing: withoutChosen(
         joinExtras(home.extras ?? noExtras, current.homeMissing),
         toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current)),
