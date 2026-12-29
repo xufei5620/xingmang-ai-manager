@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { MessageCenterEvent, MessageCenterSnapshot, MessageTarget } from '../../../core/messages-contract'
+import { groupMessages, toMessageItems } from '../../pages/messages/message-list'
 import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 import { toMessageEntry } from './message-view'
@@ -56,6 +57,24 @@ describe('watching messages', () => {
   it('gives every message a picture that fits where it comes from', () => {
     const item = { id: 'bots:r1', source: 'bots', category: 'task', title: '早报', detail: '已完成', at: '2026-12-27T01:00:00.000Z', unread: true, target: { kind: 'page', page: 'bots' } } as const
     expect(toMessageEntry(item)).toMatchObject({ id: 'bots:r1', icon: 'bird', tone: 'app', background: expect.stringContaining('gradient') })
+  })
+
+  it('keeps privacy notices in the bell and All without listing them as announcements', () => {
+    const now = new Date('2026-12-28T00:00:00Z')
+    const common = { category: 'announcement', title: '提醒', detail: '', at: now.toISOString(), unread: true } as const
+    const entries = [
+      toMessageEntry({ ...common, id: 's', source: 'settings', target: { kind: 'settings', section: 'privacy' } }),
+      toMessageEntry({ ...common, id: 'a', source: 'announcements', target: { kind: 'announcement', announcementId: 'a' } }),
+      toMessageEntry({ ...common, id: 'w', source: 'settings', category: 'waiting', target: { kind: 'settings', section: 'network' } }),
+    ]
+    const ids = (filter: Parameters<typeof groupMessages>[1]) =>
+      groupMessages(entries, filter, now).flatMap(({ rows }) => rows.map(({ entry }) => entry.id))
+    expect(ids('announcement')).toEqual(['a'])
+    expect(ids('waiting')).toEqual(['w'])
+    expect(ids('task')).toEqual([])
+    expect(ids('billing')).toEqual([])
+    expect(ids('all')).toEqual(['s', 'a', 'w'])
+    expect(toMessageItems(entries, now)[0]).toMatchObject({ id: 's', unread: true, icon: 'settings-2' })
   })
 })
 

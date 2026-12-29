@@ -17,5 +17,7 @@ const looks: Readonly<Record<MessageSource, Pick<MessageEntry, 'icon' | 'tone' |
 }
 
 export function toMessageEntry({ id, source, category, title, detail, at, unread }: MessageCenterItem): MessageEntry {
-  return { id, category, title, detail, at, unread, ...looks[source] }
+  // 主程序把首次告知也归在公告里。只调整列表的筛选，不影响告知、已读和设置里的待确认项。
+  const privacyNotice = source === 'settings' && category === 'announcement'
+  return { id, category: privacyNotice ? null : category, title, detail, at, unread, ...looks[source] }
 }
