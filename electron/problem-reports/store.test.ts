@@ -13,14 +13,28 @@ import { problemReasonCodes } from './codes'
 import { createProblemStore } from './store'
 import type { ProblemReport } from './types'
 
-const disk = vi.hoisted(() => ({ pause: 0 }))
+const disk = vi.hoisted(() => ({ tries: 0, held: undefined as Promise<void> | undefined, writing: false }))
+
+vi.mock('../recovery-lock', async (load) => {
+  const real = await load<typeof import('../recovery-lock')>()
+  return {
+    ...real,
+    tryRecoveryLock(...args: Parameters<typeof real.tryRecoveryLock>) {
+      disk.tries += 1
+      return real.tryRecoveryLock(...args)
+    }
+  }
+})
 
 vi.mock('../safe-local-data', async (load) => {
   const real = await load<typeof import('../safe-local-data')>()
   return {
     ...real,
     async writeAtomicSafeUtf8File(...args: Parameters<typeof real.writeAtomicSafeUtf8File>) {
-      if (disk.pause) await new Promise(resolve => setTimeout(resolve, disk.pause))
+      if (disk.held) {
+        disk.writing = true
+        await disk.held
+      }
       return real.writeAtomicSafeUtf8File(...args)
     }
   }
@@ -50,18 +64,33 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  disk.pause = 0
+  Object.assign(disk, { held: undefined, writing: false })
   await rm(directory, { force: true, recursive: true })
 })
 
 describe('problem report store', () => {
-  it('keeps every report of its own when one save takes longer than the wait for another process', async () => {
-    disk.pause = 1_300
+  it('starts its next save only after the one before it, however slow that write is', async () => {
+    let finish: () => void = () => { throw new Error('not writing') }
+    disk.held = new Promise(resolve => { finish = resolve })
+    disk.tries = 0
     const store = open()
-    expect(await Promise.all([store.record(report), store.record(second)])).toEqual([true, true])
-    disk.pause = 0
+    const saved = Promise.all([store.record(report), store.record(second)])
+    await vi.waitFor(() => expect(disk.writing).toBe(true))
+    // Long enough for a second save to try the lock several times.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(disk.tries).toBe(1)
+    finish()
+    expect(await saved).toEqual([true, true])
     expect((await store.reserveDetail())?.report).toEqual(report)
     expect((await store.reserveDetail())?.report).toEqual(second)
+  })
+
+  it('still saves the next report after one of its own saves failed', async () => {
+    const store = open()
+    await writeFile(file, 'not a queue')
+    await expect(store.record(report)).rejects.toThrow()
+    await rm(file)
+    expect(await store.record(report)).toBe(true)
   })
 
   it('deduplicates an entire UTC day across reopenings and reserves each channel independently', async () => {
