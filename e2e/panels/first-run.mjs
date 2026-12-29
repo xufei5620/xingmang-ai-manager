@@ -1,6 +1,76 @@
 import assert from 'node:assert/strict'
 
 export default function register({ check, open }) {
+  // 预览页只画状态。这里接上正式的待发控制器，记录交给主程序的每一步。
+  async function openFailedMessage(page, failureCode) {
+    await open('首页')
+    await page.evaluate(async (failureCode) => {
+      const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
+      const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
+      const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
+      const { HostPendingMessage } = await import('/xingmang/panels/host/first-run/HostPendingMessage.tsx')
+      const { useFirstRunHome } = await import('/xingmang/panels/host/first-run/use-first-run.ts')
+      const { createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
+      const { toComposerProvider } = await import('/xingmang/panels/host/chat/provider-options.ts')
+      const quiet = () => undefined
+      const draft = { providerId: 'codex', text: '做周报', folderId: null, attachmentIds: [], skillIds: [] }
+      const pendingSend = { phase: 'dispatch-failed', pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
+      const state = { providers: [toComposerProvider(createFakeProvider('codex'))], choices: {}, folders: [] }
+      const chat = { getState: () => state, onOpenCopy: quiet }
+      const calls = window.pendingCalls = []
+      const record = (name) => async (input) => {
+        calls.push([name, input])
+        return { ok: true, data: pendingSend }
+      }
+      const firstRun = {
+        getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: 'codex' }, installState: { phase: 'ready' }, pendingSend } }),
+        subscribe: () => quiet,
+        beginEditPendingSend: record('begin'), commitEditPendingSend: record('commit'), retryDispatchPendingSend: record('retry'),
+      }
+      function Host() {
+        const [balance, setBalance] = React.useState(null)
+        window.showBalance = setBalance
+        const home = useFirstRunHome({ firstRun, chat, chatState: state, balance, notify: quiet })
+        return home && React.createElement(HostPendingMessage, {
+          home, chat, state, platform: 'windows', openFeatures: new Set(), back: { label: '首页', onBack: quiet }, onRecharge: quiet,
+        })
+      }
+      const place = document.createElement('div')
+      place.id = 'pending-test'
+      place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(React.createElement(Host))
+    }, failureCode)
+    const view = page.locator('#pending-test')
+    await view.locator('.first-run-bubble').waitFor()
+    return view
+  }
+
+  check('a failed pending message keeps extra words on Enter and sends them only on explicit retry', async (page) => {
+    const view = await openFailedMessage(page, 'NETWORK_ERROR')
+    const input = view.getByPlaceholder('补充要求')
+    await input.fill('加上日期')
+    await input.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    assert.equal(await input.inputValue(), '加上日期')
+    await view.getByRole('button', { name: '重新发送' }).evaluate((button) => { button.click(); button.click() })
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+      ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }],
+    ])
+  })
+
+  check('a pending message blocked with an unknown balance can be sent manually once a positive balance arrives', async (page) => {
+    const view = await openFailedMessage(page, 'INSUFFICIENT_BALANCE')
+    const card = view.locator('.first-run-card.balance')
+    assert.equal(await card.getByRole('button').textContent(), '充值')
+    await page.evaluate(() => window.showBalance('12.00'))
+    await card.getByText(/12/).waitFor()
+    assert.equal(await card.getByRole('button').textContent(), '发送')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    await card.getByRole('button').click()
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['retry', { pendingSendId: 'p1' }]])
+  })
+
   check('the waiting message is edited from the keyboard and the focus comes back to the edit button', async (page) => {
     await open('第一次打开08_安装前已发送', '.first-run-message')
     const edit = page.getByRole('button', { name: '修改' })

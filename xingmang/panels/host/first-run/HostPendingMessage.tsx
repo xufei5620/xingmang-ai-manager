@@ -33,10 +33,19 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
   const provider = state.providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
   const conversationId = pendingSend.dispatchedConversationId
 
-  async function append() {
+  let sendBlockedBy: string | undefined
+  if (text.trim()) {
+    if (!pendingSend.canEdit) sendBlockedBy = '这条消息现在不能补充'
+    else if (message.failure === 'balance') sendBlockedBy = home.balance?.state === 'recharged'
+      ? '点上方的「发送」，一起发送补充要求'
+      : '充值后点上方的「发送」，一起发送补充要求'
+    else if (message.failure) sendBlockedBy = '点上方的「重新发送」，一起发送补充要求'
+  }
+
+  async function submit(action: (addition: string) => Promise<boolean>) {
     if (appending) return
     setAppending(true)
-    const accepted = await control.append(text)
+    const accepted = await action(text)
     setAppending(false)
     if (accepted) setText((current) => current === text ? '' : current)
   }
@@ -60,8 +69,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
           selection={toSelection(provider, state.choices[providerId] ?? emptyChoice, null)}
           sendsWhenReady
           running={false}
-          // 正在改、正在往外发、说不准发没发出去的，都不能再并进一句。
-          sendBlockedBy={pendingSend.canEdit || text.trim() === '' ? undefined : '这条消息现在不能补充'}
+          sendBlockedBy={sendBlockedBy}
           folders={state.folders}
           folderId={folderId}
           onTextChange={setText}
@@ -69,7 +77,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
             chat.changeHomeSelection(change, providerId)
             void control.changeOptions()
           }}
-          onSend={() => void append()}
+          onSend={() => void submit(control.append)}
           onStop={() => undefined}
           onBrowseFolder={() => undefined}
         />
@@ -86,7 +94,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
         balance={home.balance}
         onRecharge={onRecharge}
         onViewConversation={conversationId === null ? undefined : () => onOpenConversation(conversationId)}
-        onSend={control.resend}
+        onSend={() => submit(control.resend)}
         onRecheck={control.recheck}
         onEdit={control.edit}
         onSaveEdit={control.saveEdit}

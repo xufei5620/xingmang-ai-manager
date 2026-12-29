@@ -106,12 +106,12 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     if (pending.phase === 'dispatched') chat?.dropFolder(pending.draft?.folderId ?? null)
   }, [chat, control, pending])
 
-  /** 停在“余额不足”那一刻的余额，后来变多了才算充值成功。 */
-  const blockedBalance = useRef<number | null>(null)
+  // 每次被拒只记当时的余额。那时读不到，后来首次读到正数也允许手动再试，不自动发送。
+  const blockedBalance = useRef<{ pending: FirstRunSnapshot['pendingSend']; amount: number | null } | null>(null)
   const amount = balance === null ? null : Number(balance)
-  const lacksBalance = pending !== undefined && readSendFailure(pending) === 'balance'
-  if (!lacksBalance) blockedBalance.current = null
-  else if (blockedBalance.current === null) blockedBalance.current = amount
+  if (!pending || readSendFailure(pending) !== 'balance') blockedBalance.current = null
+  else if (blockedBalance.current?.pending !== pending) blockedBalance.current = { pending, amount }
+  const canRetry = blockedBalance.current !== null && amount !== null && amount > (blockedBalance.current.amount ?? 0)
 
   const view = snapshot ? readInstallView(snapshot.installState, snapshot.defaultTool.showInstallAction) : undefined
   const notice = useInstallNotice(view)
@@ -125,6 +125,6 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     install: view ?? { status: 'missing' },
     // 还没有检测网络、查看步骤的页面，那两颗按钮不摆。
     actions: { onInstall: () => control.install(), ...(deviceNotices && { onRestart: () => restartComputer(deviceNotices, notify) }) },
-    balance: balance === null || amount === null ? undefined : { amount: balance, state: blockedBalance.current !== null && amount > blockedBalance.current ? 'recharged' : 'empty' },
+    balance: balance === null ? undefined : { amount: balance, state: canRetry ? 'recharged' : 'empty' },
   }
 }
