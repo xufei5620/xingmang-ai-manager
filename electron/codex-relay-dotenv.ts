@@ -9,6 +9,7 @@
  * 只加、只删自己这几行，客户写的一个字不动；客户自己在里面写过 NO_PROXY 的，听他的，不加。
  */
 import path from 'node:path'
+import { macosCodexShellNoProxy } from './macos-platform'
 import { mergeNoProxy } from './relay-no-proxy'
 import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
@@ -25,10 +26,18 @@ const blockEnds = [blockEnd, blockEndCreated, blockEndUnterminated]
 // 盖过那一个，所以本机地址也得写上。
 const loopbackHosts = ['127.0.0.1', 'localhost', '::1']
 
-// 值原样放进单引号里。带引号、换行、反斜杠这类能跑出引号外面的一律不写，宁可这次不加。
+// 写进文件的地址只能是字面量。引号、换行、反斜杠、变量引用一律不收。
 const plainNoProxyPattern = /^[\w.\-*:/[\]%, ]+$/
 
+// Codex 启动时由 dotenvy 在单引号外展开这一处固定引用。终端给的是当次的地址（非空才带前导逗号），
+// 从程序坞单独启动时展开为空。不要把终端里的值写入共用文件，也不要读或执行客户的启动文件。
+const macosSuffix = '${' + macosCodexShellNoProxy + '}'
 const ownVariablePattern = /^(?:NO_PROXY|no_proxy)='[^']*'$/
+
+function isOwnVariable(line: string): boolean {
+  const trimmed = line.trimEnd()
+  return ownVariablePattern.test(trimmed.endsWith(macosSuffix) ? trimmed.slice(0, -macosSuffix.length) : trimmed)
+}
 
 /**
  * 去掉星芒加的那几行，回到加之前的样子；null = 原来没有这份文件，客户后来也没往里写东西。客户加在这几行中间的
@@ -48,13 +57,13 @@ export function stripCodexRelayDotenv(content: string): string | null {
     let end = lines.findIndex((line, at) => at > index && blockEnds.includes(line.trimEnd()))
     if (nextStart !== -1 && end > nextStart) end = -1
     if (end === -1) {
-      while (index + 1 < lines.length && ownVariablePattern.test(lines[index + 1].trimEnd())) index++
+      while (index + 1 < lines.length && isOwnVariable(lines[index + 1])) index++
       continue
     }
     const marker = lines[end].trimEnd()
     if (marker === blockEndCreated) created = true
     if (marker === blockEndUnterminated) unterminatedAt = kept.length
-    kept.push(...lines.slice(index + 1, end).filter((line) => !ownVariablePattern.test(line.trimEnd())))
+    kept.push(...lines.slice(index + 1, end).filter((line) => !isOwnVariable(line)))
     index = end
   }
   // 客户没有在后面新加内容时，连当初补上的那个换行一起拿掉。
@@ -76,14 +85,16 @@ export function buildCodexRelayDotenv(
   current: string | null,
   host: string | null,
   inheritedNoProxy: readonly (string | undefined)[] = [],
+  platform?: NodeJS.Platform,
 ): string | null {
   const own = current === null ? null : stripCodexRelayDotenv(current)
   if (host === null || (own !== null && /^\s*(?:export\s+)?no_proxy\s*=/im.test(own))) return own
   const merged = mergeNoProxy(inheritedNoProxy, [host, ...loopbackHosts])
   if (!plainNoProxyPattern.test(merged)) return own
+  const value = `'${merged}'${platform === 'darwin' ? macosSuffix : ''}`
   const unterminated = Boolean(own) && !own?.endsWith('\n')
   const end = own === null ? blockEndCreated : unterminated ? blockEndUnterminated : blockEnd
-  return `${own ?? ''}${unterminated ? '\n' : ''}${blockStart}\nNO_PROXY='${merged}'\nno_proxy='${merged}'\n${end}\n`
+  return `${own ?? ''}${unterminated ? '\n' : ''}${blockStart}\nNO_PROXY=${value}\nno_proxy=${value}\n${end}\n`
 }
 
 /**
@@ -95,6 +106,7 @@ export async function syncCodexRelayDotenv(
   host: string | null,
   env: NodeJS.ProcessEnv,
   existingOnly = false,
+  platform?: NodeJS.Platform,
 ): Promise<boolean> {
   const file = path.join(codexHome, '.env')
   const current = await readSafeUtf8File(file, label, maximumDotenvBytes)
@@ -102,7 +114,7 @@ export async function syncCodexRelayDotenv(
   // 老记事本存的 GBK、UTF-16：按 UTF-8 读进来已经丢了原来的字节，再整份写回客户的中文就永久成了乱码。一个字节都不写。
   if (current !== null && /[\0\uFFFD]/.test(current)) throw new Error(`${label}不是 UTF-8 编码，未作修改`)
   const inherited = Object.entries(env).filter(([key]) => key.toUpperCase() === 'NO_PROXY').map(([, value]) => value)
-  const next = buildCodexRelayDotenv(current, host, inherited)
+  const next = buildCodexRelayDotenv(current, host, inherited, platform)
   if (next === current) return false
   if (next === null) {
     await removeSafeDataFile(file, label)

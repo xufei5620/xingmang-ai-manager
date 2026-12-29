@@ -360,7 +360,7 @@ describe('disposeToolRoutes', () => {
 
     await expect(provided(service.followToolRoutes, 'followToolRoutes')({ reason: 'route-changed' })).resolves.toEqual({ rewritten: ['codex'] })
     await vi.waitFor(() => {
-      expect(fs.readFileSync(dotenv, 'utf8')).toBe(buildCodexRelayDotenv('MINE=1\n', 'xm-direct.solov.cc', inherited))
+      expect(fs.readFileSync(dotenv, 'utf8')).toBe(buildCodexRelayDotenv('MINE=1\n', 'xm-direct.solov.cc', inherited, process.platform))
     }, { timeout: 10_000 })
     expect(timers.map((timer) => timer.delayMs).sort((left, right) => left - right)).toEqual([60_000, toolRouteRetryDelayMs])
 
