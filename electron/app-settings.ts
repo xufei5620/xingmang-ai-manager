@@ -787,7 +787,7 @@ const transferDigest = /^[a-f0-9]{64}$/
 
 function transferIndex(content: string | null): TransferIndex {
   if (!content) return { archives: {} }
-  const value: unknown = JSON.parse(content)
+  const value: unknown = JSON.parse(content.replace(/^\uFEFF/, ''))
   if (!isRecord(value) || value.transferIndex === undefined) return { archives: {} }
   const index = value.transferIndex
   if (!isRecord(index) || !isRecord(index.archives)
