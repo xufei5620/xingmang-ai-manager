@@ -16,7 +16,7 @@
 import { isInstallCancelledError } from './install-cancellation'
 import {
   installReasonCodes, installStepCodes, installTargetCodes, legacyInstallTargetCodes,
-  type InstallFailureReason, type InstallFailureStep,
+  type AppxInstallOutcome, type AppxInstallTarget, type InstallFailureReason, type InstallFailureStep,
 } from './install-failure-codes'
 import type { InstallProgressStage } from './ipc-contract'
 import { classifyNetworkFailure } from './network-failure'
@@ -58,6 +58,9 @@ export type UsageStatsEvent =
   // 意外退出的时间只供主进程判断，日报只计这一次退出。
   | { kind: 'hang'; hang: UsageHangKind; exitTimes?: readonly number[] }
 
+// 部署次数只进日报。安装失败本身已经单独记过，不能再作为问题上报一次。
+export type UsageCounterEvent = UsageStatsEvent | { kind: 'appx'; target: AppxInstallTarget; outcome: AppxInstallOutcome }
+
 /** 键是 usageEventKey 给的那几种，值是 1 到 usageCounterCap 的整数。 */
 export type UsageStatsCounters = Readonly<Record<string, number>>
 
@@ -96,7 +99,11 @@ export const usageArgumentChannels: ReadonlySet<string> = new Set(['cli:install'
 const externalTargets: ReadonlySet<string> = new Set(['claudeDesktop', 'workbuddy', 'opencode'])
 const paymentChannels: ReadonlySet<string> = new Set(['account:create-topup-payment', 'account:create-subscription-payment'])
 
-export function usageEventKey(event: UsageStatsEvent): string {
+export function usageEventKey(event: UsageCounterEvent): string {
+  if (event.kind === 'appx') {
+    const outcome = event.outcome === 'ok' ? 'ok' : installReasonCodes[event.outcome]
+    return `a~${installTargetCodes[event.target]}~${outcome}`
+  }
   if (event.kind === 'install') return `i~${installTargetCodes[event.target]}~${categoryCodes[event.category]}`
   if (event.kind === 'update') return `f~${stepCodes[event.step]}~${categoryCodes[event.category]}`
   return `h~${hangCodes[event.hang]}`
@@ -104,6 +111,11 @@ export function usageEventKey(event: UsageStatsEvent): string {
 
 function buildAllowedCounterKeys(): ReadonlySet<string> {
   const keys = new Set<string>()
+  for (const target of ['codexDesktop', 'claudeDesktop'] as const) {
+    for (const outcome of ['ok', 'busy', 'permission', 'blocked', 'disk-full', 'integrity', 'unsupported-os', 'timeout', 'unreachable', 'interrupted', 'unknown'] as const) {
+      keys.add(usageEventKey({ kind: 'appx', target, outcome }))
+    }
+  }
   const categories = Object.keys(categoryCodes) as UsageFailureCategory[]
   for (const target of Object.keys(legacyInstallTargetCodes) as UsageInstallTarget[]) {
     for (const category of categories) keys.add(usageEventKey({ kind: 'install', target, category }))
@@ -128,7 +140,7 @@ function validCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-export function addUsageEvent(counters: UsageStatsCounters, event: UsageStatsEvent): UsageStatsCounters {
+export function addUsageEvent(counters: UsageStatsCounters, event: UsageCounterEvent): UsageStatsCounters {
   const next = { ...counters }
   function count(key: string): void {
     if (allowedCounterKeys.has(key)) next[key] = Math.min(usageCounterCap, (counters[key] ?? 0) + 1)
@@ -399,7 +411,7 @@ function toolsToken(tools: UsageToolInventory): string {
   ].join('_')
 }
 
-function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h' | 'j'): string {
+function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h' | 'j' | 'a'): string {
   const items = Object.entries(counters)
     .filter(([key, count]) => key.startsWith(`${prefix}~`) && allowedCounterKeys.has(key) && validCount(count))
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
@@ -424,7 +436,8 @@ const osTokenPattern = /^(?:w10|w11|wx|m\d{1,2}|mx|lx|x)$/
 /**
  * 一天那一条的地址（不含主机）。段的先后固定，每段「字母-值」：
  * v1 / d-日期 / a-星芒版本 / o-系统 / c-芯片 / k-账号类型 / r-线路 / u-自动更新 / s-更新状态 /
- * t-装了哪些工具 / i-安装失败 / f-更新失败 / h-卡住。可选查询参数 j = 工具~安装步骤~原因~次数。
+ * t-装了哪些工具 / i-安装失败 / f-更新失败 / h-卡住。可选查询参数 j = 工具~安装步骤~原因~次数，
+ * a = 工具~Appx 部署结果~次数。问题队列另按剩余长度追加 p。
  * 旧接收端只取 clientRequestPath，不能给路径加一段，否则整天的记录都会被丢掉。
  */
 export function buildUsageStatsPath(day: string, snapshot: UsageStatsSnapshot, counters: UsageStatsCounters): string | null {
@@ -445,13 +458,19 @@ export function buildUsageStatsPath(day: string, snapshot: UsageStatsSnapshot, c
     `f-${countersToken(counters, 'f')}`,
     `h-${countersToken(counters, 'h')}`,
   ]
-  const path = `${usageStatsPathPrefix}${segments.join('/')}`
+  let path = `${usageStatsPathPrefix}${segments.join('/')}`
   // Belt and braces: every token above is already drawn from a closed set,
   // so this only fails if a future edit lets free text in.
   if (path.length > maxPathLength || !/^[A-Za-z0-9/._~-]+$/.test(path)) return null
-  const details = countersToken(counters, 'j')
-  if (details === '0' || path.length + 3 + details.length > maxPathLength || !/^[a-z0-9_~]+$/.test(details)) return path
-  return path + '?j=' + details
+  // Preserve the existing breakdown first. Never trim individual Appx
+  // outcomes to fit: successes and failures share the same denominator.
+  for (const prefix of ['j', 'a'] as const) {
+    const token = countersToken(counters, prefix)
+    if (token === '0' || !/^[a-z0-9_~]+$/.test(token)) continue
+    const part = (path.includes('?') ? '&' : '?') + prefix + '=' + token
+    if (path.length + part.length <= maxPathLength) path += part
+  }
+  return path
 }
 
 function failureText(error: unknown): string {

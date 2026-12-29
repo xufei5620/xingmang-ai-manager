@@ -68,6 +68,8 @@ const INSTALL_REASONS = new Map([
   ['disk', '磁盘空间不足'], ['hash', '核对未通过'], ['node', '缺少可用的 Node.js'], ['os', '系统版本不支持'],
   ['time', '超时'], ['busy', '正在安装或文件被占用'], ['unk', '原因不明'],
 ])
+const APPX_TOOLS = ['cdx', 'cd']
+const APPX_RESULTS = new Set(['ok', 'net', 'cut', 'perm', 'blk', 'disk', 'hash', 'os', 'time', 'busy', 'unk'])
 // 与 electron/problem-reports/codes.ts 对齐。安装和更新工具仍只认 INSTALL_REASONS。
 const PROBLEM_REASONS = new Set([
   ...INSTALL_REASONS.keys(), 'miss', 'cfg', 'auth', 'cert', 'proxy', 'store', 'lang', 'write', 'crash', 'hang',
@@ -324,19 +326,18 @@ function parseGroupRows(zone, dimensionNames, includeProblems = false) {
     const time = dimensionNames.includes('datetimeHour') ? Date.parse(dimensions.datetimeHour) : null
     if (Number.isNaN(time)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
     const sampleInterval = isRecord(group.avg) && typeof group.avg.sampleInterval === 'number' && group.avg.sampleInterval >= 1 ? group.avg.sampleInterval : 1
-    if (includeProblems) {
-      const { clientRequestPath: path, clientRequestQuery: query } = dimensions
-      // 与 reserveCounts 一样，1500 包括路径和问号。合法的路径和参数都只含 ASCII。
-      const fits = query && path.length + query.length + (query.startsWith('?') ? 0 : 1) <= 1500
-      return { count: group.count, sampleInterval, path, problemCounts: fits ? parseProblemCounts(query) : [] }
-    }
+    const path = dimensions.clientRequestPath ?? null
+    const details = path && dimensionNames.includes('clientRequestQuery')
+      ? parseUsageQuery(dimensions.clientRequestQuery, path.length) : null
+    if (includeProblems) return { count: group.count, sampleInterval, path, problemCounts: details?.problemCounts ?? [] }
     return {
       count: group.count,
       sampleInterval,
       userAgent: dimensions.userAgent ?? null,
       clientIP: dimensions.clientIP ?? null,
-      path: dimensions.clientRequestPath ?? null,
-      ...(dimensionNames.includes('clientRequestQuery') ? { installDetails: parseInstallDetails(dimensions.clientRequestQuery) } : {}),
+      path,
+      ...(details?.installDetails ? { installDetails: details.installDetails } : {}),
+      ...(details?.appxResults ? { appxResults: details.appxResults } : {}),
       status: dimensions.edgeResponseStatus ?? null,
       time,
     }
@@ -759,12 +760,14 @@ const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
 // Never carry the raw query into the report. Old clients omit it, and a
 // malformed or future extension must not invalidate a valid daily check-in.
-function parseUsageQuery(query) {
-  if (typeof query !== 'string' || query.length > 1500) return null
+function parseUsageQuery(query, pathLength = 0) {
+  // 与 reserveCounts 一样，1500 包括路径和问号。合法的路径和参数都只含 ASCII。
+  if (typeof query !== 'string' || pathLength + query.length + (query.startsWith('?') ? 0 : 1) > 1500) return null
   const params = query.replace(/^\?/, '').split('&')
-  if (params.length > 2) return null
+  if (params.length > 3) return null
   let installDetails
   let problemCounts
+  let appxResults
   for (const param of params) {
     if (param.startsWith('j=') && !installDetails) {
       installDetails = parseInstallTokens(param.slice(2))
@@ -772,13 +775,31 @@ function parseUsageQuery(query) {
     } else if (param.startsWith('p=') && !problemCounts) {
       problemCounts = parseProblemTokens(param.slice(2))
       if (!problemCounts.length) return null
+    } else if (param.startsWith('a=') && !appxResults) {
+      appxResults = parseAppxTokens(param.slice(2))
+      if (!appxResults.length) return null
     } else return null
   }
-  return { installDetails, problemCounts }
+  return { installDetails, problemCounts, appxResults }
 }
 
 function parseInstallDetails(query) {
   return parseUsageQuery(query)?.installDetails ?? []
+}
+
+function parseAppxTokens(value) {
+  const items = []
+  const seen = new Set()
+  for (const token of value.split('_')) {
+    const parts = token.split('~')
+    const [tool, result, count] = parts
+    const key = `${tool}~${result}`
+    if (parts.length !== 3 || !APPX_TOOLS.includes(tool) || !APPX_RESULTS.has(result)
+      || !/^[1-9]\d?$/.test(count) || seen.has(key)) return []
+    seen.add(key)
+    items.push({ tool, result, count: Number(count) })
+  }
+  return items
 }
 
 function parseInstallTokens(value) {
@@ -968,6 +989,7 @@ function summarizeUsage(usagePieces, window) {
         continue
       }
       const record = parseUsagePath(row.path)
+      if (record?.platform === 'windows' && row.appxResults?.length) record.appxResults = row.appxResults
       if (record) records.push({ ...record, weight, ...(row.installDetails?.length ? { installDetails: row.installDetails } : {}) })
       else unrecognized += weight
     }
@@ -1460,6 +1482,43 @@ function renderUsageRates(usage) {
   return lines
 }
 
+function renderAppxRates(usage) {
+  const windows = usage.records.filter((record) => record.platform === 'windows')
+  const machineDays = sumWeights(windows)
+  const rows = []
+  for (const tool of APPX_TOOLS) {
+    let successes = 0
+    let failures = 0
+    const reasons = new Map()
+    for (const record of windows) {
+      for (const item of record.appxResults ?? []) {
+        if (item.tool !== tool) continue
+        const weight = item.count * record.weight
+        if (item.result === 'ok') successes += weight
+        else {
+          failures += weight
+          const label = INSTALL_REASONS.get(item.result)
+          reasons.set(label, (reasons.get(label) || 0) + weight)
+        }
+      }
+    }
+    const attempts = successes + failures
+    if (attempts) rows.push(`| ${labelFrom(USAGE_INSTALL_TARGETS, tool)} | ${formatShare(successes, attempts)} | ${formatRate(attempts, machineDays)} | ${shareList(reasons, failures, 2)} |`)
+  }
+  if (!rows.length) return []
+  return [
+    '',
+    '### Appx 部署成功率',
+    '',
+    '只算这段时间上报的 Windows Appx 部署结果。成功率 = 成功次数 ÷（成功次数 + 失败次数），取消不计。上面的安装失败不参与计算。',
+    '尝试次数按全部 Windows 打卡折算，旧版没有上报部署结果，折算值会偏低。失败原因按该工具的部署失败次数算占比。',
+    '',
+    '| 工具 | 成功率 | 每 100 个 Windows 台·天的尝试次数 | 最多的失败原因 |',
+    '|---|---:|---:|---|',
+    ...rows,
+  ]
+}
+
 // 每版健康数（商业级差距报告 G06）：最新的几版各算各的，早上的日汇总拿新版和上一版比。比的三样和放量体检
 // （rollout-health.cjs）一样出自每天打卡；那边只在放量期间看，这里天天有。
 const HEALTH_VERSIONS = 3
@@ -1691,7 +1750,7 @@ function renderUsageSection(usage, stats = null, counts = null, feed = null) {
   if (counts && stats && counts.daily.days.length) {
     lines.push(...renderUsageCounts(counts.daily), ...renderUsageCoverage(counts.daily, counts.coverage, stats))
   }
-  if (usage.records.length) lines.push(...renderUsageDay(usage), ...renderUsageRates(usage), ...renderUsageVersions(usage))
+  if (usage.records.length) lines.push(...renderUsageDay(usage), ...renderUsageRates(usage), ...renderAppxRates(usage), ...renderUsageVersions(usage))
   else lines.push('', '这段时间没有认得出的打卡记录：0.2.23 还没发出去，或者装了的都关了这一项。')
   lines.push(...renderUsageScope(usage))
   return lines
