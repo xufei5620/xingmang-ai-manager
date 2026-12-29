@@ -311,8 +311,10 @@ test('provenance is attested for exactly what an approved publish shipped, by a 
   assert.ok(listed.includes(`files=(${subjects.join(' ')})`))
   assert.ok(listed.includes(`api_files=(${historySubjects.join(' ')})`))
   assert.equal(attests[2].if, "${{ needs.publish.outputs.developer_id == 'true' }}")
-  assert.deepEqual(subjectsOf(attests[2]), ['release-artifacts-developer-id/*.dmg', 'release-artifacts-developer-id/*.zip'])
-  assert.ok(listed.includes(`developer_files=(${subjectsOf(attests[2]).join(' ')})`))
+  const developerSubjects = subjectsOf(attests[2])
+  assert.deepEqual(developerSubjects, uploaded.filter(pattern => pattern === '*.dmg' || pattern === '*.zip')
+    .map(pattern => `release-artifacts-developer-id/${pattern}`))
+  assert.ok(listed.includes(`developer_files=(${developerSubjects.join(' ')})`))
   // 只签证明，不碰仓库：写不了 tag 和 Release，也不进写更新目录的并发组。
   assert.equal(attestJob.permissions.contents, 'read')
   assert.equal(attestJob.concurrency, undefined)
