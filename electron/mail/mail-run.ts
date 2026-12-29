@@ -194,9 +194,9 @@ export function applyConclusions(report: StoredReport, batch: readonly StoredMai
 
 export function resolveFailedStatus({ kind, reason }: MailModelFailure): MailReportStatus {
   if (kind === 'unknown') return 'result-unknown'
-  if (reason === 'insufficient-balance') return 'insufficient-balance'
+  if (reason === 'insufficient-balance' || reason === 'subscription-limit') return reason
   if (reason === 'unavailable') return 'model-unavailable'
-  // 对方明确拒绝、又不是这两样的，多半是太忙；没发出去的是本机或网络的问题。
+  // 服务端明确拒绝但没说原因的，多半是太忙。没发出去的是本机或网络的问题。
   return kind === 'rejected' && reason === 'other' ? 'model-busy' : 'analysis-failed'
 }
 

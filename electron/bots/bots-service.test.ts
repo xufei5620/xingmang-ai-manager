@@ -808,6 +808,18 @@ describe('failures', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it('pauses for a subscription limit without exposing relay text or retrying', async () => {
+    kit.write('a.pdf')
+    kit.answer = () => Promise.reject(new UnattendedModelError('rejected', 'subscription-limit', '内部详情 /private/notes'))
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const bot = await until(read(companionId), ({ currentRun }) => currentRun?.outcome === 'failed')
+    expect(bot).toMatchObject({ stopReason: 'ai-unavailable', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    expect(JSON.stringify(bot)).not.toMatch(/充值|private\/notes/)
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('says where and why the very first run failed', async () => {
     kit.write('a.pdf')
     kit.answer = (request) => handOver(request, '做不到')

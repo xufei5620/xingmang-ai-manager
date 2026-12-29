@@ -144,6 +144,20 @@ describe('canvas service: generating pictures', () => {
     else expect(output.status).toBe('unconfirmed')
   })
 
+  it.each([
+    [402, {}, '这个模型暂时用不了'],
+    [403, { message: '订阅额度不足', code: 'insufficient_user_quota' }, '订阅额度暂不可用'],
+    [403, { message: '用户额度不足', code: 'upstream_error' }, '这个模型暂时用不了'],
+  ] as const)('keeps the image failure reason without a top-up action for HTTP %s %j', async (status, error, reason) => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error }, status))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'failed', charge: 'unknown', customerMessage: expect.stringContaining(reason) })
+    expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
   it('keeps the balance and safety answers apart and leaves the charge to the usage page', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

@@ -341,11 +341,14 @@ export function createBotSession(options: BotSessionOptions) {
     }
   }
 
-  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string } {
+  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string; detail?: string } {
     if (active.tooLong) return { stopReason: 'ran-too-long', step: '运行', summary: '运行满 1 小时' }
     if (error instanceof UnattendedModelError) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
       if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
+      if (error.reason === 'subscription-limit') {
+        return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '订阅额度暂不可用', detail: '订阅额度暂不可用，请检查订阅或调整扣费方式' }
+      }
       if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
       return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
     }
@@ -357,7 +360,7 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   function recordFailure(entry: Entry, active: ActiveWork, error: unknown, handedOver: boolean): Promise<void> {
-    const { stopReason, step, summary } = classifyFailure(active, error, handedOver)
+    const { stopReason, step, summary, detail } = classifyFailure(active, error, handedOver)
     return update(entry, (bot) => {
       const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
       const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
@@ -368,7 +371,7 @@ export function createBotSession(options: BotSessionOptions) {
       // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
       const keepsRun = reason === 'insufficient-balance' || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
       return {
-        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : null,
+        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : detail ?? null,
         failures: stopReason === null ? { step, count } : bot.failures,
         last: describeRun(bot, run, 'failed', summary),
         run: keepsRun ? run : null, question: null,

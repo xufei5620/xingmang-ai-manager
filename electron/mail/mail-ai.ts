@@ -23,11 +23,11 @@ export interface MailModelClient {
  */
 export interface MailModelFailure {
   readonly kind: 'not-sent' | 'rejected' | 'unknown'
-  readonly reason: 'insufficient-balance' | 'unavailable' | 'signed-out' | 'canceled' | 'other'
+  readonly reason: 'insufficient-balance' | 'subscription-limit' | 'unavailable' | 'signed-out' | 'canceled' | 'other'
 }
 
 const failureKinds: readonly unknown[] = ['not-sent', 'rejected', 'unknown']
-const failureReasons: readonly unknown[] = ['insufficient-balance', 'unavailable', 'signed-out', 'canceled', 'other']
+const failureReasons: readonly unknown[] = ['insufficient-balance', 'subscription-limit', 'unavailable', 'signed-out', 'canceled', 'other']
 
 /** 认不出来的报错，只要已经交出去就按“可能扣过费”算。 */
 export function readModelFailure(error: unknown, handedOver: boolean): MailModelFailure {

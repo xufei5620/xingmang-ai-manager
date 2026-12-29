@@ -115,6 +115,28 @@ describe('unattended model client', () => {
     await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'insufficient-balance' })
   })
 
+  it.each([
+    [402, {}, 'unavailable', '这个模型暂时用不了'],
+    [403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, 'subscription-limit', '没有生效的订阅'],
+    [403, { code: 'insufficient_user_quota', message: '订阅额度已用完' }, 'subscription-limit', '订阅额度已用完'],
+    [403, { code: 'insufficient_user_quota', message: '上游渠道用户额度不足' }, 'unavailable', '这个模型暂时用不了'],
+    [403, { code: 'insufficient_user_quota' }, 'unavailable', '这个模型暂时用不了'],
+  ] as const)('keeps bot and mail rejections off the wallet path for HTTP %s %j', async (status, error, reason, message) => {
+    const { client, fetch } = setup(async () => new Response(JSON.stringify({ error }), { status, headers: { 'content-type': 'application/json' } }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason, message: expect.stringContaining(message) })
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('checks the active site before offering to top up and keeps weekly limits separate', async () => {
+    const refused = (error: object, backend?: 'sub2api') => setup(async () =>
+      new Response(JSON.stringify({ error }), { status: 403, headers: { 'content-type': 'application/json' } }), backend).client.complete(request())
+    const balance = { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }
+    await expect(refused(balance, 'sub2api')).rejects.toMatchObject({ kind: 'rejected', reason: 'insufficient-balance' })
+    await expect(refused(balance)).rejects.toMatchObject({ kind: 'rejected', reason: 'unavailable' })
+    await expect(refused({ type: 'billing_error', message: 'weekly usage limit exceeded' }, 'sub2api'))
+      .rejects.toMatchObject({ kind: 'rejected', reason: 'subscription-limit', message: expect.stringContaining('每周') })
+  })
+
   it('does not send when the hand-over could not be written down', async () => {
     const { client, fetch } = setup(async () => sse('好'))
     await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent', message: '无法保存运行记录，本次未发送', cause: { message: 'disk full' } })

@@ -467,7 +467,7 @@ describe('AI chat streaming service', () => {
     [403, { error: { message: '用户额度不足, 剩余额度: ＄0.000000 (request id: r1)', type: 'new_api_error', code: 'insufficient_user_quota' } }, relayQuotaFailureMessages.balance],
     [403, { error: { message: 'token quota is not enough, token remain quota: ＄0.001000, need quota: ＄0.050000', code: 'pre_consume_token_quota_failed' } }, relayQuotaFailureMessages.keyLimit],
     [401, { error: { message: '无效的令牌 (request id: r2)', type: 'new_api_error', code: '' } }, relayQuotaFailureMessages.keyInvalid],
-    [403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, relayQuotaFailureMessages.balance],
+    [403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, '这个模型暂时用不了，换一个模型试试'],
     [429, { error: { message: 'API key 额度已用完', type: 'insufficient_quota', code: 'insufficient_quota' } }, relayQuotaFailureMessages.keyLimit],
     [429, { error: { message: 'You exceeded your current quota', code: 'insufficient_quota' } }, '请求过于频繁，请稍后重试'],
   ])('tells balance, key limit and dead key apart on HTTP %s', async (status, payload, expected) => {
@@ -483,6 +483,22 @@ describe('AI chat streaming service', () => {
     service.start(startInput())
     await service.whenIdle()
     expect(events).toEqual([expect.objectContaining({ type: 'error', code: 'upstream-http-error', message: expected })])
+  })
+
+  it.each([
+    [402, null, '这个模型暂时用不了'],
+    [403, { error: { message: '订阅额度不足', code: 'insufficient_user_quota' } }, '订阅额度暂不可用'],
+    [403, { type: 'upstream_error', error: { message: '用户额度不足', code: 'insufficient_user_quota' } }, '这个模型暂时用不了'],
+  ] as const)('only asks the classic canvas to top up for a confirmed wallet refusal (%s %j)', async (status, payload, message) => {
+    const events: AiChatStreamEvent[] = []
+    const service = createAiChatService({
+      credentialCoordinator: credentialCoordinator(),
+      fetchImpl: vi.fn<TestFetch>(async () => new Response(payload && JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } })),
+      emit: (_senderId, event) => events.push(event),
+    })
+    service.start(startInput())
+    await service.whenIdle()
+    expect(events).toEqual([expect.objectContaining({ type: 'error', code: 'upstream-http-error', message: expect.stringContaining(message) })])
   })
 
   // Sub2API 等并发槽位时先回 200 和心跳，复查计费没过才在流里发这一帧（relay-quota-failure.ts）。
@@ -505,6 +521,7 @@ describe('AI chat streaming service', () => {
 
   it.each([
     ['the same frame on new-api, where only an upstream channel can send it', undefined, sub2apiBalanceFrame],
+    ['a forwarded billing refusal on the historical site', 'sub2api', 'data: {"type":"upstream_error","error":{"type":"billing_error","message":"insufficient balance"}}\n\n'],
     ['an upstream channel quota error relayed mid-stream', 'sub2api', 'data: {"error":{"message":"用户额度不足, 剩余额度: ＄0.000000","code":"insufficient_user_quota"}}\n\n'],
     ['another billing check that is not the balance', 'sub2api', 'event: error\ndata: {"error":{"message":"daily usage limit exceeded","type":"billing_error"}}\n\n'],
   ] as const)('keeps the old wording for %s', async (_label, backend, frame) => {
@@ -524,6 +541,7 @@ describe('AI chat streaming service', () => {
   const sub2apiBalanceBody = { error: { message: 'insufficient balance', type: 'billing_error' } }
 
   it.each([
+    ['the historical account wallet envelope', { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }],
     ['the OpenAI envelope', sub2apiBalanceBody],
     ['the Anthropic envelope', { type: 'error', error: { type: 'billing_error', message: 'insufficient balance' } }],
   ])('points the history-account site to recharging when the billing re-check fails before the stream (%s)', async (_label, payload) => {
@@ -587,6 +605,7 @@ describe('AI chat streaming service', () => {
 
   it.each([
     ['the same text on new-api', undefined, bareBalanceJson],
+    ['a billing check with a conflicting code', 'sub2api', '{"error":{"message":"insufficient balance","type":"billing_error","code":"API_KEY_QUOTA_EXHAUSTED"}}'],
     ['another bare billing error', 'sub2api', '{"error":{"message":"daily usage limit exceeded","type":"billing_error"}}'],
     ['text that is not JSON', 'sub2api', '{"error":{"message":"insufficient balance"'],
   ] as const)('still says the stream ended early for %s', async (_label, backend, tail) => {

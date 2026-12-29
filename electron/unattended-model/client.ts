@@ -18,7 +18,7 @@ export interface ModelFamilyOption {
  * unknown：发出去了，结果不明，可能已经扣费，不能自动再发。
  */
 export type UnattendedModelFailureKind = 'not-sent' | 'rejected' | 'unknown'
-export type UnattendedModelFailureReason = 'insufficient-balance' | 'unavailable' | 'signed-out' | 'canceled' | 'other'
+export type UnattendedModelFailureReason = 'insufficient-balance' | 'subscription-limit' | 'unavailable' | 'signed-out' | 'canceled' | 'other'
 
 export class UnattendedModelError extends Error {
   readonly kind: UnattendedModelFailureKind
@@ -201,7 +201,9 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
       if (!(error instanceof AiChatOnceError)) throw new UnattendedModelError(kind, 'other', '暂时无法完成，请稍后重试')
       const unavailable = error.code === 'model-unavailable' || error.modelRefused
       if (unavailable) catalog = null
-      const reason = error.quota === 'balance' ? 'insufficient-balance' : unavailable ? 'unavailable' : 'other'
+      const reason = error.quota === 'balance' ? 'insufficient-balance'
+        : error.quota === 'subscription' ? 'subscription-limit'
+        : error.quota === 'unavailable' || unavailable ? 'unavailable' : 'other'
       throw new UnattendedModelError(kind, reason, error.message)
     }
   }

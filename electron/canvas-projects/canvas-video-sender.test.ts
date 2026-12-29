@@ -53,6 +53,19 @@ const unaccepted = '这一段没有被接受，请换一下时长、比例或首
 
 describe('canvas video sender', () => {
   it.each([
+    [402, {}, '这个模型暂时用不了'],
+    [403, { message: '用户额度不足, 剩余额度: 0' }, '这个模型暂时用不了'],
+    [403, { message: '订阅额度不足', code: 'insufficient_user_quota' }, '订阅额度暂不可用'],
+    [403, { message: '用户额度不足', code: 'provider_error' }, '这个模型暂时用不了'],
+  ] as const)('keeps video payment errors off the wallet path in both canvases for HTTP %s %j', async (status, error, reason) => {
+    const { relay, send, classic } = world(() => relayAnswer({ error }, status))
+    expect(await classic()).toContain(reason)
+    relay.mockClear()
+    expect(await send()).toMatchObject({ reply: { kind: 'failed' }, failure: { kind: 'other', message: expect.stringContaining(reason) } })
+    expect(relay).toHaveBeenCalledOnce()
+  })
+
+  it.each([
     ['a channel that is set up wrong', refused('Invalid URL (POST /v1/video_generation)', 404), mismatch, '这个模型现在生成不了视频，请换一个模型，或联系客服。', 'other'],
     ['settings refused without a word', refused(undefined, 422), '视频参数或参考素材不合法，请检查生成模式和素材数量', unaccepted, 'other'],
     ['settings refused in code', refused('ref2va requires media', 422), '视频参数或参考素材不合法：ref2va requires media', unaccepted, 'other'],
@@ -67,7 +80,7 @@ describe('canvas video sender', () => {
     ['a model the account may not use', refused(undefined, 403), '当前账号暂无该视频模型权限，请切换其他模型', '当前账号暂无该视频模型权限，请切换其他模型', 'other'],
     ['a safety refusal', refused('内容未通过安全审核', 400), '内容未通过安全审核', '内容未通过安全审核', 'rejected'],
     ['a safety refusal that carries a code', refused('内容未通过安全审核 content_policy_violation', 400), '内容未通过安全审核 content_policy_violation', '请改一下描述或首尾帧再生成。', 'rejected'],
-    ['a balance that is used up', refused('用户额度不足, 剩余额度: 0', 403), '当前账号余额不足，请充值后重试，无需重新登录或重新填写密钥', '当前账号余额不足，请充值后重试，无需重新登录或重新填写密钥', 'insufficient-balance'],
+    ['a balance that is used up', () => relayAnswer({ error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' } }, 403), '当前账号余额不足，请充值后重试，无需重新登录或重新填写密钥', '当前账号余额不足，请充值后重试，无需重新登录或重新填写密钥', 'insufficient-balance'],
   ])('puts %s in words of its own, sorts it the same way and leaves the classic words alone', async (_label, answer, classic, canvas, kind) => {
     const { relay, send, classic: ask } = world(answer)
     expect(await ask()).toBe(classic)

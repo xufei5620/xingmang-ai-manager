@@ -34,6 +34,7 @@ export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, se
 /** 停下来等客户的几种。邮箱没连上的，下面按邮箱单独说。 */
 const stoppedDetails: Readonly<Partial<Record<MailReportStatus, string>>> = {
   'insufficient-balance': '余额不足，汇报未完成',
+  'subscription-limit': '订阅额度暂不可用，汇报未完成',
   'model-unavailable': '所选模型暂时无法使用，汇报未完成',
   'model-busy': '服务繁忙，汇报未完成',
   'result-unknown': '未收到分析结果，汇报未完成',

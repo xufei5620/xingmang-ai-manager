@@ -177,7 +177,7 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
     case 'failed-repeatedly':
       return { tone: 'failed', icon: 'triangle-alert', title: progress ? `“${progress.currentLabel}”连续 3 次未完成，已暂停` : '连续 3 次未完成，已暂停', detail: `${stopDetail ? `${stopDetail}。` : ''}${keptResults}`, actions: ['continue', 'change-ai'], primary: true }
     case 'ai-unavailable':
-      return { tone: 'failed', icon: 'triangle-alert', title: '所选 AI 暂不可用，已暂停', detail: keptResults, actions: ['change-ai', 'continue'], primary: true }
+      return { tone: 'failed', icon: 'triangle-alert', title: '所选 AI 暂不可用，已暂停', detail: withDetail(stopDetail, keptResults), actions: ['change-ai', 'continue'], primary: true }
     case 'folder-unavailable':
       return { tone: 'failed', icon: 'folder', title: bot.folder ? `找不到“${bot.folder.displayName}”，已暂停` : '找不到文件夹，已暂停', detail: '文件夹可能已移动或改名，也可能是移动硬盘没有连接。', actions: ['continue'], primary: true }
     case 'result-unknown':
