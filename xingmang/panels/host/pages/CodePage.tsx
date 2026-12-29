@@ -3,6 +3,7 @@ import type { CodeWorkbenchDomainService, CodeWorkbenchProject } from '../../../
 import { ChangesPanel } from '../../pages/code/ChangesPanel'
 import { CodeLayout, type CodeFrameProps } from '../../pages/code/CodeColumn'
 import { RunningPage } from '../../pages/code/RunningPage'
+import { taskDraftOf } from '../../pages/code/task-draft'
 import { TasksPage } from '../../pages/code/TasksPage'
 import { ToolsPage } from '../../pages/code/ToolsPage'
 import type { CodeCapabilities, CodeSectionId, CodeToolId, RunningWork } from '../../pages/code/types'
@@ -94,7 +95,7 @@ function ProjectChanges({ code, project, state }: { readonly code: CodeSession; 
   )
 }
 
-function ConnectedCodePage({ chat, chatState, domains, signedIn, openFeatures, showToast, navigate, back }: CodePageProps & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
+function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, openFeatures, showToast, navigate, back }: CodePageProps & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
   const [code] = useState(() => createCodeSession({ chat, now: () => new Date(), notify: (text) => showToast({ text }), setTimer: startTimer }))
   const state = useSyncExternalStore(code.subscribe, code.getState, code.getState)
   const [chosenView, setChosenView] = useState<View>()
@@ -288,6 +289,7 @@ function ConnectedCodePage({ chat, chatState, domains, signedIn, openFeatures, s
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
         addingTask={state.addingTask}
+        draft={taskDraftOf(accountScope)}
         onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}

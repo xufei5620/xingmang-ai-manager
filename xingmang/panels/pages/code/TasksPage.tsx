@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
@@ -7,6 +7,7 @@ import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { findTool } from './code-view'
 import { CodeLayout, type CodeFrameProps } from './CodeColumn'
+import { createTaskDraft, type TaskDraft } from './task-draft'
 import { ToolMark } from './ToolMark'
 import { FolderPicker } from './ToolsPage'
 import type { CodeTask, CodeTool, CodeToolId } from './types'
@@ -18,6 +19,8 @@ export interface TasksPageProps extends CodeFrameProps {
   onProjectChange(projectId: string): void
   onAddFolder(): void
   addingTask?: boolean
+  /** 写了没添加的字放在哪儿。不给就只在这一页里留着。 */
+  draft?: TaskDraft
   /** 存好了回 true。没存成的，写好的字留在输入框里。 */
   onAddTask(title: string): Promise<boolean>
   onDoneChange(taskId: string, done: boolean): void
@@ -48,7 +51,9 @@ function AssignButton({ task, tools, onAssign }: { task: CodeTask; tools: Readon
 /** 记下来，交给一个 AI 做，做完划掉。 */
 export function TasksPage(props: TasksPageProps) {
   const { tasks, tools } = props
-  const [text, setText] = useState('')
+  const [ownDraft] = useState(createTaskDraft)
+  const draft = props.draft ?? ownDraft
+  const text = useSyncExternalStore(draft.subscribe, draft.read, draft.read)
   const input = useRef<HTMLInputElement>(null)
   const saving = useRef(false)
 
@@ -64,7 +69,7 @@ export function TasksPage(props: TasksPageProps) {
     try {
       const saved = await props.onAddTask(title)
       // 等的时候又接着改了的，留着。
-      if (saved) setText((current) => current === text ? '' : current)
+      if (saved && draft.read() === text) draft.write('')
     } finally {
       saving.current = false
     }
@@ -76,7 +81,7 @@ export function TasksPage(props: TasksPageProps) {
       <div className="code-page"><ScrollArea><div className="code-running">
         <form className="code-task-form" onSubmit={(event) => void add(event)}>
           <Icon name="plus" size={19} />
-          <input ref={input} value={text} maxLength={200} placeholder="输入任务" aria-label="输入任务" onChange={(event) => setText(event.target.value)} />
+          <input ref={input} value={text} maxLength={200} placeholder="输入任务" aria-label="输入任务" onChange={(event) => draft.write(event.target.value)} />
           <FolderPicker projects={props.projects} projectId={props.projectId} iconSize={16} onChange={props.onProjectChange} onAddFolder={props.onAddFolder} />
           <Button type="submit" disabled={props.addingTask} aria-busy={props.addingTask || undefined}>{props.addingTask ? '添加中' : '添加'}</Button>
         </form>
