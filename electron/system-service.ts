@@ -713,6 +713,7 @@ export interface SystemService {
   onInstallationQueueChange(listener: (snapshot: InstallationQueueSnapshot) => void): () => void
   /** 手机遥控起 Codex 排进安装队列（I11），排到了才起；起好就让出队列，Codex 进程本身不占着它。 */
   enqueueCodexRemoteLaunch<T>(launch: () => Promise<T>): Promise<T>
+  enqueueDeepSeekDesktopLaunch(launch: () => Promise<void>): Promise<void>
   /**
    * 插件页替某个命令行工具跑一条命令，排进安装队列（I11，C4-41）：这个工具正在装、卸、清理，或者 Node.js、
    * Git、Python 正在装时等它做完；别的照常同时跑。每次调用是单独一项，不跟前一条合并。signal 在排队时
@@ -1702,6 +1703,7 @@ export function createSystemService(
     inspectInstallationQueue: () => installationQueue.snapshot(),
     onInstallationQueueChange: (listener) => installationQueue.onChange(listener),
     enqueueCodexRemoteLaunch: (launch) => installationQueue.enqueue(codexRemoteLaunchQueueKey, launch),
+    enqueueDeepSeekDesktopLaunch: (launch) => installationQueue.enqueue('desktop:deepseek:launch', launch),
     enqueueExtensionCommand: (provider, run, options) => installationQueue.enqueue(
       extensionCommandQueueKey(provider, ++extensionCommands),
       run,

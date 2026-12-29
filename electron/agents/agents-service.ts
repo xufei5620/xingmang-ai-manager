@@ -1,4 +1,4 @@
-// AI 智能体页在主进程这一半：看九个工具装没装，装、更新、卸载、打开、换账号来源和型号。
+// AI 智能体页在主进程这一半：看工具装没装，装、更新、卸载、打开、换账号来源和型号。
 // 活都在后台做，界面关了、换页了照样做完；真正动手的都是现成的服务，排队、备份、退回也在那边。
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
 import { AccountSourceRollbackError, restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
@@ -39,6 +39,7 @@ import {
   type AgentToolProgress,
 } from '../ui-bridge/core/agents-contract'
 import type { ToolSettingsReading } from './codex-settings'
+import type { DeepSeekDesktop } from './deepseek-desktop'
 import { createDelegatedUninstallChecks } from './delegated-uninstall'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
@@ -65,7 +66,9 @@ export interface AgentsServiceDependencies {
   /** 保存前后和检查是否要重开共用同一次读取，原文和摘要都不交给界面。 */
   macCodexSettings(started?: number | 'stopped' | null, reading?: ToolSettingsReading | null): Promise<'current' | 'outdated' | 'unknown'>
   readonly homeDirectory: string
-  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount'>
+  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'confirmNewLaunchWorkspace'>
+  readonly deepSeekDesktop?: DeepSeekDesktop
+  openDeepSeekTerminal?(workspace: string, isCurrent: () => boolean): Promise<void>
   readonly system: {
     scan(force: boolean): Promise<Pick<SystemSnapshot, 'clis' | 'desktopApps'>>
     /** 只读这一家的本机安装状态，不能执行 CLI、修复或写入配置。 */
@@ -114,10 +117,10 @@ export interface AgentsService extends AgentsDomainService {
   dispose(): void
 }
 
-type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'config'
+type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'deepSeekDesktop' | 'config'
 type AgentActionResult = UiResult<AgentsAccepted, AgentsErrorCode>
 
-const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'config']
+const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'deepSeekDesktop', 'config']
 const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
@@ -149,6 +152,7 @@ function partsFor(id: AgentToolId): readonly FactPart[] {
     case 'external': return ['externals']
     case 'antigravity': return ['antigravity']
     case 'deepseek': return ['harness']
+    case 'deepseek-desktop': return ['deepSeekDesktop']
   }
 }
 
@@ -244,6 +248,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
+  let desktopScan: ReturnType<DeepSeekDesktop['inspect']> | undefined
   let refreshedAt: number | null = null
   /** 正在看的那一遍，和排在它后面、还没开始的那一遍。 */
   let looking: Promise<void> = Promise.resolve()
@@ -324,6 +329,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       case 'externals': return { externals: await deps.operations.run('external-clients:scan', [force], silent) as ExternalClientStatus[] }
       case 'antigravity': return { antigravity: await deps.operations.run('antigravity:inspect', [], silent) as AntigravityStatus }
       case 'harness': return { harness: await deps.system.harness.inspect() }
+      case 'deepSeekDesktop': {
+        desktopScan = deps.deepSeekDesktop?.inspect()
+        try {
+          return { deepSeekDesktop: await desktopScan ?? null }
+        } finally {
+          desktopScan = undefined
+        }
+      }
       case 'config': return { config: await deps.operations.run('config:get', [], silent) as AppConfigSummary }
     }
   }
@@ -929,7 +942,27 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (result.closeFirst) throw new Error('Antigravity 正在运行，请先将其关闭，再重新打开。')
         return done
       }
-      case 'deepseek': return null
+      case 'deepseek-desktop':
+      case 'deepseek': {
+        // 命令行卡片先就绪时，桌面版可能还在核签名。只等它自己的检测，不等别家工具。
+        const desktop = target.kind === 'deepseek' && desktopScan ? await desktopScan.catch(() => null) : facts.deepSeekDesktop
+        assertSameAccount()
+        if (target.kind === 'deepseek-desktop' || (desktop?.supported && desktop.installed)) {
+          if (!deps.deepSeekDesktop) throw new Error('无法检测 DeepSeek 桌面版，请重新打开星芒。')
+          await deps.deepSeekDesktop.launch(() => !disposed && account.isCurrent())
+          return `已打开 ${agentTools['deepseek-desktop'].name}`
+        }
+        if (disposed) return null
+        if (!deps.openDeepSeekTerminal) throw new Error('无法打开 DeepSeek 命令行版，请重新打开星芒。')
+        const selected = await chooseWorkspace(window)
+        if (!selected) return null
+        assertSameAccount()
+        const workspace = await deps.operations.confirmNewLaunchWorkspace(window, selected)
+        if (!workspace) return null
+        assertSameAccount()
+        await deps.openDeepSeekTerminal(workspace, () => !disposed && account.isCurrent())
+        return done
+      }
     }
   }
 
@@ -1004,12 +1037,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 装着的不重装；没检测出来的也不装，免得在客户那份旁边又放一份。
       // 重新安装没做完时原来那份还在，点“重试”要接着重装。
       const missing = idle.filter((id) => {
-        if (id === 'workbuddy' && manual) return false
+        if (id === 'deepseek-desktop' || (id === 'workbuddy' && manual)) return false
         const { kind } = detectedStatus(id, facts)
         const task = tasks.get(id)
         return kind === 'not-installed' || (kind === 'installed' && task?.kind === 'failed' && task.task === 'install')
       })
       if (missing.length === 0) {
+        if (idle.includes('deepseek-desktop')) return refused('NOT_SUPPORTED', 'DeepSeek 桌面版仅支持检测和打开。')
         if (manual && idle.includes('workbuddy')) return refused('NOT_SUPPORTED', '请自行安装 WorkBuddy，装好后点「重新检测」。')
         return idle.length === 0
           ? accepted
@@ -1080,7 +1114,6 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return accepted
     },
     async launch({ toolId }) {
-      if (toolId === 'deepseek') return refused('NOT_SUPPORTED', 'DeepSeek 在对话中使用。')
       const account = deps.captureAccount()
       if (!account) return refused('READ_FAILED', '请先登录账号。')
       const revision = account.lease.sessionRevision

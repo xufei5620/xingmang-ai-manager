@@ -45,7 +45,10 @@ import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench
 
 // 每一轮检测只看还在管的那几家：已下架的 OpenCode（yoyo 2026-12-06）不再核签名、不再比新版（external-client-contract.ts）。
 const tools: readonly ExternalToolId[] = externalToolIds
+// DeepSeek 只复用安装登记、签名和系统打开。它不在经典界面的安装、账号配置和线路跟随名单里。
+type InventoryTool = ExternalToolId | 'deepseekDesktop'
 const definitions = {
+  deepseekDesktop: { name: 'DeepSeek 桌面版', executable: 'DeepSeek Harness.exe', bundle: 'DeepSeek Harness.app', bundleId: 'com.deepseek.dsh' },
   workbuddy: { name: 'WorkBuddy', winget: 'Tencent.WorkBuddy', executable: 'WorkBuddy.exe', bundle: 'WorkBuddy.app', bundleId: 'com.tencent.workbuddy.mac' },
   claudeDesktop: { name: 'Claude Desktop', winget: 'Anthropic.Claude', executable: 'Claude.exe', bundle: 'Claude.app', bundleId: 'com.anthropic.claudefordesktop' },
   opencode: { name: 'OpenCode', winget: 'SST.OpenCodeDesktop', executable: 'OpenCode.exe', bundle: 'OpenCode.app', bundleId: 'ai.opencode.desktop' },
@@ -83,14 +86,15 @@ const maximumKnownSignatures = 32
 // and the main executable only; edits deeper inside need not touch their
 // timestamps, so the reuse is capped rather than trusted indefinitely.
 const macVerificationTtlMs = 5 * 60_000
-const publisherPatterns: Record<ExternalToolId, RegExp> = {
+const publisherPatterns: Record<InventoryTool, RegExp> = {
+  deepseekDesktop: /(?:^|,\s*)CN="Hangzhou DeepSeek Artificial Intelligence Co\., Ltd\."(?:,|$)/i,
   workbuddy: /(?:^|,\s*)(?:CN|O)="?Tencent Technology \(Shenzhen\) Company Limited"?(?:,|$)/i,
   claudeDesktop: /(?:^|,\s*)(?:CN|O)="Anthropic, PBC"(?:,|$)/i,
   opencode: /(?:^|,\s*)(?:CN|O)="Anomaly Innovations, Inc https:\/\/anoma\.ly\/"(?:,|$)/i,
 }
 
 interface LocatedClient {
-  tool: ExternalToolId
+  tool: InventoryTool
   path: string
   version: string | null
   running: boolean
@@ -98,7 +102,7 @@ interface LocatedClient {
   /** 只有 WorkBuddy 有：认出来的是哪一版。 */
   edition?: WorkBuddyEdition
 }
-interface Inspection { clients: LocatedClient[]; errors: Partial<Record<ExternalToolId, string>>; timings?: ExternalClientInventoryTimings }
+interface Inspection { clients: LocatedClient[]; errors: Partial<Record<InventoryTool, string>>; timings?: ExternalClientInventoryTimings }
 interface InspectionScope {
   /** 工作台只允许补装缺失的应用。读到过安装痕迹却认不出是哪一份时，不能当作没装。 */
   requireKnownInstallation?: boolean
@@ -110,7 +114,7 @@ interface InspectionScope {
    */
   reuseVerifiedSignatures?: boolean
   /** 只看这一个客户端（打开它之前）：没点的那几家跟这次打开无关，不该让人多等。 */
-  only?: ExternalToolId
+  only?: InventoryTool
   /**
    * 打开之前那次：Mac 上同一个应用名认到第一份就停，打开的就是它；另一份开没开跟这次打开无关，不该让人多等它的签名核对。
    * 别的检测不传：开没开要几份一起算（总单 #35）。Windows 上不看它。
@@ -538,7 +542,7 @@ ConvertTo-Json -InputObject @($paths) -Compress
 }
 
 /** 打开 WorkBuddy 之前只看它自己，用不着 Appx：导入它、查 AppX 注册信息都要花时间。 */
-export function windowsExternalClientInventoryModulesFor(only?: ExternalToolId): readonly string[] {
+export function windowsExternalClientInventoryModulesFor(only?: InventoryTool): readonly string[] {
   return only === undefined || only === 'claudeDesktop' ? windowsExternalClientInventoryModules
     : windowsExternalClientInventoryModules.filter((name) => name !== 'Appx')
 }
@@ -582,8 +586,9 @@ export function encodeKnownExternalClientSignatures(knownSignatures: readonly Kn
  * `timings` reports, per section, the milliseconds the script spent, for the
  * runtime log alone (see onLaunchTiming).
  */
-export function windowsExternalClientInventoryScript(knownSignatures: readonly KnownExternalClientSignature[] = [], only?: ExternalToolId): string {
-  if (only !== undefined && !isExternalToolId(only)) throw new Error('未知客户端')
+export function windowsExternalClientInventoryScript(knownSignatures: readonly KnownExternalClientSignature[] = [], only?: InventoryTool): string {
+  const deepSeek = only === 'deepseekDesktop'
+  if (only !== undefined && !deepSeek && !isExternalToolId(only)) throw new Error('未知客户端')
   const known = encodeKnownExternalClientSignatures(knownSignatures)
   return String.raw`
 $clock = [datetime]::UtcNow
@@ -691,7 +696,8 @@ $timings['processMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
 $products = @(
   @{ tool='workbuddy'; edition='domestic'; code='BFD312E9-1019-4F57-9F44-F86246833B50'; name='^WorkBuddy(?!\s?AI(?:\s|$))(?:\s|$)'; exe='WorkBuddy.exe' },
   @{ tool='workbuddy'; edition='overseas'; code='C02C88CB-5DAE-4330-AEC1-572CFD048A59'; name='^WorkBuddy\s?AI(?:\s|$)'; exe='WorkBuddyAI.exe' },
-  @{ tool='claudeDesktop'; code='AnthropicClaude'; name='^Claude$'; exe='Claude.exe' }
+  @{ tool='claudeDesktop'; code='AnthropicClaude'; name='^Claude$'; exe='Claude.exe' }${deepSeek ? `
+  @{ tool='deepseekDesktop'; code='1bf39983-50d0-5fe0-9ef4-cece76f67c5e'; name='^DeepSeek Harness$'; exe='DeepSeek Harness.exe' }` : ''}
 )${only === undefined ? '' : `
 $products = @($products | Where-Object { $_.tool -ceq '${only}' })`}
 ${only === undefined || only === 'claudeDesktop' ? windowsClaudeAppxInventory : ''}
@@ -731,8 +737,10 @@ foreach ($product in $products) {
           try { $signature = Get-AuthenticodeSignature -LiteralPath $exe } finally { $signatureMs += Get-ElapsedMs $signatureStartedAt }
           $signatureStatus = [string]$signature.Status
           $signatureSubject = [string]$signature.SignerCertificate.Subject
-        }
-        $clients += ,[ordered]@{ tool=$product.tool; edition=[string]$product.edition; path=$exe; version=[string]$entry.DisplayVersion; running=($processes -contains $exe); signatureStatus=$signatureStatus; signatureSubject=$signatureSubject; signatureStamp=$stamp }
+        }${deepSeek ? `
+        # FileVersion keeps the release suffix from the signed program; ProductVersion drops it.
+        if ($file.VersionInfo.ProductName -cne 'DeepSeek Harness') { $errors[$product.tool] = '未能确认 DeepSeek 桌面版的程序信息'; continue }` : ''}
+        $clients += ,[ordered]@{ tool=$product.tool; edition=[string]$product.edition; path=$exe; version=[string]${deepSeek ? '$file.VersionInfo.FileVersion' : '$entry.DisplayVersion'}; running=($processes -contains $exe); signatureStatus=$signatureStatus; signatureSubject=$signatureSubject; signatureStamp=$stamp }
       } catch { $errors[$product.tool] = '无法读取客户端数字签名'; $errorDetails[$product.tool] = [string]$_.Exception.Message }
     }
   }
@@ -765,6 +773,15 @@ function launchDetached(plan: LaunchPlan): Promise<void> {
 }
 
 export function createExternalClientRuntime(options: ExternalClientRuntimeOptions = {}) {
+  return createClientRuntime(options).external
+}
+
+/** 只有主进程能选择这个入口。调用方不提供可执行路径、参数或安装器。 */
+export function createDeepSeekDesktopClient(options: ExternalClientRuntimeOptions) {
+  return createClientRuntime(options).deepSeekDesktop
+}
+
+function createClientRuntime(options: ExternalClientRuntimeOptions) {
   const platform = options.platform ?? process.platform
   const architecture = options.architecture ?? process.arch
   const userHome = options.userHome ?? os.homedir()
@@ -901,7 +918,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     const errors: Inspection['errors'] = {}
     if (data.errors !== undefined) {
       const rawErrors = record(data.errors)
-      for (const tool of tools) if (textValue(rawErrors[tool])) errors[tool] = textValue(rawErrors[tool])!
+      for (const tool of scope.only ? [scope.only] : tools) if (textValue(rawErrors[tool])) errors[tool] = textValue(rawErrors[tool])!
     }
     if (scope.requireKnownInstallation && scope.only) {
       const tool = scope.only
@@ -917,9 +934,9 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     const clients: LocatedClient[] = []
     for (const raw of data.clients.slice(0, 100)) {
       const item = record(raw)
-      if (!isExternalToolId(item.tool)) continue
+      if (!isExternalToolId(item.tool) && !(scope.only === 'deepseekDesktop' && item.tool === 'deepseekDesktop')) continue
       const tool = item.tool
-      if (item.family === undefined) rememberSignature(item)
+      if (tool !== 'deepseekDesktop' && item.family === undefined) rememberSignature(item)
       try {
         const candidate = textValue(item.path)
         // WorkBuddy 的程序名按脚本说的那一版对（国内版 WorkBuddy.exe、海外版 WorkBuddyAI.exe）。没说是哪一版的
@@ -954,7 +971,9 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     for (const client of clients) delete errors[client.tool]
     // 原话只配脚本自己说的那句：这一行最后报的要是这边核对路径、签名时另起的错，它就对不上了。
     // 打开前只看了一家，没看的那几家不算「这次没有原话」，免得下一轮检测把同一句再记一遍。
-    for (const tool of scope.only ? [scope.only] : tools) noteDetectionErrorDetail(tool, errors[tool] === scriptErrors[tool] ? errors[tool] : undefined, details[tool])
+    if (scope.only !== 'deepseekDesktop') {
+      for (const tool of scope.only ? [scope.only] : tools) noteDetectionErrorDetail(tool, errors[tool] === scriptErrors[tool] ? errors[tool] : undefined, details[tool])
+    }
     return { clients, errors, timings: { powershellMs: result.durationMs, ...scriptTimings(data.timings) } }
   }
 
@@ -999,6 +1018,10 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
           const result = await execute({ executable: '/usr/bin/plutil', argv: ['-convert', 'json', '-o', '-', info] }, { ...systemOptions(), trustedOnly: false })
           const data = record(JSON.parse(result.stdout) as unknown)
           if (definition.bundleId && data.CFBundleIdentifier !== definition.bundleId) throw new Error('应用的 bundle identifier 与官方客户端不一致')
+          if (tool === 'deepseekDesktop') {
+            if (data.CFBundleExecutable !== 'DeepSeek Harness') throw new Error('DeepSeek 桌面版的主程序名与官方版本不一致')
+            await verifyPath(path.posix.join(canonical, 'Contents', 'MacOS', data.CFBundleExecutable), 'file')
+          }
           const fingerprint = await macBundleFingerprint(canonical, info, data.CFBundleExecutable)
           const remembered = verifiedBundles.get(canonical)
           const stillVerified = scope.reuseSignatures === true && fingerprint !== null && remembered?.fingerprint === fingerprint
@@ -1010,19 +1033,20 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
               // Both walk the whole bundle, so they get the installer's budgets: a
               // slow Mac can take longer than the 20s they used to get (macos-code-signing.ts).
               await execute({ executable: '/usr/sbin/spctl', argv: ['--assess', '--type', 'execute', canonical] }, { ...systemOptions(), trustedOnly: false, timeoutMs: darwinGatekeeperAssessmentTimeoutMs })
-              if (tool === 'workbuddy') await execute({ executable: '/usr/bin/codesign', argv: darwinDeveloperIdVerificationArgv('FN2V63AD2J', canonical, { deep: true, bundleIdentifier: definition.bundleId }) }, { ...systemOptions(), trustedOnly: false, timeoutMs: darwinDeepVerificationTimeoutMs })
+              const team = tool === 'workbuddy' ? 'FN2V63AD2J' : tool === 'deepseekDesktop' ? 'NAN929V4UM' : null
+              if (team) await execute({ executable: '/usr/bin/codesign', argv: darwinDeveloperIdVerificationArgv(team, canonical, { deep: true, bundleIdentifier: definition.bundleId }) }, { ...systemOptions(), trustedOnly: false, timeoutMs: darwinDeepVerificationTimeoutMs })
             } catch (error) {
               // 现验没过就忘掉上次那份：不然下一次展示用的检测会拿旧的「通过」把它报成好的。
               verifiedBundles.delete(canonical)
-              noteMacVerificationFailure(tool, canonical, error)
+              if (tool !== 'deepseekDesktop') noteMacVerificationFailure(tool, canonical, error)
               // 苹果说的原话只进运行日志；它明说不放行的，首页那一行说的和 Windows 上签名不对时同一句。
               throw macSignatureRefused(error) ? new Error(signatureMismatchMessage) : error
             }
             lastMacVerificationFailures.delete(canonical)
             if (fingerprint !== null) verifiedBundles.set(canonical, { fingerprint, verifiedAt: now() })
           }
-          const processes = await execute({ executable: '/bin/ps', argv: ['-axo', 'comm='] }, { ...systemOptions(), trustedOnly: false })
-          const running = processes.stdout.split(/\r?\n/).some((line) => line.trim().startsWith(`${canonical}/Contents/MacOS/`))
+          const processes = tool === 'deepseekDesktop' ? null : await execute({ executable: '/bin/ps', argv: ['-axo', 'comm='] }, { ...systemOptions(), trustedOnly: false })
+          const running = processes?.stdout.split(/\r?\n/).some((line) => line.trim().startsWith(`${canonical}/Contents/MacOS/`)) ?? false
           clients.push({ tool, path: canonical, version: versionValue(data.CFBundleShortVersionString), running, ...(definition.edition ? { edition: definition.edition } : {}) })
           delete errors[tool]
           if (scope.firstCopy) break
@@ -1039,7 +1063,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
 
   async function inspect(scope: InspectionScope = {}): Promise<Inspection> {
     try { return platform === 'win32' ? await inspectWindows(scope) : platform === 'darwin' ? await inspectMac(scope) : { clients: [], errors: {} } }
-    catch (error) { return { clients: [], errors: Object.fromEntries(tools.map((tool) => [tool, errorText(error)])) } }
+    catch (error) { return { clients: [], errors: Object.fromEntries((scope.only ? [scope.only] : tools).map((tool) => [tool, errorText(error)])) } }
   }
   function status(tool: ExternalToolId, inspection: Inspection, winget: SystemWingetResolution): ExternalClientRuntimeStatus {
     const located = inspection.clients.filter((item) => item.tool === tool)
@@ -1456,6 +1480,22 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
   function cancelInstall(tool: ExternalToolId): InstallCancellationOutcome {
     return installCancellations.cancel(installKey(tool))
   }
+  async function openVerifiedClient(client: LocatedClient): Promise<void> {
+    if (platform === 'win32') {
+      const machinePaths = resolveMachinePaths()
+      const executable = options.resolveExplorerExecutable?.() ?? resolveWindowsExplorerExecutable({ platform, machinePaths })
+      // Reuse the project's Explorer broker boundary for user-installed apps.
+      // A signed Electron exe alone does not make writable sibling DLLs safe
+      // for an elevated spawn; Explorer delegates to the interactive shell.
+      // Not hidden: Explorer would pass that on to the program the customer asked for (system-shell.ts).
+      await launchProcess({ executable, argv: [client.applicationId ? `shell:AppsFolder\\${client.applicationId}` : client.path], cwd: machinePaths.systemRoot, env: environment(), windowsHide: false })
+    } else if (platform === 'darwin') {
+      // platform/entry.ts 已经在最早的入口拦下 Mac 上的管理员身份（D18），这里只是兜底，说同一句话。
+      if (runningAsRoot()) throw new Error(linuxLaunchRefusalNotice('root').message)
+      await execute({ executable: '/usr/bin/open', argv: ['-a', client.path] }, { env: environment(), trustedOnly: false, timeoutMs: 15_000, maxOutputBytes: maximumProbeBytes })
+    } else throw new Error('当前系统不支持启动此桌面客户端')
+  }
+
   function launch(tool: ExternalToolId): Promise<ExternalClientLaunchResult> {
     if (!isExternalToolId(tool)) return Promise.reject(new Error('未知客户端'))
     const existing = launches.get(tool)
@@ -1484,19 +1524,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         prepareMs = now() - preparing
         result = buildExternalClientLaunchResult(outcome)
       }
-      if (platform === 'win32') {
-        const machinePaths = resolveMachinePaths()
-        const executable = options.resolveExplorerExecutable?.() ?? resolveWindowsExplorerExecutable({ platform, machinePaths })
-        // Reuse the project's Explorer broker boundary for user-installed apps.
-        // A signed Electron exe alone does not make writable sibling DLLs safe
-        // for an elevated spawn; Explorer delegates to the interactive shell.
-        // Not hidden: Explorer would pass that on to the program the customer asked for (system-shell.ts).
-        await launchProcess({ executable, argv: [client.applicationId ? `shell:AppsFolder\\${client.applicationId}` : client.path], cwd: machinePaths.systemRoot, env: environment(), windowsHide: false })
-      } else if (platform === 'darwin') {
-        // platform/entry.ts 已经在最早的入口拦下 Mac 上的管理员身份（D18），这里只是兜底，说同一句话。
-        if (runningAsRoot()) throw new Error(linuxLaunchRefusalNotice('root').message)
-        await execute({ executable: '/usr/bin/open', argv: ['-a', client.path] }, { env: environment(), trustedOnly: false, timeoutMs: 15_000, maxOutputBytes: maximumProbeBytes })
-      } else throw new Error('当前系统不支持启动此桌面客户端')
+      await openVerifiedClient(client)
       try { options.onLaunchTiming?.({ tool, queueWaitMs: startedAt - requestedAt, inventoryMs: inspectedAt - startedAt, launchMs: now() - inspectedAt, ...(prepareMs === undefined ? {} : { prepareMs }), ...inspection.timings }) }
       catch { /* 客户端已经交出去了：用时记不下也不能让这次打开报失败，不然客户再点一次就开出第二个窗口。 */ }
       try { options.onLaunched?.(tool, client.path) }
@@ -1535,5 +1563,36 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     }
   }
 
-  return { scan, scanOne, install, cancelInstall, launch, stillRunning }
+  async function locateDeepSeekDesktop(): Promise<LocatedClient | null> {
+    const { clients, errors } = await inspect({ only: 'deepseekDesktop', firstCopy: true, requireKnownInstallation: true })
+    const client = clients.find(item => item.tool === 'deepseekDesktop')
+    if (client) return client
+    if (errors.deepseekDesktop) {
+      throw new Error(errors.deepseekDesktop === signatureMismatchMessage
+        ? 'DeepSeek 桌面版签名核对未通过，请从官网重新安装。'
+        : '未能确认 DeepSeek 桌面版的安装信息，请重新检测。')
+    }
+    return null
+  }
+
+  const deepSeekDesktop = {
+    async inspect() {
+      const client = await locateDeepSeekDesktop()
+      return client ? { installed: true as const, version: client.version } : { installed: false as const }
+    },
+    async launch(isCurrent: () => boolean) {
+      // Never hand a path from a previous display scan to Explorer or LaunchServices.
+      const client = await locateDeepSeekDesktop()
+      if (!client) throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。')
+      if (!isCurrent()) throw new Error('账号已更换，请重新打开。')
+      try {
+        await openVerifiedClient(client)
+      } catch {
+        throw new Error(platform === 'win32'
+          ? 'Windows 未能打开 DeepSeek 桌面版，请在开始菜单中确认它能否打开。'
+          : 'macOS 未能打开 DeepSeek 桌面版，请在「应用程序」中确认它能否打开。')
+      }
+    },
+  }
+  return { external: { scan, scanOne, install, cancelInstall, launch, stillRunning }, deepSeekDesktop }
 }

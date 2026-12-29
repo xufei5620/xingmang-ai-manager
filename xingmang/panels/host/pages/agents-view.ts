@@ -21,6 +21,7 @@ export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
   claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+  'deepseek-desktop': { name: 'DeepSeek 桌面版', group: 'desktop', logo: 'deepseek', cover: 'deepseek' },
   'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
   'claude-desktop': { name: 'Claude Desktop', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
   workbuddy: { name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy' },
@@ -91,6 +92,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       id: tool.id,
       ...look,
       status: toAgentStatus(tool.status, platform),
+      desktopUnsupported: tool.desktopUnsupported,
       sources: toSources(tool, snapshot.accountLabel),
       configIssue: tool.configIssue,
       sourceId: tool.configIssue ? undefined : tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
@@ -99,7 +101,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       modelId: tool.modelId ?? undefined,
       locationLabel: tool.locationLabel ?? undefined,
       canOpenLocation: tool.canOpenLocation,
-      // DeepSeek 只在对话里用，没有自己的终端界面。
+      // DeepSeek 的「打开原版」优先用桌面版，不能固定写成「在终端中打开」。
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
@@ -107,7 +109,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
   })
 }
 
-/** 九个都是同一种状态：还没读到第一份时是检测中，读不到时是未知，卡片上能点重新检测。 */
+/** 还没读到第一份时是检测中，读不到时是未知，卡片上能点重新检测。 */
 export function blankSnapshot(kind: 'checking' | 'unknown'): AgentsSnapshot {
   return {
     accountLabel: '当前账号',

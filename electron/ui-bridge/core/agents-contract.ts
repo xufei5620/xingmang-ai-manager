@@ -2,13 +2,14 @@
 import type { UiResult, UiUnsubscribe } from './common'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from './first-run-contract'
 
-/** AI 智能体页管的九个工具。命令行和桌面端各算一个。 */
+/** AI 智能体页的工具。命令行和桌面端各算一个。 */
 export const AGENT_TOOL_IDS = [
   'deepseek',
   'codex',
   'claude',
   'grok',
   'antigravity',
+  'deepseek-desktop',
   'codex-desktop',
   'claude-desktop',
   'workbuddy',
@@ -69,6 +70,8 @@ export type AgentSourceId = 'account' | 'official' | 'customer-own-credential'
 
 export interface AgentToolSnapshot {
   readonly id: AgentToolId
+  /** 这台电脑没有适配的桌面版，仍可用对应的命令行版。 */
+  readonly desktopUnsupported?: true
   readonly status: AgentToolStatus
   readonly sources: readonly AgentSourceId[]
   readonly source: AgentSourceId | null
@@ -153,7 +156,7 @@ export type AgentsDomainEvent =
 
 /**
  * AI 智能体页。装、更新、卸载、切换、打开都先回“开始了”，进度走 `snapshot-changed`，结果走 `notice`。
- * 工具编号只能是上面九个，路径、命令都不经过这里。密钥只有 `saveOwnKey` 收，只进不出：任何返回内容和事件里都没有。
+ * 工具编号只能从上方列表中选，路径、命令都不经过这里。密钥只有 `saveOwnKey` 收，只进不出：任何返回内容和事件里都没有。
  */
 export interface AgentsDomainService {
   /** 手上现有的情况，马上就回；还没检测完的那几个是 `checking`。 */
@@ -166,7 +169,7 @@ export interface AgentsDomainService {
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
   uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  /** 在记着的项目文件夹里打开；没有就新建一个。DeepSeek 没有自己的窗口，在对话里用。 */
+  /** 桌面版交给系统打开，命令行版在选定的项目文件夹里打开。 */
   launch(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>

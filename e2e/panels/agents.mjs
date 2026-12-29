@@ -13,7 +13,7 @@ export default function register({ check, open }) {
       for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
       await document.fonts.ready
     })
-    for (const name of ['Codex', 'Claude Code', 'Codex 桌面端']) {
+    for (const name of ['DeepSeek Harness', 'Codex', 'Claude Code', 'Codex 桌面端']) {
       const card = page.getByRole('article', { name, exact: true })
       const bounds = await card.evaluate((item) => {
         const rect = item.getBoundingClientRect()

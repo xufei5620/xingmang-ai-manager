@@ -54,6 +54,7 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
   return (
     <>
       <AgentsPage
+        platform={context.platform}
         tools={tools}
         moreTools={moreTools}
         openToolId={openToolId}

@@ -88,6 +88,18 @@ function fixture(overrides: ExternalClientRuntimeOptions = {}) {
   return { runtime, execute, launchProcess, resolveWinget, setInventory(clients: Record<string, unknown>[], errors: Record<string, string> = {}, rejected?: Record<string, unknown>[]) { inventory = { clients, errors, ...(rejected ? { rejected } : {}) } } }
 }
 
+describe('DeepSeek desktop inventory', () => {
+  it('only reads DeepSeek registration on its own probe and checks the registered executable', () => {
+    expect(windowsExternalClientInventoryScript()).not.toContain('DeepSeek Harness')
+    const script = windowsExternalClientInventoryScript([], 'deepseekDesktop')
+    expect(script).toContain('1bf39983-50d0-5fe0-9ef4-cece76f67c5e')
+    expect(script).toContain('DeepSeek Harness.exe')
+    expect(script).toContain('Get-AuthenticodeSignature -LiteralPath $exe')
+    expect(script).toContain('FileVersion')
+    expect(script).not.toMatch(/Get-AppxPackage|UninstallString|Start-Process/)
+  })
+})
+
 describe('workbench Claude Desktop installation', () => {
   it('rechecks permission only after the setup queue clears and fails before downloading', async () => {
     const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })

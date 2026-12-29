@@ -10,7 +10,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog, LaunchButtons } from './AgentDialog'
-import { AgentTile, MoreToolTile, ProgressBar } from './AgentParts'
+import { AgentTile, DeepSeekAlternative, MoreToolTile, ProgressBar } from './AgentParts'
 import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
@@ -89,6 +89,7 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
           </>}
         </div>
         <div className="agents-actions"><CommandLineActions tool={tool} {...actions} /></div>
+        {tool.id === 'deepseek' && status.kind === 'installed' && status.version && <p className="agents-install-space">版本 {status.version}</p>}
         {spaceHint && <p className="agents-install-space">{spaceHint}</p>}
       </div>
     </article>
@@ -109,19 +110,26 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
         ? <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         : status.restartLabel && actions.onRestartComputer && <Button variant="primary" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>
     case 'not-installed': return requiresManualInstall(tool.id)
-      ? <Button variant="primary" onClick={() => actions.onOpenTool(tool.id)}>安装</Button>
+      ? <Button variant="primary" onClick={() => actions.onOpenTool(tool.id)}>{tool.id === 'deepseek-desktop' ? '安装说明' : '安装'}</Button>
       : <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return installed
   }
 }
 
-function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions) {
+function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions & Pick<AgentsPageProps, 'platform' | 'tools'>) {
   const { status } = tool
+  if (tool.desktopUnsupported) return (
+    <article className="agents-card agents-desktop" data-tool={tool.id} aria-label={tool.name}>
+      <AgentTile logo={tool.logo} size={40} />
+      <div className="agents-desktop-name"><b>{tool.name}</b><DeepSeekAlternative {...actions} /></div>
+    </article>
+  )
   return (
     <article className="agents-card agents-desktop" data-tool={tool.id} aria-label={tool.name}>
       <AgentTile logo={tool.logo} size={40} />
       <div className="agents-desktop-name">
         <b>{tool.shortName ?? tool.name}</b>
+        {tool.id === 'deepseek-desktop' && status.kind === 'installed' && status.version && <span className="agents-version">版本 {status.version}</span>}
         {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
         {status.kind === 'not-installed' && requiresManualInstall(tool.id)
           ? <span className="agents-note">需自行安装</span>

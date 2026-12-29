@@ -3,8 +3,8 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
-import { ChoiceButton, ProgressBar } from './AgentParts'
-import { agentChatProvider, deepSeekInstalled, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
+import { ChoiceButton, DeepSeekAlternative, ProgressBar } from './AgentParts'
+import { agentChatProvider, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -22,6 +22,8 @@ function Plain({ children }: { children: ReactNode }) {
   return <span className="agents-plain">{children}</span>
 }
 
+const deepSeekOriginal = '原版使用自己的账号设置，星芒不会代填账号。'
+
 /** 卡片和管理弹窗给出同样的去处，命令行的管理弹窗保留「在终端中打开」。 */
 export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
   id: string
@@ -30,15 +32,16 @@ export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
   primary?: boolean
 }) {
   const variant = primary ? 'primary' : undefined
+  if (id === 'deepseek-desktop') return <Button variant={variant} title={deepSeekOriginal} onClick={() => onLaunch(id, 'original')}>打开原版</Button>
   if (!agentChatProvider(id)) return <Button variant={variant} onClick={() => onLaunch(id, 'original')}>打开</Button>
   const home = <Button variant={variant} onClick={() => onLaunch(id, 'home')}>在星芒里用</Button>
-  if (id === 'deepseek') return home
   if (onOpenInTerminal) return <><Button onClick={() => onOpenInTerminal(id)}>在终端中打开</Button>{home}</>
-  return <>{home}<Button onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
+  return <>{home}<Button title={id === 'deepseek' ? deepSeekOriginal : undefined} onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
 }
 
 function OpeningHint({ tool }: { tool: AgentTool }) {
-  if (tool.id === 'deepseek') return <p className="agents-opening-hint">{deepSeekInstalled}</p>
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面版，没装桌面版就打开终端。{deepSeekOriginal}</p>
+  if (tool.id === 'deepseek-desktop') return <p className="agents-opening-hint">{deepSeekOriginal}</p>
   const inChat = agentChatProvider(tool.id)
   if (tool.group === 'desktop' && !inChat) return null
   return (
@@ -134,6 +137,7 @@ export function AgentDialog(props: AgentDialogProps) {
   const showsUninstall = confirming && status.kind === 'installed'
 
   const body = (() => {
+    if (managed?.desktopUnsupported) return <DeepSeekAlternative {...props} />
     if (isBusy(status)) return <InstallSteps status={status} ownAccount={!managed} />
     switch (status.kind) {
       case 'checking': return <div className="agents-card agents-message"><Icon name="loader-circle" size={21} /><div><b>正在检测</b></div></div>
@@ -143,7 +147,7 @@ export function AgentDialog(props: AgentDialogProps) {
         if (requiresManualInstall(tool.id)) return (
           <div className="agents-card agents-message">
             <Icon name="info" size={21} />
-            <div><b>请自行安装 WorkBuddy</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
+            <div><b>请自行安装 {title}</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
           </div>
         )
         if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
@@ -162,6 +166,7 @@ export function AgentDialog(props: AgentDialogProps) {
   })()
 
   const footer = (() => {
+    if (managed?.desktopUnsupported) return null
     if (isBusy(status) && status.step === 'cancelling') return <span className="agents-background">可关闭此窗口</span>
     if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，{status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>{status.updating ? '取消更新' : '取消安装'}</Button>}</>
     switch (status.kind) {
