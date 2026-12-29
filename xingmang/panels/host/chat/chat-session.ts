@@ -40,6 +40,7 @@ import { applySelectionChange, describeMissingProvider, diffChoice, emptyChoice,
 interface RetrySlot {
   extra: DraftExtras[number]
   file?: ChatMessageAttachmentInput
+  /** 需要核对顺序且没有 file 时，只能由客户单独选一个文件填这个位置。 */
   checkOrder?: boolean
 }
 
@@ -232,12 +233,23 @@ export function isMissingImage(extra: DraftExtras[number]): boolean {
   return extra.kind === 'attachment' && (extra.name === '截图' || iconForFile(extra.name) === 'image')
 }
 
+function needsIndividualPick(slot: RetrySlot): boolean {
+  return !!slot.checkOrder && !slot.file
+}
+
 /** 只有明确选了粘贴或替换才允许图片改名。一次贴一张时，其余附件仍要补齐。 */
 function matchRetryFiles(slots: readonly RetrySlot[], added: readonly ChatMessageAttachmentInput[], replacingImages: boolean) {
   if (replacingImages && added.some(file => file.kind !== 'image')) return
   const names = toExtras(added, [])
+  const pending = slots.find(needsIndividualPick)
+  if (pending) {
+    if (replacingImages || added.length !== 1 || names[0].name !== pending.extra.name) return
+    return retryFiles(slots.map(slot => slot === pending ? { ...slot, file: added[0] } : slot))
+  }
   const available = names.map((extra, index) => ({
-    extra, file: added[index],
+    extra,
+    // 主程序给的名字也可能已经截短。连界面上都分不清的，不能让客户确认一份猜出来的顺序。
+    file: added.some((other, i) => i !== index && other.name === added[index].name) ? undefined : added[index],
     // 草稿里的名字最多 120 字，不能把文件选择框的返回顺序当成原来的顺序。
     checkOrder: names.some((other, i) => i !== index && other.name === extra.name),
   }))
@@ -767,6 +779,9 @@ export function createChatSession(options: ChatSessionOptions) {
     const { outgoing, detail } = view
     const missing = view.outgoingMissing ?? noExtras
     const replacing = source !== 'dialog'
+    const slots = outgoing.retrySlots ?? missing.map(extra => ({ extra }))
+    const individual = slots.some(needsIndividualPick)
+    if (individual && replacing) return
     if (replacing ? !missing.some(isMissingImage) : !missing.some(extra => extra.kind === 'attachment')) return
     const started = generation
     picking.add(id)
@@ -782,13 +797,17 @@ export function createChatSession(options: ChatSessionOptions) {
     if (!result.ok) return applies ? notify(result.error.customerMessage) : undefined
     const { added, canceled } = result.data
     if (canceled || !added.length) return
-    const matched = matchRetryFiles(outgoing.retrySlots ?? missing.map(extra => ({ extra })), added, replacing)
+    const matched = individual && result.data.skippedReason ? undefined : matchRetryFiles(slots, added, replacing)
     const existing = new Set([...current?.attachments ?? [], ...current?.outgoingAttachments ?? []].map(file => file.attachmentId))
     const ids = new Set(added.map(file => file.attachmentId))
-    if (!applies || !matched || ids.size !== added.length || added.some(file => existing.has(file.attachmentId))) {
-      for (const attachmentId of ids) {
-        if (!existing.has(attachmentId)) void ask(() => chat.removeAttachment({ conversationId: id, attachmentId }))
+    const valid = applies && matched && ids.size === added.length && !added.some(file => existing.has(file.attachmentId))
+    for (const attachmentId of ids) {
+      if (!existing.has(attachmentId) && !(valid && matched.files.some(file => file.attachmentId === attachmentId))) {
+        void ask(() => chat.removeAttachment({ conversationId: id, attachmentId }))
       }
+    }
+    if (!valid) {
+      if (applies && individual) return notify('请只选一个与这个位置名称相符的附件')
       if (applies) notify(replacing ? '请只选图片，数量不要超过原消息缺少的图片数' : '请一次选齐原消息需要的附件，名称和数量都要相符')
       return
     }
@@ -802,7 +821,10 @@ export function createChatSession(options: ChatSessionOptions) {
   function retryOrder(id: string, item?: ChatHeldQuestion) {
     const slots = item ? heldDetails.get(item)?.retrySlots : conversation(id)?.outgoing?.retrySlots
     if (!slots?.some(slot => slot.checkOrder)) return
+    const attachments = slots.filter(slot => slot.extra.kind === 'attachment')
+    const nextIndex = attachments.findIndex(needsIndividualPick)
     const finish = (reset: boolean) => {
+      if (!reset && nextIndex >= 0) return
       const view = item ? selectHeld(id, item) : conversation(id)
       if (!view?.outgoing || view.outgoing.retrySlots !== slots || !canHoldQuestion(view) || isBusy(view) || inFlight.has(id)) return
       const outgoing = view.outgoing
@@ -818,7 +840,8 @@ export function createChatSession(options: ChatSessionOptions) {
       }
     }
     return {
-      names: slots.flatMap(slot => slot.file ? [slot.file.name] : []),
+      names: attachments.map(slot => slot.file?.name ?? `待选 · ${slot.extra.name}`),
+      nextPosition: nextIndex < 0 ? undefined : nextIndex + 1,
       onConfirm: () => finish(false),
       onReset: () => finish(true),
     }

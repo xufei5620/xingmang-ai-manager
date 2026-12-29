@@ -2374,6 +2374,52 @@ describe('attachments', () => {
     expect(view(id)?.text).toBe('下一句')
   })
 
+  it('keeps distinct files in place and rejects ambiguous or stale picks for a single retry position', async () => {
+    const id = 'talk-1'
+    const name = '照片.png'
+    const first = { ...picture, attachmentId: 'first', name }
+    const second = { ...first, attachmentId: 'second' }
+    const report = { ...picture, attachmentId: 'report', name: '说明.txt', kind: 'text' as const, mimeType: 'text/plain' }
+    const batch = [{ ...second, attachmentId: 'b' }, { ...first, attachmentId: 'a' }, report]
+    const wrong = { ...picture, attachmentId: 'wrong', name: '其他.png' }
+    const extra = { ...first, attachmentId: 'extra' }
+    const picks = [batch, [], [wrong], [first], [second, extra], [second]]
+    const removed: string[] = []
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: {
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '按顺序处理',
+          retryExtras: [first, report, second].map(({ name }) => ({ kind: 'attachment' as const, name })),
+        },
+      }] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+      removeAttachment: async ({ attachmentId }) => {
+        removed.push(attachmentId)
+        return uiOk({ attachmentId, removed: true as const })
+      },
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id)
+    expect(view(id)?.outgoingAttachments).toEqual([report])
+    const stale = session.retryOrder(id)!
+    for (const position of [1, 1, 1, 3, 3]) {
+      expect(session.retryOrder(id)?.nextPosition).toBe(position)
+      await session.reselectRetryAttachments(id)
+    }
+    expect(removed).toEqual(['b', 'a', 'wrong', 'second', 'extra'])
+    stale.onReset()
+    stale.onConfirm()
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    session.retryOrder(id)!.onConfirm()
+    expect(sent).toHaveLength(0)
+    session.resend(id)
+    expect(sent[0].attachments).toEqual([first, report, second])
+    expect(view(id)?.text).toBe('下一句')
+  })
+
   it('does not guess between two files with the same name when retrying a restored question', async () => {
     const saved: ChatDraft = {
       conversationId: 'talk-1', text: '下一句',

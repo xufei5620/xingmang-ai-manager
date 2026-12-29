@@ -40,7 +40,7 @@ export interface OutgoingMessage {
 
 interface RetryControls {
   missing?: string
-  order?: { names: readonly string[]; onConfirm(): void; onReset(): void }
+  order?: { names: readonly string[]; nextPosition?: number; onConfirm(): void; onReset(): void }
   onReselect?(): void
   onPasteImage?(): void
   onReplaceImage?(): void
@@ -133,15 +133,17 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
 
 function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
   return (
-    <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled ? undefined : retry.onPasteImage)}>
+    <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled || retry.order ? undefined : retry.onPasteImage)}>
       {retry.order ? (
         <>
-          <span>有附件重名，请核对发送顺序</span>
+          <span>{retry.order.nextPosition ? '附件显示的名称相同，请按发送顺序逐个选择' : '有附件重名，请核对发送顺序'}</span>
           <ol aria-label="附件发送顺序">
             {retry.order.names.map((name, index) => <li key={index}>{name}</li>)}
           </ol>
           <Button variant="quiet" disabled={disabled} onClick={retry.order.onReset}>重选顺序</Button>
-          <Button variant="quiet" disabled={disabled} onClick={retry.order.onConfirm}>确认附件顺序</Button>
+          {retry.order.nextPosition
+            ? <Button variant="quiet" disabled={disabled} onClick={retry.onReselect}>选择第 {retry.order.nextPosition} 个附件</Button>
+            : <Button variant="quiet" disabled={disabled} onClick={retry.order.onConfirm}>确认附件顺序</Button>}
         </>
       ) : retry.onChangeModel ? (
         <>
