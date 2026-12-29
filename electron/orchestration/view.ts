@@ -161,6 +161,8 @@ export function buildTeamSummary(team: StoredTeamwork, summary: readonly string[
 }
 
 function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
+  const artifact = findArtifact(task)
+  const ready = task.status === 'completed' || (task.phase === 'review' && task.status !== 'skipped')
   return {
     taskId: task.plan.taskId,
     title: task.plan.title,
@@ -172,8 +174,9 @@ function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
     statusLabel: statusLabels[task.status],
     phase: task.phase,
     steps: buildSteps(task),
-    artifact: findArtifact(task),
+    artifact,
     resultSummary: task.resultSummary,
+    resultText: ready && !artifact ? task.resultText : undefined,
     executionNotice: describeExecution(task),
     customerNote: task.notes.at(-1) ?? null,
     reviews: task.reviews,

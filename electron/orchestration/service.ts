@@ -10,7 +10,7 @@ import type { TaskRollbackDomainService } from '../ui-bridge/core/task-rollback-
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import { fileKey, fingerprintFile, openProjectFolder, reopenProjectFolder, resolveFolderFile, sameContent, type FileFingerprint } from '../task-rollback/file-state'
 import type { AgentEvent, AgentFailureKind, AgentPort, AgentProvider } from './agent-port'
-import { cleanLine, cleanLines, createBlockId, readAnswerBlock, stripAnswerBlock } from './answer-block'
+import { cleanLine, cleanLines, createBlockId, createResultStream, readAnswerBlock, readResultText, stepMarkPattern, stripAnswerBlock } from './answer-block'
 import {
   TEAMWORK_LIMITS,
   type TeamworkApproval,
@@ -35,7 +35,6 @@ import {
   buildReviewPrompt,
   buildSummaryPrompt,
   buildWorkPrompt,
-  stepMarkPattern,
 } from './prompts'
 import {
   activeTasks,
@@ -127,6 +126,7 @@ interface LiveRound {
   readonly round: StoredRound
   readonly sessionId: string
   text: string
+  readonly resultStream?: ReturnType<typeof createResultStream>
   readonly granted: Map<string, GrantedAction>
   deniedCheck?: string
   /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
@@ -562,7 +562,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       round.state = 'sending'
       // 如果此刻退出，来不及收到回执，重开时仍要提示客户核对用量。
       if (round.purpose === 'plan') round.requestSent = true
-      lives.set(opened.sessionId, { lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', granted: new Map() })
+      const resultStream = !readOnly && input.task?.plan.writes.length === 0 ? createResultStream() : undefined
+      lives.set(opened.sessionId, { lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', resultStream, granted: new Map() })
       try {
         await commit(team)
       } catch (error) {
@@ -1120,10 +1121,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await commit(team)
   }
 
-  async function finishWork(team: StoredTeamwork, task: StoredTask, answer: string, blockId: string): Promise<void> {
+  async function finishWork(team: StoredTeamwork, task: StoredTask, answer: string, live: LiveRound): Promise<void> {
+    const { blockId } = live.round
     const block = readAnswerBlock(answer, blockId)
-    const spoken = cleanLine(stripAnswerBlock(answer, blockId).replace(stepMarkPattern, ' '), 80)
-    task.resultSummary = cleanLine(block?.summary, 80) || spoken || task.resultSummary || '已完成'
+    task.resultText = readResultText(answer, blockId, live.resultStream?.beforeLast()) || undefined
+    task.resultSummary = cleanLine(block?.summary, 80) || cleanLine(task.resultText, 80) || task.resultSummary || '已完成'
     task.stepsDone = task.plan.steps.length
     task.next = 'continue'
     if (task.noteWaiting) {
@@ -1225,7 +1227,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await commit(team)
     } else if (!task || task.status === 'needs-decision') await commit(team)
     else if (round.purpose === 'review') await finishReview(team, task, answer, round.blockId, live.deniedCheck)
-    else await finishWork(team, task, answer, round.blockId)
+    else await finishWork(team, task, answer, live)
   }
 
   // ---- 批准和提问 ----
@@ -1537,6 +1539,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const team = teams.get(live.teamworkId)
     if (!team) return
     if (event.type === 'text') {
+      if (event.messageId) live.resultStream?.append(event.messageId, event.delta, event.afterTool)
       live.text = (live.text + event.delta).slice(-maximumLiveText)
       const task = taskOf(team, live.round.taskId)
       if (!task || live.round.purpose === 'review') return

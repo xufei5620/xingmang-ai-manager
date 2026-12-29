@@ -49,6 +49,28 @@ function finish(turn: FakeHostedTurn, value: unknown): void {
 }
 
 describe('teamwork over the hosted chats', () => {
+  it('keeps message boundaries for the writer and marks the first text after a tool', async () => {
+    const { chats, agents, events, emit } = connect()
+    const opened = await agents.openSession({ lease, providerId: 'codex', folder, sessionId: null, access: 'ask-before-writing' })
+    if (!opened.ok) throw new Error('not opened')
+    await agents.send({ lease, sessionId: opened.sessionId, roundId: 'round-1', text: '写' })
+    const [turn] = chats.turns
+    const scope = { origin: 'teamwork', sessionRevision: 1, conversationId: opened.sessionId, turnId: turn.turnId, clientRequestId: 'round-1' } as const
+    turn.text('先查资料')
+    emit({ ...scope, type: 'step', message: { messageId: 'tool-1', turnId: turn.turnId, role: 'tool', content: '读取', status: 'completed', createdAt: new Date().toISOString() } })
+    emit({ ...scope, type: 'text', messageId: 'a', delta: '开' })
+    emit({ ...scope, type: 'text', messageId: 'a', delta: '头' })
+    emit({ ...scope, type: 'reasoning', messageId: 'r', delta: '构思' })
+    emit({ ...scope, type: 'text', messageId: 'b', delta: '结尾' })
+    turn.complete('结尾')
+    expect(events.slice(1)).toMatchObject([
+      { type: 'text', messageId: 'a', delta: '开', afterTool: true },
+      { type: 'text', messageId: 'a', delta: '头', afterTool: false },
+      { type: 'text', messageId: 'b', delta: '结尾', afterTool: false },
+      { type: 'round-completed', text: '结尾' },
+    ])
+  })
+
   it('runs from the plan to the summary', async () => {
     const { chats, agents } = connect(async (turn) => {
       const { text } = turn.input

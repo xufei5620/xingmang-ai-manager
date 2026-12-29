@@ -52,7 +52,7 @@ export interface HostedAgentsOptions {
 
 export function createHostedAgents({ chats, isOnline, getLease, platform }: HostedAgentsOptions): AgentPort {
   const listeners = new Set<(event: AgentEvent) => void>()
-  const sessions = new Map<string, UiAccountLease>()
+  const sessions = new Map<string, { lease: UiAccountLease; toolRound?: string }>()
   /** 每个对话里答应过、还没看到做完的那一次，和它是哪一步。 */
   const steps = new Map<string, Map<string, string>>()
   const refusals = new Map<string, number>()
@@ -63,11 +63,16 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
 
   function receive(event: HostedChatEvent): void {
     if (event.type === 'account-reset') return
-    const lease = sessions.get(event.conversationId)
-    if (!lease) return
+    const session = sessions.get(event.conversationId)
+    if (!session) return
+    const { lease } = session
     const scope = { sessionId: event.conversationId, roundId: event.clientRequestId }
-    if (event.type === 'text') emit({ ...scope, type: 'text', delta: event.delta })
-    else if (event.type === 'approval-opened') {
+    if (event.type === 'step' || event.type === 'approval-opened' || event.type === 'question-opened') session.toolRound = scope.roundId
+    if (event.type === 'text') {
+      const afterTool = session.toolRound === scope.roundId
+      if (afterTool) session.toolRound = undefined
+      emit({ ...scope, type: 'text', messageId: event.messageId, delta: event.delta, afterTool })
+    } else if (event.type === 'approval-opened') {
       const { request, writeTargets, fileChanges } = event
       const refused = refusals.get(event.clientRequestId) ?? 0
       const removals = readRemovals(request, fileChanges)
@@ -126,14 +131,14 @@ export function createHostedAgents({ chats, isOnline, getLease, platform }: Host
       if (sessionId !== null) {
         const resumed = await chats.resume({ lease, conversationId: sessionId, projectPath: folder })
         if (resumed.ok) {
-          sessions.set(sessionId, lease)
+          sessions.set(sessionId, { lease })
           return { ok: true, sessionId, resumed: true }
         }
         if (resumed.error.code !== 'CONVERSATION_NOT_FOUND' && resumed.error.code !== 'CONVERSATION_READ_FAILED') return { ok: false, failure: classifyChatFailure(resumed.error.code, isOnline()) }
       }
       const opened = await chats.open({ lease, providerId, projectPath: folder, permission: 'ask-every-write', ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) })
       if (!opened.ok) return { ok: false, failure: classifyChatFailure(opened.error.code, isOnline()) }
-      sessions.set(opened.data.conversationId, lease)
+      sessions.set(opened.data.conversationId, { lease })
       return { ok: true, sessionId: opened.data.conversationId, resumed: false }
     },
 

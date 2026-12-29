@@ -105,6 +105,14 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-panel-body { position: absolute; inset: 54px 0 0; }
 .teamwork-panel-body.result { inset: 54px 12px 12px; border-radius: 13px; box-shadow: 0 0 0 1px var(--line-2); overflow: hidden; }
 .teamwork-result-picture { display: block; width: 100%; height: auto; }
+.teamwork-text-result { min-width: 0; padding: 0 16px 16px; }
+.teamwork-text-result > header { position: sticky; top: 0; display: flex; align-items: center; gap: 10px; padding: 12px 0; margin-bottom: 12px; border-bottom: 1px solid var(--line); background: var(--card); }
+.teamwork-text-result > header b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.teamwork-text-result .teamwork-text { user-select: text; tab-size: 4; }
+.teamwork-text-table { display: block; max-width: 100%; white-space: pre; overflow: auto hidden; overscroll-behavior-x: contain; scrollbar-width: thin; font: 13px/1.7 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), monospace; }
+.teamwork-execution-notice { padding: 16px; background: var(--gold-fill); user-select: text; }
+.teamwork-execution-notice > .xm-button { display: flex; margin-top: 10px; }
+.teamwork-detail > :is(.teamwork-text-result, .teamwork-execution-notice) { border-radius: 13px; box-shadow: 0 0 0 1px var(--line); margin-bottom: 16px; }
 .teamwork-panel-body.files { inset: 54px 12px 12px; }
 
 .teamwork-graph { position: absolute; inset: 0; }
