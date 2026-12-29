@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { TopupOrder } from '../../../../core/billing-contract'
 import { uiErr, uiOk } from '../../../../core/common'
+import { createMockBillingService } from '../../../../core/mocks/billing-mock'
 import type { InvoiceOrder } from '../../../../core/invoice-contract'
 import type { PaymentDomainEvent, PaymentSnapshot } from '../../../../core/payment-contract'
 import type { UsageRecordsQuery, UsageRequest } from '../../../../core/usage-contract'
@@ -77,8 +78,8 @@ function controllerFixture(first: PaymentSnapshot | null = null, initialRead?: P
   const payments = {
     getCurrent: vi.fn(async (): PaymentRead => uiOk(current)),
     check: vi.fn(async () => uiOk(current ?? payment)),
-    reopen: vi.fn(async () => uiOk(current ?? payment)),
-    acknowledge: vi.fn(async () => {
+    reopen: vi.fn(async (): ReturnType<PaymentControllerOptions['payments']['reopen']> => uiOk(current ?? payment)),
+    acknowledge: vi.fn(async (): ReturnType<PaymentControllerOptions['payments']['acknowledge']> => {
       push(current && !['success', 'failed', 'expired'].includes(current.stage) ? { ...current, acknowledged: true } : null)
       return uiOk({ acknowledged: true as const })
     }),
@@ -181,6 +182,19 @@ describe('payment method names', () => {
 })
 
 describe('order mapping', () => {
+  it('returns independent order snapshots on consecutive mock reads just like the isolated bridge', async () => {
+    const { service } = createMockBillingService({
+      getScenario: () => 'ready', getSiteId: () => 'xm', getSessionRevision: () => 1,
+      getLease: () => ({ siteId: 'xm', sessionRevision: 1, userId: 7 }),
+    })
+    const first = await service.topup.listTopupOrders()
+    const next = await service.topup.listTopupOrders()
+    if (!first.ok || !next.ok || !first.data.orders.length) throw new Error('Expected an order')
+    expect(first.data.orders).toEqual(next.data.orders)
+    expect(first.data.orders).not.toBe(next.data.orders)
+    expect(first.data.orders[0]).not.toBe(next.data.orders[0])
+  })
+
   it('only continues pending orders listed for the signed-in session', () => {
     const orders = [order, { ...order, id: 8, tradeNo: 'USR8' }, { ...order, id: 7, tradeNo: 'USR7' },
       { ...order, id: 6, tradeNo: 'USR6', status: 'success' as const }]
@@ -485,6 +499,74 @@ describe('payment controller', () => {
     await f.controller.place(f.placed)
     expect(f.placed).toHaveBeenCalledTimes(1)
     expect(f.payments.acknowledge).toHaveBeenCalledExactlyOnceWith({ tradeNo: 'USR9', stage: 'expired', statusRevision: 2 })
+    f.stop()
+  })
+
+  it.each(['retry', 'another tier'] as const)('accepts the first click for %s when clearing an expired quote restores a deferred one', async mode => {
+    const earlier = { ...held, tradeNo: 'USR8', statusRevision: 4 }
+    const later = { ...held, tradeNo: 'USR9', otherConfirmableTradeNos: [earlier.tradeNo] }
+    const expired = { ...later, stage: 'expired' as const, statusRevision: 7, confirmation: undefined, canReopen: false, acknowledged: true }
+    const f = controllerFixture(earlier)
+    await flush()
+    f.controller.close()
+    f.push(later)
+    f.controller.close()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push({ ...earlier, statusRevision: 8, acknowledged: true })
+      return uiOk({ acknowledged: true as const })
+    })
+    if (mode === 'retry') {
+      f.controller.resume(later.tradeNo)
+      await flush()
+      f.push(expired)
+      expect(f.controller.getState().open).toBe(true)
+      f.controller.close(expired)
+    } else {
+      f.payments.check.mockImplementationOnce(async () => {
+        f.push(expired)
+        await Promise.resolve()
+        return uiOk(expired)
+      })
+    }
+    await Promise.all([f.controller.place(f.placed), f.controller.place(f.placed)])
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    expect(f.payments.reopen).toHaveBeenCalledTimes(mode === 'retry' ? 1 : 0)
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { tradeNo: 'USR10' } })
+    f.stop()
+  })
+
+  it('explains why retry stopped when the previous expiry could not be acknowledged', async () => {
+    const expiry = { ...payment, stage: 'expired' as const, canReopen: false }
+    const f = controllerFixture(expiry)
+    await flush()
+    let answer!: () => void
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { answer = resolve })
+      return uiErr('BACKEND_GUARD_BLOCKED', '请先核对上一笔付款。')
+    })
+    f.controller.close()
+    const retry = f.controller.place(f.placed)
+    await flush()
+    answer()
+    await retry
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('请先核对上一笔付款。')
+    expect(f.placed).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it.each(['success', 'review', 'crediting'] as const)('stops retry for a %s on an earlier order even while clearing the second expiry', async stage => {
+    const f = controllerFixture({ ...held, stage: 'expired', canReopen: false, confirmation: undefined })
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push({ ...reported, stage, statusRevision: 8 })
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close()
+    await f.controller.place(f.placed)
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: { tradeNo: reported.tradeNo, stage }, payTwice: null })
     f.stop()
   })
 
@@ -815,6 +897,25 @@ describe('payment controller', () => {
     f.stop()
   })
 
+  it.each(['dismissal', 'expired', 'failed'] as const)('does not lose the first click to a non-resumable quote’s late %s', async stage => {
+    const original = { ...held, tradeNo: 'USR-closed', canReopen: false }
+    const f = controllerFixture(original)
+    await flush()
+    f.payments.acknowledge.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      f.push(stage === 'dismissal' ? { ...original, acknowledged: true }
+        : { ...original, stage, statusRevision: 7, acknowledged: true, confirmation: undefined })
+      return uiOk({ acknowledged: true as const })
+    })
+    f.controller.close(original)
+    await f.controller.place(f.placed)
+    expect(f.placed).toHaveBeenCalledTimes(1)
+    expect(f.payments.reopen).not.toHaveBeenCalled()
+    expect(f.onKept).not.toHaveBeenCalled()
+    expect(f.payments.acknowledge).toHaveBeenCalledTimes(stage === 'dismissal' ? 1 : 2)
+    f.stop()
+  })
+
   it('keeps an incoming receipt ahead of a new order after declining a price change', async () => {
     const f = controllerFixture(held)
     await flush()
@@ -858,6 +959,90 @@ describe('payment controller', () => {
     await confirming
     expect(other).toHaveBeenCalledTimes(1)
     expect(f.payments.reopen).toHaveBeenCalledExactlyOnceWith({ tradeNo: held.tradeNo, confirm: true })
+    f.stop()
+  })
+
+  it.each(['another order', 'another confirmation', 'a receipt', 'disconnect'] as const)('ignores an old confirmation error during %s', async next => {
+    const original = { ...held, tradeNo: 'USR-closed' }
+    const f = controllerFixture(original)
+    await flush()
+    let answer!: () => void
+    f.payments.reopen.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { answer = resolve })
+      return uiErr('BACKEND_GUARD_BLOCKED', '这笔付款已变化。')
+    })
+    const pending = f.controller.confirm(original)
+    if (next === 'disconnect') f.stop()
+    else if (next === 'a receipt') f.push(arrived)
+    else {
+      f.controller.close(original)
+      if (next === 'another order') await f.controller.place(f.placed)
+    }
+    let finish!: () => void
+    let confirming: Promise<void> | undefined
+    if (next === 'another confirmation') {
+      expect(f.controller.getState().busy).toBe(false)
+      f.controller.resume(original.tradeNo)
+      await flush()
+      const current = f.controller.getState().payment
+      if (!current || !f.controller.getState().open) throw new Error('Expected a new confirmation')
+      f.payments.reopen.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { finish = resolve })
+        return uiOk(current)
+      })
+      confirming = f.controller.confirm(current)
+    }
+    answer()
+    await pending
+    expect(f.notify).not.toHaveBeenCalled()
+    if (next === 'another confirmation') {
+      expect(f.controller.getState().busy).toBe(true)
+      finish()
+      await confirming
+      expect(f.controller.getState().busy).toBe(false)
+    }
+    if (next === 'a receipt') expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived, busy: false })
+    if (next === 'another order') expect(f.controller.getState()).toMatchObject({ open: true, payment: { tradeNo: 'USR10' }, busy: false })
+    f.stop()
+  })
+
+  it('refreshes the balance and orders when a success replaces a previously displayed expiry', async () => {
+    const expired = { ...reported, stage: 'expired' as const }
+    const f = controllerFixture(expired)
+    await flush()
+    f.push(arrived)
+    f.push(expired)
+    await flush()
+    expect(f.controller.getState()).toMatchObject({ open: true, payment: arrived, newBalance: 32.5 })
+    expect(f.onSettled).toHaveBeenCalledTimes(2)
+    expect(f.onSettled).toHaveBeenLastCalledWith(arrived)
+    expect(f.controller.canRetry(expired)).toBe(false)
+    f.stop()
+  })
+
+  it('allows a newly reported receipt to be checked before the previous confirmation answers', async () => {
+    const f = controllerFixture(held)
+    await flush()
+    let open!: () => void
+    f.payments.reopen.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { open = resolve })
+      return uiOk({ ...held, stage: 'waiting' as const, confirmation: undefined })
+    })
+    const confirming = f.controller.confirm(held)
+    f.push(reported)
+    expect(f.controller.getState()).toMatchObject({ payment: reported, open: true, busy: false })
+    let check!: () => void
+    f.payments.check.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { check = resolve })
+      return uiOk(arrived)
+    })
+    const checked = f.controller.checkAgain()
+    open()
+    await confirming
+    expect(f.controller.getState()).toMatchObject({ payment: reported, open: true, busy: true })
+    check()
+    await checked
+    expect(f.controller.getState()).toMatchObject({ payment: arrived, open: true, busy: false })
     f.stop()
   })
 

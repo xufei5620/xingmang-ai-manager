@@ -1,6 +1,7 @@
 import type { BillingErrorCode, UiResult } from '../../../../core/index'
 import type { PaymentDomainEvent, PaymentSnapshot, PaymentStage } from '../../../../core/payment-contract'
 import type { UiDomainApis } from '../../bridge'
+import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { settle } from '../use-loaded'
 import type {} from './domains'
@@ -55,12 +56,13 @@ function seenStatus({ tradeNo, stage, statusRevision }: PaymentSnapshot) {
   return { tradeNo, stage, statusRevision }
 }
 
-function needsConfirmation(payment: PaymentSnapshot): boolean {
-  return payment.stage === 'unconfirmed' && payment.canReopen && !!payment.confirmation
+function hasQuote(payment: PaymentSnapshot): boolean {
+  return payment.stage === 'unconfirmed' && !!payment.confirmation
 }
 
 function awaitingPayment(payment: PaymentSnapshot): boolean {
-  return !payment.confirmation && (payment.stage === 'waiting' || payment.stage === 'confirming' || payment.stage === 'unconfirmed')
+  // 重启后不能再开窗，原来那笔未付订单的收起通知仍可能晚到。
+  return payment.stage === 'waiting' || payment.stage === 'confirming' || payment.stage === 'unconfirmed'
 }
 
 function endedWithoutPayment(stage: PaymentStage): boolean {
@@ -111,7 +113,8 @@ export function createPaymentController(options: PaymentControllerOptions) {
   const { payments, dismissed } = options
   const store = createObservable(initialState)
   let disposed = false
-  let settledTradeNo: string | null = null
+  let lastSettlement: PaymentSnapshot | null = null
+  const action = createLatestRequest()
   let placedTradeNo: string | null = null
   let resumingTradeNo: string | null = null
   let lastBalance: number | null = null
@@ -132,6 +135,11 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (!disposed) store.setState((current) => ({ ...current, ...change }))
   }
 
+  function cancelAction() {
+    action.invalidate()
+    resumingTradeNo = null
+  }
+
   function wasDismissed(payment: PaymentSnapshot): boolean {
     const last = dismissed.get(payment.tradeNo)
     if (!last || last === 'reveal') return false
@@ -145,7 +153,10 @@ export function createPaymentController(options: PaymentControllerOptions) {
     removing = payment
     const result = settle(() => payments.acknowledge(seenStatus(payment))).then((reply) => {
       if (!reply.ok) {
-        if (removing === payment) removing = null
+        if (removing === payment) {
+          removing = null
+          if (!disposed && store.getState().placing) options.notify(reply.error.customerMessage)
+        }
         if (removed?.payment === payment) removed = null
       }
       return reply.ok
@@ -164,11 +175,17 @@ export function createPaymentController(options: PaymentControllerOptions) {
     // 问着的这一会儿有了结果，或者换了一单，就不用再问了。
     const asked = store.getState().payTwice
     if (asked && (!payment || !sameStatus(asked, payment))) answerPayTwice?.(false)
-    if (!payment) return patch({ payment: null, open: false, busy: false })
+    if (!payment) {
+      cancelAction()
+      return patch({ payment: null, open: false, busy: false })
+    }
     const isNew = previous?.tradeNo !== payment.tradeNo
     const settled = isPaymentSettled(payment.stage)
     // 主程序可能先通知这笔已经过期，再回答“继续支付”。客户正在查的结果不能按旧的关闭操作收掉。
     const requested = reveal || dismissed.get(payment.tradeNo) === 'reveal' || (settled && payment.tradeNo === resumingTradeNo)
+    // 前一笔的收款结果可以先于开窗回话送到。新回执上的查询不必等原来的操作结束。
+    const superseded = (settled || mayBePaid(payment.stage)) && (!previous || !sameStatus(previous, payment))
+    if (superseded) cancelAction()
     const closed = wasDismissed(payment)
     if (requested || !closed) dismissed.delete(payment.tradeNo)
     const seen = !requested && (payment.acknowledged || closed)
@@ -187,10 +204,12 @@ export function createPaymentController(options: PaymentControllerOptions) {
     patch({
       payment,
       open: settled || !seen || wasOpen,
+      ...(superseded && { busy: false }),
       ...(isNew ? { previousBalance: lastBalance, newBalance: null } : {}),
     })
-    if (!settled || settledTradeNo === payment.tradeNo) return
-    settledTradeNo = payment.tradeNo
+    // 同一笔可能先报过期，随后才查到到账。余额和列表都要按后来的回执重读。
+    if (!settled || (lastSettlement && sameStatus(lastSettlement, payment))) return
+    lastSettlement = payment
     options.onSettled(payment)
     if (payment.stage !== 'success' || payment.kind !== 'topup') return
     void options.readBalance().then((newBalance) => {
@@ -206,11 +225,22 @@ export function createPaymentController(options: PaymentControllerOptions) {
       removing = null
       return
     }
-    if (payment && previous?.tradeNo === payment.tradeNo && !open && (awaitingPayment(previous) || needsConfirmation(previous))
+    // 收起失败或过期的订单后，主程序可能直接恢复另一笔已收起的未付单。它和空通知一样，
+    // 不撤回客户这次点击。新的报价、收款回执或主动选回的订单仍须先展示。
+    const clearing = removing ?? (acknowledging && endedWithoutPayment(acknowledging.stage) ? acknowledging : null)
+    if (clearing && !open && (!visible || visible.tradeNo === clearing.tradeNo)
+      && payment?.acknowledged && payment.canReopen && payment.tradeNo !== clearing.tradeNo
+      && (payment.stage === 'unconfirmed' || payment.stage === 'confirming') && dismissed.get(payment.tradeNo) !== 'reveal') {
+      removing = null
+      if (checkout) checkout.quiet = payment
+      else show(payment)
+      return
+    }
+    if (payment && previous?.tradeNo === payment.tradeNo && !open && awaitingPayment(previous)
       && (previous.acknowledged || wasDismissed(previous))) {
       const ended = endedWithoutPayment(payment.stage)
       if (ended || (sameStatus(previous, payment) && payment.acknowledged)
-        || (awaitingPayment(payment) && ((previous.stage === 'waiting' && payment.stage === 'confirming')
+        || (!payment.confirmation && ((previous.stage === 'waiting' && payment.stage === 'confirming')
         || (previous.stage !== 'unconfirmed' && payment.stage === 'unconfirmed')))) {
         if (ended) dismissed.set(payment.tradeNo, seenStatus(previous))
         // 充值最后一次核价会核对付款对象本身。只把同一笔未付单的关窗消息留到核价后再显示。
@@ -263,6 +293,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     })
     return () => {
       connected = false
+      cancelAction()
       answerPayTwice?.(false)
       disposed = true
       unsubscribe()
@@ -321,7 +352,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       if (latest.ok) latestRead = latest.data
       // 关掉报价只表示可以另下单。重新核对时出现另一份报价或收款结果，仍须先让客户看。
       if (latest.ok && (latest.data.tradeNo !== tradeNo
-        || (needsConfirmation(latest.data) && (!needsConfirmation(unfinished) || !sameStatus(latest.data, unfinished)))
+        || (hasQuote(latest.data) && (!hasQuote(unfinished) || !sameStatus(latest.data, unfinished)))
         || latest.data.stage === 'success' || (mayBePaid(latest.data.stage) && !sameStatus(latest.data, unfinished)))) {
         show(latest.data, true)
         return false
@@ -345,7 +376,14 @@ export function createPaymentController(options: PaymentControllerOptions) {
     patch({ placing: true })
     const before = changes
     try {
-      if (!await checkPrevious() || disposed || before !== changes) return false
+      const checked = await checkPrevious()
+      if (disposed) return false
+      if (before !== changes) {
+        const { payment, open } = store.getState()
+        if (payment && !open) options.notify('订单状态已变化，请先核对上一笔付款。')
+        return false
+      }
+      if (!checked) return false
       checkout = { quiet: null }
       await proceed?.()
       return true
@@ -385,9 +423,11 @@ export function createPaymentController(options: PaymentControllerOptions) {
 
   async function resumeQuote(tradeNo: string) {
     const before = changes
+    const active = action.begin()
     resumingTradeNo = tradeNo
     patch({ busy: true })
     const result = await settle(() => payments.reopen({ tradeNo }))
+    if (!active()) return
     resumingTradeNo = null
     if (disposed) return
     patch({ busy: false })
@@ -403,19 +443,24 @@ export function createPaymentController(options: PaymentControllerOptions) {
   async function act(call: (input: { readonly tradeNo: string }) => Promise<UiResult<PaymentSnapshot, string>>) {
     const { payment, busy } = store.getState()
     if (!payment || busy || disposed) return
+    const active = action.begin()
     patch({ busy: true })
     const before = changes
     const result = await settle(() => call({ tradeNo: payment.tradeNo }))
+    if (!active()) return
     patch({ busy: false })
+    if (disposed || before !== changes || store.getState().payment?.tradeNo !== payment.tradeNo) return
     if (result.ok) {
-      if (before === changes && store.getState().payment?.tradeNo === result.data.tradeNo) show(result.data)
+      if (result.data.tradeNo === payment.tradeNo && result.data.statusRevision >= payment.statusRevision) show(result.data)
     } else options.notify(result.error.customerMessage)
   }
 
   function close(visible?: PaymentSnapshot, { showReminder = true } = {}) {
     const { payment } = store.getState()
     if (disposed || (visible && visible !== payment)) return
-    patch({ open: false })
+    // 客户撤回后可立即重新确认。上一次查单晚回来，不能清掉新操作的忙碌状态或弹出旧错误。
+    cancelAction()
+    patch({ open: false, busy: false })
     if (!payment) return
     if (isPaymentSettled(payment.stage)) {
       patch({ payment: null })
@@ -426,7 +471,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     dismissed.set(payment.tradeNo, { stage: payment.stage, statusRevision: payment.statusRevision })
     if (mayBePaid(payment.stage)) return
     void settle(() => payments.acknowledge(seenStatus(payment)))
-    if (needsConfirmation(payment) && showReminder) return options.onKept(payment)
+    if (hasQuote(payment) && payment.canReopen && showReminder) return options.onKept(payment)
     if (payment.stage !== 'waiting') return
     void options.closePaymentWindow().catch(() => undefined)
     options.onKept(payment)
@@ -451,7 +496,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
         if (payment.otherConfirmableTradeNos?.includes(tradeNo)) void resumeQuote(tradeNo)
         return
       }
-      if (needsConfirmation(payment)) return void resumeQuote(payment.tradeNo)
+      if (hasQuote(payment) && payment.canReopen) return void resumeQuote(payment.tradeNo)
       dismissed.delete(payment.tradeNo)
       patch({ open: true })
       if (payment.canReopen) void act(payments.reopen)
@@ -461,7 +506,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     },
     async confirm(visible: PaymentSnapshot) {
       const { open, placing, payment } = store.getState()
-      if (!open || placing || visible !== payment || !needsConfirmation(visible)) return
+      if (!open || placing || visible !== payment || !hasQuote(visible) || !visible.canReopen) return
       await act(({ tradeNo }) => payments.reopen({ tradeNo, confirm: true }))
     },
     reopen: () => act(payments.reopen),
