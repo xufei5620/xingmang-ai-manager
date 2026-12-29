@@ -56,6 +56,7 @@ export interface StoredTask {
   stepsDone: number
   reviews: TeamworkReviewRound[]
   resultSummary: string | null
+  resultText?: string
   notes: string[]
   noteWaiting: boolean
   /** 主进程自己看到它改过的，不靠 AI 说。 */

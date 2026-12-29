@@ -128,6 +128,8 @@ export interface TeamworkTask {
   readonly artifact: TeamworkArtifact | null
   /** 做完时说的一句。 */
   readonly resultSummary: string | null
+  /** 完成这一项时的回答正文，保留换行。截断时末尾有提示；旧记录或没有正文时省略。 */
+  readonly resultText?: string
   /** 有未获同意的操作时，文件实况优先于 AI 的说法。 */
   readonly executionNotice?: string
   readonly customerNote: string | null

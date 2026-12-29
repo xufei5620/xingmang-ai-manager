@@ -39,6 +39,19 @@ function labels(state: TeamworkSnapshot): string[] {
 }
 
 describe('teamwork on screen', () => {
+  it('keeps the original text separate from the summary of a fileless task', () => {
+    const resultText = '  周报\n\n| 项目 | 金额 |\n| --- | --- |\n| 退款 | 15 |\n'
+    const delivery = task({ status: 'completed', artifact: null, resultSummary: '汇总完成', resultText })
+    const [shown] = toTeamwork(snapshot({ tasks: [delivery] }), null).tasks
+    expect(shown).toMatchObject({ resultText, resultSummary: '汇总完成' })
+    expect(shown.artifact).toBeUndefined()
+  })
+
+  it('keeps the review phase for inspecting an answer before accepting it', () => {
+    const delivery = task({ status: 'needs-decision', phase: 'review', artifact: null, resultText: '等待采用的原稿' })
+    expect(toTeamwork(snapshot({ tasks: [delivery] }), null).tasks[0]).toMatchObject({ phase: 'review', resultText: '等待采用的原稿' })
+  })
+
   it.each(['ask', 'accept-edits', 'auto', 'full-access'] as const)('uses the saved %s permission for the plan', (permissionMode) => {
     const plan = toTeamwork(snapshot({ status: 'awaiting-start', permissionMode }), null)
     expect(plan.permissionMode).toBe(permissionMode)

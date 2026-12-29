@@ -5,6 +5,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { ProviderMenu } from './ProviderMenu'
 import { StatusDot, type DotTone } from './StatusDot'
 import { findProvider, listReviewers } from './task-state'
+import { hasTextResult, TextResult } from './TextResult'
 import type { Teamwork, TeamworkReview, TeamworkStep, TeamworkTask } from './types'
 
 export interface TaskActions {
@@ -12,6 +13,7 @@ export interface TaskActions {
   /** 没给的不显示，下面那个也是。 */
   onReviewAgain?(taskId: string, providerId: string): void
   onOpenArtifact(taskId: string): void
+  onCopyResult?(text: string): void
   onOpenConversation?(taskId: string): void
 }
 
@@ -25,7 +27,7 @@ function findStepTone(step: TeamworkStep, task: TeamworkTask): DotTone {
   return 'waiting'
 }
 
-export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewAgain, onOpenArtifact, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
+export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewAgain, onOpenArtifact, onCopyResult, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
   const { providers } = teamwork
   const provider = findProvider(providers, task.providerId)
   const completed = task.status === 'completed'
@@ -44,6 +46,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
             </ProviderMenu>
           )}
         </header>
+        {hasTextResult(task) && <TextResult task={task} title="AI 回复" onCopyResult={onCopyResult} />}
         <ol className="teamwork-card teamwork-steps">
           {task.steps.map((step, index) => (
             <li key={step.id} className={step.status}><StatusDot tone={findStepTone(step, task)} number={index + 1} size={24} /><span>{step.title}</span></li>

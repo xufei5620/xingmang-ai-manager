@@ -10,7 +10,7 @@ import type { TaskRollbackDomainService } from '../ui-bridge/core/task-rollback-
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 import { fileKey, fingerprintFile, openProjectFolder, reopenProjectFolder, resolveFolderFile, sameContent, type FileFingerprint } from '../task-rollback/file-state'
 import type { AgentEvent, AgentFailureKind, AgentPort, AgentProvider } from './agent-port'
-import { cleanLine, cleanLines, createBlockId, readAnswerBlock, stripAnswerBlock } from './answer-block'
+import { cleanLine, cleanLines, createBlockId, readAnswerBlock, readResultText, stepMarkPattern, stripAnswerBlock } from './answer-block'
 import {
   TEAMWORK_LIMITS,
   type TeamworkApproval,
@@ -35,7 +35,6 @@ import {
   buildReviewPrompt,
   buildSummaryPrompt,
   buildWorkPrompt,
-  stepMarkPattern,
 } from './prompts'
 import {
   activeTasks,
@@ -1084,8 +1083,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function finishWork(team: StoredTeamwork, task: StoredTask, answer: string, blockId: string): Promise<void> {
     const block = readAnswerBlock(answer, blockId)
-    const spoken = cleanLine(stripAnswerBlock(answer, blockId).replace(stepMarkPattern, ' '), 80)
-    task.resultSummary = cleanLine(block?.summary, 80) || spoken || task.resultSummary || '已完成'
+    task.resultText = readResultText(answer, blockId) || undefined
+    task.resultSummary = cleanLine(block?.summary, 80) || cleanLine(task.resultText, 80) || task.resultSummary || '已完成'
     task.stepsDone = task.plan.steps.length
     task.next = 'continue'
     if (task.noteWaiting) {

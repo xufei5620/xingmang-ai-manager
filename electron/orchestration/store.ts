@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { readDirectoryEntries } from '../bounded-directory'
 import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { maximumResultLength } from './answer-block'
 import type { StoredTeamwork, TeamworkOwner } from './state'
 
 const label = '分工记录'
@@ -41,6 +42,7 @@ function isPlannedTask(value: unknown): boolean {
 
 function isStoredTask(value: unknown): boolean {
   return isRecord(value) && isPlannedTask(value.plan) && hasTexts(value, ['providerId', 'suggestedProviderId', 'lastText'])
+    && (value.resultText === undefined || (typeof value.resultText === 'string' && value.resultText.length <= maximumResultLength))
     && taskStatuses.includes(String(value.status)) && ['work', 'review'].includes(String(value.phase)) && ['work', 'continue', 'rework', 'note'].includes(String(value.next))
     && ['blockedBy', 'consented', 'notes', 'changed'].every((name) => isTextList(value[name])) && Array.isArray(value.reviews) && value.reviews.every(isRecord)
     && (value.execution === undefined || (isRecord(value.execution) && isTextList(value.execution.changed)

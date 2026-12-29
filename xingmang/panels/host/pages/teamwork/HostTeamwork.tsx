@@ -8,6 +8,7 @@ import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
+import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
 import { teamworkDraftsOf } from './drafts'
@@ -37,7 +38,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     [domains, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
-  const [tab, setTab] = useState<TeamworkTab>('graph')
+  const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
   const [, redraw] = useReducer((count: number) => count + 1, 0)
 
@@ -109,6 +110,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
       <TeamworkPage
         teamwork={toTeamwork(snapshot, rollback)}
         tab={tab}
+        onCopyResult={(text) => copyText(text, showToast)}
         result={<ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} />}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined

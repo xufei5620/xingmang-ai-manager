@@ -4,7 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openProjectFolder, type ProjectFolder } from '../task-rollback/file-state'
-import { cleanLine, closingMark, createBlockId, openingMark, readAnswerBlock, stripAnswerBlock } from './answer-block'
+import { cleanLine, closingMark, createBlockId, openingMark, readAnswerBlock, readResultText, stripAnswerBlock } from './answer-block'
 import { createFileLocks } from './file-locks'
 import { decidePermission } from './permission'
 import { buildSchedule, readPlan, readRouting, readVerdict, type SchedulableTask } from './plan'
@@ -57,6 +57,26 @@ describe('answer block', () => {
     fc.assert(fc.property(fc.string({ maxLength: 200 }), fc.jsonValue(), (noise, value) => {
       const other = createBlockId()
       expect(readAnswerBlock(`${noise}${block(other, { value })}${noise}`, id)).toBeNull()
+    }))
+  })
+
+  it('removes step lines without introducing blank rows in a table', () => {
+    const first = '| 类别 | 价格 |\r\n| --- | --- |'
+    const second = '| 儿童 | 10 |'
+    const answer = '[XM步骤 1]\r\n' + first + '\r\n[XM步骤 2]\r\n' + second + '\r\n' + block(id, { summary: '表格' })
+    expect(readResultText(answer, id)).toBe(first.replace('\r\n', '\n') + '\n' + second)
+  })
+
+  it('keeps the visible text independent of truncated or repeated metadata with random inputs', () => {
+    fc.assert(fc.property(fc.string({ unit: 'binary', maxLength: 300 }), fc.jsonValue(), (text, value) => {
+      const data = block(id, { value })
+      const body = '正文\n' + text + '\t📗'
+      const visible = readResultText(body, id)
+      expect(visible).toContain('正文\n')
+      expect(visible).toMatch(/\t📗$/)
+      expect(visible).not.toMatch(/(?![\t\n])[\p{Cc}\p{Bidi_Control}]/u)
+      expect(readResultText(body + '\n' + data + '\n' + data, id)).toBe(visible)
+      expect(readResultText(body + '\n' + data.slice(0, -4), id)).toBe(visible)
     }))
   })
 
