@@ -104,9 +104,10 @@ function assertSitesDiffer(localText, otherSiteText, name) {
   }
 }
 
-// 两次快照必须是真能读的文件。解析只为核对格式，工作流仍然比较原始字节。
-function checkExcludedFile(site, name, file) {
-  siteLabel(site)
+// 两站共用 tag。两次快照即使逐字节相同，也可能在占 tag 之后、第一次快照之前就已经撤回。
+function checkExcludedFile(site, name, file, version) {
+  const label = siteLabel(site)
+  let withdrawn
   try {
     const bytes = fs.readFileSync(file)
     if (name === 'latest.yml' || name === 'latest-mac.yml') {
@@ -114,14 +115,15 @@ function checkExcludedFile(site, name, file) {
       assertReleaseManifestPlatform(parseLatestMetadata(text, name), name)
       return
     }
-    if (name === 'service-status.json') {
-      parseReleaseWithdrawals(bytes)
-      return
-    }
+    if (name !== 'service-status.json') throw new Error()
+    withdrawn = parseReleaseWithdrawals(bytes).includes(version)
   } catch {
     // 远端响应和解析器附带的原文都不能写入工作流日志。
+    throw new PublishGuardError(`无法解析未发布站点 ${site} 的 ${name}，不能确认原件`)
   }
-  throw new PublishGuardError(`无法解析未发布站点 ${site} 的 ${name}，不能确认原件`)
+  if (withdrawn) {
+    throw new PublishGuardError(`${version} 已在未发布的${label}撤回，请核对该站的 service-status.json`)
+  }
 }
 
 function parseArguments(argv) {
@@ -137,10 +139,10 @@ function parseArguments(argv) {
 function main(argv) {
   const options = parseArguments(argv)
   if (options.excluded !== undefined) {
-    if (!options.site || !options.name || Object.keys(options).length !== 3) {
-      throw new PublishGuardError('--excluded 只和 --site、--name 一起用')
+    if (!options.site || !options.name || !options.version || Object.keys(options).length !== 4) {
+      throw new PublishGuardError('--excluded 必须和 --site、--name、--version 一起用')
     }
-    return checkExcludedFile(options.site, options.name, options.excluded)
+    return checkExcludedFile(options.site, options.name, options.excluded, options.version)
   }
   if (!options.local || !options.name) {
     throw new PublishGuardError(`用法：publish-guard.cjs --local <file> --name <${UPDATE_MANIFEST_NAMES.join('|')}> [--live <file>] [--status <file>] [--site xm|api] [--other-site <file>]`)

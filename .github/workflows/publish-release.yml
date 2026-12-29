@@ -1548,7 +1548,8 @@ jobs:
             if [ "$code" != 200 ] || [ ! -s "$file" ]; then
               echo "::error::无法读取未发布站点 $site 的 $name（HTTP $code），不能确认原件"; exit 1
             fi
-            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name"
+            # 占 tag 到批准上传之间可能隔了一夜，另一站这期间也可能撤回本版。
+            node scripts/publish-guard.cjs --site "$site" --excluded "$file" --name "$name" --version "$PACKAGE_VERSION"
             if [ "$PHASE" = after ] && ! cmp -s "$RUNNER_TEMP/excluded-$site-before-$name" "$file"; then
               echo "::error::未发布站点 $site 的 $name 内容发生变化，请立即核对"; exit 1
             fi
