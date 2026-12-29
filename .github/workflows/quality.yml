@@ -167,6 +167,13 @@ jobs:
           # every test it reached passing. Dealt from the table re-measured on
           # those three rounds, each seventh plans at 9 minutes and the same
           # rounds replay to 7.8 to 10.2.
+          #
+          # Dealt to an eighth on 2026-12-29: one file had grown from 93 to 260
+          # seconds since that table, so the seventh runner took 14.7 and 14.9
+          # minutes on #2757 and #2758 and was then killed at 15 with every
+          # test it reached passing. Dealt from the table re-measured on those
+          # rounds, each eighth plans at 9 minutes and the same rounds replay
+          # to 7.8 to 10.9.
           - shard: vitest-1
             command: npm run test:vitest:1
             timeout: 15
@@ -193,6 +200,10 @@ jobs:
             electron: true
           - shard: vitest-7
             command: npm run test:vitest:7
+            timeout: 15
+            electron: true
+          - shard: vitest-8
+            command: npm run test:vitest:8
             timeout: 15
             electron: true
           # The node --test half of `npm test`, one runner for the build and
@@ -267,7 +278,7 @@ jobs:
           # test:v2's vitest half and test:canvas need no runner of their own:
           # vitest keeps every file whose path contains one of its arguments,
           # so the `src` in test:vitest already takes in src/renderer-v2 and
-          # canvas-v2/src, and the seven shards above run all of them. A
+          # canvas-v2/src, and the eight shards above run all of them. A
           # renderer-v2 shard here ran its 152 files a second time until #1066.
           #
           # The fixture browser-checks, cut in three. app-check.mjs is two
@@ -652,7 +663,7 @@ jobs:
   # Folds the Windows shards back into the single `test` check they replaced.
   # Two things depend on that name surviving: a branch protection rule may name
   # it, and a reader scanning a pull request should still find one check that
-  # answers "is Windows green" without counting seven. It evaluates the change
+  # answers "is Windows green" without counting eight. It evaluates the change
   # scope itself, so it reports success — never "skipped" — for a
   # documentation-only change, which is what the aggregate below relies on.
   test:
@@ -825,7 +836,7 @@ jobs:
   # The vitest half of `npm test`, which macos-test used to run in front of
   # everything else it does. On the four green runs of 2026-12-26 it took 17 to
   # 18 of that job's ~31 minutes, and that job was the pipeline's wall clock.
-  # Dealt to five runners by scripts/vitest-shards.mjs like the Windows sevenths,
+  # Dealt to five runners by scripts/vitest-shards.mjs like the Windows eighths,
   # it needs nothing that is built first, so it starts right after `changes`
   # while macos-test waits for the Orca bundle. The shards are a partition of
   # the very files the whole command runs; ci-workflow-config.test.cjs pins
