@@ -27,6 +27,7 @@ function matchesDraft(draft: FirstRunPendingSendDraft, chosen: ExplicitOptions):
 export interface PendingControlOptions {
   readonly firstRun: UiDomainApi<FirstRunDomainService>
   readonly chat: Pick<ChatSession, 'getState' | 'sendFromHome' | 'reloadCatalog' | 'clearHome' | 'returnToHome'>
+  isCurrentOwner?(): boolean
   getSnapshot(): FirstRunSnapshot | null
   notify(text: string): void
   onOpenConversation(id: string): void
@@ -58,6 +59,14 @@ export function createPendingControl(options: PendingControlOptions) {
     return hasWaitingMessage(pending) ? pending : undefined
   }
 
+  // 保存修改在工具就绪时会直接发出。失败后的改动只能在客户明确重发时提交。
+  function waitingDraft(): FirstRunPendingSendDraft | null {
+    const snapshot = options.getSnapshot()
+    const pending = snapshot?.pendingSend
+    if (!pending?.canEdit || pending.phase === 'dispatch-failed' || snapshot?.installState.phase === 'ready') return null
+    return pending.draft
+  }
+
   function chosenOptions(providerId: string): ExplicitOptions {
     return toExplicitOptions(chat.getState().choices[providerId] ?? emptyChoice)
   }
@@ -84,7 +93,7 @@ export function createPendingControl(options: PendingControlOptions) {
     return (await ask(() => firstRun.commitEditPendingSend({ pendingSendId, text, ...change })))?.ok ?? false
   }
 
-  async function withdraw(): Promise<void> {
+  async function withdraw(addition = ''): Promise<void> {
     const pendingSendId = current()?.pendingSendId
     if (!pendingSendId || returned.has(pendingSendId)) return
     returned.add(pendingSendId)
@@ -93,8 +102,10 @@ export function createPendingControl(options: PendingControlOptions) {
       returned.delete(pendingSendId)
       return
     }
+    if (options.isCurrentOwner?.() === false) return
     const { text, folderId, skillIds } = result.data.returnedDraft
-    chat.returnToHome(text, folderId, skillIds)
+    // 补充要求还没提交。只合进首页草稿，不能先保存修改（工具就绪时会发送）。
+    chat.returnToHome(mergePendingText(text, addition), folderId, skillIds)
     if (result.data.snapshot.customerMessage) notify(result.data.snapshot.customerMessage)
     options.onLeavePending()
   }
@@ -133,10 +144,10 @@ export function createPendingControl(options: PendingControlOptions) {
     },
 
     /** 工具已经就绪时不能按原文存回去：存回去就会发，客户点的是取消，不能扣钱。 */
-    async cancelEdit(): Promise<void> {
+    async cancelEdit(addition = ''): Promise<void> {
       const pending = current()
       if (!pending?.draft) return
-      if (options.getSnapshot()?.installState.phase === 'ready') return withdraw()
+      if (options.getSnapshot()?.installState.phase === 'ready') return withdraw(addition)
       await commit(pending.draft.text)
     },
 
@@ -144,32 +155,36 @@ export function createPendingControl(options: PendingControlOptions) {
 
     /** 等着的时候又补了一句，并进同一条，只算一次钱。 */
     async append(text: string): Promise<boolean> {
-      const draft = current()?.draft
+      const draft = waitingDraft()
       return draft ? commit(mergePendingText(draft.text, text), chosenOptions(draft.providerId)) : false
     },
 
-    /** 还在装的时候改了型号、权限：跟着改那一条。已经就绪时存回去就会发，留到客户点“重新发送”再带上。 */
+    /** 还在装的时候改了型号、权限：跟着改那一条。 */
     async changeOptions(): Promise<void> {
-      const pending = current()
-      if (!pending?.draft || pending.phase === 'editing' || !pending.canEdit || options.getSnapshot()?.installState.phase === 'ready') return
-      await commit(pending.draft.text, chosenOptions(pending.draft.providerId))
+      const draft = waitingDraft()
+      if (draft) await commit(draft.text, chosenOptions(draft.providerId))
     },
 
-    /** 客户点了“重新发送”。型号、权限跟那一条不一样的，按现在界面上选好的交上去。 */
-    async resend(): Promise<void> {
+    /** 客户点了“重新发送”。补充的字和新选的型号、权限一起交，只发一次。 */
+    async resend(addition = ''): Promise<boolean> {
       const pending = current()
-      if (!pending?.pendingSendId || !pending.draft) return
+      if (!pending?.pendingSendId || !pending.draft || pending.phase !== 'dispatch-failed') return false
       const { pendingSendId, draft } = pending
       const failure = readSendFailure(pending)
       const chosen = chosenOptions(draft.providerId)
-      if (failure === 'model' && chosen.modelId === undefined) return notify('请先选择模型')
-      if (failure === 'permission' && chosen.permissionMode === undefined) return notify('请先选择权限')
-      const changed = failure === 'model' || failure === 'permission' || !matchesDraft(draft, chosen)
-      if (changed && pending.canEdit) {
-        await commit(draft.text, chosen)
-        return
+      if (failure === 'model' && chosen.modelId === undefined) {
+        notify('请先选择模型')
+        return false
       }
-      await ask(() => firstRun.retryDispatchPendingSend({ pendingSendId }))
+      if (failure === 'permission' && chosen.permissionMode === undefined) {
+        notify('请先选择权限')
+        return false
+      }
+      const text = mergePendingText(draft.text, addition)
+      if (text !== draft.text && !pending.canEdit) return false
+      const changed = text !== draft.text || failure === 'model' || failure === 'permission' || !matchesDraft(draft, chosen)
+      if (changed && pending.canEdit) return commit(text, chosen)
+      return (await ask(() => firstRun.retryDispatchPendingSend({ pendingSendId })))?.ok ?? false
     },
 
     /** 说不准发没发出去：主程序用原来的编号去问，不会另外发一次。 */

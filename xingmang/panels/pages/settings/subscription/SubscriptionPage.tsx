@@ -46,6 +46,7 @@ export type SubscriptionData =
       subscriptions: ReadonlyArray<CurrentSubscription>
       /** 站点不支持改扣费顺序时是 null，整块不画。 */
       preference: SubscriptionBillingPreference | null
+      preferenceStatus?: 'saving' | 'unverified'
       recentOrders: ReadonlyArray<OrderRecord>
     }
 
@@ -108,8 +109,9 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
   const [confirming, setConfirming] = useState<{ plan: PlanOption; method: PlanPaymentMethod } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
-  const { plans, subscriptions, preference, recentOrders } = data
-  const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} source={describeChargeSource(subscription, subscriptions, preference, today)} today={today} currency={quotaCurrency} />)
+  const { plans, subscriptions, preference, preferenceStatus, recentOrders } = data
+  const confirmed = preferenceStatus ? null : preference
+  const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} source={describeChargeSource(subscription, subscriptions, confirmed, today)} today={today} currency={quotaCurrency} />)
   const chosenPreference = billingPreferences.find(({ value }) => value === preference)
   const settings = (
     <>
@@ -117,7 +119,11 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
         <>
           <SettingsHeading>扣费顺序</SettingsHeading>
           <div className="rec-card plan-preference">
-            <span>{chosenPreference?.description}</span>
+            <span role="status">
+              {preferenceStatus === 'unverified'
+                ? <>还没核实，暂显示上次设置 <Button small onClick={onRetry}>重新核对</Button></>
+                : preferenceStatus === 'saving' ? '正在保存扣费顺序' : chosenPreference?.description}
+            </span>
             <Segmented label="扣费顺序" options={billingPreferences} value={preference} onChange={onPreferenceChange} />
           </div>
         </>

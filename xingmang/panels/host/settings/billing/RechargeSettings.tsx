@@ -168,7 +168,7 @@ function stopPayment(customerMessage: string) {
 function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const { billing, intent, openSection } = props
   const today = useToday()
-  const { balance, read: readBalance } = useBalance(billing)
+  const { balance, read: readBalance, refresh: refreshBalance } = useBalance(billing)
   const load = useCallback(async () => {
     const [info, capabilities] = await Promise.all([billing.topup.getTopupInfo(), billing.getCapabilities()])
     if (!info.ok) return info
@@ -316,7 +316,11 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onShowOrders={() => openSection('orders')}
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
-        onRetry={retry}
+        onRetry={() => {
+          retry()
+          refreshBalance()
+          refreshOrders()
+        }}
       />
       {flow.dialog}
       {code && (
