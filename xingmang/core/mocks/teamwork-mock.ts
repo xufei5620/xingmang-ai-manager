@@ -73,11 +73,11 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
     async saveFollowUpDraft(input) {
       const lease = options.getLease()
       if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')
-      const key = `${lease.siteId}-${lease.userId}`
-      const own = drafts.get(key) ?? new Map<string, TeamworkFollowUpDraft>()
+      const owner = `${lease.siteId}-${lease.userId}`
+      const own = drafts.get(owner) ?? new Map<string, TeamworkFollowUpDraft>()
       if (input.text) own.set(input.conversationId, input)
       else own.delete(input.conversationId)
-      drafts.set(key, own)
+      drafts.set(owner, own)
       return uiOk(null)
     },
     async create(input) {
