@@ -57,7 +57,9 @@ export interface HistoryFileChangeItem {
   readonly linesRemoved?: number
   readonly isText: boolean
   readonly diffAvailable: boolean
+  readonly hasLaterUnconfirmedEdit?: true
   readonly outsideProjectFolder: boolean
+  readonly systemOpenable?: boolean
   readonly sizeBytes?: number
 }
 

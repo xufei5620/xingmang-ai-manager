@@ -116,6 +116,47 @@ describe('native chat project folders', () => {
     expect(await service.verify(xm, item)).toBe(false)
   })
 
+  it('reconfirms only the selected legacy conversation and rejects a later workspace replacement', async () => {
+    const { deps, save, chooseFolder, store } = fixture()
+    const first = await save('one')
+    await save('two')
+    await store.update(xm, draft => {
+      for (const item of draft.conversations) item.folderIdentity = null
+    })
+    const restarted = createNativeChatFolders(deps)
+    chooseFolder.mockResolvedValue(first.projectPath)
+    const result = await restarted.selectProjectFolder({ conversationId: 'one' })
+    expect(result).toEqual({ ok: true, data: { canceled: false, folder: first.projectFolder } })
+    const { conversations } = await store.read(xm)
+    expect(conversations.map(item => item.folderIdentity)).toEqual([first.folderIdentity, null])
+    fs.renameSync(first.projectPath, first.projectPath + '-moved')
+    fs.mkdirSync(first.projectPath)
+    const after = createNativeChatFolders(deps)
+    await expect(after.confirm(xm, conversations[0], { existingOnly: true })).rejects.toThrow('PROJECT_FOLDER_NOT_FOUND')
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['account', 'directory', 'conversation'])('drops confirmation when the %s changes during the dialog', async change => {
+    const { deps, save, chooseFolder, store, state } = fixture()
+    const first = await save('one')
+    await store.update(xm, draft => { draft.conversations[0].folderIdentity = null })
+    const restarted = createNativeChatFolders(deps)
+    chooseFolder.mockImplementationOnce(async () => {
+      if (change === 'account') state.lease = { ...xm, siteId: 'api' }
+      if (change === 'directory') {
+        fs.renameSync(first.projectPath, first.projectPath + '-moved')
+        fs.mkdirSync(first.projectPath)
+      }
+      if (change === 'conversation') {
+        await store.update(xm, draft => { draft.conversations[0].projectFolder = { ...first.projectFolder, folderId: 'different' } })
+      }
+      return first.projectPath
+    })
+    expect(await restarted.selectProjectFolder({ conversationId: 'one' })).toMatchObject(change === 'account' ? switched : { ok: false })
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+    expect((await store.read(xm)).conversations[0].folderIdentity).toBeNull()
+  })
+
   it('rejects OS paths, mock input and unknown fields before entering the native chooser', async () => {
     const { service, project, chooseFolder, state } = fixture()
     const getter = vi.fn(() => 'first')

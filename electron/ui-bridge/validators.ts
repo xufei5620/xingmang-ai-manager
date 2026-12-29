@@ -26,6 +26,7 @@ import type {
   ChatInteractiveResponseInput,
   ChatMarkReadInput,
   ChatMessageAttachmentInput,
+  ChatOpenProjectFolderInput,
   ChatPermissionMode,
   ChatPlanDecision,
   ChatRemoveAttachmentInput,
@@ -556,9 +557,10 @@ function validateSelectProjectFolder(args: readonly unknown[]): ChatSelectProjec
   return conversationId !== undefined ? { conversationId } : {}
 }
 
-function validateOpenProjectFolder(args: readonly unknown[]): { readonly folderId: string } {
-  const obj = requirePlainObject(requireSingleArg(args), ['folderId'], '打开文件夹参数')
-  return { folderId: requireIdentifier(obj.folderId, '文件夹标识') }
+function validateOpenProjectFolder(args: readonly unknown[]): ChatOpenProjectFolderInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['folderId', 'conversationId'], '打开文件夹参数')
+  const folderId = requireIdentifier(obj.folderId, '文件夹标识')
+  return obj.conversationId === undefined ? { folderId } : { folderId, conversationId: requireIdentifier(obj.conversationId, '对话标识') }
 }
 
 /** 写那段字时还带着哪几样。名字里的位置由对话服务去掉。 */

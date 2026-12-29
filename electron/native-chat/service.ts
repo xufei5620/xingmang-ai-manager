@@ -18,6 +18,7 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, createConversations } from './service-conversations'
 import { buildConversationMarkdown, exportFileName } from './service-export'
+import { createChatFileMethods } from './service-files'
 import { createNativeChatFolders } from './service-folders'
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
@@ -100,9 +101,11 @@ export interface NativeChatService extends ChatDomainService {
 
 interface Host {
   currentLease(): UiAccountLease | null
-  chooseFolder(): Promise<string | null>
+  chooseFolder(confirmWorkspace?: string): Promise<string | null>
   /** Shows a folder in the file manager of the system. */
   openFolder?(directory: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
+  openFile?(file: string, windowsExecutionMode?: NativeChatRuntimeDependencies['windowsExecutionMode']): Promise<void>
+  revealFile?(file: string): void | Promise<void>
   /** Shows the save dialog and writes the file. False if the customer changed their mind. */
   saveExport?(fileName: string, markdown: string): Promise<boolean>
   /** Without it no files can be added to a message. */
@@ -160,6 +163,8 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   return createChatDomain({
     currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport,
     openFolder: options.openFolder && (directory => options.openFolder!(directory, options.windowsExecutionMode)),
+    openFile: options.openFile && (file => options.openFile!(file, options.windowsExecutionMode)),
+    revealFile: options.revealFile,
     attachments: options.attachments, history,
     questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
     drafts: options.hidden ? undefined : createNativeChatDrafts(root),
@@ -333,17 +338,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, store, drafts),
-    openProjectFolder: input => scope.scoped(async lease => {
-      checkFields(input, ['folderId'])
-      if (!deps.openFolder) reject('UNSUPPORTED')
-      const directory = take(folders.locate(lease, validId(input.folderId) ? input.folderId : reject('INVALID_INPUT')))
-      try {
-        await deps.openFolder(directory)
-      } catch {
-        reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
-      }
-      return { opened: true as const }
-    }),
+    ...createChatFileMethods({ scope, rooms, folders, store, openFolder: deps.openFolder, openFile: deps.openFile, revealFile: deps.revealFile }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
       if (!deps.saveExport) reject('UNSUPPORTED')
@@ -420,7 +415,6 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       attachments.clear()
     },
     ...attachments.methods,
-    getFileChangeDiff: unsupported, openFileChangeInSystemApp: unsupported, revealFileChangeInFolder: unsupported,
     openInNativeApp: unsupported, compactContext: unsupported,
     getVoiceInputState: unsupported, downloadVoiceModel: unsupported, cancelVoiceModelDownload: unsupported,
     openSystemMicrophoneSettings: unsupported, startVoiceInput: unsupported, stopVoiceInput: unsupported,

@@ -12,6 +12,7 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { changes, checkRoom, indexEntry, preferences, updated } from './service-conversations'
+import { fileChangeProofs } from './service-files'
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
 import type { ChatRoom, ChatRooms } from './service-rooms'
@@ -192,6 +193,7 @@ function begin(
   let progress = false
   let toolClosed = false
   let answer = ''
+  let proofs: string[] | undefined
   let terminal: NativeChatStreamResult | undefined
   let closing: Promise<void> | undefined
   let stopWork: Promise<void> | undefined
@@ -307,6 +309,7 @@ function begin(
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
+              fileChangeProofs: proofs,
               nativeTurnId, reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: openRefused && result?.status === 'failed',
               failure: result?.status === 'failed' ? result.error : undefined, startedAt,
             })
@@ -344,7 +347,9 @@ function begin(
     answer = stream.answer()
     progress = stream.hasProgress()
     room.failed = result.status === 'failed'
-    room.messages.push(...stream.messages())
+    const messages = stream.messages()
+    proofs = fileChangeProofs(room.record, messages)
+    room.messages.push(...messages)
     room.usage = stream.usage()
     // An older answer must not pass for the result of this turn.
     room.answer = result.status === 'completed' ? { text: stream.answer(), turnId: room.live.turnId } : undefined
@@ -462,6 +467,7 @@ function begin(
     startedAt = scope.now()
     stream = createNativeChatStream({
       ...context, providerId,
+      ...(origin === 'home' ? { projectPath } : {}),
       isCurrent: () => room.live?.turnId === turnId,
       emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,

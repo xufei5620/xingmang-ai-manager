@@ -9,6 +9,7 @@ import { restoreQuotaFailure } from './types'
 
 export const nativeChatIndexLimits = Object.freeze({
   bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000, skillTurns: 10_000,
+  fileChangeProofsPerConversation: 512, fileChangeProofs: 4_096,
   id: 256, requestId: 64, title: 256, preview: 80, folderIdentity: 128, label: 256, model: 256, effort: 64, projectPath: 4096,
 })
 
@@ -35,6 +36,7 @@ const firstVersionKeys = [
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
 const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
 const conversationKeys = [...thirdVersionKeys, 'skillTurns']
+const conversationKeysWithProofs = [...conversationKeys, 'fileChangeProofs']
 const currentVersion = 5
 
 function invalid(): never {
@@ -188,6 +190,15 @@ function validateSkillTurns(turns: unknown): void {
   }
 }
 
+export function isFileChangeProof(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+}
+
+export function validateFileChangeProofs(value: unknown, maximum: number): asserts value is string[] {
+  array(value, maximum)
+  if (!value.length || !value.every(isFileChangeProof) || new Set(value).size !== value.length) invalid()
+}
+
 function validateIndex(value: unknown, versionFive = true): asserts value is NativeChatIndex {
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
@@ -200,9 +211,15 @@ function validateIndex(value: unknown, versionFive = true): asserts value is Nat
   const ids = new Set<string>()
   const sessions = new Set<string>()
   let available = limits.receipts
+  let proofsLeft = limits.fileChangeProofs
   array(value.conversations, limits.conversations)
   for (const item of value.conversations) {
-    fields(item, conversationKeys)
+    const hasProofs = versionFive && isRecord(item) && Object.hasOwn(item, 'fileChangeProofs')
+    fields(item, hasProofs ? conversationKeysWithProofs : conversationKeys)
+    if (hasProofs) {
+      validateFileChangeProofs(item.fileChangeProofs, Math.min(proofsLeft, limits.fileChangeProofsPerConversation))
+      proofsLeft -= item.fileChangeProofs.length
+    }
     preferences(item)
     if (!id(item.conversationId) || ids.has(item.conversationId) || !isProvider(item.providerId)
       || (item.billingSourceKind !== 'xingmang-account' && item.billingSourceKind !== 'customer-own-credential')
@@ -235,17 +252,51 @@ function validateIndex(value: unknown, versionFive = true): asserts value is Nat
 
 // A checksum detects corruption and misplaced files. It is not proof of the
 // local writer's identity and must not be used as an access-control decision.
-function serialize(owner: Owner, index: unknown, version = currentVersion): string {
+function serialize(owner: Owner, index: unknown, version: number): string {
   const payload = { version, siteId: owner.siteId, userId: owner.userId, index }
   const checksum = createHash('sha256').update(JSON.stringify(payload)).digest('hex')
-  const content = JSON.stringify({ ...payload, checksum }) + '\n'
-  limit(Buffer.byteLength(content), limits.bytes)
-  return content
+  return JSON.stringify({ ...payload, checksum }) + '\n'
+}
+
+function indexVersion(index: NativeChatIndex): number {
+  // Version four also loses confirmed stop reasons on read and cannot carry
+  // the new receipts, even if all file proofs have already been evicted.
+  return index.conversations.some(item => item.fileChangeProofs
+    || item.lastStopReason === 'insufficient-balance' || item.lastStopReason === 'tool-exited'
+    || item.receipts.some(receipt => receipt.quota || receipt.nativeTurnDigest)) ? currentVersion : 4
+}
+
+// Each proof is fixed-width ASCII. Count the comma with each removed entry,
+// and the field name and brackets too when the last one goes. Do not touch
+// receipts or repeatedly serialize the entire eight-megabyte index.
+function withoutOldProofs(index: NativeChatIndex, excess: number): NativeChatIndex {
+  const conversations = index.conversations.map(item => ({ ...item }))
+  for (const item of [...conversations].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))) {
+    const proofs = item.fileChangeProofs
+    if (!proofs) continue
+    const drop = Math.ceil(excess / (JSON.stringify(proofs[0]).length + 1))
+    if (drop < proofs.length) {
+      item.fileChangeProofs = proofs.slice(drop)
+      break
+    }
+    excess -= JSON.stringify({ fileChangeProofs: proofs }).length - 1
+    delete item.fileChangeProofs
+    if (excess <= 0) break
+  }
+  return { ...index, conversations }
 }
 
 export function encodeNativeChatIndex(owner: Owner, index: NativeChatIndex): string {
   validateIndex(index)
-  return serialize(owner, index)
+  const version = indexVersion(index)
+  const content = serialize(owner, index, version)
+  const excess = Buffer.byteLength(content) - limits.bytes
+  if (excess <= 0) return content
+  if (version === 4) throw new NativeChatIndexError('limit')
+  const reduced = withoutOldProofs(index, excess)
+  const next = serialize(owner, reduced, indexVersion(reduced))
+  limit(Buffer.byteLength(next), limits.bytes)
+  return next
 }
 
 // Checks nothing beyond what it needs: the result is validated like any other.

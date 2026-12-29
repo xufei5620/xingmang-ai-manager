@@ -234,7 +234,7 @@ interface PatchChange {
  * that needs any of that is not taken apart here, so that we never name fewer
  * files than it changes.
  */
-function patchChanges(input: unknown): PatchChange[] | null {
+export function patchChanges(input: unknown): PatchChange[] | null {
   if (typeof input !== 'string' || input.length > 262_144) return null
   const lines = input.trim().split(/\r?\n/)
   if (lines.length < 3 || lines[0] !== '*** Begin Patch' || lines.pop() !== '*** End Patch') return null

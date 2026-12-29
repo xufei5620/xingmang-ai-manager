@@ -37,8 +37,10 @@ export interface HostConversationProps {
   onNotify(text: string): void
 }
 
-/** 系统里双击就能打开看的。程序、脚本不在里面，免得 AI 写的东西被一点就运行。 */
-const openableExtensions = /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i
+/** 仅供没有主程序判定的旧记录使用。 */
+function legacySystemOpenable(path: string): boolean {
+  return /\.(?:xlsx?|csv|md|txt|png|jpe?g|gif|webp|pdf|docx?|pptx?)$/i.test(path)
+}
 
 export function HostConversation(props: HostConversationProps) {
   return <ConversationVisit key={props.conversationId} {...props} />
@@ -122,7 +124,7 @@ function ConversationVisit(props: HostConversationProps) {
       questionLog={view?.questionLog}
       rechargedBalanceLabel={view?.rechargedBalanceLabel}
       diffs={view?.diffs ?? {}}
-      isSystemOpenable={(path) => openableExtensions.test(path)}
+      isSystemOpenable={legacySystemOpenable}
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
