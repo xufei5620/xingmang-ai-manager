@@ -467,14 +467,6 @@ export function selectCodexDesktopProcessesForPackage(
   ))
 }
 
-export function selectRootProcessIds(entries: WindowsProcessEntry[]): number[] {
-  const processIds = new Set(entries.map((entry) => entry.processId))
-  const roots = entries
-    .filter((entry) => !processIds.has(entry.parentProcessId))
-    .map((entry) => entry.processId)
-  return roots.length ? roots : entries.map((entry) => entry.processId)
-}
-
 function errorMessage(reason: unknown): string | null {
   if (reason instanceof Error && reason.message.trim()) return reason.message.trim()
   if (typeof reason === 'string' && reason.trim()) return reason.trim()

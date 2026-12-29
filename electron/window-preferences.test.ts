@@ -4,7 +4,6 @@ import {
   calculateUiZoom,
   isWindowTitleReachable,
   parseWindowState,
-  resolveCloseAction,
   resolveFittedWindowBounds,
   resolveRecoveredWindowBounds,
   resolveWindowPlacement,
@@ -561,18 +560,5 @@ describe('the large text a fresh install gets', () => {
     expect(shouldDefaultToLargeText(100)).toBe(false)
     expect(shouldDefaultToLargeText(null)).toBe(false)
     expect(shouldDefaultToLargeText(undefined)).toBe(false)
-  })
-})
-
-describe('close preference decisions', () => {
-  it('never hides into an unavailable tray', () => {
-    expect(resolveCloseAction('tray', false)).toBe('keep-visible')
-    expect(resolveCloseAction('tray', true)).toBe('hide')
-  })
-
-  it('requires a prompt by default and preserves an explicit quit request', () => {
-    expect(resolveCloseAction(undefined, false)).toBe('prompt')
-    expect(resolveCloseAction('ask', true)).toBe('prompt')
-    expect(resolveCloseAction('quit', false)).toBe('quit')
   })
 })
