@@ -44,6 +44,8 @@ function isStoredTask(value: unknown): boolean {
     && taskStatuses.includes(String(value.status)) && ['work', 'review'].includes(String(value.phase)) && ['work', 'continue', 'rework', 'note'].includes(String(value.next))
     && ['blockedBy', 'consented', 'notes', 'changed'].every((name) => isTextList(value[name])) && Array.isArray(value.reviews) && value.reviews.every(isRecord)
     && (value.execution === undefined || (isRecord(value.execution) && isTextList(value.execution.changed)
+      && (value.execution.deleted === undefined || isTextList(value.execution.deleted))
+      && (value.execution.previous === undefined || typeof value.execution.previous === 'boolean')
       && isTextList(value.execution.denied) && typeof value.execution.uncertain === 'boolean'))
     && ['stage', 'automaticReworks', 'stepsDone'].every((name) => Number.isSafeInteger(value[name]))
     && ['removed', 'noteWaiting', 'contextOmitted', 'unchecked'].every((name) => typeof value[name] === 'boolean')

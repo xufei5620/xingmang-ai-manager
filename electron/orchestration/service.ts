@@ -49,7 +49,7 @@ import {
   type StoredTeamwork,
 } from './state'
 import { createTeamworkStore, type TeamworkStore } from './store'
-import { buildSnapshot, buildTeamSummary, canWork, describeDenial, findStartBlock, resolveTeamStatus, type OpenRequests } from './view'
+import { buildSnapshot, buildTeamSummary, canWork, describeDenial, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, type OpenRequests } from './view'
 
 const unclosedNotice = '未能确认程序已完全停止，继续前请先查看文件。'
 const maximumListedFiles = 200
@@ -126,7 +126,7 @@ interface LiveRound {
   readonly sessionId: string
   text: string
   readonly granted: Map<string, GrantedAction>
-  deniedCheck?: boolean
+  deniedCheck?: string
   /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
   toolClosed?: boolean
 }
@@ -255,6 +255,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   /** 从上面那张表里拿掉了、正在等对话那边回话的。 */
   const stopping = new Map<string, LiveRound>()
   const approvals = new Map<string, PendingApproval>()
+  // 撤销比较整组开始时的版本。本次汇报只跟这一项接手时比，不把文件指纹放进分工记录。
+  const initialVersions = new WeakMap<StoredTask, Map<string, FileFingerprint | null>>()
   const questions = new Map<string, PendingQuestion>()
   /** 正停着等客户的那几组：是哪一次、在等哪几件。运行到一半的重新打开就算停止，不用存。 */
   const waits = new Map<string, { readonly stopId: string; readonly items: ReadonlySet<string> }>()
@@ -582,9 +584,69 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   // ---- 一轮结束 ----
 
-  function noteChange(task: StoredTask, relative: string): void {
+  function versionsOf(task: StoredTask): Map<string, FileFingerprint | null> {
+    let versions = initialVersions.get(task)
+    if (!versions) {
+      versions = new Map()
+      initialVersions.set(task, versions)
+    }
+    return versions
+  }
+
+  async function versionBeforeWrite(team: StoredTeamwork, task: StoredTask, target: ResolvedFileAction['file']): Promise<FileFingerprint | null | undefined> {
+    const versions = versionsOf(task)
+    if (versions.has(target.key)) return versions.get(target.key)
+    const record = task.execution
+    // 命令先改过，或中途重开过，不能把中间版本冒充这轮的原件。
+    if (record && (record.changed.includes(target.relative) || record.deleted?.includes(target.relative))) return undefined
+    try {
+      const current = resolveFolderFile(reopenProjectFolder(team.folder), target.relative)
+      const before = await fingerprintFile(current.absolute, maximumComparisonBytes)
+      versions.set(target.key, before)
+      return before
+    } catch {
+      return undefined
+    }
+  }
+
+  function clearFileResult(task: StoredTask, relative: string): void {
+    const record = task.execution
+    if (!record) return
+    record.changed = record.changed.filter((name) => name !== relative)
+    if (record.deleted) record.deleted = record.deleted.filter((name) => name !== relative)
+  }
+
+  function noteChange(task: StoredTask, relative: string, deleted = false): void {
     if (!task.changed.includes(relative)) task.changed.push(relative)
-    if (task.execution && !task.execution.changed.includes(relative)) task.execution.changed.push(relative)
+    const record = task.execution
+    if (!record) return
+    if (deleted) {
+      record.changed = record.changed.filter((name) => name !== relative)
+      record.deleted ??= []
+      if (!record.deleted.includes(relative)) record.deleted.push(relative)
+    } else {
+      if (record.deleted) record.deleted = record.deleted.filter((name) => name !== relative)
+      if (!record.changed.includes(relative)) record.changed.push(relative)
+    }
+  }
+
+  async function recordFileResult(team: StoredTeamwork, task: StoredTask, relative: string, before: FileFingerprint | null | undefined): Promise<void> {
+    if (before !== undefined) {
+      try {
+        const file = resolveFolderFile(reopenProjectFolder(team.folder), relative)
+        const after = await fingerprintFile(file.absolute, maximumComparisonBytes)
+        // 超过内容核对上限时，仅凭修改时间不能说改过或没改。
+        if (!before || !after || before.size !== after.size || (before.sha256 && after.sha256)) {
+          if (sameContent(before, after)) clearFileResult(task, relative)
+          else noteChange(task, relative, after === null)
+          return
+        }
+      } catch {
+        // 文件已无法核对，不能继续沿用上一步的结论。
+      }
+    }
+    clearFileResult(task, relative)
+    if (task.execution) task.execution.uncertain = true
   }
 
   /** 答应过的写入和命令都去磁盘上核对一遍；不听 AI 说改没改。 */
@@ -592,13 +654,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const task = taskOf(team, live.round.taskId)
     for (const change of action.changes) {
       try {
-        const changed = await recorder.settleWrite(team.teamworkId, change.changeId)
-        if (!task) continue
-        if (change.before !== undefined) {
-          const file = resolveFolderFile(reopenProjectFolder(team.folder), change.relative)
-          const after = await fingerprintFile(file.absolute, maximumComparisonBytes)
-          if (!sameContent(change.before, after)) noteChange(task, change.relative)
-        } else if (changed) noteChange(task, change.relative)
+        await recorder.settleWrite(team.teamworkId, change.changeId)
+        if (task) await recordFileResult(team, task, change.relative, change.before)
       } catch (error) {
         if (task?.execution) task.execution.uncertain = true
         report('teamwork-settle-failed', error)
@@ -621,8 +678,17 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     const holder = holderOf(team, task)
     const collided = new Set<string>()
-    for (const { relative } of check.changed) {
-      noteChange(task, relative)
+    const versions = versionsOf(task)
+    for (const { relative, operation } of check.changed) {
+      // 命令扫描只知道名字和操作。只有本轮获准写过、留过指纹的文件，才能再比内容。
+      const key = fileKey(relative)
+      const before = versions.get(key)
+      if (before) await recordFileResult(team, task, relative, before)
+      else if (before === null && operation === 'deleted') clearFileResult(task, relative)
+      else {
+        if (operation === 'created' && !task.execution?.deleted?.includes(relative)) versions.set(key, null)
+        noteChange(task, relative, operation === 'deleted')
+      }
       const other = locks.holderOf(lockKey(team, resolveKey(team, relative)))
       if (other !== null && other !== holder) collided.add(other)
       else locks.acquire(holder, [lockKey(team, resolveKey(team, relative))])
@@ -823,7 +889,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function startWork(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost'] = 'use-new'): Promise<void> {
     const purpose = task.next
-    if (purpose === 'work' || purpose === 'note') task.execution = { changed: [], denied: [], uncertain: false }
+    if (purpose === 'work' || purpose === 'note') {
+      task.execution = { changed: [], denied: [], uncertain: false }
+      initialVersions.delete(task)
+    }
     task.phase = 'work'
     task.status = purpose === 'rework' ? 'reworking' : 'running'
     task.interruption = null
@@ -866,6 +935,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function completeTask(team: StoredTeamwork, task: StoredTask): Promise<void> {
+    initialVersions.delete(task)
     task.status = 'completed'
     task.phase = 'work'
     task.interruption = null
@@ -1019,11 +1089,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     else await completeTask(team, task)
   }
 
-  async function finishReview(team: StoredTeamwork, task: StoredTask, answer: string, blockId: string, deniedCheck: boolean): Promise<void> {
+  async function finishReview(team: StoredTeamwork, task: StoredTask, answer: string, blockId: string, deniedCheck?: string): Promise<void> {
     const reading = readVerdict(readAnswerBlock(answer, blockId))
     const review = task.reviews.at(-1)
     if (review) task.reviews[task.reviews.length - 1] = deniedCheck && reading?.verdict === 'passed'
-      ? { ...review, verdict: 'failed', summary: '有检查命令未获同意，未能完整检查。' }
+      ? { ...review, verdict: 'failed', summary: deniedCheck }
       : { ...review, verdict: reading?.verdict ?? 'unreadable', summary: reading?.summary || null }
     if (!reading) {
       // 读不出来不自动重查，免得再花一次钱。
@@ -1074,7 +1144,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await pump(team)
       return
     }
-    if (team.status === 'completed') await resumeRecord(team)
+    if (team.status === 'completed') {
+      await resumeRecord(team)
+      for (const task of activeTasks(team)) {
+        if (task.execution) task.execution.previous = true
+      }
+    }
     team.status = 'running'
     team.summary = []
     for (const task of reopened) {
@@ -1098,11 +1173,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     else if (round.purpose === 'summary') await finishTeam(team, cleanLines(readAnswerBlock(answer, round.blockId)?.summary, 3, 400))
     else if (round.purpose === 'extra-review') {
       const reading = readVerdict(readAnswerBlock(answer, round.blockId))
-      if (reading) await recordExtraReview(team, round, reading.verdict === 'passed' ? 'passed' : 'needs-changes', reading.summary || null)
+      if (live.deniedCheck && reading?.verdict === 'passed') await recordExtraReview(team, round, 'failed', live.deniedCheck)
+      else if (reading) await recordExtraReview(team, round, reading.verdict === 'passed' ? 'passed' : 'needs-changes', reading.summary || null)
       else await recordExtraReview(team, round, 'failed', '未能读取检查结果，请重新检查。')
       await commit(team)
     } else if (!task || task.status === 'needs-decision') await commit(team)
-    else if (round.purpose === 'review') await finishReview(team, task, answer, round.blockId, live.deniedCheck === true)
+    else if (round.purpose === 'review') await finishReview(team, task, answer, round.blockId, live.deniedCheck)
     else await finishWork(team, task, answer, round.blockId)
   }
 
@@ -1208,16 +1284,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         customerAcceptedEdit: accepted.edits[file.key],
       })
       if (prepared.ok) {
-        // 撤销记录比较的是整个任务开始时的版本。追问重写同一个文件时，要跟这次允许前的版本比。
-        let before: FileFingerprint | null | undefined
-        if (operation === 'write' && task.changed.includes(file.relative) && !task.execution?.changed.includes(file.relative)) {
-          try {
-            before = await fingerprintFile(file.absolute, maximumComparisonBytes)
-          } catch {
-            if (task.execution) task.execution.uncertain = true
-          }
-        }
-        changes.push({ changeId: prepared.changeId, relative: destination?.relative ?? file.relative, before })
+        const target = destination ?? file
+        changes.push({ changeId: prepared.changeId, relative: target.relative, before: await versionBeforeWrite(team, task, target) })
         continue
       }
       for (const { changeId } of changes) await recorder.settleWrite(team.teamworkId, changeId).catch((error) => report('teamwork-settle-failed', error))
@@ -1258,6 +1326,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await settleAction(team, live, { changes, commandRunId: null })
   }
 
+  function recordDenial(task: StoredTask, notice: string, replied: boolean): void {
+    const execution = task.execution ??= { changed: [], denied: [], uncertain: true }
+    if (!replied) execution.uncertain = true
+    if (!execution.denied.includes(notice) && execution.denied.length < 8) execution.denied.push(notice)
+  }
+
   async function handleApproval(team: StoredTeamwork, live: LiveRound, event: Extract<AgentEvent, { type: 'approval-requested' }>): Promise<void> {
     const task = taskOf(team, live.round.taskId)
     const mayChange = task !== null && live.round.purpose !== 'review' && team.status === 'running'
@@ -1271,7 +1345,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       incomplete: event.incomplete,
     })
     if (decision.verdict === 'deny') {
-      await answerPort(live, event.approvalId, false, decision.reason)
+      const replied = await answerPort(live, event.approvalId, false, decision.reason)
+      if (live.round.purpose === 'review' || live.round.purpose === 'extra-review') {
+        live.deniedCheck = '系统未执行这一步，未能完整检查。'
+        if (task) {
+          recordDenial(task, live.deniedCheck, replied)
+          await commit(team)
+        }
+      }
       return
     }
     if (decision.verdict === 'allow-after-copy') {
@@ -1325,6 +1406,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     } finally {
       await recorder.settleWrite(team.teamworkId, prepared.changeId)
     }
+    versionsOf(task).set(copy.key, null)
     noteChange(task, copy.relative)
     task.consented = [...task.consented, copy.key]
     addEntry(team, { kind: 'notice', icon: 'copied', text: `已复制「${file.relative}」，将修改「${copy.relative}」` })
@@ -1339,12 +1421,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const names = files.map(({ file }) => file.relative)
     if (choice === 'deny') {
       const replied = await answerPort(live, portApprovalId, false, '客户没有同意这次操作。')
-      const execution = task.execution ??= { changed: [], denied: [], uncertain: true }
-      if (!replied) execution.uncertain = true
-      const notice = describeDenial(pending.view)
-      if (!execution.denied.includes(notice) && execution.denied.length < 8) execution.denied.push(notice)
-      if (live.round.purpose === 'review') live.deniedCheck = true
-      if (decision.verdict === 'ask' && decision.kind === 'delete') addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
+      // 第二次确认显示的是文件大小，实际请求仍可能是删除。
+      const deleting = decision.verdict === 'ask' && decision.kind === 'delete'
+      recordDenial(task, describeDenial(deleting ? { ...pending.view, kind: 'delete' } : pending.view), replied)
+      if (live.round.purpose === 'review') live.deniedCheck = '有检查命令未获同意，未能完整检查。'
+      if (deleting) addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
       if (pending.view.kind === 'oversized-file') addEntry(team, { kind: 'notice', icon: 'skipped', text: `已跳过「${names.join('、')}」` })
       return
     }
@@ -1798,10 +1879,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
         if (team.revision !== revision) return stale()
         if (team.status !== 'completed' || suspended) return unavailable
-        const tasks = activeTasks(team).filter((task) => task.status === 'completed')
-        const changed = tasks.sort((a, b) => Number(b.plan.taskId === team.primaryTaskId) - Number(a.plan.taskId === team.primaryTaskId))
-          .flatMap((task) => task.changed)
-        if (!changed.some((file) => /\.html?$/i.test(file))) return unavailable
+        const primary = taskOf(team, primaryTaskId(team))
+        if (!primary || primary.status !== 'completed') return unavailable
+        const artifact = findArtifact(primary)
+        if (!artifact?.exists || artifact.kind !== 'web-page') return unavailable
+        const changed = activeTasks(team).filter((task) => task.status === 'completed').flatMap((task) => task.changed)
         // 界面只看当前结果，不把上一次打开的图片缓存给下一次登录或撤销后的版本。
         drawing?.abort()
         drawing = controller
@@ -1818,11 +1900,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         const files = new Set(data.files.filter((file) => file.rollbackStatus !== 'rolled-back' && file.operation !== 'deleted'
           && !file.modifiedByCustomerAfterTask && !file.subsequentAiEdits.length && file.cannotRollbackCode !== 'already-rolled-back'
           && file.cannotRollbackCode !== 'task-still-running').map((file) => file.relativeLocation))
-        const request = await buildResultPreview(folder, changed.filter((file) => files.has(file)), signal)
+        const request = await buildResultPreview(folder, changed.filter((file) => files.has(file)), signal, artifact.location)
         if (!current() || !request) return unavailable
         const { bytes, mimeType, width, height } = await drawResult(request)
         if (!isCurrent(lease)) return changedAccount
-        if (!current()) return unavailable
+        if (!current() || !request.isComplete()) return unavailable
         return { ok: true, data: { url: `data:${mimeType};base64,${bytes.toString('base64')}`, width, height } }
       } catch {
         // 预览失败只给打开文件夹的入口，不把网页内容或本地位置带入错误信息。

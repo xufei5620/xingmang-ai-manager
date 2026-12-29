@@ -61,7 +61,14 @@ export interface StoredTask {
   /** 主进程自己看到它改过的，不靠 AI 说。 */
   changed: string[]
   /** 从本次要求开始计，继续、退回和检查沿用。changed 是整组历史，不能拿来回答这次改了什么。 */
-  execution?: { changed: string[]; denied: string[]; uncertain: boolean }
+  execution?: {
+    changed: string[]
+    deleted?: string[]
+    denied: string[]
+    uncertain: boolean
+    /** 追问只交给其他项时，原记录仍在本项可查，不再进入这一次的总结。 */
+    previous?: boolean
+  }
   lastText: string
   contextOmitted: boolean
   unchecked: boolean

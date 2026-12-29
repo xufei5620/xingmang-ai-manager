@@ -52,6 +52,59 @@ describe('teamwork result preview', () => {
     expect((await buildResultPreview(folder, files, stop.signal))?.page).toBe('z.html')
   })
 
+  it('uses only the selected result and never substitutes an available index', async () => {
+    const files = ['index.html', '网站/report.htm', 'empty.html', 'deleted.html', 'app.js', '.private.html']
+    for (const name of ['index.html', '网站/report.htm', 'app.js', '.private.html', 'outside.html']) write(name)
+    write('empty.html', '')
+    const prepare = (page: string) => buildResultPreview(folder, files, stop.signal, page)
+    expect((await prepare('网站/report.htm'))?.page).toBe('网站/report.htm')
+    for (const page of ['empty.html', 'deleted.html', 'app.js', '.private.html', 'outside.html', '']) {
+      expect(await prepare(page), page).toBeNull()
+    }
+  })
+
+  it('requires both the referenced script and style to be in the approved sibling snapshot', async () => {
+    const page = '网站/index.html'
+    const css = '网站/样式.css'
+    const script = '网站/app.js'
+    write(page, `<LINK href='./%E6%A0%B7%E5%BC%8F.css?v=1' rel="StyleSheet">
+      <div id="root"></div><script defer SRC = ./app.js#start></script>`)
+    write(css)
+    write(script)
+    for (const files of [[page, css], [page, script], [page]]) {
+      expect(await buildResultPreview(folder, files, stop.signal, page)).toBeNull()
+    }
+    const request = await buildResultPreview(folder, [page, css, script], stop.signal, page)
+    expect(request?.isComplete()).toBe(true)
+  })
+
+  it('does not substitute an allowed sibling for an unavailable reference', async () => {
+    const files = ['网站/index.html', '网站/app.js', 'app.js']
+    for (const name of files) write(name)
+    for (const src of ['../app.js', 'https://example.invalid/app.js', 'unknown.mjs', '%zz.js']) {
+      write(files[0], `<script type="module" src="${src}"></script>`)
+      expect(await buildResultPreview(folder, files, stop.signal), src).toBeNull()
+    }
+  })
+
+  it('ignores inline content, commented references and unrelated links', async () => {
+    write('index.html', `<!-- <link rel="stylesheet" href="draft.css"> -->
+      <link rel="icon" href="logo.ico"><style>body { color: red }</style>
+      <script data-src="lazy.js">const sample = '<link rel="stylesheet" href="notes.css">'</script>`)
+    expect((await buildResultPreview(folder, ['index.html'], stop.signal))?.page).toBe('index.html')
+  })
+
+  it.each(['chunk.js', 'modules/lazy.mjs', 'theme.CSS'])('keeps the result incomplete after the page requests missing %s', async (name) => {
+    write('index.html')
+    const request = await buildResultPreview(folder, ['index.html'], stop.signal)
+    if (!request) throw new Error('missing preview')
+    expect(request.hasFile('favicon.ico')).toBe(false)
+    expect(request.isComplete()).toBe(true)
+    expect(request.hasFile(name)).toBe(false)
+    expect(request.hasFile('index.html')).toBe(true)
+    expect(request.isComplete()).toBe(false)
+  })
+
   it('skips an empty page instead of drawing a blank preview', async () => {
     write('index.html', '')
     write('other.htm')
@@ -111,6 +164,7 @@ describe('teamwork result preview', () => {
     expect(await preparing).toBeNull()
     expect(await buildResultPreview(folder, ['index.html'], stop.signal)).toBeNull()
     expect(request.hasFile('index.html')).toBe(false)
+    expect(request.isComplete()).toBe(false)
     await expect(request.readFile('index.html')).rejects.toThrow()
   })
 })
