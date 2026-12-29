@@ -1291,10 +1291,41 @@ describe('words that were not sent', () => {
 
     it('name the project a new conversation was to be in once there are words for it, not before', async () => {
       const { session, handed } = await openWithChoices()
-      session.startIn({ projectId: 'p1', name: '网店' })
+      session.startIn({ providerId: 'codex', projectId: 'p1', name: '网店' })
       expect(handed).toEqual([])
       session.setHomeText('整理')
       expect(handed.at(-1)).toEqual({ conversationId: null, text: '整理', extras: [folder] })
+    })
+
+    it('never treats a restored folder label as permission to use a matching project', async () => {
+      const first = await openWithChoices()
+      await first.session.browseFolder()
+      first.session.setHomeText('只给手选的网店')
+      const { session, createConversation } = await openWithChoices([first.handed.at(-1)!])
+      const project = { providerId: 'codex', projectId: 'p2', name: folder.name }
+      session.startIn(project)
+      expect(session.getState()).toMatchObject({ homeText: '只给手选的网店', homeMissing: [folder], startProject: null })
+      expect(await session.sendFromHome()).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
+      session.startIn(project, true)
+      expect(session.getState()).toMatchObject({ homeMissing: [], startProject: project })
+    })
+
+    it('keeps a late restored folder unconfirmed even if a project was suggested before the read finished', async () => {
+      let finish!: () => void
+      const { session, createConversation } = await openWithDrafts([], {
+        listDrafts: () => new Promise(resolve => {
+          finish = () => resolve(uiOk({ owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '旧稿', extras: [folder] }] }))
+        }),
+      })
+      const project = { providerId: 'codex', projectId: 'p2', name: folder.name }
+      session.startIn(project)
+      finish()
+      await settle()
+      session.startIn(project)
+      expect(session.getState()).toMatchObject({ homeText: '旧稿', homeMissing: [folder], startProject: null })
+      expect(await session.sendFromHome()).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
     })
 
     it('are written down by kind and name only, even before or after words', async () => {
@@ -1698,7 +1729,7 @@ describe('skills that go with one message', () => {
 })
 
 describe('a new conversation in a project of a tool', () => {
-  const shop = { projectId: 'p1', name: '网店' }
+  const shop = { providerId: 'codex', projectId: 'p1', name: '网店' }
 
   async function openTalk(chat: Partial<ChatBridgeService> = {}) {
     const opened = await open({ selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f1', displayName: '账本', isDefaultWorkspace: false } }), ...chat })
@@ -1735,7 +1766,7 @@ describe('a new conversation in a project of a tool', () => {
     const { session } = await openTalk()
     const place = () => [session.getState().startProject?.projectId ?? null, session.getState().folderId]
     session.startIn(shop)
-    session.startIn({ projectId: 'p2', name: '对账' })
+    session.startIn({ providerId: 'codex', projectId: 'p2', name: '对账' })
     expect(place()).toEqual(['p2', null])
     session.startIn(null)
     expect(place()).toEqual([null, null])
@@ -1766,10 +1797,80 @@ describe('a new conversation in a project of a tool', () => {
     expect(session.getState()).toMatchObject({ startProject: null, homeText: '整理', homeMissing: [{ kind: 'folder', name: '网店' }] })
     // 在首页点发送会放进新文件夹，客户看过那一句以前发不出去。
     expect(await session.sendFromHome()).toBeUndefined()
-    session.startIn({ projectId: 'p2', name: '对账' })
+    session.startIn({ providerId: 'codex', projectId: 'p2', name: '对账' })
     expect(session.getState()).toMatchObject({ startProject: null, homeMissing: [{ name: '网店' }] })
     session.startIn(shop)
     expect(session.getState()).toMatchObject({ startProject: shop, homeMissing: [] })
+  })
+
+  it('does not reconnect a draft to a different project with the same name', async () => {
+    const { session, createConversation } = await openTalk()
+    session.startIn(shop)
+    session.setHomeText('只写给原来的项目')
+    session.leaveProject()
+    session.startIn({ ...shop, projectId: 'p2' })
+    expect(session.getState()).toMatchObject({ startProject: null, homeText: '只写给原来的项目', homeMissing: [{ kind: 'folder', name: shop.name }] })
+    expect(await session.sendFromHome('codex')).toBeUndefined()
+    expect(createConversation).not.toHaveBeenCalled()
+  })
+
+  it('reconnects a renamed project by its original id and forgets it when the draft is cleared', async () => {
+    const { session } = await openTalk()
+    session.startIn(shop)
+    session.setHomeText('整理')
+    session.leaveProject()
+    const renamed = { ...shop, name: '改名后的网店' }
+    session.startIn(renamed)
+    expect(session.getState()).toMatchObject({ startProject: renamed, homeMissing: [] })
+    session.leaveProject()
+    session.setHomeText('')
+    session.setHomeText('另一件事')
+    session.startIn(shop)
+    expect(session.getState()).toMatchObject({ startProject: null, homeText: '另一件事', homeMissing: [] })
+  })
+
+  it('does not replace a hand-picked draft folder while repairing another project', async () => {
+    const { session } = await openTalk({
+      reselectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'f2', displayName: '新位置', isDefaultWorkspace: false } }),
+    })
+    await session.browseFolder()
+    session.setHomeText('留给账本')
+    await session.chooseProjectFolder('p2', undefined)
+    expect(session.getState()).toMatchObject({ homeText: '留给账本', folderId: 'f1', homeMissing: [] })
+  })
+
+  it('requires a fresh choice when the original column removes the draft project, even while at home', async () => {
+    for (const away of [false, true]) {
+      const { session, createConversation } = await openTalk()
+      const project = { ...shop, providerId: 'codex' }
+      session.startIn(project)
+      session.setHomeText('只给网店')
+      if (away) session.leaveProject()
+      session.leaveProject({ projectId: shop.projectId, providerId: 'codex' })
+      session.startIn(project)
+      expect(session.getState()).toMatchObject({ homeText: '只给网店', startProject: null, homeMissing: [{ kind: 'folder', name: shop.name }] })
+      expect(await session.sendFromHome()).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
+      await session.browseFolder()
+      expect(session.getState()).toMatchObject({ folderId: 'f1', homeMissing: [] })
+    }
+  })
+
+  it('leaves both drafts in place when the folder picker for an unlisted conversation is canceled', async () => {
+    const selectProjectFolder = vi.fn<ChatBridgeService['selectProjectFolder']>(async () => uiOk({ canceled: true, folder: null }))
+    const { session, sendMessage, createConversation, view } = await openTalk({ selectProjectFolder })
+    session.startIn(shop)
+    session.setHomeText('另一份草稿')
+    session.setText('talk-2', '没发出去的原话')
+    sendMessage.mockResolvedValue(uiErr('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多'))
+    session.send('talk-2')
+    await settle()
+    await Promise.all([session.continueInNew('talk-2', undefined), session.continueInNew('talk-2', undefined)])
+    expect(selectProjectFolder).toHaveBeenCalledTimes(1)
+    expect(createConversation).not.toHaveBeenCalled()
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(view('talk-2')).toMatchObject({ outgoing: { text: '没发出去的原话' }, forking: false })
+    expect(session.getState()).toMatchObject({ homeText: '另一份草稿', startProject: shop })
   })
 
   it('stays with the same person signing in again and goes with anybody else', async () => {

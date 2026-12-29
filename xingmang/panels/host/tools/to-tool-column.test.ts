@@ -103,6 +103,14 @@ describe('one AI tool as its own column', () => {
     expect(searchConversations(list, '2025')).toMatchObject([{ id: 'b' }])
   })
 
+  it('uses the current tool’s name for a project shared with another column', () => {
+    const shop = project('p1', '网店', ['a'])
+    const twin = { ...shop, parentName: '2026' }
+    const lists = { dsh: ready([], [shop]), codex: ready([], [twin]) }
+    expect(findRealProject(lists, 'p1', 'codex')).toEqual(twin)
+    expect(findRealProject(lists, 'p1', 'dsh')).toEqual(shop)
+  })
+
   it('marks what waits, runs or broke off, and not what the customer stopped', () => {
     const drawn = draw(ready([
       talk('asks', { hasPendingRequest: true, pendingRequestKind: 'question' }), talk('runs', { runState: 'running' }), talk('broke', { lastStopReason: 'network-disconnected' }), talk('stopped', { lastStopReason: 'user-stopped' }), talk('done'),

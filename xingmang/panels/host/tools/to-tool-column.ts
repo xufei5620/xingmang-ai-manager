@@ -136,8 +136,11 @@ export function findProject(lists: ToolListsState | undefined, conversationId: s
 }
 
 /** 能在里面新建、能打开文件夹的真项目。没选过文件夹的那一组、归组没读到的都不是。 */
-export function findRealProject(lists: ToolListsState | undefined, projectId: string): ChatProjectSummary | undefined {
-  return listProjects(lists).find((project) => project.projectId === projectId && !project.isDefaultWorkspace)
+export function findRealProject(lists: ToolListsState | undefined, projectId: string, providerId?: string): ChatProjectSummary | undefined {
+  // 同一个项目在这一栏可能要带上一级文件夹才能分清，在另一栏却不用。
+  const matches = (project: ChatProjectSummary) => project.projectId === projectId && !project.isDefaultWorkspace
+  const local = providerId === undefined ? undefined : lists?.[providerId]?.projects.find(matches)
+  return local ?? listProjects(lists).find(matches)
 }
 
 /** 这条对话在左栏的哪一组里，跟 `toToolConversations` 分出来的编号是同一个。 */

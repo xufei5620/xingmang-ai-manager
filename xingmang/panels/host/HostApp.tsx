@@ -539,7 +539,7 @@ export function HostApp(props: HostAppProps) {
 
   /** 新对话放在 `project` 里，没有就是新文件夹。`chosen` 是客户点名要在这个项目里。 */
   function startIn(providerId: string, project: ChatProjectSummary | undefined, chosen = false): void {
-    chat?.startIn(project && !project.isDefaultWorkspace ? { projectId: project.projectId, name: nameOfProject(project) } : null, chosen)
+    chat?.startIn(project && !project.isDefaultWorkspace ? { providerId, projectId: project.projectId, name: nameOfProject(project) } : null, chosen)
     goToStart(providerId)
   }
 
@@ -619,24 +619,21 @@ export function HostApp(props: HostAppProps) {
 
   function leaveRemoved(projectId: string, ids: ReadonlyArray<string>, providerId: string): void {
     // 正要在它里面新建的，也不放在那里了，不然一发出去整个项目又列回来。
-    if (chat?.getState().startProject?.projectId === projectId) chat.startIn(null, true)
+    chat?.leaveProject({ projectId, providerId })
     if (shownTalk.current !== null && ids.includes(shownTalk.current)) startConversation(providerId)
   }
 
   /**
    * 正看着的这段发不出去了，换一条接着聊：还在原来的项目里，没发出去的那一句直接放进新对话，不经过首页。
-   * 不知道是哪个项目的，到新建对话页由客户自己选文件夹。
+   * 不知道是哪个项目的，先请客户单独选文件夹。取消时原话留在原处。
    */
   async function continueInNew(from: string, providerId: string | undefined): Promise<void> {
     if (!chat) return
     const project = findProject(toolLists?.getState(), from)
-    if (providerId !== undefined && (project || talk?.projectFolder.isDefaultWorkspace)) {
-      const continued = await chat.continueInNew(from, project && !project.isDefaultWorkspace ? project.projectId : null)
-      // 没建成的，原因已经说了，那一句还在原处。建的时候去了别处的，不拉回来。
-      if (!continued || shownTalk.current !== from) return
-      return continued.conversationId === undefined ? startHere(providerId) : openConversation(continued.conversationId)
-    }
-    chat.carryUnsentHome(from)
+    const isDefault = project?.isDefaultWorkspace ?? talk?.projectFolder.isDefaultWorkspace
+    const continued = await chat.continueInNew(from, isDefault ? null : project?.projectId)
+    if (!continued || shownTalk.current !== from) return
+    if (continued.conversationId !== undefined) return openConversation(continued.conversationId)
     if (providerId === undefined) openPage('home', 'sidebar')
     else startHere(providerId)
   }
@@ -824,7 +821,7 @@ export function HostApp(props: HostAppProps) {
     }
     if (startingTool !== undefined) {
       const { startProject } = chatState
-      const project = startProject && findRealProject(toolLists?.getState(), startProject.projectId)
+      const project = startProject && findRealProject(toolLists?.getState(), startProject.projectId, startingTool)
       return (
         <HostToolStart
           chat={chat}
@@ -1158,7 +1155,7 @@ export function HostApp(props: HostAppProps) {
               agents={domains && hostState.authenticated && readyDomains.includes('agents') ? domains.agents : undefined}
               onSwitchTool={switchTool}
               onStart={() => startHere(columnToolId)}
-              onStartInProject={(projectId) => startIn(columnToolId, findRealProject(toolLists?.getState(), projectId), true)}
+              onStartInProject={(projectId) => startIn(columnToolId, findRealProject(toolLists?.getState(), projectId, columnToolId), true)}
               onOpen={openConversation}
               onRemove={(id) => void removeConversation(id, columnToolId)}
               onRemovedProject={(projectId, ids) => leaveRemoved(projectId, ids, columnToolId)}

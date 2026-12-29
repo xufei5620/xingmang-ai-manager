@@ -32,7 +32,7 @@ import { createHostActionRunner } from '../../pages/shared/host-action'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { deliversReply } from '../tools/reply-visibility'
-import { describeMissing, joinExtras, noExtras, sameExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
+import { describeMissing, joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
 import { createDraftKeeper, joinHomeWords, joinWords, outgoingExtrasOf } from './draft-keeper'
 import { replayEvents } from './pending-events'
 import type { UiDomainApi } from '../bridge'
@@ -114,6 +114,8 @@ export interface ChatSessionState {
   folderId: string | null
   /** 在哪个已有的项目里新建，跟 `folderId` 只有一个。首页和多 AI 分工不能在已有项目里新建，到了那边就放下。 */
   startProject: StartProject | null
+  /** 只在本次登录里记得草稿离开的是哪个项目。存盘的文件夹名字不能用来认项目。 */
+  suspendedProject?: StartProject
   /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
   folderMove: { readonly from?: string } | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
@@ -124,6 +126,7 @@ export interface ChatSessionState {
 
 export interface StartProject {
   readonly projectId: string
+  readonly providerId: string
   /** 有同名的，带上上一层文件夹。 */
   readonly name: string
 }
@@ -727,14 +730,19 @@ export function createChatSession(options: ChatSessionOptions) {
   /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
   function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
     const home = saved.find(({ conversationId }) => conversationId === null)
-    if (home) store.setState((current) => ({
-      ...current,
-      homeText: joinHomeWords(home.text, current.homeText),
-      homeMissing: withoutChosen(
-        joinExtras(home.extras ?? noExtras, current.homeMissing),
-        toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current)),
-      ),
-    }))
+    if (home) store.setState((current) => {
+      // 读盘前已经进了新建页，那里带来的项目也不能替刚读出的草稿确认位置。
+      const needsFolder = home.extras?.some((extra) => extra.kind === 'folder')
+      return {
+        ...current,
+        ...(needsFolder && { startProject: null, suspendedProject: undefined, folderId: null }),
+        homeText: joinHomeWords(home.text, current.homeText),
+        homeMissing: withoutChosen(
+          joinExtras(home.extras ?? noExtras, current.homeMissing),
+          toExtras(current.homeAttachments, current.homeSkills, needsFolder ? undefined : folderNameOf(current)),
+        ),
+      }
+    })
     for (const id of Object.keys(store.getState().conversations)) {
       const draft = drafts.take(id)
       if (!draft) continue
@@ -1287,7 +1295,7 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   function useFolder({ folderId, displayName }: ChatProjectFolderRef) {
-    store.setState((current) => ({ ...current, startProject: null, folderId, folders: [...current.folders.filter(({ id }) => id !== folderId), { id: folderId, name: displayName }] }))
+    store.setState((current) => ({ ...current, startProject: null, suspendedProject: undefined, folderId, folders: [...current.folders.filter(({ id }) => id !== folderId), { id: folderId, name: displayName }] }))
     forgetChosen(null)
   }
 
@@ -1416,12 +1424,12 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     setHomeText(text: string) {
-      store.setState((current) => ({ ...current, homeText: text, homeMissing: text.trim() === '' ? noExtras : current.homeMissing }))
+      store.setState((current) => ({ ...current, homeText: text, ...(text.trim() === '' && { homeMissing: noExtras, suspendedProject: undefined }) }))
     },
 
     /** 客户看过了少了哪几样，不用再写着。null 是首页。 */
     dismissMissing(id: string | null) {
-      if (id === null) update({ homeMissing: noExtras })
+      if (id === null) update({ homeMissing: noExtras, suspendedProject: undefined })
       else patch(id, (current) => ({ ...current, missing: undefined }))
     },
 
@@ -1442,6 +1450,7 @@ export function createChatSession(options: ChatSessionOptions) {
         homeMissing: noExtras,
         folderId: null,
         startProject: null,
+        suspendedProject: undefined,
       }))
     },
 
@@ -1456,6 +1465,7 @@ export function createChatSession(options: ChatSessionOptions) {
           homeSkills: joinSkills(skillIds.map(toChosenSkill), current.homeSkills),
           folderId: current.folderId ?? (known ? folderId : null),
           startProject: null,
+          suspendedProject: undefined,
           // 选过的文件夹已经不能用了，连名字也不知道了。
           homeMissing: folderId === null || known || current.folderId !== null ? current.homeMissing : joinExtras(current.homeMissing, toExtras([], [], '')),
         }
@@ -1524,7 +1534,7 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     selectFolder(folderId: string | null) {
-      update({ folderId, startProject: null })
+      update({ folderId, startProject: null, suspendedProject: undefined })
       forgetChosen(null)
     },
 
@@ -1535,19 +1545,26 @@ export function createChatSession(options: ChatSessionOptions) {
      */
     startIn(project: StartProject | null, chosen = false) {
       store.setState((current) => {
-        const wasHere = project !== null && current.homeMissing.some((extra) => extra.kind === 'folder' && sameExtras([extra], toExtras([], [], project.name)))
+        const wasHere = project !== null && current.suspendedProject?.projectId === project.projectId
         const settled = current.folderId !== null || (hasHomeDraft(current) && !wasHere)
-        return settled && !chosen ? current : { ...current, startProject: project, folderId: null }
+        return settled && !chosen ? current : { ...current, startProject: project, suspendedProject: undefined, folderId: null }
       })
       forgetChosen(null)
     },
 
-    /** 到了首页、多 AI 分工：字接着写，项目带不过去，写明少了它。什么都没写就不用说。 */
-    leaveProject() {
-      store.setState((current) => current.startProject === null ? current : {
-        ...current,
-        startProject: null,
-        homeMissing: hasHomeDraft(current) ? joinExtras(current.homeMissing, toExtras([], [], current.startProject.name)) : current.homeMissing,
+    /** 到首页、分工时暂时放下项目。从一栏移除时只断开这一栏的草稿，回去也要重选。 */
+    leaveProject(removed?: Pick<StartProject, 'projectId' | 'providerId'>) {
+      store.setState((current) => {
+        const project = current.startProject ?? current.suspendedProject
+        if (!project || (removed && (removed.providerId !== project.providerId || removed.projectId !== project.projectId))) return current
+        if (!current.startProject) return removed ? { ...current, suspendedProject: undefined } : current
+        const keep = hasHomeDraft(current)
+        return {
+          ...current,
+          startProject: null,
+          suspendedProject: keep && !removed ? project : undefined,
+          homeMissing: keep ? joinExtras(current.homeMissing, toExtras([], [], project.name)) : current.homeMissing,
+        }
       })
     },
 
@@ -1655,6 +1672,9 @@ export function createChatSession(options: ChatSessionOptions) {
           const conversationId = await continueIn(from, { projectFolderId: folder.folderId })
           return conversationId === undefined ? undefined : { conversationId }
         }
+        // 从项目菜单修好别处的文件夹，不代表要把手里正在写的那一句搬过去。
+        const current = store.getState()
+        if (projectId !== undefined && current.startProject?.projectId !== projectId && (current.folderId !== null || hasHomeDraft(current))) return {}
         useFolder(folder)
         return {}
       } finally {
@@ -1666,17 +1686,25 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /**
-     * 这段对话再也发不出去了，换一条接着聊：还在原来的项目里，没发出去的那一句放进新对话。`projectId` 是 null 时放在新文件夹里。
+     * 没发出去的那一句单独放进新对话。null 是已知的默认工作区，undefined 是找不到原项目，必须另选。
      * 没有要带的返回空的，没建成、正在搬返回 undefined。
      */
-    async continueInNew(from: string, projectId: string | null): Promise<{ readonly conversationId?: string } | undefined> {
+    async continueInNew(from: string, projectId: string | null | undefined): Promise<{ readonly conversationId?: string } | undefined> {
       if (inFlight.has(from)) return undefined
       if (!readUnsent(from)) return {}
       const started = generation
       inFlight.add(from)
       patch(from, (current) => ({ ...current, forking: true }))
       try {
-        const conversationId = await continueIn(from, projectId === null ? {} : { projectId })
+        let place: Pick<ChatCreateConversationInput, 'projectId' | 'projectFolderId'>
+        if (projectId === undefined) {
+          const folder = await pickFolder(() => chat.selectProjectFolder())
+          if (!folder) return undefined
+          place = { projectFolderId: folder.folderId }
+        } else {
+          place = projectId === null ? {} : { projectId }
+        }
+        const conversationId = await continueIn(from, place)
         return conversationId === undefined ? undefined : { conversationId }
       } finally {
         if (started === generation) {
