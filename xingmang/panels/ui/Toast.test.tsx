@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { createToastQueue, dismissToast, emptyToastLine, receiveToast, shortenQuotedNames, Toast } from './Toast'
+import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, receiveToast, shortenQuotedNames, Toast } from './Toast'
 
 const longName = `${'第三季度各门店销售明细汇总'.repeat(8)}.xlsx`
 
@@ -19,6 +19,15 @@ describe('Toast', () => {
     expect(shortenQuotedNames(`“${'😀'.repeat(41)}”`)).toBe(`“${'😀'.repeat(24)}…${'😀'.repeat(12)}”`)
   })
 
+  it('stays longer when there is more to read or something to press, but never for good', () => {
+    const undo = { text: '画布已删除', actionLabel: '撤销' }
+    expect(readingMilliseconds({ text: '已复制' })).toBe(4200)
+    expect(readingMilliseconds(undo)).toBeGreaterThan(readingMilliseconds({ text: undo.text }))
+    expect(readingMilliseconds({ text: '字'.repeat(40) })).toBe(7000)
+    expect(readingMilliseconds({ text: '字'.repeat(20), detail: '字'.repeat(20) })).toBe(7000)
+    expect(readingMilliseconds({ text: '字'.repeat(500), detail: '字'.repeat(500) })).toBe(12_000)
+  })
+
   it('keeps an undo until it goes away, then shows what came meanwhile one after the other', () => {
     const undo = { key: 1, text: '画布已删除', actionLabel: '撤销' }
     const first = { key: 2, text: '没有存上' }
@@ -31,6 +40,17 @@ describe('Toast', () => {
     expect(receiveToast(next, last)).toEqual({ shown: first, waiting: [second, last] })
     expect(receiveToast(next, { key: 6, text: '没有存上' })).toBe(next)
     expect(dismissToast(dismissToast(next))).toEqual(emptyToastLine)
+  })
+
+  it('drops expired notices even while they are waiting behind an unrelated action', () => {
+    const owner = new AbortController()
+    const undo = { key: 1, text: '画布已删除', actionLabel: '撤销' }
+    const failed = { key: 2, text: '保存失败', signal: owner.signal }
+    const saved = { key: 3, text: '已保存' }
+    const line = [undo, failed, saved].reduce(receiveToast, emptyToastLine)
+    owner.abort()
+    expect(dismissToast(line)).toEqual({ shown: saved, waiting: [] })
+    expect(receiveToast(line, { ...undo, signal: owner.signal })).toBe(line)
   })
 
   it('shows anything newer at once when nothing would be lost', () => {

@@ -65,10 +65,10 @@ const uiBridgeInvokeChannels = {
   chatSaveDraft: 'xingmang-ui:chat.saveDraft',
   chatListConversations: 'xingmang-ui:chat.listConversations',
   chatListProjects: 'xingmang-ui:chat.listProjects',
-  chatUpdateProject: 'xingmang-ui:chat.updateProject',
-  chatReselectProjectFolder: 'xingmang-ui:chat.reselectProjectFolder',
   chatGetConversationStatus: 'xingmang-ui:chat.getConversationStatus',
   chatMarkConversationRead: 'xingmang-ui:chat.markConversationRead',
+  chatUpdateProject: 'xingmang-ui:chat.updateProject',
+  chatReselectProjectFolder: 'xingmang-ui:chat.reselectProjectFolder',
   chatGetConversation: 'xingmang-ui:chat.getConversation',
   chatGetFileChangeDiff: 'xingmang-ui:chat.getFileChangeDiff',
   chatOpenFileChangeInSystemApp: 'xingmang-ui:chat.openFileChangeInSystemApp',
@@ -138,7 +138,7 @@ const uiDomainMethods = {
   // 多 AI 分工（teamwork）
   teamwork: [
     'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
-    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume',
   ],
 
   // AI 群聊（groupChat）
@@ -357,10 +357,10 @@ const api: XingmangUiApi = {
     saveDraft: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatSaveDraft, input),
     listConversations: (input) => invokeOptional(uiBridgeInvokeChannels.chatListConversations, input),
     listProjects: (input) => invokeOptional(uiBridgeInvokeChannels.chatListProjects, input),
-    updateProject: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatUpdateProject, input),
-    reselectProjectFolder: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatReselectProjectFolder, input),
     getConversationStatus: (input) => invokeOptional(uiBridgeInvokeChannels.chatGetConversationStatus, input),
     markConversationRead: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatMarkConversationRead, input),
+    updateProject: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatUpdateProject, input),
+    reselectProjectFolder: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatReselectProjectFolder, input),
     getConversation: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetConversation, input),
     getFileChangeDiff: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatGetFileChangeDiff, input),
     openFileChangeInSystemApp: (input) => ipcRenderer.invoke(uiBridgeInvokeChannels.chatOpenFileChangeInSystemApp, input),

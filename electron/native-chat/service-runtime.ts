@@ -1,7 +1,7 @@
 import { lowBalanceDollars } from '../balance-alerts'
 import type { ProviderId } from '../catalog'
 import { chatKeyDisplayTail, ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from '../chat-credential-coordinator'
-import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
+import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog, resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { deepSeekCodexModels } from '../deepseek-platform'
 import { isManagedCliGroupName } from '../managed-cli-groups'
@@ -14,9 +14,9 @@ import { createClaudeNativeChatAdapter, type ClaudeSessionPreferences, type Clau
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import type { NativeChatRuntimeFactory } from './service-model'
-import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
-import type { NativeChatAccountModels } from './service-runtime-groups'
+import type { NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
+import { assertRuntimeLease, DeepSeekGroupChoiceRequired, runtimeError, safeAccountError } from './service-runtime-errors'
+import { deepSeekGroupFingerprint, type NativeChatAccountModels } from './service-runtime-groups'
 import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatQuotaContext, type NativeChatTiming } from './types'
 
 export { createNativeChatAccountModels } from './service-runtime-groups'
@@ -107,7 +107,7 @@ async function resolveTool(...args: Parameters<typeof resolveCliCommand>): Retur
 
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
-  return ({ providerId, lease: owner, conversationId, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
+  return ({ providerId, lease: owner, conversationId, deepSeekResume, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
@@ -158,7 +158,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       assertCurrent()
     }
 
-    async function beginTurn({ requestId, modelId }: { requestId: string; modelId: string | null }): Promise<void> {
+    async function beginTurn({ requestId, modelId, deepSeekGroupHash, requireSingleDeepSeekGroup }: Parameters<NativeChatRuntime['beginTurn']>[0]) {
       assertCurrent()
       if (!conversationId) throw runtimeError('CONVERSATION_NOT_FOUND')
       if (active) throw runtimeError('TURN_ALREADY_RUNNING')
@@ -167,9 +167,14 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       const turn: Turn = { requestId, modelId, controller: new AbortController() }
       active = turn
       try {
-        const group = await deps.resolveGroup({ lease, providerId, modelId })
+        const group = await deps.resolveGroup({ lease, providerId, modelId, deepSeekGroupHash, requireSingleDeepSeekGroup })
         assertTurn(turn)
         if (!isManagedCliGroupName(group)) throw runtimeError('MODEL_UNAVAILABLE')
+        // A single eligible group today need not be the one that paid for this conversation.
+        // Refuse a change before resolving credentials, even if only the Flash spelling changed.
+        const binding = providerId === 'dsh'
+          ? { deepSeekGroupHash: deepSeekGroupFingerprint(group) } : undefined
+        if (deepSeekGroupHash !== undefined && binding?.deepSeekGroupHash !== deepSeekGroupHash) throw runtimeError('MODEL_UNAVAILABLE')
         const credential = await deps.coordinator.resolveCredential(group)
         assertTurn(turn)
         if (credential.userId !== lease.userId) throw runtimeError('ACCOUNT_SWITCHED')
@@ -178,9 +183,11 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         }
         if (!Array.isArray(credential.models) || !credential.models.includes(modelId)) throw runtimeError('MODEL_UNAVAILABLE')
         turn.apiKey = credential.apiKey
+        return binding
       } catch (error) {
         try {
           assertTurn(turn)
+          if (error instanceof DeepSeekGroupChoiceRequired) throw error
           const context = getQuotaContext()
           throw safeAccountError(error, error instanceof ChatKeyQuotaExhaustedError ? { ...context, keyTail: error.keyTail } : context)
         } finally {
@@ -269,10 +276,13 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
             codexhostHost: deps.codexhostHost, resolveAttachment, getSensitiveValues,
             resolveRuntime: async ({ purpose }) => {
               assertCurrent()
-              const offered = await deps.listAccountModels(lease, 'dsh')
+              const offered = await deps.listAccountModels(lease, 'dsh', deepSeekResume)
               assertCurrent()
               deepSeekModels ??= deepSeekCapabilities(deps.bundledDeepSeekCodexModelCatalogPath)
-              const models = deepSeekModels.filter(({ id }) => offered.includes(id))
+              const models = deepSeekModels.flatMap((model) => {
+                const id = resolveOfferedDeepSeekModel(model.id, offered)
+                return id ? [{ ...model, id }] : []
+              })
               if (purpose === 'session' && !models.length) throw runtimeError('MODEL_UNAVAILABLE')
               return {
                 providerId: 'xingmang-deepseek', models,

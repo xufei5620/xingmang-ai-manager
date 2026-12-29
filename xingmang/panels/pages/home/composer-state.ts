@@ -27,23 +27,39 @@ export function resolveComposer(provider: ComposerProvider, selection: ComposerS
   }
 }
 
+export function isFlashModel(id: string | undefined): boolean {
+  return id === 'deepseek-flash' || id === 'deepseek-v4-flash'
+}
+
+function settleModel(provider: ComposerProvider, modelId: string | undefined): ComposerModel | undefined {
+  const { models } = provider
+  // DeepSeek 的不同型号可能由不同分组扣费。只有 Flash 的这两个名字指同款，沿用菜单里的在售名。
+  if (provider.id === 'dsh' && isFlashModel(modelId)) {
+    return models.find(({ id }) => id === 'deepseek-flash') ?? models.find(({ id }) => id === 'deepseek-v4-flash')
+  }
+  const selected = models.find(({ id }) => id === modelId)
+  if (provider.id === 'dsh' && modelId !== undefined) return selected
+  return selected ?? models.find(({ isDefault }) => isDefault)
+}
+
 /**
  * 原来选的已经没有了，定下换成什么。给传数据的那一层用，结果要存回去再传给界面。
- * 模型和思考强度只退回工具标明的默认值；权限只退回每次都问。退不了就空着，让客户选。
+ * DeepSeek 选过的型号不换。别家的模型和思考强度只退回工具标明的默认值；权限只退回每次都问。
  *
  * 选项还在读、或者没读到时列表是空的，那不代表客户选的没有了：空的那一样原样留着，等读到再定。
  * 不然客户选好的会被清掉，读到以后全变成默认的。留着也不会误发，`findSendBlock` 在列表里找不到就不让发送。
  */
 export function settleSelection(provider: ComposerProvider, selection: ComposerSelection): ComposerSelection {
-  const model = provider.models.find(({ id }) => id === selection.modelId) ?? provider.models.find(({ isDefault }) => isDefault)
-  const modelsRead = provider.models.length > 0
+  const model = settleModel(provider, selection.modelId)
+  // 清空后下次刷新就会被当成从没选过，自动换到默认型号。
+  const keepOriginal = provider.models.length === 0 || (provider.id === 'dsh' && !model && selection.modelId !== undefined)
   const efforts = effortsOf(provider, model)
   const effort = efforts.find(({ id }) => id === selection.effortId) ?? efforts.find(({ id }) => id === model?.defaultEffortId)
   const permission = provider.permissions.find(({ id }) => id === selection.permissionId) ?? provider.permissions.find(({ id }) => id === askPermissionId)
   return {
     ...selection,
-    modelId: modelsRead ? model?.id : selection.modelId,
-    effortId: modelsRead ? effort?.id : selection.effortId,
+    modelId: keepOriginal ? selection.modelId : model?.id,
+    effortId: keepOriginal ? selection.effortId : effort?.id,
     permissionId: provider.permissions.length > 0 ? permission?.id : selection.permissionId,
     fast: Boolean(provider.fastMode && selection.fast),
     extraEffort: Boolean(provider.extraEffort && selection.extraEffort),
@@ -57,6 +73,7 @@ export function findSendBlock(provider: ComposerProvider | undefined, selection:
   const { model, permission } = resolveComposer(provider, selection)
   // “暂不可用”看不出原因，这种照旧说没有可用模型。
   if (!model && provider.unavailable && provider.stateLabel && provider.stateLabel !== '暂不可用') return `${provider.name} ${provider.stateLabel}`
+  if (!model && provider.id === 'dsh' && selection.modelId && provider.models.length) return '原模型暂不可用，请重新选择模型后再发送'
   if (!model) return provider.models.length ? '请选择模型后再发送' : `${provider.name} 暂无可用模型`
   // 读不到权限选项时，发出去会按工具自己的默认来，可能就是不问直接做。
   if (!permission) return provider.permissions.length ? '请选择权限后再发送' : `未读取到 ${provider.name} 的权限选项，暂时无法发送`

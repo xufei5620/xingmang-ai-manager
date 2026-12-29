@@ -999,7 +999,8 @@ export function createAutomationSession(
             ? { ...run, status: run.status === 'paused' ? 'stopped' : run.status, pauseReason: null } : run)),
         })
         armTask(next)
-        if (!enabled) await haltTask(taskId, isBusy)
+        // 排队中的还没发，停用后不再发起。交给 AI 的这一次照常收结果，只有点「停止」才叫停它。
+        if (!enabled) await haltTask(taskId, (run) => run.status === 'queued')
       }
       return viewTask(taskId)
     }),

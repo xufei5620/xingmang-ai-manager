@@ -44,6 +44,7 @@ export interface RechargePageProps {
   onCustomAmountChange(text: string): void
   onSelectMethod(id: string): void
   onRetryQuote(): void
+  onQuoteChanged?(): void
   onPay(amount: number, methodId: string): void
   onUseCode(): void
   onShowOrders(): void
@@ -59,6 +60,7 @@ function CountedMoney({ amount, currency }: { amount: number; currency: Currency
 export function RechargePage(props: RechargePageProps) {
   const { data, today, amountCurrency, balance, balanceCurrency, choice, customAmount, methodId, quote, paying } = props
   const customInput = useRef<HTMLInputElement>(null)
+  const pressed = useRef<{ amount: number | null; methodId: string | null; payable: number | null } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="recharge"><RecordsSkeleton rows={6} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed onRetry={props.onRetry} /></SettingsPage>
 
@@ -74,16 +76,28 @@ export function RechargePage(props: RechargePageProps) {
   const credited = selected ? quote.credited ?? null : null
   const bonus = credited !== null ? quote.bonus ?? 0 : 0
   const after = balance === null ? null : credited !== null ? balance + credited : amount === null ? balance : null
+  const previous = selected && quote.status === 'failed' && !quote.payableUnknown ? quote.previous : undefined
   const rows: BillRow[] = [
     { label: '充值', value: credited === null ? '—' : formatMoney(credited - bonus, balanceCurrency) },
     ...(bonus > 0 ? [{ label: '赠送', value: `+${formatMoney(bonus, balanceCurrency)}`, gift: true }] : []),
     // 按钮上写得出应付多少时不再写一遍，写不出时说清楚在哪里看。
-    ...(selected && quote.payableUnknown ? [{ label: '应付', value: '以付款页为准' }] : selected && quote.status === 'failed' ? [{ label: '应付', value: '获取失败' }] : []),
+    ...(previous !== undefined ? [{ label: '上次报价', value: formatTidyMoney(previous, 'CNY') }]
+      : selected && quote.payableUnknown ? [{ label: '应付', value: '以付款页为准' }]
+      : selected && quote.status === 'failed' ? [{ label: '应付', value: '获取失败' }] : []),
   ]
-  const customLine = !selected || quote.payableUnknown ? '自定义金额' : quote.status === 'ready' ? `应付 ${formatTidyMoney(quote.payable, 'CNY')}` : '自定义金额'
+  const checking = selected && !quote.payableUnknown && quote.status === 'ready' && quote.checking
+  const customLine = selected && !quote.payableUnknown && quote.status === 'ready'
+    ? `${checking ? '上次报价' : '应付'} ${formatTidyMoney(quote.payable, 'CNY')}` : '自定义金额'
 
+  // 空格和鼠标都是松开才产生 click，后台报价可能刚好在这期间回来。
+  const payable = step.kind === 'pay' && quote.status === 'ready' ? quote.payable : null
   function act() {
-    if (step.kind === 'pay' && amount !== null && method) return props.onPay(amount, method.id)
+    const start = pressed.current
+    pressed.current = null
+    if (step.kind === 'pay' && amount !== null && method) {
+      if (start && (start.amount !== amount || start.methodId !== methodId || start.payable !== payable)) return props.onQuoteChanged?.()
+      return props.onPay(amount, method.id)
+    }
     if (step.kind === 'retry-quote') return props.onRetryQuote()
     if (step.kind !== 'enter-amount') return
     if (choice === 'custom') customInput.current?.focus()
@@ -103,6 +117,7 @@ export function RechargePage(props: RechargePageProps) {
                     const tier = data.tiers?.get(option)
                     const label = tier?.payableUnknown ? `档位 ${option}` : formatTidyMoney(option, amountCurrency)
                     const price = tier?.status === 'ready' && !tier.payableUnknown ? formatTidyMoney(tier.payable, 'CNY')
+                      : tier?.status === 'failed' && !tier.payableUnknown && tier.previous !== undefined ? `上次 ${formatTidyMoney(tier.previous, 'CNY')}`
                       : tier?.status === 'failed' && !tier.payableUnknown && tier.credited != null ? '—' : label
                     return (
                       <button key={option} type="button" style={{ '--price-width': estimateTextWidth(price) } as CSSProperties} aria-label={describeTier(label, tier, balanceCurrency)} aria-pressed={option === choice} disabled={paying} onClick={() => props.onChoose(option)}>
@@ -116,7 +131,10 @@ export function RechargePage(props: RechargePageProps) {
                     ? (
                         <label className="recharge-custom">
                           <span>{quote.payableUnknown ? '' : amountCurrency === 'CNY' ? '¥' : '$'}
-                            <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder={quote.payableUnknown ? '输入金额' : amountCurrency === 'USD' ? '到账金额' : '充值金额'} value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => { if (event.key === 'Enter' && !event.repeat && !event.nativeEvent.isComposing && step.kind !== 'enter-amount') act() }} />
+                            <input ref={customInput} autoFocus inputMode="numeric" autoComplete="off" aria-label="自定义金额" aria-invalid={problem !== null} placeholder={quote.payableUnknown ? '输入金额' : amountCurrency === 'USD' ? '到账金额' : '充值金额'} value={customAmount} disabled={paying} onChange={(event) => props.onCustomAmountChange(cleanCustomAmount(event.target.value))} onKeyDown={(event) => {
+                              if (event.key !== 'Enter' || event.repeat || event.nativeEvent.isComposing) return
+                              if (!paying && step.kind !== 'blocked' && step.kind !== 'enter-amount') props.onRetryQuote()
+                            }} />
                           </span>
                           <small>{customLine}</small>
                         </label>
@@ -124,6 +142,7 @@ export function RechargePage(props: RechargePageProps) {
                     : <button type="button" className="other" disabled={paying} onClick={() => props.onChoose('custom')}>自定义金额</button>}
                 </div>
                 <MethodPicker options={methods} value={method?.id ?? null} disabled={paying} onChange={props.onSelectMethod} />
+                {method?.pricedOnPage && <p className="recharge-method-note">金额在付款页显示，确认后才扣款</p>}
               </div>
               <PayPanel
                 title="当前余额"
@@ -131,7 +150,9 @@ export function RechargePage(props: RechargePageProps) {
                 rows={rows}
                 result={{ label: '充值后余额', value: after === null ? '—' : <CountedMoney amount={after} currency={balanceCurrency} /> }}
                 summary={selected ? describeTopupResult(quote, balanceCurrency) : null}
+                note={checking ? '这是上次报价，正在核对。' : null}
                 disabled={step.kind === 'blocked' || step.kind === 'working'}
+                onPressStart={() => { pressed.current = { amount, methodId, payable } }}
                 onPay={act}
               >
                 {step.kind === 'working' && paying ? <Working label={step.label} /> : step.label}

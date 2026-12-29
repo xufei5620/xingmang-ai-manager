@@ -89,6 +89,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   const plan = plans.find(({ id }) => id === pickedPlanId) ?? plans[0] ?? null
   const methodId = plan?.paymentMethods.some(({ id }) => id === pickedMethodId) ? pickedMethodId : plan?.paymentMethods[0]?.id ?? null
   const flow = usePaymentFlow(props, {
+    siteId: value?.capabilities.siteId ?? null,
+    methods: value?.methods ?? [],
     balance,
     today,
     readBalance,

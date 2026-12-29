@@ -4,7 +4,8 @@ import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProje
 import { allFeatures } from '../../fixtures/open-features'
 import { UndoReport } from './GroupChatDialogs'
 import { GroupChatPage } from './GroupChatPage'
-import type { GroupChatActions, GroupChatFollowUpDraft } from './types'
+import { GroupChatRounds } from './GroupChatRounds'
+import type { GroupChatActions, GroupChatFollowUpDraft, GroupChatPageProps } from './types'
 
 function doNothing() {}
 
@@ -15,9 +16,9 @@ const actions: GroupChatActions = {
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
-function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0): string {
+function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
   return renderToStaticMarkup(
-    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={(_groupId, round) => sampleRoundTexts[round]} />,
+    <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={answersOf} />,
   )
 }
 
@@ -44,6 +45,114 @@ describe('GroupChatPage', () => {
     expect(rounds[2]).toMatch(/再写一句适合发朋友圈的.*DeepSeek 的第三轮回复.*Claude Code 的第三轮回复/s)
   })
 
+  it('offers one read retry per failed round, without retrying empty, pending or current replies', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const members = group.members.map((member, index) => ({ ...member, answer: index === 0 ? '' : index === 1 ? null : '这次的回复' }))
+    const html = draw({ ...rest, groups: [{ ...group, members }] }, emptyFollowUpDraft, 0, (_groupId, round) => round === 1
+      ? { dsh: '', codex: null, claude: null }
+      : { codex: '停下前的回复' })
+    const [first, second, last] = html.split('class="group-chat-round"').slice(1)
+    expect(first.match(/aria-label="重新读取第 1 轮回复"/g)).toHaveLength(1)
+    expect(first).toContain('没有文字回复')
+    expect(first).not.toContain('aria-label="复制"')
+    expect(second).toContain('正在读取回复')
+    expect(second).toContain('停下前的回复')
+    expect(second).toContain('已停止')
+    expect(second).not.toContain('重新读取')
+    expect(last).toContain('没有文字回复')
+    expect(last).toContain('未读取到回复')
+    expect(last.match(/aria-label="复制"/g)).toHaveLength(1)
+    expect(last).not.toContain('重新读取')
+  })
+
+  it('keeps partial answers visible and lets the customer stop or answer an individual member', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.awaiting
+    const members = group.members.map((member) => ({ ...member, answer: `${member.displayName} 已写下的文字` }))
+    const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers', members }] })
+    const round = html.split('class="group-chat-round"')[1]
+    for (const { displayName } of members) {
+      expect(round).toContain(`${displayName} 已写下的文字`)
+      expect(round).toContain(`aria-label="停止 ${displayName}"`)
+    }
+    expect(round).toContain('正在排版')
+    expect(round).toContain('等待确认')
+    expect(round).toContain('aria-label="查看 Codex 的请求"')
+    expect(html).toContain('aria-label="DeepSeek 待确认"')
+  })
+
+  it('shows the file preparation status and never offers a second stop while stopping', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const [first, second, third] = group.members
+    const members = [{ ...first, state: 'preparing' as const, preparePercent: 48, answer: null }, { ...second, state: 'stopping' as const, answer: '还未停下' }, third]
+    const html = draw({ ...rest, groups: [{ ...group, members }] })
+    expect(html).toContain('准备文件中 48%')
+    expect(html).toContain('aria-label="停止 DeepSeek"')
+    expect(html).toContain('还未停下')
+    expect(html).toContain('正在停止')
+    expect(html).not.toContain('aria-label="停止 Codex"')
+  })
+
+  it('can reread an earlier answer even if this member skipped every later question', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'claude' ? { ...member, state: 'ready' as const, answer: null } : member)
+    const current = { ...rest, groups: [{ ...group, members, presentation: 'answers' as const }] }
+    const show = (claude: string | null) => draw(current, emptyFollowUpDraft, 0, (_id, round) => ({ ...sampleRoundTexts[round], claude }))
+    expect(show(null)).toContain('重新读取第 1 轮回复')
+    expect(show('补回的第一轮内容')).toContain('补回的第一轮内容')
+  })
+
+  it.each([['stopped', '已停止'], ['failed', '生成失败'], ['interrupted', '已中断']] as const)('shows the recovered part of a skipped %s reply with its original action', (state, status) => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const [first, second] = group.rounds
+    const [dsh, codex] = group.members
+    const rounds = [
+      { ...first, members: [{ providerId: 'dsh', end: 'ready' as const }, { providerId: 'codex', end: null }] },
+      { ...second, members: [{ providerId: 'dsh', end: null }] },
+    ]
+    const show = (text: string | null, hasProgress = true) => {
+      const members = [{ ...dsh, round: 2 }, { ...codex, round: 1, answer: null, state, hasProgress }]
+      const html = draw({ ...rest, groups: [{ ...group, members, rounds }] }, emptyFollowUpDraft, 0, () => ({ dsh: '第一轮回答', codex: text }))
+      return html.split('class="group-chat-round"')[1].split('data-provider="codex"')[1]
+    }
+    const partial = show('写到一半的原文')
+    expect(partial).toContain('data-latest="true"')
+    expect(partial).toContain('写到一半的原文')
+    expect(partial).toContain('aria-label="复制"')
+    expect(partial).toContain(status)
+    expect(partial).toContain('>继续</button>')
+    expect(partial).not.toContain('重新读取')
+    const missing = show(null)
+    expect(missing).toContain(status)
+    expect(missing).toContain('未读取到回复')
+    expect(missing).toContain('重新读取第 1 轮回复')
+    expect(show('')).not.toMatch(/重新读取|未读取到回复/)
+    expect(show(null, false)).not.toMatch(/重新读取|未读取到回复/)
+  })
+
+  it('marks the latest answer of each member, even if they skipped the final round', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers' }] })
+    const [first, second, last] = html.split('class="group-chat-round"').slice(1)
+    expect(first).toContain('data-provider="claude" data-latest="true"')
+    expect(first).not.toContain('data-provider="codex" data-latest')
+    expect(second).not.toContain('data-latest')
+    expect(last).toContain('data-provider="codex" data-latest="true"')
+  })
+
+  it('reserves the saved space for a returning group only while its earlier replies are loading', () => {
+    const [group] = groupChatUndrawnFixtures.rounds.groups
+    const saved = { rounds: 3, number: 1, offset: -675, height: 790 }
+    const render = (groupId: string, rounds = saved.rounds, number = saved.number) => renderToStaticMarkup(
+      <GroupChatRounds group={group} covered={false} positions={{ current: new Map([[groupId, { ...saved, rounds, number }]]) }}
+        answersOf={(_id, round) => round === 1 ? undefined : sampleRoundTexts[round]}
+        onCopy={doNothing} onStop={doNothing} onResume={doNothing} onShowRequest={doNothing} />,
+    )
+    expect(render(group.groupId).match(/min-height:790px/g)).toHaveLength(1)
+    expect(render(group.groupId, 3, 2)).not.toContain('min-height:')
+    expect(render('other')).not.toContain('min-height:')
+    expect(render(group.groupId, 2)).not.toContain('min-height:')
+  })
+
   it('writes the question that the versions shown were made for, and offers the earlier ones', () => {
     const html = draw(groupChatUndrawnFixtures.versionRounds)
     expect(html).toContain('<span class="group-chat-request" title="再写一句适合发朋友圈的">')
@@ -52,6 +161,20 @@ describe('GroupChatPage', () => {
     expect(card(html, 'Claude Code')).toContain('<small title="撰写母亲节贺卡文案">')
     expect(card(html, 'Codex')).toContain('<small title="再写一句适合发朋友圈的">')
     expect(draw(groupChatFixtures.done)).not.toContain('全部问答')
+  })
+
+  it('avoids guessing the first question when a legacy first version could have been made later', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const [first, second] = group.rounds
+    const show = (request: string | null) => {
+      const members = group.members.map((member) => member.providerId === 'codex'
+        ? { ...member, currentVersion: 1, versions: [{ ...member.versions[0], request }] }
+        : member)
+      return card(draw({ ...rest, groups: [{ ...group, members }] }), 'Codex')
+    }
+    expect(show(null)).not.toContain('<small title=')
+    expect(show(second.text)).toContain(`<small title="${second.text}">`)
+    expect(show(second.text)).not.toContain(first.text)
   })
 
   it('says a secret file was left out only when it really was', () => {
@@ -116,7 +239,32 @@ describe('GroupChatPage', () => {
   it('shows what is attached to a follow-up, and keeps the words the page was given', () => {
     const html = draw(groupChatFixtures.done, { text: '换成蓝色', attachments: [{ id: 'one', name: '门头.jpg', icon: 'image' }] })
     expect(html).toContain('aria-label="移除 门头.jpg"')
-    expect(html).toContain('value="换成蓝色"')
+    expect(html).toMatch(/<textarea\b[^>]*>换成蓝色<\/textarea>/)
+    expect(draw(groupChatFixtures.done, { text: '换成蓝色\n  保留留白\n', attachments: [] })).toMatch(/<textarea\b[^>]*>换成蓝色\n  保留留白\n<\/textarea>/)
+  })
+
+  it('limits the follow-up to an adopted member only while showing the featured version', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const adopted = { ...group, adoption: { providerId: 'codex', version: 2 } }
+    const featured = draw({ ...rest, groups: [adopted] })
+    expect(featured).toContain('继续让 Codex 修改')
+    expect(featured).not.toContain('aria-label="选择 AI"')
+    const answers = draw({ ...rest, groups: [{ ...adopted, presentation: 'answers' }] })
+    expect(answers).toContain('aria-label="选择 AI"')
+    expect(answers).toContain('3 个 AI 分别计费')
+    expect(answers).not.toContain('继续让 Codex 修改')
+    expect(draw(groupChatUndrawnFixtures.versionRounds)).toContain('aria-label="选择 AI"')
+  })
+
+  it('distinguishes an empty reply from an unreadable one on an answer-only version card', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.mixed
+    const drawCard = (answer: string | null) => card(draw({ ...rest, groups: [{ ...group, members: group.members.map((member) => member.providerId === 'dsh' ? { ...member, answer } : member) }] }), 'DeepSeek')
+    const empty = drawCard('')
+    expect(empty).toContain('没有文字回复')
+    expect(empty).not.toMatch(/未读取到回复|复制/)
+    const failed = drawCard(null)
+    expect(failed).toContain('未读取到回复')
+    expect(failed).not.toMatch(/没有文字回复|复制/)
   })
 
   it('bills only the members that will really be asked', () => {

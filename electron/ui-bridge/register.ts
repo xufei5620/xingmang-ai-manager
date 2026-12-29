@@ -7,9 +7,9 @@ import {
   type ChatBridgeService,
   type ChatDomainService,
   type ChatListProjectsInput,
-  type ChatUpdateProjectInput,
   type ChatMarkReadInput,
   type ChatStatusInput,
+  type ChatUpdateProjectInput,
   type UiBridgeEventChannel,
   type UiBridgeInvokeChannel,
   type UiRecoveryService,
@@ -150,10 +150,10 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.chatSaveDraft, (input: Parameters<ChatDomainService['saveDraft']>[0]) => chat.saveDraft(input))
   handle(uiBridgeInvokeChannels.chatListConversations, (input: Parameters<ChatDomainService['listConversations']>[0]) => chat.listConversations(input))
   handle(uiBridgeInvokeChannels.chatListProjects, (input: ChatListProjectsInput | undefined) => chat.listProjects(input))
-  handle(uiBridgeInvokeChannels.chatUpdateProject, (input: ChatUpdateProjectInput) => chat.updateProject(input))
-  handle(uiBridgeInvokeChannels.chatReselectProjectFolder, (input: Parameters<ChatBridgeService['reselectProjectFolder']>[0]) => chat.reselectProjectFolder(input))
   handle(uiBridgeInvokeChannels.chatGetConversationStatus, (input: ChatStatusInput | undefined) => chat.getConversationStatus(input))
   handle(uiBridgeInvokeChannels.chatMarkConversationRead, (input: ChatMarkReadInput) => chat.markConversationRead(input))
+  handle(uiBridgeInvokeChannels.chatUpdateProject, (input: ChatUpdateProjectInput) => chat.updateProject(input))
+  handle(uiBridgeInvokeChannels.chatReselectProjectFolder, (input: Parameters<ChatBridgeService['reselectProjectFolder']>[0]) => chat.reselectProjectFolder(input))
   handle(uiBridgeInvokeChannels.chatGetConversation, (input: Parameters<ChatDomainService['getConversation']>[0]) => chat.getConversation(input))
   handle(uiBridgeInvokeChannels.chatGetFileChangeDiff, (input: Parameters<ChatDomainService['getFileChangeDiff']>[0]) => chat.getFileChangeDiff(input))
   handle(uiBridgeInvokeChannels.chatOpenFileChangeInSystemApp, (input: Parameters<ChatDomainService['openFileChangeInSystemApp']>[0]) => chat.openFileChangeInSystemApp(input))

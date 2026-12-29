@@ -21,10 +21,11 @@ interface HostSettingsDialogProps extends Omit<HostSettingsProps, 'intent'> {
   readonly accountAvatarUrl?: string
   /** 换了人整页重来，上一个人的内容不留在屏幕上。 */
   readonly accountKey: string
+  onEditingChange(editing: boolean): void
   onClose(): void
 }
 
-export function HostSettingsDialog({ pages: readyPages, open, authenticated, accountName, accountAvatarUrl, accountKey, onClose, ...props }: HostSettingsDialogProps) {
+export function HostSettingsDialog({ pages: readyPages, open, authenticated, accountName, accountAvatarUrl, accountKey, onEditingChange, onClose, ...props }: HostSettingsDialogProps) {
   const pages = availableSettingsPages(readyPages, authenticated)
   const page = findSettingsPage(pages, open.section)
   if (!page) return null
@@ -32,7 +33,7 @@ export function HostSettingsDialog({ pages: readyPages, open, authenticated, acc
   const inSettings = new Set(settingsFeatures(pages))
   const sections = new Set([...props.openFeatures].filter((feature) => inSettings.has(feature) || !sectionFeatures.has(feature)))
   return (
-    <SettingsDrafts key={accountKey}><SettingsDialog
+    <SettingsDrafts key={accountKey} onEditingChange={onEditingChange}><SettingsDialog
       section={open.section}
       openFeatures={sections}
       onlySections={authenticated ? undefined : new Set(pages.map(({ section }) => section))}

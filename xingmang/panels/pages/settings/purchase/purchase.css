@@ -3,10 +3,13 @@
 .purchase-choices { flex: 1.85; padding: 18px 20px 20px; container-type: inline-size; }
 .purchase-choices > b { display: block; }
 .purchase-methods { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 11px; }
-.purchase-methods > button { display: flex; align-items: center; flex: 1; height: 48px; border-radius: 13px; padding: 0 15px; gap: 10px; font-weight: 500; box-shadow: inset 0 0 0 1px var(--line-2); white-space: nowrap; }
-.purchase-methods > button > small { flex: 1; font-size: 14px; font-weight: 400; color: var(--ink-3); text-align: right; }
-.purchase-methods > button > .chosen { color: var(--blue); }
-.purchase-methods > .balance { flex: 1.32; padding: 0 13px; gap: 8px; }
+.purchase-methods > button { display: flex; align-items: center; flex: 1 1 11em; min-width: 0; overflow: hidden; height: 48px; border-radius: 13px; padding: 0 15px; gap: 10px; font-weight: 500; box-shadow: inset 0 0 0 1px var(--line-2); white-space: nowrap; }
+.purchase-methods > button > svg { flex: none; }
+.purchase-method-label { min-width: 0; font-variant-numeric: tabular-nums; }
+.purchase-method-label > span { display: inline-block; vertical-align: bottom; overflow: hidden; text-overflow: ellipsis; }
+.purchase-methods > button > small { margin-left: auto; font-size: 14px; font-weight: 400; color: var(--ink-3); text-align: right; }
+.purchase-methods > button > .chosen { margin-left: auto; color: var(--blue); }
+.purchase-methods > .balance { flex: 1.32 1 15em; padding: 0 13px; gap: 8px; }
 .purchase-methods > button:disabled { opacity: .5; cursor: default; }
 /* 右边这块上面是照片，深色界面里也是同一张亮的照片，所以照片上的字不跟着换颜色 */
 .purchase-pay { flex: 1; min-width: 0; container-type: inline-size; display: flex; flex-direction: column; border-radius: 18px; padding: 19px 8px 8px; color: #16243d; background-size: cover; background-position: 50% 22%; box-shadow: 0 0 0 1px #14284a1a, 0 10px 28px #12294d26; }
@@ -31,7 +34,3 @@
 .purchase-bill > p { margin-top: 4px; font-size: 13px; line-height: 20px; color: var(--ink-2); }
 .purchase-bill > .xm-button { width: 100%; height: 44px; margin-top: 10px; border-radius: 11px; font-size: 15px; }
 .purchase-methods > button[aria-checked='true'] { background: var(--selected); box-shadow: inset 0 0 0 2px #3a78d0; }
-
-@container (max-width: 400px) {
-  .purchase-methods > button, .purchase-methods > .balance { flex: 1 1 40%; }
-}

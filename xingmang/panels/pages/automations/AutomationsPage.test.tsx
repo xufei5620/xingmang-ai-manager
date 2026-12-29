@@ -39,9 +39,28 @@ describe('automations page', () => {
     expect(html).not.toContain('允许')
   })
 
+  it('keeps a separate stop on the active task card even when its schedule is off', () => {
+    const [task, other] = sampleOverview.tasks
+    const run = { ...sampleOverview.runs[0], taskId: task.taskId, title: task.title, status: 'running' } as const
+    for (const enabled of [true, false]) {
+      const overview = { ...sampleOverview, tasks: [{ ...task, enabled }, other], runs: [run] }
+      const html = render({ overview })
+      expect(html).toContain(`aria-label="停止本次 ${task.title}"`)
+      expect(html).not.toContain(`aria-label="停止本次 ${other.title}"`)
+      expect(html).toContain(`aria-label="停止 ${task.title}"`)
+    }
+    expect(render()).not.toContain('停止本次')
+  })
+
   it('marks the task that is waiting for an answer', () => {
     expect(render()).not.toContain('automations-attention')
     expect(render({ overview: waitingAnswerOverview })).toContain('automations-attention')
+  })
+
+  it('still allows stopping this run after it pauses to ask a question', () => {
+    const html = render({ overview: waitingAnswerOverview })
+    expect(html).toContain('aria-label="停止本次 每日销售报表"')
+    expect(html).toContain('aria-label="回答 每日销售报表"')
   })
 
   it('explains an unfinished update and offers to continue even when the task had not sent yet', () => {

@@ -42,7 +42,11 @@ function installFakeBridge() {
     orders[1] = { ...orders[1], paidCurrency: null }
   }
   const request = (index, change = {}) => ({ requestId: `req-${index}`, recordId: `r-${index}`, occurredAt: new Date(Date.now() - index * 60_000).toISOString(), sourceId: 'codex', origin: 'unmatched', conversationId: null, conversationTitle: null, keyName: null, model: 'gpt-demo', billing: { kind: 'balance' }, outcome: 'completed', amount: 0.5, inputTokens: 10, outputTokens: 20, cachedTokens: 0, imageCount: null, firstResponseMs: 100, durationMs: 1000, reasoningEffort: null, ...change })
-  const usagePage = (query) => ({ page: query.page, pageSize: query.pageSize, total: 2, totalAmount: 1, conversationCount: null, requestCount: 2, imageCount: 0, dayTotals: [], coveredFrom: null, requests: [request(0), request(1, { billing: { kind: 'unknown' } })] })
+  const usageRows = [request(0), request(1, { billing: { kind: 'unknown' } })]
+  const usagePage = ({ page, pageSize, search }) => {
+    const rows = search ? usageRows.filter((row) => row.requestId === search) : usageRows
+    return { page, pageSize, total: rows.length, totalAmount: rows.length / 2, conversationCount: null, requestCount: rows.length, imageCount: 0, dayTotals: [], coveredFrom: null, requests: rows.slice((page - 1) * pageSize, page * pageSize) }
+  }
   const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
   const overview = { capabilities: { siteId: 'xm', types: ['ordinary', 'special'], specialRequiredFields: ['address'], supportsReissue: false, supportsSendToEmail: false, supportsProfileRemoval: false }, minimumMinor: 1000, orders: [{ orderRef: 'o-9', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: orders[0].createdAt, tradeNo: 'USR900', topupOrderId: 9 }], profiles: [profile], defaults: { profileId: 'p1', email: 'demo@example.com', type: 'ordinary' } }
   const invoiceRequest = (page) => ({ id: `page-${page}`, status: 'pending-review', type: 'ordinary', title: `第${page}页工作室`, taxId: '91360200MA0000000X', email: 'demo@example.com', amountMinor: 1800, orderRefs: ['o-9'], invoiceNumber: null, hasDocument: false, reissueRequested: false, reason: null, revision: 1, createdAt: `2026-12-1${page}T03:00:00Z`, issuedAt: null })
@@ -75,13 +79,13 @@ function installFakeBridge() {
         getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
         quoteTopupAmount: record('quote', async ({ amount }) => {
           if (window.fakeHost.failQuote === amount) return fail('NETWORK_ERROR', '报价失败')
-          if (setup.holdQuotes) return new Promise((resolve) => {
+          if (setup.holdQuotes || window.fakeHost.holdQuotes) return new Promise((resolve) => {
             window.fakeHost.quotedAt = performance.now()
             window.fakeHost.quotes.push((payableAmount) => resolve(payableAmount === null ? fail('NETWORK_ERROR', '报价失败') : ok({ amount, payableAmount })))
           })
           return ok({ amount, payableAmount: setup.prices?.[amount] ?? window.fakeHost.price ?? amount * 0.9 })
         }),
-        createTopupPayment: record('createTopup', async ({ amount }) => {
+        createTopupPayment: record('createTopup', async ({ amount, paymentMethod }) => {
           await new Promise((resolve) => setTimeout(resolve, 80))
           if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
           orderNumber += 1
@@ -99,7 +103,13 @@ function installFakeBridge() {
             return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           }
           const held = setup.confirmation ? { stage: 'unconfirmed', confirmation: setup.confirmation } : {}
-          setPayment(newPayment({ kind: 'topup', payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...(setup.gifts?.[amount] && { bonusUsd: setup.gifts[amount] }), ...held }))
+          const method = window.fakeHost.offer?.paymentMethods?.find(({ type }) => type === paymentMethod)
+          const chosen = method && { methodType: method.type, methodName: method.displayName }
+          if (method?.provider === 'stripe') {
+            setPayment(newPayment({ kind: 'topup', topupAmount: amount, ...chosen }))
+            return ok({ opened: true, tradeNo: payment.tradeNo })
+          }
+          setPayment(newPayment({ kind: 'topup', ...chosen, payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...(setup.gifts?.[amount] && { bonusUsd: setup.gifts[amount] }), ...held }))
           if (setup.confirmation) return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           return ok({ opened: true, tradeNo: payment.tradeNo })
         }),
@@ -204,7 +214,10 @@ function installFakeBridge() {
         }),
         usage: {
           getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
-          listRequests: record('listRequests', async (query) => ok(usagePage(query))),
+          listRequests: record('listRequests', async (query) => {
+            if (query.page === setup.holdUsagePage) await new Promise((resolve) => { window.fakeHost.releaseUsage = resolve })
+            return ok(usagePage(query))
+          }),
           listConversations: async () => fail('UNSUPPORTED', '不支持'),
           exportRecords: record('export', async () => ok({ saved: true, fileName: '用量明细.csv', rowCount: 2 })),
           subscribe: quiet,
@@ -232,6 +245,7 @@ function installFakeBridge() {
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
   window.fakeHost = { calls, session, orders, overview, quotes: [], offer: setup.offer, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost.usageRows = usageRows
 }
 
 export default function register({ check, open, visit }) {
@@ -329,6 +343,121 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).locator('.recharge-price-loading').count(), 2)
   })
 
+  async function reopenRecharge(page) {
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).waitFor()
+  }
+
+  for (const siteId of ['xm', 'api']) {
+    for (const key of ['Space', 'mouse']) {
+      check(`recharge rejects a price change during a held ${key} press on ${siteId}`, async (page) => {
+        await openRecharge(page, { siteId, offer: { amountOptions: [20], creditMultiplier: 1 } })
+        await option(page, '$20').getByText('¥18').waitFor()
+        await page.evaluate(() => { window.fakeHost.holdQuotes = true })
+        await reopenRecharge(page)
+        await option(page, '$20').click()
+        const button = tier(page, '立即支付 ¥18')
+        assert.match(await settings(page).locator('.purchase-pay').innerText(), /上次报价/)
+        if (key === 'mouse') {
+          await button.hover()
+          await page.mouse.down()
+        } else {
+          await button.focus()
+          await page.keyboard.down(key)
+        }
+        await page.evaluate(() => {
+          window.fakeHost.price = 19
+          window.fakeHost.holdQuotes = false
+        })
+        await answerQuote(page, 19)
+        await tier(page, '立即支付 ¥19').waitFor()
+        assert.doesNotMatch(await settings(page).locator('.purchase-pay').innerText(), /上次报价/)
+        if (key === 'mouse') await page.mouse.up()
+        else await page.keyboard.up(key)
+        await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'createTopup') || document.body.innerText.includes('应付金额已变'))
+        assert.deepEqual(await called(page, 'createTopup'), [])
+        await page.getByText(/应付金额已变.*核对/).waitFor()
+        await tier(page, '立即支付 ¥19').click()
+        await payDialog(page).waitFor()
+        assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+      })
+    }
+
+    check(`recharge only quotes a retyped custom amount on Enter on ${siteId}`, async (page) => {
+      await openRecharge(page, { siteId, offer: { amountOptions: [], creditMultiplier: 1 } })
+      const input = settings(page).getByRole('textbox', { name: '自定义金额' })
+      await tier(page, '自定义金额').click()
+      await input.fill('40')
+      await tier(page, '立即支付 ¥36').waitFor()
+      await reopenRecharge(page)
+      await tier(page, '自定义金额').click()
+      await page.evaluate(() => { window.fakeHost.holdQuotes = true })
+      await input.fill('40')
+      await input.press('Enter')
+      await answerQuote(page, 36)
+      await tier(page, '立即支付 ¥36').waitFor()
+      assert.deepEqual(await called(page, 'createTopup'), [])
+      assert.deepEqual(await called(page, 'quote'), [[{ amount: 40 }], [{ amount: 40 }]])
+      await tier(page, '立即支付 ¥36').click()
+      await answerQuote(page, 36)
+      await payDialog(page).waitFor()
+      assert.equal((await called(page, 'createTopup')).length, 1)
+    })
+  }
+
+  check('recharge marks a failed cached quote as old and allows a price-only retry', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] } })
+    await option(page, '$20').getByText('¥18').waitFor()
+    await page.evaluate(() => { window.fakeHost.failQuote = 20 })
+    await reopenRecharge(page)
+    await option(page, '$20').click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'quote').length === 3)
+    const panel = settings(page).locator('.purchase-pay')
+    assert.match(await panel.innerText(), /上次报价[\s\S]*¥18/)
+    assert.doesNotMatch(await panel.innerText(), /立即支付/)
+    assert.match(await option(page, '$20').getAttribute('aria-label'), /上次报价 ¥18/)
+    await tier(page, '重新获取金额').click()
+    await tier(page, '重新获取金额').waitFor()
+    assert.match(await panel.innerText(), /上次报价[\s\S]*¥18/)
+    await page.evaluate(() => {
+      window.fakeHost.failQuote = null
+      window.fakeHost.price = 19
+    })
+    await tier(page, '重新获取金额').click()
+    await tier(page, '立即支付 ¥19').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /上次报价/)
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('recharge ignores a mouse press that started before the first quote was available', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] }, holdQuotes: true })
+    await option(page, '$20').click()
+    await tier(page, '正在获取金额').hover()
+    await page.mouse.down()
+    await answerQuote(page, 18)
+    await tier(page, '立即支付 ¥18').waitFor()
+    await page.mouse.up()
+    await page.waitForFunction(() => window.fakeHost.quotes.length || document.body.innerText.includes('应付金额已变'))
+    assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('recharge discards a changed price even if reloading the offer fails', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] } })
+    await option(page, '$20').click()
+    await page.evaluate(() => {
+      window.fakeHost.price = 19
+      window.xingmangUi.billing.topup.getTopupInfo = async () => ({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '读取失败', retryable: true } })
+    })
+    await tier(page, '立即支付 ¥18').click()
+    await page.getByText(/暂时无法核对充值金额/).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.doesNotMatch(await settings(page).locator('.topup').innerText(), /¥18/)
+    assert.equal(await tier(page, '重新获取金额').isEnabled(), true)
+  })
+
   check('the smallest window shows the whole title, every tier and where the recharge records start', async (page) => {
     await openRecharge(page, { offer: { amountOptions: [10, 20, 30, 40, 60, 70, 80], discounts: { 30: 0.8, 80: 0.8 } } })
     await option(page, '$80').getByText('¥72').waitFor()
@@ -353,6 +482,35 @@ export default function register({ check, open, visit }) {
       }
     })
     assert.deepEqual(seen, { titleOnTop: true, records: true, scrolled: 0, sideways: 0, clipped: 0 })
+  })
+
+  check('recharge keeps the entire records heading visible with large text and window scaling', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [10, 20, 30, 40, 60, 70, 80], discounts: { 30: 0.8, 80: 0.8 } } })
+    await option(page, '$80').getByText('¥72').waitFor()
+    await option(page, '$80').click()
+    // 960×560 的内容区，自动缩放为 0.9，应用内选 125% 时是 1.125。
+    for (const [width, height] of [[1067, 622], [960, 560], [853, 498]]) {
+      await page.setViewportSize({ width, height })
+      const seen = await settings(page).evaluate(async (dialog) => {
+        document.documentElement.dataset.largeText = 'true'
+        await document.fonts.ready
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const heading = [...dialog.querySelectorAll('.rec-section > b')].find((item) => item.textContent === '充值记录')
+        const view = heading.closest('.xm-scroll-view')
+        const frame = view.getBoundingClientRect()
+        const words = document.createRange()
+        words.selectNodeContents(heading)
+        const box = words.getBoundingClientRect()
+        const pay = dialog.querySelector('.purchase-bill button').getBoundingClientRect()
+        return {
+          records: box.top >= frame.top && box.bottom <= frame.bottom && box.width > 0 && heading.getBoundingClientRect().bottom <= frame.bottom,
+          pay: pay.top >= frame.top && pay.bottom <= frame.bottom,
+          scrolled: view.scrollTop,
+          sideways: view.scrollWidth - view.clientWidth,
+        }
+      })
+      assert.deepEqual(seen, { records: true, pay: true, scrolled: 0, sideways: 0 }, `${width}×${height}`)
+    }
   })
 
   check('recharge keeps the payment details visible while scrolling through many tiers', async (page) => {
@@ -456,6 +614,89 @@ export default function register({ check, open, visit }) {
     await payDialog(page).waitFor()
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
     assert.equal((await called(page, 'quote')).filter(([{ amount }]) => amount === 20).length, 3)
+  })
+
+  check('recharge offers the method priced on its own page without borrowing the listed price', async (page) => {
+    const paymentMethods = [
+      { type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 },
+      { type: 'stripe', displayName: 'Stripe', provider: 'stripe', minTopup: 30 },
+    ]
+    await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods, discounts: { 60: 0.8 } } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    assert.equal(await settings(page).getByText('金额在付款页显示').count(), 0)
+    await settings(page).getByRole('radio', { name: '国际支付' }).click()
+    const panel = settings(page).locator('.purchase-pay')
+    await panel.getByText('以付款页为准').first().waitFor()
+    await settings(page).getByText('金额在付款页显示，确认后才扣款').waitFor()
+    assert.doesNotMatch(await settings(page).locator('.recharge-amounts').innerText(), /¥|到账|送/)
+    assert.doesNotMatch(await panel.innerText(), /¥|赠送/)
+    const quoted = (await called(page, 'quote')).length
+    await page.evaluate(() => { window.fakeHost.failQuote = 60 })
+    await tier(page, '去付款页确认').dblclick()
+    await payDialog(page).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'stripe' }]])
+    assert.equal((await called(page, 'quote')).length, quoted)
+    await payDialog(page).getByRole('heading', { name: '等待国际支付付款' }).waitFor()
+    assert.match(await payDialog(page).innerText(), /以付款页为准/)
+    assert.doesNotMatch(await payDialog(page).innerText(), /¥|\$|支付宝/)
+  })
+
+  // 两种方式的名字撞在一起时，按钮、付款弹窗和交出去的渠道都得是同一种。
+  for (const [title, methods, wanted] of [
+    ['a code that only looks like Stripe', [['alipay', '支付宝', 'epay'], ['Stripe', 'Stripe', 'epay'], ['stripe', 'Stripe', 'stripe']], [['alipay', '支付宝'], ['Stripe', 'Stripe'], ['stripe', '国际支付']]],
+    ['two methods of one name', [['alipay_direct', '支付宝', 'epay'], ['alipay', 'alipay', 'epay']], [['alipay_direct', '支付宝 1'], ['alipay', '支付宝 2']]],
+    ['two methods of one name the other way round', [['alipay', 'alipay', 'epay'], ['alipay_direct', '支付宝', 'epay']], [['alipay', '支付宝 1'], ['alipay_direct', '支付宝 2']]],
+    ['an ordinary method named like Stripe', [['card', '国际\u200b支付', 'epay'], ['stripe', 'Stripe', 'stripe']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
+    ['an ordinary method named like Stripe after it', [['stripe', 'Stripe', 'stripe'], ['card', '国际支付', 'epay']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
+    ['Stripe named like another method', [['alipay', '支付宝', 'epay'], ['stripe', '支付宝', 'stripe']], [['alipay', '支付宝'], ['stripe', '国际支付']]],
+  ]) {
+    check(`recharge orders through the method on the button with ${title}`, async (page) => {
+      const paymentMethods = methods.map(([type, displayName, provider]) => ({ type, displayName, provider, minTopup: 1 }))
+      for (const [type, label] of wanted) {
+        await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods } })
+        await option(page, '$60').click()
+        await tier(page, '立即支付 ¥54').waitFor()
+        const radios = settings(page).getByRole('radio')
+        assert.deepEqual(await radios.allInnerTexts().then((texts) => texts.map((text) => text.trim())), wanted.map(([, name]) => name))
+        await settings(page).getByRole('radio', { name: label, exact: true }).click()
+        await tier(page, type === 'stripe' ? '去付款页确认' : '立即支付 ¥54').click()
+        await payDialog(page).getByRole('heading', { name: `等待${label}付款`, exact: true }).waitFor()
+        assert.equal((await payDialog(page).innerText()).includes('¥54'), type !== 'stripe')
+        assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: type }]])
+      }
+    })
+  }
+
+  for (const reversed of [false, true]) {
+    check(`recharge can still pay through the one of two methods with a low enough minimum, ${reversed ? 'last' : 'first'}`, async (page) => {
+      const paymentMethods = [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 100 }, { type: 'alipay_direct', displayName: '支付宝', provider: 'epay', minTopup: 1 }]
+      if (!reversed) paymentMethods.reverse()
+      await openRecharge(page, { offer: { paymentMethods } })
+      await option(page, '$60').click()
+      const label = `支付宝 ${reversed ? 2 : 1}`
+      await settings(page).getByRole('radio', { name: `支付宝 ${reversed ? 1 : 2}`, exact: true }).click()
+      await tier(page, '最低充值 $100').waitFor()
+      await settings(page).getByRole('radio', { name: label, exact: true }).click()
+      await tier(page, '立即支付 ¥54').click()
+      await payDialog(page).getByRole('heading', { name: `等待${label}付款`, exact: true }).waitFor()
+      assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay_direct' }]])
+    })
+  }
+
+  check('recharge asks again when the chosen method was renamed before paying', async (page) => {
+    const methods = (name) => [{ type: 'alipay', displayName: name, provider: 'epay', minTopup: 1 }]
+    await openRecharge(page, { offer: { paymentMethods: methods('支付宝') } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await page.evaluate((paymentMethods) => { window.fakeHost.offer = { paymentMethods } }, methods('微信支付'))
+    await tier(page, '立即支付 ¥54').click()
+    await page.getByText('充值信息已变化，请核对后重新付款。').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await settings(page).getByRole('radio', { name: '微信支付', exact: true }).waitFor()
+    await tier(page, '立即支付 ¥54').click()
+    await payDialog(page).getByRole('heading', { name: '等待微信支付付款', exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay' }]])
   })
 
   check('recharge rechecks the gift even when the payable amount has not changed', async (page) => {
@@ -1345,6 +1586,63 @@ export default function register({ check, open, visit }) {
     await openHost(page, { domains: ['payments', 'usage', 'invoice', 'announcements'] })
     await page.getByRole('button', { name: '去充值' }).click()
     await option(page, '$20').waitFor()
+  })
+
+  async function openRecentUsage(page, setup = {}) {
+    await openRecharge(page, setup)
+    await tier(page, '用量明细').click()
+    const first = settings(page).locator('.usage-requests .rec-line').first()
+    await first.waitFor()
+    // 概览停留到缓存过期后，同一秒又记了 20 笔。模拟新一轮查询，不等真实的半分钟。
+    await page.evaluate((dropOriginal) => {
+      const { usageRows } = window.fakeHost
+      usageRows.unshift(...Array.from({ length: 20 }, (_, index) => ({ ...usageRows[0], recordId: `later-${index}`, requestId: `new-${index}` })))
+      if (dropOriginal) usageRows.splice(20, 1)
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.fakeHost.copied = text } } })
+    }, setup.dropOriginal)
+    await first.click()
+  }
+
+  check('recent usage opens the original request on page two after twenty new records', async (page) => {
+    await openRecentUsage(page)
+    const list = settings(page)
+    assert.equal(await list.locator('.rec-pager [aria-current="page"]').innerText(), '2')
+    await list.getByRole('button', { name: '复制 req-0', exact: true }).click()
+    assert.equal(await page.evaluate(() => window.fakeHost.copied), 'req-0')
+    await list.getByRole('button', { name: '上一页' }).click()
+    await list.locator('.rec-pager [aria-label="第 1 页"][aria-current="page"]').waitFor()
+    assert.equal(await list.locator('.rec-details').count(), 0)
+  })
+
+  check('a late recent usage lookup cannot replace a newer search', async (page) => {
+    await openRecentUsage(page, { holdUsagePage: 2 })
+    await page.waitForFunction(() => window.fakeHost.releaseUsage)
+    const list = settings(page)
+    await list.getByPlaceholder('搜索请求编号').fill('new-1')
+    await list.locator('.usage-requests .rec-line').click()
+    await list.getByRole('button', { name: '复制 new-1' }).waitFor()
+    await page.evaluate(() => window.fakeHost.releaseUsage())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await list.locator('.rec-copy').innerText(), 'new-1')
+  })
+
+  check('missing recent usage prompts a refresh without expanding a different request', async (page) => {
+    await openRecentUsage(page, { dropOriginal: true })
+    await page.getByText('暂时找不到这笔记录，请重新打开用量明细刷新。').waitFor()
+    assert.equal(await settings(page).locator('.rec-pager [aria-current="page"]').innerText(), '1')
+    assert.equal(await settings(page).locator('.rec-details').count(), 0)
+  })
+
+  check('switching tabs cancels a late recent usage lookup and its refresh prompt', async (page) => {
+    await openRecentUsage(page, { dropOriginal: true, holdUsagePage: 2 })
+    await page.waitForFunction(() => window.fakeHost.releaseUsage)
+    const list = settings(page)
+    await list.getByRole('radio', { name: '概览' }).click()
+    await list.getByText('最近使用').waitFor()
+    await page.evaluate(() => window.fakeHost.releaseUsage())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await list.getByText('最近使用').count(), 1)
+    assert.equal(await page.getByText(/暂时找不到这笔记录/).count(), 0)
   })
 
   check('usage lists where every request was charged and exports what is filtered', async (page) => {

@@ -142,7 +142,9 @@ describe('close window domain', () => {
     active = fixture()
     const { runtime, lastAsked } = active
     await runtime.service.reportUnsaved({ boardCount: 1 })
-    const decision = askUiCloseChoice({ runningTaskCount: 3 })
+    const quitWarning = '正在进行的任务可能已扣费。安装会中断，下次需要重新下载并安装。'
+    const decision = askUiCloseChoice({ runningTaskCount: 3, quitWarning })
+    expect(lastAsked().quitWarning).toBe(quitWarning)
     const { requestId } = lastAsked()
     await runtime.service.confirmShown({ requestId })
     await runtime.service.reportUnsaved({ boardCount: 1, supportDraft: 'screenshot' })
@@ -150,6 +152,7 @@ describe('close window domain', () => {
     await runtime.service.answer(quit)
     const warning = lastAsked()
     expect(warning).toMatchObject({ supportDraft: 'screenshot', runningTaskCount: 2, unsavedBoardCount: 1 })
+    expect(warning.quitWarning).toBe(quitWarning)
     expect(warning.requestId).not.toBe(requestId)
     expect(await runtime.service.answer(quit)).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
     await runtime.service.confirmShown({ requestId: warning.requestId })

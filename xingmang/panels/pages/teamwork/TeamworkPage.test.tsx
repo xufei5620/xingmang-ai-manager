@@ -98,6 +98,25 @@ describe('teamwork page', () => {
     expect(html).not.toContain('全部通过')
   })
 
+  it('offers a folder action in the result tab when a picture is unavailable', () => {
+    const html = render(teamworkSamples.finished, { tab: 'result' })
+    expect(html).toContain('请在文件夹中打开')
+    expect(html).toMatch(/<button[^>]*>打开文件夹<\/button>/)
+    expect(html).not.toContain('此文件暂不支持预览')
+  })
+
+  it('does not count a denied check as passed or repeat a conflicting model answer', () => {
+    const { finished } = teamworkSamples
+    const tasks = finished.tasks.map((task) => task.id === 'orders'
+      ? { ...task, resultSummary: '尚未完成', executionNotice: '已修改 style.css。未同意运行命令。' }
+      : task)
+    const html = render({ ...finished, tasks })
+    expect(html).toContain('已修改 style.css')
+    expect(html).not.toContain('尚未完成')
+    expect(html).not.toContain('全部通过')
+    expect(html).toContain('3 项检查通过')
+  })
+
   it('offers to restore instead of undo after an undo', () => {
     const html = render(teamworkSamples.undone)
     expect(html).toContain('恢复')

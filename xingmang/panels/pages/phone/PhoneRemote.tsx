@@ -153,7 +153,10 @@ export function PhoneRemote({ service, back, onProblem }: PhoneRemoteProps) {
           autoStart={snapshot?.preferences?.autoStart ?? null}
           onAutoStartChange={(autoStart) => changePreferences({ autoStart })}
           onChangePhone={() => void pair(current.channel)}
-          onTurnOff={() => { setDialog(null); void run(service.setEnabled({ channel: current.channel, enabled: false }), current.channel) }}
+          onTurnOff={(confirmedTaskId) => {
+            setDialog(null)
+            void run(service.setEnabled({ channel: current.channel, enabled: false, ...(confirmedTaskId ? { confirmedTaskId } : {}) }), current.channel)
+          }}
           onDisconnect={() => { setDialog(null); void run(service.disconnect({ channel: current.channel }), current.channel) }}
           onClose={() => setDialog(null)}
         />

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { CompanionDetail, CompanionTidyPlan } from '../../../core/companion-contract'
-import { botsNow, newsBot, overview, salesDoneBot, salesNewFilesBot, tidySetupBot } from '../../fixtures/bots'
+import { botsNow, newsBot, overview, salesAskingBot, salesDoneBot, salesNewFilesBot, salesRunningBot, tidyBot, tidyListingBot, tidyMovingBot, tidySetupBot } from '../../fixtures/bots'
 import { botsScenarios, extraBotsScenarios } from '../../fixtures/bots-scenarios'
 import { BotsPage } from './BotsPage'
 import type { BotsActions } from './types'
@@ -24,6 +24,16 @@ function readButton(html: string, label: string): string {
 }
 
 describe('BotsPage', () => {
+  it('keeps the existing pending tag and marks just the bot with a missing memory from another page', () => {
+    const props = { view: { page: 'detail' as const, bot: newsBot }, overview, mail: null, now: botsNow, back, actions, memoryRetryIds: new Set(['sales']) }
+    const html = renderToStaticMarkup(<BotsPage {...props} />)
+    const entries = html.match(/<button[^>]*bots-entry[^>]*>.*?<\/button>/g) ?? []
+    expect(entries.filter((entry) => entry.includes('记忆未恢复'))).toHaveLength(1)
+    const sales = entries.find((entry) => entry.includes('销售对账'))
+    expect(sales).toContain('记忆未恢复')
+    expect(sales).toContain('待回答')
+  })
+
   it('renders every state', () => {
     for (const name of [...Object.keys(botsScenarios), ...Object.keys(extraBotsScenarios)]) expect(render(name)).toContain('全部 Bot')
   })
@@ -57,6 +67,26 @@ describe('BotsPage', () => {
   it('offers to confirm only while a plan is waiting', () => {
     expect(render('应用7_Bot_整理2确认清单')).toContain('确认整理')
     expect(render('应用7_Bot_整理3移动中')).not.toContain('确认整理')
+  })
+
+  it('offers an independent stop before and after pausing a running or queued bot', () => {
+    for (const bot of [salesRunningBot, tidyListingBot, tidyMovingBot, { ...newsBot, state: 'queued' as const }]) {
+      const running = renderBot(bot)
+      expect(readButton(running, '停止')).not.toBe('')
+      expect(readButton(running, '暂停计划')).toContain('暂停 Bot 的自动运行，本次继续')
+      const paused = renderBot({ ...bot, schedulePaused: true, nextRunAt: null })
+      expect(readButton(paused, '停止')).not.toBe('')
+      expect(readButton(paused, '恢复运行')).not.toBe('')
+      expect(readButton(paused, '立即运行')).toBe('')
+    }
+    expect(readButton(renderBot(salesDoneBot), '停止')).toBe('')
+  })
+
+  it('keeps the current question and tidy approval usable with the schedule paused', () => {
+    const asking = renderBot({ ...salesAskingBot, schedulePaused: true, nextRunAt: null })
+    for (const label of ['恢复运行', '停止', '提交']) expect(readButton(asking, label)).not.toBe('')
+    const plan = renderBot({ ...tidyBot, schedulePaused: true, nextRunAt: null })
+    for (const label of ['恢复运行', '确认整理']) expect(readButton(plan, label)).not.toBe('')
   })
 
   it('says that the last run failed, where and why, and dates the older result', () => {

@@ -11,6 +11,14 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 
 export type ServiceProviderId = 'dsh' | 'codex' | 'claude'
 
+/** A scoped lookup for the original model of one native DeepSeek session. Never sent over IPC. */
+export interface DeepSeekResume {
+  readonly modelId: string
+  readonly deepSeekGroupHash?: string
+  /** The only offer at the last lookup, not an explicit choice or a saved payer. */
+  readonly requireSingleDeepSeekGroup?: boolean
+}
+
 export interface ServicePreferences {
   modelId: string | null
   reasoningEffort: string | null
@@ -48,6 +56,8 @@ export interface ChatSkillTurn {
 }
 
 export interface IndexedConversation extends ServicePreferences {
+  /** Only the payer of the last accepted DeepSeek model, never a credential or an authorization. */
+  deepSeekGroupHash?: string
   conversationId: string
   nativeSessionId: string | null
   providerId: ServiceProviderId
@@ -91,7 +101,13 @@ export interface NativeChatIndexStore {
 
 export interface NativeChatRuntime {
   adapter: NativeChatProviderAdapter
-  beginTurn(input: { requestId: string; modelId: string | null }): Promise<void>
+  beginTurn(input: {
+    requestId: string
+    modelId: string | null
+    deepSeekGroupHash?: string
+    /** An older session remembers the model, but not which group paid for it. */
+    requireSingleDeepSeekGroup?: boolean
+  }): Promise<void | { deepSeekGroupHash: string }>
   endTurn(requestId: string): void
   /** Whether anything of this turn has been handed to the site. Never reset. */
   hasForwarded(): boolean
@@ -104,6 +120,7 @@ export type NativeChatRuntimeFactory = (input: {
   providerId: ServiceProviderId
   lease: UiAccountLease
   conversationId: string | null
+  deepSeekResume?: DeepSeekResume
   isCurrent: () => boolean
   /** Ask before every single write, also where `ask` would let the tool write inside the project. */
   askBeforeEveryWrite?: boolean

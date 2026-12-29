@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TaskRollbackDomainEvent } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackDomainEvent, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
@@ -22,6 +22,59 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
+    const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
+    const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
+      .mockResolvedValueOnce({ ok: true, data: picture })
+      .mockResolvedValueOnce({ ok: true, data: null })
+      .mockRejectedValueOnce(new Error('gone'))
+      .mockResolvedValueOnce({ ok: true, data: { ...picture, url: 'https://example.invalid/page' } })
+    const f = await fixture({ getResultPicture })
+    expect(await f.session.readResultPicture()).toBeUndefined()
+    f.emit(snapshot(3, { status: 'completed' }))
+    expect(getResultPicture).not.toHaveBeenCalled()
+    expect(await f.session.readResultPicture()).toEqual(picture)
+    expect(getResultPicture).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3 })
+    expect(await f.session.readResultPicture()).toBeNull()
+    expect(await f.session.readResultPicture()).toBeNull()
+    expect(await f.session.readResultPicture()).toBeNull()
+    expect(f.notify).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('discards pictures that arrive after a revision, rollback, or page close', async () => {
+    const f = await fixture({ getResultPicture: async () => ({ ok: true, data: { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 } }) })
+    f.emit(snapshot(3, { status: 'completed' }))
+    const older = f.session.readResultPicture()
+    f.emit(snapshot(4, { status: 'completed' }))
+    expect(await older).toBeUndefined()
+    const beforeUndo = f.session.readResultPicture()
+    const rolledBack = { taskId: 't', updatedAt: '2' } as TaskRollbackSnapshot
+    for (const listener of f.undoListeners) listener({ type: 'task-updated', sessionRevision: 1, snapshot: rolledBack })
+    expect(await beforeUndo).toBeUndefined()
+    const closing = f.session.readResultPicture()
+    f.stop()
+    expect(await closing).toBeUndefined()
+    expect(f.notify).not.toHaveBeenCalled()
+  })
+
+  it('keeps an undo received while reading the original file list', async () => {
+    let finish!: () => void
+    const initial = { taskId: 't', updatedAt: '1' } as TaskRollbackSnapshot
+    const f = await fixture({}, {
+      getTaskSnapshot: async () => {
+        await new Promise<void>((resolve) => { finish = resolve })
+        return { ok: true, data: initial }
+      },
+    })
+    const rolledBack = { ...initial, updatedAt: '2' }
+    for (const listener of f.undoListeners) listener({ type: 'task-updated', sessionRevision: 1, snapshot: rolledBack })
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(f.session.getState().rollback).toBe(rolledBack)
+    f.stop()
+  })
+
   it('opens each teamwork location once while pending and allows a retry after rejection', async () => {
     const showInFolder = vi.fn<TeamworkDomains['teamwork']['showInFolder']>(async () => ({ ok: true as const, data: null }))
       .mockRejectedValueOnce(new Error('offline'))

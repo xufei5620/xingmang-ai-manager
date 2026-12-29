@@ -6,11 +6,12 @@ import { BotOverview, BotWelcome, presetKinds } from './BotOverview'
 import type { BotsPageProps } from './types'
 import './bots.css'
 
-export function BotsPage({ view, overview, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions, requestDraft }: BotsPageProps) {
+export function BotsPage({ view, overview, memoryRetryIds, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions, requestDraft }: BotsPageProps) {
   const empty = overview.companions.length === 0 && mail === null
   const column = (
     <BotColumn
       bots={overview.companions}
+      memoryRetryIds={memoryRetryIds}
       mail={mail}
       activeId={view.page === 'detail' ? view.bot.companionId : null}
       onOpenOverview={actions.onOpenOverview}

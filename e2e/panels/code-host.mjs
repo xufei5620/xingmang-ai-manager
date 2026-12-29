@@ -81,10 +81,19 @@ export default function register({ check, open }) {
 
     await input.fill('写到一半的下一句')
     await page.waitForTimeout(600)
+    // 「发送」刚换上来那一刻的样子在页面里记：Mac 机器慢时，点完再问已经过了那一小会儿。
+    const shownAs = cell(page, 'chat-1').evaluate((root) => new Promise((resolve) => {
+      const look = () => {
+        const button = root.querySelector('button[aria-label="发送"]')
+        if (button) resolve(button.getAttribute('aria-disabled'))
+        else requestAnimationFrame(look)
+      }
+      look()
+    }))
     await clickTwice(stop, 250)
     assert.deepEqual(await sent(), ['第一句'])
     assert.equal(await input.inputValue(), '写到一半的下一句')
-    assert.equal(await send.getAttribute('aria-disabled'), 'true')
+    assert.equal(await shownAs, 'true')
 
     // 停手以后点一下就发，回车一直都能发。
     await page.waitForTimeout(1500)

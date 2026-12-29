@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { hurryNotices } from './notices.mjs'
 
 // 设置里跟账号、这台电脑有关的几页接上真数据以后的样子。用的是假接口：不联网，不动真设置。
 
@@ -9,7 +10,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), settings: new Set(), storage: new Set(), updates: new Set(), window: new Set() }
+  const listeners = { access: new Set(), account: new Set(), avatars: new Set(), chat: new Set(), closeWindow: new Set(), deviceData: new Set(), messages: new Set(), settings: new Set(), storage: new Set(), updates: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -36,6 +37,11 @@ function installFakeBridge() {
   let offline = setup.offline ?? false
   const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { siteId: 'xm', accountUserId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
   let signedOut = setup.signedOut ?? false
+  let requested = null
+  function requestConversation(conversationId) {
+    requested = { kind: 'conversation', conversationId }
+    emit('messages', { type: 'open-requested', sessionRevision: 1 })
+  }
   const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
@@ -122,7 +128,12 @@ function installFakeBridge() {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }),
       saveDraft: async () => ok({ kept: true }),
+      listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }),
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
+      getConversation: record('getConversation', async ({ conversationId }) => {
+        const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
+        return ok(createFakeConversation(conversationId, { messages: [createFakeMessage('answer', 'turn', 'assistant', '通知里的回复')] }))
+      }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
     window: { getState: async () => ok({ platform: setup.platform ?? 'windows', maximized: false, theme: setup.theme ?? 'light' }), retrySignIn: record('retrySignIn', async () => {
@@ -180,7 +191,15 @@ function installFakeBridge() {
           setAvatar: record('setAvatar', async (next) => { if (setup.avatarFails) { setup.avatarFails = false; return fail('UNAVAILABLE', '头像未能保存') } avatar = next; emit('avatars', { type: 'avatar-changed', sessionRevision: 1, avatar }); return ok(avatar) }),
           subscribe: listen('avatars'),
         },
-        messages: { getMessages: async () => fail('UNAUTHENTICATED', '请先登录。'), subscribe: quiet },
+        messages: {
+          getSnapshot: async () => ok({ categories: [], items: [], unreadCount: 0 }),
+          takeRequested: record('takeRequested', async () => {
+            const target = requested
+            requested = null
+            return ok({ target })
+          }),
+          subscribe: listen('messages'),
+        },
         automations: {
           getOverview: record('readAutomations', async () => fail(offline ? 'UNAUTHENTICATED' : 'UNAVAILABLE', offline ? '请先登录。' : '自动任务读取失败')),
           subscribe: quiet,
@@ -239,7 +258,7 @@ function installFakeBridge() {
     },
   }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
-  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -517,6 +536,174 @@ export default function register({ check, open, visit }) {
 
   const askToClose = (page, requestId) => page.evaluate((id) => window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: id, runningTaskCount: 2 }), requestId)
 
+  check('the close dialog explains interrupted work only on quit and needs no second question', async (page) => {
+    await openHost(page)
+    const warning = '正在进行的任务可能已扣费。安装会中断，下次需要重新下载并安装。'
+    await page.evaluate((quitWarning) => window.fakeHost.emit('closeWindow', {
+      type: 'close-asked', requestId: 'work', runningTaskCount: 2, unsavedBoardCount: 1, quitWarning,
+    }), warning)
+    const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+    await dialog.getByText(/有 1 个画布还没存上/).waitFor()
+    assert.equal(await dialog.getByText(warning).count(), 0)
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    assert.equal(await dialog.getByText(warning).isVisible(), true)
+    await dialog.getByRole('radio', { name: /继续进行/ }).click()
+    assert.equal(await dialog.getByText(warning).count(), 0)
+    await dialog.getByRole('radio', { name: /退出星芒/ }).click()
+    await dialog.getByRole('button', { name: '确定' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'answerClose'), [[{ requestId: 'work', choice: 'quit', remember: false }]])
+  })
+
+  check('tray requests leave search and confirmations in place', async (page) => {
+    const requestSettings = () => page.evaluate(async () => {
+      window.fakeHost.emit('window', { type: 'page-requested', page: 'settings' })
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await openHost(page)
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索', exact: true })
+    await search.waitFor()
+    await requestSettings()
+    assert.equal(await search.count(), 1)
+    assert.equal(await settings(page).count(), 0)
+    await page.keyboard.press('Escape')
+    await search.waitFor({ state: 'detached' })
+
+    await askToClose(page, 'before-settings')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await requestSettings()
+    assert.equal(await closing.count(), 1)
+    assert.equal(await settings(page).count(), 0)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+
+    await requestSettings()
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const confirm = page.getByRole('dialog', { name: '退出登录' })
+    await confirm.waitFor()
+    await requestSettings()
+    assert.equal(await confirm.count(), 1)
+    assert.deepEqual(await called(page, 'logout'), [])
+    await page.keyboard.press('Escape')
+    await confirm.waitFor({ state: 'detached' })
+    await settings(page).waitFor()
+  })
+
+  const notificationSetup = { domains: ['avatars', 'settings', 'messages', 'closeWindow', 'updates'] }
+  const settle = (page) => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  async function clickConversationNotice(page) {
+    await page.evaluate(() => window.fakeHost.requestConversation('finished'))
+    await settle(page)
+    // 启动时空取一次，点击时再取一次。取走以后主程序不会重发。
+    assert.equal((await called(page, 'takeRequested')).length, 2)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+  }
+
+  async function expectRequestedConversation(page) {
+    await page.getByText('通知里的回复', { exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'getConversation'), [[{ conversationId: 'finished' }]])
+    assert.equal((await called(page, 'takeRequested')).length, 2)
+  }
+
+  check('a tray update request changes the current settings window but leaves a confirmation alone', async (page) => {
+    for (const platform of ['windows', 'macos']) {
+      await openSettings(page, { platform }, '通用设置')
+      const original = await settings(page).elementHandle()
+      const updates = () => page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+      await askToClose(page, 'before-updates')
+      const closing = page.getByRole('dialog', { name: '关闭窗口' })
+      await closing.waitFor()
+      await updates()
+      await settle(page)
+      assert.equal(await closing.count(), 1)
+      await page.keyboard.press('Escape')
+      await closing.waitFor({ state: 'detached' })
+      await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
+      await updates()
+      await settle(page)
+      assert.equal(await settings(page).getByRole('button', { name: '检查更新' }).count(), 1)
+      assert.equal(await page.getByRole('dialog').count(), 1)
+      assert.equal(await original.evaluate(element => element.isConnected), true)
+    }
+  })
+
+  check('a conversation notice waits for a sign-out confirmation before opening the reply', async (page) => {
+    await openSettings(page, notificationSetup)
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const confirm = page.getByRole('dialog', { name: '退出登录' })
+    await confirm.waitFor()
+    await clickConversationNotice(page)
+    assert.equal(await confirm.count(), 1)
+    await confirm.getByRole('button', { name: '取消' }).click()
+    await expectRequestedConversation(page)
+    assert.deepEqual(await called(page, 'logout'), [])
+  })
+
+  check('a conversation notice waits for the close question without switching the page underneath', async (page) => {
+    await openHost(page, notificationSetup)
+    await askToClose(page, 'before-reply')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await clickConversationNotice(page)
+    assert.equal(await closing.count(), 1)
+    await page.keyboard.press('Escape')
+    await expectRequestedConversation(page)
+    assert.deepEqual(await called(page, 'answerClose'), [[{ requestId: 'before-reply', choice: 'cancel', remember: false }]])
+  })
+
+  check('a conversation notice arriving together with a close question waits until it is withdrawn', async (page) => {
+    await openHost(page, notificationSetup)
+    await page.evaluate(() => {
+      window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: 'together', runningTaskCount: 2 })
+      window.fakeHost.requestConversation('finished')
+    })
+    await page.getByRole('dialog', { name: '关闭窗口' }).waitFor()
+    await settle(page)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+    await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'together' }))
+    await expectRequestedConversation(page)
+  })
+
+  check('a conversation notice keeps an unfinished nickname across settings tabs until saved or cancelled', async (page) => {
+    for (const action of ['保存', '取消']) {
+      await openSettings(page, notificationSetup)
+      await settings(page).getByRole('button', { name: '修改昵称' }).click()
+      const name = settings(page).getByRole('textbox', { name: '昵称' })
+      await name.fill('新昵称')
+      if (action === '保存') await settings(page).getByRole('button', { name: '通用设置' }).click()
+      await clickConversationNotice(page)
+      if (action === '保存') await settings(page).getByRole('button', { name: /账号资料/ }).click()
+      assert.equal(await name.inputValue(), '新昵称')
+      await settings(page).getByRole('button', { name: action, exact: true }).click()
+      await expectRequestedConversation(page)
+      assert.deepEqual(await called(page, 'rename'), action === '保存' ? [[{ displayName: '新昵称' }]] : [])
+    }
+  })
+
+  check('a conversation notice held for a dialog expires on account change', async (page) => {
+    await openHost(page, notificationSetup)
+    await askToClose(page, 'change-account')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await clickConversationNotice(page)
+    await page.evaluate(async () => {
+      const session = (await window.xingmangUi.account.getSession()).data
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...session, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await settle(page)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    await settle(page)
+    assert.deepEqual(await called(page, 'getConversation'), [])
+    assert.equal((await called(page, 'takeRequested')).length, 3)
+  })
+
   check('closing the window asks once, over the settings too, and passes the answer on', async (page) => {
     await openSettings(page)
     await askToClose(page, 'first')
@@ -545,6 +732,36 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'answerClose'), [])
+  })
+
+  check('the account menu confirms an active reply before signing out and allows cancellation', async (page) => {
+    await openHost(page, { answering: true })
+    await page.getByRole('button', { name: '历史对话' }).first().click()
+    await page.getByRole('button', { name: '周报，更多' }).waitFor()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const signOut = async () => {
+      await openAccountMenu(page)
+      await page.getByRole('menuitem', { name: '退出登录' }).click()
+      await dialog.or(page.locator('.login-form')).first().waitFor()
+    }
+    await signOut()
+    assert.deepEqual(await called(page, 'logout'), [])
+    assert.match(await dialog.innerText(), /1 个进行中的任务将停止.*可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'logout'), [])
+    await signOut()
+    await dialog.getByRole('button', { name: '退出登录' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('the account menu still signs out directly when the last reply has finished', async (page) => {
+    await openHost(page, { answered: true })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.locator('.login-form').waitFor()
+    assert.equal((await called(page, 'logout')).length, 1)
   })
 
   check('signing out closes the settings', async (page) => {
@@ -797,6 +1014,7 @@ export default function register({ check, open, visit }) {
   })
 
   const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
+  const reportingBrief = '出错时自动上报原因，不含对话、文件、账号和 API Key'
   const reportingExplanation = '出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。'
 
   for (const signedOut of [true, false]) {
@@ -804,17 +1022,23 @@ export default function register({ check, open, visit }) {
       await page.setViewportSize({ width: 960, height: 560 })
       await openHost(page, { signedOut, problemReportingNoticeShown: false })
       const notice = problemNotice(page)
-      assert.ok((await notice.getByRole('status').innerText()).includes(reportingExplanation))
-      await notice.getByText('可以在「设置 › 数据隐私」里关掉。').waitFor()
-      assert.deepEqual(await called(page, 'updateSettings'), [])
-      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
+      const sentence = notice.getByRole('status')
+      // 没登录时打不开「数据隐私」，就说在设置里关，不给点了没用的按钮。
+      assert.equal(await sentence.innerText(), reportingBrief + (signedOut ? '，可在设置中关闭' : ''))
+      assert.equal(await notice.getByRole('button', { name: '查看' }).count(), signedOut ? 0 : 1)
+      assert.equal(await sentence.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
       if (signedOut) {
         const login = await page.locator('.login-panel').boundingBox()
         const info = await notice.boundingBox()
         assert.ok(info.x + info.width <= login.x, '首次说明不能遮住登录表单和底部操作')
       }
-      await notice.getByRole('button', { name: '知道了' }).click()
-      await notice.waitFor({ state: 'detached' })
+      // 还没显示够就不算说过。
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+      await hurryNotices(page, async () => {
+        await openHost(page, { signedOut, problemReportingNoticeShown: false })
+        await notice.waitFor()
+        await notice.waitFor({ state: 'detached' })
+      })
       assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
       await openHost(page, { signedOut, problemReportingNoticeShown: true })
       assert.equal(await problemNotice(page).count(), 0)
@@ -849,8 +1073,11 @@ export default function register({ check, open, visit }) {
   check('problem reporting can be dismissed after a failed save without changing privacy choices', async (page) => {
     await openHost(page, { problemReportingNoticeShown: false, saveFails: true })
     const notice = problemNotice(page)
-    await notice.getByRole('button', { name: '知道了' }).click()
-    await notice.waitFor({ state: 'detached' })
+    await notice.getByRole('button', { name: '查看' }).click()
+    await settings(page).getByText(reportingExplanation).waitFor()
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await notice.count(), 0)
     await page.evaluate(async () => {
       const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
       window.fakeHost.emit('settings', { type: 'settings-changed', snapshot: result.data })
@@ -860,6 +1087,21 @@ export default function register({ check, open, visit }) {
     await openHost(page, { problemReportingNoticeShown: false })
     await problemNotice(page).waitFor()
   })
+
+  check('problem reporting counts only the time it is really on screen', (page) => hurryNotices(page, async () => {
+    await openHost(page, { problemReportingNoticeShown: false })
+    await openAccountMenu(page)
+    const reminder = page.locator('.xm-problem-notice')
+    await reminder.waitFor({ state: 'attached' })
+    // 菜单开着时它收起来了，等多久都不算说过。
+    await page.waitForTimeout(1800)
+    assert.equal(await reminder.isVisible(), false)
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+    await page.keyboard.press('Escape')
+    await problemNotice(page).waitFor()
+    await reminder.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+  }))
 
   check('problem reporting keeps old opt-outs and responds to either privacy switch', async (page) => {
     await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')

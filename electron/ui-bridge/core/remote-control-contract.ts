@@ -52,6 +52,8 @@ export interface RemoteControlBoundPerson {
 export interface RemoteControlChannelSnapshot {
   readonly channel: RemoteControlChannelId
   readonly state: RemoteControlChannelState
+  /** 只有任务发起渠道带这一轮的临时编号。暂时关闭前问过客户，才把它带回去。 */
+  readonly activeTaskId?: string
   /** 停下、要重新登录的原因；没连过时是另一个账号正用着这台电脑上的连接。 */
   readonly customerMessage: string | null
   readonly boundPerson: RemoteControlBoundPerson | null
@@ -118,7 +120,7 @@ export interface RemoteControlDomainService {
   connectFeishuManually(input: { readonly appId: string; readonly appSecret: string }): Result<RemoteControlSnapshot>
   /** 打开飞书开放平台的应用列表，网址写死在主进程，这里不收参数。 */
   openFeishuConsole(): Result<{ readonly opened: boolean }>
-  setEnabled(input: { readonly channel: RemoteControlChannelId; readonly enabled: boolean }): Result<RemoteControlSnapshot>
+  setEnabled(input: { readonly channel: RemoteControlChannelId; readonly enabled: boolean; readonly confirmedTaskId?: string }): Result<RemoteControlSnapshot>
   /** 换手机也走这里。新的绑上以前，原来的人照旧有效。 */
   startPairing(input: { readonly channel: RemoteControlChannelId }): Result<RemoteControlSnapshot>
   cancelPairing(input: { readonly channel: RemoteControlChannelId }): Result<RemoteControlSnapshot>

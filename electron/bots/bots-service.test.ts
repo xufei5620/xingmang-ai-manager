@@ -586,7 +586,96 @@ describe('a quit that was called off', () => {
 })
 
 describe('stopping', () => {
-  it('keeps a paused folder analysis paused when its model request fails late', async () => {
+  it('pauses the schedule but delivers the current plan and keeps it actionable after restart', async () => {
+    const { companionId, release } = await waiting()
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    const paused = unwrap(await service.pause({ companionId }))
+    expect(paused).toMatchObject({ state: 'running', statusLabel: '分析文件中', schedulePaused: true, nextRunAt: null, currentRun: null })
+    expect(kit.requests[0]?.signal.aborted).toBe(false)
+    release(planFor(['合同', [1]]))
+    const ready = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(ready).toMatchObject({ state: 'awaiting-confirmation', schedulePaused: true, needsCustomer: true, nextRunAt: null, currentRun: { outcome: 'awaiting-confirmation' } })
+    expect(await service.runNow({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    await restart()
+    await kit.clock.advance(2 * day)
+    expect(unwrap(await service.getOverview()).companions[0]).toMatchObject({ state: 'awaiting-confirmation', schedulePaused: true, needsCustomer: true })
+    const { planId, revision } = tidyOf(ready)
+    unwrap(await service.confirmTidyPlan({ companionId, planId, revision }))
+    const done = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(done).toMatchObject({ state: 'paused', nextRunAt: null, result: { phase: 'moved' }, history: [] })
+    kit.write('b.pdf')
+    await kit.clock.advance(2 * day)
+    expect(kit.requests).toHaveLength(1)
+    kit.answer = (request) => handOver(request, planFor())
+    expect(unwrap(await service.resume({ companionId }))).toMatchObject({ state: 'idle', schedulePaused: false, nextRunAt: expect.any(String) })
+    await kit.clock.advance(day)
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('can rearm a schedule without interrupting or repeating the active run', async () => {
+    const { companionId, release } = await waiting()
+    unwrap(await service.pause({ companionId }))
+    expect(unwrap(await service.resume({ companionId }))).toMatchObject({ state: 'running', schedulePaused: false, nextRunAt: expect.any(String) })
+    expect(kit.requests[0]?.signal.aborted).toBe(false)
+    release(planFor())
+    expect(await until(read(companionId), ({ state }) => state !== 'running')).toMatchObject({ state: 'idle', currentRun: { outcome: 'completed' } })
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a claimed scheduled run in the queue and records its result while paused', async () => {
+    await service.dispose()
+    let release!: () => void
+    service = kit.createService({ limiter: { acquire: (options) => new Promise<void>((resolve) => {
+      release = resolve
+      options?.onQueued?.()
+    }) } })
+    await service.start()
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '10:01' } }))
+    kit.write('a.pdf')
+    await kit.clock.advance(120_000)
+    await until(read(companionId), ({ state }) => state === 'queued')
+    expect(unwrap(await service.pause({ companionId }))).toMatchObject({ state: 'queued', schedulePaused: true, nextRunAt: null })
+    expect(kit.requests).toHaveLength(0)
+    release()
+    const done = await until(read(companionId), ({ state }) => state !== 'queued' && state !== 'running')
+    expect(done).toMatchObject({ state: 'paused', nextRunAt: null, currentRun: { outcome: 'completed', scheduledFor: expect.any(String) } })
+    await restart()
+    await kit.clock.advance(2 * day)
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a failed run recoverable without restarting the paused schedule', async () => {
+    const { companionId } = await waiting()
+    unwrap(await service.pause({ companionId }))
+    await restart()
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject({ state: 'stopped', stopReason: 'result-unknown', schedulePaused: true, needsCustomer: true })
+    kit.answer = (request) => handOver(request, planFor())
+    unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+    const done = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(done).toMatchObject({ state: 'paused', nextRunAt: null, currentRun: { outcome: 'completed' } })
+    await kit.clock.advance(2 * day)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('reports a late failure when only the schedule was paused', async () => {
+    kit.write('a.pdf')
+    let fail!: (error: Error) => void
+    kit.answer = () => new Promise((_, reject) => { fail = reject })
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), () => fail !== undefined)
+    unwrap(await service.pause({ companionId }))
+    fail(new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline))
+    const failed = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(failed).toMatchObject({ state: 'paused', nextRunAt: null, currentRun: { outcome: 'failed', summary: networkFailureMessages.offline } })
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a paused folder analysis stopped when its model request fails after an explicit stop', async () => {
     kit.write('a.pdf')
     let fail!: (error: Error) => void
     kit.answer = () => new Promise((_, reject) => { fail = reject })
@@ -594,7 +683,8 @@ describe('stopping', () => {
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     await until(read(companionId), () => fail !== undefined)
     const paused = { state: 'paused', statusLabel: '已暂停', stopDetail: null, currentRun: { outcome: 'stopped' } }
-    expect(unwrap(await service.pause({ companionId }))).toMatchObject(paused)
+    expect(unwrap(await service.pause({ companionId }))).toMatchObject({ state: 'running', schedulePaused: true })
+    expect(unwrap(await service.stopRun({ companionId }))).toMatchObject(paused)
     expect(kit.requests[0]?.signal.aborted).toBe(true)
     fail(new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline))
     await settle()
@@ -605,9 +695,10 @@ describe('stopping', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
-  it('pauses at once and drops the late answer', async () => {
+  it('stops at once and drops the late answer when explicitly stopped after pausing', async () => {
     const { companionId, release } = await waiting()
-    expect(unwrap(await service.pause({ companionId })).state).toBe('paused')
+    expect(unwrap(await service.pause({ companionId })).state).toBe('running')
+    expect(unwrap(await service.stopRun({ companionId })).state).toBe('paused')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
     release(planFor(['合同', [1]]))
     await settle()

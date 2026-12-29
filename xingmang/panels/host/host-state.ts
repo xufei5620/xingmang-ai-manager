@@ -11,7 +11,7 @@ import type {
   BillingDomainEvent,
   UiSiteId,
 } from '../../core/index'
-import type { UiRequestedPage, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
+import type { UiDomainApis, UiRequestedPage, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -174,6 +174,22 @@ export function ownerOf({ siteId, accountUserId }: Pick<HostUiState, 'siteId' | 
   return siteId === null || accountUserId === null ? null : `${siteId}:${accountUserId}`
 }
 
+interface AccountWork {
+  readonly owner: AbortController
+  readonly renew: Set<(domains: UiDomainApis) => void>
+}
+
+// 宿主交给各页的会话对象在一扇窗口里只有一份。用它认窗口，不另读全局桥或登录信息。
+const accountWork = new WeakMap<HostSessionFollower, AccountWork>()
+
+/** 页面关掉后仍在做的事，跟宿主认同一个人。每份工作只登记一次，换人、退出和关窗都作废。 */
+export function followHostAccount(session: HostSessionFollower, renew: (domains: UiDomainApis) => void): AbortSignal {
+  const work = accountWork.get(session)
+  if (!work) return AbortSignal.abort()
+  work.renew.add(renew)
+  return work.owner.signal
+}
+
 /** 会跟着登录走的那几块，例如对话。 */
 export interface HostSessionFollower {
   connect(): () => void
@@ -223,6 +239,14 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   let balanceRead = 0
   let ready = false
   let reportedBusy: boolean | undefined
+  let work: AccountWork | undefined
+
+  function endAccountWork(): void {
+    if (!work) return
+    if (options.chat && accountWork.get(options.chat) === work) accountWork.delete(options.chat)
+    work.owner.abort()
+    work = undefined
+  }
 
   function apply(updater: (current: HostUiState) => HostUiState) {
     if (!disposed) options.updateState(updater)
@@ -237,11 +261,20 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {
+      endAccountWork()
+      if (owner !== null && options.chat) {
+        work = { owner: new AbortController(), renew: new Set() }
+        accountWork.set(options.chat, work)
+      }
       options.chat?.signIn(owner)
       if (state.phase === 'signed-in') void readName()
-    }
-    else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) options.chat?.signIn(owner)
-    else return
+    } else if (state.phase === 'signed-in' && before.sessionRevision !== state.sessionRevision) {
+      if (work?.renew.size && state.sessionRevision !== null) {
+        const domains = bridge.domains.forSession(state.sessionRevision)
+        for (const renew of work.renew) renew(domains)
+      }
+      options.chat?.signIn(owner)
+    } else return
     if (state.phase === 'signed-in') void readBalance()
     else balanceRead += 1
   }
@@ -365,6 +398,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     },
     dispose() {
       disposed = true
+      endAccountWork()
       cancelFrame?.()
       for (const unsubscribe of unsubscribes) unsubscribe()
     },

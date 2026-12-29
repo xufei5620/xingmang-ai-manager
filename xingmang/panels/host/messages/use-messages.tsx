@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react'
+import { useEffect, useState, useSyncExternalStore, type ReactElement } from 'react'
 import type { MessageCenterSnapshot, MessagesDomainService, MessageTarget } from '../../../core/messages-contract'
 import type { SidebarPageId } from '../../app/features'
 import type { ToastMessage } from '../../ui/Toast'
@@ -6,6 +6,7 @@ import { useAnnouncementReader } from '../announcements/use-announcement-reader'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
+import { hasOpenDialog, watchDialogs } from '../shortcuts'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly messages: UiDomainApi<MessagesDomainService> }
@@ -83,12 +84,49 @@ export function watchRequestedMessage(api: Pick<MessagesApi, 'takeRequested' | '
   }
 }
 
+type RequestedTarget = Exclude<MessageTarget, { kind: 'announcement' }>
+
+interface PendingMessage {
+  readonly scope: object
+  readonly target: RequestedTarget
+}
+
+function noSubscription() {
+  return () => undefined
+}
+
+/** 主程序只给取一次。确认期间留住点击的目标，换人时连同原来那一页一起作废。 */
+export function useRequestedMessages(api: MessagesApi | null, scope: object, paused: boolean, open: (target: RequestedTarget) => void): void {
+  const [pending, setPending] = useState<readonly PendingMessage[]>([])
+  useEffect(() => {
+    if (!api) return
+    return watchRequestedMessage(api, (target) => {
+      if (target.kind !== 'announcement') setPending((current) => [...current, { scope, target }])
+    })
+  }, [api, scope])
+
+  const next = pending[0]
+  const waiting = !!next && !!api && !paused
+  const confirming = useSyncExternalStore(waiting ? watchDialogs : noSubscription, () => waiting && hasOpenDialog('settings'), () => false)
+  useEffect(() => {
+    if (!next) return
+    if (next.scope !== scope) {
+      setPending((current) => current.filter((item) => item.scope === scope))
+      return
+    }
+    // 通知和关窗请求可能在同一帧到。渲染时看不到刚要挂上的确认框，提交后再看一次。
+    if (!waiting || confirming || hasOpenDialog('settings')) return
+    setPending((current) => current.slice(1))
+    open(next.target)
+  }, [next, scope, waiting, confirming, open])
+}
+
 export interface MessageRoutes {
   navigate(id: SidebarPageId): void
   openConversation?(id: string): void
 }
 
-export function openMessageTarget(target: Exclude<MessageTarget, { kind: 'announcement' }>, { navigate, openConversation }: MessageRoutes): void {
+export function openMessageTarget(target: RequestedTarget, { navigate, openConversation }: MessageRoutes): void {
   if (target.kind === 'page') return navigate(target.page)
   if (target.kind === 'group-chat') {
     groupRequest.ask(target.groupId)

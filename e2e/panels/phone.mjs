@@ -39,6 +39,49 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: '连接飞书' }).waitFor()
   })
 
+  check('turning off asks once for the current task, and cancelling leaves the channel alone', async (page) => {
+    await openPhone()
+    await page.getByRole('button', { name: '管理飞书' }).click()
+    await page.evaluate(() => {
+      const { service, change } = window.phonePreview
+      const setEnabled = service.setEnabled
+      window.phoneChanges = []
+      service.setEnabled = (input) => {
+        window.phoneChanges.push(input)
+        return setEnabled(input)
+      }
+      change('feishu', { activeTaskId: 'first' })
+    })
+    const turnOff = page.getByRole('button', { name: '暂时关闭', exact: true })
+    const question = page.getByRole('dialog', { name: '暂时关闭飞书遥控' })
+    await turnOff.click()
+    await question.getByText('任务会中断，待确认的卡片会作废，已产生的费用不退').waitFor()
+    await question.getByRole('button', { name: '取消' }).click()
+    await question.waitFor({ state: 'detached' })
+    await turnOff.click()
+    await page.keyboard.press('Escape')
+    await question.waitFor({ state: 'detached' })
+    await turnOff.click()
+    await question.waitFor()
+    // 询问期间换了一件事，旧问题不能替新任务做决定。
+    await page.evaluate(() => window.phonePreview.change('feishu', { activeTaskId: 'second' }))
+    await question.waitFor({ state: 'detached' })
+    assert.deepEqual(await page.evaluate(() => window.phoneChanges), [])
+    await turnOff.click()
+    await question.getByRole('button', { name: '停止任务并关闭' }).click()
+    await page.getByRole('button', { name: '开启飞书' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.phoneChanges), [{ channel: 'feishu', enabled: false, confirmedTaskId: 'second' }])
+  })
+
+  check('turning off an idle channel needs no confirmation even when another channel has a task', async (page) => {
+    await openPhone()
+    await page.evaluate(() => window.phonePreview.change('weixin', { state: 'connected', activeTaskId: 'other' }))
+    await page.getByRole('button', { name: '管理飞书' }).click()
+    await page.getByRole('button', { name: '暂时关闭', exact: true }).click()
+    await page.getByRole('button', { name: '开启飞书' }).waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+  })
+
   check('connecting WeChat walks through the code from the phone, pairing and the bound person', async (page) => {
     await openPhone()
     await page.getByRole('button', { name: '连接微信' }).click()

@@ -100,6 +100,7 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-panel > header .xm-segmented button[disabled]:hover { color: var(--ink-2); }
 .teamwork-panel-body { position: absolute; inset: 54px 0 0; }
 .teamwork-panel-body.result { inset: 54px 12px 12px; border-radius: 13px; box-shadow: 0 0 0 1px var(--line-2); overflow: hidden; }
+.teamwork-result-picture { display: block; width: 100%; height: auto; }
 .teamwork-panel-body.files { inset: 54px 12px 12px; }
 
 .teamwork-graph { position: absolute; inset: 0; }
@@ -201,6 +202,7 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-file.deleted .teamwork-tag, .teamwork-tag.plain { background: var(--fill-2); color: var(--ink-2); }
 .teamwork-empty { height: 460px; max-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
 .teamwork-empty b { font-size: 16px; margin-top: 8px; }
+.teamwork-empty > .xm-button { margin-top: 10px; }
 
 .teamwork-dialog-close { position: absolute; right: 16px; top: 16px; z-index: 1; border-radius: 50%; background: var(--card); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 3px 10px #0a1c3a24; }
 .teamwork-undo { padding: 26px 28px 24px; display: flex; flex-direction: column; overflow: hidden; }

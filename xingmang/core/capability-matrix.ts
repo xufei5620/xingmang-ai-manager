@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 143 项：对话 39、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
+ * M1-01 界面与后端统一接口方法全集（共 145 项：对话 41、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 24、第一次打开 11、智能编程 14）。
  * 其余领域按领域记在 `UI_DOMAIN_CAPABILITY_MATRIX`。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
@@ -20,10 +20,10 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.saveDraft',
   'chat.listConversations',
   'chat.listProjects',
-  'chat.updateProject',
-  'chat.reselectProjectFolder',
   'chat.getConversationStatus',
   'chat.markConversationRead',
+  'chat.updateProject',
+  'chat.reselectProjectFolder',
   'chat.getConversation',
   'chat.getFileChangeDiff',
   'chat.openFileChangeInSystemApp',
@@ -928,7 +928,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   teamwork: {
     methods: [
       'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
-      'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume', 'subscribe',
+      'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume', 'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },

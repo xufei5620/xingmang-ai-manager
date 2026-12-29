@@ -12,7 +12,7 @@ import { settingsSections, type SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
-import type { MessageTarget } from '../../core/messages-contract'
+import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
@@ -44,8 +44,9 @@ import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
+import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
-import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
+import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
 import { settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
@@ -73,7 +74,7 @@ import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
-import { runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
+import { hasOpenDialog, runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { saveBeforeLeaving } from './unsaved-work'
 import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
@@ -94,7 +95,7 @@ export interface HostAppProps {
 }
 
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
-type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out' } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
@@ -155,12 +156,13 @@ export function HostApp(props: HostAppProps) {
   /** 每个工具这次最后看的是哪条，切回去时还在那里。 */
   const lastOpened = useRef<Record<string, string>>({})
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
+  const [editingSettings, setEditingSettings] = useState(false)
   const settingsKey = useRef(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
-  /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
+  /** 离开前把没存上的内容和会停下的对话放在同一问里。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
@@ -172,7 +174,6 @@ export function HostApp(props: HostAppProps) {
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
-  const requestMessage = useRef<(target: MessageTarget) => void>(() => undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -183,6 +184,7 @@ export function HostApp(props: HostAppProps) {
   }), [activeBridge, notify])
   const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
+  const runningTaskCount = countRunningConversations(chatState)
 
   const signInRetry = useSignInRetry(activeBridge?.window ?? null, hostState.phase === 'restoring', notify)
 
@@ -193,6 +195,8 @@ export function HostApp(props: HostAppProps) {
   const accountPrices = useAccountPrices(owner)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  const signOutRequest = useLatestRequest()
+  useEffect(() => signOutRequest.invalidate, [signOutRequest, place.scope, hostState.sessionRevision])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   const toolLists = useToolLists(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
   if (place !== savedPlace) {
@@ -240,7 +244,6 @@ export function HostApp(props: HostAppProps) {
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
-  useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
@@ -348,11 +351,17 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('外观未能保存，请重试'))
   }
 
-  async function signOutOfAccount(): Promise<void> {
+  async function signOutOfAccount(warned?: PendingSupportDraft): Promise<void> {
+    const current = signOutRequest.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
-    if (unsavedBoardCount > 0) return setLeaving({ by: 'sign-out', unsavedBoardCount })
+    if (!current()) return
+    // 等画布保存时，可能有新对话开始回答，或者有一张客服截图刚回来。
+    const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
+    if (unsavedBoardCount > 0 || supportDraft || countRunningConversations(chat?.getState() ?? chatState) > 0) {
+      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
+    }
     const result = await signOut()
-    if (!result.ok) notify(result.message)
+    if (current() && !result.ok) notify(result.message)
   }
 
   async function signOut(): Promise<SettingsActionResult> {
@@ -416,15 +425,17 @@ export function HostApp(props: HostAppProps) {
     else notify(isWorkPage(id) ? '这个作品已经不在了' : pendingFeatureText)
   }
 
+  const navigationPaused = switchingAccount || signingInTo !== null || editingSettings
   useEffect(() => {
     requestPage.current = (page) => {
-      if (hostState.phase !== 'starting') openPage(page, 'page')
+      if (hostState.phase === 'starting' || navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
+      openPage(page, 'page')
     }
-    requestMessage.current = (target) => {
-      if (target.kind === 'announcement') return
-      setPanel(null)
-      leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
-    }
+  })
+
+  useRequestedMessages(messagesApi, place.scope, navigationPaused, (target) => {
+    setPanel(null)
+    leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
   })
 
   const webWorkOpen = findOpenWork(works, place.trail.current)?.kind === 'web'
@@ -559,6 +570,7 @@ export function HostApp(props: HostAppProps) {
     fullScreen: hostState.fullScreen,
     toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
+    onOpenPrivacy: findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy') ? () => openSection('privacy') : undefined,
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
@@ -569,6 +581,7 @@ export function HostApp(props: HostAppProps) {
       accountName={hostState.accountName}
       accountAvatarUrl={avatarUrl}
       accountKey={owner ?? 'signed-out'}
+      onEditingChange={setEditingSettings}
       domains={domains}
       billing={activeBridge.billing}
       account={activeBridge.account}
@@ -576,7 +589,7 @@ export function HostApp(props: HostAppProps) {
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}
-      runningTaskCount={countRunningConversations(chatState)}
+      runningTaskCount={runningTaskCount}
       unsaved={unsaved}
       showToast={showToast}
       navigate={(id) => leaveSettings(() => openPage(id, 'page'))}
@@ -875,9 +888,10 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   pageText.tracker.guard(() => setPanel('switch-account'))
                 }}
-                onSignOut={() => {
+                hasRunningConversations={runningTaskCount > 0}
+                onSignOut={(warned) => {
                   setPanel(null)
-                  pageText.tracker.guard(() => void signOutOfAccount())
+                  pageText.tracker.guard(() => void signOutOfAccount(warned))
                 }}
               />
             </Popover>
@@ -887,7 +901,7 @@ export function HostApp(props: HostAppProps) {
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
-                runningTaskCount={countRunningConversations(chatState)}
+                runningTaskCount={runningTaskCount}
                 unsaved={unsaved}
                 onBack={() => setPanel('account')}
                 onSwitching={setSwitchingAccount}
@@ -955,8 +969,9 @@ export function HostApp(props: HostAppProps) {
             <SignOutDialog
               name={hostState.accountName}
               avatarUrl={avatarUrl}
-              runningTaskCount={countRunningConversations(chatState)}
+              runningTaskCount={runningTaskCount}
               unsavedBoardCount={leaving.unsavedBoardCount}
+              supportDraft={leaving.supportDraft}
               onSignOut={signOut}
               onClose={() => setLeaving(null)}
             />

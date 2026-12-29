@@ -1,13 +1,25 @@
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
-import type { UpdaterService, UpdateSnapshot } from '../../updater'
+import { installAfterConfirmation, isOutdatedUpdate, type UpdaterService, type UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
-import { isUpdateBelowRequiredVersion } from '../../versions'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const maximumNotes = 40
 
+function outdatedState(snapshot: UpdateSnapshot): Extract<UiUpdateState, { status: 'outdated' }> | null {
+  if (!isOutdatedUpdate(snapshot)) return null
+  const version = snapshot.availableVersion ?? ''
+  if (snapshot.phase !== 'downloaded' || !snapshot.installHandoffLocked) return { status: 'outdated', version }
+  // 安装准备失败后，Mac 仍可能持有旧包。正常交接还在进行时不要催客户退出。
+  const blockedMessage = snapshot.failedStep === 'install' && snapshot.error
+    ? '此版本低于最低版本要求。系统未能完成安装准备，请完全退出星芒后重新打开，再检查更新。'
+    : '此版本低于最低版本要求。系统正在处理安装请求，请等待处理结束。'
+  return { status: 'outdated', version, blockedMessage }
+}
+
 function readState(snapshot: UpdateSnapshot): UiUpdateState {
+  const outdated = outdatedState(snapshot)
+  if (outdated) return snapshot.checkingMinimumVersion && !outdated.blockedMessage ? { status: 'checking' } : outdated
   const version = snapshot.availableVersion
   const message = snapshot.error?.message
   const code = snapshot.error?.code
@@ -105,14 +117,14 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     return { ok: true, data: { started: true } }
   }
 
-  function refuse(customerMessage: string): UiResult<never, UiUpdateErrorCode> {
-    return { ok: false, error: { code: 'NOT_READY', customerMessage, retryable: true } }
+  function refuse(customerMessage: string, retryable = true): UiResult<never, UiUpdateErrorCode> {
+    return { ok: false, error: { code: 'NOT_READY', customerMessage, retryable } }
   }
 
   /** 下载失败、取消以后，更新器要重新查到这一版才肯再下。 */
   async function redownload(previous: UpdateSnapshot): Promise<void> {
     const checked = await updater.check({ manual: true })
-    if (disposed || checked.phase !== 'available' || isUpdateBelowRequiredVersion(checked)) return
+    if (disposed || checked.phase !== 'available' || isOutdatedUpdate(checked)) return
     // 点的是上一版的重试。退回后如果重查换了版本，留在更新页等客户重新确认。
     if (checked.needsDownloadConfirmation) return
     if ((previous.pausedAfterRollback || checked.pausedAfterRollback) && checked.availableVersion !== previous.availableVersion) return
@@ -124,37 +136,42 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
 
   async function install(): Promise<void> {
     if (asking) return
-    const { availableVersion } = updater.getState()
     asking = true
     try {
-      if (hostOptions.confirmUpdateInstall && !await hostOptions.confirmUpdateInstall()) return
+      await installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed)
     } finally {
       asking = false
     }
-    // 答完时那一版可能已经撤回、换成了别的，客户答应的不是它。
-    const current = updater.getState()
-    if (disposed || current.phase !== 'downloaded' || current.availableVersion !== availableVersion) return
-    updater.install()
   }
 
   return {
     service: {
       getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
-      check: async () => start('ui.check.failed', () => updater.check({ manual: true })),
+      check: async () => {
+        const blocked = outdatedState(updater.getState())?.blockedMessage
+        if (blocked) return refuse(blocked, false)
+        return start('ui.check.failed', () => updater.check({ manual: true }))
+      },
       download: async () => {
-        const snapshot = updater.getState()
-        const { phase, availableVersion } = snapshot
+        const selected = updater.getState()
+        const { phase, availableVersion } = selected
         if (phase === 'downloading') return { ok: true, data: { started: true } }
+        const outdated = outdatedState(selected)
+        if (outdated) return refuse(outdated.blockedMessage ?? '此版本低于最低版本要求，请重新检查更新。', !outdated.blockedMessage)
         if (!availableVersion) return refuse('暂无可下载的更新')
         if (phase === 'downloaded') return refuse('更新已下载完成')
-        if (phase !== 'available') return start('ui.download.failed', () => redownload(snapshot))
+        if (phase !== 'available') return start('ui.download.failed', () => redownload(selected))
         // 空间不够时客户看过提示又点了一次，就照他的意思下。
-        const ignoreDiskSpace = Boolean(snapshot.diskShortfall)
+        const ignoreDiskSpace = Boolean(selected.diskShortfall)
         return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))
       },
-      install: async () => (updater.getState().phase === 'downloaded'
-        ? start('ui.install.failed', install)
-        : refuse('更新尚未下载完成')),
+      install: async () => {
+        const selected = updater.getState()
+        if (selected.phase !== 'downloaded') return refuse('更新尚未下载完成')
+        const outdated = outdatedState(selected)
+        if (outdated) return refuse(outdated.blockedMessage ?? '已下载的版本过低，请重新检查更新。', !outdated.blockedMessage)
+        return start('ui.install.failed', install)
+      },
       subscribe(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)

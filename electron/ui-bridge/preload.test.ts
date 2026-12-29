@@ -115,21 +115,6 @@ describe('1.0 UI bridge sandbox preload', () => {
     ])
   })
 
-  it('edits a sidebar project and reselects its folder by ID only', async () => {
-    const { api, invoke } = loadPreloadInSandbox()
-    const projectId = 'a'.repeat(64)
-    await api.chat.updateProject({ projectId, action: 'rename', displayName: '课程' })
-    await api.chat.updateProject({ projectId, action: 'pin', providerId: 'codex', pinned: true })
-    await api.chat.updateProject({ projectId, action: 'remove', providerId: 'claude' })
-    await api.chat.reselectProjectFolder({ projectId })
-    expect(invoke.mock.calls).toEqual([
-      ['xingmang-ui:chat.updateProject', { projectId, action: 'rename', displayName: '课程' }],
-      ['xingmang-ui:chat.updateProject', { projectId, action: 'pin', providerId: 'codex', pinned: true }],
-      ['xingmang-ui:chat.updateProject', { projectId, action: 'remove', providerId: 'claude' }],
-      ['xingmang-ui:chat.reselectProjectFolder', { projectId }],
-    ])
-  })
-
   it('forwards optional status filters and the exact answer seen by the reader', async () => {
     const { api, invoke } = loadPreloadInSandbox()
     const filters = { providerId: 'claude', query: ' 100%_ ' }
@@ -143,6 +128,21 @@ describe('1.0 UI bridge sandbox preload', () => {
       ['xingmang-ui:chat.getConversationStatus', filters],
       ['xingmang-ui:chat.markConversationRead', read],
       ['xingmang-ui:chat.markConversationRead', { conversationId: 'conv-2', answeredAt: null, readSessionId: 'login-2' }],
+    ])
+  })
+
+  it('edits a sidebar project and reselects its folder by ID only', async () => {
+    const { api, invoke } = loadPreloadInSandbox()
+    const projectId = 'a'.repeat(64)
+    await api.chat.updateProject({ projectId, action: 'rename', displayName: '课程' })
+    await api.chat.updateProject({ projectId, action: 'pin', providerId: 'codex', pinned: true })
+    await api.chat.updateProject({ projectId, action: 'remove', providerId: 'claude' })
+    await api.chat.reselectProjectFolder({ projectId })
+    expect(invoke.mock.calls).toEqual([
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'rename', displayName: '课程' }],
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'pin', providerId: 'codex', pinned: true }],
+      ['xingmang-ui:chat.updateProject', { projectId, action: 'remove', providerId: 'claude' }],
+      ['xingmang-ui:chat.reselectProjectFolder', { projectId }],
     ])
   })
 

@@ -108,6 +108,23 @@ describe('recharge page', () => {
     expect(html).not.toContain('立即支付')
   })
 
+  it('labels the last known price without offering to pay it when verification failed', () => {
+    const quote = { status: 'failed', credited: 100, previous: 90 } as const
+    const html = draw({ data: { ...ready, tiers: new Map([[100, quote]]) }, quote })
+    expect(describeTier('$100', quote, 'USD')).toBe('上次报价 ¥90，到账 $100')
+    expect(html).toContain('上次报价')
+    expect(html).toContain('重新获取金额')
+    expect(html).not.toContain('立即支付')
+    expect(draw({ quote: { ...quote, payableUnknown: true } })).not.toContain('¥90')
+  })
+
+  it('distinguishes a cached price from a confirmed price while the check is pending', () => {
+    const quote = { status: 'ready', credited: 100, payable: 90, checking: true } as const
+    expect(draw({ quote })).toContain('上次报价')
+    expect(describeTier('$100', quote, 'USD')).toBe('上次报价 ¥90，到账 $100')
+    expect(draw({ quote: { ...quote, payableUnknown: true } })).not.toContain('¥90')
+  })
+
   it('shows what the site returned and the price on the button', () => {
     const html = draw()
     expect(html).toContain('¥228.50')
@@ -134,6 +151,14 @@ describe('recharge page', () => {
     expect(html.match(/以付款页为准/g)).toHaveLength(3)
     expect(html).toContain('去付款页确认')
     expect(html).not.toMatch(/¥|103|到账|赠送/)
+  })
+
+  it('says where the amount is shown only for a method priced on its own page', () => {
+    const note = '金额在付款页显示，确认后才扣款'
+    const stripe: TopupMethod = { id: 'stripe', label: '国际支付', mark: 'other', minimum: 5, pricedOnPage: true }
+    const data = { ...ready, methods: [alipay, stripe] }
+    expect(draw({ data })).not.toContain(note)
+    expect(draw({ data, methodId: 'stripe' })).toContain(note)
   })
 
   it('does not invent numbers when the balance or the price is unknown', () => {

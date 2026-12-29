@@ -1,4 +1,5 @@
 import type { AgentFailureKind, AgentProvider } from './agent-port'
+import { cleanLine } from './answer-block'
 import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type {
   TeamworkApproval,
@@ -70,7 +71,7 @@ function buildChoice(team: StoredTeamwork, provider: AgentProvider): TeamworkPro
   }
 }
 
-function findArtifact(task: StoredTask): TeamworkArtifact | null {
+export function findArtifact(task: StoredTask): TeamworkArtifact | null {
   const planned = task.plan.writes.find(({ relative }) => task.changed.includes(relative))?.relative
   const location = planned ?? task.changed[0] ?? task.plan.writes[0]?.relative
   if (!location) return null
@@ -107,6 +108,44 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
   return { kind, customerMessage: describeInterruption(kind, unconfirmed), hasProgress, allowTopup: kind === 'insufficient-balance', switchChoices }
 }
 
+/** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */
+export function describeDenial(approval: TeamworkApproval): string {
+  if (approval.command !== null) {
+    const name = /^(?:type|cat|Get-Content)\s+(?:-(?:Literal)?Path\s+)?["']?(?:\.[\\/])?([\p{L}\p{N}_-][\p{L}\p{N}._-]{0,100}\.\w{1,10})["']?$/iu.exec(approval.command.trim())?.[1]
+    return name ? `您未同意运行命令，未用这条命令检查「${name}」。` : '您未同意运行命令，已跳过这一步。'
+  }
+  const action = approval.kind === 'delete' ? '删除' : '修改'
+  return approval.fileNames.length ? `未同意${action}「${cleanLine(approval.fileNames.join('、'), 160)}」。` : '有一项操作未获同意，已跳过。'
+}
+
+function describeFiles(action: string, names: readonly string[]): string {
+  if (!names.length) return ''
+  const files = names.slice(0, 6).map((file) => `「${cleanLine(file, 100)}」`).join('、')
+  return `${action}${files}${names.length > 6 ? `等 ${names.length} 个文件` : ''}。`
+}
+
+function describeExecution(task: StoredTask): string | undefined {
+  const record = task.execution
+  if (!record?.denied.length) return undefined
+  const { changed, deleted = [], uncertain, denied } = record
+  const files = describeFiles('已改动', changed) + describeFiles('已删除', deleted)
+  const outcome = files || (uncertain ? '' : '没有修改文件。')
+  return (record.previous ? '此前' : '本次') + outcome + (uncertain ? '部分文件改动未能核实。' : '') + denied.join('')
+}
+
+/** 自由文本不能可靠地拆成每一项的结论。有拒绝时先列核实的改动，其余各项仍保留各自的摘要。 */
+export function buildTeamSummary(team: StoredTeamwork, summary: readonly string[]): string[] {
+  const notices: string[] = []
+  const results: string[] = []
+  for (const task of activeTasks(team)) {
+    if (task.execution?.previous) continue
+    const notice = describeExecution(task)
+    if (notice) notices.push(`文件记录显示，「${task.plan.title}」${notice}`)
+    else results.push(`${task.plan.title}：${task.status === 'skipped' ? '已跳过' : task.resultSummary ?? '已完成'}`)
+  }
+  return notices.length === 0 && summary.length > 0 ? [...summary] : [...notices, ...results]
+}
+
 function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
   return {
     taskId: task.plan.taskId,
@@ -121,6 +160,7 @@ function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
     steps: buildSteps(task),
     artifact: findArtifact(task),
     resultSummary: task.resultSummary,
+    executionNotice: describeExecution(task),
     customerNote: task.notes.at(-1) ?? null,
     reviews: task.reviews,
     interruption: buildInterruption(team, task),
@@ -158,6 +198,10 @@ export function resolveTeamStatus(team: StoredTeamwork, open: OpenRequests): Tea
   return team.status === 'running' && waitsForCustomer ? 'awaiting-customer' : team.status
 }
 
+export function primaryTaskId(team: StoredTeamwork): string | null {
+  return team.primaryTaskId ?? [...activeTasks(team)].reverse().find(({ status }) => finishedStatuses.has(status))?.plan.taskId ?? null
+}
+
 export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): TeamworkSnapshot {
   const tasks = activeTasks(team)
   const beforeStart = team.status === 'planning' || team.status === 'plan-failed' || team.status === 'awaiting-start'
@@ -185,7 +229,7 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     questions: open.questions,
     entries: team.entries,
     summary: team.summary,
-    primaryTaskId: team.primaryTaskId ?? [...tasks].reverse().find(({ status }) => finishedStatuses.has(status))?.plan.taskId ?? null,
+    primaryTaskId: primaryTaskId(team),
     updatedAt: team.updatedAt,
   })
 }

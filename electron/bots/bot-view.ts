@@ -50,10 +50,10 @@ export function countPlanned(tidy: StoredTidy): { files: number; folders: number
 export function resolveState(bot: StoredBot, activity: BotActivity | null): CompanionState {
   if (activity) return activity.step === 'queued' ? 'queued' : 'running'
   if (!isSetUp(bot)) return 'setup-required'
-  if (bot.paused) return 'paused'
   if (bot.stopReason !== null) return 'stopped'
   if (bot.question) return 'awaiting-answer'
-  return bot.tidy?.phase === 'awaiting-confirmation' ? 'awaiting-confirmation' : 'idle'
+  if (bot.tidy?.phase === 'awaiting-confirmation') return 'awaiting-confirmation'
+  return bot.paused ? 'paused' : 'idle'
 }
 
 export function describeTidy(tidy: StoredTidy): string {
@@ -142,7 +142,7 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
   const question = state === 'awaiting-answer' ? buildQuestion(bot, sessionRevision) : null
   return {
     companionId: bot.botId, kind: bot.kind, name: bot.name, avatar: bot.avatar,
-    state, stopReason: activity ? null : bot.stopReason,
+    state, schedulePaused: bot.paused, stopReason: activity ? null : bot.stopReason,
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
     needsCustomer: attentionText !== null, attentionText,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,

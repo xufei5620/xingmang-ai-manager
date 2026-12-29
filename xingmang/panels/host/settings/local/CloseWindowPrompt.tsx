@@ -43,6 +43,7 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
       key={asked.requestId}
       platform={platform}
       runningTaskCount={asked.runningTaskCount}
+      quitWarning={asked.quitWarning}
       unsavedBoardCount={asked.unsavedBoardCount}
       supportDraft={asked.supportDraft}
       onConfirm={answer}

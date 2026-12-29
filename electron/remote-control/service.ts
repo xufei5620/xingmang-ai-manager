@@ -161,7 +161,11 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
   }
 
   function viewChannel(channel: RemoteChannelId): RemoteControlChannelSnapshot {
-    if (account && isMine(channel)) return links[channel].view()
+    if (account && isMine(channel)) {
+      const view = links[channel].view()
+      const activeTaskId = account.desk.activeTaskId(channel)
+      return activeTaskId ? { ...view, activeTaskId } : view
+    }
     return {
       channel, state: 'not-connected', boundPerson: null, pairing: null, pairingLocked: false,
       // 没读出来的不能说成没连过。
@@ -545,10 +549,14 @@ export function createRemoteControl(options: RemoteControlOptions): RemoteContro
     async openFeishuConsole() {
       return uiOk({ opened: await options.openFeishuConsole().catch(() => false) })
     },
-    setEnabled: ({ channel, enabled }) => perform(async (mine) => {
+    setEnabled: ({ channel, enabled, confirmedTaskId }) => perform(async (mine) => {
       requireOwn(channel)
       if (enabled) await openChannel(mine, channel)
-      else await closeChannel(mine, channel, phoneMessages.closedOnComputer)
+      else {
+        // 弹窗显示的快照可能已经过时。紧挨着停收再核一次，不让旧确认打断新任务。
+        if (mine.desk.activeTaskId(channel) !== confirmedTaskId) refuse('INVALID_INPUT', '手机任务已变化，请重新点击「暂时关闭」。')
+        await closeChannel(mine, channel, phoneMessages.closedOnComputer)
+      }
       return takeSnapshot()
     }),
     startPairing: ({ channel }) => perform(async () => {

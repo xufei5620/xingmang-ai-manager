@@ -114,10 +114,10 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.saveDraft': [{ owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '还没写完' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
   'xingmang-ui:chat.listProjects': [{ providerId: 'claude', limit: 20 }],
-  'xingmang-ui:chat.updateProject': [{ projectId: 'a'.repeat(64), action: 'rename', displayName: '项目' }],
-  'xingmang-ui:chat.reselectProjectFolder': [{ projectId: 'a'.repeat(64) }],
   'xingmang-ui:chat.getConversationStatus': [{ providerId: 'claude', query: '文件' }],
   'xingmang-ui:chat.markConversationRead': [{ conversationId: 'conv-1', answeredAt: '2026-12-28T10:11:12.345Z', readSessionId: 'login-1' }],
+  'xingmang-ui:chat.updateProject': [{ projectId: 'a'.repeat(64), action: 'rename', displayName: '项目' }],
+  'xingmang-ui:chat.reselectProjectFolder': [{ projectId: 'a'.repeat(64) }],
   'xingmang-ui:chat.getConversation': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.getFileChangeDiff': [{ conversationId: 'conv-1', changeId: 'change-1' }],
   'xingmang-ui:chat.openFileChangeInSystemApp': [{ conversationId: 'conv-1', changeId: 'change-1' }],
@@ -280,10 +280,10 @@ function createBridgeFixture(overrides?: {
     saveDraft: okAsync() as never,
     listConversations: okAsync() as never,
     listProjects: okAsync() as never,
-    updateProject: okAsync() as never,
-    reselectProjectFolder: okAsync() as never,
     getConversationStatus: okAsync() as never,
     markConversationRead: okAsync() as never,
+    updateProject: okAsync() as never,
+    reselectProjectFolder: okAsync() as never,
     getConversation: okAsync() as never,
     getFileChangeDiff: okAsync() as never,
     openFileChangeInSystemApp: okAsync() as never,
@@ -386,7 +386,7 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (94 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (92 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
@@ -509,6 +509,68 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('accepts only an optional tool and bounded literal query for account-scoped conversation status', async () => {
+    const fixture = createBridgeFixture()
+    const channel = 'xingmang-ui:chat.getConversationStatus'
+    const run = fixture.handlers.get(channel)!
+    const ev = fixture.trustedEvent()
+    expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
+    const maxQuery = '🌟'.repeat(100)
+    for (const input of [
+      null, [], { userId: 7 }, { siteId: 'xm' }, { limit: 1 }, { providerId: '../bad' },
+      { query: 1 }, { query: null }, { query: maxQuery + 'a' },
+      ...['\0', '\t', '\n', '\u001f', '\u007f', '\u0080', '\u009f'].map((query) => ({ query })),
+    ]) {
+      await expect(run(ev, input)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(fixture.chat.getConversationStatus).not.toHaveBeenCalled()
+    await run(ev)
+    expect(fixture.chat.getConversationStatus).toHaveBeenCalledWith(undefined)
+    for (const input of [{}, { query: '' }, { query: maxQuery }, { providerId: 'codex', query: ' 100%_.* ' }]) {
+      await run(ev, input)
+      expect(fixture.chat.getConversationStatus).toHaveBeenLastCalledWith(input)
+    }
+    fixture.dispose()
+  })
+
+  it('requires an explicit null or canonical UTC answer time when marking a conversation read', async () => {
+    const fixture = createBridgeFixture()
+    const channel = 'xingmang-ui:chat.markConversationRead'
+    const run = fixture.handlers.get(channel)!
+    const ev = fixture.trustedEvent()
+    expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
+    const conversationId = 'conv-1'
+    const readSessionId = 'login-1'
+    const invalidTimes = [
+      undefined, 0, '', '2026-12-28T10:11:12Z', '2026-12-28T10:11:12.345+00:00',
+      '2026-02-29T10:11:12.345Z', '2026-13-01T10:11:12.345Z', '+010000-01-01T00:00:00.000Z',
+    ]
+    await expect(run(ev)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    for (const input of [
+      { conversationId, answeredAt: null },
+      ...[undefined, null, 42, '', '../bad', 's'.repeat(129)].map(readSessionId => ({ conversationId, answeredAt: null, readSessionId })),
+      { conversationId, readSessionId }, { answeredAt: null, readSessionId }, { conversationId: '../bad', answeredAt: null, readSessionId },
+      { conversationId, answeredAt: null, readSessionId, userId: 7 }, ...invalidTimes.map((answeredAt) => ({ conversationId, answeredAt, readSessionId })),
+    ]) {
+      await expect(run(ev, input)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(fixture.chat.markConversationRead).not.toHaveBeenCalled()
+    for (const answeredAt of [null, '2024-02-29T10:11:12.345Z']) {
+      await run(ev, { conversationId, answeredAt, readSessionId })
+      expect(fixture.chat.markConversationRead).toHaveBeenLastCalledWith({ conversationId, answeredAt, readSessionId })
+    }
+    fixture.dispose()
+  })
+
+  it('rejects unknown fields on status and read requests with random inputs', () => {
+    fc.assert(fc.property(fc.string(), fc.anything(), (field, value) => {
+      fc.pre(!['providerId', 'query', 'conversationId', 'answeredAt', 'readSessionId'].includes(field))
+      expect(() => uiBridgeValidators['xingmang-ui:chat.getConversationStatus']([{ [field]: value }])).toThrow('未知字段')
+      const input = { conversationId: 'conv-1', answeredAt: null, readSessionId: 'login-1', [field]: value }
+      expect(() => uiBridgeValidators['xingmang-ui:chat.markConversationRead']([input])).toThrow('未知字段')
+    }))
+  })
+
   it('forwards only exact project actions and trims labels without accepting paths or a caller-selected folder', async () => {
     const fixture = createBridgeFixture()
     const ev = fixture.trustedEvent()
@@ -590,68 +652,6 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     expect(logged).not.toContain(displayName)
     expect(fixture.runtimeLog.exception).not.toHaveBeenCalled()
     fixture.dispose()
-  })
-
-  it('accepts only an optional tool and bounded literal query for account-scoped conversation status', async () => {
-    const fixture = createBridgeFixture()
-    const channel = 'xingmang-ui:chat.getConversationStatus'
-    const run = fixture.handlers.get(channel)!
-    const ev = fixture.trustedEvent()
-    expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
-    const maxQuery = '🌟'.repeat(100)
-    for (const input of [
-      null, [], { userId: 7 }, { siteId: 'xm' }, { limit: 1 }, { providerId: '../bad' },
-      { query: 1 }, { query: null }, { query: maxQuery + 'a' },
-      ...['\0', '\t', '\n', '\u001f', '\u007f', '\u0080', '\u009f'].map((query) => ({ query })),
-    ]) {
-      await expect(run(ev, input)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    }
-    expect(fixture.chat.getConversationStatus).not.toHaveBeenCalled()
-    await run(ev)
-    expect(fixture.chat.getConversationStatus).toHaveBeenCalledWith(undefined)
-    for (const input of [{}, { query: '' }, { query: maxQuery }, { providerId: 'codex', query: ' 100%_.* ' }]) {
-      await run(ev, input)
-      expect(fixture.chat.getConversationStatus).toHaveBeenLastCalledWith(input)
-    }
-    fixture.dispose()
-  })
-
-  it('requires an explicit null or canonical UTC answer time when marking a conversation read', async () => {
-    const fixture = createBridgeFixture()
-    const channel = 'xingmang-ui:chat.markConversationRead'
-    const run = fixture.handlers.get(channel)!
-    const ev = fixture.trustedEvent()
-    expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
-    const conversationId = 'conv-1'
-    const readSessionId = 'login-1'
-    const invalidTimes = [
-      undefined, 0, '', '2026-12-28T10:11:12Z', '2026-12-28T10:11:12.345+00:00',
-      '2026-02-29T10:11:12.345Z', '2026-13-01T10:11:12.345Z', '+010000-01-01T00:00:00.000Z',
-    ]
-    await expect(run(ev)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    for (const input of [
-      { conversationId, answeredAt: null },
-      ...[undefined, null, 42, '', '../bad', 's'.repeat(129)].map(readSessionId => ({ conversationId, answeredAt: null, readSessionId })),
-      { conversationId, readSessionId }, { answeredAt: null, readSessionId }, { conversationId: '../bad', answeredAt: null, readSessionId },
-      { conversationId, answeredAt: null, readSessionId, userId: 7 }, ...invalidTimes.map((answeredAt) => ({ conversationId, answeredAt, readSessionId })),
-    ]) {
-      await expect(run(ev, input)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    }
-    expect(fixture.chat.markConversationRead).not.toHaveBeenCalled()
-    for (const answeredAt of [null, '2024-02-29T10:11:12.345Z']) {
-      await run(ev, { conversationId, answeredAt, readSessionId })
-      expect(fixture.chat.markConversationRead).toHaveBeenLastCalledWith({ conversationId, answeredAt, readSessionId })
-    }
-    fixture.dispose()
-  })
-
-  it('rejects unknown fields on status and read requests with random inputs', () => {
-    fc.assert(fc.property(fc.string(), fc.anything(), (field, value) => {
-      fc.pre(!['providerId', 'query', 'conversationId', 'answeredAt', 'readSessionId'].includes(field))
-      expect(() => uiBridgeValidators['xingmang-ui:chat.getConversationStatus']([{ [field]: value }])).toThrow('未知字段')
-      const input = { conversationId: 'conv-1', answeredAt: null, readSessionId: 'login-1', [field]: value }
-      expect(() => uiBridgeValidators['xingmang-ui:chat.markConversationRead']([input])).toThrow('未知字段')
-    }))
   })
 
   it('rejects extra object fields, oversized strings, out-of-range numbers, and unknown IDs/enums', async () => {

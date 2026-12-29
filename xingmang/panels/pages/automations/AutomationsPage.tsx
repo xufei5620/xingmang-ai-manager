@@ -47,11 +47,12 @@ interface TaskCardProps {
   busy: boolean
   onEdit(): void
   onToggle(enabled: boolean): void
+  onStop?: () => void
   onAttention(run: AutomationRunView): void
 }
 
 /** 整张卡片点开是编辑。开关和「待回答」是另外的按钮，浮在上面，不套在同一个按钮里。 */
-function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: TaskCardProps) {
+function TaskCard({ task, attention, busy, onEdit, onToggle, onStop, onAttention }: TaskCardProps) {
   const template = findTemplate(task.templateId)
   const look = resolveTaskLook(task)
   const attentionLabel = attention && describeRun(attention)
@@ -63,7 +64,8 @@ function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: Task
           ? <span className="automations-card-picture" style={{ backgroundImage: `url("${template.image}")` }} />
           : <span className="automations-card-picture" style={{ background: look.background }}><Icon name={look.icon} size={20} /></span>}
         <span className="xm-spacer" />
-        <Switch label={`启用 ${task.title}`} checked={task.enabled} onChange={(enabled) => { if (!busy) onToggle(enabled) }} />
+        {onStop && <Button small variant="quiet" aria-label={`停止本次 ${task.title}`} disabled={busy} onClick={onStop}>停止本次</Button>}
+        <Switch label={`启用 ${task.title} 的定时执行`} checked={task.enabled} onChange={(enabled) => { if (!busy) onToggle(enabled) }} />
       </div>
       <div className="automations-card-when">
         <b>{showTime(task.schedule.time)}</b><span>{describeFrequency(task.schedule)}</span>
@@ -233,9 +235,10 @@ export function AutomationsPage(props: AutomationsPageProps) {
     if (run.conversationId !== null) props.onOpenConversation(run.conversationId)
   }
 
-  function toggle(task: AutomationTaskView, enabled: boolean) {
+  function toggle(task: AutomationTaskView, enabled: boolean, inProgress: boolean) {
+    const disabledText = inProgress ? `已停用 ${task.title} 的计划，不影响本次运行` : `已停用 ${task.title}`
     void perform(() => actions.setEnabled({ taskId: task.taskId, enabled }), () => onNotify({
-      text: enabled ? `已启用，${describeSchedule(task.schedule)} 执行` : `已停用 ${task.title}`,
+      text: enabled ? `已启用，${describeSchedule(task.schedule)} 执行` : disabledText,
       actionLabel: '撤销',
       onAction: () => void perform(() => actions.setEnabled({ taskId: task.taskId, enabled: !enabled })),
     }))
@@ -328,7 +331,21 @@ export function AutomationsPage(props: AutomationsPageProps) {
         <ScrollArea>
           <div className="automations-body">
             {tasks.length > 0
-              ? <div className="automations-cards">{tasks.map((task) => <TaskCard key={task.taskId} task={task} attention={attentionOf(task.taskId)} busy={busy} onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)} onAttention={openConversation} />)}</div>
+              ? <div className="automations-cards">{tasks.map((task) => {
+                const current = runs.find((run) => run.taskId === task.taskId && run.status !== 'queued' && isUnderway(run))
+                return (
+                  <TaskCard
+                    key={task.taskId}
+                    task={task}
+                    attention={attentionOf(task.taskId)}
+                    busy={busy}
+                    onEdit={() => openTask(task)}
+                    onToggle={(enabled) => toggle(task, enabled, !!current)}
+                    onStop={current ? () => stop(current.runId) : undefined}
+                    onAttention={openConversation}
+                  />
+                )
+              })}</div>
               : <div className="automations-empty"><img src={emptyImage} height={128} alt="" /><div><b>暂无自动任务</b><span>{templates.length > 0 ? '从推荐任务开始，或新建任务' : '新建任务后将在这里显示'}</span></div></div>}
             {templates.length > 0 && (
               <>
@@ -352,7 +369,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
       </div>
       {editor && (
         <TaskEditor
-          mode={editor.task ? 'edit' : 'create'}
+          savedTitle={editor.task?.title ?? null}
           draft={editor.draft}
           folder={editor.folder}
           restored={editor.restored}

@@ -14,7 +14,8 @@ export interface StoredMember {
   readonly displayName: string
   conversationId: string | null
   state: GroupChatMemberState
-  versions: GroupChatVersionView[]
+  /** 旧版只有 request 摘要。新版按实际轮号找到未截断的原文，不把长问题再存一份。 */
+  versions: Array<GroupChatVersionView & { readonly round?: number }>
   currentVersion: number | null
   /** 干活的文件夹已经放好项目文件。 */
   workReady: boolean
@@ -30,6 +31,10 @@ export interface StoredMember {
   hasProgress: boolean
   /** 工具做完了，可这一版没存下来（例如磁盘满）。「继续」时只重新存，不再发一轮。 */
   resultUnsaved: boolean
+  /** 回复没能写进本轮文件。重启后只接受工具里与这次相同的内容。 */
+  pendingAnswerDigest?: string
+  /** 明确要接着写时才拼接本轮之前的片段。重新发送和补存失败后的重试都沿用当次选择。 */
+  appendAnswer?: true
   /** 最近一次要说的话。「重试」要原样再发一遍，只在客户点了以后。 */
   lastPrompt: string
   lastAttachments: readonly ChatMessageAttachmentInput[]
@@ -142,9 +147,12 @@ function isStoredMember(value: unknown): value is StoredMember {
   return isRecord(value)
     && isProviderId(value.providerId) && typeof value.displayName === 'string'
     && isNullableString(value.conversationId) && memberStates.includes(String(value.state))
-    && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number))
+    && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number)
+      && (version.round === undefined || (version.round !== null && isNullableVersion(version.round))))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
+    && (value.pendingAnswerDigest === undefined || (typeof value.pendingAnswerDigest === 'string' && /^[a-f0-9]{64}$/.test(value.pendingAnswerDigest)))
+    && (value.appendAnswer === undefined || value.appendAnswer === true)
     && (value.round === undefined || (value.round !== null && isNullableVersion(value.round)))
     && (value.finishedAt === undefined || typeof value.finishedAt === 'string')
     && (value.sendUnsettled === undefined || value.sendUnsettled === true)

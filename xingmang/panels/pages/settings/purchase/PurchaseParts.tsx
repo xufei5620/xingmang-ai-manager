@@ -17,16 +17,27 @@ export interface MethodOption<Id extends string = string> {
   blockedReason?: string
 }
 
+/** 站点自带的尾号和界面补的序号都要留全，只截短前面的名字。 */
+function MethodLabel({ label }: { label: string }) {
+  const suffix = label.match(/ [0-9]+$/)?.[0] ?? ''
+  const name = label.slice(0, label.length - suffix.length)
+  return (
+    <span className="purchase-method-label">
+      <span style={{ maxWidth: `calc(100% - ${suffix.length}ch)` }}>{name}</span>{suffix}
+    </span>
+  )
+}
+
 export function MethodPicker<Id extends string>({ options, value, disabled, onChange }: { options: ReadonlyArray<MethodOption<Id>>; value: Id | null; disabled?: boolean; onChange(id: Id): void }) {
   return (
     <>
       <b id="purchase-method">支付方式</b>
       <div className="purchase-methods" role="radiogroup" aria-labelledby="purchase-method">
         {options.map(({ id, label, mark, note, blockedReason }) => (
-          <button key={id} type="button" role="radio" aria-checked={id === value} className={mark} disabled={disabled || blockedReason !== undefined} title={blockedReason} onClick={() => onChange(id)}>
+          <button key={id} type="button" role="radio" aria-checked={id === value} className={mark} disabled={disabled || blockedReason !== undefined} title={blockedReason ?? label} onClick={() => onChange(id)}>
             <PaymentMark method={mark} size={mark === 'balance' ? 20 : 21} />
-            <span>{label}</span>
-            <small>{note}</small>
+            <MethodLabel label={label} />
+            {note && <small>{note}</small>}
             {id === value && <Icon name="circle-check" size={18} className="chosen" />}
           </button>
         ))}
@@ -53,6 +64,7 @@ interface PayPanelProps {
   /** 按钮上面的一句说明，没有就不画。 */
   note?: string | null
   disabled: boolean
+  onPressStart?(): void
   onPay(): void
   /** 按钮上的字。 */
   children: ReactNode
@@ -65,7 +77,7 @@ export function estimateTextWidth(text: string): number {
 }
 
 /** 右边那块：上面是现在的，下面一张小票，一行一行加到结果，最后一个按钮。 */
-export function PayPanel({ title, value, rows, result, summary, note, disabled, onPay, children }: PayPanelProps) {
+export function PayPanel({ title, value, rows, result, summary, note, disabled, onPressStart, onPay, children }: PayPanelProps) {
   return (
     <div className="purchase-pay" style={{ backgroundImage: `url("${wave}")` }}>
       <span>{title}</span>
@@ -78,7 +90,16 @@ export function PayPanel({ title, value, rows, result, summary, note, disabled, 
           </dl>
         </div>
         {note && <p>{note}</p>}
-        <button type="button" className="xm-button primary" disabled={disabled} onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}>{children}</button>
+        <button
+          type="button" className="xm-button primary" disabled={disabled}
+          onPointerDown={(event) => { if (event.button === 0) onPressStart?.() }}
+          onKeyDown={(event) => {
+            if (!onPressStart || (event.key !== ' ' && event.key !== 'Enter')) return
+            if (event.repeat) event.preventDefault()
+            else onPressStart()
+          }}
+          onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}
+        >{children}</button>
       </div>
       {/* 数字会滚动，读屏只在换好以后念这一句。 */}
       <p className="xm-visually-hidden" role="status">{summary}</p>

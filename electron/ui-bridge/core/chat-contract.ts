@@ -1530,10 +1530,10 @@ export function buildChatStatus(
 /** 只在主窗口提供项目和对话状态。内部托管的对话不进入这个列表。 */
 export interface ChatBridgeService extends ChatDomainService {
   listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
+  getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
+  markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
   /** 改名各工具共用，传 null 恢复文件夹名。移除只隐藏当前工具的项目，不删除对话。 */
   updateProject(input: ChatUpdateProjectInput): Promise<UiResult<{ readonly updated: true }, ChatErrorCode>>
   /** 只用系统选择框确认新目录。返回的临时选择可交给新对话，旧对话的目录和授权均不变。 */
   reselectProjectFolder(input: { readonly projectId: string }): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
-  getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
-  markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
 }

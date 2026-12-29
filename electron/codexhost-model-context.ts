@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { deepSeekCatalogId } from './codex-model-catalog'
 
 export interface CodexhostModelContext {
   readonly contextWindow?: number
@@ -122,7 +123,7 @@ export function resolveCodexhostModelContext(
 
   let inferred: CodexhostModelContext = {}
   if (typeof model === 'string' && model.trim()) {
-    const normalized = normalizeCodexhostModelId(model)
+    const normalized = deepSeekCatalogId(normalizeCodexhostModelId(model))
     if (normalized) {
       const appRoot = options.appRoot ?? path.resolve(__dirname, '..')
       const bundled = loadBundledModelContexts(appRoot)

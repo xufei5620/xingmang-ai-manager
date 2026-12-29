@@ -14,6 +14,7 @@
 .automations-card > :not(.automations-card-open) { position: relative; pointer-events: none; }
 .automations-card > div button { pointer-events: auto; }
 .automations-card-top { display: flex; align-items: center; }
+.automations-card-top .xm-button { margin-right: 10px; }
 .automations-card-picture { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #22375a; background-size: auto 150%; background-position: 50%; flex: none; }
 .automations-card-when { display: flex; align-items: baseline; gap: 8px; margin-top: 14px; white-space: nowrap; }
 .automations-card-when > b { font-size: 24px; font-weight: 600; letter-spacing: .2px; }

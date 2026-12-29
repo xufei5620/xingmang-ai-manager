@@ -82,7 +82,7 @@
 .group-chat-request i { flex: none; display: inline-flex; align-items: center; gap: 6px; padding-left: 12px; border-left: 1px solid var(--line-2); font-style: normal; font-weight: 400; font-size: 13px; color: var(--ink-2); white-space: nowrap; }
 .group-chat-device { flex: none; }
 
-.group-chat-folder-notice.group-chat-unrestored { flex: none; margin: 0 24px 12px; }
+.group-chat-folder-notice.group-chat-unrestored { flex: none; margin: 12px 24px 0; }
 
 /* 几家的卡片 */
 .group-chat-cards, .group-chat-chosen { flex: 1; min-height: 180px; display: flex; gap: 16px; margin: 0 24px; }
@@ -152,7 +152,7 @@
 .group-chat-footer { flex: none; width: min(840px, 100% - 48px); margin: 31px auto 18px; position: relative; z-index: 2; }
 .group-chat-composer { background: var(--card); border-radius: 20px; padding: 13px 10px 10px 18px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); }
 .group-chat-composer:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
-.group-chat-composer > input { width: 100%; height: 34px; font-size: 15px; }
+.group-chat-composer > textarea { display: block; width: 100%; min-height: 34px; max-height: min(190px, 30cqb); padding: 6.5px 8px 5px 0; resize: none; field-sizing: content; font-size: 15px; line-height: 22.5px; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 .group-chat-composer > .composer-attachments { padding: 0; margin: 0 0 6px -6px; }
 .group-chat-composer > div:not(.composer-attachments) { display: flex; align-items: center; gap: 4px; margin: 8px 0 0 -10px; }
 .group-chat-composer .group-chat-billing { margin-right: 6px; }
@@ -249,6 +249,11 @@
   :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 110px; }
   .group-chat-cards { margin-bottom: -12px; padding-bottom: 12px; }
   .group-chat-preparing { margin-top: 24px; }
+}
+/* 最小窗口、再放大到 125% 时只剩四百多高：各家的卡片最少只露名字那一行，要确认的按钮和输入框不能被挤出去。 */
+@container group-chat (max-height: 500px) {
+  .group-chat-footer { margin: 8px auto 10px; }
+  :is(.group-chat-cards, .group-chat-chosen), :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 78px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .group-chat-view, .group-chat-view.editing::after, .group-chat-skeleton i, .group-chat-reply, .group-chat-strip, .group-chat-answer, .group-chat-card.zoomed { animation: none; }

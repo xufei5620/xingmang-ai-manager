@@ -360,14 +360,14 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       requireBilling()
       const parsed = parseBilling(() => parseAccountTopupPaymentInput(input))
       const offer = shownTopup
-      const price = shownPrice
+      // 报价接口算的是易支付的价。Stripe 收多少、什么币种只有它的付款页说得准，不拿这个数去比。
+      const byStripe = lease.siteId === 'xm' && parsed.paymentMethod === 'stripe'
+      const price = byStripe ? undefined : shownPrice
       const attempt = await payments?.assertCanStart(lease)
       check(lease)
       if (price && (!scope.active(price.lease) || price.amount !== parsed.amount)) rejectChangedTopup()
-      // 报价接口算的是易支付的价。Stripe 收多少、什么币种只有它的付款页说得准，不拿这个数去比。
-      const byStripe = lease.siteId === 'xm' && parsed.paymentMethod === 'stripe'
       // 星芒站有单独的报价接口。历史站的报价和规则来自同一个接口，不能分两次取。
-      if (price && lease.siteId === 'xm' && !byStripe) {
+      if (price && lease.siteId === 'xm') {
         const latest = await client.quoteTopupAmount({ amount: parsed.amount })
         check(lease)
         if (latest.amount !== parsed.amount || latest.payableAmount !== price.payableAmount) rejectChangedTopup()
@@ -380,6 +380,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
       const previousMethod = offer?.info.paymentMethods.find(m => m.provider === provider && m.type === parsed.paymentMethod)
       if (offer && (!scope.active(offer.lease) || !previousMethod || previousMethod.currency !== method.currency
+        // 用两次站点原名核对。界面上的固定名称和重名序号都不能证明渠道没变。
+        || previousMethod.displayName !== method.name
         || offer.info.discounts[parsed.amount] !== info.discounts[parsed.amount]
         || offer.info.creditMultiplier !== info.creditMultiplier
         || (parsed.amount >= (offer.info.creditUnknownFrom ?? Infinity)) !== (parsed.amount >= (info.creditUnknownFrom ?? Infinity)))) {
@@ -390,7 +392,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
 
       const beforeOrder = () => {
         check(lease)
-        if (price !== shownPrice || offer !== shownTopup) rejectChangedTopup()
+        if ((!byStripe && price !== shownPrice) || offer !== shownTopup) rejectChangedTopup()
         attempt?.check()
       }
       beforeOrder()
@@ -402,8 +404,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       // 没有单号就查不了到没到账，关窗以后客户可能再付一次，所以宁可不打开。
       if (byStripe && !checkout.tradeNo) rejectUnidentifiedOrder()
       // 只比较客户实际看到的应付金额。历史站没有给出明确币种或只有试算时，不猜人民币。
-      const priced = !byStripe && (lease.siteId === 'xm' || (method.currency === 'CNY' && info.creditMultiplier !== undefined
-        && parsed.amount < (info.creditUnknownFrom ?? Infinity)))
+      const priced = lease.siteId === 'xm' || (method.currency === 'CNY' && info.creditMultiplier !== undefined
+        && parsed.amount < (info.creditUnknownFrom ?? Infinity))
       const quoted = price && priced ? { amount: price.payableAmount, currency: 'CNY' } : null
       // 扫码页和付款弹窗说的到账、赠送是同一份。Stripe 的金额以它的付款页为准，这里都不写。
       const receipt = byStripe ? {} : resolveTopupReceipt(parsed.amount, method.type, info)

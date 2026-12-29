@@ -13,6 +13,7 @@ type CloseChoice = Exclude<CloseBehavior, 'ask'>
 interface CloseWindowDialogProps {
   platform: DesktopPlatform
   runningTaskCount: number
+  quitWarning?: string
   /** 还没存上的画布，退出就没了，留在后台还在。 */
   unsavedBoardCount?: number
   supportDraft?: PendingSupportDraft
@@ -21,7 +22,7 @@ interface CloseWindowDialogProps {
   onClose(): void
 }
 
-export function CloseWindowDialog({ platform, runningTaskCount, unsavedBoardCount = 0, supportDraft, onConfirm, onClose }: CloseWindowDialogProps) {
+export function CloseWindowDialog({ platform, runningTaskCount, quitWarning, unsavedBoardCount = 0, supportDraft, onConfirm, onClose }: CloseWindowDialogProps) {
   const [choice, setChoice] = useState<CloseChoice>('background')
   const [remember, setRemember] = useState(false)
   const busy = runningTaskCount > 0
@@ -41,6 +42,7 @@ export function CloseWindowDialog({ platform, runningTaskCount, unsavedBoardCoun
           </button>
         ))}
       </div>
+      {choice === 'quit' && quitWarning && <p className="settings-lead" role="status">{quitWarning}</p>}
       <CheckLine checked={remember} onChange={setRemember}>不再询问</CheckLine>
     </SettingsSubdialog>
   )

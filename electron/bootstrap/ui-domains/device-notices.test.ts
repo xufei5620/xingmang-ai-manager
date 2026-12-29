@@ -23,22 +23,24 @@ function createFixture() {
   const missing = { installed: false }
   const scanSystem = vi.fn(async () => ({ clis: { claude: missing, codex, gemini: missing, grok: missing }, desktopApps: { codex: missing } }))
   const restartWindows = vi.fn(async () => undefined)
+  const queue = { activeKeys: [] as string[], pendingKeys: [] as string[] }
   const confirmWindowsRestart = vi.fn(async () => true)
   const notify = vi.fn()
   const store = { read: vi.fn(async () => ({})), write: vi.fn(async () => undefined) }
   const restartState = createRuntimeRestartState()
+  const hostOptions: { confirmWindowsRestart?: () => Promise<boolean> } = { confirmWindowsRestart }
   const runtime = createDeviceNoticesRuntime({
     userDataDirectory: directory,
     accountSessionReady: Promise.resolve(),
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     notify,
-    hostOptions: { confirmWindowsRestart },
+    hostOptions,
     systemService: {
       readStoredConfig: () => settings.read(), scanSystem, recentScan: () => null,
-      getLastExternalClients: () => [], restartWindows,
+      getLastExternalClients: () => [], restartWindows, inspectInstallationQueue: () => queue,
     },
   } as unknown as UiDomainEnvironment, { restartState, store })
-  return { runtime, settings, scanSystem, restartWindows, confirmWindowsRestart, notify, restartState }
+  return { runtime, settings, scanSystem, restartWindows, confirmWindowsRestart, hostOptions, queue, notify, restartState }
 }
 
 describe('device notices domain', () => {
@@ -79,5 +81,37 @@ describe('device notices domain', () => {
     restartWindows.mockRejectedValueOnce(new Error('denied'))
     expect(await runtime.service.restartComputer()).toMatchObject({ ok: false, error: { code: 'RESTART_FAILED' } })
     runtime.dispose?.()
+  })
+
+  it('does not restart without a confirmation handler', async () => {
+    const { runtime, hostOptions, restartWindows } = createFixture()
+    delete hostOptions.confirmWindowsRestart
+    await runtime.service.restartComputer()
+    expect(restartWindows).not.toHaveBeenCalled()
+    runtime.dispose?.()
+  })
+
+  it('explains a busy queue without asking for a restart that cannot run', async () => {
+    const { runtime, queue, restartWindows, confirmWindowsRestart } = createFixture()
+    queue.pendingKeys.push('runtime:node')
+    expect(await runtime.service.restartComputer()).toMatchObject({
+      ok: false, error: { code: 'RESTART_FAILED', customerMessage: expect.stringContaining('安装') },
+    })
+    expect(confirmWindowsRestart).not.toHaveBeenCalled()
+    expect(restartWindows).not.toHaveBeenCalled()
+    runtime.dispose?.()
+  })
+
+  it('ignores a second click and an answer that arrived after disposal', async () => {
+    const { runtime, restartWindows, confirmWindowsRestart } = createFixture()
+    let answer!: (yes: boolean) => void
+    confirmWindowsRestart.mockReturnValueOnce(new Promise<boolean>((resolve) => { answer = resolve }))
+    const first = runtime.service.restartComputer()
+    const second = runtime.service.restartComputer()
+    runtime.dispose?.()
+    answer(true)
+    await Promise.all([first, second])
+    expect(confirmWindowsRestart).toHaveBeenCalledTimes(1)
+    expect(restartWindows).not.toHaveBeenCalled()
   })
 })

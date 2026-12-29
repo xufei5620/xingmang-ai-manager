@@ -418,10 +418,27 @@ describe('billing adapter in an account-scoped host', () => {
     const { service, client, window } = fixture()
     await service.topup.getTopupInfo()
     await service.topup.quoteTopupAmount({ amount: topup.amount })
+    // 最后问过的是别的档位，也不能拿来说这一单的价变了。
+    await service.topup.quoteTopupAmount({ amount: topup.amount + 10 })
     client.quoteTopupAmount.mockClear()
     expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' })).toMatchObject({ ok: true, data: { tradeNo: 'order-1' } })
     expect(client.quoteTopupAmount).not.toHaveBeenCalled()
     expect(window.openUrl).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['Stripe', 6.97, 10],
+    ['stripe', null, null],
+  ])('follows the code %s and not its name when it orders', async (type, quoted, credited) => {
+    const { service, client, info } = fixture()
+    info.paymentMethods.push({ ...info.paymentMethods[0], name: 'Stripe', type: 'Stripe' })
+    info.paymentMethods.find((method) => method.type === 'stripe')!.name = '支付宝'
+    await service.topup.getTopupInfo()
+    await service.topup.quoteTopupAmount({ amount: topup.amount })
+    client.quoteTopupAmount.mockClear()
+    expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: type })).toMatchObject({ ok: true })
+    expect(client.createTopupPayment).toHaveBeenCalledWith({ ...topup, paymentMethod: type })
+    expect(client.quoteTopupAmount).toHaveBeenCalledTimes(quoted === null ? 0 : 1)
   })
 
   it('keeps the Stripe page closed when its order could not be identified', async () => {
@@ -445,7 +462,28 @@ describe('billing adapter in an account-scoped host', () => {
     }
   })
 
-  it.each(['discount', 'multiplier', 'threshold', 'price'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {
+  it.each([
+    ['alipay', '支付宝 2', '支付宝'],
+    ['alipay', '支付宝', '支付宝 2'],
+    ['stripe', 'Stripe', '外卡'],
+  ])('checks the original %s name even if the button can still look the same (%s to %s)', async (type, before, after) => {
+    const { service, client, info, window } = fixture()
+    const method = info.paymentMethods.find(item => item.type === type)!
+    method.name = before
+    info.paymentMethods.unshift({ ...info.paymentMethods[0], type: 'alipay_direct', name: '支付宝' })
+    await service.topup.getTopupInfo()
+    method.name = after
+    const input = { ...topup, paymentMethod: type }
+    expect(await service.topup.createTopupPayment(input)).toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(client.createTopupPayment).not.toHaveBeenCalled()
+    expect(window.openUrl).not.toHaveBeenCalled()
+    await service.topup.getTopupInfo()
+    info.paymentMethods.reverse()
+    expect(await service.topup.createTopupPayment(input)).toMatchObject({ ok: true })
+    expect(client.createTopupPayment).toHaveBeenCalledExactlyOnceWith(input)
+  })
+
+  it.each(['discount', 'multiplier', 'threshold', 'price', 'name'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {
     const { service, client, info, window } = fixture()
     if (change !== 'discount') info.creditMultiplier = 1.2
     await service.topup.getTopupInfo()
@@ -453,6 +491,7 @@ describe('billing adapter in an account-scoped host', () => {
     if (change === 'discount') info.discounts['10'] = 0.8
     if (change === 'multiplier') info.creditMultiplier = 1.5
     if (change === 'threshold') info.creditUnknownFrom = 10
+    if (change === 'name') info.paymentMethods[0].name = '微信支付'
     if (change === 'price') client.quoteTopupAmount.mockImplementation(async ({ amount }) => ({ amount, payableAmount: 8, extra: 'sensitive' }))
     expect(await service.topup.createTopupPayment(topup)).toMatchObject({
       ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: expect.stringContaining('核对') },

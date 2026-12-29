@@ -734,10 +734,10 @@ jobs:
           path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
-      # The rest of `npm test`; its vitest half and the other nine browser shares
-      # run in macos-vitest below. The 1.0 pages had grown test:browser to 24 of
-      # this job's 42 minutes (#2734), so it is dealt like the Windows shards.
-      - run: npm run test:scripts && npm run test:browser:1
+      # The rest of `npm test`; its vitest half and the browser shares run in
+      # macos-vitest below. The 1.0 pages had grown test:browser to 24 of this
+      # job's 42 minutes (#2734), so it is dealt like the Windows shards.
+      - run: npm run test:scripts
       - run: npm run test:mac:free-signing
       - name: Rehearse the release signing keychain on a throwaway certificate
         # publish-release.yml 的 macos-build 挂 environment: release，PR 上从来不跑，
@@ -812,7 +812,7 @@ jobs:
   # The vitest half of `npm test`, which macos-test used to run in front of
   # everything else it does. On the four green runs of 2026-12-26 it took 17 to
   # 18 of that job's ~31 minutes, and that job was the pipeline's wall clock.
-  # Dealt to three runners by scripts/vitest-shards.mjs like the Windows sevenths,
+  # Dealt to five runners by scripts/vitest-shards.mjs like the Windows sevenths,
   # it needs nothing that is built first, so it starts right after `changes`
   # while macos-test waits for the Orca bundle. The shards are a partition of
   # the very files the whole command runs; ci-workflow-config.test.cjs pins
@@ -821,23 +821,31 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
-    # With two shards the second one needed 15.5 minutes for vitest and 13 for
-    # its two browser shares, and was cut off at 30 with every step green
-    # (#2740). A third takes 8 to 11, a browser share about 4.
+    # Twice this was cut off at 30 minutes with every step green: with two
+    # shards (#2740), and with three once a browser share had grown from 4
+    # minutes to 6.5 (#2757: 10.5 to 12.5 for a third of vitest, 19.5 for its
+    # three shares). A fifth takes about 7, two shares 13. Add a runner before
+    # it gets close again; GitHub starts five macOS jobs of ours at a time.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: 1
-            command: npm run test:vitest -- --shard=1/3
-            browser: npm run test:browser:2 && npm run test:browser:3 && npm run test:browser:4
+            command: npm run test:vitest -- --shard=1/5
+            browser: npm run test:browser:1 && npm run test:browser:2
           - shard: 2
-            command: npm run test:vitest -- --shard=2/3
-            browser: npm run test:browser:5 && npm run test:browser:6 && npm run test:browser:7
+            command: npm run test:vitest -- --shard=2/5
+            browser: npm run test:browser:3 && npm run test:browser:4
           - shard: 3
-            command: npm run test:vitest -- --shard=3/3
-            browser: npm run test:browser:8 && npm run test:browser:9 && npm run test:browser:10
+            command: npm run test:vitest -- --shard=3/5
+            browser: npm run test:browser:5 && npm run test:browser:6
+          - shard: 4
+            command: npm run test:vitest -- --shard=4/5
+            browser: npm run test:browser:7 && npm run test:browser:8
+          - shard: 5
+            command: npm run test:vitest -- --shard=5/5
+            browser: npm run test:browser:9 && npm run test:browser:10
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -864,7 +872,7 @@ jobs:
       - run: npx --no-install playwright install chromium
       - name: Run vitest shard ${{ matrix.shard }}
         run: ${{ matrix.command }}
-      # The five browser shares macos-test leaves out.
+      # Two of the ten browser shares each; macos-test runs none.
       - name: Run the browser shares beside vitest shard ${{ matrix.shard }}
         run: ${{ matrix.browser }}
       - name: Fail if the test run left files in the working tree

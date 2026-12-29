@@ -4151,6 +4151,7 @@ describe('registerIpcHandlers', () => {
   it('keeps the downloaded update when the user chooses to let a tool finish installing', async () => {
     // 已知31：更新页带着 askIfInstalling 来，还有工具在装时先问一句，点了「继续安装」就这次不装，新版本留着。
     const updaterService = updaterStub()
+    vi.mocked(updaterService.getState).mockReturnValue({ ...updaterService.getState(), phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     const confirmUpdateInstall = vi.fn(async () => false)
     const { runtimeLog } = register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
     const install = electronMocks.handlers.get('update:install')!
@@ -4162,6 +4163,23 @@ describe('registerIpcHandlers', () => {
     confirmUpdateInstall.mockResolvedValueOnce(true)
     await expect(Promise.resolve(install(trustedEvent(), { askIfInstalling: true }))).resolves.toEqual({ accepted: true })
     expect(updaterService.install).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires a fresh confirmation when the classic window gets a replacement with the same version', async () => {
+    const updaterService = updaterStub()
+    const selected = { ...updaterService.getState(), phase: 'downloaded' as const, availableVersion: '1.0.1', downloadId: 1 }
+    vi.mocked(updaterService.getState).mockReturnValue(selected)
+    const confirmUpdateInstall = vi.fn(async () => {
+      vi.mocked(updaterService.getState).mockReturnValue({ ...selected, downloadId: 2 })
+      return true
+    })
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
+    const install = electronMocks.handlers.get('update:install')!
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true, postponed: true })
+    expect(updaterService.install).not.toHaveBeenCalled()
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true })
+    expect(confirmUpdateInstall).toHaveBeenCalledTimes(2)
+    expect(updaterService.install).toHaveBeenCalledOnce()
   })
 
   it('installs without asking when the caller does not ask, as the required-update gate and the rollback UI do', async () => {
@@ -10757,7 +10775,8 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
 
     it.each([
       ['opens the order it can name', {}, {}, true],
-      ['stops at a new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another new row whose channel is blank', { payment_method: '\t', payment_provider: 'unknown' }, {}, false],
       ['stops at another page', {}, { page: 2 }, false],
       ['stops when a record changed its number', { id: 7 }, {}, false],
     ])('runs a Stripe top-up through the real client and %s', async (_name, rowChange, pageChange, opens) => {
@@ -10772,7 +10791,11 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       const answers = [
         reply({ access_token: 'token', access_expires_at: '2099-01-01T00:00:00.000Z', user: { id: 42, username: 'tester', group: 'default', role: 1 } }),
         orders([row(7)]), reply({ pay_link: 'https://checkout.stripe.com/c/pay/cs_test_1' }),
-        orders([{ ...row(8), ...rowChange }, ...('id' in rowChange ? [] : [row(7)])], pageChange),
+        // 分不清渠道的那一行旁边另有一笔对得上的，不能因为有它就打开付款页。
+        orders([
+          ...('payment_method' in rowChange ? [row(9)] : []), { ...row(8), ...rowChange },
+          ...('id' in rowChange ? [] : [row(7)]),
+        ], pageChange),
       ]
       const client = createNewApiClient({ baseUrl: 'https://account.example.test', fetchImpl: async () => answers.shift()! })
       await client.login({ username: 'tester', password: 'correct horse battery staple' })
