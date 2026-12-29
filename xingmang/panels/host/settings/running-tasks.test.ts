@@ -21,6 +21,21 @@ describe('running conversations', () => {
     expect(await readAccountTasks(account, '退出登录', 1)).toEqual({ runningTaskCount: 0 })
   })
 
+  it('only calls out the work that really stops and says an install carries on', async () => {
+    const chat = { label: '对话', count: 1, mayCost: true }
+    const install = { label: '安装', count: 1, mayCost: false, keepsRunning: 1 }
+    const read = async (work: NonNullable<Parameters<typeof createFakeSession>[0]>['runningWork'], action: '退出登录' | '切换账号') => (
+      readAccountTasks({ getSession: async () => ({ ok: true as const, data: createFakeSession({ runningWork: work }) }) }, action, 0)
+    )
+    for (const action of ['退出登录', '切换账号'] as const) {
+      expect(await read([install], action)).toEqual({ runningTaskCount: 0 })
+      expect(await read([chat, install], action)).toEqual({ runningTaskCount: 1, runningTaskWarning: `对话 1 项还在进行，${action}后将停止。正在进行的任务可能已扣费。安装 1 项会继续，不受影响。` })
+      // 停下来的不花钱，就不提扣费，哪怕会继续的那一项花过钱。
+      expect(await read([{ label: '工具安装', count: 3, mayCost: false, keepsRunning: 2 }, { label: '等待取回的视频', count: 1, mayCost: true, keepsRunning: 1 }], action))
+        .toEqual({ runningTaskCount: 1, runningTaskWarning: `工具安装 1 项还在进行，${action}后将停止。工具安装 2 项、等待取回的视频 1 项会继续，不受影响。` })
+    }
+  })
+
   it('does not treat a failed activity read as permission to leave', async () => {
     const account = { getSession: async () => { throw new Error('disconnected') } }
     expect(await readAccountTasks(account, '退出登录', 0)).toBeNull()

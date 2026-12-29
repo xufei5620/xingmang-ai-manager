@@ -121,7 +121,7 @@ describe('agents runtime', () => {
     expect(setup.networkRecovered).toHaveBeenCalledTimes(1)
     for (const listener of state.focus) listener()
     expect(setup.foreground).toHaveBeenCalledTimes(1)
-    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0, mayCost: false }])
+    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0, mayCost: false, keepsRunning: 0 }])
   })
 
   it('checks a delegated uninstall only on main window focus with the read-only CLI lookup', async () => {

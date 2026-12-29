@@ -64,6 +64,7 @@ describe('1.0 account host', () => {
     const work = [
       { label: '多 AI 分工', count: 2, mayCost: true, title: 'private task' },
       { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
       { label: '画布', count: 1, mayCost: false, unsaved: true as const },
       { label: '消息', count: 1, mayCost: true, message: 'maybe-sent' as const },
       { label: 'Bot', count: 0, mayCost: true },
@@ -73,6 +74,7 @@ describe('1.0 account host', () => {
     expect(first.ok && first.data.runningWork).toEqual([
       { label: '多 AI 分工', count: 2, mayCost: true },
       { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
     ])
     work.length = 0
     expect(await host.service.getSession()).toMatchObject({ ok: true, data: { runningWork: [] } })

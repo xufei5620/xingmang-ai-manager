@@ -953,6 +953,33 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'switchAccount'), [])
   })
 
+  check('an install that carries on never holds up leaving and is told apart from the reply that stops', async (page) => {
+    await openHost(page)
+    const report = (runningWork) => page.evaluate((work) => {
+      const { account } = window.xingmangUi
+      window.readSession ??= account.getSession
+      account.getSession = async () => {
+        const result = await window.readSession()
+        return { ...result, data: { ...result.data, runningWork: work } }
+      }
+    }, runningWork)
+    const install = { label: '安装', count: 1, mayCost: false, keepsRunning: 1 }
+    await report([{ label: '对话', count: 1, mayCost: true }, install])
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await dialog.getByText('对话 1 项还在进行，退出登录后将停止。正在进行的任务可能已扣费。安装 1 项会继续，不受影响。', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'logout'), [])
+    await report([install])
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.locator('.login-form').waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
   check('profile sign-out describes the work that will stop and keeps local-only work separate from charges', async (page) => {
     await openSettings(page, { runningWork: [{ label: '邮件汇报', count: 2, mayCost: false }] })
     await settings(page).getByRole('button', { name: '退出登录' }).click()

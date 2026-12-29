@@ -530,7 +530,7 @@ export function createSkillsRuntime(
         return () => listeners.delete(listener)
       },
     },
-    activeWork: () => [{ label: '插件和技能', count: working, mayCost: false }],
+    activeWork: () => [{ label: '插件和技能', count: working, mayCost: false, keepsRunning: working }],
     dispose() {
       disposed = true
       listeners.clear()

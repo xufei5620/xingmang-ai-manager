@@ -115,6 +115,8 @@ export interface AgentsService extends AgentsDomainService {
   /** 登录、切换做完以后重新看一遍；配置和官方账号都跟着人走。 */
   accountSettled(): void
   activeCount(): number
+  /** 其中换账号就跟着停的几项。 */
+  accountBoundCount(): number
   dispose(): void
 }
 
@@ -1367,6 +1369,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (deps.captureAccount() && refreshedAt !== null) void refresh(accountParts)
     },
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
+    accountBoundCount() {
+      // DeepSeek 桌面版交给系统安装以前、命令行版轮到以前，都跟着点它的那个账号走。别的装到哪里都照装。
+      const desktop = aborts.has('deepseek-desktop') ? 1 : 0
+      return desktop + (tasks.get('deepseek')?.kind === 'waiting' ? 1 : 0)
+    },
     dispose() {
       disposed = true
       delegated.stopAll()

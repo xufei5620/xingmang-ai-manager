@@ -286,6 +286,7 @@ describe('DeepSeek desktop changes', () => {
     const result = await (task === 'install' ? f.service.install(request) : f.service.uninstall({ toolId }))
     expect(result).toMatchObject({ ok: true })
     expect(await f.statusOf(toolId)).toMatchObject({ kind: 'waiting', task })
+    expect([f.service.activeCount(), f.service.accountBoundCount()]).toEqual([1, 1])
     f.gate.abortQueued()
     expect(f[task].mock.calls[0][0].signal.aborted).toBe(true)
     f.switchUser()
@@ -307,6 +308,8 @@ describe('DeepSeek desktop changes', () => {
       f.inspect.mockResolvedValue(installed)
     })
     expect(await f.service.install(request)).toMatchObject({ ok: true })
+    // 系统已经接手，退出登录的提示不能再说它会停。
+    await vi.waitFor(() => expect([f.service.activeCount(), f.service.accountBoundCount()]).toEqual([1, 0]))
     f.gate.abortQueued()
     f.switchUser()
     expect(f.install.mock.calls[0][0].signal.aborted).toBe(false)
