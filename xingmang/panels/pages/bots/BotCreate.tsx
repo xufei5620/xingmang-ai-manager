@@ -28,6 +28,15 @@ interface DescribePageProps {
   actions: BotsActions
 }
 
+function DraftFailure({ draft, title, onRecharge }: { draft: CompanionDraft; title: string; onRecharge: () => void }) {
+  const detail = draft.phase === 'reviewing' ? `${draft.failureMessage}。下面是上一次的结果。` : draft.failureMessage ?? '请稍后重试。'
+  return (
+    <Notice tone="failed" icon="triangle-alert" title={title} detail={detail}>
+      {draft.stopReason === 'insufficient-balance' && <Button variant="primary" onClick={onRecharge}>充值</Button>}
+    </Notice>
+  )
+}
+
 function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, requestDraft, describing }: DescribePageProps) {
   return (
     <ScrollArea>
@@ -35,7 +44,7 @@ function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, r
         <div className="bots-scene"><BotScene birds={describeBirds} height={336} branchTop={248} birdScale={resolveDescribeScale} /></div>
         <div className="bots-own">
           <h1>新建 Bot</h1>
-          {failed && <Notice tone="failed" icon="triangle-alert" title="没有生成配置" detail={failed.failureMessage ?? '请稍后重试。'} />}
+          {failed && <DraftFailure draft={failed} title="没有生成配置" onRecharge={actions.onRecharge} />}
           <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
           {suggestedKinds.length > 0 && <><h2 className="bots-heading spacious">推荐模板</h2><SuggestedBots kinds={suggestedKinds} onAdd={actions.onAddSuggested} /></>}
         </div>
@@ -137,7 +146,7 @@ function Configure({ draft, actions, requestDraft, describing }: { draft: Compan
   const [rewriting, setRewriting] = useState(false)
   return (
     <>
-      {draft.phase === 'failed' && <Notice tone="failed" icon="triangle-alert" title="试运行没有完成" detail={draft.failureMessage} />}
+      {draft.phase === 'failed' && <DraftFailure draft={draft} title="试运行没有完成" onRecharge={actions.onRecharge} />}
       <h2 className="bots-heading first">权限</h2>
       <div className="bots-card bots-settings">
         {draft.needsFolder && (
@@ -184,7 +193,7 @@ function Review({ draft, actions }: { draft: CompanionDraft; actions: BotsAction
   }
   return (
     <>
-      {draft.failureMessage !== null && <Notice tone="failed" icon="triangle-alert" title="没有重新生成" detail={`${draft.failureMessage}。下面是上一次的结果。`} />}
+      {draft.failureMessage !== null && <DraftFailure draft={draft} title="没有重新生成" onRecharge={actions.onRecharge} />}
       {draft.result && <ResultCard result={draft.result} onOpenOutput={actions.onOpenDraftOutput} onPrint={actions.onPrintDraft} />}
       <div className="bots-review">
         <form onSubmit={retry}>

@@ -248,6 +248,25 @@ describe('BotsPage', () => {
     expect(readButton(html, '允许')).not.toBe('')
   })
 
+  it.each([
+    ['failed', 'writing', '没有生成配置'],
+    ['failed', 'trying', '试运行没有完成'],
+    ['reviewing', 'trying', '没有重新生成'],
+  ] as const)('offers recharge only for a balance rejection while %s after %s', (phase, failedAt, title) => {
+    const scenario = botsScenarios.应用7_Bot_新建3试运行
+    if (scenario?.view.page !== 'create' || !scenario.view.draft) throw new Error('expected a draft')
+    const base = scenario.view.draft
+    function draw(stopReason: 'insufficient-balance' | 'subscription-limit') {
+      const draft = { ...base, phase, failedAt, failureMessage: '余额不足', stopReason }
+      return renderToStaticMarkup(<BotsPage view={{ page: 'create', draft }} overview={overview} mail={null} now={botsNow} back={back} actions={actions} />)
+    }
+    const html = draw('insufficient-balance')
+    expect(html).toContain(title)
+    expect(readButton(html, '充值')).not.toBe('')
+    expect(readButton(draw('subscription-limit'), '充值')).toBe('')
+    if (phase === 'reviewing') expect(html).toContain('确认并启用')
+  })
+
   it('keeps the last good result usable when trying again failed', () => {
     const scenario = botsScenarios.应用7_Bot_新建3试运行
     if (scenario?.view.page !== 'create' || !scenario.view.draft) throw new Error('expected a draft')

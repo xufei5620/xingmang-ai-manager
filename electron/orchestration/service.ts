@@ -51,7 +51,7 @@ import {
   type StoredTeamwork,
 } from './state'
 import { createTeamworkStore, type TeamworkStore } from './store'
-import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, type OpenRequests } from './view'
+import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, usesBalance, type OpenRequests } from './view'
 
 const unclosedNotice = '未能确认程序已完全停止，继续前请先查看文件。'
 const maximumListedFiles = 200
@@ -554,6 +554,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return null
       }
       round.sessionId = opened.sessionId
+      round.billingSource = providerOf(team, round.providerId)?.billingSource
       sessions.set(opened.sessionId, { teamworkId: team.teamworkId, lease })
       if (round.taskId === null) {
         if (round.purpose !== 'extra-review') team.coordinatorSessionId = opened.sessionId
@@ -589,8 +590,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await enqueue(team.teamworkId, async () => {
       if (round.state !== 'sending') {
         // 失败事件、客户点停止都可能早于最终回执。只更正原来那张失败卡，不重跑失败处理，更不能盖掉下一轮。
-        if (round.purpose !== 'plan' || sent.outcome === 'accepted' || failedPlan(team) !== round) return
-        if (teams.get(team.teamworkId) !== team || !isCurrent(lease)) return
+        if (sent.outcome === 'accepted' || teams.get(team.teamworkId) !== team || !isCurrent(lease)) return
+        if (round.taskId !== null) {
+          const task = taskOf(team, round.taskId)
+          if (sent.outcome !== 'unknown' || round.state !== 'failed' || task?.status !== 'interrupted' || !task.interruption) return
+          if (team.rounds.filter((item) => item.taskId === round.taskId).at(-1) !== round) return
+          round.state = 'unconfirmed'
+          // 沿用失败原因和充值入口。不能确定没做过时，只允许客户核对后接着做。
+          task.interruption = { ...task.interruption, hasProgress: true, unconfirmed: true }
+          if (task.phase === 'work') task.next = 'continue'
+          await commit(team)
+          return
+        }
+        if (round.purpose !== 'plan' || failedPlan(team) !== round) return
         if (sent.outcome === 'unknown') {
           round.requestSent = true
           round.state = 'unconfirmed'
@@ -851,10 +863,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   async function failRound(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): Promise<void> {
     round.state = progress.unconfirmed ? 'unconfirmed' : 'failed'
     const task = taskOf(team, round.taskId)
-    if (kind === 'local-network-offline' || kind === 'insufficient-balance') {
+    if (kind === 'insufficient-balance' && usesBalance(team, round)) {
+      // 余额只挡住还没发的收费请求。已经交给工具的要等各自的回执和结果，不能替它们判成做过一半。
       if (team.hold !== 'local-network-offline') team.hold = kind
+    } else if (kind === 'local-network-offline') {
+      team.hold = kind
       for (const live of liveRoundsOf(team)) {
-        if (live.round === round || !isHeld(team, live.round.providerId)) continue
+        if (live.round === round) continue
         const other = taskOf(team, live.round.taskId)
         await stopLive(team, live)
         if (other) interruptTask(other, kind, { hasProgress: true, unconfirmed: false })
@@ -877,9 +892,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       team.status = 'plan-failed'
       round.coordinatorRejected = kind === 'model-unavailable' || kind === 'no-available-account' || kind === 'insufficient-balance'
         || kind === 'subscription-limit' || kind === 'chat-allowance-limit' || kind === 'tool-not-installed' || kind === 'tool-not-configured'
-      team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed')
+      team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed', usesBalance(team, round))
     } else if (round.purpose === 'message') {
-      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? '余额不足，主 AI 未能回复。请充值后重新发送。'
+      const balanceNotice = usesBalance(team, round) ? '余额不足，主 AI 未能回复。请充值后重新发送。' : '主 AI 的余额不足，请检查扣费方式后重新发送。'
+      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? balanceNotice
         : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : reason ?? '主 AI 未能回复，请重新发送。' })
       await commit(team)
       await pump(team)
@@ -934,6 +950,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function startWork(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost'] = 'use-new'): Promise<void> {
     const purpose = task.next
+    // 能接回对话不代表它收到了原任务，尤其是余额不足和没拿到回执的那一轮。
+    const includeAssignment = task.interruption?.kind === 'insufficient-balance' || task.interruption?.unconfirmed === true
     if (purpose === 'work' || purpose === 'note') {
       task.execution = { changed: [], denied: [], uncertain: false }
       initialVersions.delete(task)
@@ -951,7 +969,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       sessionId: task.sessionId,
       whenLost,
       buildText: (blockId, fresh) => {
-        const prompt = buildWorkPrompt(team, task, purpose, blockId, fresh)
+        const prompt = buildWorkPrompt(team, task, purpose, blockId, fresh, includeAssignment)
         task.contextOmitted = prompt.contextOmitted
         return prompt.text
       },

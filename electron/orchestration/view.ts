@@ -13,7 +13,7 @@ import type {
   TeamworkTaskStatus,
   TeamworkTaskStep,
 } from '../ui-bridge/core/teamwork-contract'
-import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, rejectedCoordinatorIds, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
+import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, rejectedCoordinatorIds, stuckStatuses, type StoredRound, type StoredTask, type StoredTeamwork } from './state'
 
 const statusLabels: Readonly<Record<TeamworkTaskStatus, string>> = {
   waiting: '等待中',
@@ -54,14 +54,17 @@ const extensionKinds: ReadonlyArray<readonly [TeamworkArtifactKind, RegExp]> = [
   ['image', /\.(?:png|jpe?g|gif|webp|svg|bmp|heic)$/i],
 ]
 
-export function describeInterruption(kind: AgentFailureKind | 'app-restarted', unconfirmed: boolean): string {
+export function describeInterruption(kind: AgentFailureKind | 'app-restarted', unconfirmed: boolean, mayHaveCharged = false): string {
+  if (unconfirmed && mayHaveCharged) return kind === 'insufficient-balance'
+    ? '余额不足，未能确认上一次的结果，可能已扣费，没有自动重新发送。请先核对用量，充值后再继续。'
+    : '未能确认上一次的结果，可能已扣费，没有自动重新发送。请核对用量后继续。'
   if (unconfirmed && kind !== 'local-network-offline') return '未能确认上一次的结果，没有自动重新发送。请查看后继续。'
   return interruptionMessages[kind]
 }
 
-export function describePlanFailure(kind: AgentFailureKind, unconfirmed: boolean): string {
+export function describePlanFailure(kind: AgentFailureKind, unconfirmed: boolean, fromBalance = true): string {
   if (unconfirmed) return '未能确认上一次的发送结果。'
-  if (kind === 'insufficient-balance') return '余额不足，请充值后重新生成任务清单。'
+  if (kind === 'insufficient-balance') return fromBalance ? '余额不足，请充值后重新生成任务清单。' : '所选 AI 的余额不足，请检查扣费方式后重新生成任务清单。'
   if (kind === 'local-network-offline') return '网络已断开，请检查网络后重新生成任务清单。'
   if (kind === 'unknown-error') return '没有生成任务清单，未返回具体原因。'
   return interruptionMessages[kind]
@@ -111,15 +114,30 @@ function buildSteps(task: StoredTask): ReadonlyArray<TeamworkTaskStep> {
   }))
 }
 
+/** 检查和执行可能分属两家。旧记录没单独记来源或值无法识别时，沿用保存的名单。 */
+export function usesBalance(team: StoredTeamwork, round: Pick<StoredRound, 'providerId' | 'billingSource'>): boolean {
+  if (round.billingSource === 'xingmang-account') return true
+  if (round.billingSource === 'official-account' || round.billingSource === 'customer-own-credential') return false
+  return team.providers.some((provider) => provider.providerId === round.providerId && provider.billingSource === 'xingmang-account')
+}
+
 function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInterruption | null {
   if (!task.interruption) return null
   const { kind, hasProgress, unconfirmed } = task.interruption
+  const providerId = task.phase === 'review' ? task.reviewerProviderId ?? task.providerId : task.providerId
+  const round = unconfirmed || kind === 'insufficient-balance' ? team.rounds.filter((item) => item.taskId === task.plan.taskId).at(-1) : undefined
+  // 因余额不足直接等着、没开下一轮时，不能用上一轮执行者的扣费方式替检查者作判断。
+  const fromBalance = usesBalance(team, round?.providerId === providerId && (round.state === 'failed' || round.state === 'unconfirmed') ? round : { providerId })
+  const allowTopup = kind === 'insufficient-balance' && fromBalance
+  const customerMessage = kind === 'insufficient-balance' && !allowTopup && !unconfirmed
+    ? '所选 AI 的余额不足，请检查扣费方式或换一个 AI。'
+    : describeInterruption(kind, unconfirmed, round?.state === 'unconfirmed' && fromBalance)
   const switchChoices = team.providers
-    .filter((provider) => canWork(provider) && provider.providerId !== (task.phase === 'review' ? task.reviewerProviderId : task.providerId))
+    .filter((provider) => canWork(provider) && provider.providerId !== providerId)
     .filter((provider) => task.phase === 'work' || provider.providerId !== task.providerId)
-    .filter((provider) => kind !== 'local-network-offline' && (kind !== 'insufficient-balance' || provider.billingSource !== 'xingmang-account'))
+    .filter((provider) => kind !== 'local-network-offline' && ((!allowTopup && team.hold !== 'insufficient-balance') || provider.billingSource !== 'xingmang-account'))
     .map((provider) => buildChoice(team, provider))
-  return { kind, customerMessage: describeInterruption(kind, unconfirmed), hasProgress, allowTopup: kind === 'insufficient-balance', switchChoices }
+  return { kind, customerMessage, hasProgress, allowTopup, switchChoices }
 }
 
 /** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */
@@ -217,7 +235,16 @@ export function primaryTaskId(team: StoredTeamwork): string | null {
 }
 
 export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): TeamworkSnapshot {
-  const tasks = activeTasks(team)
+  const tasks: TeamworkTask[] = []
+  const entries = [...team.entries]
+  for (const task of activeTasks(team)) {
+    const view = buildTask(team, task)
+    tasks.push(view)
+    // 整组停止时界面收起了每项的处理卡。点继续之前也要看得见提醒，恢复后随卡片更新，不写进对话历史。
+    if (team.status === 'stopped' && view.interruption && (task.interruption?.unconfirmed || view.interruption.allowTopup)) {
+      entries.push({ entryId: `interruption-${view.taskId}`, kind: 'notice', icon: 'kept', text: `「${view.title}」${view.interruption.customerMessage}` })
+    }
+  }
   const failed = failedPlan(team)
   const beforeStart = team.status === 'planning' || team.status === 'plan-failed' || team.status === 'awaiting-start'
   return structuredClone({
@@ -238,13 +265,13 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     reviewAvailable: team.providers.filter(canWork).length > 1,
     providers: team.providers.map((provider) => buildChoice(team, provider)),
     // 开始以前去掉的还留着，客户可以加回来。
-    tasks: tasks.map((task) => buildTask(team, task)),
+    tasks,
     removedTasks: beforeStart ? team.tasks.filter(({ removed }) => removed).map(({ plan }) => ({ taskId: plan.taskId, title: plan.title })) : [],
     consentedFiles: listConsentedFiles(team),
     startBlockedReason: team.status === 'awaiting-start' || team.status === 'plan-failed' ? findStartBlock(team) : null,
     approvals: open.approvals,
     questions: open.questions,
-    entries: team.entries,
+    entries,
     summary: team.summary,
     primaryTaskId: primaryTaskId(team),
     updatedAt: team.updatedAt,
