@@ -625,7 +625,7 @@ function parseHeldQuestions(value: unknown): ChatHeldQuestion[] {
 
 function parseFolderMove(value: unknown, id: string | null): ChatSaveDraftInput['folderMove'] {
   const obj = requirePlainObject(value, ['from', 'to', 'text', 'extras'], '草稿交接')
-  if (id === null) fail('首页不能接收对话草稿')
+  if (id === null) fail('没有说明草稿属于哪条对话')
   if ('from' in obj) {
     const from = requireIdentifier(obj.from, '原对话标识')
     if (from === id || Object.keys(obj).length !== 1) fail('原对话标识无效')

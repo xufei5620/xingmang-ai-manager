@@ -57,7 +57,7 @@ function installLoginNetworkBridge({ expired, diagnosis, withToast, twoFactor, d
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
     },
     window: { getState: async () => ok({ platform: 'windows', theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
-    chat: { listProviders: unsupported, listConversations: unsupported, listDrafts: unsupported, getConversationStatus: unsupported, subscribe: quiet },
+    chat: { listProviders: unsupported, getToolColumnPreferences: unsupported, listConversations: unsupported, listDrafts: unsupported, getConversationStatus: unsupported, subscribe: quiet },
     billing: { getBalance: unsupported, subscribe: quiet },
     // 外壳在读取功能列表失败时显示提示条，重登时它还在。
     domains: { list: withToast ? unsupported : async () => ok({ ready: ['settings'], failed: [] }), forSession: () => ({ settings }) },

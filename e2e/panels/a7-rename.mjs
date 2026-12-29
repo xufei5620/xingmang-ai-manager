@@ -63,7 +63,7 @@ function installRenameHost() {
       },
     },
     chat: {
-      subscribe: quiet, listProviders: unsupported,
+      subscribe: quiet, listProviders: unsupported, getToolColumnPreferences: unsupported,
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId }, maxTextLength: 1000, drafts: [] }),
       saveDraft: async () => ok({ kept: true }),
       listConversations: async () => ok({ items: [], nextCursor: null }),

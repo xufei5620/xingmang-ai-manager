@@ -29,7 +29,7 @@ function installInstructionBridge() {
       getProfile: unsupported, subscribe: quiet,
     },
     window: { getState: async () => ok({ platform: 'windows', theme: 'light' }), reportReady: async () => ok({ recorded: true }), subscribe: quiet },
-    chat: { listProviders: unsupported, listConversations: unsupported, listDrafts: unsupported, getConversationStatus: unsupported, subscribe: quiet },
+    chat: { listProviders: unsupported, getToolColumnPreferences: unsupported, listConversations: unsupported, listDrafts: unsupported, getConversationStatus: unsupported, subscribe: quiet },
     billing: { getBalance: unsupported, getCapabilities: unsupported, topup: { listTopupOrders: unsupported }, subscribe: quiet },
     domains: { list: async () => ok({ ready: ['settings'], failed: [] }), forSession: () => ({ settings }) },
   }

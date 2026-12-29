@@ -156,6 +156,7 @@ function installFakeBridge() {
     },
     chat: {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
+      getToolColumnPreferences: async () => fail('UNSUPPORTED', '没有'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: setup.drafts ?? [] }),
       saveDraft: async () => ok({ kept: true }),
       listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }),
