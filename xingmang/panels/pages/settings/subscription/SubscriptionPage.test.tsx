@@ -5,10 +5,10 @@ import { SubscriptionPage, type SubscriptionPageProps } from './SubscriptionPage
 
 function doNothing() {}
 
-function draw(subscriptions: Extract<SubscriptionPageProps['data'], { status: 'ready' }>['subscriptions'] = []): string {
+function draw(subscriptions: Extract<SubscriptionPageProps['data'], { status: 'ready' }>['subscriptions'] = [], preferenceStatus?: 'saving' | 'unverified'): string {
   return renderToStaticMarkup(
     <SubscriptionPage
-      data={{ status: 'ready', plans: [], subscriptions, preference: null, recentOrders: [] }}
+      data={{ status: 'ready', plans: [], subscriptions, preference: preferenceStatus ? 'subscription_only' : null, preferenceStatus, recentOrders: [] }}
       today="2026-12-23"
       quotaCurrency="USD"
       balance={0}
@@ -38,5 +38,17 @@ describe('subscription page without plans', () => {
 
   it('leaves that line out for someone who already has a plan', () => {
     expect(draw([activeSubscription])).not.toContain('没有套餐也能使用')
+  })
+
+  it.each(['saving', 'unverified'] as const)('makes no promise about the wallet on an exhausted plan while the preference is %s', (status) => {
+    const html = draw([{ ...activeSubscription, usedAmount: 140 }], status)
+    expect(html).toContain('额度已用完')
+    expect(html).not.toContain('当前不从余额扣费')
+    expect(html).not.toContain('不使用余额')
+    expect(html).toContain('仅使用订阅')
+    if (status === 'unverified') {
+      expect(html).toContain('还没核实')
+      expect(html).toContain('重新核对')
+    }
   })
 })

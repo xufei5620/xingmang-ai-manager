@@ -21,7 +21,7 @@ function installFakeBridge() {
     ? new Promise((resolve) => pendingDismissals.push(() => resolve(reply())))
     : reply()
   let balance = 12.5
-  let billingPreference = 'subscription_first'
+  let billingPreference = setup.billingPreference ?? 'subscription_first'
   let purchases = 0
   let orderNumber = 0
   const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
@@ -60,9 +60,12 @@ function installFakeBridge() {
     }
     return act(...args)
   }
-  const read = (name, act) => record(name, (...args) => window.fakeHost.offline
-    ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '暂时连不上服务', retryable: true } }
-    : act(...args))
+  const read = (name, act) => record(name, (...args) => {
+    if (name === 'getBalance' && window.fakeHost.oldBalance) return window.fakeHost.oldBalance
+    return window.fakeHost.offline
+      ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '暂时连不上服务', retryable: true } }
+      : act(...args)
+  })
   // 首页和登录不归这里管，没写的方法一律说不支持。
   const partly = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '当前版本尚未接入')) })
   const session = { authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: '示例', displayName: '示例', group: 'default' }, restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' } }
@@ -147,6 +150,11 @@ function installFakeBridge() {
         updateBillingPreference: record('updatePreference', async ({ preference }) => {
           if (window.fakeHost.offline) return fail('NETWORK_ERROR', '扣费顺序保存失败')
           billingPreference = preference
+          if (setup.losePreferenceReply) {
+            setup.losePreferenceReply = false
+            window.fakeHost.offline = true
+            return fail('NETWORK_ERROR', '扣费顺序保存结果未知')
+          }
           if (setup.offlineAfterSave) window.fakeHost.offline = true
           return ok({ billingPreference })
         }),
@@ -1196,6 +1204,43 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }], [{ preference: 'wallet_first' }]])
   })
 
+  for (const action of ['check', 'restore']) {
+    check('a lost preference reply stays unverified and lets the customer ' + action + ' without an automatic write', async (page) => {
+      await openRecharge(page, { balanceRefresh: 'stale', billingPreference: 'subscription_only', losePreferenceReply: true })
+      await tier(page, '订阅套餐').click()
+      const choice = settings(page).locator('.plan-preference')
+      const previous = choice.getByRole('radio', { name: '仅使用订阅' })
+      const changed = choice.getByRole('radio', { name: '仅使用余额' })
+      await previous.waitFor()
+      if (action === 'check') await page.setViewportSize({ width: 853, height: 498 })
+      await page.evaluate(() => { window.fakeHost.calls.length = 0 })
+      await changed.click()
+      await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'getSelf'))
+      assert.match(await choice.innerText(), /还没核实/)
+      assert.doesNotMatch(await settings(page).innerText(), /不使用余额|当前不从余额扣费/)
+      const check = await tier(page, '重新核对').boundingBox()
+      const choices = await choice.getByRole('radiogroup').boundingBox()
+      assert.ok(check.x + check.width <= choices.x || check.y + check.height <= choices.y, JSON.stringify({ check, choices }))
+      await tier(page, '重新核对').click()
+      await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'getSelf').length === 2)
+      assert.match(await choice.innerText(), /还没核实/)
+      assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }]])
+      await page.evaluate(() => { window.fakeHost.offline = false })
+      if (action === 'check') {
+        await tier(page, '重新核对').click()
+        await choice.getByText('不使用订阅额度').waitFor()
+        assert.equal(await changed.isChecked(), true)
+        assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }]])
+      } else {
+        await previous.click()
+        await choice.getByText('订阅额度用完后停止，不使用余额').waitFor()
+        assert.equal(await previous.isChecked(), true)
+        assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }], [{ preference: 'subscription_only' }]])
+      }
+      assert.doesNotMatch(await choice.innerText(), /还没核实/)
+    })
+  }
+
   check('a pending billing preference change cannot be displaced by a second click', async (page) => {
     await openRecharge(page, { balanceRefresh: 'stale', hold: 'updatePreference' })
     await tier(page, '订阅套餐').click()
@@ -1209,6 +1254,45 @@ export default function register({ check, open, visit }) {
   })
 
   for (const section of ['recharge', 'subscription']) {
+    check('a manual ' + section + ' retry recovers when it joins an older failed balance read', async (page) => {
+      await openHost(page)
+      if (section === 'subscription') {
+        await page.getByRole('button', { name: /充值/ }).first().click()
+        await option(page, '$20').waitFor()
+      }
+      await page.evaluate(() => {
+        const host = window.fakeHost
+        host.calls.length = 0
+        host.offline = true
+        // 主进程把并发的读取交给同一个请求。超时后余额没变，不会另发变化通知。
+        host.oldBalance = new Promise((resolve) => {
+          host.expire = () => {
+            host.oldBalance = null
+            resolve({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '读取超时', retryable: true } })
+          }
+        })
+      })
+      if (section === 'subscription') await tier(page, '订阅套餐').click()
+      else await page.getByRole('button', { name: /充值/ }).first().click()
+      const retry = tier(page, '重试')
+      await retry.waitFor()
+      await page.evaluate(() => { window.fakeHost.offline = false })
+      await retry.click()
+      await settings(page).locator('.purchase-pay').waitFor()
+      const joined = (await called(page, 'getBalance')).length
+      assert.ok(joined >= 2)
+      await page.evaluate(() => window.fakeHost.expire())
+      if (section === 'subscription') {
+        await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+        assert.equal(await tier(page, '立即支付 $10').isEnabled(), true)
+      } else {
+        await option(page, '$20').click()
+        await settings(page).locator('.purchase-pay').getByText('$32.50').waitFor()
+      }
+      assert.equal((await called(page, 'getBalance')).length, joined + 1)
+      for (const name of ['createTopup', 'buyWithBalance', 'createSubscription']) assert.deepEqual(await called(page, name), [])
+    })
+
     check(`retrying the offline ${section} page reloads the balance and recent orders once without paying`, async (page) => {
       await openHost(page)
       await page.evaluate(() => { window.fakeHost.offline = true })

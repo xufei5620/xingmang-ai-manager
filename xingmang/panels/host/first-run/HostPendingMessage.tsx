@@ -97,8 +97,8 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
         onRecheck={control.recheck}
         onEdit={control.edit}
         onSaveEdit={control.saveEdit}
-        onCancelEdit={control.cancelEdit}
-        onWithdraw={control.withdraw}
+        onCancelEdit={() => control.cancelEdit(text)}
+        onWithdraw={() => control.withdraw(text)}
       />
     </ConversationFrame>
   )

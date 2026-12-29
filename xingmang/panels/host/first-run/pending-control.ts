@@ -27,6 +27,7 @@ function matchesDraft(draft: FirstRunPendingSendDraft, chosen: ExplicitOptions):
 export interface PendingControlOptions {
   readonly firstRun: UiDomainApi<FirstRunDomainService>
   readonly chat: Pick<ChatSession, 'getState' | 'sendFromHome' | 'reloadCatalog' | 'clearHome' | 'returnToHome'>
+  isCurrentOwner?(): boolean
   getSnapshot(): FirstRunSnapshot | null
   notify(text: string): void
   onOpenConversation(id: string): void
@@ -92,7 +93,7 @@ export function createPendingControl(options: PendingControlOptions) {
     return (await ask(() => firstRun.commitEditPendingSend({ pendingSendId, text, ...change })))?.ok ?? false
   }
 
-  async function withdraw(): Promise<void> {
+  async function withdraw(addition = ''): Promise<void> {
     const pendingSendId = current()?.pendingSendId
     if (!pendingSendId || returned.has(pendingSendId)) return
     returned.add(pendingSendId)
@@ -101,8 +102,10 @@ export function createPendingControl(options: PendingControlOptions) {
       returned.delete(pendingSendId)
       return
     }
+    if (options.isCurrentOwner?.() === false) return
     const { text, folderId, skillIds } = result.data.returnedDraft
-    chat.returnToHome(text, folderId, skillIds)
+    // 补充要求还没提交。只合进首页草稿，不能先保存修改（工具就绪时会发送）。
+    chat.returnToHome(mergePendingText(text, addition), folderId, skillIds)
     if (result.data.snapshot.customerMessage) notify(result.data.snapshot.customerMessage)
     options.onLeavePending()
   }
@@ -141,10 +144,10 @@ export function createPendingControl(options: PendingControlOptions) {
     },
 
     /** 工具已经就绪时不能按原文存回去：存回去就会发，客户点的是取消，不能扣钱。 */
-    async cancelEdit(): Promise<void> {
+    async cancelEdit(addition = ''): Promise<void> {
       const pending = current()
       if (!pending?.draft) return
-      if (options.getSnapshot()?.installState.phase === 'ready') return withdraw()
+      if (options.getSnapshot()?.installState.phase === 'ready') return withdraw(addition)
       await commit(pending.draft.text)
     },
 

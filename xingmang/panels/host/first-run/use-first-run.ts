@@ -4,7 +4,6 @@ import type { FirstRunDomainService, FirstRunSnapshot } from '../../../core/firs
 import { readInstallView } from '../../pages/first-run/install-copy'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance } from '../../pages/first-run/types'
 import { useInstallNotice } from '../../pages/first-run/use-install-notice'
-import { readSendFailure } from '../../pages/first-run/pending-send'
 import type { ComposerProvider } from '../../pages/home/types'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
@@ -55,6 +54,7 @@ export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, prov
 }
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {
+  readonly owner: string | null
   readonly firstRun: UiDomainApi<FirstRunDomainService> | undefined
   readonly deviceNotices: UiDomainApi<DeviceNoticesDomainService> | undefined
   readonly chat: ChatSession | null
@@ -65,8 +65,8 @@ interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'on
 
 /** 第一次打开这一段在首页的样子。`firstRun` 没接通、还没读到时是 null，首页照平常那样用。 */
 export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | null {
-  const { firstRun, deviceNotices, chat, chatState, balance, notify } = options
-  const snapshot = useFirstRunSnapshot(firstRun)
+  const { firstRun, deviceNotices, chat, chatState, balance, notify, owner } = options
+  const { snapshot, canRetry } = useFirstRunSnapshot(firstRun, owner, balance)
   const latest = useRef({ options, snapshot })
   latest.current = { options, snapshot }
 
@@ -76,12 +76,13 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
   const control = useMemo(() => firstRun && chat && createPendingControl({
     firstRun,
     chat,
+    isCurrentOwner: () => owner !== null && latest.current.options.owner === owner,
     getSnapshot: () => latest.current.snapshot,
     notify: (text) => latest.current.options.notify(text),
     onOpenConversation: (id) => latest.current.options.onOpenConversation(id),
     onOpenPending: () => latest.current.options.onOpenPending(),
     onLeavePending: () => latest.current.options.onLeavePending(),
-  }), [firstRun, chat])
+  }), [firstRun, chat, owner])
 
   const effectiveProviderId = snapshot?.defaultTool.effectiveProviderId ?? null
   const phase = snapshot?.installState.phase
@@ -105,13 +106,6 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     // 选一次文件夹只够开一段对话。
     if (pending.phase === 'dispatched') chat?.dropFolder(pending.draft?.folderId ?? null)
   }, [chat, control, pending])
-
-  // 每次被拒只记当时的余额。那时读不到，后来首次读到正数也允许手动再试，不自动发送。
-  const blockedBalance = useRef<{ pending: FirstRunSnapshot['pendingSend']; amount: number | null } | null>(null)
-  const amount = balance === null ? null : Number(balance)
-  if (!pending || readSendFailure(pending) !== 'balance') blockedBalance.current = null
-  else if (blockedBalance.current?.pending !== pending) blockedBalance.current = { pending, amount }
-  const canRetry = blockedBalance.current !== null && amount !== null && amount > (blockedBalance.current.amount ?? 0)
 
   const view = snapshot ? readInstallView(snapshot.installState, snapshot.defaultTool.showInstallAction) : undefined
   const notice = useInstallNotice(view)

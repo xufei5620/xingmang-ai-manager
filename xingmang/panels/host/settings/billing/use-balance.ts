@@ -7,13 +7,16 @@ import { settle } from '../use-loaded'
 export function useBalance(billing: BillingDomainService): { readonly balance: number | null; read(): Promise<number | null>; refresh(): void } {
   const [balance, setBalance] = useState<number | null>(null)
   const latest = useLatestRequest()
-  const read = useCallback(async () => {
-    const result = await settle(() => billing.getBalance())
+  const read = useCallback(async (retryIfCurrent?: () => boolean) => {
+    const query = () => settle(() => billing.getBalance())
+    let result = await query()
+    // 主进程会合用还没完成的查询。手动重试若等到旧请求断网，等它结束再单独查一次。
+    if (!result.ok && result.error.code === 'NETWORK_ERROR' && retryIfCurrent?.()) result = await query()
     return result.ok && Number.isFinite(result.data.displayAmount) ? result.data.displayAmount : null
   }, [billing])
-  const refresh = useCallback(() => {
+  const refresh = useCallback((manual = true) => {
     const current = latest.begin()
-    void read().then((value) => { if (current() && value !== null) setBalance(value) })
+    void read(manual ? current : undefined).then((value) => { if (current() && value !== null) setBalance(value) })
   }, [latest, read])
   useEffect(() => {
     const unsubscribe = billing.subscribe((event) => {
@@ -21,7 +24,7 @@ export function useBalance(billing: BillingDomainService): { readonly balance: n
       latest.invalidate()
       setBalance(event.balance.displayAmount)
     })
-    refresh()
+    refresh(false)
     return () => {
       latest.invalidate()
       unsubscribe()

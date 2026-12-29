@@ -23,6 +23,7 @@ interface SubscriptionSource {
   readonly capabilities: BillingCapabilities
   readonly plans: readonly SubscriptionPlan[]
   readonly self: SubscriptionSelfSnapshot | null
+  readonly preferenceUnverified?: boolean
   readonly methods: readonly TopupPaymentMethod[]
 }
 
@@ -147,22 +148,22 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   }
 
   async function changePreference(next: SubscriptionBillingPreference) {
-    if (savingPreference.current || next === value?.self?.billingPreference) return
+    if (savingPreference.current || (!value?.preferenceUnverified && next === value?.self?.billingPreference)) return
     savingPreference.current = true
     const current = preferenceRequest.begin()
     setPendingPreference(next)
     const result = await settle(() => billing.subscription.updateBillingPreference({ preference: next }))
     savingPreference.current = false
     if (!current()) return
-    // 回查也可能断网，只有写入已确认的选择才能留在订阅快照里。
     setPendingPreference(null)
     if (!result.ok) {
       showToast({ text: result.error.customerMessage })
-      refresh()
+      // 没收到回执也可能已保存。回查失败时保留标记，直到读到新快照或客户明确改选成功。
+      refreshAfterWrite((shown) => ({ ...shown, preferenceUnverified: true }))
       return
     }
     refreshAfterWrite((shown) => shown.self
-      ? { ...shown, self: { ...shown.self, billingPreference: result.data.billingPreference } }
+      ? { ...shown, preferenceUnverified: false, self: { ...shown.self, billingPreference: result.data.billingPreference } }
       : shown)
   }
 
@@ -173,6 +174,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         plans,
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? pendingPreference ?? value.self?.billingPreference ?? null : null,
+        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? 'unverified' : undefined,
         recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
@@ -196,6 +198,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
         onRetry={() => {
+          if (value?.preferenceUnverified) return refresh()
           retry()
           refreshBalance()
           refreshOrders()

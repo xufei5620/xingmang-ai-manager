@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
 
 export default function register({ check, open }) {
+  let tracking = false
   // 预览页只画状态。这里接上正式的待发控制器，记录交给主程序的每一步。
   async function openFailedMessage(page, failureCode) {
+    if (!tracking) {
+      // 首次加载时资源较多，保留同一份 React 的地址，避免另载一份。
+      await page.addInitScript(() => performance.setResourceTimingBufferSize(2000))
+      tracking = true
+    }
     await open('首页')
     await page.evaluate(async (failureCode) => {
       const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
@@ -16,23 +22,41 @@ export default function register({ check, open }) {
       const draft = { providerId: 'codex', text: '做周报', folderId: null, attachmentIds: [], skillIds: [] }
       const pendingSend = { phase: 'dispatch-failed', pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
       const state = { providers: [toComposerProvider(createFakeProvider('codex'))], choices: {}, folders: [] }
-      const chat = { getState: () => state, onOpenCopy: quiet }
       const calls = window.pendingCalls = []
+      const chat = { getState: () => state, onOpenCopy: quiet, returnToHome: (text) => calls.push(['home', text]) }
       const record = (name) => async (input) => {
         calls.push([name, input])
         return { ok: true, data: pendingSend }
       }
       const firstRun = {
         getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: 'codex' }, installState: { phase: 'ready' }, pendingSend } }),
-        subscribe: () => quiet,
+        subscribe(listener) {
+          window.announce = (phase = pendingSend.phase) => {
+            const pending = window.announced = { ...pendingSend, phase }
+            listener({ type: 'pending-send-changed', pendingSend: pending })
+          }
+          return quiet
+        },
+        async withdrawPendingSend(input) {
+          calls.push(['withdraw', input])
+          if (window.holdWithdrawal) await new Promise((resolve) => { window.finishWithdrawal = resolve })
+          return { ok: true, data: { returnedDraft: draft, snapshot: { phase: 'withdrawn' } } }
+        },
         beginEditPendingSend: record('begin'), commitEditPendingSend: record('commit'), retryDispatchPendingSend: record('retry'),
       }
       function Host() {
         const [balance, setBalance] = React.useState(null)
         window.showBalance = setBalance
-        const home = useFirstRunHome({ firstRun, chat, chatState: state, balance, notify: quiet })
+        const [login, setLogin] = React.useState({ owner: 'xm:1', revision: 1 })
+        window.login = setLogin
+        const api = React.useMemo(() => ({ ...firstRun, async getState() {
+          const { data } = await firstRun.getState()
+          return { ok: true, data: { ...data, sessionRevision: login.revision, pendingSend: { ...pendingSend } } }
+        } }), [login])
+        const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onLeavePending: quiet })
+        window.shown = home?.snapshot
         return home && React.createElement(HostPendingMessage, {
-          home, chat, state, platform: 'windows', openFeatures: new Set(), back: { label: '首页', onBack: quiet }, onRecharge: quiet,
+          home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: quiet } }, onRecharge: quiet,
         })
       }
       const place = document.createElement('div')
@@ -69,6 +93,65 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
     await card.getByRole('button').click()
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['retry', { pendingSendId: 'p1' }]])
+  })
+
+  check('withdrawing a failed message returns the original and local addition once without a send', async (page) => {
+    const view = await openFailedMessage(page, 'NETWORK_ERROR')
+    const input = view.getByPlaceholder('补充要求')
+    await input.fill('补上日期\n保留格式')
+    await input.press('Enter')
+    await view.getByRole('button', { name: '撤回' }).evaluate((button) => { button.click(); button.click() })
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+      ['withdraw', { pendingSendId: 'p1' }], ['home', '做周报\n补上日期\n保留格式'],
+    ])
+  })
+
+  check('a repeated balance refusal keeps the first amount until a real dispatch fails again', async (page) => {
+    const view = await openFailedMessage(page, 'INSUFFICIENT_BALANCE')
+    const card = view.locator('.first-run-card.balance')
+    await page.evaluate(() => window.showBalance('12.00'))
+    await card.getByText(/12/).waitFor()
+    await page.evaluate(() => window.announce())
+    await page.waitForFunction(() => window.shown.pendingSend === window.announced)
+    assert.equal(await card.getByRole('button').textContent(), '发送')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    await card.getByRole('button').click()
+    await page.evaluate(() => { window.announce('auto-dispatching'); window.announce() })
+    await page.waitForFunction(() => window.shown.pendingSend === window.announced)
+    assert.equal(await card.getByRole('button').textContent(), '充值')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['retry', { pendingSendId: 'p1' }]])
+  })
+
+  check('a renewed login keeps the recharged action only for the original account and site', async (page) => {
+    const view = await openFailedMessage(page, 'INSUFFICIENT_BALANCE')
+    const card = view.locator('.first-run-card.balance')
+    await page.evaluate(() => window.showBalance('12.00'))
+    await card.getByText(/12/).waitFor()
+    await page.evaluate(() => window.login({ owner: 'xm:1', expired: true }))
+    await card.waitFor({ state: 'detached' })
+    for (const [revision, owner, expected] of [[2, 'xm:1', '发送'], [3, 'api:1', '充值'], [4, 'api:2', '充值']]) {
+      await page.evaluate((login) => window.login(login), { owner, revision })
+      await page.waitForFunction((id) => window.shown?.sessionRevision === id, revision)
+      assert.equal(await card.getByRole('button').textContent(), expected)
+      if (revision === 3) {
+        await page.evaluate(() => window.showBalance('18.00'))
+        await card.getByText(/18/).waitFor()
+        assert.equal(await card.getByRole('button').textContent(), '发送')
+      }
+    }
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+  })
+
+  check('a delayed withdrawal cannot put a local addition into another account', async (page) => {
+    const view = await openFailedMessage(page, 'INSUFFICIENT_BALANCE')
+    await view.getByPlaceholder('补充要求').fill('加上日期')
+    await page.evaluate(() => { window.holdWithdrawal = true })
+    await view.getByRole('button', { name: '撤回' }).click()
+    await page.evaluate(() => window.login({ owner: 'xm:2', revision: 2 }))
+    await page.waitForFunction(() => window.shown?.sessionRevision === 2)
+    await page.evaluate(() => window.finishWithdrawal())
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['withdraw', { pendingSendId: 'p1' }]])
+    assert.equal(await view.getByPlaceholder('补充要求').inputValue(), '')
   })
 
   check('the waiting message is edited from the keyboard and the focus comes back to the edit button', async (page) => {

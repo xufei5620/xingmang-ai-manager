@@ -130,6 +130,20 @@ describe('changing the waiting message', () => {
     expect(firstRun.withdrawPendingSend).toHaveBeenCalledOnce()
   })
 
+  it('returns local additions with the authoritative draft once even if withdrawal is reported twice', async () => {
+    const { control, firstRun, chat } = setup(snapshotOf('ready', pendingOf({ phase: 'dispatch-failed', failureCode: 'INSUFFICIENT_BALANCE' })))
+    const saved = { ...draft, text: '更新后的周报', folderId: 'folder', skillIds: ['PDF'] }
+    const returned = pendingOf({ phase: 'withdrawn', restoreToComposer: true, draft: saved })
+    firstRun.withdrawPendingSend.mockResolvedValue({ ok: true, data: { pendingSendId: 'p1', returnedDraft: saved, snapshot: returned } })
+    const addition = '日期\n' + '要点'.repeat(480)
+    await Promise.all([control.withdraw(addition), control.withdraw(addition), control.takeReturned(returned)])
+    expect(chat.returnToHome).toHaveBeenCalledExactlyOnceWith('更新后的周报\n' + addition, 'folder', ['PDF'])
+    expect(firstRun.withdrawPendingSend).toHaveBeenCalledOnce()
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+    expect(chat.clearHome).not.toHaveBeenCalled()
+  })
+
   it('acknowledges a message the main process gave back, once', async () => {
     const { control, firstRun, chat, page } = setup(snapshotOf('ready'))
     const given = pendingOf({ phase: 'withdrawn', restoreToComposer: true, customerMessage: '已切换' })

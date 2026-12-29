@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FirstRunDomainEvent, FirstRunDomainService, FirstRunSnapshot } from '../../../core/first-run-contract'
+import { readSendFailure } from '../../pages/first-run/pending-send'
 import type { UiDomainApi } from '../bridge'
 
 declare module '../bridge' {
@@ -72,12 +73,32 @@ export function watchFirstRun(
   }
 }
 
-/** 首页用的那一份。`firstRun` 没接通时传 undefined，一直是 null。 */
-export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService> | undefined): FirstRunSnapshot | null {
-  const [snapshot, setSnapshot] = useState<FirstRunSnapshot | null>(null)
+interface FirstRunView {
+  readonly owner: string | null
+  readonly snapshot: FirstRunSnapshot | null
+  readonly refusal: { id: string; amount: number | null } | null
+}
+
+export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService> | undefined, owner: string | null, balance: string | null) {
+  const amount = balance === null ? null : Number(balance)
+  const latestAmount = useRef(amount)
+  latestAmount.current = amount
+  const [view, setView] = useState<FirstRunView | null>(null)
   useEffect(() => {
-    setSnapshot(null)
-    return firstRun && watchFirstRun(firstRun, setSnapshot)
-  }, [firstRun])
-  return snapshot
+    // 同一人续期会重读同一条消息。只记第一次被拒的余额，不把刚到账的金额当作起点。
+    setView((previous) => owner && previous?.owner === owner ? { ...previous, snapshot: null } : null)
+    return firstRun && watchFirstRun(firstRun, (snapshot) => {
+      const pending = snapshot?.pendingSend
+      const id = pending && readSendFailure(pending) === 'balance' ? pending.pendingSendId : null
+      const atEvent = latestAmount.current
+      // 按通知顺序处理。重发和再次被拒可能在同一帧，不能漏掉中间的发送状态。
+      setView((previous) => ({
+        owner, snapshot,
+        refusal: !id ? null : previous?.refusal?.id === id ? previous.refusal : { id, amount: atEvent },
+      }))
+    })
+  }, [firstRun, owner])
+  const current = view?.owner === owner ? view : null
+  const canRetry = !!current?.refusal && amount !== null && amount > (current.refusal.amount ?? 0)
+  return { snapshot: current?.snapshot ?? null, canRetry }
 }
