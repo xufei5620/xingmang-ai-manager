@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：首页和「AI 智能体」两页问的是同一台电脑。装没装、装到哪由用例说了算。不联网。 */
-async function installFakeHost(platform) {
+async function installFakeHost({ platform, payments }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   /** 没写的方法一律回“不支持”。 */
@@ -14,6 +14,7 @@ async function installFakeHost(platform) {
   const firstRunEvents = channel()
   const agentEvents = channel()
   const accountEvents = channel()
+  const billingEvents = channel()
   const session = {
     authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 },
     account: { userId: 7, username: 'member-7', displayName: '客户 7', group: 'default' },
@@ -22,6 +23,9 @@ async function installFakeHost(platform) {
   const names = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
   const installed = { dsh: true, codex: false, claude: false }
   const world = window.world = { calls: [], catalogReads: 0 }
+  world.balance = (quota, sessionRevision = 1, siteId = 'xm') => billingEvents.emit({
+    type: 'balance-changed', sessionRevision, balance: { quota, quotaPerUnit: 100, displayAmount: quota / 100, siteId },
+  })
   const defaultTool = { customerKind: 'new', effectiveProviderId: 'dsh', billingSourceKind: 'xingmang-account', resolutionTier: 'new-builtin-dsh', autoInstallAllowed: false, showInstallAction: false, notice: null }
   const pendingSend = { pendingSendId: null, phase: 'none', draft: null, dispatchedConversationId: null, dispatchedTurnId: null, canEdit: false, canWithdraw: false, canRetryInstall: false, canRetryDispatch: false, failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '' }
   const upgradeNotice = { visible: false, previousVersion: null, upgradedForMajor: '1.0', seen: true, seenAt: null, relocationLinks: [], rollbackWindowDays: 7, rollbackTargetVersion: null, customerMessage: '' }
@@ -118,6 +122,11 @@ async function installFakeHost(platform) {
     await inOwnTask()
   }
   world.missing = (providerId) => { installed[providerId] = false }
+  world.pauseFirstMessage = () => {
+    const draft = { providerId: 'dsh', text: '等我装好再发', attachmentIds: [], skillIds: [], folderId: null }
+    firstRun = { ...firstRun, pendingSend: { ...pendingSend, phase: 'paused-on-install-failed', pendingSendId: 'p1', canWithdraw: true, canEdit: true, draft } }
+    firstRunEvents.emit({ type: 'pending-send-changed', sessionRevision: 1, pendingSend: firstRun.pendingSend })
+  }
   world.reconnect = () => { reachable = true }
   const existing = async () => {
     const { createFakeConversation } = await import('/xingmang/panels/host/fake-bridge.ts')
@@ -159,10 +168,22 @@ async function installFakeHost(platform) {
     }),
     settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
   }
+  if (payments) domains.payments = service({ subscribe: quiet, getCurrent: async () => ok(null) })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({ subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
-    billing: service({ subscribe: quiet }), recovery: service({}),
+    billing: service({
+      subscribe: billingEvents.subscribe,
+      ...(payments && {
+        getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true }),
+        getBalance: async () => ok({ displayAmount: 0, quota: 0, quotaPerUnit: 100, siteId: 'xm' }),
+        topup: {
+          getTopupInfo: async () => ok({ onlineTopupEnabled: true, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 1 }], minTopup: 1, amountOptions: [10], discounts: {} }),
+          quoteTopupAmount: async ({ amount }) => ok({ amount, payableAmount: amount }),
+          listTopupOrders: async () => ok({ orders: [], total: 0 }),
+        },
+      }),
+    }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => { world.catalogReads += 1; return ok(await catalog()) }, setDefaultProvider: record('setDefaultProvider'),
       // 跟主程序一样：从没选过型号时给空的，页面自己定下在售的默认那一款。
       getDefaults: async ({ providerId }) => ok({ providerId, modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
@@ -185,11 +206,11 @@ async function installFakeHost(platform) {
 
 export default function register({ check, open, visit }) {
   /** 用正式入口另开一页，用完关掉。设了 XINGMANG_SHOT_DIR 时顺手截一张，给人看改前改后。 */
-  async function withHost(shared, run, platform = 'windows') {
+  async function withHost(shared, run, platform = 'windows', payments = false) {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
-      await page.addInitScript(installFakeHost, platform)
+      await page.addInitScript(installFakeHost, { platform, payments })
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
       await run(page)
@@ -528,6 +549,105 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await calls(page), [])
     await page.getByRole('article', { name: 'Codex', exact: true }).getByRole('button', { name: '继续安装' }).click()
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
+  }))
+
+  check('a pending first message stays in place across the in-app top-up and a single install retry', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.missing('dsh')
+      window.world.pauseFirstMessage()
+      return window.world.showInstall('dsh', 'failed', { actionHint: 'topup', failureKind: 'unknown', customerMessage: '当前账号余额为 $0，充值后即可安装。' })
+    })
+    await page.locator('.composer-notice').getByRole('button', { name: '查看' }).click({ timeout: 3000 })
+    await page.getByText('等我装好再发', { exact: true }).first().waitFor({ timeout: 3000 })
+    await page.getByRole('button', { name: '去充值', exact: true }).click({ timeout: 3000 })
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.waitFor({ timeout: 3000 })
+    await settings.locator('.recharge-amounts > button').first().waitFor({ timeout: 3000 })
+    assert.deepEqual(await calls(page), [])
+    await page.evaluate(() => window.world.balance(100))
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached', timeout: 3000 })
+    await page.getByText('等我装好再发', { exact: true }).first().waitFor({ timeout: 3000 })
+    assert.deepEqual(await calls(page), [['install', { providerId: 'dsh' }]])
+  }, 'windows', true))
+
+  for (const pageName of ['home', 'agents']) {
+    async function blocked(page, actionHint) {
+      if (pageName === 'agents') {
+        await page.evaluate((hint) => window.world.showAgent('codex', {
+          kind: 'failed', task: 'install', actionHint: hint, title: '', shortLabel: '', detail: '请先处理账号。',
+        }), actionHint)
+        await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+        return page.getByRole('article', { name: 'Codex', exact: true })
+      }
+      await page.evaluate((hint) => {
+        window.world.missing('dsh')
+        return window.world.showInstall('dsh', 'failed', { failureKind: 'unknown', actionHint: hint, customerMessage: '请先处理账号。' })
+      }, actionHint)
+      return page.locator('.first-run-bar')
+    }
+
+    check(`an account block on ${pageName} opens login without retrying or dropping the home draft`, (shared) => withHost(shared, async (page) => {
+      const draft = page.getByRole('textbox').first()
+      await draft.fill('还没写完')
+      const card = await blocked(page, 'sign-in')
+      await card.getByText('请先登录', { exact: true }).first().waitFor({ timeout: 3000 })
+      await card.getByRole('button', { name: '去登录' }).click({ timeout: 3000 })
+      await page.getByRole('button', { name: '返回 客户 7' }).click({ timeout: 3000 })
+      assert.deepEqual(await calls(page), [])
+      if (pageName === 'home') assert.equal(await draft.inputValue(), '还没写完')
+    }))
+
+    check(`a top-up on ${pageName} resumes only that install once on a matching credit`, (shared) => withHost(shared, async (page) => {
+      const draft = page.getByRole('textbox').first()
+      await draft.fill('留着的草稿')
+      const card = await blocked(page, 'topup')
+      await card.getByText('余额不足', { exact: true }).first().waitFor({ timeout: 3000 })
+      assert.equal(await card.getByRole('button', { name: '重试' }).count(), 0)
+      await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+      // 没开通软件内充值时，宿主的备用入口也只能打开假官网。
+      await page.evaluate(() => {
+        window.world.balance(0)
+        window.world.balance(1, 2)
+        window.world.balance(1, 1, 'api')
+      })
+      const topup = ['openLink', { target: 'account-website' }]
+      assert.deepEqual(await calls(page), [topup])
+      await page.evaluate(() => { window.world.balance(100); window.world.balance(200) })
+      await page.waitForFunction(() => window.world.calls.length >= 2, null, { timeout: 3000 })
+      const retry = pageName === 'home' ? ['install', { providerId: 'dsh' }] : ['agents.install', { toolIds: ['codex'] }]
+      assert.deepEqual(await calls(page), [topup, retry])
+      if (pageName === 'home') assert.equal(await draft.inputValue(), '留着的草稿')
+    }))
+
+    check(`a top-up on ${pageName} cannot revive a cancelled install or follow a changed login`, (shared) => withHost(shared, async (page) => {
+      const card = await blocked(page, 'topup')
+      await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+      await page.evaluate(async (name) => {
+        if (name === 'home') await window.world.showInstall('dsh', 'idle')
+        else await window.world.showAgent('codex', { kind: 'not-installed' })
+        window.world.balance(100)
+      }, pageName)
+      const again = pageName === 'home' ? await blocked(page, 'topup') : card
+      if (pageName === 'agents') await page.evaluate(() => window.world.showAgent('codex', {
+        kind: 'failed', task: 'install', actionHint: 'topup', title: '', shortLabel: '', detail: '请充值。',
+      }))
+      await again.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+      await page.evaluate(() => window.world.switchAccount())
+      await page.getByText('客户 8', { exact: true }).first().waitFor({ timeout: 3000 })
+      await page.evaluate(() => { window.world.balance(100, 1); window.world.balance(100, 2) })
+      assert.deepEqual(await calls(page), Array(2).fill(['openLink', { target: 'account-website' }]))
+    }))
+  }
+
+  check('a timeout from home still offers a direct retry when the customer goes back to Codex', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => window.world.showOther('codex', 'failed', { failureKind: 'network', networkTimeout: true, retryable: true }))
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
+    await page.getByRole('menuitemradio', { name: /Codex/ }).click()
+    const bar = page.locator('.first-run-bar')
+    await bar.getByText('网络连接超时', { exact: true }).waitFor({ timeout: 3000 })
+    await bar.getByRole('button', { name: '重试', exact: true }).click()
+    assert.deepEqual(await calls(page), [['install', { providerId: 'codex' }]])
   }))
 
   for (const failureKind of ['unknown', 'integrity-or-trust']) {

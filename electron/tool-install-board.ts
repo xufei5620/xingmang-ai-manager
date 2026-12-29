@@ -39,8 +39,10 @@ export interface ToolInstallRun {
   finish(installed?: boolean, failure?: AgentToolFailure): void
 }
 
-/** 「AI 智能体」那一页没装成的原因。只留在内存里：那一页的那句话也是这样，重开软件就没有了。 */
-export type ToolInstallFailure = Pick<AgentToolFailure, 'reason' | 'detail' | 'diskSpace'>
+/** 两页上一次没装成的原因。只留在内存里，重开软件就没有了。 */
+export type ToolInstallFailure = Pick<AgentToolFailure, 'reason' | 'detail' | 'diskSpace' | 'networkTimeout' | 'actionHint'> & {
+  readonly fromHome?: boolean
+}
 
 /** 停没停下来照实说；停不下来时带着能给客户看的原因。 */
 export type ToolInstallCancel = () => InstallCancellationOutcome | Promise<InstallCancellationOutcome>

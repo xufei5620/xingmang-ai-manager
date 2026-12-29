@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
+import { useAccountLeave } from '../app/account-leave'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { isWorkPage, type SidebarAppId, type SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
@@ -42,6 +43,7 @@ import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
+import { useInstallAccount } from './first-run/use-install-account'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
@@ -558,7 +560,20 @@ export function HostApp(props: HostAppProps) {
 
   const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
   const deviceNotices = readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined
+  const installLogin = useAccountLeave('none')
+  function signInToInstall(): void {
+    const current = signOutRequest.capture()
+    pageText.tracker.guard(() => installLogin.guard(() => {
+      if (!current()) return
+      // 登录页也能换人。有任务或没存下的内容时，走账号菜单原有的保存和确认流程。
+      if (unsaved.count() || unsaved.supportDraft || countRunningConversations(chat?.getState() ?? chatState)) {
+        setPanel('switch-account')
+      } else setSigningInTo({ kind: 'add' })
+    }))
+  }
+  const installAccount = useInstallAccount(activeBridge?.billing, domains, hostState, signInToInstall, () => openPage('recharge', 'page'), notify)
   const firstRun = useFirstRunHome({
+    installAccount,
     owner,
     firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
     deviceNotices,
@@ -753,6 +768,7 @@ export function HostApp(props: HostAppProps) {
           openPage('home', 'sidebar')
         },
         restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
+        installAccount,
         openConversation,
         startConversation,
         chat,
@@ -1088,6 +1104,7 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {pageText.question}
+          {installLogin.question}
           {settingsText.question}
           {closePrompt}
         </>

@@ -171,6 +171,17 @@ describe('smaller parts', () => {
     expect(renderToStaticMarkup(<InstallOthersStrip missing={[target]} onInstall={nothing} />)).toContain('安装后可由多个 AI 同时执行并互相检查')
   })
 
+  it.each([
+    ['topup', '余额不足', '去充值'], ['sign-in', '请先登录', '去登录'],
+  ] as const)('shows the account block in the sidebar and beside the queued message for %s', (actionHint, title, button) => {
+    const view = { status: 'failed', failure: 'unknown', percent: null, actionHint } as const
+    expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={view} />)).toContain(title)
+    const html = renderConversation({ install: view, installActions: { ...actions, onSignIn: nothing, onTopup: nothing } })
+    expect(html).toContain('生成周报')
+    expect(html).toContain(button)
+    expect(html).not.toContain('重试')
+  })
+
   it('marks the sidebar only while installing or after a failure', () => {
     expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={{ status: 'ready' }} />)).toBe('')
     expect(renderToStaticMarkup(<InstallMark name="DeepSeek" view={{ status: 'installing', stage: 'download', percent: 36 }} />)).toContain('正在安装 DeepSeek 36%')

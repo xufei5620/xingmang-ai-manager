@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import type { DeviceNoticesDomainService } from '../../../core/device-notices-contract'
 import type { FirstRunDomainService, FirstRunSnapshot } from '../../../core/first-run-contract'
-import { readInstallView } from '../../pages/first-run/install-copy'
+import { installAccountAction, readInstallView } from '../../pages/first-run/install-copy'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance } from '../../pages/first-run/types'
 import { useInstallNotice } from '../../pages/first-run/use-install-notice'
 import type { ComposerProvider } from '../../pages/home/types'
@@ -9,6 +9,7 @@ import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { describeMissingProvider } from '../chat/provider-options'
 import { useFirstRunSnapshot } from './first-run-session'
+import type { InstallAccountActions } from './use-install-account'
 import { createPendingControl, type PendingControl, type PendingControlOptions } from './pending-control'
 
 declare module '../bridge' {
@@ -45,15 +46,19 @@ export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' |
   return { target: toTarget(provider), view: (other && readInstallView(other, true)) ?? { status: 'missing' }, providerId: provider.id }
 }
 
-/** 没装成的，菜单和发送按钮的提示都写「安装未完成」。断着网时名单只会说「暂不可用」，客户不知道该怎么办。 */
+/** 断网时名单只会说「暂不可用」，菜单和发送按钮保留已知的安装提示。 */
 export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, provider: ComposerProvider): ComposerProvider {
   if (!provider.unavailable) return provider
   const { installState, otherInstalls = [] } = home.snapshot
-  const failed = [installState, ...otherInstalls].some(({ providerId, phase }) => providerId === provider.id && phase === 'failed')
-  return failed ? { ...provider, stateLabel: '安装未完成', installable: true } : provider
+  const failed = [installState, ...otherInstalls].find(({ providerId, phase }) => providerId === provider.id && phase === 'failed')
+  if (!failed) return provider
+  const hint = failed.actionHint
+  const stateLabel = hint === 'sign-in' || hint === 'topup' ? installAccountAction(hint).title : '安装未完成'
+  return { ...provider, stateLabel, installable: true }
 }
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {
+  readonly installAccount?: InstallAccountActions
   readonly owner: string | null
   readonly firstRun: UiDomainApi<FirstRunDomainService> | undefined
   readonly deviceNotices: UiDomainApi<DeviceNoticesDomainService> | undefined
@@ -65,7 +70,7 @@ interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'on
 
 /** 第一次打开这一段在首页的样子。`firstRun` 没接通、还没读到时是 null，首页照平常那样用。 */
 export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | null {
-  const { firstRun, deviceNotices, chat, chatState, balance, notify, owner } = options
+  const { firstRun, deviceNotices, chat, chatState, balance, notify, owner, installAccount } = options
   const { snapshot, canRetry } = useFirstRunSnapshot(firstRun, owner, balance)
   const latest = useRef({ options, snapshot })
   latest.current = { options, snapshot }
@@ -118,7 +123,14 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     notice,
     install: view ?? { status: 'missing' },
     // 还没有检测网络、查看步骤的页面，那两颗按钮不摆。
-    actions: { onInstall: () => control.install(), ...(deviceNotices && { onRestart: () => restartComputer(deviceNotices, notify) }) },
+    actions: {
+      onInstall: () => control.install(),
+      onSignIn: installAccount?.signIn,
+      onTopup: installAccount && ((providerId = effectiveProviderId ?? undefined) => {
+        if (providerId) installAccount.topup({ providerId, defaultProviderId: effectiveProviderId })
+      }),
+      ...(deviceNotices && { onRestart: () => restartComputer(deviceNotices, notify) }),
+    },
     balance: balance === null ? undefined : { amount: balance, state: canRetry ? 'recharged' : 'empty' },
   }
 }

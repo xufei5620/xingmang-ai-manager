@@ -31,6 +31,7 @@ export type InstallView =
   | {
       status: 'failed'
       failure: InstallFailure
+      actionHint?: 'sign-in' | 'topup'
       networkTimeout?: true
       percent: number | null
       disk?: InstallDiskSpace
@@ -52,6 +53,8 @@ export interface InstallDiskSpace {
 export interface InstallActions {
   /** 开始安装、继续安装、重试、重新授权都是它。 */
   onInstall(): void | Promise<void>
+  onSignIn?(): void
+  onTopup?(providerId?: string): void
   /** 软件不能替客户重启电脑时不给，按钮就不显示。 */
   onRestart?(): void | Promise<void>
   /** 没有检测页时不给，按钮就不显示。 */

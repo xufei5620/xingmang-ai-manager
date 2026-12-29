@@ -16,7 +16,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer, installAccount }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -140,6 +140,12 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         }}
         onRetry={forTool((toolId) => {
           const status = snapshot.tools.find(({ id }) => id === toolId)?.status
+          if (status?.kind === 'failed' && status.actionHint) {
+            setOpenToolId(undefined)
+            if (status.actionHint === 'sign-in') installAccount?.signIn()
+            else installAccount?.topup({ toolId, task: status.task })
+            return
+          }
           if (status?.kind === 'failed' && status.task === 'update') send(agents.update({ toolId }))
           else install(toolId)
         })}

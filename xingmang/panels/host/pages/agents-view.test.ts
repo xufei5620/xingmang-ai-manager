@@ -5,6 +5,13 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it.each([
+    ['topup', '余额不足', '去充值'], ['sign-in', '请先登录', '去登录'],
+  ] as const)('uses the %s action for an account refusal on the tools page', (actionHint, title, retryLabel) => {
+    const failed = { kind: 'failed', task: 'install', actionHint, shortLabel: title, title, detail: '请先处理账号。' } as const
+    expect(toAgentStatus(failed, 'macos')).toMatchObject({ title, retryLabel })
+  })
+
   it('lets a customer choose the same official source to repair a damaged configuration', () => {
     const [base] = blankSnapshot('checking').tools
     const [tool] = toAgentTools({
