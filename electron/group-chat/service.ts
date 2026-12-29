@@ -918,6 +918,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   function viewMember(member: StoredMember, live: LiveMember, rounds: readonly StoredRound[]): GroupChatMemberView {
     // 部分回复也可能没存上。只暂时盖住状态，补存后仍然能区分「停止」和「重试」。
     const pending = member.pendingAnswerDigest !== undefined && !busyStates.has(member.state)
+    const previewing = needsReplacementConfirmation(member)
     return {
       providerId: member.providerId,
       displayName: member.displayName,
@@ -936,7 +937,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         return version
       }),
       currentVersion: member.currentVersion,
-      ...(!busyStates.has(member.state) && needsReplacementConfirmation(member) ? { replacePreviewId: live.replacePreviewId } : {}),
+      ...(previewing && member.unfinishedFromVersion !== undefined ? { unfinishedFromVersion: member.unfinishedFromVersion } : {}),
+      ...(previewing && !busyStates.has(member.state) ? { replacePreviewId: live.replacePreviewId } : {}),
       answer: live.answer,
       failure: pending ? groupChatFailure(unsavedAnswerError(live)) : member.failure,
       hasProgress: pending || member.hasProgress,
@@ -1195,8 +1197,9 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const base = await waitForBase(scope, group, signal)
     const { groupId } = group.record
     const workRoot = scope.store.workRoot(groupId, member.providerId)
-    if (!member.workReady || member.restoreVersion !== null) {
-      const version = member.restoreVersion
+    // 「继续」沿用半成品，也保留预览选择。确认换版的追问已在落盘前把 workReady 置为 false。
+    const version = needsReplacementConfirmation(member) ? null : member.restoreVersion
+    if (!member.workReady || version !== null) {
       let files = base
       let resolveSource = resolveVersionFile(scope.store.baseRoot(groupId), workRoot, { files: [], deleted: [] })
       if (version !== null) {
@@ -1334,6 +1337,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   function beginTurn(scope: Scope, group: LiveGroup, member: StoredMember, turn: TurnRequest): void {
     prepareTurnRecord(member, turn)
     const live = liveOf(group, member)
+    live.replacePreviewId = shortId()
     const controller = new AbortController()
     live.controller = controller
     live.latest = controller.signal
@@ -1368,6 +1372,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       member.state = 'running'
       member.sent = true
       member.sendUnsettled = true
+      if (member.workVersion !== null) member.unfinishedFromVersion = member.workVersion
       member.workVersion = null
       // 记不下来就不发：重启以后没人知道这一轮发过。
       await save(scope, group)
@@ -1487,6 +1492,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     // 补存也走这里。存的是做完的文件，之前翻看的版本不能再盖回去。
     member.restoreVersion = null
     member.restoredVersion = undefined
+    member.unfinishedFromVersion = undefined
     const previous = member.versions.at(-1)
     // 只回了话没动文件，或者改回了以前某一版的样子，都不算新的一版。指到那一版上，客户采用的才是现在看到的。
     for (const version of [...member.versions].reverse()) {
@@ -2316,8 +2322,6 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           return group
         }
         // 做过事的只接着做，不从头再来一遍、再扣一次钱。
-        // 翻看成品不等于放弃当前工作区。只有另发追问才会请客户确认换版。
-        if (needsReplacementConfirmation(member)) member.restoreVersion = null
         const unconfirmed = member.failure?.code === 'SEND_UNCONFIRMED'
         const repeats = unconfirmed || !member.hasProgress
         beginTurn(scope, group, member, {

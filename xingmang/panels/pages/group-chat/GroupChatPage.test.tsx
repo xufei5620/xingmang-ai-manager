@@ -318,6 +318,16 @@ describe('GroupChatPage', () => {
     expect(card(html, 'Codex')).toContain('>继续</button>')
   })
 
+  it('identifies the unfinished version separately from the version on display', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'codex'
+      ? { ...member, state: 'stopped' as const, hasProgress: true, currentVersion: 1, unfinishedFromVersion: 2, replacePreviewId: 'ab1234567890' }
+      : member)
+    const html = draw({ ...rest, groups: [{ ...group, members, adoption: { providerId: 'codex', version: 2 } }] })
+    expect(card(html, 'Codex')).toContain('仅预览第 1 版')
+    expect(card(html, 'Codex')).toContain('在第 2 版上')
+  })
+
   it('limits the follow-up to an adopted member only while showing the featured version', () => {
     const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
     const adopted = { ...group, adoption: { providerId: 'codex', version: 2 } }

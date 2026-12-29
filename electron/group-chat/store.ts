@@ -21,6 +21,8 @@ export interface StoredMember {
   workReady: boolean
   /** 干活的文件夹现在正好是第几版；做到一半或没做过是 null。 */
   workVersion: number | null
+  /** 工作区改动前的版本。翻看别的成品时不能靠当前选中的版本推断。 */
+  unfinishedFromVersion?: number
   /** 预览中的版本。工作区还有半成品时，只有确认放弃它的追问能换版。 */
   restoreVersion: number | null
   /** 文件已换回这一版，工具还没确认收到换版说明。不能因此再覆盖工作区。 */
@@ -152,6 +154,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && Array.isArray(value.versions) && value.versions.every((version) => isRecord(version) && version.number !== null && isNullableVersion(version.number)
       && (version.round === undefined || (version.round !== null && isNullableVersion(version.round))))
     && isNullableVersion(value.currentVersion) && isNullableVersion(value.workVersion) && isNullableVersion(value.restoreVersion)
+    && (value.unfinishedFromVersion === undefined || (value.unfinishedFromVersion !== null && isNullableVersion(value.unfinishedFromVersion)))
     && (value.restoredVersion === undefined || (value.restoredVersion !== null && isNullableVersion(value.restoredVersion)))
     && [value.workReady, value.sent, value.hasProgress, value.resultUnsaved].every((flag) => typeof flag === 'boolean')
     && (value.pendingAnswerDigest === undefined || (typeof value.pendingAnswerDigest === 'string' && /^[a-f0-9]{64}$/.test(value.pendingAnswerDigest)))

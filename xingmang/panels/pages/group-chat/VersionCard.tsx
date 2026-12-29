@@ -95,7 +95,7 @@ function VersionPicker({ member, onSelectVersion }: Pick<VersionCardProps, 'memb
 
 export function VersionCard(props: VersionCardProps) {
   const { group, member, layout, device, picture, files } = props
-  const { displayName: name, versions, currentVersion } = member
+  const { displayName: name, versions, currentVersion, unfinishedFromVersion } = member
   const logo = logoOf(member.providerId)
   const busy = isBusy(member)
   const hasVersion = currentVersion !== null
@@ -111,7 +111,8 @@ export function VersionCard(props: VersionCardProps) {
   const own = group.adoption?.providerId === member.providerId
   const adoptable = canAdopt(group, member)
   // 内容里已经写着的，标题下面不再写一遍。
-  const progress = member.state === 'running' ? member.activity ?? '修改中' : '修改中'
+  const activity = member.state === 'running' ? member.activity ?? '修改中' : '修改中'
+  const progress = unfinishedFromVersion === undefined ? activity : `正在第 ${unfinishedFromVersion} 版上修改，当前仅预览第 ${currentVersion} 版`
   const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? progress : adopted && group.adoption && layout === 'plain' ? '已采用' : requestOf(group, member)
 
   const reply = layout === 'featured' && props.reply && !busy && (
@@ -131,7 +132,7 @@ export function VersionCard(props: VersionCardProps) {
             <div className="group-chat-strip" role="status">
               <span className="xm-spacer">
                 <b>{unfinished.title}</b>{unfinished.detail}
-                {member.replacePreviewId && <span> 仅预览第 {currentVersion} 版，点「{unfinished.actionLabel}」会保留未完成的修改。</span>}
+                {member.replacePreviewId && <span> 仅预览第 {currentVersion} 版。点「{unfinished.actionLabel}」会保留未完成的修改{unfinishedFromVersion !== undefined && `，在第 ${unfinishedFromVersion} 版上接着改`}。</span>}
               </span>
               {recovery}
             </div>

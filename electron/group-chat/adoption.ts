@@ -855,9 +855,10 @@ export async function undoAdoption(adoptionRoot: string, verify?: (plan: UndoPla
   await writeJournal(adoptionRoot, undoing)
   const { changed, blocked, ...counts } = await revertOperations(adoptionRoot, undoing, folder, indices.map((index) => journal.operations[index]))
   const result = { ...counts, changed: [...files.kept, ...changed], blocked: [...files.blocked, ...blocked] }
-  if (result.blocked.length > 0) {
-    if (counts.restored > 0 && blocked.length > 0) return { ...result, journal: undoing }
-    const applied = counts.restored > 0 ? { ...journal, pendingPreview } : journal
+  // 第一份就被占用也已经确认过撤销。只有预览时没核清的才退回去等新清单。
+  if (blocked.length > 0) return { ...result, journal: undoing }
+  if (pendingPreview) {
+    const applied = { ...journal, pendingPreview }
     await writeJournal(adoptionRoot, applied)
     return { ...result, journal: applied }
   }
@@ -927,8 +928,8 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
     const locked = progress.filter(({ state }) => state === 'locked').map((file) => file.path)
     if (locked.length > 0) return hold('locked', locked)
     if (verdict === 'unsure') return hold('unsure', remaining)
-    // 全写完了，只差记一笔：断电正好落在那一刻，或者客户自己补齐了。记成写完，要退客户可以点撤销。
-    if (progress.length > 0 && progress.every(({ state }) => state === 'after')) {
+    // 全是写入后的内容，写入只差记一笔，撤销却是一份都没退回。
+    if (journal.phase === 'applying' && progress.length > 0 && progress.every(({ state }) => state === 'after')) {
       const applied: AdoptionJournal = { ...full, phase: 'applied' }
       await writeJournal(adoptionRoot, applied)
       await removeLeftoverTemporaries(selected)
