@@ -131,6 +131,24 @@ function fixture(siteId: 'solov' | 'solov-api' = 'solov', shared?: string, manag
 }
 
 describe('0.2.28 main process recovery', () => {
+  it.each(['file', 'manifest'] as const)('preserves both names when interrupted delivery %s content does not match', async step => {
+    const f = fixture()
+    f.takeover()
+    save(f.chatFile, f.oldQueue)
+    f.prepared(step)
+    const target = step === 'file' ? f.final : f.objectFile
+    const temp = step === 'file' ? f.part : path.join(path.dirname(target), '.' + path.basename(target) + '.' + randomUUID() + '.tmp')
+    fs.linkSync(target, temp)
+    const altered = fs.readFileSync(target)
+    altered[0] ^= 0x51
+    fs.writeFileSync(target, altered)
+    const results = await f.video.resumeUser(7).catch(() => [])
+    expect(results.some(result => result.assetId)).toBe(false)
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+    expect(fs.lstatSync(target).nlink).toBe(2)
+    expect(fs.readFileSync(temp)).toEqual(altered)
+  })
+
   it.each(['part', 'file', 'manifest'] as const)('completes a prepared %s once and opens the original receipt', async (step) => {
     const f = fixture()
     f.takeover()

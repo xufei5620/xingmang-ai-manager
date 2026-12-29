@@ -1,4 +1,5 @@
 import { redactSecretPatterns } from '../redaction-patterns'
+import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
 import type {
   ChatConversationDetail,
@@ -16,8 +17,9 @@ import { checkFields, describeUnsent, reject, ServiceFault, take, validId, type 
 import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
 import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
-import { dropOldConversations } from './service-index-tidy'
-import { customerTitle } from './service-text'
+import { dropOldConversations, inheritedRequests } from './service-index-tidy'
+import { customerTitle, titleOf } from './service-text'
+import type { OccupiedConversation } from './service-turns'
 
 const titleHint = '名称请填 1 到 60 个字，不要包含密钥。'
 
@@ -67,10 +69,46 @@ export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
       current.interactionMode !== entry.interactionMode || current.fastMode !== entry.fastMode) reject('BACKEND_GUARD_BLOCKED')
 }
 
+function lastTurnAnswered(room: ChatRoom): boolean {
+  const last = room.messages.at(-1)
+  if (!last || last.failure || last.stopReason) return false
+  if (last.role === 'assistant') return last.status === 'completed' && !!last.content.trim()
+  // A trailing step or compaction notice can be on a page of its own.
+  // Neither its status nor the mere existence of earlier pages proves a reply.
+  if (followsCompletedAnswer(last)) return true
+  if (!last.activity && (last.role !== 'system' || last.status !== 'completed' || last.question)) return false
+  for (let i = room.messages.length - 2; i >= 0; i--) {
+    const message = room.messages[i]
+    if (message.turnId !== last.turnId || message.role === 'user') return false
+    if (message.role === 'assistant' && message.status === 'completed' && message.content.trim()) return true
+  }
+  return false
+}
+
 export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversationSummary {
   const r = room.record
   const live = room.live
   const pending = live?.pending()
+  // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
+  const quota = r.receipts.at(-1)?.quota
+  const last = room.messages.at(-1)
+  // An individual step cannot confirm a quota failure. A work-only turn
+  // interrupted outside billing can still have made progress before disconnect.
+  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
+    && ((!last.activity && (last.status === 'failed' || last.status === 'stopped'))
+      || r.lastStopReason === 'network-disconnected' || r.lastStopReason === 'app-restarted'))
+  const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
+    ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
+  // Only the live stream and a matched receipt supply requestSent. A tool's
+  // unrelated failure may carry the same generic code after a partial answer.
+  const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread'
+    || (last?.requestSent !== undefined && last.failure?.code === expected))
+  // A cancelled approval may never reach native history. Keep the explicit
+  // stop if it came after the last saved answer (tools can round to seconds).
+  const stoppedLater = r.lastStopReason === 'user-stopped' && last && last.createdAt.slice(0, 19) < r.updatedAt.slice(0, 19)
+  const finished = r.lastStopReason && !r.activeTurnId && !stoppedLater && lastTurnAnswered(room)
+  const lastStopReason = finished || (r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE'))
+    ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
@@ -80,8 +118,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed ? 'failed' : 'idle',
-    lastStopReason: r.lastStopReason, lastStopHasProgress: r.lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
+    lastStopReason, lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',
@@ -104,12 +142,14 @@ interface Dependencies {
   questions?: NativeChatQuestionLog
   drafts?: NativeChatDrafts
   busy(id: string): boolean
+  forkSource(lease: UiAccountLease, room: ChatRoom): OccupiedConversation
+  forkSession(lease: UiAccountLease, conversationId: string, projectFolder: string, source: OccupiedConversation): Promise<string>
   /** Beyond this number the oldest records go. The tools keep their own. */
   keepRecords: number
 }
 
 type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConversations' | 'getConversation' | 'updateConversationOptions'
-  | 'updateConversation' | 'removeConversation' | 'resetConversationRecords'>
+  | 'updateConversation' | 'removeConversation' | 'resetConversationRecords' | 'forkConversationToCli'>
 
 interface HostedConversations {
   /** Brings a conversation back after a restart, with the folder it was opened with. */
@@ -117,7 +157,7 @@ interface HostedConversations {
 }
 
 export function createConversations({
-  scope, catalog, store, rooms, folders, busy, questions, drafts, keepRecords,
+  scope, catalog, store, rooms, folders, busy, questions, drafts, keepRecords, forkSource, forkSession,
 }: Dependencies): Conversations & HostedConversations {
   async function opened(lease: UiAccountLease, id: unknown): Promise<ChatRoom> {
     if (!validId(id)) reject('INVALID_INPUT')
@@ -135,6 +175,14 @@ export function createConversations({
   async function detail(lease: UiAccountLease, room: ChatRoom, before?: string, limit?: number): Promise<ChatConversationDetail> {
     const page = await rooms.page(lease, room, before, limit)
     return { ...describe(lease, room), ...page, pendingRequest: room.live?.pending() ?? null }
+  }
+
+  function insert(draft: NativeChatIndex, record: IndexedConversation, sourceId?: string): string[] {
+    draft.conversations.push(structuredClone(record))
+    return dropOldConversations(draft, keepRecords, id => {
+      const open = rooms.rooms.get(id)
+      return id === record.conversationId || id === sourceId || (!!open && !open.released)
+    })
   }
 
   async function change(lease: UiAccountLease, room: ChatRoom, input: ChatUpdateConversationOptionsInput) {
@@ -158,6 +206,73 @@ export function createConversations({
     return options
   }
 
+  async function fork(lease: UiAccountLease, room: ChatRoom): Promise<string> {
+    const source = forkSource(lease, room)
+    const original = room.record
+    const index = await store.read(lease)
+    scope.check(lease)
+    checkRoom(indexEntry(index, original.conversationId), room)
+    if (forkSource(lease, room) !== source) reject('BACKEND_GUARD_BLOCKED')
+    // A lost response or a failed first read must not turn a second click into another copy.
+    if (source.forkedId) {
+      const copy = index.conversations.find(item => item.conversationId === source.forkedId)
+      if (copy) {
+        if (copy.providerId !== 'codex' || copy.nativeSessionId !== source.copy?.nativeSessionId ||
+            copy.receipts.length || copy.activeTurnId || busy(copy.conversationId) || rooms.rooms.get(copy.conversationId)?.editing) {
+          reject('BACKEND_GUARD_BLOCKED', '接续的对话已在使用，请先在历史对话里查看。原消息还在这里。')
+        }
+        return copy.conversationId
+      }
+      // Only an explicit new click after removal can start another fork.
+      source.forkedId = undefined
+      source.copy = undefined
+    }
+    await folders.confirm(lease, original)
+    scope.check(lease)
+    const conversationId = source.copy?.conversationId ?? scope.nextId()
+    // If only saving the index failed, retry that write, not the tool operation.
+    const nativeSessionId = source.copy?.nativeSessionId ?? await forkSession(lease, conversationId, original.projectPath, source)
+    source.copy = { conversationId, nativeSessionId }
+    scope.check(lease)
+    await folders.confirm(lease, original)
+    // A non-default grant belongs to one conversation. Give the copy its own
+    // binding only after rechecking that the directory is still the same.
+    const folder = original.projectFolder.isDefaultWorkspace ? null : take(folders.grant(lease, original.projectPath))
+    const project = take(await folders.resolve(lease, folder?.folderId, conversationId))
+    let record: IndexedConversation
+    let dropped: string[]
+    try {
+      if (project.projectPath !== original.projectPath ||
+          (original.folderIdentity && project.folderIdentity !== original.folderIdentity)) reject('PROJECT_FOLDER_NOT_FOUND')
+      const now = scope.now()
+      record = {
+        ...original, ...project, ...source.selection, conversationId, nativeSessionId, createdAt: now, updatedAt: now,
+        title: titleOf('接续 · ' + original.title) ?? '接续对话', titleSource: 'message', pinned: false,
+        receipts: [], retiredRequests: inheritedRequests(original), activeTurnId: null,
+        lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+      }
+      dropped = await store.update(lease, draft => {
+        scope.check(lease)
+        const entry = indexEntry(draft, original.conversationId)
+        checkRoom(entry, room)
+        if (entry.activeTurnId || forkSource(lease, room) !== source) reject('BACKEND_GUARD_BLOCKED')
+        if (draft.conversations.some(item => item.providerId === 'codex' && item.nativeSessionId?.toLowerCase() === nativeSessionId.toLowerCase())) reject('CONVERSATION_READ_FAILED')
+        return insert(draft, record, original.conversationId)
+      })
+    } catch (error) {
+      folders.release(lease, conversationId)
+      throw error
+    }
+    source.forkedId = conversationId
+    scope.check(lease)
+    await forget(lease, dropped)
+    scope.check(lease)
+    const copy = newRoom(record)
+    rooms.rooms.set(conversationId, copy)
+    scope.emit({ type: 'conversation-created', sessionRevision: lease.sessionRevision, conversation: describe(lease, copy) })
+    return conversationId
+  }
+
   return {
     async restore(lease, conversationId, projectPath) {
       const record = indexEntry(await store.read(lease), conversationId)
@@ -167,6 +282,21 @@ export function createConversations({
       const room = await opened(lease, conversationId)
       room.released = false
       return room.record
+    },
+    forkConversationToCli(input) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['conversationId'])
+        const { conversationId } = input
+        const room = await opened(lease, conversationId)
+        if (busy(conversationId) || room.editing) reject('TURN_ALREADY_RUNNING')
+        room.editing = true
+        try {
+          const forkedSessionRef = await fork(lease, room)
+          return { forked: true as const, forkedSessionRef, originalConversationId: conversationId, originalUnchanged: true as const }
+        } finally {
+          room.editing = false
+        }
+      })
     },
     createConversation(input) {
       return scope.scoped(async lease => {
@@ -194,11 +324,7 @@ export function createConversations({
           }
           dropped = await store.update(lease, draft => {
             scope.check(lease)
-            draft.conversations.push(structuredClone(record))
-            return dropOldConversations(draft, keepRecords, id => {
-              const open = rooms.rooms.get(id)
-              return id === conversationId || (!!open && !open.released)
-            })
+            return insert(draft, record)
           })
         } catch (error) {
           // The network may have been down. Nobody should have to pick the folder again for that.

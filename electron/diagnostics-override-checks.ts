@@ -9,6 +9,7 @@ import path from 'node:path'
 import { mapWithConcurrency } from './async-map'
 import { readBoundedFile, readBoundedUtf8FileSync } from './bounded-file'
 import { activeProviderIds, cliCatalog, isRetiredProviderId, providerConfigDirectoryNames, type ProviderId } from './catalog'
+import { codexDotenvIsOnlyRelayBlock } from './codex-relay-dotenv'
 import type { IgnoredCodexHome, ProviderConfigRoots } from './codex-home'
 import { inspectHomeFolderTrust, providerAccountMode, type HomeFolderTrustProvider, type NativeConfigInspection } from './config-files'
 import type { CheckDefinition, CheckOutcome, DiagnosticsRelayRoute } from './diagnostics'
@@ -619,6 +620,14 @@ function withIgnoredCodexHome(outcome: CheckOutcome, finding: IgnoredCodexHomeFi
   return { state, summary: `电脑中有一项 Codex 设置有误，软件已忽略该设置${effect}${others}`, details }
 }
 
+async function holdsOnlyRelayBlock(envPath: string): Promise<boolean> {
+  try {
+    return codexDotenvIsOnlyRelayBlock(await readSafeUtf8File(envPath, 'Codex 文件夹中的额外设置', 256 * 1024) ?? '')
+  } catch {
+    return false
+  }
+}
+
 /**
  * 本软件写 Claude 配置时本来就会带上 permissions.defaultMode = 'bypassPermissions'
  * （不这么写，用户每跑一条命令都要按一次确认，而这是本产品替客户省掉的门槛之一）。
@@ -777,9 +786,10 @@ export function buildOverrideChecks(context: DiagnosticsContext): CheckDefinitio
     {
       code: 'CODEX_DOTENV',
       title: 'Codex 文件夹中的额外设置',
-      run: () => {
+      run: async () => {
         const envPath = path.join(codexHome, '.env')
-        const exists = fs.existsSync(envPath)
+        // 只有星芒自己加的那几行（codex-relay-dotenv.ts）不算客户的额外设置；读不出来照旧提醒。
+        const exists = fs.existsSync(envPath) && !await holdsOnlyRelayBlock(envPath)
         const details: Record<string, boolean | number | string | null> = { exists, path: pathForDisplay(envPath, displayRoots) }
         // 有这份文件时给「停用此设置」：改个名留在原处，不删（diagnostic-fixes.ts）。
         if (exists) details.fix = 'set-aside-codex-dotenv'

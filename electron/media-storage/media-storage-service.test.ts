@@ -5,6 +5,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createStorageMock } from '../../xingmang/core/mocks/storage-mock'
 import { createActiveIdentityReader } from '../active-identity'
+import * as bounded from '../bounded-file'
+import { tree, works } from '../media-root-move.test-support'
 import { resolveRealmDataRoots } from '../realm-data-roots'
 import { RecoveryBusy } from '../recovery-account'
 import * as recoveryFiles from '../recovery-files'
@@ -212,6 +214,58 @@ describe('media storage service', () => {
     expect(f.onFolderReady).toHaveBeenCalledExactlyOnceWith(7)
   })
 
+  it.each(['copy', 'switched'])('keeps a whole active folder when the login expires during a move (%s)', async (step) => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    expect(await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })).toMatchObject({ ok: true, data: { state: 'ready' } })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    const source = path.join(f.base, '甲', 'xm-account', 'user-7')
+    const target = path.join(f.base, '乙', 'xm-account', 'user-7')
+    fs.mkdirSync(path.join(source, 'projects', 'p1'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'projects', 'p1', 'project.json'), '{}')
+    const before = tree(source)
+    const takeOver = vi.spyOn(f.recovery, 'takeOver')
+    let restored: Promise<void> | undefined
+    let raced = false
+    function expire() {
+      f.switchTo(null)
+      void f.host.onAccountChanged()
+      // The same customer can sign in again before the old job releases the move lock.
+      f.switchTo(7)
+      restored = f.host.onAccountChanged()
+      raced = takeOver.mock.calls.length > 0
+    }
+    if (step === 'copy') {
+      const copy = bounded.copyBoundedFileExclusive
+      vi.spyOn(bounded, 'copyBoundedFileExclusive').mockImplementationOnce(async (...args) => {
+        const copied = await copy(...args)
+        expire()
+        return copied
+      })
+    } else {
+      const write = recoveryFiles.writeRecoveryJson
+      vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (file, ...rest) => {
+        if (!restored && path.basename(file) === 'commit.json') expire()
+        await write(file, ...rest)
+      })
+    }
+    await f.service.chooseFolder({ placeId: (await f.pick('乙')).placeId })
+    await eventually(async () => expect(restored).toBeDefined())
+    await restored
+    expect(raced).toBe(false)
+    expect(takeOver).toHaveBeenCalledExactlyOnceWith(7)
+    expect(tree(source)).toEqual(before)
+    if (step === 'copy') {
+      expect(await f.state()).toMatchObject({ state: 'move-paused' })
+      expect(fs.existsSync(target)).toBe(false)
+      expect(await f.service.cancelMove()).toMatchObject({ ok: true, data: { state: 'ready', displayLocation: expect.stringContaining('甲') } })
+      expect(tree(source)).toEqual(before)
+    } else {
+      expect(await f.state()).toMatchObject({ state: 'ready', displayLocation: expect.stringContaining('乙') })
+      expect(works(target)).toEqual(works(source))
+    }
+  })
+
   it('finishes checking when the account change started halfway through and did not go through', async () => {
     const f = fixture({ defaultFolder: true })
     const checking = f.host.onAccountChanged()
@@ -291,6 +345,18 @@ describe('media storage service', () => {
     if (!found.ok || !found.data) throw new Error('not found')
     expect(found.data.works).toBe(1)
     expect(await f.service.useExistingFolder({ foundId: found.data.foundId })).toMatchObject({ ok: true, data: { state: 'ready' } })
+  })
+
+  it('notices by itself that the folder is gone once it could not be opened', async () => {
+    const f = fixture()
+    await f.host.onAccountChanged()
+    await f.service.chooseFolder({ placeId: (await f.pick('甲')).placeId })
+    await eventually(async () => expect(await f.recovery.images.flush(7)).toBe('complete'))
+    fs.renameSync(path.join(f.base, '甲'), path.join(f.base, '搬走了'))
+    expect(await f.state()).toMatchObject({ state: 'ready' })
+    expect(await f.service.openFolder()).toMatchObject({ ok: false, error: { code: 'FOLDER_REJECTED' } })
+    await eventually(async () => expect(await f.state()).toMatchObject({ state: 'unavailable', displayLocation: '甲' }))
+    expect(f.openDirectory).not.toHaveBeenCalled()
   })
 
   it('offers the works of an earlier installation instead of making an empty folder', async () => {

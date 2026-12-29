@@ -29,7 +29,6 @@ export interface SidebarAccount {
   balanceLow?: boolean
   /** 新账号，还没充过值：充值按钮醒目一些，但不当成“余额不足”来提醒。 */
   neverRecharged?: boolean
-  unreadCount: number
 }
 
 export interface SidebarNotice {
@@ -40,8 +39,13 @@ export interface SidebarNotice {
   actionLabel: string
 }
 
+export interface SidebarUpdate {
+  version: string
+  onRestart(): void
+}
+
 export interface SidebarProps {
-  /** 没在里面的入口不显示，连同“我的应用”标题、AI 智能体、消息和充值按钮。 */
+  /** 没在里面的入口不显示，连同“我的应用”标题、AI 智能体和充值按钮。 */
   openFeatures: OpenFeatures
   entries: ReadonlyArray<SidebarEntry>
   apps: ReadonlyArray<SidebarApp>
@@ -52,11 +56,14 @@ export interface SidebarProps {
   collapsed: boolean
   theme: 'light' | 'dark'
   notice?: SidebarNotice
+  /** 新版本下好了才给，左侧栏多出“重启更新”。 */
+  update?: SidebarUpdate
   /** “AI 智能体”右边的小标记，例如正在安装的进度圆环。 */
   agentsMark?: ReactNode
   /** 升级提示指着“AI 智能体”时，把那一行框出来。 */
   agentsHighlighted?: boolean
-  openPanel?: 'account' | 'messages'
+  /** 账号菜单开着。 */
+  accountOpen?: boolean
   /** 搜索的快捷键怎么写，Mac 和别的系统不一样。 */
   searchShortcut?: string
   onNavigate(id: SidebarAppId): void
@@ -65,7 +72,6 @@ export interface SidebarProps {
   onRecharge(): void
   onReloadBalance(): void
   onOpenAccount(): void
-  onOpenMessages(): void
   /** 不给就只显示提示，不出按钮。 */
   onNoticeAction?(): void
 }

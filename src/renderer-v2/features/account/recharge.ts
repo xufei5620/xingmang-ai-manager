@@ -35,6 +35,14 @@ export function topupPaymentMethods(methods: readonly PaymentMethod[]): PaymentM
   return methods.filter((method) => method.provider === 'epay')
 }
 
+/** 历史站试算没有渠道参数，且只计手续费。所有渠道都明确收人民币、这一档没有未知优惠时才可展示。 */
+export function canShowTopupEstimate(amount: number, info: Pick<AccountTopupInfo, 'paymentMethods' | 'creditMultiplier' | 'creditUnknownFrom'> | null, historical: boolean): boolean {
+  if (!historical) return true
+  return info !== null && info.paymentMethods.length > 0 && info.paymentMethods.every((method) => method.currency === 'CNY')
+    && info.creditMultiplier !== undefined && Number.isFinite(info.creditMultiplier) && info.creditMultiplier > 0
+    && (info.creditUnknownFrom === undefined || amount < info.creditUnknownFrom)
+}
+
 export function subscriptionPaymentMethods(
   plan: AccountSubscriptionPlan,
   methods: PaymentMethod[],
@@ -493,14 +501,20 @@ export function redeemSuccessText(result: AccountRedemptionResult, quotaPerUnit:
     : '兑换成功，余额已更新'
 }
 
-// 易支付渠道（支付宝、微信这类）收的是人民币；Stripe 这类以渠道页面为准，不乱标符号（同 payableSymbol）。
+// 星芒账号的易支付渠道收的是人民币；Stripe 这类以渠道页面为准，不乱标符号（同 payableSymbol）。
 const yuanChannels = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
 
-/** 订单上的「实付 …」；没有付款金额的订单（比如还没付）为 null，就不写这一截。 */
-export function orderPaidText(order: Pick<Order, 'money' | 'paymentProvider' | 'paymentMethod'>): string | null {
+/** 订单上的「实付 …」。历史账号同一渠道能收不同币种，只认这一单报出的实付金额和币种。 */
+export function orderPaidText(order: Pick<Order, 'money' | 'paidCurrency' | 'paymentProvider' | 'paymentMethod'>, multiplierAccount = false): string | null {
   if (!Number.isFinite(order.money) || order.money <= 0) return null
+  const paid = order.money.toFixed(2)
+  if (multiplierAccount) {
+    const currency = typeof order.paidCurrency === 'string' ? order.paidCurrency.trim().toUpperCase() : ''
+    if ((currency !== 'USD' && currency !== 'CNY') || Number(paid) !== order.money) return null
+    return `${currency === 'USD' ? '$' : '¥'}${paid}`
+  }
   const channel = (order.paymentProvider || order.paymentMethod).trim().toLowerCase()
-  return `${yuanChannels.has(channel) ? '¥' : ''}${order.money.toFixed(2)}`
+  return `${yuanChannels.has(channel) ? '¥' : ''}${paid}`
 }
 
 // 星芒账号（new-api）的订阅订单号前缀，rc.40～rc.45 和上游 main 一样：易支付 SUBUSR、Stripe 和 Creem
@@ -516,13 +530,13 @@ export function isSubscriptionTradeNo(tradeNo: string): boolean {
 }
 
 /**
- * 「我的订单」一行的标题和第二行末尾那截。星芒账号的充值数量就是到账美元；历史账号订单上记的是
- * 付了多少人民币那一档，倍数可能早就改过，按人民币写，不拿现在的倍数去乘。星芒账号的订阅单在
- * 充值表里数量记 0，照充值写就成了「充值 $0」，所以按单号认出来写「开通订阅」。
+ * 历史账号的 amount 可能是档位或到账额，不能拿它标实付币种。实付只在下一行写一次。
+ * 星芒账号的充值数量就是到账美元，订阅单在充值表里数量记 0，按单号认出以免写成「充值 $0」。
  */
-export function orderTitle(order: Pick<Order, 'amount' | 'tradeNo'>, multiplierAccount: boolean): string {
-  if (!multiplierAccount && isSubscriptionTradeNo(order.tradeNo)) return '开通订阅'
-  return `充值 ${multiplierAccount ? '¥' : '$'}${formatAmount(order.amount)}`
+export function orderTitle(order: Pick<Order, 'amount' | 'tradeNo' | 'kind'>, multiplierAccount: boolean): string {
+  if (multiplierAccount) return order.kind === 'subscription' ? '开通订阅' : '充值'
+  if (isSubscriptionTradeNo(order.tradeNo)) return '开通订阅'
+  return `充值 $${formatAmount(order.amount)}`
 }
 export function orderTail(order: Pick<Order, 'status' | 'tradeNo'>, openTradeNo: string | null | undefined): string {
   if (order.status === 'pending') return openTradeNo && order.tradeNo === openTradeNo ? '，支付窗口已打开' : '，未付款不会产生扣费'

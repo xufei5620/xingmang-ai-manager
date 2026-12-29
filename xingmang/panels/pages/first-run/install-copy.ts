@@ -35,6 +35,7 @@ function authorizationName(platform: DesktopPlatform): string {
 interface FailureOptions {
   readonly platform: DesktopPlatform
   readonly disk?: InstallDiskSpace
+  readonly networkTimeout?: true
   /** 说不出类别时的那一句。 */
   readonly detail?: string
   /** 没做成的是更新时传“更新”。 */
@@ -42,14 +43,28 @@ interface FailureOptions {
 }
 
 /** 首页和“AI 智能体”两页的失败说法都从这里出。 */
-export function describeFailure(failure: InstallFailure, { platform, disk, detail = '请重试。', verb = '安装' }: FailureOptions): Omit<InstallCopy, 'tone' | 'icon'> {
+export function describeFailure(failure: InstallFailure, { platform, disk, networkTimeout, detail = '请重试。', verb = '安装' }: FailureOptions): Omit<InstallCopy, 'tone' | 'icon'> {
   const authorization = authorizationName(platform)
   const retry = { id: 'install', label: '重试' } as const
   switch (failure) {
     case 'network':
-      return { title: '网络连接中断', detail: `恢复连接后可继续${verb}。`, actions: [retry, { id: 'check-network', label: '检测网络' }] }
+      return {
+        title: networkTimeout ? '网络连接超时' : '网络连接中断',
+        detail: networkTimeout ? '请检查网络后重试。' : `恢复连接后可继续${verb}。`,
+        actions: [retry, { id: 'check-network', label: '检测网络' }],
+      }
     case 'blocked':
       return { title: '安装文件被安全软件拦截', detail: '请在安全软件中允许星芒 AI，然后重试。', actions: [retry, { id: 'show-steps', label: '查看步骤' }] }
+    case 'file-busy':
+      return { title: '安装文件被占用', detail: '请关闭正在使用它的程序后重试。', actions: [retry] }
+    case 'file-access':
+      return { title: '无法访问安装文件', detail: '请检查文件夹权限后重试。', actions: [retry] }
+    case 'permission-check':
+      return { title: '无法确认安装目录权限', detail: '请检查文件夹权限后重试。', actions: [retry] }
+    case 'permission-timeout':
+      return { title: '核对安装权限超时', detail: '请稍后重试。', actions: [retry] }
+    case 'runtime-timeout':
+      return { title: '检查运行环境超时', detail: '请稍后重试。', actions: [retry] }
     case 'disk':
       return {
         title: disk?.volume ? appendToName(disk.volume, '空间不足') : '磁盘空间不足',
@@ -99,7 +114,8 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
       return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
       return {
-        tone: 'failed', icon: 'triangle-alert', ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail }),
+        tone: 'failed', icon: 'triangle-alert',
+        ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail, networkTimeout: view.networkTimeout }),
         ...(view.onAgentsPage ? { actions: [{ id: 'install', label: '去安装' }] } : {}),
       }
     case 'ready':
@@ -141,6 +157,11 @@ function countByPercent(percent: number): number {
 export const installFailures: Readonly<Record<NonNullable<FirstRunInstallState['failureKind']>, InstallFailure>> = {
   network: 'network',
   'antivirus-or-permission': 'blocked',
+  'file-busy': 'file-busy',
+  'file-access': 'file-access',
+  'permission-check': 'permission-check',
+  'permission-timeout': 'permission-timeout',
+  'runtime-timeout': 'runtime-timeout',
   'disk-space': 'disk',
   'elevation-declined': 'authorization',
   'integrity-or-trust': 'damaged',
@@ -191,7 +212,9 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
         status: 'failed',
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
         failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
+        ...(state.failureKind === 'network' && state.networkTimeout ? { networkTimeout: true } : {}),
         percent,
+        ...(state.problemCode ? { problemCode: state.problemCode } : {}),
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
         ...(state.retryPage === 'agents' ? { onAgentsPage: true } : {}),

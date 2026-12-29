@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { isRealmRecord, realmForExplicitSite } from './realm-account'
-import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson } from './recovery-files'
+import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, resumeGenerationPublication, writeRecoveryJson } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseStrictJson, type RecoveryMediaAsset, type RecoveryOwner } from './recovery-inbox-v1'
 import { localPathPresentSync } from './safe-local-data'
 import { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } from './windows-elevation'
@@ -416,7 +416,7 @@ function validatedAsset(deliveryId: string, asset: RecoveryMediaAsset): Recovery
   return { ...asset }
 }
 
-function objectRecord(root: RecoveryRoot, deliveryId: string) {
+function objectRecordPath(root: RecoveryRoot, deliveryId: string) {
   const registry = registries.get(root) ?? invalid()
   registry.assertCurrent()
   const index = objectIndex(root.directory)
@@ -424,16 +424,18 @@ function objectRecord(root: RecoveryRoot, deliveryId: string) {
     || volumeId(index) !== registry.locations.get(root.rootId)?.volumeId) invalid()
   const record = path.join(index, deliveryId.slice(0, 2), deliveryId + '.json')
   const backup = path.join(path.dirname(record), '.' + path.basename(record) + '.bak')
-  assertRecoveryPath(record)
+  assertRecoveryPath(path.dirname(record))
   if (localPathPresentSync(backup)) invalid()
   return record
 }
 
 export function assertNoRecoveryObject(root: RecoveryRoot, deliveryId: string): void {
-  if (localPathPresentSync(objectRecord(root, deliveryId))) invalid()
+  const record = objectRecordPath(root, deliveryId)
+  assertRecoveryPath(record)
+  if (localPathPresentSync(record)) invalid()
 }
 
-async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: RecoveryMediaAsset) {
+async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: RecoveryMediaAsset, resume?: () => void) {
   const registry = registries.get(root) ?? invalid()
   registry.assertCurrent()
   if (root.rootId !== asset.rootId && !registry.fallbackRootIds.includes(asset.rootId)) invalid()
@@ -443,7 +445,13 @@ async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: Reco
     source: root.rootId === asset.rootId ? null : { rootId: asset.rootId, relativePath: asset.relativePath },
   }
   const file = path.join(root.directory, asset.relativePath)
-  const record = objectRecord(root, deliveryId)
+  const record = objectRecordPath(root, deliveryId)
+  // Only the locked writer can finish a proven pair. Every read, including
+  // the writer's readback, still requires a single-link file.
+  if (resume && recoveryDirectoryExists(path.dirname(record))) {
+    await resumeGenerationPublication(record, resume, { kind: 'row', expected: entry })
+  }
+  assertRecoveryPath(record)
   const bytes = await readRecoveryFile(record, jsonLimit)
   registry.assertCurrent()
   if (localPathPresentSync(path.join(path.dirname(record), '.' + path.basename(record) + '.bak'))) invalid()
@@ -453,12 +461,12 @@ async function inspectObject(root: RecoveryRoot, deliveryId: string, asset: Reco
 }
 
 export async function assertRecoveryPublishable(
-  root: RecoveryRoot, deliveryId: string, input: RecoveryMediaAsset,
+  root: RecoveryRoot, deliveryId: string, input: RecoveryMediaAsset, resume?: () => void,
 ): Promise<void> {
   const asset = validatedAsset(deliveryId, input)
   if (asset.rootId !== root.rootId) invalid()
   await assertRecoveryRoot(root)
-  await inspectObject(root, deliveryId, asset)
+  await inspectObject(root, deliveryId, asset, resume)
 }
 
 function published(file: string, root: RecoveryRoot, asset: RecoveryMediaAsset): boolean {

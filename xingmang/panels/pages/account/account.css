@@ -73,6 +73,7 @@
 .account-switcher-title .xm-button { padding: 0 8px 0 2px; font-size: 15px; color: var(--ink); }
 .account-switcher-row { position: relative; }
 .account-switcher-row > .xm-menu-row { height: 56px; }
+.account-switcher-row > .xm-menu-row[aria-checked='false'] { padding-right: 48px; }
 .account-switcher-row > .xm-menu-row > span:not(.xm-avatar) { flex: 1; min-width: 0; text-align: left; }
 .account-switcher-row :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-switcher-row b { font-size: 15px; }
@@ -80,6 +81,7 @@
 .account-switcher-row > .xm-icon-button { position: absolute; right: 8px; top: 12px; width: 32px; height: 32px; opacity: 0; }
 .account-switcher-row:hover > .xm-icon-button, .account-switcher-row > .xm-icon-button:focus-visible { opacity: 1; }
 .account-switcher-failure { padding: 8px 11px; font-size: 13px; color: var(--danger); }
+.account-switcher-failure:has(> .xm-problem-code) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 
 /* 退出、注销 */
 .account-sign-out .settings-sub-body { display: flex; flex-direction: column; align-items: center; text-align: center; }

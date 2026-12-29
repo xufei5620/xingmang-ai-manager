@@ -1,7 +1,107 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+// 正式入口里的三条登录路径共用这份假账号服务。剪贴板只收集页面主动复制的编号。
+function installLoginBridge({ accountKind, signedOut }) {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不支持', retryable: false } })
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? unsupported })
+  const listeners = new Set()
+  const identifier = 'member@example.test'
+  const account = { userId: 7, username: identifier, displayName: '示例', group: null }
+  const capabilities = { accountKind, supportsPasswordLogin: true, supportsRememberLogin: true, supportsSavedAccountSwitch: true }
+  const fail = async () => ({ ok: false, error: window.loginError })
+  window.copied = []
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (value) => { window.copied.push(value) } } })
+  window.expireLogin = () => {
+    for (const listener of listeners) listener({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: identifier, reason: 'sessionExpired', customerMessage: '登录已过期' } })
+  }
+  window.xingmangUi = {
+    account: service({
+      getSession: async () => ok({ authenticated: !signedOut, sessionRevision: 1, account: signedOut ? null : account, capabilities, pendingTwoFactor: null }),
+      getRememberedLogin: async () => ok({ identifier, hasStoredCredential: true }),
+      listSavedAccounts: async () => ok([{ savedAccountId: 's8', username: 'other', displayName: '小林', isCurrent: false, sessionExpired: false }]),
+      login: fail, switchSavedAccount: fail, reauthenticate: fail,
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+    }),
+    window: service({ getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }), subscribe: quiet }),
+    chat: service({ subscribe: quiet }), billing: service({ subscribe: quiet }), recovery: service({}),
+    domains: { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openLogin = (scenario) => open(scenario, '.login-form')
+
+  async function withLoginHost(shared, setup, run) {
+    await openLogin('登录1_登录')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage()
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installLoginBridge, setup)
+      await visit(page, '/xingmang/panels/host/index.html', setup.signedOut ? '.login-form' : '.xm-sidebar')
+      await run(page)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  }
+
+  const failWith = (page, error) => page.evaluate((value) => { window.loginError = value }, error)
+  const copyCode = async (page, code) => {
+    const copy = page.getByRole('button', { name: '复制问题编号' })
+    assert.equal(await copy.innerText(), code)
+    await copy.click()
+    assert.equal(await page.evaluate(() => window.copied.at(-1)), code)
+  }
+
+  for (const accountKind of ['xingmang', 'legacy']) {
+    check(`${accountKind} host distinguishes missing saved credentials, rejected passwords and network errors`, (shared) => withLoginHost(shared, { accountKind, signedOut: true }, async (page) => {
+      const submit = page.locator('.login-submit')
+      const password = page.locator('[data-login-field="pwd"]')
+      const missing = { code: 'INVALID_CREDENTIALS', retryable: false, storedCredentialUnavailable: true, customerMessage: '未能读取本机保存的登录信息，请重新输入密码。' }
+      const rejected = { code: 'INVALID_CREDENTIALS', retryable: false, problemCode: 'P05-app-auth', customerMessage: '账号或密码不正确，请核对后重试。' }
+      await failWith(page, { code: 'NETWORK_ERROR', retryable: true, problemCode: 'P05-app-time', customerMessage: '连接账号服务超时，请检查网络后重试。' })
+      await submit.click()
+      await copyCode(page, 'P05-app-time')
+      assert.match(await page.locator('.login-form').innerText(), /连接账号服务超时/)
+      assert.equal(await password.getAttribute('aria-label'), '密码，已保存')
+      await failWith(page, missing)
+      await submit.click()
+      await page.getByLabel('密码', { exact: true }).waitFor()
+      assert.match(await page.locator('.login-form').innerText(), /未能读取本机保存的登录信息/)
+      assert.equal(await page.getByRole('button', { name: '复制问题编号' }).count(), 0)
+      await failWith(page, rejected)
+      await password.fill('fixture-password')
+      await submit.click()
+      await copyCode(page, 'P05-app-auth')
+      await visit(page, '/xingmang/panels/host/index.html', '.login-form')
+      await failWith(page, rejected)
+      await submit.click()
+      await copyCode(page, 'P05-app-auth')
+      assert.equal(await password.getAttribute('aria-label'), '密码')
+    }))
+
+    check(`${accountKind} host preserves guidance and copyable codes on account switches and relogin`, (shared) => withLoginHost(shared, { accountKind, signedOut: false }, async (page) => {
+      await page.getByRole('button', { name: /示例/ }).first().click()
+      await page.getByTitle('切换账号').click()
+      await failWith(page, { code: 'NETWORK_ERROR', retryable: true, problemCode: 'P05-app-proxy', customerMessage: '系统中设置的代理无法连接，请检查代理或加速设置后重试。' })
+      await page.getByRole('menuitemradio', { name: /小林/ }).click()
+      await copyCode(page, 'P05-app-proxy')
+      assert.match(await page.locator('.account-switcher-failure').innerText(), /代理无法连接/)
+      await page.keyboard.press('Escape')
+      await page.evaluate(() => window.expireLogin())
+      const dialog = page.getByRole('dialog', { name: '重新登录' })
+      await dialog.locator('input').fill('fixture-password')
+      await failWith(page, { code: 'NETWORK_ERROR', retryable: true, problemCode: 'P05-app-cert', customerMessage: '本次连接的安全证书日期不符，请检查系统时间。' })
+      await dialog.getByRole('button', { name: '登录', exact: true }).click()
+      await copyCode(page, 'P05-app-cert')
+      assert.match(await dialog.innerText(), /安全证书日期不符/)
+    }))
+  }
 
   check('login screens adapt cleanly across 960x560, 1100x700, 1920x1080 and dark theme without overflow or overlap', async (page) => {
     const viewports = [

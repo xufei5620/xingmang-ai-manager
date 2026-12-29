@@ -8,7 +8,9 @@ export interface InstallTarget {
 
 /** 一步一步往前走，跟“AI 智能体”那一页是同样的四步。 */
 export type InstallStage = 'runtime' | 'download' | 'install' | 'configure' | 'cancelling' | 'official-download'
-export type InstallFailure = 'network' | 'blocked' | 'disk' | 'authorization' | 'administrator' | 'damaged' | 'unknown'
+export type InstallFailure =
+  | 'network' | 'blocked' | 'disk' | 'authorization' | 'administrator' | 'damaged' | 'unknown'
+  | 'file-busy' | 'file-access' | 'permission-check' | 'permission-timeout' | 'runtime-timeout'
 
 /** 首页默认那一家现在装到哪了。percent 是这一步真的做了多少，报不出来就画来回走的进度条、只写正在做什么。 */
 export type InstallView =
@@ -26,7 +28,18 @@ export type InstallView =
   /** 一时没连上，分不清装没装：只给重试，不说没安装。 */
   | { status: 'unreachable' }
   /** percent 是停下来的那一刻；小鸟按它决定出来几只。 */
-  | { status: 'failed'; failure: InstallFailure; percent: number | null; disk?: InstallDiskSpace; /** 说不出类别、但知道下一步的，用主程序给的那一句。 */ detail?: string; /** 是「AI 智能体」那一页没装成的，重试回那一页点。 */ onAgentsPage?: true }
+  | {
+      status: 'failed'
+      failure: InstallFailure
+      networkTimeout?: true
+      percent: number | null
+      disk?: InstallDiskSpace
+      problemCode?: string
+      /** 说不出类别、但知道下一步的，用主程序给的那一句。 */
+      detail?: string
+      /** 是「AI 智能体」那一页没装成的，重试回那一页点。 */
+      onAgentsPage?: true
+    }
   | { status: 'ready' }
 
 export interface InstallDiskSpace {

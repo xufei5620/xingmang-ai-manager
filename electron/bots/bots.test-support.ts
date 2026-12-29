@@ -5,6 +5,7 @@ import type { SafeStorageLike } from '../account-session-store'
 import { createUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
 import type { UnattendedModelRequest } from '../unattended-model/client'
 import { modelFamilies, modelFamilyName } from '../unattended-model/families'
+import { until as untilDone } from '../until.test-support'
 import { createBotStore } from './bot-store'
 import { createBotsService, type BotAccount, type BotsServiceOptions } from './bots-service'
 import type { CompanionDetail, UiResult } from './contract'
@@ -122,6 +123,7 @@ export function createBotsKit(start = '2026-12-24T10:00:00') {
       const store = createBotStore({ userDataPath: kit.userData, storage })
       const service = createBotsService({
         store: {
+          ...store,
           load: (owner) => clock.track((kit.failingLoads -= 1) >= 0 ? Promise.reject(new Error('读不出来')) : store.load(owner)),
           save: (owner, bot, isCurrent) => clock.track(store.save(owner, bot, isCurrent)),
           remove: (owner, botId) => clock.track(store.remove(owner, botId)),
@@ -169,11 +171,11 @@ export async function settle(): Promise<void> {
   for (let turn = 0; turn < 12; turn += 1) await new Promise((resolve) => setTimeout(resolve, 2))
 }
 
+/** 等到为止，不数次数：一次写盘被别的软件拖住几秒时，数到 400 次就红的是电脑慢。真等不到时说出最后停在哪一步。 */
 export async function until(read: () => Promise<UiResult<CompanionDetail>>, matches: (detail: CompanionDetail) => boolean): Promise<CompanionDetail> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
+  return untilDone(async () => {
     const detail = unwrap(await read())
     if (matches(detail)) return detail
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error('等不到想要的状态')
+    throw new Error(`等不到想要的状态，最后是 ${detail.state}「${detail.statusLabel}」`)
+  })
 }

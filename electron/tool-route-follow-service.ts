@@ -53,6 +53,8 @@ export interface ToolRouteFollowServiceDependencies {
   cancelPendingExternalRouteRecheck: () => void
   /** 已持有配置锁，不能经公开的 saveConfig 再入队。 */
   mergeToolRouteLocked: (provider: ProviderId, before: NativeConfigInspection, assertCurrent: () => void) => Promise<void>
+  /** Codex 的配置换到了新线路：它 `.env` 里放行的地址也要跟着换（codex-relay-dotenv.ts）。自己排队，不等它。 */
+  codexRouteRewritten: () => void
 }
 
 export function createToolRouteFollowService(context: ServiceContext, dependencies: ToolRouteFollowServiceDependencies) {
@@ -484,6 +486,7 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
       }
       if (outcome === 'rewritten') {
         rewritten.push(provider)
+        if (provider === 'codex') dependencies.codexRouteRewritten()
         if (fault) faultRewritten.push(provider)
         // 这回又改了一次，之前那句「需重开生效」说的是上一条线路：因故障换的下面再按这次的标。
         toolRouteRestartPending.delete(provider)

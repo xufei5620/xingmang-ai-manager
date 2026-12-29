@@ -12,6 +12,8 @@ import { checkSub2ApiTransfer, sub2ApiBillingPlans } from './sub2api-billing-che
 export interface Sub2ApiAccountClientOptions {
   /** Required injection; no default production fetch and no renderer-provided base URL. */
   fetchImpl(input: string, init: RequestInit): Promise<Response>
+  /** 和星芒账号共用退出时等待续期写盘的逻辑。 */
+  runRefresh?<T>(refresh: () => Promise<T>): Promise<T>
   timeoutMs?: number
   maxResponseBytes?: number
   now?: () => number
@@ -49,6 +51,13 @@ export interface Sub2ApiKeySummary {
   readonly maskedKey?: string
   /** Main-only exact matching; strip before renderer DTO mapping. */
   readonly keyFingerprint?: string
+  /** Main-only, set by getKey: what a write has to carry back. See keyIpRules(). */
+  readonly ipRules?: Sub2ApiKeyIpRules
+}
+
+export interface Sub2ApiKeyIpRules {
+  readonly ip_whitelist?: readonly string[]
+  readonly ip_blacklist?: readonly string[]
 }
 
 export interface Sub2ApiGroupSummary {
@@ -95,7 +104,7 @@ export interface Sub2ApiAccountClient extends RealmSessionBackend {
   getKey(saved: RealmSavedAccount, id: string, signal: AbortSignal, mode?: 'require-quota'): Promise<Sub2ApiKeySummary>
   createKey(saved: RealmSavedAccount, input: Sub2ApiKeyCreateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
   updateKey(saved: RealmSavedAccount, id: string, input: Sub2ApiKeyUpdateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
-  updateKeyQuota(saved: RealmSavedAccount, id: string, quota: number, signal: AbortSignal): Promise<void>
+  updateKeyQuota(saved: RealmSavedAccount, id: string, input: { quota: number; ipRules?: Sub2ApiKeyIpRules }, signal: AbortSignal): Promise<void>
   revokeKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<void>
   listGroups(saved: RealmSavedAccount, signal: AbortSignal): Promise<Sub2ApiGroupSummary[]>
   getProfile(saved: RealmSavedAccount, signal: AbortSignal): Promise<Sub2ApiProfile>
@@ -135,6 +144,8 @@ export interface Sub2ApiKeyUpdateInput {
   quota: number
   /** ISO timestamp, or empty string to clear expiry. */
   expiresAt: string
+  /** As getKey read them. */
+  ipRules?: Sub2ApiKeyIpRules
 }
 
 /**
@@ -330,6 +341,20 @@ function keySummary(value: unknown, userId: string): Sub2ApiKeySummary {
 }
 
 /**
+ * 0.1.161 及更早的 sub2api 改 Key 时，没传的 IP 名单按清空处理；0.2.x 才是没传就不动。
+ * 线上是哪一版没核实过，所以读到什么就原样带回，两种都不会丢。读到的不像名单，宁可不改。
+ */
+function keyIpRules(value: Record<string, unknown>): Sub2ApiKeyIpRules {
+  const read = (field: string): Record<string, readonly string[]> => {
+    const list = value[field]
+    if (list === undefined || list === null) return {}
+    if (!Array.isArray(list) || list.length > 1000 || list.some((entry) => typeof entry !== 'string' || entry.length > 256)) protocol()
+    return { [field]: Object.freeze([...list]) }
+  }
+  return Object.freeze({ ...read('ip_whitelist'), ...read('ip_blacklist') })
+}
+
+/**
  * Ordinary user endpoints verified against the bundled Wei-Shaw/sub2api source.
  * Uses native DTOs, not fabricated NewApi quota/cookie/group-name mappings.
  */
@@ -498,11 +523,16 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
         candidate = parseRealmSavedAccount({ ...original, username: user.username })
       } catch (error) {
         if (!(error instanceof RealmAccountError) || error.code !== 'UNAUTHORIZED' || !original.credential.refreshToken) throw error
-        const refreshed = await request('/auth/refresh', 'POST', { refresh_token: original.credential.refreshToken }, null, signal)
-        candidate = parseRealmSavedAccount({ ...original, credential: tokens(refreshed) })
-        // Refresh tokens rotate on the server before /me is retried. Publish
-        // the replacement even if subsequent identity verification times out.
-        await onRotation?.(candidate)
+        const refreshToken = original.credential.refreshToken
+        const rotate = async () => {
+          const refreshed = await request('/auth/refresh', 'POST', { refresh_token: refreshToken }, null, signal)
+          const next = parseRealmSavedAccount({ ...original, credential: tokens(refreshed) })
+          // Refresh tokens rotate on the server before /me is retried. Publish
+          // the replacement even if subsequent identity verification times out.
+          await onRotation?.(next)
+          return next
+        }
+        candidate = await (options.runRefresh ? options.runRefresh(rotate) : rotate())
         const user = await me(candidate, signal)
         candidate = parseRealmSavedAccount({ ...candidate, username: user.username })
       }
@@ -534,11 +564,11 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       const session = apiSession(saved)
       const data = await request(`/keys/${requireRealmUserId(id)}`, 'GET', undefined, session.credential.accessToken, signal)
       const summary = keySummary(data, session.userId)
-      if (summary.id !== id) protocol()
+      if (summary.id !== id || !isRealmRecord(data)) protocol()
       // 列表缺 quota 时按不限展示，修改额度却不能拿展示默认值当成服务端确认。
-      if (mode === 'require-quota' && (!isRealmRecord(data) || typeof data.status !== 'string'
+      if (mode === 'require-quota' && (typeof data.status !== 'string'
         || data.quota === undefined || summary.quotaUsed === undefined || summary.expiresAt === undefined)) protocol()
-      return summary
+      return Object.freeze({ ...summary, ipRules: keyIpRules(data) })
     },
     createKey: async (saved: RealmSavedAccount, input: Sub2ApiKeyCreateInput, signal: AbortSignal) => {
       const session = apiSession(saved)
@@ -565,16 +595,17 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       // a bound group cannot be represented faithfully by this endpoint.
       if (input.groupId === null) throw new RealmAccountError('UNSUPPORTED')
       const data = await request(`/keys/${requireRealmUserId(id)}`, 'PUT', { name: input.name.trim(),
-        group_id: Number(requireRealmUserId(input.groupId)), quota: input.quota, expires_at: input.expiresAt }, session.credential.accessToken, signal)
+        group_id: Number(requireRealmUserId(input.groupId)), quota: input.quota, expires_at: input.expiresAt, ...input.ipRules }, session.credential.accessToken, signal)
       const summary = keySummary(data, session.userId)
       if (summary.id !== id || summary.groupId !== input.groupId) protocol()
       return summary
     },
-    updateKeyQuota: async (saved: RealmSavedAccount, id: string, quota: number, signal: AbortSignal) => {
+    updateKeyQuota: async (saved: RealmSavedAccount, id: string, input: { quota: number; ipRules?: Sub2ApiKeyIpRules }, signal: AbortSignal) => {
       const session = apiSession(saved)
+      const { quota, ipRules } = input
       if (!Number.isFinite(quota) || quota < 0 || quota >= 1e12 || Number(quota.toFixed(8)) !== quota) throw new RealmAccountError('INVALID')
-      // Sub2API 的 UpdateAPIKeyRequest 只改传入的字段。不能重写分组、有效期，更不能重置已用量。
-      const data = await request(`/keys/${requireRealmUserId(id)}`, 'PUT', { quota }, session.credential.accessToken, signal)
+      // Sub2API 的 UpdateAPIKeyRequest 只改传入的字段（IP 名单除外，见 keyIpRules）。不能重写分组、有效期，更不能重置已用量。
+      const data = await request(`/keys/${requireRealmUserId(id)}`, 'PUT', { quota, ...ipRules }, session.credential.accessToken, signal)
       if (keySummary(data, session.userId).id !== id) protocol()
     },
     revokeKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal) => {

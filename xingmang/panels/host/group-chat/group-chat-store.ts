@@ -385,15 +385,16 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
       const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(source ? { source } : {}) }), '图片添加失败，请重试')
       if (!result) return
-      if (result.data.length === 0) {
+      const { images: chosen, skippedReason } = result.data
+      if (chosen.length === 0) {
         if (source === 'paste') notify({ text: '仅支持粘贴 PNG、JPG 和 WebP 图片' })
         return
       }
       // 同一张图的编号一样。再加一遍会占两个名额、发两次，移除时又一起没了。
       const known = new Set(attachments().map(({ id }) => id))
-      const images = result.data.filter(({ attachmentId }) => !known.has(attachmentId))
+      const images = chosen.filter(({ attachmentId }) => !known.has(attachmentId))
       if (images.length === 0) {
-        notify({ text: '该图片已添加' })
+        notify({ text: skippedReason ? `该图片已添加。${skippedReason}` : '该图片已添加' })
         return
       }
       const total = [...attachments().map(({ id }) => keeper.images.get(id)), ...images].reduce((sum, image) => sum + (image?.sizeBytes ?? 0), 0)
@@ -406,6 +407,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       const next = { attachments: [...attachments(), ...added] }
       if (groupId === null) changeDraft(next)
       else changeFollowUp(groupId, next)
+      if (skippedReason) notify({ text: skippedReason })
     }),
 
     start: () => once('start', async () => {

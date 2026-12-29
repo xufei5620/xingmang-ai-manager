@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { readBoundedResponseText } from './bounded-response'
 import { BillingRejection, type BillingRejectionCode } from './billing-rejection'
+import { withPaymentSubmitCheck } from './payment-submit-check'
 import { sanitizeUpstreamDetail } from './command-runner'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage } from './account-key-quota'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyName, utf8Length } from './catalog'
@@ -157,6 +158,8 @@ export interface NewApiClientOptions {
   // replacement only over that one, so a late refresh of an older login can
   // never overwrite a newer login of the same user.
   onCredentialRotation?: (persistable: NewApiPersistableSession, previous: NewApiPersistableSession) => void | Promise<void>
+  /** 主进程退出前等续期结果落库，不能只等发请求或只等写盘。 */
+  runRefresh?<T>(refresh: () => Promise<T>): Promise<T>
   // Main process only. Asked once after a request fails at the network layer
   // (timeout, proxy, connection failure): resolve true when the host has just
   // taken this client's requests off a system proxy that stopped forwarding,
@@ -351,6 +354,8 @@ export interface NewApiTopupPaymentMethod {
   color: string | null
   icon: string | null
   minTopup: number
+  /** 仅历史站。付款前用本次读到的币种跟先前显示的规则核对。 */
+  currency?: string | null
 }
 
 export interface NewApiTopupInfo {
@@ -368,6 +373,8 @@ export interface NewApiTopupInfo {
   // Set only by accounts whose tiers are the amount paid: the balance credited is
   // amount × creditMultiplier. Absent = the tier is the amount credited (new-api).
   creditMultiplier?: number
+  /** 历史站在同一份规则里给出的手续费率。 */
+  rechargeFeeRate?: number
   /** 从这个金额起，按倍数算不出准确的实付或到账。缺省 = 都算得准。 */
   creditUnknownFrom?: number
   topupLink: string | null
@@ -417,6 +424,8 @@ export interface NewApiTopupOrder {
   id: number
   amount: number
   money: number
+  /** 历史站每笔订单自己的实付币种。实付资料不完整时为 null。 */
+  paidCurrency?: string | null
   tradeNo: string
   paymentMethod: string
   paymentProvider: string
@@ -504,15 +513,15 @@ export type NewApiSubscriptionCheckout =
     }
   // Only the history-account backend answers some channels (WeChat Native)
   // with a code to scan; new-api subscription checkout never does.
-  | {
+  | ({
       kind: 'qrcode'
       code: string
       tradeNo: string | null
       expiresAt: string | null
-      amount: number
-      currency: string
-      payable?: CheckoutPayable
-    }
+    } & (
+      | { amount: number; currency: string; payable?: CheckoutPayable; priceUnknown?: never }
+      | { priceUnknown: true; amount?: never; currency?: never; payable?: never }
+    ))
 
 export interface SubscriptionQuotaPeriod {
   period: 'daily' | 'weekly' | 'monthly'
@@ -974,15 +983,15 @@ export interface NewApiClientService extends RelayBackendClient {
   getBalance(): Promise<NewApiBalance>
   getTopupInfo(): Promise<NewApiTopupInfo>
   quoteTopupAmount(input: NewApiTopupAmountInput): Promise<NewApiTopupAmountQuote>
-  createTopupPayment(input: NewApiTopupPaymentInput): Promise<NewApiPaymentForm>
+  createTopupPayment(input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm>
   listTopupOrders(input?: NewApiTopupOrdersQuery): Promise<NewApiTopupOrdersPage>
   redeemTopupCode(code: string): Promise<NewApiRedemptionResult>
   transferAffiliateQuota(input: NewApiAffiliateTransferInput): Promise<void>
   listSubscriptionPlans(): Promise<NewApiSubscriptionPlan[]>
   getSubscriptionSelf(): Promise<NewApiSubscriptionSelf>
   updateSubscriptionPreference(preference: NewApiBillingPreference): Promise<NewApiBillingPreference>
-  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput): Promise<NewApiSubscriptionCheckout>
-  purchaseSubscriptionWithBalance(planId: number): Promise<NewApiSubscriptionPurchaseResult>
+  createSubscriptionPayment(input: NewApiSubscriptionPaymentInput, beforeOrder?: () => void): Promise<NewApiSubscriptionCheckout>
+  purchaseSubscriptionWithBalance(planId: number, beforeOrder?: () => void): Promise<NewApiSubscriptionPurchaseResult>
   // GET /api/user/self, parsed into the richer NewApiAccountProfileDetail DTO
   // for the 个人中心 profile/邀请 tabs (W4a). Deliberately does *not* also call
   // GET /api/status the way getBalance() above does: that would duplicate a
@@ -1223,6 +1232,8 @@ interface RequestContext {
 
 interface PerformRequestInit {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  /** 充值和订阅在排队、续期或线路切换后重验。不能随请求发送。 */
+  beforeOrder?: () => void
   headers?: Record<string, string>
   body?: unknown
   maxResponseBytes?: number
@@ -1358,6 +1369,7 @@ async function performRequestOnce(
   init: PerformRequestInit,
   label: string,
 ): Promise<NewApiRawResponse> {
+  init.beforeOrder?.()
   const url = new URL(pathName, ctx.origin)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), ctx.timeoutMs)
@@ -1365,7 +1377,7 @@ async function performRequestOnce(
   // 连回应都没拿到时只有按线路发请求那一层挂在原始失败上的线路，换成下面的中文错误时带过去。
   let diagnostics: RequestDiagnostics | null = null
   try {
-    const response = await ctx.fetchImpl(url, {
+    const send = () => ctx.fetchImpl(url, {
       method: init.method,
       headers: {
         Accept: 'application/json',
@@ -1382,6 +1394,7 @@ async function performRequestOnce(
       redirect: 'manual',
       signal: controller.signal,
     })
+    const response = await (init.beforeOrder ? withPaymentSubmitCheck(url, init.beforeOrder, send) : send())
     diagnostics = responseDiagnostics(response)
     if (response.url) {
       const responseOrigin = safeOrigin(response.url)
@@ -3168,6 +3181,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   let authAttemptGeneration = 0
   const sessionOwners = new WeakMap<InternalSession, number>()
   let refreshInFlight: { current: InternalSession; promise: Promise<InternalSession> } | null = null
+  const runRefresh = options.runRefresh ?? (<T>(refresh: () => Promise<T>) => refresh())
   // Every request that carries this login's credential goes through here; see
   // createSessionRequestGate for why a password change has to run alone.
   const requestGate = createSessionRequestGate()
@@ -3262,6 +3276,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   // restoreAllowingOneTimeout）。
   const refreshAllowingLostAnswer = async (current: InternalSession): Promise<InternalSession> => {
     const sentAt = Date.now()
+    const started = performance.now()
     try {
       const refreshed = await performRefresh(current)
       lostRefresh = null
@@ -3272,7 +3287,8 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       await new Promise<void>((resolve) => { setTimeout(resolve, lostRefreshRetryDelayMs) })
       if (session !== current) throw error
       const elapsedMs = Date.now() - sentAt
-      if (elapsedMs > lostRefreshRetryLatestMs) {
+      // 睡眠时单调时钟可能停走，系统时间又可能被校准。任一计时超限或系统时间倒退就不补发。
+      if (elapsedMs < 0 || elapsedMs > lostRefreshRetryLatestMs || performance.now() - started > lostRefreshRetryLatestMs) {
         lostRefresh = { sentAt, failure, retried: false }
         log('warn', 'session.refresh.lost', '续期没等到回话，已过补续时限，这次不补', { failure, elapsedMs })
         throw error
@@ -3325,7 +3341,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     assertCurrentOwner(current)
     if (session !== current) return requireSession()
     if (refreshInFlight?.current === current) return refreshInFlight.promise
-    const promise = (async () => {
+    const promise = runRefresh(async () => {
       try {
         const refreshed = await refreshAllowingLostAnswer(current)
         assertCurrentOwner(current)
@@ -3346,7 +3362,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         if (session !== current) return requireSession()
         throw error
       }
-    })()
+    })
     refreshInFlight = { current, promise }
     try { return await promise }
     finally { if (refreshInFlight?.promise === promise) refreshInFlight = null }
@@ -3826,7 +3842,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     })
   )
 
-  const createTopupPayment = (input: NewApiTopupPaymentInput): Promise<NewApiPaymentForm> => (
+  const createTopupPayment = (input: NewApiTopupPaymentInput, beforeOrder?: () => void): Promise<NewApiPaymentForm> => (
     withSession(async (current) => {
       const amount = validateTopupAmount(input.amount)
       const paymentMethod = input.paymentMethod.trim()
@@ -3836,6 +3852,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         topupPaymentPath,
         {
           method: 'POST',
+          beforeOrder,
           body: { amount, payment_method: paymentMethod },
           headers: authHeaders(current),
         },
@@ -3959,6 +3976,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
 
   const createSubscriptionPayment = (
     input: NewApiSubscriptionPaymentInput,
+    beforeOrder?: () => void,
   ): Promise<NewApiSubscriptionCheckout> => withSession(async (current) => {
     if (!Number.isSafeInteger(input.planId) || input.planId <= 0) throw new Error('订阅方案 ID 格式错误')
     if (!Object.prototype.hasOwnProperty.call(subscriptionPaymentPaths, input.provider)) {
@@ -3975,7 +3993,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     const raw = await performRequest(
       ctx,
       subscriptionPaymentPaths[input.provider],
-      { method: 'POST', body, headers: authHeaders(current) },
+      { method: 'POST', beforeOrder, body, headers: authHeaders(current) },
       '订阅支付订单创建',
     )
     const envelope = unwrapLegacyBusinessEnvelope(
@@ -3986,13 +4004,13 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     return parseSubscriptionCheckout(input.provider, envelope)
   })
 
-  const purchaseSubscriptionWithBalance = (planId: number): Promise<NewApiSubscriptionPurchaseResult> => (
+  const purchaseSubscriptionWithBalance = (planId: number, beforeOrder?: () => void): Promise<NewApiSubscriptionPurchaseResult> => (
     withSession(async (current) => {
       if (!Number.isSafeInteger(planId) || planId <= 0) throw new Error('订阅方案 ID 格式错误')
       const raw = await performRequest(
         ctx,
         subscriptionBalancePaymentPath,
-        { method: 'POST', body: { plan_id: planId }, headers: authHeaders(current) },
+        { method: 'POST', beforeOrder, body: { plan_id: planId }, headers: authHeaders(current) },
         '余额购买订阅',
       )
       // 回了 200 却没说成没成，钱可能已经扣了，按没收到结果算，不能当成被拒绝。
@@ -4683,12 +4701,15 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     }
     let refreshed: InternalSession
     try {
-      refreshed = await performRefresh(seed)
-      assertAuthAttempt(attempt, owner)
-      // The seed came from a validated main-process cookie envelope. The
-      // refresh response belongs to that cookie, but is not an active login
-      // until /self confirms its user below. Save rotation without promotion.
-      await persistRotation(refreshed, seed)
+      refreshed = await runRefresh(async () => {
+        const next = await performRefresh(seed)
+        assertAuthAttempt(attempt, owner)
+        // The seed came from a validated main-process cookie envelope. The
+        // refresh response belongs to that cookie, but is not an active login
+        // until /self confirms its user below. Save rotation without promotion.
+        await persistRotation(next, seed)
+        return next
+      })
       assertAuthAttempt(attempt, owner)
     } catch (error) {
       assertAuthAttempt(attempt, owner)

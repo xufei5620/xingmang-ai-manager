@@ -6,6 +6,14 @@ import {
 import { randomUUID } from 'node:crypto'
 import type { NewApiPaymentForm, NewApiPaymentFormField } from './new-api-client'
 import { networkFailureCode } from './network-failure'
+import {
+  buildPaymentQrPage,
+  choosePaymentQrSize,
+  cleanPaymentQrReceipt,
+  paymentQrColor,
+  paymentQrQuietZone,
+  type PaymentQrReceipt,
+} from './payment-qr-page'
 import type { PaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
 
@@ -34,6 +42,8 @@ const paymentFollowUpSlowIntervalMs = 30_000
 export const paymentFollowUpMaxMs = 15 * 60_000
 
 export type PaymentWindowTerminalStatus = 'success' | 'expired' | 'failed' | 'closed' | 'unconfirmed'
+
+type PaymentOrderQuery = ReturnType<PaymentOrderStatusReader>
 
 export interface PaymentWindowTerminalEvent {
   status: PaymentWindowTerminalStatus
@@ -151,15 +161,22 @@ export interface PaymentWindowController {
    */
   resume(owner: string | null): void
   isOpen(): boolean
+  /** 付款码已收起，但到期前发出的那次查单还没有回话。 */
+  hasPendingQrCheck(): boolean
 }
 
-export interface PaymentQrCodeInput {
+interface PaymentQrOrder {
   code: string
   tradeNo: string | null
   expiresAt: string | null
-  amount: number
-  currency: string
+  /** 付款方式、到账和赠送，只用来显示。缺省 = 不写这几行。 */
+  receipt?: PaymentQrReceipt
 }
+
+export type PaymentQrCodeInput = PaymentQrOrder & (
+  | { amount: number; currency: string; priceUnknown?: never }
+  | { priceUnknown: true; amount?: never; currency?: never }
+)
 
 export const paymentQrLimits = Object.freeze({
   codeLength: 4_096,
@@ -185,6 +202,13 @@ export function toCustomerPaymentError(error: unknown): unknown {
   return error instanceof PaymentCheckoutRejected ? new Error(paymentCheckoutRejectedMessage, { cause: error }) : error
 }
 
+export function validatePaymentQrCurrency(currency: string): string {
+  if (typeof currency !== 'string' || !/^[A-Za-z]{1,8}$/u.test(currency) || currency.length > paymentQrLimits.currencyLength) {
+    throw new PaymentCheckoutRejected('二维码币种格式异常')
+  }
+  return currency.toUpperCase()
+}
+
 export function validatePaymentQrCode(input: PaymentQrCodeInput): PaymentQrCodeInput {
   if (!input || typeof input !== 'object') throw new PaymentCheckoutRejected('二维码支付信息格式异常')
   if (typeof input.code !== 'string' || input.code.length === 0 || input.code.length > paymentQrLimits.codeLength) {
@@ -195,24 +219,30 @@ export function validatePaymentQrCode(input: PaymentQrCodeInput): PaymentQrCodeI
   if (!((parsed.protocol === 'https:' || parsed.protocol === 'weixin:') && !parsed.username && !parsed.password)) {
     throw new PaymentCheckoutRejected('二维码仅允许 HTTPS 或 weixin 地址')
   }
+  if (input.tradeNo !== null && (typeof input.tradeNo !== 'string' || input.tradeNo.length > paymentFormLimits.tradeNoLength)) throw new PaymentCheckoutRejected('支付订单号格式异常')
+  if (input.expiresAt !== null && (typeof input.expiresAt !== 'string' || input.expiresAt.length > paymentQrLimits.expiresAtLength || Number.isNaN(Date.parse(input.expiresAt)))) throw new PaymentCheckoutRejected('二维码到期时间格式异常')
+  const order = {
+    code: parsed.href, tradeNo: input.tradeNo, expiresAt: input.expiresAt,
+    ...(input.receipt ? { receipt: cleanPaymentQrReceipt(input.receipt) } : {}),
+  }
+  if (input.priceUnknown === true) {
+    if ('amount' in input || 'currency' in input) throw new PaymentCheckoutRejected('二维码金额信息冲突')
+    return Object.freeze({ ...order, priceUnknown: true })
+  }
   if (typeof input.amount !== 'number' || !Number.isFinite(input.amount) || input.amount <= 0 || input.amount > paymentQrLimits.amount) {
     throw new PaymentCheckoutRejected('二维码金额格式异常')
   }
-  if (typeof input.currency !== 'string' || !/^[A-Za-z]{1,8}$/u.test(input.currency) || input.currency.length > paymentQrLimits.currencyLength) {
-    throw new PaymentCheckoutRejected('二维码币种格式异常')
-  }
-  if (input.tradeNo !== null && (typeof input.tradeNo !== 'string' || input.tradeNo.length > paymentFormLimits.tradeNoLength)) throw new PaymentCheckoutRejected('支付订单号格式异常')
-  if (input.expiresAt !== null && (typeof input.expiresAt !== 'string' || input.expiresAt.length > paymentQrLimits.expiresAtLength || Number.isNaN(Date.parse(input.expiresAt)))) throw new PaymentCheckoutRejected('二维码到期时间格式异常')
-  return Object.freeze({ ...input, code: parsed.href, currency: input.currency.toUpperCase() })
+  return Object.freeze({ ...order, amount: input.amount, currency: validatePaymentQrCurrency(input.currency) })
 }
 
 function padClock(value: number): string { return String(value).padStart(2, '0') }
 
 /**
- * 扫码付款页上的金额：人民币写「12.00 元」，别的币种照旧写代码（D51）。
+ * 扫码付款页上的金额，跟 1.0 界面里付出去的钱一个写法：人民币写「¥12.00」，美元写「$10.20」，别的币种写代码。
  */
 export function formatPaymentQrAmount(amount: number, currency: string): string {
-  return `${amount.toFixed(2)} ${currency === 'CNY' ? '元' : currency}`
+  const text = amount.toFixed(2)
+  return currency === 'CNY' ? `¥${text}` : currency === 'USD' ? `$${text}` : `${text} ${currency}`
 }
 
 /**
@@ -231,10 +261,6 @@ export function formatPaymentQrDeadline(expiresAt: string, now: number): string 
   if (sameYear && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()) return `今天 ${clock}`
   if (sameYear) return `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/gu, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!)
 }
 
 const terminalPaymentPatterns: ReadonlyArray<readonly [PaymentWindowTerminalStatus, RegExp]> = [
@@ -484,12 +510,13 @@ export function createPaymentWindowController(
   let monitorTimer: NodeJS.Timeout | null = null
   let orderMonitorTimer: NodeJS.Timeout | null = null
   let showFallbackTimer: NodeJS.Timeout | null = null
+  let qrExpiryTimer: NodeJS.Timeout | null = null
   let monitorGeneration = 0
   let openRequestGeneration = 0
   let followUpTimer: NodeJS.Timeout | null = null
   let followUpGeneration = 0
   // 后台正在确认的那一笔。换账号叫停时记下来，没换成就从原来的起点接着算时限。
-  let followUpOrder: { tradeNo: string; startedAt: number } | null = null
+  let followUpOrder: { tradeNo: string; startedAt: number; pendingQrCheck: boolean } | null = null
   // 当前窗口的订单号。没有查询器的也记着：换账号没换成时补报「已关闭」要带上它。
   let paymentTradeNo: string | null = null
   let suspended: SuspendedPayment | null = null
@@ -520,18 +547,17 @@ export function createPaymentWindowController(
   /** Keeps asking the authenticated account backend after the window is gone.
    * Same trust rule as the in-window monitor: only the backend's order status
    * may report success, and STALE ownership ends the follow-up silently. */
-  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader, startedAt = Date.now()): void {
+  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader, startedAt: number, qrCheck?: PaymentOrderQuery): void {
     stopFollowUp()
     const generation = followUpGeneration
-    followUpOrder = { tradeNo, startedAt }
+    const order = followUpOrder = { tradeNo, startedAt, pendingQrCheck: !!qrCheck }
     const isCurrent = () => generation === followUpGeneration
     const finish = (status: PaymentWindowTerminalStatus | null) => {
-      followUpTimer = null
-      followUpGeneration += 1
-      followUpOrder = null
+      stopFollowUp()
       if (status) emit({ status, tradeNo }, true)
     }
     const schedule = () => {
+      if (followUpTimer) clearTimeout(followUpTimer)
       const delay = paymentFollowUpDelayMs(Date.now() - startedAt)
       if (delay === null) {
         finish('unconfirmed')
@@ -540,11 +566,10 @@ export function createPaymentWindowController(
       followUpTimer = setTimeout(() => void check(), delay)
       followUpTimer.unref?.()
     }
-    const check = async () => {
+    const check = async (inFlight?: PaymentOrderQuery) => {
       if (!isCurrent()) return
-      followUpTimer = null
       try {
-        const status = await reader()
+        const status = await (inFlight ?? reader())
         if (!isCurrent()) return
         if (status === 'success' || status === 'failed' || status === 'expired') {
           finish(status)
@@ -558,17 +583,24 @@ export function createPaymentWindowController(
         }
         // 断网、服务端一时出错：下一轮再问，绝不当成到账。
       }
+      order.pendingQrCheck = false
       schedule()
     }
-    schedule()
+    // 到期只让二维码失效。接过这次已绑定登录和单号的查询，仍由同一轮后台确认决定是否接收结果。
+    if (qrCheck) {
+      // 原查询一直不返回也不能无限期挡住下一单。
+      followUpTimer = setTimeout(() => finish('unconfirmed'), paymentFollowUpMaxMs)
+      followUpTimer.unref?.()
+      void check(qrCheck)
+    } else schedule()
   }
 
   /** 窗口关了，账号后端却还没说这笔订单的结果：订单还在，能确认就接着确认。
    * 客户自己关窗走这里；到了时限、付款页显示结束而自己关窗的也走这里（带 autoClosed）。 */
   function reportClosed(order: { tradeNo: string; reader: PaymentOrderStatusReader } | null, tradeNo: string | null,
-    autoClosed?: PaymentWindowAutoCloseReason): void {
+    autoClosed?: PaymentWindowAutoCloseReason, qrCheck?: PaymentOrderQuery): void {
     if (order) {
-      startFollowUp(order.tradeNo, order.reader)
+      startFollowUp(order.tradeNo, order.reader, Date.now(), qrCheck)
       emit({ status: 'closed', tradeNo, confirming: true }, false, autoClosed)
     } else {
       emit({ status: 'closed', tradeNo }, false, autoClosed)
@@ -579,9 +611,11 @@ export function createPaymentWindowController(
     if (monitorTimer) clearInterval(monitorTimer)
     if (orderMonitorTimer) clearInterval(orderMonitorTimer)
     if (showFallbackTimer) clearTimeout(showFallbackTimer)
+    if (qrExpiryTimer) clearTimeout(qrExpiryTimer)
     monitorTimer = null
     orderMonitorTimer = null
     showFallbackTimer = null
+    qrExpiryTimer = null
     monitorGeneration += 1
   }
 
@@ -614,6 +648,12 @@ export function createPaymentWindowController(
     suspended = null
     if (paymentWindow && !paymentWindow.isDestroyed()) destroySilently(paymentWindow)
     const orderStatusReader = tradeNo ? options.createOrderStatusReader?.(tradeNo) : undefined
+    const qrDeadline = expiresAt ? Date.parse(expiresAt) : Infinity
+    // 生成二维码也要时间。到这里已经过期的单子不再建窗口，照常等账号后端确认。
+    if (Date.now() >= qrDeadline) {
+      reportClosed(tradeNo && orderStatusReader ? { tradeNo, reader: orderStatusReader } : null, tradeNo, 'time-limit')
+      return
+    }
     const generation = monitorGeneration
     let windowTitle = buildPaymentWindowTitle(targetUrl)
     const window = createWindow({
@@ -654,16 +694,52 @@ export function createPaymentWindowController(
     window.webContents.session.setDevicePermissionHandler(() => false)
     window.webContents.session.on('will-download', (event) => event.preventDefault())
 
+    const closeWindow = (): boolean => {
+      if (!isCurrent()) return false
+      stopMonitoring()
+      // BrowserWindow.close() can be cancelled by a third-party beforeunload
+      // handler. Destroy first so the UI never reports a window still open.
+      destroySilently(window)
+      release(window)
+      return true
+    }
+    // 到了时限、付款页上显示超时、关闭或失败，只说明这个窗口用不着了，不说明钱没扣：客户第 9 分钟扫了码、
+    // 第 10 分钟以后才在手机上输完密码，或者付款页先显示「交易已关闭」、支付商的到账通知晚一步到，
+    // 钱都已经扣了。以前这里直接报「支付已超时，不会再扣钱」并且不再查，晚到的钱就没人管。
+    // 现在照客户自己关窗那样处理：关窗，接着在后台确认这笔订单。
+    let orderQueryInFlight: PaymentOrderQuery | undefined
+    const closeAndKeepConfirming = (reason: PaymentWindowAutoCloseReason) => {
+      const order = activeOrder?.window === window ? activeOrder : null
+      const qrCheck = reason === 'time-limit' && Date.now() >= qrDeadline ? orderQueryInFlight : undefined
+      if (closeWindow()) reportClosed(order, tradeNo, reason, qrCheck)
+    }
+    let endPageWait = () => {}
+    const committedOrExpired = new Promise<void>((resolve) => { endPageWait = resolve })
+    const closeIfQrExpired = () => {
+      if (Date.now() < qrDeadline) return false
+      // 首次导航还在等时，先结束等待。销毁窗口引起的 ERR_ABORTED 不能再报一次「打开失败」。
+      endPageWait()
+      closeAndKeepConfirming('time-limit')
+      return true
+    }
+    // 整秒巡检可能晚近一秒。按到期时间单独定时，休眠恢复或时钟调整后，亮窗前也再看一眼。
+    const scheduleQrExpiry = () => {
+      if (!isCurrent() || closeIfQrExpired()) return
+      qrExpiryTimer = setTimeout(scheduleQrExpiry, Math.min(qrDeadline - Date.now(), paymentWindowMaxLifetimeMs))
+      qrExpiryTimer.unref?.()
+    }
     let shown = false
     const reveal = () => {
-      if (shown || window.isDestroyed()) return
+      if (shown || !isCurrent() || closeIfQrExpired()) return
       shown = true
       window.center()
       window.show()
       window.focus()
     }
     window.once('ready-to-show', reveal)
+    let endProxyWait = () => {}
     window.on('closed', () => {
+      endProxyWait()
       const wasActive = paymentWindow === window
       const wasSilent = silentClosures.delete(window)
       const order = activeOrder?.window === window ? activeOrder : null
@@ -674,11 +750,9 @@ export function createPaymentWindowController(
       event.preventDefault()
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
-    let markCommitted = () => {}
-    const committed = new Promise<void>((resolve) => { markCommitted = resolve })
     // 跳转、重定向落地以后按实际地址换标题。同一个网页里改地址（did-navigate-in-page）换不了域名，不用听。
     window.webContents.on('did-navigate', (_event, url) => {
-      markCommitted()
+      endPageWait()
       windowTitle = buildPaymentWindowTitle(url)
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
@@ -697,39 +771,29 @@ export function createPaymentWindowController(
     try {
       // 付款窗口每次一个新分区，不照着设就跟系统代理走：下单成功、付款页打不开（代理 PX-2）。
       // 只换连法，导航白名单、权限、下载照旧全拦。
-      await applyPageProxyMode(window.webContents.session, options.proxyMode?.() ?? 'system')
+      const proxySetup = applyPageProxyMode(window.webContents.session, options.proxyMode?.() ?? 'system')
+      if (expiresAt) {
+        // 设置代理没有固定耗时。二维码到期时直接收窗、接着查单，不等代理返回。
+        const closed = new Promise<void>((resolve) => { endProxyWait = resolve })
+        scheduleQrExpiry()
+        await Promise.race([proxySetup, closed])
+      } else {
+        await proxySetup
+      }
       // 设连法这一下里客户又点了一次付款、或者换了账号：这个窗口已经作废，交给新的那次。
-      if (!isCurrent()) return
-      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committed)
-      if (!isCurrent()) return
+      if (!isCurrent() || closeIfQrExpired()) return
+      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committedOrExpired)
+      if (!isCurrent() || closeIfQrExpired()) return
       showFallbackTimer = setTimeout(reveal, paymentWindowShowFallbackMs)
       showFallbackTimer.unref?.()
 
       const openedAt = Date.now()
-      const deadline = Math.min(openedAt + paymentWindowMaxLifetimeMs, expiresAt ? Date.parse(expiresAt) : Infinity)
+      const deadline = Math.min(openedAt + paymentWindowMaxLifetimeMs, qrDeadline)
       let inspectionInFlight = false
-      let orderQueryInFlight = false
       let terminalDetectionArmed = false
-      const closeWindow = (): boolean => {
-        if (!isCurrent()) return false
-        stopMonitoring()
-        // BrowserWindow.close() can be cancelled by a third-party beforeunload
-        // handler. Destroy first so the UI never reports a window still open.
-        destroySilently(window)
-        release(window)
-        return true
-      }
       // 只有账号后端查到的订单结果走这里：到账、失败、过期都由它说了算。
       const finish = (status: PaymentWindowTerminalStatus) => {
         if (closeWindow()) emit({ status, tradeNo })
-      }
-      // 到了时限、付款页上显示超时、关闭或失败，只说明这个窗口用不着了，不说明钱没扣：客户第 9 分钟扫了码、
-      // 第 10 分钟以后才在手机上输完密码，或者付款页先显示「交易已关闭」、支付商的到账通知晚一步到，
-      // 钱都已经扣了。以前这里直接报「支付已超时，不会再扣钱」并且不再查，晚到的钱就没人管。
-      // 现在照客户自己关窗那样处理：关窗，接着在后台确认这笔订单。
-      const closeAndKeepConfirming = (reason: PaymentWindowAutoCloseReason) => {
-        const order = activeOrder?.window === window ? activeOrder : null
-        if (closeWindow()) reportClosed(order, tradeNo, reason)
       }
       const inspect = async () => {
         if (!isCurrent()) return
@@ -760,9 +824,9 @@ export function createPaymentWindowController(
       }
       const inspectOrder = async () => {
         if (!isCurrent() || orderQueryInFlight || !orderStatusReader) return
-        orderQueryInFlight = true
         try {
-          const status = await orderStatusReader()
+          orderQueryInFlight = orderStatusReader()
+          const status = await orderQueryInFlight
           if (!isCurrent()) return
           // A provider page cannot establish payment success. Only the
           // authenticated account backend may report that this order settled.
@@ -776,7 +840,7 @@ export function createPaymentWindowController(
           // A transient account/network error leaves the next bounded tick
           // free to retry; it must never be translated into payment success.
         } finally {
-          orderQueryInFlight = false
+          orderQueryInFlight = undefined
         }
       }
       monitorTimer = setInterval(() => void inspect(), paymentWindowMonitorIntervalMs)
@@ -819,14 +883,18 @@ export function createPaymentWindowController(
       const validated = validatePaymentQrCode(input)
       // 二维码库连带它的 PNG 编码有五十多个文件，只有扫码付款用得到，点到这一步才加载，不拖慢开机。
       const QRCode = (await import('qrcode')).default
+      const size = choosePaymentQrSize(validated.code)
       const image = await QRCode.toDataURL(validated.code, {
-        errorCorrectionLevel: 'M', margin: 2, width: 360,
+        errorCorrectionLevel: 'M', margin: paymentQrQuietZone, width: size * 2, color: paymentQrColor,
       })
       if (requestGeneration !== openRequestGeneration) return
       const deadline = validated.expiresAt ? formatPaymentQrDeadline(validated.expiresAt, Date.now()) : null
-      // Static, script-free document. The QR payload is encoded into the
-      // image only; the window never navigates to weixin:// or any QR URL.
-      const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>安全支付 - 星芒AI</title><style>body{font-family:system-ui,sans-serif;background:#f5f6f7;color:#152b33;display:flex;justify-content:center;margin:0;padding:32px}main{background:#fff;padding:24px 32px;border-radius:12px;text-align:center;box-shadow:0 2px 12px #0002}img{width:360px;height:360px;image-rendering:auto}p{margin:10px 0;color:#456}strong{color:#152b33}</style></head><body><main><h2>扫码支付</h2><img alt="支付二维码" src="${escapeHtml(image)}"><p>金额：<strong>${escapeHtml(formatPaymentQrAmount(validated.amount, validated.currency))}</strong></p>${validated.tradeNo ? `<p>订单号：${escapeHtml(validated.tradeNo)}</p>` : ''}${deadline ? `<p>请在${escapeHtml(deadline)} 前完成付款</p>` : ''}</main></body></html>`
+      // The QR payload is encoded into the image only; the window never
+      // navigates to weixin:// or any QR URL.
+      const html = buildPaymentQrPage({
+        image, size, deadline, tradeNo: validated.tradeNo, receipt: validated.receipt ?? {},
+        amount: validated.priceUnknown ? null : formatPaymentQrAmount(validated.amount, validated.currency),
+      })
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
       await openTarget(dataUrl, { allowedOrigins: new Set([accountOrigin]), allowedHostSuffixes: [] }, parent, undefined, validated.tradeNo, validated.expiresAt)
     },
@@ -874,6 +942,9 @@ export function createPaymentWindowController(
     },
     isOpen() {
       return Boolean(paymentWindow && !paymentWindow.isDestroyed())
+    },
+    hasPendingQrCheck() {
+      return followUpOrder?.pendingQrCheck === true
     },
   }
 }

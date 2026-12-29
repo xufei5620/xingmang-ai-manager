@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readDirectoryEntries } from './bounded-directory'
+import { countCanvasBoards } from './canvas-projects/canvas-board-store'
 import { isRealmRecord } from './realm-account'
 import { readRecoveryState, requireEvidence, type RecoverySession } from './recovery-account'
 import { ensureRecoveryDirectory, recoveryDirectoryExists, writeRecoveryJson } from './recovery-files'
@@ -21,6 +22,8 @@ export interface FoundMediaRoot {
   /** Same folder at a new place, or a table that has to be rebuilt from the folder itself. */
   kind: 'moved' | 'rebuild'
   works: number
+  /** Canvases that would be listed. They are works of the customer too, but have no row. Null when they could not be counted. */
+  boards: number | null
   /** Works the app knows about that are not in it: an older backup. The customer has to know before using it. */
   missing: number
 }
@@ -29,7 +32,7 @@ export interface EarlierMediaRoots {
   /** Something of this account is there, even if it cannot be used as it is. A new folder must not be made on its own. */
   present: boolean
   /** The newest one that can be used straight away. */
-  usable: { directory: string; works: number } | null
+  usable: { directory: string; works: number; boards: number | null } | null
 }
 
 function refuse(message: string): never {
@@ -235,8 +238,8 @@ export async function findEarlierMediaRoots(session: RecoverySession, directorie
       const account = path.join(directory, accountScope(session))
       if (!recoveryDirectoryExists(account) || !recoveryDirectoryExists(objectIndex(account))) continue
       manifest = await readManifest(session, directory)
-      // A folder made by us, with no work in it yet, is simply used again.
-      if (manifest?.generation === 1 && !await countRows(session, directory)) continue
+      // A folder made by us, with nothing of the customer in it yet, is simply used again.
+      if (manifest?.generation === 1 && !await countRows(session, directory) && await countBoards(session, directory) === 0) continue
     } catch {
       session.assertCurrent()
       present = true
@@ -245,17 +248,27 @@ export async function findEarlierMediaRoots(session: RecoverySession, directorie
     present = true
     if (!manifest || (usable && usable.generation >= manifest.generation)) continue
     try {
-      const { works } = await inspectMediaRoot(session, directory)
-      usable = { directory, works, generation: manifest.generation }
+      const { works, boards } = await inspectMediaRoot(session, directory)
+      usable = { directory, works, boards, generation: manifest.generation }
     } catch { session.assertCurrent() }
   }
-  return { present, usable: usable && { directory: usable.directory, works: usable.works } }
+  return { present, usable: usable && { directory: usable.directory, works: usable.works, boards: usable.boards } }
+}
+
+/** A canvas that cannot be read must not keep the customer from getting the folder back. */
+async function countBoards(session: RecoverySession, directory: string): Promise<number | null> {
+  try {
+    return await countCanvasBoards(path.join(directory, accountScope(session)))
+  } catch {
+    session.assertCurrent()
+    return null
+  }
 }
 
 /** What the customer is about to confirm. Writes nothing. */
 export async function inspectMediaRoot(session: RecoverySession, directory: string): Promise<FoundMediaRoot> {
   const { rebuild, missing } = await inspect(session, directory)
-  return { kind: rebuild ? 'rebuild' : 'moved', works: await countRows(session, directory), missing }
+  return { kind: rebuild ? 'rebuild' : 'moved', works: await countRows(session, directory), boards: await countBoards(session, directory), missing }
 }
 
 /** Runs after the customer confirmed the folder. The folder itself is only read, except to add what an older one got since. */

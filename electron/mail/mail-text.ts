@@ -99,7 +99,8 @@ interface HtmlText {
 }
 
 function scanHtml(html: string, skipHidden: boolean): HtmlText {
-  const lower = html.toLowerCase()
+  // 位置还要拿回原文用。只折叠标签用的 ASCII 字母，避免 İ 等字符转小写后长度改变。
+  const lower = html.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
   const output: string[] = []
   let links = 0
   let shownAsUrl = 0
@@ -179,11 +180,13 @@ function scanHtml(html: string, skipHidden: boolean): HtmlText {
 
 /** 空格、空行收拾干净；看不见的字去掉。 */
 export function tidyMailText(text: string): string {
-  return removeInvisibleCharacters(text.replace(/\r\n?|[\u2028\u2029]/g, '\n'))
+  const cleaned = removeInvisibleCharacters(text.replace(/\r\n?|[\u2028\u2029]/g, '\n'))
     .replace(/[^\S\n]+/g, ' ')
     .replace(/ ?\n ?/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+  // 只剩解码失败的替代符时，让收信端接着试另一份正文。部分可读的信仍保留原文。
+  return /[^\s\ufffd]/.test(cleaned) ? cleaned : ''
 }
 
 export interface CleanMailText {

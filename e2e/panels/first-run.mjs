@@ -21,7 +21,7 @@ export default function register({ check, open }) {
 
   check('the upgrade notice points at its row in wide and narrow windows and blocks nothing', async (page) => {
     const notice = page.getByRole('region', { name: '安装配置已移至 AI 智能体' })
-    for (const viewport of [{ width: 1440, height: 900 }, { width: 960, height: 560 }]) {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 960, height: 560 }, { width: 853, height: 498 }]) {
       await page.setViewportSize(viewport)
       await open('旧版升级1_提示安装配置的新位置')
       await notice.waitFor()
@@ -29,7 +29,13 @@ export default function register({ check, open }) {
       const row = await page.locator('.xm-nav-item.minor').boundingBox()
       assert.ok(box.x >= row.x + row.width, 'the notice must not cover the row it points at')
       assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, 'the notice must stay inside the window')
-      assert.ok(Math.abs((box.y + box.height - 74) - (row.y + row.height / 2)) <= 2, 'the arrow must point at the middle of the row')
+      // 量画出来的箭头，不按提示的底边推算：矮窗口里箭头会自己往下跟。
+      const arrow = await notice.evaluate((element) => {
+        const style = getComputedStyle(element, '::before')
+        return Number.parseFloat(style.bottom) + Number.parseFloat(style.height) / 2
+      })
+      assert.ok(Math.abs((box.y + box.height - arrow) - (row.y + row.height / 2)) <= 1.5, 'the arrow must point at the middle of the row')
+      assert.ok(arrow - 7 >= 18, 'the arrow must stay on the straight part of the edge')
       assert.equal(await notice.evaluate((element) => element.contains(document.activeElement)), false)
     }
     await page.keyboard.press('Control+k')

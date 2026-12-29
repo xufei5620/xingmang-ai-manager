@@ -4,7 +4,7 @@
 // 慢的电脑好几秒，这几秒切去微信等着粘，窗口没了焦点，页面写剪贴板被拒，复制失败、客服窗口也不开。
 // 现在拼和写都在主进程（ipc/handlers/runtime-logs.ts），页面只交客户填的那几样；留言类型的说法放这里，
 // 页面那一排选项和主进程拼的第一行用同一份，渲染层也就给不了这三样以外的第一行。
-import { redactSecretPatterns } from './redaction-patterns'
+import { isSensitiveFieldName, maskEmailAddresses, redactSecretPatterns } from './redaction-patterns'
 
 export type FeedbackMessageType = 'bug' | 'idea' | 'other'
 
@@ -26,10 +26,42 @@ export function isFeedbackMessageType(value: unknown): value is FeedbackMessageT
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(feedbackMessageTypeLabels, value)
 }
 
+export const missingFeedbackDescription = '隐私检查后未能保留问题内容，请去掉敏感信息后重新描述'
+
+const feedbackMask = /\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|IP|ABSOLUTE_PATH|CODEX_HOME|已隐去)\]|\[文件\](?:\.[a-z0-9]{1,8})?|%USERPROFILE%|[\p{L}\p{N}._%+-]\*{3}@[\p{L}\p{N}.-]+|\*{3,}|~(?=[\\/])/iu
+const feedbackHeading = /^(?:(?:问题|留言|反馈)(?:描述|内容|标题|反馈)?|描述|联系方式|(?:电子)?邮箱|账号|标题|遇到问题|充值与账单|功能建议|其他)$/
+const credentialHeading = /^(?:(?:用户|客户|账号|账户|设备|手机|短信|邮件|邮箱|登录|注册|安全|身份|动态|图形|(?:忘记|找回|重置|修改)(?:密码)?|确认|重复|当前|原|新|旧|API ?)(?:的)?)*(?:验证码|密码|授权码|令牌|密钥|API Key|Access Token|Refresh Token|Basic)$/i
+const passwordRequest = /^(?:忘记|找回|重置|修改)密码$/
+
+/** 标题、附件和联系方式都不能替代客户写的问题。只剩字段名和遮盖记号时提醒客户换句话写。 */
+export function hasFeedbackDescription(description: string): boolean {
+  const parts = description.split(feedbackMask)
+  if (parts.length === 1) return !!description.trim()
+  for (const part of parts) {
+    // 保留紧跟本句的赋值符。「忘记密码，邮箱：…」里只有邮箱是字段名。
+    for (const clause of part.match(/[^\r\n，。！？；、,;!?：:=&·]+[：:=]?/g) ?? []) {
+      const label = clause.match(/[\p{L}\p{N}]+(?:[_.-][\p{L}\p{N}]+)*/gu)?.join(' ').replace(/^(?:关于|有关|我的)\s*/, '')
+      if (!label || feedbackHeading.test(label)) continue
+      if (passwordRequest.test(label) && !/[：:=]$/.test(clause)) return true
+      if (credentialHeading.test(label)) continue
+      // 字段名规则按后缀匹配。只用它识别单个标识符，不能把「收不到验证码」或英文句子也当成字段名。
+      if (/^[\w.-]+$/.test(label) && isSensitiveFieldName(label)) continue
+      return true
+    }
+  }
+  return false
+}
+
+/** 两种留言都把正文紧接在第一行标题后。整段再次脱敏后，不能在附件或错误记录里找同样的字来算成功。 */
+export function retainsFeedbackDescription(message: string, description: string): boolean {
+  const start = message.indexOf('\n') + 1
+  const end = start + description.length
+  return start > 0 && message.startsWith(description, start) && (end === message.length || message[end] === '\n')
+}
+
 /**
  * v4 第 10 批按问 5：不往服务器提交，客户自己发给客服。类型、客户写的、联系方式、身份行、最近一次出错；
- * 勾了「附带反馈报告」再接上整份反馈报告（主进程已经脱敏）。
- * 客户自己写的那几行再过一遍打码表（I13）：描述里偶尔会贴上 sk-… 或 Bearer …。
+ * 主进程会用本机目录、登录名和当前配置复核整段。这里只依赖两端共用的文本规则（I6）。
  */
 export function buildFeedbackMessage(input: {
   type: FeedbackMessageType
@@ -47,6 +79,6 @@ export function buildFeedbackMessage(input: {
   if (input.identity) lines.push(input.identity)
   if (input.lastFailure) lines.push(input.lastFailure)
   if (input.reportMissing) lines.push('反馈报告：本次未能生成')
-  const head = redactSecretPatterns(lines.join('\n'))
-  return input.report ? `${head}\n\n${input.report}` : head
+  if (input.report) lines.push('', input.report)
+  return maskEmailAddresses(redactSecretPatterns(lines.join('\n')))
 }

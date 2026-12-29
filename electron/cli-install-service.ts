@@ -82,6 +82,7 @@ import {
   npmDownloadTimedOutMessage,
 } from './npm-command-failure'
 import { npmErrorCodesClause } from './npm-failure-reasons'
+import { noteCliFailureStage } from './usage-stats'
 import {
   maximumNpmRegistryResponseBytes,
   npmInstallRegistries,
@@ -1077,6 +1078,9 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     refreshOutdatedManagedNodeRuntime,
   } = dependencies
 
+  // 同一工具的安装在队列里串行。只记实际阶段，心跳和命令输出不覆盖它。
+  const installStages = new Map<ProviderId, InstallProgressStage>()
+
   function sendInstallProgress(
     target: RendererMessageTarget,
     provider: ProviderId,
@@ -1085,6 +1089,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     percent?: number,
     staged?: { stage: InstallProgressStage; elapsedMs?: number },
   ): void {
+    if (staged && staged.stage !== 'raw-output' && staged.elapsedMs === undefined) installStages.set(provider, staged.stage)
     // 界面只按阶段显示白话，原话（源名、SHA-512、包名、网址、npm 自己的英文）
     // 客服排查还要看，所以落进运行日志。心跳和下载百分比每隔几秒一条，不记。
     if (staged && staged.elapsedMs === undefined && percent === undefined) {
@@ -2356,6 +2361,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       key,
       () => {
         started = true
+        installStages.set(provider, 'version')
         return installCliOperation(provider, target, version, cancellation, workbench)
       },
       {
@@ -2367,7 +2373,10 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         },
       },
     ).catch((error: unknown) => {
-      if (started) throw error
+      if (started) {
+        noteCliFailureStage(error, installStages.get(provider))
+        throw error
+      }
       workbench?.signal?.throwIfAborted()
       // 排着队时取消的那次直接出队，installCliOperation 没跑过：取消的那句和进度在这里补上，
       // 和跑起来以后取消一样。

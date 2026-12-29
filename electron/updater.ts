@@ -115,10 +115,16 @@ export interface UpdateSnapshot {
    */
   unsignedChannel?: boolean
   /**
-   * 这台电脑上「自动更新」开关能不能起作用。未签名通道在没有放开之前为 false，界面
-   * 据此不显示那个勾选框。可选＝旧快照，界面照旧不显示。
+   * 这台电脑上「自动更新」开关能不能起作用。未签名通道没有放开、退回后暂停自动更新时
+   * 都为 false，界面据此不显示那个勾选框。可选＝旧快照，界面照旧不显示。
    */
   autoUpdateSupported?: boolean
+  /** 装回了旧版或读不准退回记录。此时没提示新版不表示已是最新。 */
+  pausedAfterRollback?: boolean
+  /** 记录读不准也会暂停，不能据此断言客户装回了旧版。 */
+  rollbackRecordUnreadable?: boolean
+  /** 换线路查到的包并非客户刚点的那一版。强制更新窗口也得等他再点。 */
+  needsDownloadConfirmation?: boolean
   /**
    * 这次启动是不是刚更新完、这一版随包带了哪些改动（installed-release.ts）。整个
    * 进程生命周期内不变：更新页要一直能看到「当前版本的更新内容」，而「已更新到」
@@ -389,7 +395,7 @@ export interface UpdaterRuntime {
    * process); returning nothing launches synchronously. A rejection is
    * reported as an install failure.
    */
-  prepareInstallQuit?: () => Promise<void> | void
+  prepareInstallQuit?: (manualUpgradeTarget?: string) => Promise<void> | void
   /** The installer did not start after prepareInstallQuit: the app keeps running. */
   installQuitAborted?: () => void
   /**
@@ -445,13 +451,16 @@ export interface UpdaterRuntime {
   verifyPackageSignature?: (version: string, entry: Readonly<Record<string, unknown>>) => UpdateSignatureVerdict
   /**
    * 只在 Mac 上有意义：这台 Mac 能不能跑 arm64 版（Apple 芯片，包括 Intel 版经 Rosetta 跑着的）。
-   * false 时清单里的 arm64 包一律不要（见 buildIntelMacUpdateInfo）。不传＝不知道，按 electron-updater
-   * 自己挑（旧行为）。
+   * 有这一项就只取对应架构的 ZIP。发布版由宿主传入，含 Rosetta 的判断。
    */
   macRunsArm64?: boolean
   /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
   readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
+  /** 本机退回之前运行过的版本。仅供主进程决定如何自动检查，不改客户的自动更新设置。 */
+  rollbackFromVersion?: string | null
+  /** 读不准时保留原件，等重新启动再判定，期间只允许手动更新或发布者的紧急处置。 */
+  rollbackRecordUnreadable?: boolean
   /**
    * 每次检查前重读一遍更新目录上的状态文件，撤回名单与分批放量都以最新的为准。
    * 读不到返回 null（当作没有那份文件），不能抛错。
@@ -940,8 +949,7 @@ function manifestEntries(info: UpdateInfo): UpdateFileInfo[] {
  * downloaded. Returns null when no digest can be attributed to that file, which
  * the caller treats as a rejection rather than as "nothing to check".
  */
-function manifestPackageDigest(info: UpdateInfo, downloadedFile: string): string | null {
-  const chosen = manifestPackageEntry(info, downloadedFile)
+function manifestPackageDigest(info: UpdateInfo, chosen: UpdateFileInfo | null): string | null {
   if (chosen) {
     const digest = typeof chosen.sha512 === 'string' ? chosen.sha512.trim() : ''
     return digest || null
@@ -963,32 +971,22 @@ export function resolveDownloadedPackageBytes(info: UpdateInfo, downloadedFile: 
   return Number.isFinite(size) && size > 0 ? Math.floor(size) : null
 }
 
-// Same substring MacUpdater.filterFilesForArch looks for, so both sides agree
-// on which manifest entries are arm64 packages.
-function isArm64Package(url: unknown): boolean {
-  return typeof url === 'string' && url.includes('arm64')
-}
-
 /**
- * 去掉清单里的 arm64 包，给跑不了 arm64 的 Mac（Intel 芯片）用。
- *
- * electron-updater 的 MacUpdater 拿 `uname -a` 里有没有「ARM」判断这台 Mac 是不是 Apple 芯片，
- * 可 `uname -a` 里带着电脑名：Intel Mac 叫「ARM-…」「CHARM…」时，清单里只要有 arm64 包它就挑
- * arm64 的，装上打不开；客户重装 Intel 版，下次自动更新又被换回去（#1155）。清单里没有 arm64 包时
- * 它只能挑 Intel 版。
- *
- * 老字段 path / sha512 在 files 为空时才会被读，可我们发的清单里它们指的正是 arm64 包，一起换成
- * 留下的第一项，免得又从这里挑回去。
+ * MacUpdater may mistake an Intel computer name containing ARM for Apple
+ * Silicon (#1155), or fall back to Intel when arm64 is absent. Use the same
+ * unique ZIP for download and verification. The legacy fields can name the
+ * other chip and must not offer a fallback when files[] has no match.
  */
-export function buildIntelMacUpdateInfo<T extends UpdateInfo>(info: T): T {
-  const files = Array.isArray(info.files) ? info.files : []
-  const kept = files.filter((entry) => !isArm64Package(entry?.url))
-  const legacyArm64 = isArm64Package(info.path)
-  if (kept.length === files.length && !legacyArm64) return info
+export function buildMacUpdateInfo<T extends UpdateInfo>(info: T, arm64: boolean): T {
+  const suffix = arm64 ? '-arm64.zip' : '-x64.zip'
+  const matches = manifestEntries(info).filter((entry) => manifestFileName(entry).endsWith(suffix))
+  const selected = matches.length === 1 ? matches[0] : undefined
+  if (selected && info.files.length === 1 && info.path === selected.url && info.sha512 === selected.sha512) return info
   return {
     ...info,
-    files: kept,
-    ...(legacyArm64 ? { path: kept[0]?.url ?? '', sha512: kept[0]?.sha512 ?? '' } : {}),
+    files: selected ? [selected] : [],
+    path: selected?.url ?? '',
+    sha512: selected?.sha512 ?? '',
   }
 }
 
@@ -1161,9 +1159,21 @@ export function createUpdaterService(
   // An unsigned installer is never fetched behind the user's back unless the
   // publisher opted that channel in: otherwise the check only reports the new
   // version and waits for an explicit download.
-  const autoUpdateSupported = !unsignedChannel || runtime.unsignedAutoUpdate === true
+  const channelAllowsAutoUpdate = !unsignedChannel || runtime.unsignedAutoUpdate === true
+  const rollbackFromVersion = runtime.rollbackFromVersion && isOlderVersion(runtime.currentVersion, runtime.rollbackFromVersion)
+    ? runtime.rollbackFromVersion : null
+  // 退回后只通知，不自动下载或安装。强制升级和撤回本机坏版本仍按发布者的规则处理。
+  // 快照、下载、开机/退出/闲时安装共用这一项，免得界面在等人点击时却写着「正在后台下载」。
+  const rollbackHold = rollbackFromVersion !== null || runtime.rollbackRecordUnreadable === true
+  const pausedAfterRollback = () => rollbackHold && !minimumRequired && !isWithdrawn(runtime.currentVersion)
+  // electron-updater 查清单会换掉下载地址。只要还有手动选择（含可重试的下载），
+  // 后台就只读服务状态。手动检查没找到版本、查失败或提议撤回时恢复查新。
+  let manualUpdateRequested = false
+  const keepManualUpdate = () => manualUpdateRequested && (pausedAfterRollback()
+    || (snapshot.needsDownloadConfirmation === true && !isUpdateBelowRequiredVersion(snapshot)))
+  const autoUpdateSupported = () => channelAllowsAutoUpdate && !pausedAfterRollback()
   const autoDownload = (): boolean => {
-    if (!autoUpdateSupported) return false
+    if (!autoUpdateSupported()) return false
     try {
       return runtime.readAutoUpdate ? runtime.readAutoUpdate() !== false : true
     } catch {
@@ -1172,7 +1182,9 @@ export function createUpdaterService(
   }
   const verifyPackageDigest = runtime.verifyPackageDigest
   const verifyPackageSignature = runtime.verifyPackageSignature
-  const intelMac = platform === 'darwin' && runtime.macRunsArm64 === false
+  const verifyMacInstall = platform === 'darwin' && Boolean(verifyPackageSignature)
+  const macRunsArm64 = platform === 'darwin' ? runtime.macRunsArm64 : undefined
+  const localManifest = <T extends UpdateInfo>(info: T) => macRunsArm64 === undefined ? info : buildMacUpdateInfo(info, macRunsArm64)
   // 撤回、放量、最低版本可以只对某几种安装包生效（#1155 第 5 条），这台电脑按这几种写法去对。
   const releasePlatforms = resolveReleasePlatforms({ platform, arch: runtime.arch ?? process.arch, macRunsArm64: runtime.macRunsArm64 })
   let installWatchdogTimer: NodeJS.Timeout | null = null
@@ -1189,8 +1201,8 @@ export function createUpdaterService(
   let releaseGuard: ReleaseGuard = runtime.releaseGuardAtLaunch ?? { badVersions: [], rollout: null }
   // 本地记着的那份；读到的跟它一样就不再写盘。没记下来时清掉，下次读成功再写。
   let rememberedReleaseGuard: string | null = JSON.stringify(releaseGuard)
-  // 这次打开以后状态文件读成功过没有：读成功过，开机时记下的已知问题提示和关掉的功能就不再拿来用（D83）。
-  let serviceStatusRead = false
+  // 订阅通知和主动检查都会交回状态，先完成的那次也可能后到。只比较已经持久化的开关时间。
+  let switchesUpdatedAt: string | undefined
   // 下载换线路时也会收到检查结果，只有自动检查的兼容性提示需要静默。
   let checkMode: 'manual' | 'automatic' | null = null
   let lastProgressPercent = -1
@@ -1223,7 +1235,7 @@ export function createUpdaterService(
   let minimumFollowUpPromise: Promise<void> | null = null
   // 安装包在直连那份上没下成、换回默认更新地址以后的那一次重查（见 downloadOnFallbackFeed）；version 是
   // 在下的那一版。没在重查时为 null。
-  let feedRecheck: { version: string | null } | null = null
+  let feedRecheck: { version: string | null; keepVersion: boolean } | null = null
   // 后台下载没下成以后的补试（见 scheduleDownloadRetry）：version 是这一串补试在下的版本，attempts 是
   // 已经排过几次。换了版本从头数，下好了清掉。
   let downloadRetry: { version: string; attempts: number } | null = null
@@ -1245,7 +1257,9 @@ export function createUpdaterService(
     failedStep: null,
     development,
     unsignedChannel,
-    autoUpdateSupported,
+    autoUpdateSupported: autoUpdateSupported(),
+    pausedAfterRollback: pausedAfterRollback(),
+    rollbackRecordUnreadable: runtime.rollbackRecordUnreadable,
     installedRelease: cloneInstalledRelease(runtime.installedRelease),
     serviceMaintenance: null,
     currentVersionWithdrawn: isWithdrawn(runtime.currentVersion),
@@ -1271,10 +1285,20 @@ export function createUpdaterService(
       && resolveReleaseGuardFor(releaseGuard, releasePlatforms).badVersions.includes(String(version).trim().replace(/^v/i, ''))
   }
 
+  function shouldWithdrawOffer(version: string | null): boolean {
+    if (!version) return false
+    if (isWithdrawn(version)) return true
+    // Mac 回退的许可跟着本机版本的撤回状态走，不能沿用查更新时的 allowDowngrade。
+    return verifyMacInstall && isOlderVersion(version, runtime.currentVersion) && !isWithdrawn(runtime.currentVersion)
+  }
+
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：
   // 被拦下的版本对它来说就是没有更新，后面的下载、安装根本不会开始。
+  const suppressedAfterRollback = (version: string, manual: boolean) => !manual && pausedAfterRollback()
+    && (runtime.rollbackRecordUnreadable || rollbackFromVersion === null || !isOlderVersion(rollbackFromVersion, version))
   const defaultRolloutCheck = client.isUserWithinRollout
   const isOfferWithinRollout = async (info: UpdateInfo, manual: boolean): Promise<boolean> => {
+    if (suppressedAfterRollback(info.version, manual)) return false
     const guard = resolveReleaseGuardFor(releaseGuard, releasePlatforms)
     const decision = decideUpdateOffer({
       version: info.version,
@@ -1290,13 +1314,14 @@ export function createUpdaterService(
       : { ...info, stagingPercentage: decision.stagingPercentage })
   }
 
-  client.isUserWithinRollout = async (info: UpdateInfo) => isOfferWithinRollout(
-    info,
-    // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
-    // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
-    // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
-    checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
-  )
+  // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
+  // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
+  // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
+  const bypassRollout = (version: string) => checkMode === 'manual' || Boolean(minimumRequired) || feedRecheck?.version === version
+  // 开机检查超时并不会取消底层请求。手动操作接管以后，只有当前的手动检查、
+  // 下载换源复查和仍然生效的紧急更新可以改写版本信息和下载地址。
+  const ignoreBackgroundOffer = () => keepManualUpdate() && checkMode !== 'manual' && !feedRecheck
+  client.isUserWithinRollout = async (info: UpdateInfo) => !ignoreBackgroundOffer() && isOfferWithinRollout(info, bypassRollout(info.version))
 
   const macUpgradeBlocked = () => platform === 'darwin' && minimumRequired !== null
     && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
@@ -1339,6 +1364,9 @@ export function createUpdaterService(
     // 空间缺口同理：它只描述「这个版本摆着、这一轮没下」，阶段一离开 available
     // （开始下、重新检查、出错、被撤回）就不再成立。
     const phase = patch.phase ?? snapshot.phase
+    if (patch.phase === 'idle' || patch.phase === 'not-available' || (patch.phase === 'error' && failedStep === 'check')) {
+      manualUpdateRequested = false
+    }
     const diskShortfall = phase !== 'available'
       ? null
       : patch.diskShortfall !== undefined ? patch.diskShortfall : snapshot.diskShortfall ?? null
@@ -1364,7 +1392,8 @@ export function createUpdaterService(
       availableVersion: merged.availableVersion,
       rollback: merged.rollback === true,
     })
-    snapshot = { ...merged, requiredVersion }
+    snapshot = { ...merged, requiredVersion, autoUpdateSupported: autoUpdateSupported(), pausedAfterRollback: pausedAfterRollback() }
+    if (phase !== 'available') delete snapshot.needsDownloadConfirmation
     if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
       snapshot.checkingMinimumVersion = true
     } else {
@@ -1433,7 +1462,7 @@ export function createUpdaterService(
   // 装上它也过不了「必须更新」那道门，不如摆出新的那一版，让客户在门里看到要清多少空间。
   const supersedeShortfall = (info: UpdateInfo): UpdateDiskShortfall | null => {
     if (downloadedBelowMinimum()) return null
-    const packageBytes = resolveUpdatePackageBytes(intelMac ? buildIntelMacUpdateInfo(info) : info)
+    const packageBytes = resolveUpdatePackageBytes(info)
     return resolveUpdateDiskShortfall(refreshFreeDiskBytes, requiredUpdateDiskBytes(packageBytes))
   }
 
@@ -1452,6 +1481,9 @@ export function createUpdaterService(
 
   // 这一版、这种安装包该看到的已知问题和关掉的功能，跟快照里不一样的那几项。
   const serviceSwitchesPatch = (switches: ServiceSwitches): Partial<UpdateSnapshot> => {
+    if (!switches.switchesUpdatedAt || !switches.featuresOff || !switches.knownIssues || !switches.paymentMethodsOff
+      || (switchesUpdatedAt && switches.switchesUpdatedAt <= switchesUpdatedAt)) return {}
+    switchesUpdatedAt = switches.switchesUpdatedAt
     const patch: Partial<UpdateSnapshot> = {}
     const knownIssues = resolveKnownIssuesFor(switches, runtime.currentVersion, releasePlatforms)
     if (JSON.stringify(knownIssues) !== JSON.stringify(snapshot.knownIssues ?? [])) patch.knownIssues = knownIssues
@@ -1478,10 +1510,7 @@ export function createUpdaterService(
     }
     // 已知问题跟撤回名单一样只认读成功的那份：一次没读到就收起「先这样绕过去」那句，客户会当成已经修好了。
     // 关掉的功能同理：一次没读到就放出来，坏掉的那条路又开了。重开软件时先用记在本地的那份（restoreServiceSwitches）。
-    if (status) {
-      serviceStatusRead = true
-      Object.assign(patch, serviceSwitchesPatch(status))
-    }
+    if (status) Object.assign(patch, serviceSwitchesPatch(status))
     const withdrawn = isWithdrawn(runtime.currentVersion)
     if (withdrawn !== (snapshot.currentVersionWithdrawn === true)) patch.currentVersionWithdrawn = withdrawn
     // 最低版本同样只认读成功的那份：下载新版本时这一次读超时，那层「必须更新」就整层收起，下一次读到又盖回来，
@@ -1499,8 +1528,9 @@ export function createUpdaterService(
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
     if (
       !installRequest
-      && isWithdrawn(snapshot.availableVersion)
-      && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled')
+      && shouldWithdrawOffer(snapshot.availableVersion)
+      && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled'
+        || (manualUpdateRequested && snapshot.phase === 'error' && snapshot.failedStep === 'download'))
     ) withdrawOffer()
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」或拿着不够格的候选/已下包，
     // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
@@ -1610,7 +1640,10 @@ export function createUpdaterService(
     emit({ error: null })
     let preparation: Promise<void> | void
     try {
-      preparation = runtime.prepareInstallQuit?.()
+      // 记录读不准时，只有客户确认安装才留下目标版本。紧急更新走自动安装时不算。
+      const manualTarget = runtime.rollbackRecordUnreadable && (manualUpdateRequested || !autoDownload())
+        ? snapshot.availableVersion : null
+      preparation = runtime.prepareInstallQuit?.(manualTarget ?? undefined)
     } catch (error) {
       reportInstallFailure(error)
       return false
@@ -1692,10 +1725,18 @@ export function createUpdaterService(
     try { runtime.installQuitAborted?.() } catch { /* The rejection that follows is what the user needs to see. */ }
   }
 
-  // Windows（S01）：先按下载时核对用的校验值在本进程里再核一次，对不上就回到重新下载、不弹授权窗口；
-  // 对得上再交给提权脚本，由它在只有管理员能改的位置复制、核对、执行。本进程这一次复核只是提前拦下，
-  // 把核对和执行绑在一起的是脚本。
-  const launchWindowsHandoff = (handoff: NonNullable<UpdaterRuntime['windowsInstallHandoff']>, signal: AbortSignal): boolean => {
+  // applyServiceStatus 不抢正在安装的包。等退出清理完成、以及复核返回时，
+  // 只有尚未交给系统的这次请求能撤销退出，恢复窗口并收起已失效的更新。
+  const abortWithdrawnMacInstall = (): boolean => {
+    if (!verifyMacInstall || !verifiedPackage || !shouldWithdrawOffer(verifiedPackage.version)) return false
+    abortInstallQuit()
+    withdrawOffer()
+    return true
+  }
+
+  // 下载好到重启可能隔很久。交给 Squirrel.Mac 或 Windows 提权脚本之前，再核一次已验签的摘要。
+  // Windows（S01）仍由脚本在只有管理员能改的位置复制、核对、执行。
+  const launchVerifiedHandoff = (signal: AbortSignal): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
       abortInstallQuit()
@@ -1705,7 +1746,7 @@ export function createUpdaterService(
     // 等的这段时间里这一版被撤回、被顶掉，或者安装请求已经被别处收尾：不再往下交。
     const superseded = () => {
       if (signal.aborted) return true
-      if (verifiedPackage === updatePackage) return false
+      if (verifiedPackage === updatePackage) return abortWithdrawnMacInstall()
       abortInstallQuit()
       return true
     }
@@ -1730,9 +1771,13 @@ export function createUpdaterService(
         return
       }
       if (abortBelowMinimumInstall()) return
+      if (!windowsInstallHandoff) {
+        launchNativeInstaller()
+        return
+      }
       let outcome: WindowsUpdateHandoffOutcome
       try {
-        outcome = await handoff({ ...updatePackage }, signal)
+        outcome = await windowsInstallHandoff({ ...updatePackage }, signal)
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
       }
@@ -1768,9 +1813,13 @@ export function createUpdaterService(
 
   const launchInstaller = (signal: AbortSignal): boolean => {
     if (signal.aborted) return false
-    if (abortBelowMinimumInstall()) return false
+    if (abortWithdrawnMacInstall() || abortBelowMinimumInstall()) return false
     if (systemInstaller) return launchSystemInstaller(signal)
-    if (windowsInstallHandoff) return launchWindowsHandoff(windowsInstallHandoff, signal)
+    if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal)
+    return launchNativeInstaller()
+  }
+
+  const launchNativeInstaller = (): boolean => {
     try {
       installEnvironmentGuard(() => {
         if (macInstallHandoffRegistered && macInstallHandoff) {
@@ -1810,7 +1859,7 @@ export function createUpdaterService(
     clearDownloadRetry()
     lastOfferedInfo = null
     // 下载途中被撤回的版本：下好了也不留，免得用户一点「重启安装」装上它。
-    if (isWithdrawn(info.version)) {
+    if (shouldWithdrawOffer(info.version)) {
       withdrawOffer()
       return
     }
@@ -1856,10 +1905,12 @@ export function createUpdaterService(
       )
       return
     }
-    // 下载前已经把 arm64 包从清单里拿掉了（见 update-available）。这里按同一条规则再核一次：
-    // 哪天 electron-updater 不再从那份清单下载，跑不了的 arm64 包也对不上任何核对值，照样拒装。
-    const manifest = intelMac ? buildIntelMacUpdateInfo(event) : event
-    const expected = manifestPackageDigest(manifest, downloadedFile)
+    // The updater owns the event. Pin the signed fields before yielding to disk I/O
+    // so the signature always covers the digest we actually checked.
+    const version = String(event.version ?? '')
+    const selected = manifestPackageEntry(event, downloadedFile)
+    const entry = selected ? { ...selected } : null
+    const expected = manifestPackageDigest(event, entry)
     if (!expected) {
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_MISSING',
@@ -1890,12 +1941,8 @@ export function createUpdaterService(
       return
     }
     if (verifyPackageSignature) {
-      // Windows 安装包没有 Authenticode 签名，清单又和安装包同放一个桶：拿到上传密钥
-      // 的人可以把两者一起换掉，上面的 SHA-512 照样对得上。只有发布者私钥签过的清单项
-      // 才算数，缺签名同样拒装，绝不当成「没签就放行」。
-      const entry = manifestPackageEntry(manifest, downloadedFile)
       const verdict = entry
-        ? verifyPackageSignature(String(event.version ?? ''), { ...entry })
+        ? verifyPackageSignature(version, entry)
         : { ok: false as const, code: 'UPDATE_SIGNATURE_MISSING' as const, message: '更新清单中缺少发布者签名，已阻止安装。请稍后重试，如持续出现请联系客服。' }
       if (!verdict.ok) {
         rejectDownloadedUpdate(verdict.code, verdict.message)
@@ -1905,17 +1952,30 @@ export function createUpdaterService(
     verifiedPackage = {
       path: downloadedFile,
       sha512: expected,
-      size: resolveDownloadedPackageBytes(manifest, downloadedFile),
-      version: String(event.version ?? ''),
+      size: resolveDownloadedPackageBytes(event, downloadedFile),
+      version,
     }
-    acceptDownloadedUpdate(event)
+    acceptDownloadedUpdate({ ...event, version })
+  }
+
+  // 有些检查在放量钩子之前就结束。两种事件都要处理，且不把被挡住的版本说明留在更新页。
+  const hideRollbackOffer = (info: UpdateInfo): boolean => {
+    if (!suppressedAfterRollback(info.version, bypassRollout(info.version))) return false
+    if (!probingDownloaded()) {
+      lastOfferedInfo = null
+      applyInfo('not-available', info, { releaseName: null, releaseNotesText: null })
+    }
+    return true
   }
 
   // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
   // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
-  const blockIncompatibleMacUpdate = (info: UpdateInfo): boolean => {
+  const blockIncompatibleMacUpdate = (info: UpdateInfo, checkPackage = false): boolean => {
     if (platform !== 'darwin') return false
     const error = resolveMacosUpdateBlock(runtime.currentVersion, info.version, runtime.readMacSystemVersion)
+      ?? (checkPackage && verifyPackageSignature && !info.files?.length
+        ? { code: 'UPDATE_MAC_PACKAGE_UNAVAILABLE', message: '无法确定适合这台 Mac 芯片的更新包，已停止更新。请稍后重试。' }
+        : null)
     if (!error) return false
     // 后台复查不得挤掉手里已经下好的兼容版本。
     if (probingDownloaded()) return true
@@ -1939,20 +1999,28 @@ export function createUpdaterService(
   const eventHandlers: UpdateEventHandlers = {
     // 拿手里那一版对比的那一趟，「正在检查」「没有新版本」都不进快照：手里那份照样摆着等装。
     'checking-for-update': () => {
-      if (probingDownloaded() || feedRecheck) return
+      if (probingDownloaded() || feedRecheck || ignoreBackgroundOffer()) return
       emit({ phase: 'checking', progress: null, error: null })
     },
     'update-not-available': (info) => {
-      if (probingDownloaded() || blockIncompatibleMacUpdate(info)) return
+      if (ignoreBackgroundOffer() || probingDownloaded()) return
+      // 状态文件刚撤回手里的选择，这一轮就查替代版本。清单仍指向被撤的包时保持收回状态。
+      if (checkMode === 'automatic' && pausedAfterRollback() && isWithdrawn(info.version)) {
+        withdrawOffer()
+        return
+      }
+      if (hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
       lastOfferedInfo = null
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
-      if (blockIncompatibleMacUpdate(info)) return
+      if (ignoreBackgroundOffer() || hideRollbackOffer(info)) return
+      const manifest = localManifest(info)
+      if (blockIncompatibleMacUpdate(manifest, true)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
-        const shortfall = supersedeShortfall(info)
+        const shortfall = supersedeShortfall(manifest)
         if (shortfall) {
           try {
             runtime.diskShortfallSkipped?.(shortfall, info.version)
@@ -1971,21 +2039,30 @@ export function createUpdaterService(
       }
       // electron-updater 下载时用的就是发这个事件的那个对象（AppUpdater 把它存在
       // updateInfoAndProvider 里），换个新对象它看不见，只能就地改。
-      if (intelMac) Object.assign(info, buildIntelMacUpdateInfo(info))
+      if (manifest !== info) Object.assign(info, manifest)
       offeredPackageBytes = resolveUpdatePackageBytes(info)
       lastOfferedInfo = info
+      // 第一条线路有时先报错，重试成功后仍应保留手动找到的版本。
+      if (checkMode === 'manual') manualUpdateRequested = true
       // 换地址重查时阶段留在「正在下载」，接着就下：闪回「有新版本」的那一下，「必须更新」那道门和
       // 自动更新都会当成还没开始下，再起一次下载。
-      applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
+      // 退回后，客户点了下载只同意这一版，备用线路换成更新的版本也等他确认。
+      const confirm = feedRecheck?.keepVersion && feedRecheck.version !== info.version
+      const resume = feedRecheck && !confirm && (feedRecheck.version === info.version || !pausedAfterRollback())
+      applyInfo(resume ? 'downloading' : 'available', info, {
+        diskShortfall: null, ...(confirm ? { needsDownloadConfirmation: true } : {}),
+      })
     },
     'update-downloaded': (event) => {
+      if (pausedAfterRollback() && (snapshot.phase !== 'downloading' || snapshot.availableVersion !== event.version)) return
       if (disposed || blockIncompatibleMacUpdate(event)) return
-      downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
+      const manifest = localManifest(event)
+      downloadedPackageBytes = resolveDownloadedPackageBytes(manifest, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
         acceptDownloadedUpdate(event)
         return
       }
-      void verifyDownloadedUpdate(event)
+      void verifyDownloadedUpdate(manifest)
     },
     'update-cancelled': (info) => {
       // 取消下载的只有看门狗（autoDownload 关着，electron-updater 不会自己起一次带令牌的
@@ -2044,6 +2121,8 @@ export function createUpdaterService(
         reportInstallFailure(error)
         return
       }
+      // 旧检查的错误也会从客户端单独发来。当前下载和上面的安装仍各自处理自己的失败。
+      if (ignoreBackgroundOffer() && !downloadWatch) return
       // 拿手里那一版对比时没查成：手里那份照样能装，不能报成「检查更新失败」把它丢了。错误由 refreshDownloaded 抛给调用方记日志。
       if (probingDownloaded()) return
       clearInstallWatchdog()
@@ -2180,13 +2259,15 @@ export function createUpdaterService(
 
   // 查一次；代理连不上时换直连、直连那份更新地址没走通时换回默认地址，各当场再查一次（retrying 在再查之前调）。
   // 都没查成时抛最后那次的错。
-  async function checkWithFallback(retrying: () => void): Promise<unknown> {
+  async function checkWithFallback(retrying: () => void, stillCurrent = () => !disposed): Promise<unknown> {
     try {
       return await checkWatched()
     } catch (error) {
+      if (!stillCurrent()) return
       if (retryWithoutProxy && isProxyConnectionFailure(error)) {
         let result: unknown
         await retryOffProxy(async () => {
+          if (!stillCurrent()) return
           retrying()
           result = await checkWatched()
         })
@@ -2221,6 +2302,13 @@ export function createUpdaterService(
 
   const check = async (options: UpdateCheckOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
+    // 退回后的自动检查会藏起同一版，不能拿那次的结果答复刚好点了「检查更新」的客户。
+    if (options.manual && pausedAfterRollback() && snapshot.phase === 'checking' && inFlightCheck && !inFlightCheck.manual) {
+      await inFlightCheck.promise
+      if (disposed) return cloneSnapshot(snapshot)
+    }
+    if (!options.manual && keepManualUpdate()) return cloneSnapshot(snapshot)
+    if (rollbackHold && downloadInFlight && snapshot.phase !== 'downloaded') return cloneSnapshot(snapshot)
     // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
     // Linux system-installer 在旧候选下 requiredVersion 为 null，也须沿用 downloadedBelowMinimum 进入复查，避免丢掉检查入口。
     if (snapshot.phase === 'downloaded' && (isUpdateBelowRequiredVersion(snapshot) || downloadedBelowMinimum())) {
@@ -2233,7 +2321,22 @@ export function createUpdaterService(
       // failed install would lock out update checks for the whole session.
       || (snapshot.phase === 'downloaded' && !snapshot.error)
     ) return cloneSnapshot(snapshot)
+    if (options.manual) manualUpdateRequested = true
     const thisCheck = ++latestCheck
+    const beforeCheck = snapshot
+    const stillCurrent = () => !disposed && thisCheck === latestCheck && (options.manual === true || !keepManualUpdate())
+    // 临时提高的最低版本已解除，补查不再需要。只还原检查时收起的显示，
+    // 刚读到的服务状态（尤其是撤回名单）必须生效。新操作接手过的快照不动。
+    const interruptedCheck = () => {
+      if (!disposed && thisCheck === latestCheck && currentPhase() === 'checking') {
+        if (shouldWithdrawOffer(snapshot.availableVersion)) withdrawOffer()
+        else {
+          const { phase, error, progress, failedStep, diskShortfall } = beforeCheck
+          emit({ phase, error, progress, failedStep, diskShortfall })
+        }
+      }
+      return cloneSnapshot(snapshot)
+    }
     const runCheck = (async (): Promise<UpdateSnapshot> => {
       try {
         emit({ phase: 'checking', error: null, progress: null })
@@ -2241,18 +2344,20 @@ export function createUpdaterService(
         // 不能让选线路这一步变成查不了更新的原因。
         try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
         await syncServiceStatus()
-        if (disposed) return cloneSnapshot(snapshot)
+        // 开机检查超时后客户可以手动重查。旧检查读完状态时不能再以自动模式查一次，把手动找到的版本藏掉。
+        if (!stillCurrent()) return interruptedCheck()
         const checkedWithMinimum = effectiveMinimum()
         // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
         checkMode = options.manual === true ? 'manual' : 'automatic'
         let result: unknown
         try {
-          result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }))
+          result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }), stillCurrent)
         } catch (error) {
-          reportCheckFailure(error, thisCheck, options.manual === true)
+          if (stillCurrent()) reportCheckFailure(error, thisCheck, options.manual === true)
         } finally {
           if (thisCheck === latestCheck) checkMode = null
         }
+        if (!stillCurrent()) return interruptedCheck()
         // electron-updater resolves null without emitting a single event when it
         // considers this install unable to update itself (on Linux: an AppImage
         // started without $APPIMAGE, a snap, an unpacked or tar.gz build). Every
@@ -2490,21 +2595,23 @@ export function createUpdaterService(
   // （AppUpdater 把它和清单一起记在 updateInfoAndProvider 里），光换地址不重查，再下还是去直连那份。
   // 这是最后一次自动重下，和换直连那次一样按 updateDownloadRetryStallMs 多等一会儿才算停住。
   // 返回 true＝下好了；false＝重查以后这一版不再可下（那份上没有新版本了），照重查的结果摆着。
-  async function downloadOnFallbackFeed(fullPackage: boolean): Promise<boolean> {
+  async function downloadOnFallbackFeed(fullPackage: boolean, keepVersion: boolean, stopIfHeld: () => boolean): Promise<boolean> {
     progressSamples = []
     emit({ phase: 'downloading', error: null, progress: null })
-    feedRecheck = { version: snapshot.availableVersion }
+    feedRecheck = { version: snapshot.availableVersion, keepVersion }
+    lastOfferedInfo = null
     try {
       await checkWatched()
     } finally {
       feedRecheck = null
     }
-    if (disposed || currentPhase() !== 'downloading') return false
+    if (disposed || currentPhase() !== 'downloading' || stopIfHeld()) return false
+    if (!lastOfferedInfo) throw new Error('备用线路未能查到更新信息，请重试。')
     await downloadWatched(fullPackage, updateDownloadRetryStallMs)
     return true
   }
 
-  const download = async (options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
+  const download = async (mode: 'manual' | 'automatic', options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
     const matchingDownload = downloadInFlight
     if (
@@ -2516,7 +2623,30 @@ export function createUpdaterService(
     }
     if (snapshot.phase === 'downloading') return cloneSnapshot(snapshot)
     if (snapshot.phase !== 'available') throw new Error('当前没有可下载的新版本')
+    if (mode === 'manual') manualUpdateRequested = true
+    const keepVersion = mode === 'manual' && rollbackHold
     const targetVersion = snapshot.availableVersion
+    // 量盘、换代理或换更新地址期间，最低版本要求或本机撤回可能已解除。
+    // error 事件会清空原提议，换地址又可能查到新提议。每次真正下载前按这次要下的版本重新判断。
+    const initialOffer = lastOfferedInfo
+    const stopIfHeld = () => {
+      if (disposed) return true
+      if (keepVersion) {
+        if (snapshot.availableVersion !== targetVersion) return true
+        if (!shouldWithdrawOffer(targetVersion)) return false
+        withdrawOffer()
+        return true
+      }
+      if (mode !== 'automatic' || !pausedAfterRollback()) return false
+      const offer = lastOfferedInfo ?? initialOffer
+      if (!offer || shouldWithdrawOffer(offer.version)) {
+        withdrawOffer()
+      } else if (!hideRollbackOffer(offer) && snapshot.phase !== 'available') {
+        lastOfferedInfo = offer
+        applyInfo('available', offer)
+      }
+      return true
+    }
     const ignoreDiskSpace = options.ignoreDiskSpace === true
     let inFlightEntry: { version: string | null; ignoreDiskSpace: boolean; promise: Promise<UpdateSnapshot> } | null = null
     const runAttempt = async (): Promise<UpdateSnapshot> => {
@@ -2525,6 +2655,7 @@ export function createUpdaterService(
         if (disposed) return cloneSnapshot(snapshot)
         // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
         if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion) return cloneSnapshot(snapshot)
+        if (stopIfHeld()) return cloneSnapshot(snapshot)
         if (shortfall) {
           emit({ diskShortfall: shortfall, progress: null, error: null })
           try {
@@ -2538,6 +2669,8 @@ export function createUpdaterService(
       progressSamples = []
       verifiedPackage = null
       downloadedPackageBytes = null
+      // 紧急更新可能在手动检查后接手。只有这次真正发起下载的选择才能留给安装阶段。
+      manualUpdateRequested = mode === 'manual'
       const startedAt = Date.now()
       const receivedAtStart = readReceivedBytes()
       emit({ phase: 'downloading', progress: null, error: null })
@@ -2558,12 +2691,15 @@ export function createUpdaterService(
         let failure: unknown = error
         if (retry) {
           try {
+            let downloaded = false
             await retryOffProxy(async () => {
+              if (stopIfHeld()) return
               progressSamples = []
               emit({ phase: 'downloading', error: null, progress: null })
               await downloadWatched(stall !== null, updateDownloadRetryStallMs)
+              downloaded = true
             })
-            noteDownloadMeasured(startedAt, receivedAtStart, true)
+            if (downloaded) noteDownloadMeasured(startedAt, receivedAtStart, true)
             return cloneSnapshot(snapshot)
           } catch (retryError) {
             failure = retryError
@@ -2578,7 +2714,7 @@ export function createUpdaterService(
           const fullPackage = failure instanceof UpdateDownloadStalled
           const proxyFailed = retry && !stall
           let downloaded = false
-          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage) }
+          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage, keepVersion, stopIfHeld) }
           try {
             if (proxyFailed) await retryOffProxy(run)
             else await run()
@@ -2612,10 +2748,6 @@ export function createUpdaterService(
       return cloneSnapshot(snapshot)
     }
     return result
-  }
-
-  function downloadInBackground(): void {
-    download().catch((error: unknown) => runtime.reportBackgroundError?.(error))
   }
 
   // 手里已经下好一版时的检查：拿它跟更新目录对一对。以前这时干脆不查，一直开着不退出的电脑就拿着最早下好的
@@ -2674,24 +2806,29 @@ export function createUpdaterService(
   }
 
   async function autoDownloadCandidate(allowFollowUp: boolean, developmentDeferred = false): Promise<UpdateSnapshot> {
-    if (currentPhase() !== 'available' || !autoDownload()) return cloneSnapshot(snapshot)
+    if (currentPhase() !== 'available' || snapshot.needsDownloadConfirmation || !autoDownload()) return cloneSnapshot(snapshot)
     if (isUpdateBelowRequiredVersion(snapshot)) {
       if (allowFollowUp && takeMinimumFollowUp(effectiveMinimum())) {
         return scheduledCheckInternal(false)
       }
       return cloneSnapshot(snapshot)
     }
+    const pending = download('automatic')
     if (developmentDeferred) {
-      downloadInBackground()
+      void pending.catch((error: unknown) => runtime.reportBackgroundError?.(error))
       return cloneSnapshot(snapshot)
     }
-    return download()
+    return pending
   }
 
   // 定时检查：手里已经下好一版时只对比（refreshDownloaded），没有时照常查；若正在手动/定时检查或复查则等待其落地后再裁决。
   // 找到新版本、自动更新开着且满足当前最低版本要求时才下；撞上在途手动检查时仍保留定时检查自己的放量判断。
   async function scheduledCheckInternal(allowFollowUp = true): Promise<UpdateSnapshot> {
     requireEnabled()
+    if (keepManualUpdate()) {
+      await syncServiceStatus()
+      if (disposed || keepManualUpdate() || downloadInFlight) return cloneSnapshot(snapshot)
+    }
     let checked: UpdateSnapshot
     if (inFlightRefresh) {
       checked = await inFlightRefresh
@@ -2750,6 +2887,7 @@ export function createUpdaterService(
         ])
         if (timeout) clearTimeout(timeout)
         if (checked.timedOut) {
+          if (keepManualUpdate()) return cloneSnapshot(snapshot)
           // The updater emits its result event before checkForUpdates() has to
           // settle. If that event already moved the state forward, preserve it
           // instead of replacing a real result with a synthetic timeout.
@@ -2795,12 +2933,12 @@ export function createUpdaterService(
       return autoDownloadCandidate(true)
     },
     autoUpdateEnabled: () => enabled && !development && autoDownload(),
-    download,
+    download: (options) => download('manual', options),
     install() {
       requireEnabled()
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
-      if (isWithdrawn(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
+      if (shouldWithdrawOffer(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
       if (isUpdateBelowRequiredVersion(snapshot)) throw new Error(belowMinimumMessage)
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
@@ -2812,7 +2950,7 @@ export function createUpdaterService(
       applyServiceStatus(status)
     },
     restoreServiceSwitches(switches) {
-      if (disposed || serviceStatusRead) return
+      if (disposed || switchesUpdatedAt) return
       const patch = serviceSwitchesPatch(switches)
       if (Object.keys(patch).length) emit(patch)
     },

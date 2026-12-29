@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } 
 import { AccountMenu, type AccountMenuTarget } from '../app/AccountMenu'
 import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
+import { TopBarNews } from '../app/TopBar'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
 import { defaultPinnedAppIds, pinnedSidebarApps, sidebarApps } from '../app/navigation'
@@ -116,6 +117,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const [messages, setMessages] = useState(scenario.messages ?? sampleMessages)
   const [now] = useState(() => new Date())
   const [dialog, setDialog] = useState(scenario.dialog)
+  const [news, setNews] = useState(scenario.news)
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
   const [folderId, setFolderId] = useState(scenario.folderId ?? null)
@@ -142,8 +144,8 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const narrow = useMediaQuery(narrowWindowQuery)
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
   const [balanceReload, setBalanceReload] = useState<'none' | 'loading' | 'done'>('none')
-  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : home.account ?? scenario.account ?? sidebarAccount
-  const account = { ...balanceAccount, unreadCount: home.newCustomer || scenario.newCustomer ? 0 : messages.filter(({ unread }) => unread).length }
+  const account = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : home.account ?? scenario.account ?? sidebarAccount
+  const unreadCount = home.newCustomer || scenario.newCustomer ? 0 : messages.filter(({ unread }) => unread).length
   const selection = selections[providerId]
 
   useEffect(() => {
@@ -259,7 +261,6 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
       theme={theme}
       insideApp={Boolean(findPreviewPage(activeId)?.insideApp) || sidebarApps.some(({ id }) => id === highlightId)}
       onBack={activeId === 'home' ? undefined : goBack}
-      overHero={!page.failed && (activeId === 'home' || Boolean(findPreviewPage(activeId)?.overHero))}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
@@ -267,6 +268,11 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
       overlays={activeId === 'home' && !page.failed && !dialog && !panel && overId === undefined && home.agentsNotice}
       toast={toast}
       onToastDismiss={dismissToast}
+      topBar={{
+        news: news !== undefined && <TopBarNews title={news} onOpen={() => { setNews(undefined); setDialog('announcement') }} onClose={() => setNews(undefined)} />,
+        messages: openFeatures.has('messages') ? { unreadCount, open: panel === 'messages', onOpen: () => setPanel('messages') } : undefined,
+      }}
+      version={{ current: '1.0.0', onOpen: () => goTo('updates') }}
       sidebar={{
         openFeatures,
         entries: sidebarEntries,
@@ -277,14 +283,14 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
         agentsMark: activeId === 'home' ? undefined : home.agentsMark,
         agentsHighlighted: activeId === 'home' && Boolean(home.agentsNotice),
         notice: scenario.notice,
-        openPanel: panel,
+        update: scenario.updateVersion === undefined ? undefined : { version: scenario.updateVersion, onRestart: notYet },
+        accountOpen: panel === 'account',
         onNavigate: (id) => goTo(id, 'sidebar'),
         onBrand: () => goTo('home', 'sidebar'),
         onSearch: () => setDialog('search'),
         onRecharge: () => goTo('recharge'),
         onReloadBalance: () => setBalanceReload('loading'),
         onOpenAccount: () => setPanel('account'),
-        onOpenMessages: () => setPanel('messages'),
         onNoticeAction: notYet,
       }}
     >
@@ -345,7 +351,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
         </Popover>
       )}
       {panel === 'messages' && (
-        <Popover anchor={messagesRef} width={372} label="消息" fromSidebar={popoverSide} onClose={closePanel}>
+        <Popover anchor={messagesRef} width={372} label="消息" onClose={closePanel}>
           <MessagesPanel messages={messages} onOpen={(id) => { closePanel(); goTo(messagePages[id] ?? 'conversation') }} onReadAll={() => setMessages((current) => current.map((message) => ({ ...message, unread: false })))} onShowAll={() => { closePanel(); goTo('messages') }} />
         </Popover>
       )}

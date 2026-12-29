@@ -18,7 +18,8 @@ const profile = { clientRequestId: 'a-1', kind: 'business', title: '示例工作
 const accepted: ReadonlyArray<readonly [string, { input: Read }, Record<string, unknown>]> = [
   ['payments.check', check, { tradeNo: 'USR1' }],
   ['payments.reopen', reopen, { tradeNo: 'USR1' }],
-  ['payments.acknowledge', acknowledge, { tradeNo: 'USR1' }],
+  ['payments.reopen', reopen, { tradeNo: 'USR1', confirm: true }],
+  ['payments.acknowledge', acknowledge, { tradeNo: 'USR1', stage: 'confirming', statusRevision: 3 }],
   ['usage.listRequests', listUsage, { span, page: 1, pageSize: 20 }],
   ['usage.exportRecords', exportRecords, { span, billing: 'balance' }],
   ['invoice.saveProfile', saveProfile, profile],
@@ -38,6 +39,10 @@ describe('billing domain inputs', () => {
 
   it.each([
     ['a missing order number', check, {}],
+    ['an acknowledgement without the observed state', acknowledge, { tradeNo: 'USR1' }],
+    ['an unknown payment stage', acknowledge, { tradeNo: 'USR1', stage: 'paid', statusRevision: 2 }],
+    ['a negative payment revision', acknowledge, { tradeNo: 'USR1', stage: 'success', statusRevision: -1 }],
+    ['implicit price confirmation', reopen, { tradeNo: 'USR1', confirm: 'yes' }],
     ['an order number with a line break', check, { tradeNo: 'USR\n1' }],
     ['an order number that is too long', check, { tradeNo: 'a'.repeat(256) }],
     ['a date that is not a date', listUsage, { span: { from: 'today', to: '2026-12-26' }, page: 1, pageSize: 20 }],

@@ -3211,6 +3211,24 @@ test('feedback opens on the message form and copies what the customer wrote toge
   }
 })
 
+test('feedback keeps the email privacy warning visible while typing with and without a report', async () => {
+  const page = await fixture('page=feedback')
+  try {
+    const contact = page.getByTestId('feedback-contact')
+    const warning = page.getByText('建议填写微信号。无论是否附带报告，复制时都会隐藏部分邮箱地址，客服无法据此回信。', { exact: true })
+    await contact.waitFor()
+    assert.equal(await warning.isVisible(), true)
+    assert.equal(await contact.getAttribute('aria-describedby'), await warning.getAttribute('id'))
+    await contact.fill('visitor@example.invalid')
+    assert.equal(await warning.isVisible(), true)
+    await page.getByTestId('feedback-attach').getByRole('switch').click()
+    assert.equal(await warning.isVisible(), true)
+    assert.equal((await calls(page)).some((call) => call.name === 'copy-feedback-message' || call.name === 'open-support'), false)
+  } finally {
+    await page.close()
+  }
+})
+
 test('feedback still copies what the customer wrote when the diagnostic report cannot be made', async () => {
   const page = await fixture('page=feedback&fail=feedbackReport')
   try {

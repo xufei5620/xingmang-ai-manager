@@ -1,7 +1,9 @@
 import type { AiChatMessage } from '../ai-chat-protocol'
 import { AiAnswerCutOffError } from '../ai-answer-cut-off'
 import { AiChatOnceError, type AiChatService } from '../ai-chat-service'
+import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
 import type { AccountGroupHints } from '../managed-cli-groups'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { modelFamilies, modelFamilyName, orderFamilyGroups, pickFamilyModel, type ModelFamily } from './families'
 
 export interface ModelFamilyOption {
@@ -76,8 +78,8 @@ interface Catalog {
   readonly loadedAt: number
   readonly found: Promise<{
     readonly targets: ReadonlyMap<ModelFamily, ModelTarget>
-    /** 该用的那个分组没读出来的几家。 */
-    readonly unread: ReadonlySet<ModelFamily>
+    /** 每个系列读不到首选分组时的本地提示，不保留服务端原文。 */
+    readonly unread: ReadonlyMap<ModelFamily, string>
   }>
 }
 
@@ -87,20 +89,22 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
 
   async function findTargets() {
     const [groups, hints] = await Promise.all([options.listGroups(), options.loadGroupHints?.().catch(() => null) ?? null])
-    const unread = new Set<ModelFamily>()
-    const listed = new Map<string, Promise<readonly string[] | null>>()
-    function modelsOf(group: string): Promise<readonly string[] | null> {
-      const models = listed.get(group) ?? options.listModels(group).catch(() => null)
+    const unread = new Map<ModelFamily, string>()
+    const listed = new Map<string, Promise<readonly string[]>>()
+    function modelsOf(group: string): Promise<readonly string[]> {
+      const models = listed.get(group) ?? options.listModels(group)
       listed.set(group, models)
       return models
     }
     const targets = new Map<ModelFamily, ModelTarget>()
     for (const family of modelFamilies) {
       for (const group of orderFamilyGroups(groups, family, options.siteId?.(), hints)) {
-        const models = await modelsOf(group)
-        // 没读到就停在这里。换到下一个分组去发，价格可能不一样，客户不知道。
-        if (models === null) {
-          unread.add(family)
+        let models: readonly string[]
+        try {
+          models = await modelsOf(group)
+        } catch (error) {
+          // 历史账号列模型就要用聊天密钥。保留这把的额度提示，不能换到价格可能不同的分组。
+          unread.set(family, error instanceof ChatKeyQuotaExhaustedError ? relayQuotaFailureMessages.keyLimit : unreadReason)
           break
         }
         const model = pickFamilyModel(models, family)
@@ -136,7 +140,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     const { targets, unread } = await loadTargets()
     return modelFamilies.map((family) => {
       const available = targets.has(family)
-      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : unread.has(family) ? unreadReason : '暂未开放' }
+      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : unread.get(family) ?? '暂未开放' }
     })
   }
 
@@ -156,7 +160,8 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     } catch {
       throw new UnattendedModelError('not-sent', 'other', '暂时无法连接 AI 服务，请稍后重试')
     }
-    if (found.unread.has(family)) throw new UnattendedModelError('not-sent', 'other', unreadReason)
+    const failure = found.unread.get(family)
+    if (failure) throw new UnattendedModelError('not-sent', 'other', failure)
     const target = found.targets.get(family)
     if (!target) throw new UnattendedModelError('not-sent', 'unavailable', `当前账号暂时无法使用 ${modelFamilyName(family)}`)
     if (signal.aborted || !isCurrent()) throw new UnattendedModelError('not-sent', 'canceled', '已停止')

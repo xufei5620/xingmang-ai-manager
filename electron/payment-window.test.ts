@@ -7,8 +7,13 @@ vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/p
 
 import fc from 'fast-check'
 import QRCode from 'qrcode'
+import { createPaymentController } from '../xingmang/panels/host/settings/billing/payment-controller'
+import { createAccountWorkGate } from './account-work-gate'
+import { createBillingAdapter } from './adapters/billing'
+import type { BillingPaymentStore, StoredPayment } from './adapters/billing-payment-store'
 import { classifyNetworkFailure } from './network-failure'
-import type { NewApiPaymentForm, NewApiTopupOrderStatus } from './new-api-client'
+import type { NewApiPaymentForm, NewApiTopupInfo, NewApiTopupOrderStatus } from './new-api-client'
+import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
 import {
   PaymentCheckoutRejected,
@@ -366,8 +371,9 @@ describe('drawn QR payment page wording', () => {
   })
 
   it('writes yuan for CNY and keeps any other currency code as it is', () => {
-    expect(formatPaymentQrAmount(12, 'CNY')).toBe('12.00 元')
-    expect(formatPaymentQrAmount(10.2, 'USD')).toBe('10.20 USD')
+    expect(formatPaymentQrAmount(12, 'CNY')).toBe('¥12.00')
+    expect(formatPaymentQrAmount(10.2, 'USD')).toBe('$10.20')
+    expect(formatPaymentQrAmount(10.2, 'EUR')).toBe('10.20 EUR')
   })
 
   it('draws the amount in yuan and the local deadline instead of the raw UTC timestamp', async () => {
@@ -378,9 +384,9 @@ describe('drawn QR payment page wording', () => {
     await harness.controller.openQrCode({ ...qrPayment(), amount: 12, expiresAt })
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
-    expect(html).toContain('<p>金额：<strong>12.00 元</strong></p>')
-    expect(html).toContain('<p>订单号：sub2-qr-1</p>')
-    expect(html).toContain('<p>请在今天 14:35 前完成付款</p>')
+    expect(html).toContain('<strong>¥12.00</strong>')
+    expect(html).toContain('<span>订单号</span><span>sub2-qr-1</span>')
+    expect(html).toContain('请在 <b>今天 14:35</b> 前完成付款')
     expect(html).not.toContain('有效期至')
     expect(html).not.toContain('CNY')
     expect(html).not.toContain(expiresAt)
@@ -392,9 +398,52 @@ describe('drawn QR payment page wording', () => {
     await harness.controller.openQrCode(qrPayment())
     const loaded = harness.window.loadURL.mock.calls[0]![0]
     const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
-    expect(html).toContain('<p>金额：<strong>1.00 元</strong></p>')
+    expect(html).toContain('<strong>¥1.00</strong>')
     expect(html).not.toContain('前完成付款')
     harness.controller.destroy()
+  })
+
+  it('keeps the QR code and order number but shows no guessed amount or currency for an unpriced order', async () => {
+    const harness = createHarness()
+    const { code, tradeNo, expiresAt } = qrPayment()
+    await harness.controller.openQrCode({ code, tradeNo, expiresAt, priceUnknown: true })
+    const loaded = harness.window.loadURL.mock.calls[0]![0]
+    const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
+    expect(html).toContain('>以付款页为准</strong>')
+    expect(html).toContain('<span>订单号</span><span>sub2-qr-1</span>')
+    expect(html).toContain('alt="支付二维码" src="data:image/png;base64,AA=="')
+    expect(html).not.toMatch(/0\.00|CNY|¥|到账/)
+    expect(html).not.toContain(code)
+    harness.controller.destroy()
+  })
+
+  it('writes the channel, the credit and the bonus of this order, and draws the code with a full quiet zone', async () => {
+    const harness = createHarness()
+    vi.mocked(QRCode.toDataURL).mockClear()
+    await harness.controller.openQrCode({ ...qrPayment(), amount: 200, receipt: { method: 'wechat', creditedUsd: 220, bonusUsd: 20 } })
+    const loaded = harness.window.loadURL.mock.calls[0]![0]
+    const html = decodeURIComponent(loaded.slice(loaded.indexOf(',') + 1))
+    expect(html).toContain('微信扫码支付')
+    expect(html).toContain('预计到账 $220.00，含赠送 $20.00')
+    expect(vi.mocked(QRCode.toDataURL).mock.calls[0]?.[1]).toMatchObject({ margin: 4, errorCorrectionLevel: 'M' })
+    harness.controller.destroy()
+  })
+
+  it('does not accept prices mixed with the missing-price flag or an unsafe unpriced QR code', async () => {
+    const harness = createHarness()
+    const { code, tradeNo, expiresAt } = qrPayment()
+    const unknown = { code, tradeNo, expiresAt, priceUnknown: true }
+    for (const invalid of [
+      { ...unknown, amount: 0 },
+      { ...unknown, currency: 'USD' },
+      { ...qrPayment(), priceUnknown: true },
+      { ...unknown, code: 'file:///payment.html' },
+      { ...unknown, tradeNo: 'x'.repeat(256) },
+      { ...unknown, expiresAt: 'bad-date' },
+    ]) {
+      await expect(harness.controller.openQrCode(invalid as never)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    }
+    expect(harness.createWindow).not.toHaveBeenCalled()
   })
 
   it('does not mistake a midnight deadline line for a finished countdown', () => {
@@ -753,6 +802,203 @@ function deferred<T>() {
 describe('authenticated payment order monitoring', () => {
   beforeEach(() => vi.useFakeTimers())
 
+  function expiringQrCheckout(store: BillingPaymentStore) {
+    const pending = deferred<NewApiTopupOrderStatus>()
+    const qr = { ...qrPayment(), expiresAt: new Date(Date.now() + 3_350).toISOString() }
+    const assertReady = () => undefined
+    const client = {
+      capabilities: { supportsBilling: true, supportsSubscriptions: false },
+      getActiveSiteId: () => 'solov-api' as const,
+      getSessionState: () => ({ authenticated: true, account: { userId: 7, username: 'demo', group: null, role: null, quota: null, usedQuota: null } }),
+      getSessionRevision: () => 1,
+      getTopupInfo: async (): Promise<NewApiTopupInfo> => ({
+        onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false,
+        redemptionEnabled: false, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null,
+        minTopup: 1, amountOptions: [1], discounts: {}, topupLink: null, creditMultiplier: 1, rechargeFeeRate: 0,
+        paymentMethods: [{ name: '支付宝', type: 'alipay', provider: 'epay', currency: 'CNY', color: null, icon: null, minTopup: 1 }],
+      }),
+      createTopupPayment: vi.fn(async () => ({ kind: 'qrcode' as const, ...qr })),
+      getTopupOrderStatus: vi.fn<() => Promise<NewApiTopupOrderStatus>>()
+        .mockReturnValueOnce(pending.promise).mockRejectedValue(new Error('offline')),
+      getBalance: vi.fn(async () => ({ quota: 2, usedQuota: 0, quotaPerUnit: 1, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 2 })),
+      quoteTopupAmount: vi.fn(), listTopupOrders: vi.fn(), redeemTopupCode: vi.fn(),
+      transferAffiliateQuota: vi.fn(), listSubscriptionPlans: vi.fn(), getSubscriptionSelf: vi.fn(),
+      updateSubscriptionPreference: vi.fn(), createSubscriptionPayment: vi.fn(), purchaseSubscriptionWithBalance: vi.fn(),
+    }
+    const harness = createHarness(undefined, '', {
+      createOrderStatusReader: tradeNo => createPaymentOrderStatusReader({ client, getSiteId: client.getActiveSiteId, assertReady }, tradeNo),
+    })
+    const readStatus = vi.fn().mockRejectedValue(new Error('offline'))
+    const billing = createBillingAdapter({
+      client, assertReady, accountWork: createAccountWorkGate({ assertReady, revision: client.getSessionRevision }),
+      paymentWindow: harness.controller,
+      payments: { store, readStatus },
+    })
+    harness.onTerminalState.mockImplementation(event => billing.onPaymentTerminal(event))
+    if (!billing.paymentService) throw new Error('payments are off')
+    const onSettled = vi.fn()
+    const page = createPaymentController({
+      payments: billing.paymentService, dismissed: new Map(), readBalance: async () => 2,
+      closePaymentWindow: billing.service.topup.closePaymentWindow, notify: vi.fn(), onKept: vi.fn(), onSettled,
+    })
+    const disconnect = page.connect()
+    const pay = () => page.place(() => billing.service.topup.createTopupPayment({ amount: 1, paymentMethod: 'alipay' }))
+    return { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending }
+  }
+
+  it.each(['before', 'after'])('shows the authenticated receipt once when the customer retries %s the reply that crossed QR expiry', async retry => {
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
+    const { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending } =
+      expiringQrCheckout({ read: async () => [], write: async () => undefined })
+    try {
+      await pay()
+      await vi.advanceTimersByTimeAsync(3_349)
+      expect(client.getTopupOrderStatus).toHaveBeenCalledExactlyOnceWith(qr.tradeNo)
+      expect(harness.controller.isOpen()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(harness.controller.isOpen()).toBe(false)
+      expect(readStatus).toHaveBeenCalledWith(qr.tradeNo)
+      expect(page.getState()).toMatchObject({ open: true, payment: { stage: 'confirming', tradeNo: qr.tradeNo } })
+      page.close()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(page.getState().open).toBe(false)
+      if (retry === 'before') {
+        await pay()
+        expect(client.createTopupPayment).toHaveBeenCalledOnce()
+      }
+      await vi.advanceTimersByTimeAsync(310)
+      pending.resolve('success')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(page.getState()).toMatchObject({ open: true, payment: { stage: 'success', tradeNo: qr.tradeNo } })
+      await pay()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(onSettled).toHaveBeenCalledOnce()
+      expect(client.getTopupOrderStatus).toHaveBeenCalledOnce()
+      expect(client.createTopupPayment).toHaveBeenCalledOnce()
+      expect(harness.createWindow).toHaveBeenCalledOnce()
+      expect(harness.onTerminalState).toHaveBeenCalledTimes(2)
+      expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: qr.tradeNo }, afterClose)
+    } finally {
+      disconnect()
+      billing.dispose()
+      harness.controller.destroy()
+    }
+  })
+
+  it('restores a late QR success after leaving settings and restarting, until that success is dismissed', async () => {
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
+    let saved: StoredPayment[] = []
+    const store: BillingPaymentStore = {
+      read: async () => structuredClone(saved),
+      write: async (_, payments) => { saved = structuredClone([...payments]) },
+    }
+    const before = expiringQrCheckout(store)
+    const { tradeNo } = before.qr
+    try {
+      await before.pay()
+      await vi.advanceTimersByTimeAsync(3_350)
+      expect(before.page.getState()).toMatchObject({ open: true, payment: { tradeNo, stage: 'confirming' } })
+      before.page.close()
+      before.disconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(saved).toMatchObject([{ tradeNo, acknowledged: true }])
+      before.pending.resolve('success')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(before.harness.onTerminalState).toHaveBeenLastCalledWith({ tradeNo, status: 'success' }, afterClose)
+      expect(before.onSettled).not.toHaveBeenCalled()
+      expect(before.client.createTopupPayment).toHaveBeenCalledOnce()
+    } finally {
+      before.billing.dispose()
+      before.harness.controller.destroy()
+    }
+
+    // 付款窗口和页面都重建，离线时也只有上一次写下的那份结果可用。
+    const after = expiringQrCheckout(store)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(after.page.getState()).toMatchObject({ open: true, payment: { tradeNo, stage: 'success', acknowledged: false, canReopen: false } })
+      await after.pay()
+      expect(after.onSettled).toHaveBeenCalledOnce()
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(after.harness.createWindow).not.toHaveBeenCalled()
+      expect(after.readStatus).not.toHaveBeenCalled()
+      expect(saved).toMatchObject([{ tradeNo, receipt: 'success', acknowledged: false }])
+      after.page.close()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(saved).toEqual([])
+      expect(after.page.getState()).toMatchObject({ open: false, payment: null })
+    } finally {
+      after.disconnect()
+      after.billing.dispose()
+      after.harness.controller.destroy()
+    }
+  })
+
+  it.each(['network', 'pending', 'stale'])('releases the QR checkout guard after a late %s result', async result => {
+    const pending = deferred<NewApiTopupOrderStatus>()
+    const reader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockReturnValueOnce(pending.promise).mockResolvedValue('success')
+    const { controller, onTerminalState } = createHarness(undefined, '', { createOrderStatusReader: () => reader })
+    await controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 3_350).toISOString() })
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(controller.hasPendingQrCheck()).toBe(true)
+    expect(reader).toHaveBeenCalledOnce()
+    if (result === 'pending') pending.resolve('pending')
+    else pending.reject(result === 'stale' ? new RealmAccountError('STALE') : new Error('offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(controller.hasPendingQrCheck()).toBe(false)
+    expect(onTerminalState).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(5_000)
+    if (result === 'stale') {
+      expect(reader).toHaveBeenCalledOnce()
+      expect(onTerminalState).toHaveBeenCalledOnce()
+    } else {
+      expect(reader).toHaveBeenCalledTimes(2)
+      expect(onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+    }
+  })
+
+  it('keeps the original follow-up limit even if the pre-expiry query never finishes', async () => {
+    const pending = deferred<NewApiTopupOrderStatus>()
+    const { controller, onTerminalState } = createHarness(undefined, '', { createOrderStatusReader: () => () => pending.promise })
+    await controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 3_350).toISOString() })
+    await vi.advanceTimersByTimeAsync(3_350 + paymentFollowUpMaxMs)
+    expect(controller.hasPendingQrCheck()).toBe(false)
+    expect(onTerminalState).toHaveBeenLastCalledWith({ status: 'unconfirmed', tradeNo: 'sub2-qr-1' }, afterClose)
+    pending.resolve('success')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onTerminalState).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['replace', 'switch', 'resume', 'destroy'] as const)('drops the pending QR receipt after expiry on %s', async action => {
+    const pending = deferred<NewApiTopupOrderStatus>()
+    const reader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockReturnValueOnce(pending.promise).mockResolvedValue('pending')
+    const first = createHarness()
+    const second = createHarness()
+    const onTerminalState = vi.fn()
+    const controller = createPaymentWindowController({
+      createWindow: vi.fn().mockReturnValueOnce(first.window).mockReturnValueOnce(second.window),
+      createOrderStatusReader: () => reader, onTerminalState,
+    })
+    await controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 3_350).toISOString() })
+    await vi.advanceTimersByTimeAsync(3_350)
+    expect(reader).toHaveBeenCalledOnce()
+    expect(first.window.destroy).toHaveBeenCalledOnce()
+    if (action === 'replace') await controller.openQrCode(qrPayment('next'))
+    else if (action === 'destroy') controller.destroy()
+    else {
+      controller.suspend('solov-api:7')
+      controller.resume(action === 'switch' ? 'solov-api:8' : 'solov-api:7')
+    }
+    expect(controller.hasPendingQrCheck()).toBe(false)
+    pending.resolve('success')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true }, { afterClose: false, autoClosed: 'time-limit' },
+    )
+    expect(second.window.destroy).not.toHaveBeenCalled()
+    controller.destroy()
+  })
+
   it('closes a static QR window only when the account backend confirms this order settled', async () => {
     const reader = vi.fn<() => Promise<NewApiTopupOrderStatus>>()
       .mockResolvedValueOnce('pending').mockResolvedValue('success')
@@ -902,6 +1148,118 @@ describe('authenticated payment order monitoring', () => {
       { afterClose: false, autoClosed: 'time-limit' },
     )
     expect(harness.window.destroy).toHaveBeenCalledOnce()
+    harness.controller.destroy()
+  })
+
+  it('never opens an already expired QR page and still accepts a late settlement', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now()).toISOString() })
+    expect(harness.createWindow).not.toHaveBeenCalled()
+    expect(harness.controller.isOpen()).toBe(false)
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it('does not load a QR page that expired during proxy setup', async () => {
+    const harness = createHarness()
+    const expiry = Date.now() + 125
+    harness.session.setProxy.mockImplementationOnce(async () => {
+      vi.setSystemTime(expiry)
+      return undefined
+    })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1' }, { afterClose: false, autoClosed: 'time-limit' },
+    )
+  })
+
+  it('does not leave an expired QR order waiting on a stalled proxy setup', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const started = deferred<void>()
+    const proxy = deferred<undefined>()
+    harness.session.setProxy.mockImplementationOnce(() => {
+      started.resolve()
+      return proxy.promise
+    })
+    const settled = vi.fn()
+    const opening = harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 200).toISOString() }).then(settled)
+    await started.promise
+    await vi.advanceTimersByTimeAsync(200)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(settled).toHaveBeenCalledOnce()
+    proxy.resolve(undefined)
+    await opening
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it.each(['ready-to-show', 'fallback'])('rechecks QR expiry at %s even if the clock jumped past a pending timer', async (signal) => {
+    const harness = createHarness()
+    const expiry = Date.now() + 60_000
+    harness.window.loadURL.mockImplementationOnce(async () => {
+      if (signal === 'ready-to-show') {
+        vi.setSystemTime(expiry)
+        harness.windowEvents.get('ready-to-show')!()
+      }
+    })
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    if (signal === 'fallback') {
+      await vi.advanceTimersByTimeAsync(paymentWindowShowFallbackMs - 1)
+      vi.setSystemTime(expiry)
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(harness.window.focus).not.toHaveBeenCalled()
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1' }, { afterClose: false, autoClosed: 'time-limit' },
+    )
+  })
+
+  it('closes a visible QR page between inspection ticks and keeps confirming the same order', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const expiry = Date.now() + 1_375
+    await harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(expiry).toISOString() })
+    expect(harness.window.show).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1_374)
+    expect(harness.window.destroy).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+    expect(harness.onTerminalState).toHaveBeenCalledTimes(2)
+  })
+
+  it('finishes opening at QR expiry even if the first navigation is still waiting', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'pending' })
+    const load = deferred<void>()
+    const started = deferred<void>()
+    harness.window.loadURL.mockImplementationOnce(() => {
+      started.resolve()
+      return load.promise
+    })
+    const opening = harness.controller.openQrCode({ ...qrPayment(), expiresAt: new Date(Date.now() + 300).toISOString() })
+    await started.promise
+    await vi.advanceTimersByTimeAsync(300)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    load.reject(new Error('ERR_ABORTED'))
+    await expect(opening).resolves.toBeUndefined()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'sub2-qr-1', confirming: true },
+      { afterClose: false, autoClosed: 'time-limit' },
+    )
     harness.controller.destroy()
   })
 

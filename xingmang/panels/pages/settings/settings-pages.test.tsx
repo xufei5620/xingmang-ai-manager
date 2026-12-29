@@ -1,17 +1,78 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { previewLegalDocuments } from '../../fixtures/login'
 import { ApiKeysPage } from './ApiKeysPage'
-import { DataPage, type DataDialog } from './DataPage'
+import { ConversationPage } from './ConversationPage'
+import { DataPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
-import { describeUpdate, UpdatePage } from './UpdatePage'
+import { describeUpdate, UpdatePage, type UpdateState } from './UpdatePage'
 import { KeyboardPage } from './KeyboardPage'
+import { NetworkPage } from './NetworkPage'
 import { settleAction } from './use-settings-action'
 
 function doNothing() {}
 
 describe('update actions', () => {
+  function drawPaused(state: UpdateState, rollbackRecordUnreadable = false) {
+    return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      pausedAfterRollback rollbackRecordUnreadable={rollbackRecordUnreadable}
+      installNote="安装时需要确认" downloadAutomatically runningTaskCount={0}
+      onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+  }
+
+  it('explains why automatic updates are paused, without hiding the manual check', () => {
+    const html = drawPaused({ status: 'current' })
+    expect(html).toContain('已暂停自动更新')
+    expect(html).toContain('装回旧版')
+    expect(html).toContain('当前版本 v1.0.0')
+    expect(html).toContain('检查更新</button>')
+    expect(html).not.toContain('启动时检查更新')
+    expect(html).not.toMatch(/最新版本|自动下载更新/)
+  })
+
+  it('offers no automatic update controls or installation promises while paused', () => {
+    for (const unreadable of [false, true]) {
+      const html = drawPaused({ status: 'current' }, unreadable)
+      expect(html).toContain('您仍可手动更新')
+      expect(html).not.toMatch(/role="switch"|自动安装/)
+    }
+  })
+
+  it('does not claim a rollback when the version history cannot be read', () => {
+    const html = drawPaused({ status: 'current' }, true)
+    expect(html).toContain('无法确认上次运行的版本')
+    expect(html).not.toMatch(/装回旧版|最新版本/)
+  })
+
+  it('keeps manual actions, errors and the Mac notice visible without promising a silent install', () => {
+    const offer = drawPaused({ status: 'available', version: '1.0.1' })
+    expect(offer).toContain('有新版本 v1.0.1')
+    expect(offer).toContain('下载更新')
+    const ready = drawPaused({ status: 'ready', version: '1.0.1' })
+    expect(ready).toContain('更新已下载')
+    expect(ready).toContain('1.0.1')
+    expect(ready).toContain('重启更新')
+    expect(ready).toContain('安装时需要确认')
+    expect(ready).not.toMatch(/重启后完成|重启后生效/)
+    expect(drawPaused({ status: 'check-failed', message: '网络中断' })).toContain('网络中断')
+  })
+
+  it('describes automatic installation as well as downloads', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('启动、空闲或退出时自动安装')
+  })
+
+  it('keeps manual checks and automatic downloads without offering to disable startup checks', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically={false} runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('检查更新</button>')
+    expect(html).toContain('aria-label="自动下载更新"')
+    expect(html).not.toContain('aria-label="启动时检查更新"')
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {
@@ -19,7 +80,7 @@ describe('update actions', () => {
         failedStep: step === 'install' ? 'install' as const : undefined,
       }
       return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
-        checkOnStart downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
+        downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
         onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     }
     const html = draw(true)
@@ -44,14 +105,89 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
-function drawData(change: { onReadLicenses?: () => Promise<{ ok: true; text: string }>; initialDialog?: DataDialog }): string {
-  return renderToStaticMarkup(<DataPage {...change} storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
+function drawWork(unavailable: string[] = []): string {
+  return renderToStaticMarkup(<ConversationPage providers={[]} defaultCandidateIds={[]} defaultProviderId="" selections={{}}
+    work={{ folderLabel: '示例项目', instructions: '', omitAiSignature: false, autoUpdateTools: false }} unavailable={unavailable}
+    onDefaultProviderChange={doNothing} onSelectionChange={doNothing} onWorkChange={doNothing} onPickFolder={doNothing}
+    onInstructionsDraftChange={doNothing} onSaveInstructions={succeed} />)
+}
+
+function drawData(change: Partial<Parameters<typeof DataPage>[0]> = {}): string {
+  return renderToStaticMarkup(<DataPage storage={null} backups={[]} backupLimit={30} sendErrorReports={false} shareUsageStatistics={false} {...change} onCleanUp={succeed} onPrivacyChange={doNothing} onOpenLogs={doNothing} backupHandlers={{ onRestore: succeed, onBackUpNow: succeed }} />)
 }
 
 describe('settings pages', () => {
-  it('offers the open source licenses only when they can be read, and never through a dead dialog', () => {
-    expect(drawData({ initialDialog: 'licenses' })).not.toContain('开源许可')
-    expect(drawData({ onReadLicenses: async () => ({ ok: true, text: '' }) })).toContain('查看开源许可')
+  it('explains which two existing switches control automatic problem reports', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
+    expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
+    expect(html).toContain('出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。')
+    expect(html.match(/role="switch"/g)).toHaveLength(2)
+    expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
+    expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')
+  })
+
+  it('does not treat an unavailable usage preference as a working on switch', () => {
+    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true, usageUnavailable: true })
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).not.toContain('aria-label="匿名使用统计"')
+    expect(html).toContain('aria-label="自动发送错误报告"')
+  })
+
+  it('never shows a fallback value as a readable error reporting preference', () => {
+    for (const usageUnavailable of [false, true]) {
+      const html = drawData({ reportsUnavailable: true, usageUnavailable, sendErrorReports: false, shareUsageStatistics: true })
+      expect(html).not.toContain('aria-label="自动发送错误报告"')
+      expect(html.includes('aria-label="匿名使用统计"')).toBe(!usageUnavailable)
+      expect(html).toContain('暂时读不到')
+      expect(html).toContain('设置恢复前不会自动发送问题报告。')
+      expect(html).not.toContain('问题自动上报已关闭')
+    }
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('waits for confirmation before saying reporting is off while saving %s', (key) => {
+    const html = drawData({ savingPrivacy: [key] })
+    expect(html).toContain('正在保存隐私设置')
+    expect(html).not.toContain('问题自动上报已关闭')
+  })
+
+  it('shows the progress of a readable switch even if the other one is unavailable', () => {
+    const html = drawData({ usageUnavailable: true, savingPrivacy: ['sendErrorReports'] })
+    expect(html).toContain('正在保存')
+    expect(html).toContain('暂时读不到匿名使用统计设置')
+    expect(html).toContain('设置恢复前不会自动发送问题报告。')
+  })
+
+  it('keeps logs and available legal documents on the privacy page without a license row', () => {
+    const html = drawData({ legalDocuments: previewLegalDocuments })
+    expect(html).toContain('查看运行日志')
+    expect(html).toContain('查看用户协议和隐私政策')
+    expect(html).not.toContain('开源许可')
+    expect(drawData()).not.toContain('查看用户协议和隐私政策')
+  })
+
+  it('limits the signature preference to the managed and built-in Claude tools', () => {
+    expect(drawWork()).toContain('仅对星芒配置的 Claude Code 和内置 Claude 对话生效')
+    expect(drawWork(['omitAiSignature'])).not.toContain('不添加 AI 署名')
+  })
+
+  it('separates a pending route choice from automatic failover and names the affected downloads', () => {
+    function network(pending: boolean) {
+      return renderToStaticMarkup(<NetworkPage preferences={{ route: 'route-2', remindRestart: true, downloadSource: 'domestic' }} routePending={pending} onChange={doNothing} />)
+    }
+    const html = network(true)
+    expect(html).toContain('仍用原线路')
+    expect(html).toContain('重启星芒后生效')
+    expect(html).toContain('自动切换线路')
+    expect(html).toMatch(/命令行工具.*DeepSeek.*Node.js.*Git/)
+    expect(html).toContain('不影响星芒更新、桌面应用和 Python')
+    expect(network(false)).not.toContain('仍用原线路')
+  })
+
+  it('distinguishes the command line and plugin folder from home chat and coding projects', () => {
+    const html = drawWork()
+    expect(html).toContain('示例项目')
+    expect(html).toContain('命令行工具和插件')
+    expect(html).toContain('首页对话和智能编程需单独选择')
   })
 
   it('tells reading, failed and empty apart in the key list', () => {
@@ -98,10 +234,18 @@ describe('settings pages', () => {
 })
 
 describe('custom instructions', () => {
+  it('accepts suggestions up to two thousand Unicode characters including the separator', () => {
+    const previousLimit = '字'.repeat(1498)
+    expect(appendInstruction(previousLimit, '代码附带注释')).toBe(previousLimit + '；代码附带注释')
+    const draft = '字'.repeat(1998)
+    expect(appendInstruction(draft, '🌟')).toBe(draft + '；🌟')
+    expect(appendInstruction(draft, '🌟好')).toBe(draft)
+  })
+
   it('joins sentences with one separator and leaves the text alone when it would not fit', () => {
     expect(appendInstruction('', '使用中文回答')).toBe('使用中文回答')
     expect(appendInstruction('使用中文回答。', '代码附带注释')).toBe('使用中文回答；代码附带注释')
-    const full = '字'.repeat(1498)
+    const full = '字'.repeat(1998)
     expect(appendInstruction(full, '代码附带注释')).toBe(full)
   })
 })

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { STORAGE_FOLDER_STATES, type StorageSnapshot } from '../../../core/storage-contract'
-import { describePlace, formatSpace, movePercent } from './storage-copy'
+import { describeFoundTitle, describePlace, formatSpace, movePercent } from './storage-copy'
 import { StorageFolderCard } from './StorageFolderSection'
 
 const ready: StorageSnapshot = {
@@ -30,6 +30,13 @@ describe('storage folder', () => {
     expect(html).toContain('找回原文件夹')
   })
 
+  it('says that the disk may not be connected when the folder cannot be found', () => {
+    const html = draw({ state: 'unavailable', displayLocation: '星芒AI素材' })
+    expect(html).toContain('未找到素材文件夹')
+    expect(html).toContain('原文件夹：星芒AI素材。硬盘可能没有接上，或文件夹已被移动、改名')
+    expect(html).not.toContain('保存在此处')
+  })
+
   it('offers exactly what works in each state', () => {
     expect(Object.fromEntries(STORAGE_FOLDER_STATES.map((state) => [state, buttons(draw({ state }))]))).toEqual({
       checking: [],
@@ -53,9 +60,20 @@ describe('storage folder', () => {
   })
 
   it('offers the folder of an earlier installation first', () => {
-    const html = draw({ state: 'missing', earlierFolder: { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 36, missingWorks: 0 } })
+    const html = draw({ state: 'missing', earlierFolder: { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 36, boards: 0, missingWorks: 0 } })
     expect(html).toContain('D 盘 · 星芒AI素材，36 件作品。如果后来换过文件夹，请选后来那个')
     expect(buttons(html)).toEqual(['选择其他位置', '继续使用'])
+  })
+
+  it('counts the canvases of a found folder too, and never calls it empty when they could not be counted', () => {
+    const found = { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 3, boards: 1, missingWorks: 0 }
+    expect(describeFoundTitle(found)).toBe('找到 3 件作品、1 个画布')
+    expect(describeFoundTitle({ ...found, works: 0 })).toBe('找到 1 个画布')
+    expect(describeFoundTitle({ ...found, boards: null })).toBe('找到 3 件作品')
+    expect(describeFoundTitle({ ...found, works: 0, boards: 0 })).toBe('这个文件夹里还没有作品')
+    expect(describeFoundTitle({ ...found, works: 0, boards: null })).toBe('找到素材文件夹')
+    expect(draw({ state: 'missing', earlierFolder: found })).toContain('D 盘 · 星芒AI素材，3 件作品、1 个画布。如果后来换过文件夹')
+    expect(draw({ state: 'missing', earlierFolder: { ...found, works: 0, boards: null } })).toContain('D 盘 · 星芒AI素材。如果后来换过文件夹')
   })
 
   it('lets the customer move a changed work only after it was named', () => {

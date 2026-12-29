@@ -7,7 +7,7 @@ import { FailureLine, ProgressBar } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useSettingsAction } from '../settings/use-settings-action'
 import { ChooseFolderDialog } from './ChooseFolderDialog'
-import { describeProgress, formatSpace, movePercent, noticeableCopyBytes, summarizeFolder, type StorageFolderService } from './storage-copy'
+import { describeFoundTitle, describeProgress, formatSpace, movePercent, noticeableCopyBytes, summarizeFolder, type StorageFolderService } from './storage-copy'
 import './storage.css'
 
 interface StorageFolderSectionProps {
@@ -261,7 +261,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
             </>
           )}
         >
-          <h2>找到 {found.works} 件作品</h2>
+          <h2>{describeFoundTitle(found)}</h2>
           <p>{found.displayLocation}</p>
           {found.missingWorks > 0 && <p>这个文件夹较早，缺少后来的 {found.missingWorks} 件作品。如有更新的文件夹，请选择那一个。</p>}
           <FailureLine message={failure} />

@@ -72,6 +72,9 @@ export class AccountSourceServiceUnavailableError extends Error {
   }
 }
 
+/** 还原失败时不能再断言原配置有效。智能体页要能独立于底层报错给出恢复入口。 */
+export class AccountSourceRollbackError extends Error {}
+
 /**
  * 这些层的失败说明「刚写进去的配置本身用不了」（unconfigured 在刚写完之后出现，
  * 同样说明写入没有落到 CLI 真正读的地方），留着只会让用户打开工具就报错，
@@ -171,9 +174,8 @@ export async function switchAccountSource(
   }
 
   function failure(prefix: string, rollbackFailure: string | null): Error {
-    return new Error(rollbackFailure
-      ? `${prefix}自动恢复也未完成（${rollbackFailure}），请在${uiPageNames().backups}中恢复切换前的备份。`
-      : `${prefix}已恢复到切换前的配置。`)
+    if (rollbackFailure === null) return new Error(`${prefix}已恢复到切换前的配置。`)
+    return new AccountSourceRollbackError(`${prefix}自动恢复也未完成（${rollbackFailure}），请在${uiPageNames().backups}中恢复切换前的备份。`)
   }
 
   /** 检测失败不影响切换结果：退回旧说法，照样提醒一句。 */

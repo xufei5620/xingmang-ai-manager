@@ -281,6 +281,26 @@ describe('tray summary and native menu', () => {
 })
 
 describe('native tray lifecycle', () => {
+  it.each(['win32', 'darwin'] as const)('can switch the trial interface before sign-in on %s', (platform) => {
+    const onSwitchUi = vi.fn()
+    const { controller, runtime } = fixture({
+      platform,
+      getSnapshot: () => ({ installedTools: [], signedIn: false, accountLabel: null }),
+      offeredPages: ['topup', 'settings', 'updates'],
+      accountPages: ['topup'],
+      offersToolLaunch: false,
+      uiSwitchLabel: '切回经典界面',
+      onSwitchUi,
+    })
+    expect(controller.available).toBe(true)
+    expect(runtime.createTray).toHaveBeenCalledOnce()
+    const menu = vi.mocked(runtime.buildMenu).mock.calls.at(-1)![0]
+    expect(menu.find((item) => item.label === '切回经典界面')?.enabled).not.toBe(false)
+    click(menu, '切回经典界面')
+    expect(onSwitchUi).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
   it('selects real 16/32px resources and uses macOS template variants', () => {
     const windows = fixture()
     expect(windows.runtime.createImage).toHaveBeenCalledExactlyOnceWith('/assets/tray-16.png', '/assets/tray-32.png', false)

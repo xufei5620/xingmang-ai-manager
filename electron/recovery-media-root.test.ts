@@ -272,6 +272,32 @@ describe('recovery media root', () => {
     await expect(assertRecoveryRoot(root)).rejects.toThrow()
   })
 
+  it('only finishes an interrupted object row for an exact prepared item under the writer guard', async () => {
+    const f = fixture()
+    const root = await f.resolve()
+    const stem = path.join(path.dirname(f.item), '.' + path.basename(f.item))
+    const staged = stem + '.' + otherId + '.tmp'
+    save(f.item, { ...f.entry, deleted: true })
+    fs.linkSync(f.item, staged)
+    const guard = vi.fn()
+    await expect(assertRecoveryPublishable(root, deliveryId, asset, guard)).rejects.toThrow()
+    expect(fs.lstatSync(staged).nlink).toBe(2)
+    save(f.item, f.entry)
+    await expect(resolveRecoveryAsset(root, deliveryId, asset)).rejects.toThrow()
+    await expect(assertRecoveryPublishable(root, deliveryId, asset)).rejects.toThrow()
+    await expect(assertRecoveryPublishable(root, deliveryId, asset, () => { throw new Error('切号') })).rejects.toThrow()
+    save(stem + '.bak', f.entry)
+    await expect(assertRecoveryPublishable(root, deliveryId, asset, guard)).rejects.toThrow()
+    expect(fs.lstatSync(staged).nlink).toBe(2)
+    fs.unlinkSync(stem + '.bak')
+
+    await assertRecoveryPublishable(root, deliveryId, asset, guard)
+    expect(guard).toHaveBeenCalled()
+    expect(fs.existsSync(staged)).toBe(false)
+    expect(fs.lstatSync(f.item).nlink).toBe(1)
+    expect(await resolveRecoveryAsset(root, deliveryId, asset)).toBe(f.file)
+  })
+
   it('binds the returned handle to the original account lease and original index directory', async () => {
     const f = fixture()
     let active = true

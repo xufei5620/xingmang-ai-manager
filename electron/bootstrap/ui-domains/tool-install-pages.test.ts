@@ -10,6 +10,7 @@ import type { RendererMessageTarget } from '../../system-service'
 import type { AgentToolId, AgentToolStatus } from '../../ui-bridge/core/agents-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { FirstRunInstallState } from '../../ui-bridge/core/first-run-contract'
+import { usageEventForOperation, type UsageOperation } from '../../usage-stats'
 import { createAgentsRuntime } from './agents'
 import { createFirstRunRuntime } from './first-run'
 import type { UiDomainEnvironment } from './types'
@@ -123,6 +124,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     id, displayName, homepageFeatured: true, availability: !computer.online ? 'unavailable' : computer.installed.has(tool) ? 'ready' : 'not-installed', billingSource: { activeSource: 'xingmang-account' },
   })
   const notifyWhenAway = vi.fn((_notice: CustomerNotification) => 'requested' as const)
+  const observeOperation = vi.fn((operation: UsageOperation) => usageEventForOperation(operation))
   const environment = {
     platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null, notifyWhenAway,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
@@ -131,7 +133,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     accountWork: { queue: () => ({ signal: new AbortController().signal, run: <T>(operation: () => Promise<T>) => operation(), isCurrent: () => true, release: () => undefined }) },
     accountSessionReady: new Promise(() => undefined),
     billing: { service: { subscribe: () => () => undefined } },
-    hostOptions: { externalShell: { openPath: vi.fn() } },
+    hostOptions: { externalShell: { openPath: vi.fn() }, observeOperation },
     launch: { hadPriorRun: computer.openedBefore, currentVersion: '1.0.0', installedRelease: { justUpdated: false, previousVersion: null } },
   } as unknown as UiDomainEnvironment
   const home = createFirstRunRuntime(environment, {
@@ -190,10 +192,102 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     return seen
   }
   const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
-  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, quit }
+  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
+  it.each(['home', 'agents'] as const)('counts only the final failure on the page that owns the install (%s)', async (page) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      if (page === 'agents') await app.agents.service.install({ toolIds: ['codex'] })
+      else await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      const install = app.installs[0]
+      for (const percent of [15, 20]) install.target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent })
+      expect(app.observeOperation).not.toHaveBeenCalled()
+      install.fail(new Error('read ECONNRESET https://private.invalid/'))
+      await vi.waitFor(() => expect(app.told()).toEqual(['Codex 未能安装']))
+      await app.onHome()
+      await app.onAgents('codex')
+      expect(app.observeOperation.mock.results.map(({ value }) => value)).toEqual([
+        { kind: 'install', target: 'codex', category: 'network', detail: { step: 'download', reason: 'interrupted' } },
+      ])
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it.each([
+    ['failed', 'ready', ['codex']],
+    ['failed', 'failed', ['codex', 'claude']],
+    ['cancelled', 'ready', []],
+    ['ready', 'ready', []],
+  ] as const)('counts each home install once after switching from Codex (%s) to Claude Code (%s)', async (first, second, failed) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs.map(({ name }) => name)).toEqual(['codex']))
+      const codex = app.installs[0]
+      codex.target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 20 })
+      await app.home.service.retryDefaultToolInstall({ providerId: 'claude' })
+      await vi.waitFor(async () => expect(await app.onAgents('claude')).toMatchObject({ kind: 'running' }))
+      expect(await app.onAgents('codex')).toMatchObject({ kind: 'running', step: 'download' })
+      if (first === 'cancelled') {
+        expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({ ok: true })
+      } else if (first === 'failed') codex.fail(new Error('read ECONNRESET'))
+      else codex.finish()
+
+      await vi.waitFor(() => expect(app.installs.map(({ name }) => name)).toEqual(['codex', 'claude']))
+      expect((await app.onHome()).providerId).toBe('claude')
+      const claude = app.installs[1]
+      claude.target.send('cli:install-progress', { provider: 'claude', stage: 'download', percent: 10 })
+      if (second === 'failed') claude.fail(new Error('read ECONNRESET'))
+      else claude.finish()
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'claude', phase: second }))
+      expect(app.observeOperation.mock.results.map(({ value }) => value)).toEqual(failed.map((target) => ({
+        kind: 'install', target, category: 'network', detail: { step: 'download', reason: 'interrupted' },
+      })))
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it.each([
+    ['home', 'needs-restart'], ['agents', 'needs-restart'],
+    ['home', 'network'], ['agents', 'network'],
+  ] as const)('counts DeepSeek download failures but not required restarts (%s, %s)', async (page, reason) => {
+    const app = openApp(createComputer())
+    try {
+      await app.detected()
+      if (page === 'agents') await app.agents.service.install({ toolIds: ['deepseek'] })
+      else await app.onHome()
+      await vi.waitFor(() => expect(app.installs.map(({ name }) => name)).toEqual(['deepseek']))
+      const install = app.installs[0]
+      const restart = reason === 'needs-restart'
+      if (restart) install.target.send('runtime:node-install-progress', { phase: 'installing' })
+      else install.target.send('harness:install-progress', { phase: 'downloading', percent: 20 })
+      install.fail(new Error(restart ? '请重启电脑后再安装 DeepSeek Harness' : 'read ECONNRESET'))
+      if (page === 'agents') {
+        await vi.waitFor(async () => expect(await app.onAgents('deepseek')).toMatchObject({ kind: 'failed', reason }))
+      } else {
+        await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: restart ? 'needs-restart' : 'failed' }))
+      }
+      expect(app.observeOperation.mock.results.map(({ value }) => value)).toEqual(restart ? [] : [
+        { kind: 'install', target: 'deepseek', category: 'network', detail: { step: 'download', reason: 'interrupted' } },
+      ])
+    } finally {
+      await app.quit()
+    }
+  })
+
   it.each(['home', 'agents'] as const)('keeps both pages informed while a cancelled system installer finishes (%s)', async (page) => {
     const app = openApp(createComputer())
     let finish!: () => void
@@ -654,6 +748,7 @@ describe('installing a tool while two pages show it', () => {
     expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toEqual({ ok: true, data: { accepted: true } })
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'codex', phase: 'idle', failureKind: null }))
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toEqual({ kind: 'not-installed' }))
+    expect(app.observeOperation).not.toHaveBeenCalled()
     await app.quit()
   })
 

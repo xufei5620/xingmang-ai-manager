@@ -27,7 +27,7 @@ export interface NativeChatStreamOptions {
 export type NativeChatStreamResult =
   | { status: 'completed' }
   | { status: 'stopped'; reason: ChatTurnStopReason }
-  | { status: 'failed'; reason: ChatTurnStopReason; error: UiDomainError<ChatErrorCode> }
+  | { status: 'failed'; reason?: ChatTurnStopReason; error: UiDomainError<ChatErrorCode> }
 
 export interface NativeChatStream {
   start(): void
@@ -179,8 +179,9 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
   }
 
   function append(lane: Lane, delta: string): void {
+    // 换行和缩进要原样拼回正文，但单独一个换行不能把网关拒绝变成“已有进度”。
+    progress ||= /\S/.test(delta)
     if (!delta || truncated.has(lane)) return
-    progress = true
     const state = lanes[lane]
     const buffered = pending.get(lane) ?? ''
     const room = MAX_LANE_CHARS - state.accepted

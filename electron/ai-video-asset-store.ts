@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomBytes as nodeRandomBytes } from 'node:crypto'
+import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto'
 import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile, writeAtomicSafeBinaryFile } from './safe-local-data'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
@@ -8,6 +8,10 @@ import { scopedLocalAssetId } from './content-addressed-asset'
 import { inspectIsoBmffMediaMetadata, readIsoBmffMetadataBoxes, readTopLevelBoxHeader } from './media-container-metadata'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
+import {
+  assetPublicationDirectory, discardAssetStage, publishAssetStage, resumeAssetPublication, storeAssetBytes,
+  type AssetPublicationWarning,
+} from './ai-asset-publication'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { assertRecoveryPath } from './recovery-files'
 import { assertMutableAssetId, hasRecoveryVideoPrefix, recoveryDeliveryId } from './recovery-video-id'
@@ -87,6 +91,9 @@ export interface AiStoredVideoAssetListItem extends AiStoredVideoAsset {
 
 export interface AiVideoAssetStoreOptions {
   outputRoot: string
+  /** Private main-process journal directory for isolated store fixtures. */
+  publicationDirectory?: string
+  onPublicationRecordUnavailable?: AssetPublicationWarning
   now?: () => Date
   randomBytes?: (size: number) => Buffer
   maximumVideoBytes?: number
@@ -346,6 +353,8 @@ export async function readVideoRange(handle: fs.promises.FileHandle, totalBytes:
 
 export class AiVideoAssetStore {
   private readonly outputRoot: string
+  private readonly publicationDirectory?: string
+  private readonly onPublicationRecordUnavailable?: AssetPublicationWarning
   private readonly now: () => Date
   private readonly randomBytes: (size: number) => Buffer
   private readonly maximumVideoBytes: number
@@ -356,6 +365,8 @@ export class AiVideoAssetStore {
 
   constructor(options: AiVideoAssetStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
+    this.publicationDirectory = assetPublicationDirectory(options.publicationDirectory)
+    this.onPublicationRecordUnavailable = options.onPublicationRecordUnavailable
     this.locator = new OwnedAssetLocator({ outputRoot: this.outputRoot, extensions: ['mp4'], label: FILE_LABEL })
     this.now = options.now ?? (() => new Date())
     this.randomBytes = options.randomBytes ?? nodeRandomBytes
@@ -401,7 +412,7 @@ export class AiVideoAssetStore {
    * 受控流式导出会话：在当前账号日期目录下独占创建 0o600 临时文件，按块（≤ 4 MB）随机/顺序写入，
    * 总大小严控在 maximumVideoBytes（默认 512 MB）以内；finish() 时 sync 后直接从句柄流式校验 ftyp 魔数
    * 与 ISO-BMFF 元数据（绝不把 512 MB 整文件读回内存），原子 link 到最终位置并删除临时文件；
-   * 任意出错或 abort() 必定关句柄并清理临时文件，0 残留。
+   * 发布前失败或取消只清本次临时文件。已发布但清理中断时保留原件，重开核对后收尾。
    */
   async beginComposedWrite(userId: number): Promise<AiVideoComposedWriteSession> {
     assertUserId(userId)
@@ -423,11 +434,15 @@ export class AiVideoAssetStore {
       ensureSafeDataDirectory(directory, FILE_LABEL)
       handle = await fs.promises.open(temporaryPath, 'wx+', 0o600)
     } catch (error) {
-      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
       throw new Error('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服', { cause: error })
     }
 
     const maximumBytes = this.maximumVideoBytes
+    const publicationDirectory = this.publicationDirectory
+    const onPublicationRecordUnavailable = this.onPublicationRecordUnavailable
+    // Sequential downloads need no second pass over the video. Editors can
+    // seek back to patch headers; only then hash the finished file in chunks.
+    let sequential = publicationDirectory ? createHash('sha256') : undefined
     const maximumChunkBytes = MAXIMUM_VIDEO_STREAM_CHUNK_BYTES
     const locator = this.locator
     let totalBytes = 0
@@ -437,8 +452,7 @@ export class AiVideoAssetStore {
     const closeAndRemoveTemp = async (): Promise<void> => {
       const active = handle
       handle = null
-      if (active) await active.close().catch(() => undefined)
-      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
+      if (active) await discardAssetStage(temporaryPath, active)
     }
 
     const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -472,6 +486,8 @@ export class AiVideoAssetStore {
           const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
           try {
             await writeExactly(handle, position, buffer)
+            if (position !== totalBytes) sequential = undefined
+            sequential?.update(buffer)
           } catch (error) {
             settled = true
             await closeAndRemoveTemp()
@@ -485,7 +501,6 @@ export class AiVideoAssetStore {
         return enqueue(async () => {
           if (settled || !handle) throw new Error('视频导出会话已结束')
           settled = true
-          let linked = false
           try {
             const stat = await handle.stat({ bigint: true })
             if (!stat.isFile() || stat.nlink !== 1n || stat.size < 16n || stat.size > BigInt(maximumBytes)) {
@@ -496,11 +511,9 @@ export class AiVideoAssetStore {
             const metadata = await inspectMp4VideoMetadataFromHandle(handle, verifiedSize)
             const active = handle
             handle = null
-            await active.close()
-            assertNoReparseComponents(directory, FILE_LABEL)
-            await fs.promises.link(temporaryPath, filePath)
-            linked = true
-            await fs.promises.rm(temporaryPath)
+            await publishAssetStage({
+              userId, filePath, temporaryPath, publicationDirectory, onPublicationRecordUnavailable,
+            }, active, verifiedSize, sequential?.digest('hex'))
             locator.remember(userId, assetId, filePath)
             return {
               assetId,
@@ -511,7 +524,6 @@ export class AiVideoAssetStore {
             }
           } catch (error) {
             await closeAndRemoveTemp()
-            if (linked) await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
             if (error instanceof Error && (error.message.includes('仅支持 MP4') || error.message.includes('超过 512 MB') || error.message.includes('符号链接'))) {
               throw error
             }
@@ -556,24 +568,15 @@ export class AiVideoAssetStore {
     const filePath = path.join(directory, fileName)
     if (!pathIsWithin(this.outputRoot, filePath) || !pathIsWithin(accountRoot, filePath)) throw new Error('AI 视频输出路径越界')
     const temporaryPath = path.join(directory, `.${fileName}.${this.randomBytes(16).toString('hex')}.tmp`)
-    let linked = false
     try {
       ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
       ensureSafeDataDirectory(accountRoot, FILE_LABEL)
       ensureSafeDataDirectory(directory, FILE_LABEL)
-      const handle = await fs.promises.open(temporaryPath, 'wx', 0o600)
-      try {
-        await handle.writeFile(bytes)
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      await fs.promises.link(temporaryPath, filePath)
-      linked = true
-      await fs.promises.rm(temporaryPath)
+      await storeAssetBytes({
+        userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
+        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable,
+      }, bytes)
     } catch (error) {
-      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
-      if (linked) await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
         const existing = await this.readMatchingContent(userId, assetId, bytes)
         if (existing) return existing
@@ -725,6 +728,7 @@ export class AiVideoAssetStore {
   private async locateOwned(userId: number, assetId: string): Promise<string> {
     const filePath = await this.locator.locate(userId, assetId)
     if (!filePath) throw new Error(MISSING_ASSET_MESSAGE)
+    await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumVideoBytes)
     return filePath
   }
 
@@ -784,6 +788,7 @@ export class AiVideoAssetStore {
         if (!match || hasRecoveryVideoPrefix(match[1]) || !file.isFile() || file.isSymbolicLink()) continue
         try {
           const filePath = path.join(directory, file.name)
+          await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumVideoBytes)
           const bytes = await readBoundedVideo(filePath, this.maximumVideoBytes)
           inspectMp4Video(bytes)
           const mediaMetadata = inspectMp4VideoMetadata(bytes)

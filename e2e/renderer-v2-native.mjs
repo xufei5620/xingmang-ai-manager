@@ -65,7 +65,7 @@ async function main() {
   await fs.mkdir(userData)
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({
     version: 2,
-    workspace: '',
+    workspace: userHome,
     theme: 'dark',
     checkUpdatesOnStartup: false,
     runDiagnosticsOnStartup: false,

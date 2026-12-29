@@ -5,7 +5,7 @@ import { refundStatuses, type OrderKind, type OrderPaymentMethod, type OrderReco
 import type { PaymentRecord } from '../../../pages/settings/purchase/payment-view'
 import { toLocalDay, toLocalTime, type Day } from '../../../pages/settings/records/calendar'
 import { formatMoney, type Currency } from '../../../pages/settings/records/money'
-import type { TopupMethod } from '../../../pages/settings/recharge/recharge-view'
+import type { TopupMethod, TopupQuote } from '../../../pages/settings/recharge/recharge-view'
 import { balancePaymentId, type PlanOption, type PlanPaymentMethod } from '../../../pages/settings/subscription/SubscriptionPage'
 import { describeEndDay, describePlanPeriod, quotaPeriodNames, type CurrentSubscription, type PlanQuota } from '../../../pages/settings/subscription/subscription-view'
 
@@ -15,7 +15,7 @@ const quotaPerUsd = 500_000
 
 const methodMarks: Readonly<Record<string, OrderPaymentMethod>> = { alipay: 'alipay', wxpay: 'wechat', wechat: 'wechat', wechatpay: 'wechat', balance: 'balance' }
 const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包' }
-/** 这几种收的是人民币。别的渠道没说收什么，不乱标。 */
+/** 仅星芒账号的这几种渠道确定收人民币。历史账号要看每一单。 */
 const yuanChannels: ReadonlySet<string> = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
 
 function normalizeMethod(type: string): string {
@@ -51,8 +51,33 @@ export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>):
 
 /** 算不准的给 null，不拿估的数当承诺。 */
 export function resolveCreditedUsd(amount: number, { creditMultiplier, creditUnknownFrom }: Pick<TopupInfo, 'creditMultiplier' | 'creditUnknownFrom'>): number | null {
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null
   if (creditUnknownFrom !== undefined && amount >= creditUnknownFrom) return null
-  return creditMultiplier === undefined ? amount : Math.round(amount * creditMultiplier * 100) / 100
+  if (creditMultiplier === undefined) return amount
+  const cents = Math.round(amount * creditMultiplier * 100)
+  return Number.isSafeInteger(cents) && cents > 0 ? cents / 100 : null
+}
+
+type TopupOffer = Pick<TopupInfo, 'discounts' | 'creditMultiplier' | 'creditUnknownFrom'>
+
+/** 同经典界面的 topupGift、buildTopupBonus。折扣是按到账打折，赠送比例的分母是打折后的数。 */
+function resolveTopupBonus(amount: number, { discounts, creditMultiplier }: TopupOffer): number | null {
+  const ratio = discounts[String(amount)]
+  if (creditMultiplier === undefined && (!Number.isFinite(ratio) || ratio <= 0 || ratio >= 1)) return null
+  const extra = creditMultiplier === undefined ? 1 - ratio : creditMultiplier - 1
+  const percent = Math.round((creditMultiplier === undefined ? extra / ratio : extra) * 100)
+  const bonus = Math.round(amount * extra * 100) / 100
+  return percent > 0 && bonus > 0 ? bonus : null
+}
+
+export function toTopupQuote(amount: number, offer: TopupOffer, price?: number | 'failed', siteId?: BillingCapabilities['siteId'] | null): TopupQuote {
+  const credited = siteId === 'api' && offer.creditMultiplier === undefined ? null : resolveCreditedUsd(amount, offer)
+  const bonus = credited === null ? null : resolveTopupBonus(amount, offer)
+  // 星芒站的报价就是实付。历史站只有按手续费试算的数，阶梯优惠和其他币种并没有算进去。
+  const details = siteId === 'api' && credited === null ? { credited, bonus, payableUnknown: true } : { credited, bonus }
+  return typeof price === 'number'
+    ? { status: 'ready', payable: price, ...details }
+    : { status: price ?? 'loading', ...details }
 }
 
 const paymentPurposeFallback = '订阅'
@@ -70,19 +95,27 @@ export interface PaymentContext {
   readonly today: Day
 }
 
+function resolvePaidCurrency(amount: number, currency: string | null | undefined): Currency | null {
+  return Number.isFinite(amount) && amount > 0 ? toCurrency(currency ?? '') : null
+}
+
 export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, today }: PaymentContext): PaymentRecord {
-  const currency = payment.payable && toCurrency(payment.payable.currency)
+  const currency = payment.payable && resolvePaidCurrency(payment.payable.amount, payment.payable.currency)
+  const quoted = payment.confirmation?.quoted
   return {
     stage: payment.stage,
     method: resolveMethodMark(payment.methodType),
     methodLabel: resolveMethodLabel(payment.methodType, payment.methodName),
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
-    payableCurrency: currency || 'CNY',
+    payableCurrency: currency,
+    ...(payment.confirmation && {
+      confirmation: { quoted: quoted ? { amount: quoted.amount, currency: resolvePaidCurrency(quoted.amount, quoted.currency) } : null },
+    }),
     // 用余额买的没有订单号，手上那个只是主进程用来认的。
     tradeNo: payment.methodType === 'balance' ? null : payment.tradeNo,
     purpose: payment.kind === 'topup'
-      ? { kind: 'topup', credited: payment.creditedUsd, currency: accountCurrency, newBalance }
+      ? { kind: 'topup', credited: payment.creditedUsd, ...(payment.bonusUsd !== undefined && { bonus: payment.bonusUsd }), currency: accountCurrency, newBalance }
       : {
           kind: 'subscription',
           planTitle: payment.planTitle ?? plan?.title ?? paymentPurposeFallback,
@@ -126,19 +159,28 @@ function describePaidTime({ createdAt, completedAt, status }: TopupOrder): strin
   return day === toLocalDay(createdAt) ? time : `${day} ${time}`
 }
 
+function resolveOrderPrice(order: TopupOrder, siteId: BillingCapabilities['siteId'], mark: OrderPaymentMethod): Pick<OrderRecord, 'amount' | 'currency'> {
+  if (siteId === 'api') {
+    const currency = resolvePaidCurrency(order.paidAmount, order.paidCurrency)
+    return { amount: currency ? order.paidAmount : null, currency }
+  }
+  const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
+  return {
+    amount: order.paidAmount > 0 && (inYuan || mark === 'balance') ? order.paidAmount : null,
+    currency: mark === 'balance' ? accountCurrency : 'CNY',
+  }
+}
+
 export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['siteId'], invoiceOrders: readonly InvoiceOrder[], openTradeNo: string | null): OrderRecord {
   const kind = resolveOrderKind(order, siteId)
   const mark = resolveMethodMark(order.paymentMethod)
-  const inYuan = yuanChannels.has(normalizeMethod(order.paymentProvider || order.paymentMethod))
   const invoiceOrder = findInvoiceOrder(order, invoiceOrders)
   return {
     id: order.tradeNo || String(order.id),
     kind,
     planTitle: invoiceOrder?.planTitle ?? null,
     method: mark,
-    // 用余额买的扣的是余额；其余渠道没说货币的不写数。
-    amount: order.paidAmount > 0 && (inYuan || mark === 'balance') ? order.paidAmount : null,
-    currency: mark === 'balance' ? accountCurrency : 'CNY',
+    ...resolveOrderPrice(order, siteId, mark),
     creditCurrency: accountCurrency,
     status: orderStatusNames[order.status],
     canContinue: order.status === 'pending' && openTradeNo !== null && order.tradeNo === openTradeNo,
@@ -146,7 +188,7 @@ export function toOrderRecord(order: TopupOrder, siteId: BillingCapabilities['si
     time: toLocalTime(order.createdAt),
     paidTime: describePaidTime(order),
     number: order.tradeNo || String(order.id),
-    // 历史账号的订单只记了付的那一档，倍数可能早就改过，不拿现在的去乘。
+    // 历史账号的到账倍数可能早就改过，不拿现在的去乘。
     creditedAmount: siteId === 'xm' && kind === 'topup' && order.status === 'success' && order.amount > 0 ? order.amount : null,
     monthlyQuota: null,
     invoice: invoiceOrder?.state === 'available' ? isRefund(order.status) ? 'none' : 'available' : invoiceOrder?.state === 'issued' || invoiceOrder?.state === 'held' ? 'issued' : 'none',

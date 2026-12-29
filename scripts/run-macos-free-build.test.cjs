@@ -6,6 +6,7 @@ const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
 const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { PRELOAD_PATH: DMG_BUSY_RETRY_PRELOAD_PATH } = require('./macos-dmg-busy-retry.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const {
@@ -1363,8 +1364,8 @@ test('the 1.0 UI choice reaches the Mac packager, while the default package and 
   assert.equal('XINGMANG_UI' in next.baseEnvironment, false)
 
   for (const value of [undefined, '']) {
-    const classic = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: value }) }))
-    assert.equal('XINGMANG_UI' in classic.builderEnvironment, false)
+    const unasked = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: value }) }))
+    assert.equal('XINGMANG_UI' in unasked.builderEnvironment, resolvePackageUi({}) === '1.0')
   }
   assert.throws(() => resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_UI: '1' }) })), /XINGMANG_UI 只接受精确的 1\.0 或留空/)
 })

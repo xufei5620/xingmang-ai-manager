@@ -22,6 +22,7 @@ export interface LoginErrorAction {
 
 export interface LoginErrorState {
   readonly message: string
+  readonly problemCode?: string
   readonly field?: Exclude<LoginFieldId, 'iv'>
   /** 缺省为 true，红框高亮输入框；网络中断与历史账号两步验证可设为 false。 */
   readonly highlightBox?: boolean
@@ -122,6 +123,7 @@ export interface LoginPageProps {
   /** 两步验证没输完就返回：这次登录不算了。 */
   onLeaveTwoFactor?(): void
   onContactSupport?(): void
+  onReturnToClassic?(): Promise<LoginActionResult | 'cancelled'>
   /** 点了「重新打开星芒」。 */
   onRestartApp?(): void
   onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox' | 'terms' | 'privacy', email?: string): void

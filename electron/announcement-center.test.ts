@@ -138,8 +138,10 @@ describe('announcement center', () => {
     await center.refresh()
     expect(notify).toHaveBeenCalledTimes(2)
     expect(center.snapshot().items[0]).toMatchObject({ kind: 'recharge', muted: true, endsAt: '2026-12-31T15:59:59.000Z' })
+    expect(center.snapshot().items[0]).not.toHaveProperty('ended')
     state.now = Date.parse('2027-01-02T00:00:00Z')
-    expect(center.snapshot().items[0]).toMatchObject({ kind: 'announcement', endsAt: null })
+    expect(center.snapshot().items[0]).toMatchObject({ kind: 'announcement', endsAt: null, ended: true })
+    expect(center.snapshot().items[1]).not.toHaveProperty('ended')
     expect(await center.setPromoReminder(promo.id, 'never')).toBe(false)
   })
 
@@ -206,6 +208,24 @@ describe('announcement center', () => {
     state.notice = notice(bulletin('i', 0, '**标题**\n正文\n![海报](https://example.com/a.png)'))
     await center.refresh()
     expect(await center.open(center.snapshot().items[0].id)).toMatchObject({ image: null, sections: [{ title: null, text: '正文' }] })
+  })
+
+  it('does not hand out an announcement that was taken down while its picture was on the way', async () => {
+    let arrive: (url: string) => void = () => undefined
+    const { center, state } = createFixture({ readImage: () => new Promise((resolve) => { arrive = resolve }) })
+    const pictured = bulletin('i', 0, '**标题**\n正文\n![海报](https://example.com/a.png)')
+    state.notice = notice(pictured)
+    await center.refresh()
+    const kept = center.open(pictured.id)
+    // 又读了一次、还在，照样给正文。
+    await center.refresh()
+    arrive('data:image/png;base64,AA==')
+    expect(await kept).toMatchObject({ announcement: { title: '标题' } })
+    const late = center.open(pictured.id)
+    state.notice = notice()
+    await center.refresh()
+    arrive('data:image/png;base64,AA==')
+    expect(await late).toBeNull()
   })
 })
 

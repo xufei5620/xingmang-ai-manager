@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { readBoundedUtf8FileSync } from './bounded-file'
 import { readBoundedResponseText } from './bounded-response'
 import { activeProviderIds } from './catalog'
@@ -5,6 +6,7 @@ import { isCliModelName, type CliModelHint, type CliModelHints } from './cli-mod
 import { isRecord } from './input-guards'
 import { accountGroupRoles, isManagedCliGroupName, type AccountGroupHints } from './managed-cli-groups'
 import { isProxyConnectionFailure } from './network-failure'
+import type { PackageSite } from './package-site'
 import { remoteFeatureIds, resolveRemoteFeatureId, type RemoteFeatureId } from './remote-features'
 import { updateSigningPublicKeys, verifyPublisherSignature } from './update-package-signature'
 
@@ -26,6 +28,7 @@ import { updateSigningPublicKeys, verifyPublisherSignature } from './update-pack
  *
  * 撤回名单、分批放量、最低版本是例外：撤回名单能让客户端「退回」旧版、最低版本能把人挡在门外，
  * 所以 0.2.25 起这几项要带发布者签名，验不过当没读到（D85，见 releaseGuardSignatureField 那段）。
+ * 1.0 的功能开关、充值方式开关和已知问题另用本站的一份签名，三组一起验证和保存。
  */
 export const serviceStatusFileName = 'service-status.json'
 
@@ -91,21 +94,22 @@ export interface ServiceStatus {
   cliModels?: CliModelHints
   /**
    * 已知问题提示：出了事还没发版修好之前，在某一页（或每一页）的右上角说一句「先这样绕过去」。
-   * 只能多说一句话、带一颗去软件里固定去处的按钮，不能带链接（同维护提示的规矩）。没写、写错的那一条
-   * 不显示。0.2.23 起的客户端认。
+   * 只能多说一句话、带一颗去软件里固定去处的按钮，不能带链接。
    */
   knownIssues?: readonly ServiceKnownIssue[]
   /**
    * 充值方式开关：在软件的充值页藏掉某几种付款方式（只藏软件里的，网站不受影响）。只能少给、不能多给：
-   * 站上没开的付款方式，这里写了也不会出来。没写、写错的那一条不藏。0.2.23 起的客户端认。
+   * 站上没开的付款方式，这里写了也不会出来。
    */
   paymentMethodsOff?: readonly ServicePaymentMethodOff[]
   /**
    * 远程关功能（remote-features.ts 那张写死的名单里挑几样）：出了事、还没发版修好之前先关掉，比如视频剪辑、
-   * 手机遥控、某个工具的安装。只能关不能开；认不出的功能名（以后的版本才有的那一样）整条不管。没写、写错的那一条
-   * 不关。0.2.23 起的客户端认。
+   * 手机遥控、某个工具的安装。只能关不能开，认不出的功能名使整份新开关作废。
    */
   featuresOff?: readonly ServiceFeatureOff[]
+  /** 三组开关有独立的时间和分站签名。缺少完整快照时不更新，不能借用发布的 updatedAt。 */
+  switchesUpdatedAt?: string
+  serviceSwitchesSignature?: string
   /**
    * 发布者改这份文件的时间（GitHub 按钮写的 `updatedAt`），ISO 格式。只拿来比撤回名单和放量哪份更新：
    * 某条线路、某个 CDN 节点给了一份旧的，不让它盖掉本机记着的新的（#1157 第 10 条）。没写、写错、比本机
@@ -179,7 +183,8 @@ export interface ReleaseGuard {
  * （service-switches-store.ts），重开软件时状态文件还没读到、或者一直读不到，也照记下的这份办，读成功的那次再换。
  * 记的是没按版本、平台筛过的原样，用的时候按这一版、这种安装包再筛：升了级的电脑照样只认管到它的那几条。
  */
-export type ServiceSwitches = Pick<ServiceStatus, 'knownIssues' | 'paymentMethodsOff' | 'featuresOff'>
+export type ServiceSwitches = Pick<ServiceStatus, 'knownIssues' | 'paymentMethodsOff' | 'featuresOff' | 'switchesUpdatedAt'>
+export type SignedServiceSwitches = Required<ServiceSwitches> & { serviceSwitchesSignature: string }
 
 // 一份只写着几个开关的 JSON 远用不到这么大；上限是给「这个地址被换成了别的东西」
 // 准备的，免得把一整张网页读进内存再去解析。
@@ -376,8 +381,7 @@ export function resolveMinimumVersionFor(
   return minimum && appliesTo(status?.minimumVersionPlatforms, here) ? minimum : null
 }
 
-// 时间写在未来太远的当没写：不然一份手误写到明年的文件，会让之后每一份都显得比它旧、谁也盖不掉它。
-// 留一天给两边时钟的偏差。
+// 仅发布保护的 updatedAt 留一天给两边时钟的偏差。
 const maxUpdatedAtLeadMs = 24 * 60 * 60 * 1000
 
 function readUpdatedAt(value: unknown, now: Date): string | null {
@@ -492,7 +496,7 @@ export function parseCliModelHints(value: unknown): CliModelHints | null {
 // 同时挂着的提示和开关用不了几条；上限只防一份写坏的文件塞进一长串。
 const maxKnownIssues = 8
 const maxPaymentMethodsOff = 16
-// 能关的一共二十样，同一样按版本、平台分开写几条也够用。
+// 容纳所有可关闭的功能，跟发布脚本的上限一致。
 const maxFeaturesOff = 32
 const maxSwitchVersions = 20
 // 付款方式的 type 原样来自站上（new-api-client.ts 的 parseTopupInfo 也截在 64 个字）。
@@ -526,8 +530,7 @@ function readKnownIssuePage(value: unknown): KnownIssuePage | null {
   return knownIssuePages.find((page) => page === name) ?? null
 }
 
-// 提示里不许带网址（发布脚本 scripts/service-status.cjs 的 LINK_LIKE 同一个写法）：界面照纯文字摆、点不开，
-// 而这一项不在发布者签名里（签名只管撤回名单那几项），带网址的「已知问题」正是有人改了它以后最想塞给客户的东西（比如「请到某某网址充值」）。
+// 即使签过名，提示也只许说一句话，不许带网址（发布脚本 scripts/service-status.cjs 的 LINK_LIKE 同一个写法）。
 const linkLike = /[a-z][a-z0-9+.-]*:\/\/|www\.|[a-z0-9-]+\.(?:com|cn|cc|net|org|top|xyz|fun|io|me|vip|shop|site|link|info|biz)\b/i
 
 // 认不出的页（以后的版本才有的那一页）整条不显示：这台电脑上没有那一页，挂到别处只会说错地方。
@@ -574,16 +577,7 @@ function readFeaturesOff(value: unknown): ServiceFeatureOff[] | null {
   return switches.length ? switches : null
 }
 
-/** 从读成功的这份里取出要记在电脑上的三样；文件里没写的那一样不带。 */
-export function pickServiceSwitches(status: ServiceStatus): ServiceSwitches {
-  return {
-    ...(status.knownIssues ? { knownIssues: status.knownIssues } : {}),
-    ...(status.paymentMethodsOff ? { paymentMethodsOff: status.paymentMethodsOff } : {}),
-    ...(status.featuresOff ? { featuresOff: status.featuresOff } : {}),
-  }
-}
-
-/** 记在本地的那三样（service-switches-store.ts），按状态文件的同一套口径重新校验：写错的那一条丢掉。 */
+/** 沿用原来的字段规则。签名快照还要逐项比对原值，不允许丢掉一条后把剩下的当成整份。 */
 export function parseServiceSwitches(value: Record<string, unknown>): ServiceSwitches {
   const knownIssues = readKnownIssues(value.knownIssues)
   const paymentMethodsOff = readPaymentMethodsOff(value.paymentMethodsOff)
@@ -648,9 +642,8 @@ export function resolveFeaturesOffFor(
 // The signature covers the fields' values, not the file's bytes: the signed text
 // is a canonical JSON of the fields present (keys sorted, no whitespace). So a
 // hand edit of the maintenance notice that leaves these fields and the signature
-// alone still verifies, and a change to any of them does not. The rest of the
-// file stays unsigned on purpose: it can only make the client do less or say
-// one more sentence, and the Cloudflare hand-edit path for maintenance must keep
+// alone still verifies, and a change to any of them does not. Switches have
+// their own site-bound signature. The hand-edit path for maintenance must keep
 // working when GitHub is down. scripts/service-status-signature.cjs builds the
 // same text; service-status.test.ts pins the two together.
 export const releaseGuardSignatureField = 'releaseGuardSignature'
@@ -689,6 +682,43 @@ export function inspectReleaseGuardSignature(
 export interface ServiceStatusParseOptions {
   /** 认哪几把发布者公钥；测试才传，正式用的是 update-package-signature.ts 里内置的那几把。 */
   publicKeys?: readonly string[]
+  /** 取自安装包，不从线路、账号或状态文件推断。 */
+  packageSite?: PackageSite
+}
+
+/** 开关的时钟和发布的时钟互不借用。站点只进入签名载荷，不要求旧客户端认识新字段。 */
+export function buildServiceSwitchesPayload(switches: Required<ServiceSwitches>, site: PackageSite): string {
+  const { switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues } = switches
+  return `xingmang-service-switches/v2\n${canonicalJson({ site, switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues })}\n`
+}
+
+export function parseSignedServiceSwitches(
+  value: Record<string, unknown>,
+  clock: Date | 'stored',
+  options: ServiceStatusParseOptions,
+): SignedServiceSwitches | null {
+  const { switchesUpdatedAt, serviceSwitchesSignature, featuresOff, paymentMethodsOff, knownIssues } = value
+  if (typeof serviceSwitchesSignature !== 'string' || typeof switchesUpdatedAt !== 'string'
+    || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(switchesUpdatedAt)
+    || !Array.isArray(featuresOff) || !Array.isArray(paymentMethodsOff) || !Array.isArray(knownIssues)) return null
+  const at = Date.parse(switchesUpdatedAt)
+  if (!Number.isFinite(at) || new Date(at).toISOString() !== switchesUpdatedAt) return null
+  // Only incoming snapshots need a current clock. A previously accepted
+  // revision still sets the lower bound after a clock change or a restart.
+  if (clock !== 'stored' && !(at <= clock.getTime())) return null
+  const normalized = parseServiceSwitches(value)
+  const snapshot = {
+    switchesUpdatedAt,
+    featuresOff: normalized.featuresOff ?? [],
+    paymentMethodsOff: normalized.paymentMethodsOff ?? [],
+    knownIssues: normalized.knownIssues ?? [],
+  }
+  // A lossy parse must never become a signed removal. Compare the entire
+  // projection, including scopes and unknown fields, before trusting it.
+  if (!isDeepStrictEqual(snapshot, { switchesUpdatedAt, featuresOff, paymentMethodsOff, knownIssues })) return null
+  const payload = buildServiceSwitchesPayload(snapshot, options.packageSite ?? 'xm')
+  if (!verifyPublisherSignature(payload, serviceSwitchesSignature, options.publicKeys)) return null
+  return { ...snapshot, serviceSwitchesSignature }
 }
 
 /** 解析状态文件；格式不对的部分一律按「没有」处理，永不抛错。 */
@@ -718,9 +748,7 @@ export function parseServiceStatusDocument(text: string, now: Date, options: Ser
   const badVersionPlatforms = readBadVersionPlatforms(guard.badVersionPlatforms, badVersions)
   const minimumVersion = readMinimumVersion(guard.minimumVersion)
   const minimumVersionPlatforms = minimumVersion ? readReleasePlatforms(guard.minimumVersionPlatforms) : null
-  const knownIssues = readKnownIssues(parsed.knownIssues)
-  const paymentMethodsOff = readPaymentMethodsOff(parsed.paymentMethodsOff)
-  const featuresOff = readFeaturesOff(parsed.featuresOff)
+  const switches = parseSignedServiceSwitches(parsed, now, options)
   return {
     maintenance: readMaintenance(parsed.maintenance, now),
     badVersions,
@@ -731,9 +759,7 @@ export function parseServiceStatusDocument(text: string, now: Date, options: Ser
     ...(parsed.toolRouteRewrite === 'merge' ? { toolRouteRewrite: 'merge' as const } : {}),
     ...(accountGroups ? { accountGroups } : {}),
     ...(cliModels ? { cliModels } : {}),
-    ...(knownIssues ? { knownIssues } : {}),
-    ...(paymentMethodsOff ? { paymentMethodsOff } : {}),
-    ...(featuresOff ? { featuresOff } : {}),
+    ...switches,
     ...(updatedAt ? { updatedAt } : {}),
     ...(releaseGuardRejected ? { releaseGuardRejected } : {}),
   }
@@ -799,7 +825,7 @@ async function readServiceStatusOnce(options: ServiceStatusReaderOptions): Promi
       return null
     }
     const text = await readBoundedResponseText(response, maxStatusBytes, '服务状态文件').catch(() => null)
-    return text === null ? null : parseServiceStatusDocument(text, (options.now ?? (() => new Date()))(), { publicKeys: options.publicKeys })
+    return text === null ? null : parseServiceStatusDocument(text, (options.now ?? (() => new Date()))(), options)
   } finally {
     clearTimeout(timer)
   }

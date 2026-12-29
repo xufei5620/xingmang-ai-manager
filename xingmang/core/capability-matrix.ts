@@ -917,7 +917,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   bots: {
     methods: [
-      'getOverview', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder', 'tryDraft',
+      'getOverview', 'getRequestDraft', 'saveRequestDraft', 'getCompanion', 'addPreset', 'describeDraft', 'updateDraft', 'chooseDraftFolder', 'tryDraft',
       'enableDraft', 'openDraftOutput', 'printDraft', 'stopDraft', 'discardDraft', 'updateSettings',
       'updateNewsSettings', 'chooseTidyFolder', 'runNow', 'continueRun', 'stopRun', 'pause', 'resume', 'remove',
       'undoRemove', 'answerQuestion', 'decideNewFiles', 'saveMemory', 'removeMemory', 'setNewsItemReduced',
@@ -1058,12 +1058,12 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     methods: [
       'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional', 'listLogs',
       'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport', 'getServiceStatus',
-      'getSupportContact', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+      'getSupportContact', 'getSupportDraft', 'saveSupportDraft', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
       'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '导出的内容先去掉密钥和主目录。',
+    note: '导出的内容先去掉密钥和主目录。客服草稿按账号加密保存在本机，不存截图和诊断报告。',
   },
   deviceNotices: {
     methods: ['getNotices', 'restartComputer', 'subscribe'],

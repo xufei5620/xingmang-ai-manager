@@ -5,6 +5,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
+const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { API_SITE_UPDATE_URL, NEW_UPDATE_URL } = require('./update-release-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const { MICROPHONE_USAGE_DESCRIPTION, UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS } = require('./verify-macos-free-artifacts.cjs')
@@ -44,6 +45,9 @@ function loadConfig({
   updateDev = false,
   unsignedRelease = false,
   testingBuild = false,
+  packageUi,
+  ciBuild,
+  deliveryBuild = false,
   updateUrl,
 } = {}) {
   const result = spawnSync(process.execPath, ['-e', `
@@ -73,12 +77,31 @@ function loadConfig({
       XINGMANG_UPDATE_DEV: updateDev ? '1' : '0',
       XINGMANG_UNSIGNED_RELEASE: unsignedRelease ? '1' : '0',
       XINGMANG_TESTING_BUILD: testingBuild ? '1' : '0',
+      XINGMANG_DELIVERY_BUILD: deliveryBuild ? '1' : '0',
+      ...(packageUi === undefined ? {} : { XINGMANG_UI: packageUi }),
+      ...(ciBuild === undefined ? {} : { CI: String(ciBuild), GITHUB_WORKFLOW_REF: '' }),
       XINGMANG_UPDATE_URL: updateUrl || '',
     },
   })
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout)
 }
+
+test('marks only 1.0 distribution builds for problem reports', () => {
+  const delivery = { packageUi: '1.0', unsignedRelease: true, ciBuild: false, deliveryBuild: true }
+  assert.equal(loadConfig(delivery).extraMetadata.xingmangProblemReports, true)
+  const published = loadSiteConfig({
+    XINGMANG_UI: '1.0', XINGMANG_UNSIGNED_RELEASE: '1', CI: 'true',
+    GITHUB_WORKFLOW_REF: 'xufei5620/xingmang-ai-manager/.github/workflows/publish-release.yml@refs/heads/main',
+  })
+  assert.equal(published.status, 0, published.stderr)
+  assert.equal(JSON.parse(published.stdout).extraMetadata.xingmangProblemReports, true)
+  assert.equal(loadConfig({ ...delivery, unsignedRelease: false, freeReleaseMode: true, signingIdentity: 'XingMang Free Update Identity' }).extraMetadata.xingmangProblemReports, true)
+  for (const options of [
+    { ...delivery, testingBuild: true }, { ...delivery, updateDev: true },
+    { ...delivery, ciBuild: true }, { ...delivery, deliveryBuild: false }, { ...delivery, localBuildMode: true }, { ...delivery, packageUi: '' }, {},
+  ]) assert.equal(Object.hasOwn(loadConfig(options).extraMetadata, 'xingmangProblemReports'), false)
+})
 
 function runBeforePack({ electronPlatformName, releaseMode = false, freeReleaseMode = false, signingIdentity }) {
   return spawnSync(process.execPath, ['-e', `
@@ -365,7 +388,7 @@ function loadSiteConfig(overrides) {
   `], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...cleanBuildEnvironment(), CSC_IDENTITY_AUTO_DISCOVERY: 'false', ...overrides },
+    env: { ...cleanBuildEnvironment(), XINGMANG_DELIVERY_BUILD: '0', GITHUB_WORKFLOW_REF: '', CSC_IDENTITY_AUTO_DISCOVERY: 'false', ...overrides },
   })
 }
 
@@ -382,7 +405,7 @@ test('the history-site package differs from the main one only in its update dire
     const [unmarked, mainSite, historySite] = loaded
     assert.deepEqual(mainSite, unmarked)
     assert.equal('xingmangPackageSite' in unmarked.extraMetadata, false)
-    assert.equal('xingmangUi' in unmarked.extraMetadata, false)
+    assert.equal('xingmangUi' in unmarked.extraMetadata, resolvePackageUi({}) === '1.0')
     assert.equal(unmarked.publish.url, NEW_UPDATE_URL)
     assert.equal(historySite.extraMetadata.xingmangPackageSite, 'api')
     assert.equal(historySite.publish.url, API_SITE_UPDATE_URL)
@@ -397,13 +420,10 @@ test('the history-site package differs from the main one only in its update dire
 test('XINGMANG_UI=1.0 only adds xingmangUi metadata without changing product identity or update feed', () => {
   const unmarked = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1' }).stdout)
   const uiNext = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1', XINGMANG_UI: '1.0' }).stdout)
-  assert.equal('xingmangUi' in unmarked.extraMetadata, false)
+  assert.equal('xingmangUi' in unmarked.extraMetadata, resolvePackageUi({}) === '1.0')
   assert.equal(uiNext.extraMetadata.xingmangUi, '1.0')
-  const { xingmangUi, ...nextMetadata } = uiNext.extraMetadata
-  assert.deepEqual(
-    { ...uiNext, extraMetadata: nextMetadata },
-    unmarked,
-  )
+  const withoutUi = ({ extraMetadata: { xingmangUi, ...extraMetadata }, ...config }) => ({ ...config, extraMetadata })
+  assert.deepEqual(withoutUi(uiNext), withoutUi(unmarked))
 })
 
 test('a garbled package site or the other site\'s update directory stops the build before anything is produced', () => {
@@ -777,5 +797,286 @@ test('a build mode inherited from the surrounding process cannot decide what the
   } finally {
     if (previous === undefined) delete process.env.XINGMANG_UNSIGNED_RELEASE
     else process.env.XINGMANG_UNSIGNED_RELEASE = previous
+  }
+})
+
+// The real secrets are step-scoped. Never inherit a publisher's environment.
+const developerIdRunner = {
+  XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1',
+  GITHUB_ACTIONS: 'true',
+  GITHUB_EVENT_NAME: 'workflow_dispatch',
+  RUNNER_ENVIRONMENT: 'github-hosted',
+  RUNNER_OS: 'macOS',
+}
+const developerIdInputs = {
+  XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: Buffer.from('fake-certificate').toString('base64'),
+  XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD: 'example password "with spaces"',
+  XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: 'TESTTEAM01',
+  XINGMANG_MAC_NOTARY_KEY_BASE64: Buffer.from('fake-notary-key').toString('base64'),
+  XINGMANG_MAC_NOTARY_KEY_ID: 'TESTKEY001',
+  XINGMANG_MAC_NOTARY_ISSUER_ID: '00000000-0000-0000-0000-000000000001',
+}
+
+function probeDeveloperIdConfig(env, script = '') {
+  return spawnSync(process.execPath, ['-e', `const config = require('./electron-builder.config.cjs'); ${script}`], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...env },
+  })
+}
+
+for (const missing of Object.keys(developerIdInputs)) {
+  test(`Developer ID rejects a missing ${missing} before packaging`, () => {
+    const result = probeDeveloperIdConfig({ ...developerIdRunner, ...developerIdInputs, [missing]: '  ' })
+    assert.notEqual(result.status, 0, 'must not fall back to an ad-hoc build')
+    assert.match(result.stderr, new RegExp(missing))
+    for (const value of Object.values(developerIdInputs)) {
+      assert.ok(!(result.stdout + result.stderr).includes(value))
+    }
+  })
+}
+
+test('Developer ID rejects conflicting channels, misspelled selectors and unprepared secrets', () => {
+  for (const override of [
+    ...['true', '01', ' 1', '0', ''].map(value => ({ XINGMANG_MAC_DEVELOPER_ID_RELEASE: value })),
+    { XINGMANG_MAC_FREE_RELEASE: '1', CSC_NAME: 'Free signing identity' },
+    { XINGMANG_LOCAL_BUILD: '1' },
+    { XINGMANG_RELEASE: '1' },
+    { XINGMANG_UNSIGNED_RELEASE: '1' },
+    { XINGMANG_TESTING_BUILD: '1' },
+    { XINGMANG_UPDATE_DEV: '1' },
+    { XINGMANG_MAC_CI_EPHEMERAL_SIGNING: '1' },
+    { XINGMANG_MAC_RELEASE_REHEARSAL: '1' },
+    { XINGMANG_LINUX_PACKAGE: '1' },
+    { CSC_FOR_PULL_REQUEST: 'true' },
+    {},
+  ]) {
+    const result = probeDeveloperIdConfig({ ...developerIdRunner, ...developerIdInputs, ...override })
+    assert.notEqual(result.status, 0, JSON.stringify(override))
+    assert.match(result.stderr, /Developer ID|XINGMANG_MAC_DEVELOPER_ID_RELEASE/)
+  }
+})
+
+const developerIdFingerprint = 'AB'.repeat(20)
+const preparedDeveloperId = {
+  ...developerIdRunner,
+  XINGMANG_MAC_DEVELOPER_ID_SHA1: developerIdFingerprint,
+  CSC_KEYCHAIN: path.join(os.tmpdir(), 'simulated.keychain-db'),
+}
+
+test('Developer ID binds the identity, strict entitlements, notarization hooks and ZIP-only updates', () => {
+  const probe = probeDeveloperIdConfig(preparedDeveloperId, [
+    "const expect = require('node:assert/strict')",
+    'expect.equal(config.forceCodeSigning, true)',
+    'expect.equal(config.extraMetadata.xingmangLocalBuild, false)',
+    'expect.equal(config.extraMetadata.xingmangUnsignedRelease, false)',
+    'expect.equal(config.mac.identity, process.env.XINGMANG_MAC_DEVELOPER_ID_SHA1)',
+    "expect.equal(config.mac.type, 'distribution')",
+    'expect.equal(config.mac.hardenedRuntime, true)',
+    'expect.equal(config.mac.strictVerify, true)',
+    'expect.equal(config.mac.preAutoEntitlements, false)',
+    "expect.equal(config.mac.entitlements, 'build/entitlements.mac.plist')",
+    "expect.equal(config.mac.entitlementsInherit, 'build/entitlements.mac.inherit.plist')",
+    "expect.notEqual(config.mac.timestamp, 'none')",
+    'expect.equal(config.mac.notarize, false)',
+    'expect.equal(config.dmg.writeUpdateInfo, false)',
+    "expect.equal(typeof config.afterSign, 'function')",
+    "expect.equal(typeof config.artifactBuildStarted, 'function')",
+    "expect.rejects(config.beforePack({ electronPlatformName: 'win32' }), /Developer ID/)",
+  ].join('\n'))
+  assert.equal(probe.status, 0, probe.stderr)
+})
+
+test('a prepared Developer ID build still rejects other channels, PRs and missing pins', () => {
+  for (const override of [
+    { XINGMANG_MAC_FREE_RELEASE: '1' }, { XINGMANG_RELEASE: '1' }, { XINGMANG_LOCAL_BUILD: '1' },
+    { XINGMANG_UNSIGNED_RELEASE: '1' }, { XINGMANG_TESTING_BUILD: '1' }, { XINGMANG_UPDATE_DEV: '1' },
+    { XINGMANG_MAC_DEVELOPER_ID_SHA1: '-' }, { CSC_KEYCHAIN: '' }, { CSC_NAME: 'Free' },
+    { GITHUB_EVENT_NAME: 'pull_request_target' }, { RUNNER_ENVIRONMENT: 'self-hosted' },
+  ]) {
+    const result = probeDeveloperIdConfig({ ...preparedDeveloperId, ...override })
+    assert.notEqual(result.status, 0, JSON.stringify(override))
+    assert.match(result.stderr, /Developer ID/)
+  }
+})
+
+function temporaryNotaryDirectory(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-notary-test-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  return directory
+}
+
+function mockApplicationSigning(t, failure) {
+  const { createNotaryHooks, createRunner } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const context = { arch: 1, appOutDir: directory, packager: { appInfo: { productFilename: '应用' } } }
+  const signing = { identity: developerIdFingerprint, keychain: path.join(directory, 'temp.keychain-db') }
+  const steps = []
+  const run = createRunner({}, (file, args) => {
+    steps.push([file, ...args])
+    if (steps.length === failure) return { status: 1, stderr: 'private diagnostic' }
+    if (args[1] === 'submit') return { status: 0, stdout: typeof failure === 'string' ? failure : '{"status":"Accepted"}' }
+    return { status: 0 }
+  })
+  return { hooks: createNotaryHooks(signing, run), context, steps }
+}
+
+test('the verified app, not the temporary upload ZIP, is stapled before either distributable', async t => {
+  const { hooks, context, steps } = mockApplicationSigning(t)
+  await assert.rejects(hooks.artifactBuildStarted(context), /尚未/)
+  await hooks.afterSign(context)
+  await hooks.artifactBuildStarted(context)
+  await assert.rejects(hooks.artifactBuildStarted({ arch: 2 }), /尚未/)
+  assert.deepEqual(steps.map(step => step.slice(0, 2).join(' ')), [
+    '/usr/bin/codesign --verify', '/usr/bin/ditto -c', '/usr/bin/xcrun notarytool', '/usr/bin/xcrun stapler',
+    '/usr/bin/xcrun stapler', '/usr/bin/codesign --verify', '/usr/sbin/spctl --assess',
+  ])
+  for (const i of [0, 5]) {
+    assert.match(steps[i].join(' '), /anchor apple generic.*1\.2\.840\.113635\.100\.6\.1\.13/)
+    assert.ok(steps[i].join(' ').includes(developerIdFingerprint))
+    assert.ok(steps[i].includes('--deep'))
+  }
+  assert.equal(steps[2][3], steps[1].at(-1))
+  assert.ok(steps[2].includes('--wait'))
+  assert.deepEqual(steps[3].slice(2), ['staple', path.join(context.appOutDir, '应用.app')])
+  assert.equal(steps[4][2], 'validate')
+  assert.deepEqual(fs.readdirSync(context.appOutDir), [])
+})
+
+test('every failed signing, notarization or verification stage prevents packaging and cleans up', async t => {
+  for (const failure of [1, 2, 3, 4, 5, 6, 7, 'bad json', '{}', '{"status":"Invalid"}', '{"status":"In Progress"}']) {
+    const { hooks, context, steps } = mockApplicationSigning(t, failure)
+    await assert.rejects(hooks.afterSign(context), error => !error.message.includes('private diagnostic'))
+    await assert.rejects(hooks.artifactBuildStarted(context), /尚未/)
+    assert.equal(steps.length, typeof failure === 'string' ? 3 : failure)
+    assert.deepEqual(fs.readdirSync(context.appOutDir), [])
+  }
+})
+
+function simulateBuilderOutput(outputDirectory) {
+  const { builderArtifactNames } = require('./macos-artifact-names.cjs')
+  const { version } = packageJson
+  fs.mkdirSync(outputDirectory)
+  const files = ['arm64', 'x64'].map(arch => {
+    const names = builderArtifactNames(version, arch)
+    for (const name of Object.values(names)) fs.writeFileSync(path.join(outputDirectory, name), arch)
+    const sha512 = require('node:crypto').createHash('sha512').update(arch).digest('base64')
+    return { url: names.zip, sha512, size: arch.length }
+  })
+  fs.writeFileSync(path.join(outputDirectory, 'latest-mac.yml'), require('yaml').stringify({
+    version, files, path: files[0].url, sha512: files[0].sha512, releaseDate: '2026-12-28T00:00:00.000Z',
+  }))
+}
+
+function simulateDeveloperIdBuild(t, { fail, name, overrides } = {}) {
+  const { buildDeveloperId } = require('./macos-notarize-build.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const original = path.join(directory, 'login.keychain-db')
+  const env = { ...developerIdRunner, ...developerIdInputs, RUNNER_TEMP: directory, ...overrides }
+  const calls = []
+  function spawn(executable, args, options) {
+    const tool = path.basename(executable)
+    const operation = executable === process.execPath ? 'builder'
+      : tool === 'xcrun' ? args[1] : args[0] === '-i' ? options.input.split('"')[1] : args[0]
+    calls.push({ operation, executable, args, options })
+    if (operation === fail && (fail !== 'submit' || args[2].endsWith('x64.dmg'))) {
+      return { status: 1, stderr: 'fake-certificate ' + Object.values(developerIdInputs).join(' ') }
+    }
+    let stdout = ''
+    if (operation === 'list-keychains') stdout = '"' + original + '"'
+    if (operation === 'create-keychain') fs.writeFileSync(options.input.trim().split('"').at(-2).replaceAll('\\\\', '\\'), '')
+    if (operation === 'find-identity') {
+      stdout = '  1) ' + developerIdFingerprint + ' "' + (name || 'Developer ID Application: Example (TESTTEAM01)') + '"'
+    }
+    if (operation === 'builder') simulateBuilderOutput(options.env.XINGMANG_OUTPUT_DIR)
+    if (operation === 'convert') fs.writeFileSync(args.at(-1), 'compressed')
+    if (operation === 'imageinfo') stdout = '<key>Format</key><string>ULMO</string>'
+    if (operation === 'submit') stdout = '{"status":"Accepted"}'
+    return { status: 0, stdout }
+  }
+  return { calls, directory, original, build: () => buildDeveloperId({ env, spawn, platform: 'darwin' }) }
+}
+
+test('the launcher refuses missing inputs, malformed credentials and untrusted CI before any command', async t => {
+  for (const overrides of [
+    ...Object.keys(developerIdInputs).map(name => ({ [name]: '' })),
+    { XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: 'invalid!' }, { XINGMANG_MAC_NOTARY_KEY_BASE64: 'invalid!' },
+    { XINGMANG_MAC_NOTARY_KEY_ID: '?' }, { XINGMANG_MAC_NOTARY_ISSUER_ID: '?' },
+    { XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: '?' }, { XINGMANG_MAC_DEVELOPER_ID_RELEASE: '0' },
+    { XINGMANG_MAC_FREE_RELEASE: '1' }, { GITHUB_ACTIONS: '' }, { GITHUB_EVENT_NAME: 'pull_request' },
+    { RUNNER_ENVIRONMENT: 'self-hosted' }, { RUNNER_OS: 'Linux' }, { CSC_KEYCHAIN: 'inherited' },
+  ]) {
+    const { build, calls, directory } = simulateDeveloperIdBuild(t, { overrides })
+    await assert.rejects(build)
+    assert.equal(calls.length, 0)
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('wrong teams, installer certificates and self-signed identities never reach the builder', async t => {
+  for (const name of [
+    'Developer ID Application: Example (WRONGTEAM0)', 'Developer ID Installer: Example (TESTTEAM01)', 'Example (TESTTEAM01)',
+  ]) {
+    const { build, calls, directory } = simulateDeveloperIdBuild(t, { name })
+    await assert.rejects(build, /Developer ID Application/)
+    assert.ok(!calls.some(call => call.operation === 'builder'))
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('only the final compressed images get signed and stapled, without exposing private material', async t => {
+  const { build, calls, directory, original } = simulateDeveloperIdBuild(t, { overrides: { XINGMANG_PACKAGE_SITE: 'api' } })
+  const ready = await build()
+  const operations = calls.map(call => call.operation)
+  const builder = calls.find(call => call.operation === 'builder')
+  assert.equal(builder.options.stdio, 'ignore')
+  assert.equal(builder.options.env.XINGMANG_MAC_DEVELOPER_ID_SHA1, developerIdFingerprint)
+  assert.equal(builder.options.env.XINGMANG_PACKAGE_SITE, 'api')
+  assert.deepEqual(builder.args.slice(-7), ['--mac', 'dmg', 'zip', '--arm64', '--x64', '--publish', 'never'])
+  assert.ok(operations.indexOf('store-credentials') < operations.indexOf('builder'))
+  for (const call of calls) {
+    assert.equal(call.options.shell, false)
+    const passed = JSON.stringify([call.options.env, call.args])
+    for (const secret of Object.values(developerIdInputs)) {
+      if (call.operation === 'store-credentials' && call.args.includes(secret)) {
+        assert.ok([developerIdInputs.XINGMANG_MAC_NOTARY_KEY_ID, developerIdInputs.XINGMANG_MAC_NOTARY_ISSUER_ID].includes(secret))
+      } else {
+        assert.ok(!passed.includes(secret))
+      }
+    }
+  }
+  assert.deepEqual(calls.find(call => call.operation === 'import').args, ['-i'])
+  assert.deepEqual(calls.at(-2).args, ['list-keychains', '-d', 'user', '-s', original])
+  assert.equal(calls.at(-1).operation, 'delete-keychain')
+  assert.deepEqual(operations.slice(operations.indexOf('builder') + 1, -2), [
+    'convert', 'imageinfo', 'convert', 'imageinfo',
+    ...['arm64', 'x64'].flatMap(() => [
+      '-x', 'validate', '--verify', '--assess', '--sign', '--verify', 'submit', 'staple', 'validate', '--verify', '--assess',
+    ]),
+  ])
+  for (const sign of calls.filter(call => call.operation === '--sign')) {
+    assert.ok(sign.args.includes('--timestamp'))
+    assert.equal(sign.args[1], developerIdFingerprint)
+    assert.ok(sign.args.at(-1).endsWith('.dmg'))
+  }
+  assert.deepEqual(fs.readdirSync(directory), [path.basename(ready)])
+  assert.equal(fs.readdirSync(ready).length, 7)
+  const manifest = require('yaml').parse(fs.readFileSync(path.join(ready, 'latest-mac.yml'), 'utf8'))
+  assert.equal(manifest.files.length, 2)
+  assert.ok(manifest.files.every(file => file.url.endsWith('.zip') && fs.existsSync(path.join(ready, file.url))))
+})
+
+test('an import, builder, ZIP check, final DMG or cleanup failure leaves no releasable output', async t => {
+  for (const fail of ['import', 'store-credentials', 'builder', '-x', 'convert', '--sign', 'submit', 'staple', 'delete-keychain']) {
+    const { build, directory, calls } = simulateDeveloperIdBuild(t, { fail })
+    await assert.rejects(build, error => {
+      assert.doesNotMatch(error.message, /fake-certificate|TESTTEAM01|TESTKEY001|example password/)
+      assert.match(error.message, /失败/)
+      return true
+    })
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    if (fail === 'submit') assert.equal(calls.filter(call => call.operation === 'staple').length, 1)
+    assert.deepEqual(fs.readdirSync(directory), [])
   }
 })

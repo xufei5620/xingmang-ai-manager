@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { parseRealmSavedAccount } from './realm-account'
 import { createRealmAccountVault, normalizeRealmLoginIdentifier, type RealmVaultStorage } from './realm-account-vault'
@@ -109,6 +110,81 @@ describe('encrypted realm login routing hints', () => {
     expect(await f.vault.loginHintOwner('alice')).toBeNull()
     expect(await f.vault.loginHintOwner('profile-name')).toBeNull()
     expect(() => f.vault.loginHintOwner('')).toThrow()
+  })
+  it('retains both owners after restart while routing only to the last successful site', async () => {
+    const f = fixture()
+    const alias = 'same@example.test'
+    await f.vault.activate(account(), 'Same@Example.TEST')
+    await expect(f.vault.loginHintOwner(alias, 'api-account')).resolves.toBeNull()
+    await f.vault.activate({ ...account(true), userId: '8' }, alias)
+    await f.vault.activate({ ...account(true), userId: '9' }, alias)
+    await f.vault.activate(account())
+    const restarted = createRealmAccountVault(f.storage)
+    const xm = { realmId: 'xm-account', userId: '7' }
+    const api = { realmId: 'api-account', userId: '9' }
+    await expect(restarted.loginHintOwner(alias, 'xm-account')).resolves.toEqual(xm)
+    await expect(restarted.loginHintOwner(alias, 'api-account')).resolves.toEqual(api)
+    await expect(restarted.loginHintOwner(alias)).resolves.toEqual(api)
+    await expect(restarted.preferredLoginSite(alias)).resolves.toBe('solov-api')
+    await restarted.activate(account(), alias)
+    await expect(restarted.loginHintOwner(alias)).resolves.toEqual(xm)
+    await expect(restarted.loginHintOwner(alias, 'api-account')).resolves.toEqual(api)
+    await expect(restarted.preferredLoginSite(alias)).resolves.toBe('solov')
+    expect(f.document().loginHints).toEqual([{ identifier: alias, ...xm }])
+  })
+  it('keeps the recorded owner from a v2 backup without inventing one for the other site', async () => {
+    const f = fixture()
+    const identifier = 'shared@example.test'
+    const hint = { identifier, realmId: 'api-account', userId: '7' }
+    f.setDocument({ version: 2, activeId: null, accounts: [], loginHints: [hint] })
+    const backup = f.content()
+    await expect(f.vault.loginHintOwner(identifier, 'xm-account')).resolves.toBeNull()
+    await expect(f.vault.loginHintOwner(identifier, 'api-account')).resolves.toEqual({ realmId: 'api-account', userId: '7' })
+    expect(f.content()).toBe(backup)
+    f.fail(true)
+    await expect(f.vault.activate(account(), identifier)).rejects.toMatchObject({ code: 'STORAGE' })
+    expect(f.content()).toBe(backup)
+    f.fail(false)
+    await f.vault.activate(account(), identifier)
+    const restarted = createRealmAccountVault(f.storage)
+    await expect(restarted.loginHintOwner(identifier, 'api-account')).resolves.toEqual({ realmId: 'api-account', userId: '7' })
+    await expect(restarted.loginHintOwner(identifier, 'xm-account')).resolves.toEqual({ realmId: 'xm-account', userId: '7' })
+  })
+  it('keeps the last owner per site across random login sequences', async () => {
+    const login = fc.record({ api: fc.boolean(), id: fc.integer({ min: 1, max: 4 }) })
+    await fc.assert(fc.asyncProperty(fc.array(login, { minLength: 1, maxLength: 10 }), async logins => {
+      const f = fixture()
+      const alias = 'shared@example.test'
+      for (const { api, id } of logins) await f.vault.activate({ ...account(api), userId: String(id) }, alias)
+      const restarted = createRealmAccountVault(f.storage)
+      for (const api of [false, true]) {
+        const last = logins.filter(entry => entry.api === api).at(-1)
+        const realmId = account(api).realmId
+        expect(await restarted.loginHintOwner(alias, realmId)).toEqual(last ? { realmId, userId: String(last.id) } : null)
+      }
+      expect(await restarted.preferredLoginSite(alias)).toBe(logins.at(-1)?.api ? 'solov-api' : 'solov')
+    }))
+  })
+  it('expires both owners when a shared routing hint ages out', async () => {
+    const f = fixture()
+    await f.vault.activate(account(), 'shared')
+    await f.vault.activate(account(true), 'shared')
+    await expect(f.vault.loginHintOwner('shared', 'xm-account')).resolves.toMatchObject({ realmId: 'xm-account' })
+    for (let index = 0; index < 64; index++) await f.vault.activate(account(), `user-${index}`)
+    await expect(f.vault.loginHintOwner('shared', 'xm-account')).resolves.toBeNull()
+    await expect(f.vault.loginHintOwner('shared', 'api-account')).resolves.toBeNull()
+    expect(JSON.stringify(f.document())).not.toContain('shared')
+  })
+  it('refuses unpaired or conflicting secondary owners without overwriting the vault', async () => {
+    for (const identifier of ['shared', 'unpaired']) {
+      const f = fixture()
+      const hint = { identifier: 'shared', realmId: 'xm-account', userId: '7' }
+      f.setDocument({ version: 2, activeId: null, accounts: [], loginHints: [hint],
+        otherRealmLoginHints: [{ ...hint, identifier, userId: '8' }] })
+      const original = f.content()
+      await expect(f.vault.activate(account(), 'shared')).rejects.toMatchObject({ code: 'STORAGE' })
+      expect(f.content()).toBe(original)
+    }
   })
   it('uses a matching legacy active email without guessing inactive profiles or unrelated input', async () => {
     const f = fixture()

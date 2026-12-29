@@ -1,14 +1,27 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createAiChatService } from '../ai-chat-service'
+import { AppSettingsStore } from '../app-settings'
 import { createBotsRuntime } from '../bootstrap/ui-domains/bots'
 import type { UiDomainEnvironment } from '../bootstrap/ui-domains/types'
-import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { ChatKeyQuotaExhaustedError, createChatCredentialCoordinator } from '../chat-credential-coordinator'
+import { buildBotMessages } from '../message-center/source-messages'
+import { networkFailureMessages } from '../network-failure'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { createServiceContext } from '../system-service-context'
+import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
 
 const system = vi.hoisted(() => ({ folder: '' }))
+// 跟正式入口一样，在载入额度提示之前选好界面。
+vi.mock('../ui-page-names', async (importOriginal) => {
+  const names = await importOriginal<typeof import('../ui-page-names')>()
+  names.setPageNamesUi('1.0')
+  return names
+})
 vi.mock('electron', () => ({
   app: { getPath: () => system.folder }, dialog: {}, shell: {},
   safeStorage: {
@@ -136,13 +149,162 @@ describe('requests to the model', () => {
   it('does not ask the model about an empty folder', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const choice = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(choice.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(kit.requests).toHaveLength(0)
+
+    // 「立即运行」仍是一次任务，不是又选了一次文件夹。
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const detail = await until(read(companionId), ({ state }) => state === 'idle')
     expect(detail.currentRun?.summary).toBe('没有需要整理的文件')
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
     expect(kit.requests).toHaveLength(0)
   })
 })
 
 describe('tidy', () => {
+  it.each(['downloads', 'desktop', 'other'] as const)('rechecks the selected %s folder before repeating an empty hint', async (place) => {
+    kit.chosen = path.join(kit.home, '资料')
+    fs.mkdirSync(kit.chosen)
+    const folder = { downloads: kit.downloads, desktop: kit.desktop!, other: kit.chosen }[place]
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    const get = read(companionId)
+    const hint = '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    expect((await until(get, ({ state }) => state === 'idle')).currentRun?.summary).toBe(hint)
+    await restart()
+    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+
+    const file = path.join(folder, '合同.pdf')
+    fs.writeFileSync(file, '合同')
+    const filled = unwrap(await get())
+    expect.soft(filled.currentRun?.summary).not.toBe(hint)
+    expect(filled.tidyPlaces).toEqual([
+      { place: 'downloads', fileCount: place === 'downloads' ? 1 : 0 },
+      { place: 'desktop', fileCount: place === 'desktop' ? 1 : 0 },
+    ])
+    fs.unlinkSync(file)
+    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+    fs.rmdirSync(folder)
+    const missing = unwrap(await get())
+    expect(missing.currentRun?.summary).not.toBe(hint)
+    expect(missing.tidyPlaces).toHaveLength(2)
+    if (place !== 'other') expect(missing.tidyPlaces.find((entry) => entry.place === place)?.fileCount).toBeNull()
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
+  it('keeps the empty result and both shortcuts when choosing another folder while paused', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    unwrap(await service.pause({ companionId }))
+    kit.chosen = path.join(kit.home, '空目录')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state === 'paused')
+    expect(detail.folder?.displayName).toBe('空目录')
+    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail.tidyPlaces.map(({ place }) => place)).toEqual(['downloads', 'desktop'])
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
+  it.each(['downloads', 'other'] as const)('updates the matching shortcut on completion when the last file disappears after %s preflight', async (place) => {
+    await service.dispose()
+    kit.write('合同.pdf')
+    fs.writeFileSync(path.join(kit.desktop!, '照片.jpg'), '照片')
+    // 系统给的路径可能带末尾分隔符，存下来的目录已规范化。
+    kit.chosen = kit.downloads + path.sep
+    let scans = 0
+    service = kit.createService({
+      findPlace: (shortcut) => shortcut === 'downloads' ? kit.chosen : kit.desktop,
+      folders: {
+        platform: process.platform, home: kit.home, ownFolders: [kit.userData],
+        async listHiddenFiles(folder) {
+          // 目录项已经列好，读取文件属性前移走最后一份文件。
+          if (folder === kit.downloads && ++scans === 2) fs.unlinkSync(path.join(folder, '合同.pdf'))
+          return new Set()
+        },
+      },
+    })
+    await service.start()
+    const { companionId, tidyPlaces } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    expect(tidyPlaces.map(({ fileCount }) => fileCount)).toEqual([1, 1])
+    scans = 0
+    const completed = new Promise<CompanionDetail>((resolve) => {
+      service.subscribe((event) => {
+        if (event.type === 'companion-changed' && event.detail.state === 'idle') resolve(event.detail)
+      })
+    })
+    unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    const detail = await completed
+    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail.tidyPlaces).toEqual([{ place: 'downloads', fileCount: 0 }, { place: 'desktop', fileCount: 1 }])
+    const beforeReopen = scans
+    expect(unwrap(await read(companionId)()).tidyPlaces).toEqual(detail.tidyPlaces)
+    expect(scans - beforeReopen).toBe(1)
+    expect(kit.requests).toHaveLength(0)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+  })
+
+  it('keeps both shortcuts after empty and nested-only choices, then plans the next folder', async () => {
+    kit.write('示例合同.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const events: CompanionDomainEvent[] = []
+    service.subscribe((event) => { events.push(event) })
+    const choose = (place: 'downloads' | 'desktop' | 'other') =>
+      service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() })
+    const nested = path.join(kit.downloads, '子文件夹')
+    fs.mkdirSync(nested)
+    for (const place of ['desktop', 'downloads'] as const) {
+      // 页面打开后移走最后一份文件，点「下载」时只剩下子文件夹。
+      if (place === 'downloads') fs.renameSync(path.join(kit.downloads, '示例合同.pdf'), path.join(nested, '示例合同.pdf'))
+      unwrap(await choose(place))
+      const detail = await until(read(companionId), ({ state }) => state === 'idle')
+      expect(detail.result).toBeNull()
+      const places = [{ place: 'downloads', fileCount: place === 'desktop' ? 1 : 0 }, { place: 'desktop', fileCount: 0 }]
+      expect(detail.tidyPlaces).toEqual(places)
+      const listed = events.flatMap((event) => event.type === 'companion-changed' && event.detail.state === 'idle' ? [event.detail] : [])
+      expect(listed.at(-1)?.tidyPlaces).toEqual(places)
+      expect(kit.requests).toHaveLength(0)
+      expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+    }
+    expect(events.flatMap((event) => event.type === 'overview-changed' ? buildBotMessages(event.overview) : [])).toEqual([])
+
+    kit.chosen = nested
+    kit.answer = (request) => handOver(request, planFor(['合同', [1]]))
+    unwrap(await choose('other'))
+    const plan = await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
+    expect(tidyOf(plan).files.map(({ name }) => name)).toEqual(['示例合同.pdf'])
+    expect(kit.requests).toHaveLength(1)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'waiting' }])
+  })
+
+  it('does not treat unclassified files as an empty choice', async () => {
+    kit.write('资料.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(detail.tidyPlaces).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有找到能归类的文件' }])
+  })
+
+  it('restores the shortcuts on reopen without turning an empty choice into a task message', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    kit.chosen = path.join(kit.home, '空目录')
+    fs.mkdirSync(kit.chosen)
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    await restart()
+    kit.write('发票.pdf')
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+    expect(unwrap(await read(companionId)()).tidyPlaces).toEqual([{ place: 'downloads', fileCount: 1 }, { place: 'desktop', fileCount: 0 }])
+    await kit.clock.advance(8 * day)
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
+  })
+
   it('lists, waits, moves only after the customer confirms, and restores', async () => {
     const detail = await planned()
     expect(detail).toMatchObject({ statusLabel: '整理方案待确认', attentionText: '将 2 个文件整理到 2 个文件夹', folder: { displayName: '下载' } })
@@ -424,6 +586,25 @@ describe('a quit that was called off', () => {
 })
 
 describe('stopping', () => {
+  it('keeps a paused folder analysis paused when its model request fails late', async () => {
+    kit.write('a.pdf')
+    let fail!: (error: Error) => void
+    kit.answer = () => new Promise((_, reject) => { fail = reject })
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), () => fail !== undefined)
+    const paused = { state: 'paused', statusLabel: '已暂停', stopDetail: null, currentRun: { outcome: 'stopped' } }
+    expect(unwrap(await service.pause({ companionId }))).toMatchObject(paused)
+    expect(kit.requests[0]?.signal.aborted).toBe(true)
+    fail(new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline))
+    await settle()
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject(paused)
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject(paused)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('pauses at once and drops the late answer', async () => {
     const { companionId, release } = await waiting()
     expect(unwrap(await service.pause({ companionId })).state).toBe('paused')
@@ -490,9 +671,133 @@ describe('stopping', () => {
 
 describe('failures', () => {
   it.each([
+    ['tidy', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
+    ['draft', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
+    ['tidy', '请求过于频繁', '请求未发出，请稍后重试'],
+  ] as const)('explains a first model list failure for a sub2api %s bot: %s', async (task, message, summary) => {
+    // 历史账号靠已有的聊天密钥列模型，这一步就可能遇到 429，还没交出生成请求。
+    const relayFetch = vi.fn(async () => Response.json({ error: { message: `${message} /private/notes` } }, { status: 429 }))
+    const store = new AppSettingsStore(path.join(kit.userData, 'settings.json'), kit.home)
+    const provisionCliKey = vi.fn(async () => { throw new Error('unexpected provisioning') })
+    const credentials = createChatCredentialCoordinator({
+      accountService: {
+        getActiveSiteId: () => 'solov-api',
+        getSessionState: () => ({ authenticated: true, account: { userId: 7, username: 'tester', group: null, role: null, quota: null, usedQuota: null } }),
+        listUsableGroups: async () => [{ name: 'other', description: '', ratio: 1 }],
+        listKeys: async () => ({ page: 1, pageSize: 10, total: 0, keys: [] }),
+        provisionCliKey,
+      },
+      keyStore: {
+        read: async () => [{ userId: 7, group: 'other', keyId: 1, keyName: 'xingmang-chat', key: 'fake' }],
+        captureRevision: () => 0, upsert: async () => false, remove: async () => undefined,
+      },
+      modelService: createServiceContext(store, { relayFetch, getRelaySiteId: () => 'solov-api' }),
+    })
+    const completeOnce = vi.fn(async () => { throw new Error('unexpected generation') })
+    kit.answer = createUnattendedModelClient({
+      chat: { completeOnce }, listGroups: credentials.listGroups,
+      listModels: async (group) => (await credentials.prepareGroup(group)).models,
+      currentAccount: () => ({ userId: 7, epoch: 1 }),
+    }).complete
+    // Bot 和草稿都在保存后通知页面，慢盘上也等到这次失败真的记下来。
+    const failureSaved = new Promise<void>((resolve) => {
+      const unsubscribe = service.subscribe((event) => {
+        if (event.type === 'companion-changed' && event.detail.currentRun?.outcome === 'failed'
+          || event.type === 'draft-changed' && event.draft.phase === 'failed') {
+          unsubscribe()
+          resolve()
+        }
+      })
+    })
+    if (task === 'tidy') {
+      kit.write('a.pdf')
+      const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+      unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+      await failureSaved
+      const failed = unwrap(await service.getCompanion({ companionId }))
+      expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    } else {
+      unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
+      await failureSaved
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ phase: 'failed', failureMessage: summary })
+    }
+    expect(relayFetch).toHaveBeenCalledTimes(1)
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(completeOnce).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['new-api', null, '', '请求未发出'],
+    ['new-api', 403, 'token quota is not enough', 'AI 服务未接受请求'],
+    ['sub2api', 429, 'API key 额度已用完', 'AI 服务未接受请求'],
+  ] as const)('directs a bot to the key limit setting on %s (response status %s)', async (backend, status, message, stage) => {
+    kit.write('a.pdf')
+    const models = ['deepseek-flash']
+    const fetchImpl = vi.fn(async () => Response.json({ error: { message: `${message} /private/notes` } }, { status: status ?? 500 }))
+    const chat = createAiChatService({
+      backend, fetchImpl, emit: () => undefined,
+      credentialCoordinator: {
+        async resolveCredential(group) {
+          if (status === null) throw new ChatKeyQuotaExhaustedError()
+          return { userId: 7, group, models, keyCreated: false, apiKey: 'fake', keyId: 1, keyName: 'k' }
+        },
+      },
+    })
+    const model = createUnattendedModelClient({
+      chat, listGroups: async () => [{ name: 'other' }], listModels: async () => models,
+      currentAccount: () => ({ userId: 7, epoch: 1 }),
+    })
+    kit.answer = model.complete
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    const summary = `${stage}。${relayQuotaFailureMessages.keyLimit}`
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    expect(failed.stopDetail).toContain('设置 › API Key')
+    expect(failed.stopDetail).toContain('改额度')
+    expect(failed.stopDetail).not.toMatch(/充值|private/)
+    // 已失败的这一轮不能重发。文件整理默认每周一次，下周到点要重新看目录，不重放上周的材料。
+    await restart()
+    await kit.clock.advance(6 * day)
+    expect(kit.requests).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(status === null ? 0 : 1)
+    fs.renameSync(path.join(kit.downloads, 'a.pdf'), path.join(kit.home, 'a.pdf'))
+    await kit.clock.advance(2 * day)
+    const next = unwrap(await service.getCompanion({ companionId }))
+    expect(next.currentRun).toMatchObject({ scheduledFor: failed.nextRunAt, summary: '没有需要整理的文件' })
+    expect(next.currentRun?.runId).not.toBe(failed.currentRun?.runId)
+    expect(kit.requests).toHaveLength(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(status === null ? 0 : 1)
+  })
+
+  it.each([
+    [new UnattendedModelError('not-sent', 'other', networkFailureMessages.offline), networkFailureMessages.offline],
+    [new UnattendedModelError('not-sent', 'other', '暂时无法连接 AI 服务，请稍后重试'), '未能连接 AI 服务，请检查网络后重试'],
+    [new UnattendedModelError('not-sent', 'signed-out', '请先登录'), '请求未发出，请重新登录后重试'],
+    [new UnattendedModelError('not-sent', 'other', '无法准备所选分组，请检查登录状态和密钥'), '请求未发出，请检查登录状态后重试'],
+    [new UnattendedModelError('not-sent', 'other', '无法保存运行记录，本次未发送'), '运行记录未能保存，请检查磁盘空间后重试'],
+    [new UnattendedModelError('not-sent', 'other', '材料过长，请减少'), '请求未发出，请减少材料后重试'],
+    [new UnattendedModelError('not-sent', 'canceled', '已停止'), '请求已取消，如需继续请重新运行'],
+    [new UnattendedModelError('not-sent', 'other', '内部详情 /private/notes'), '请求未发出，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', '内部详情 /private/notes'), 'AI 服务未接受请求，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', '请求过于频繁，请稍后重试'), 'AI 服务未接受请求，请稍后重试'],
+    [new UnattendedModelError('rejected', 'other', `${relayQuotaFailureMessages.keyLimit} /private/notes`), 'AI 服务未接受请求，请稍后重试'],
+  ] as const)('explains a failed request without exposing private details: %s', async (error, summary) => {
+    kit.write('a.pdf')
+    kit.answer = () => Promise.reject(error)
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    expect(failed).toMatchObject({ stopReason: null, stopDetail: `请求 AI：${summary}`, currentRun: { outcome: 'failed', summary } })
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it.each([
     [new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'), 'insufficient-balance'],
     [new UnattendedModelError('not-sent', 'unavailable', '没有型号'), 'ai-unavailable'],
+    [new UnattendedModelError('unknown', 'other', 'AI 没有给出回答'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', '断了'), 'result-unknown'],
+    [new UnattendedModelError('unknown', 'other', relayQuotaFailureMessages.keyLimit), 'result-unknown'],
   ] as const)('stops at once and keeps the material: %s', async (error, stopReason) => {
     kit.write('a.pdf')
     kit.answer = () => Promise.reject(error)

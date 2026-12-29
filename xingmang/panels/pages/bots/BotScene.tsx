@@ -30,12 +30,16 @@ function relative(pixels: number): string {
 
 /** Bot 都站在同一根树枝上，在干活的那只飞着。 */
 export function BotScene({ birds, height, branchTop, birdScale, showNames }: BotSceneProps) {
+  const scaleFor = (avatar: CompanionAvatar) => typeof birdScale === 'number' ? birdScale : birdScale(avatar)
+  // 总览的树枝和鸟随窗口等比缩小，顶部按钮和飞起距离却是固定的。
+  const tallestFlight = Math.max(0, ...birds.filter((bird) => bird.pose === 'fly').map(({ avatar }) => Math.round(birdImages[avatar].fly.height * scaleFor(avatar))))
+  const clearance = showNames && tallestFlight ? relative(branchTop + 4 - tallestFlight) : undefined
   return (
-    <div className="bots-scene-stage" style={{ height: relative(height) }}>
+    <div className="bots-scene-stage" style={{ height: relative(height), '--bots-flight-top': clearance }}>
       <img className="bots-branch" src={branch} alt="" draggable={false} style={{ bottom: relative(height - branchTop - 63) }} />
       {birds.map(({ id, avatar, pose, name, tone, statusLabel, isNew, onOpen }, index) => {
         const image = birdImages[avatar][pose]
-        const scale = typeof birdScale === 'number' ? birdScale : birdScale(avatar)
+        const scale = scaleFor(avatar)
         const left = `${(index + .5) / birds.length * 100}%`
         const bird = <img className={classNames('bots-bird', pose)} src={image.url} alt="" draggable={false} style={{ width: relative(Math.round(image.width * scale)), height: relative(Math.round(image.height * scale)) }} />
         const style = { left, bottom: relative(height - branchTop - 4), '--bots-delay': `${index * .4}s` }

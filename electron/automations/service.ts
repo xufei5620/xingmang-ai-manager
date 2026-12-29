@@ -1,13 +1,19 @@
 import { ownerOfLease } from './conversation-port'
+import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
 import type { UiAccountLease, UiActionHint, UiResult } from '../ui-bridge/core/common'
-import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
+import {
+  countAttention, countBusy, createAutomationSession, AutomationError,
+  type AutomationClose, type AutomationEnvironment, type AutomationQuit, type AutomationSession,
+} from './session'
 import { toRunView, toTaskView } from './run-state'
 import { AutomationStoreError } from './account-file'
 import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview } from '../ui-bridge/core/automation-contract'
 
 export interface AutomationMainService extends AutomationDomainService {
   /** 登录、续期、换账号、退出登录都叫它。换了人先把旧账号正在跑的停下、记好，再换。 */
-  switchAccount(lease: UiAccountLease | null): Promise<void>
+  switchAccount(lease: UiAccountLease | null, transitionSettled?: Promise<void>): Promise<void>
+  /** 开机或准备退出时可能没有正在运行的会话，仍要记住失效的是哪个账号。 */
+  expireAccount(owner?: RealmAccountOwner): Promise<void>
   /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
   countRunning(): number
   /** 断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
@@ -18,7 +24,7 @@ export interface AutomationMainService extends AutomationDomainService {
    * 准备退出，还不一定退得成：在跑的停下、记好，定时器也停，听消息的先留着。
    * 没退成时叫 `switchAccount` 就接着干活；真的退出再叫 `dispose`。可以连着叫。
    */
-  suspend(): Promise<void>
+  suspend(quit?: AutomationQuit): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -27,11 +33,14 @@ const actionHints: Partial<Record<AutomationErrorCode, UiActionHint>> = { UNAUTH
 export function createAutomationService(environment: AutomationEnvironment): AutomationMainService {
   const listeners = new Set<(event: AutomationDomainEvent) => void>()
   let session: AutomationSession | null = null
+  let suspended: AutomationSession | null = null
   let switching: Promise<void> = Promise.resolve()
   let disposed = false
   let version = 0
   let target: UiAccountLease | null = null
   let switchCount = 0
+  // 过期那次可能还没读完，或写盘暂时失败；本次打开期间仍不能在重登时补发。
+  const expiredOwners = new Set<string>()
 
   function requireSession(): AutomationSession {
     if (!session) throw new AutomationError('UNAUTHENTICATED', '请先登录。')
@@ -62,6 +71,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
 
   async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
     await current.ready()
+    if (session !== current) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
     const [aiOptions, launchAtLogin] = await Promise.all([
       environment.conversations.listAiOptions(current.getLease()).catch((error: unknown) => {
         environment.onError(error)
@@ -100,20 +110,35 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   }
 
   function announceChange(): void {
-    void publish().catch(environment.onError)
+    const current = session
+    void publish().catch((error: unknown) => {
+      if (current === session) environment.onError(error)
+    })
   }
 
-  function replaceSession(lease: UiAccountLease | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
+  function replaceSession(lease: UiAccountLease | null, cause: AutomationClose): Promise<void> {
     switchCount += 1
     const own = switchCount
     target = lease
     const previous = session
     session = null
-    const closing = previous?.close(reason).catch(environment.onError)
-    switching = switching.then(() => closing).then(() => {
+    const closing = previous?.close(cause).catch(environment.onError)
+    switching = switching.then(() => closing).then(async () => {
+      if (previous && cause.reason === 'app-restarted') suspended = previous
+      // 退出被撤回时，先写完仍在收尾的回执再读盘。切换账号或真的退出时不留订阅。
+      if (suspended && (disposed || target || cause.reason !== 'app-restarted')) {
+        await suspended.disconnect()
+        suspended = null
+      }
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
-      session = createAutomationSession(environment, ownerOfLease(target), target, announceChange)
+      const owner = ownerOfLease(target)
+      const key = realmOwnerKey(owner)
+      const current = createAutomationSession(environment, owner, target, announceChange, expiredOwners.has(key) ? () => {
+        // 旧会话的写入可能晚于下一次过期，不能抹掉新标记。
+        if (session === current) expiredOwners.delete(key)
+      } : undefined)
+      session = current
       announceChange()
     })
     return switching
@@ -151,23 +176,31 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    switchAccount(lease) {
+    switchAccount(lease, transitionSettled) {
       // 同一个账号重新登录、续期，正在跑的不用停。
       if (lease && target && lease.siteId === target.siteId && lease.userId === target.userId) {
         target = lease
         session?.renew(lease)
         return switching
       }
-      return replaceSession(lease, 'account-switched')
+      return replaceSession(lease, { reason: 'account-switched', transitionSettled })
+    },
+    expireAccount(owner) {
+      const expired = owner ?? (target && ownerOfLease(target))
+      if (!expired) return switching
+      const key = realmOwnerKey(expired)
+      expiredOwners.add(key)
+      if (!target || realmOwnerKey(ownerOfLease(target)) !== key) return switching
+      return replaceSession(null, { reason: 'account-expired' })
     },
     countRunning: () => (session ? countBusy(session.getState()) : 0),
     wake: () => session?.wake(),
     resumed: () => session?.resumed(),
-    suspend: () => replaceSession(null, 'app-restarted'),
+    suspend: (quit) => replaceSession(null, { reason: 'app-restarted', quit }),
     dispose() {
       disposed = true
       listeners.clear()
-      return replaceSession(null, 'app-restarted')
+      return replaceSession(null, { reason: 'app-restarted' })
     },
   }
 }

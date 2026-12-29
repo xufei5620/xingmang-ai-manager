@@ -44,6 +44,20 @@ describe('automations page', () => {
     expect(render({ overview: waitingAnswerOverview })).toContain('automations-attention')
   })
 
+  it('explains an unfinished update and offers to continue even when the task had not sent yet', () => {
+    const stopped = { ...sampleOverview.runs[0], status: 'stopped', failureReason: 'app-restarted', summary: '', resume: 'continue' } as const
+    const interrupted = { ...stopped, title: '日报', updateInterrupted: true } as const
+    const queued = { ...interrupted, runId: 'queued', title: '周报', requestCount: 0, conversationId: null, resume: 'retry' } as const
+    const html = render({ overview: { ...sampleOverview, runs: [interrupted, queued] } })
+    expect(html).toContain('软件更新没装完，这个任务先停了')
+    expect(html).toContain('aria-label="继续 日报"')
+    expect(html).toContain('aria-label="继续 周报"')
+    expect(html).not.toContain('aria-label="重试 周报"')
+    const ordinary = render({ overview: { ...sampleOverview, runs: [stopped] } })
+    expect(ordinary).toContain('已停止')
+    expect(ordinary).not.toContain('软件更新没装完')
+  })
+
   it('leaves out categories and the whole section when nothing in them works yet', () => {
     const html = render({ available: new Set() })
     expect(html).not.toContain('>生活<')

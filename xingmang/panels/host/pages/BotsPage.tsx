@@ -7,6 +7,7 @@ import { BotsPage } from '../../pages/bots/BotsPage'
 import { resolveMailEntry } from '../../pages/bots/mail-bot'
 import type { BotsActions, BotsPageProps } from '../../pages/bots/types'
 import { useLeaveGuard } from '../../pages/shared/unsaved-text'
+import { createRequestDraft } from '../bot-request-draft'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 import { useMailReading } from './use-mail-reading'
@@ -34,6 +35,8 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { domains, openFeatures, accountScope, signedIn } = props
   const latest = useRef(props)
   latest.current = props
+  // 同一账号续期不重置输入框；下一笔交给续期后的接口。换人时整页会重新挂载。
+  const [requestDraft] = useState(() => createRequestDraft(accountScope, () => latest.current.domains.bots))
   const [controller] = useState(() => {
     function open(id: SidebarPageId, missing: string) {
       const { navigate, showToast, openFeatures: opened } = latest.current
@@ -69,6 +72,7 @@ function BotsHostPage(props: HostPageProps<'bots'>) {
   const { mail, offersMail } = resolveMailEntry(mailReading, now)
   return (
     <BotsPage
+      requestDraft={requestDraft}
       view={view}
       overview={offersMail ? overview : { ...overview, suggestedKinds: overview.suggestedKinds.filter((kind) => kind !== 'mail') }}
       mail={mail}

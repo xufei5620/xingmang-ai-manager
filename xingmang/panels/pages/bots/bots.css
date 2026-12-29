@@ -71,8 +71,9 @@ button.bots-perch:hover { transform: scale(1.05); }
 
 /* 全部 Bot */
 .bots-overview { padding-bottom: 28px; }
-.bots-create { position: absolute; right: 150px; top: 16px; z-index: 3; }
-[data-platform='macos'] .bots-create { right: 24px; }
+/* 按钮底边 52px，飞起 26px，最高再上移 9px，给旋转和悬停放大留 10px。 */
+.bots-overview .bots-scene-stage { margin-top: max(0px, 97px - var(--bots-flight-top, 97px)); }
+.bots-create { position: absolute; right: 24px; top: 16px; z-index: 3; }
 .bots-lists { display: flex; align-items: flex-start; gap: 20px; padding: 22px 24px 0; }
 .bots-lists > section { flex: 1; }
 .bots-lists h2 { font-size: 16px; margin: 0 2px 10px; }
@@ -115,8 +116,7 @@ button.bots-run:hover { background: var(--fill); }
 .bots-examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
 
 /* 一个 Bot 的页面 */
-.bots-header { position: absolute; left: 24px; right: 150px; top: 12px; height: 44px; display: flex; align-items: center; gap: 10px; z-index: 3; }
-[data-platform='macos'] .bots-header { right: 24px; }
+.bots-header { position: absolute; left: 24px; right: 24px; top: 12px; height: 44px; display: flex; align-items: center; gap: 10px; z-index: 3; }
 .bots-header h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bots-under-header { position: absolute; left: 0; right: 0; top: 62px; bottom: 0; }
 .bots-columns { position: absolute; inset: 0 20px; display: flex; gap: clamp(8px, 2.75cqi, 32px); }

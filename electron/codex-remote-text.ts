@@ -544,7 +544,7 @@ export function remoteDisplayPath(text: string, homeDirectory: string, platform?
 }
 
 const remoteTextCutNotice = '\n…（内容过长，其余部分未发送，请在电脑端查看）'
-/** 手机上最多发几条，原文再长也看不到后面。先截短再遮：几兆的原文要遮好几秒，这段时间软件是卡住的。 */
+/** 显示上限以保护后的文字为准。对很大的输出多读一段，避免在显示上限处拆开仍要识别的内容。 */
 const maximumRemoteSource = 100_000
 
 /** 发出电脑的每一段字都过这里（I13）：认得出形状的密钥、点名的原值、主目录路径。 */
@@ -559,12 +559,15 @@ export function redactRemoteText(text: string, options: RemoteRedactionOptions):
     return value.replace(/[\\/]+/g, '/').toLowerCase()
   }
   const home = plainPath(options.homeDirectory)
-  const result = redactWrappedSecrets(cutAtBreak(text, maximumRemoteSource), {
+  const lookahead = secrets.reduce((length, item) => Math.max(length, item.length), 4096)
+  const source = text.slice(0, maximumRemoteSource + lookahead)
+  const result = redactWrappedSecrets(source, {
     redactPlain,
     mentions: (decoded) => home.length > 3 && plainPath(decoded).includes(home),
   }).split('[REDACTED]').join('[已隐去]')
   const shown = remoteDisplayPath(result, options.homeDirectory, options.platform)
-  return text.length > maximumRemoteSource ? `${shown}${remoteTextCutNotice}` : shown
+  const clipped = cutAtBreak(shown, maximumRemoteSource)
+  return source.length < text.length || clipped.length < shown.length ? clipped + remoteTextCutNotice : clipped
 }
 
 export function truncateRemoteText(text: string, maxLength: number): string {

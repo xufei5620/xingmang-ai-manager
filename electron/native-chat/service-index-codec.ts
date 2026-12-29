@@ -5,6 +5,7 @@ import { CHAT_INTERACTION_MODES, CHAT_PERMISSION_MODES, CHAT_TURN_STOP_REASONS }
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServiceProviderId } from './service-model'
 import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
+import { restoreQuotaFailure } from './types'
 
 export const nativeChatIndexLimits = Object.freeze({
   bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000, skillTurns: 10_000,
@@ -34,7 +35,7 @@ const firstVersionKeys = [
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
 const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
 const conversationKeys = [...thirdVersionKeys, 'skillTurns']
-const currentVersion = 4
+const currentVersion = 5
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -115,7 +116,7 @@ function projectPath(value: unknown): boolean {
   return /^\/(?!\/)/.test(value) && !value.includes('\\')
 }
 
-function timestamp(value: unknown): boolean {
+function timestamp(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) return false
   const ms = Date.parse(value)
   return Number.isFinite(ms) && new Date(ms).toISOString() === value.replace(/(\d\d:\d\d:\d\d)Z$/, '$1.000Z')
@@ -134,14 +135,31 @@ function preferences(value: Record<string, unknown>): void {
     || (fastMode !== null && typeof fastMode !== 'boolean') || !timestamp(updatedAt)) invalid()
 }
 
-function validateReceipts(receipts: unknown[], activeTurnId: string | null): void {
+function validateQuota(value: unknown, provider: ServiceProviderId): void {
+  fields(value, ['failure', 'match', 'hasProgress', 'requestSent'])
+  const { match, failure, hasProgress, requestSent } = value
+  if (typeof hasProgress !== 'boolean' || typeof requestSent !== 'boolean' || !isRecord(failure)) invalid()
+  // Check data descriptors before the classifier reads anything from a mutable draft.
+  fields(failure, ['code', 'keyTail', 'reason'].filter(key => Object.hasOwn(failure, key)))
+  if (!Object.values(failure).every(field => typeof field === 'string') || !restoreQuotaFailure(failure)) invalid()
+  fields(match, provider === 'codex' ? ['turn'] : ['question', 'startedAt', 'endedAt'])
+  const digest = provider === 'codex' ? match.turn : match.question
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) invalid()
+  if (provider !== 'codex' && (!timestamp(match.startedAt) || !timestamp(match.endedAt)
+    || Date.parse(match.startedAt) > Date.parse(match.endedAt))) invalid()
+}
+
+function validateReceipts(receipts: unknown[], activeTurnId: string | null, provider: ServiceProviderId, versionFive: boolean): void {
   // All three identities are local to one conversation. The service can
   // reconcile a pending turn after a restart only if each lookup is unique.
   const requests = new Set<string>()
   const turns = new Set<string>()
   const userMessages = new Set<string>()
   for (const receipt of receipts) {
-    fields(receipt, ['requestId', 'digest', 'turnId', 'userMessageId', 'status'])
+    const hasQuota = versionFive && isRecord(receipt) && Object.hasOwn(receipt, 'quota')
+    const hasTurn = versionFive && provider === 'codex' && isRecord(receipt) && Object.hasOwn(receipt, 'nativeTurnDigest')
+    fields(receipt, ['requestId', 'digest', 'turnId', 'userMessageId', 'status',
+      ...(hasQuota ? ['quota'] : []), ...(hasTurn ? ['nativeTurnDigest'] : [])])
     const { requestId, digest, turnId, userMessageId, status } = receipt
     if (!text(requestId, limits.requestId) || !/^[A-Za-z0-9-]+$/.test(requestId) || requests.has(requestId)
       || typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)
@@ -150,6 +168,12 @@ function validateReceipts(receipts: unknown[], activeTurnId: string | null): voi
     requests.add(requestId)
     turns.add(turnId)
     userMessages.add(userMessageId)
+    if (hasTurn && (status === 'pending' || hasQuota || typeof receipt.nativeTurnDigest !== 'string'
+      || !/^[0-9a-f]{64}$/.test(receipt.nativeTurnDigest))) invalid()
+    if (hasQuota) {
+      if (status === 'pending' || turnId === activeTurnId) invalid()
+      validateQuota(receipt.quota, provider)
+    }
   }
   if (activeTurnId !== null && !turns.has(activeTurnId)) invalid()
 }
@@ -164,7 +188,7 @@ function validateSkillTurns(turns: unknown): void {
   }
 }
 
-function validateIndex(value: unknown): asserts value is NativeChatIndex {
+function validateIndex(value: unknown, versionFive = true): asserts value is NativeChatIndex {
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
   fields(value.defaults)
@@ -203,7 +227,7 @@ function validateIndex(value: unknown): asserts value is NativeChatIndex {
     // Losing a receipt to eviction could make an old request billable again.
     array(item.receipts, available)
     available -= item.receipts.length
-    validateReceipts(item.receipts, item.activeTurnId)
+    validateReceipts(item.receipts, item.activeTurnId, item.providerId, versionFive)
     if (typeof item.retiredRequests !== 'string' || !/^(?:[0-9a-f]{12})*$/.test(item.retiredRequests)) invalid()
     validateSkillTurns(item.skillTurns)
   }
@@ -250,11 +274,18 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
     invalid()
   }
   if (!isRecord(value)) invalid()
-  const version = value.version === 1 || value.version === 2 || value.version === 3 ? value.version : currentVersion
+  const version = value.version
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== currentVersion) invalid()
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
-  const index = version === currentVersion ? value.index : upgrade(value.index, version)
-  validateIndex(index)
+  const index = version === currentVersion || version === 4 ? value.index : upgrade(value.index, version)
+  validateIndex(index, version === currentVersion)
+  if (version !== currentVersion) {
+    // Older versions guessed these from ambiguous errors. Keep the billing and progress flags.
+    for (const item of index.conversations) {
+      if (item.lastStopReason === 'insufficient-balance' || item.lastStopReason === 'tool-exited') item.lastStopReason = null
+    }
+  }
   return index
 }

@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { isRecord } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatHeldQuestion, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import { isCatalogId, isCatalogModel } from './service-catalog-options'
 import type { NativeChatIndexStore } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { isInteractionMode, isPermissionMode } from './types'
 
 // What the customer typed and has not sent, one small file for each conversation
 // and one for the home page. Letting go of words that were sent takes a file
@@ -20,9 +23,12 @@ import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } f
 const label = '未发送的文字'
 const asidePrefix = 'after-'
 const noWords = '{"version":1,"draft":null}\n'
+// The read limit applies to the complete file, including the version, wrapper and newline.
+const draftEnvelopeBytes = Buffer.byteLength(noWords) - 'null'.length
 const maximumTextLength = 200_000
 const maximumDrafts = 500
 const maximumExtras = 64
+const maximumHeldQuestions = 200
 const maximumBytes = 8 * 1024 * 1024
 /** While somebody types, once a second is enough. */
 const typingDelay = 1_000
@@ -30,6 +36,8 @@ const typingDelay = 1_000
 const settledDelay = 50
 /** A full disk may get room again without another word being typed. */
 const retryDelay = 10_000
+/** Once both files are released, a restart should show a pending send instead of offering it again. */
+const heldSendRetryDelay = 1_000
 /** Another program looking at the file is done in a moment, as a rule. */
 const readAttempts = 4
 const readDelay = 100
@@ -38,14 +46,14 @@ const removeDelay = 20
 
 export interface NativeChatDrafts {
   /**
-   * Throws while the folder cannot be read. A file that another program holds
-   * is named as unread and left alone until a later try gets through.
+   * Throws while the folder cannot be read. A file that is held or does not
+   * fit in the remaining budget stays unread until a later try gets through.
    */
   read(owner: ChatDraftOwner): Promise<Pick<ChatDraftsSnapshot, 'drafts' | 'unread' | 'notWritten'>>
   /**
-   * Answers once it has been written, or could not be. Without room nothing of
-   * it is kept: half of a text is worse than being told. Throws while the words
-   * of last time cannot be read, or they would be replaced unseen.
+   * Answers once it has been written, or could not be. Without room the last
+   * complete draft stays in place. Throws while the words of last time cannot
+   * be read, or they would be replaced unseen.
    */
   save(owner: ChatDraftOwner, draft: ChatDraft): Promise<ChatSaveDraftResult>
   /** Without numbers, those of every conversation. The home page keeps its words. */
@@ -77,6 +85,8 @@ interface Slot {
   written: string | null | undefined
   /** Undefined without a second file. */
   aside: Aside | undefined
+  /** Read budget reserved for the second file while it counts or is being written. */
+  asideBytes?: number
   /** What a restart would find was sent or deleted since, and must not be offered to be paid for again. */
   settled: boolean
   /** Why the last write came to nothing, as far as that is known. */
@@ -92,21 +102,38 @@ interface Slot {
 
 type Shelf = Map<string | null, Slot>
 
+function roomFor(shelf: Shelf, slot: Slot): { bytes: number, drafts: number } {
+  let bytes = maximumBytes
+  let drafts = maximumDrafts
+  for (const other of shelf.values()) {
+    if (other === slot || !other.entry) continue
+    bytes -= Math.max(other.entry.bytes, other.asideBytes ?? 0)
+    drafts -= 1
+  }
+  return { bytes, drafts }
+}
+
 /** What it was and what the customer calls it. Where it is must not be in here. */
 function toExtra({ kind, name }: ChatDraftExtra): ChatDraftExtra {
   const own = name.split(/[\\/]/).at(-1) ?? ''
   return { kind, name: redactSecretPatterns(own).replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ').trim().slice(0, 120) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }: ChatDraft): Entry {
-  const draft = {
+function packContinuation<T extends ChatDraftContinuation>(item: T): T {
+  return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
+}
+
+function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft): Entry {
+  const draft: ChatDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(continuation && { continuation: packContinuation(continuation) }),
+    ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
     ...(unconfirmedText ? {
       unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}), ...(unconfirmedRepeats ? { unconfirmedRepeats } : {}),
     } : {}),
   }
   const json = JSON.stringify(draft)
-  return { draft, json, bytes: Buffer.byteLength(json) + 1 }
+  return { draft, json, bytes: Buffer.byteLength(json) + draftEnvelopeBytes }
 }
 
 /** A conversation does not list its folder. One where something has been typed since was not just begun when the app was killed. */
@@ -122,20 +149,55 @@ function isText(value: unknown): value is string {
 }
 
 function isExtras(value: unknown): value is ChatDraftExtra[] | undefined {
-  return value === undefined || (Array.isArray(value) && value.length <= maximumExtras && value.every(item => isRecord(item)
-    && (item.kind === 'attachment' || item.kind === 'skill' || item.kind === 'folder') && typeof item.name === 'string' && item.name.length <= 1_024))
+  if (value === undefined) return true
+  if (!Array.isArray(value) || value.length > maximumExtras) return false
+  for (const item of value) {
+    if (!isRecord(item) || Object.keys(item).some(key => key !== 'kind' && key !== 'name')
+      || (item.kind !== 'attachment' && item.kind !== 'skill' && item.kind !== 'folder') || typeof item.name !== 'string' || item.name.length > 1_024) return false
+  }
+  return true
 }
 
 function isCount(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
 
+const continuationFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras']
+const heldQuestionFields = [...continuationFields, 'dismissed']
+
+function isContinuation(value: unknown, held = false): value is ChatDraftContinuation {
+  const fields = held ? heldQuestionFields : continuationFields
+  if (!isRecord(value) || Object.keys(value).some(key => !fields.includes(key))) return false
+  const { modelId, reasoningEffort, permissionMode, interactionMode, fastMode, retryText, retryExtras } = value
+  if (held && (retryText === undefined || (value.dismissed !== undefined && typeof value.dismissed !== 'boolean'))) return false
+  return (modelId === null || (isCatalogModel(modelId) && modelId.length <= 128))
+    && (reasoningEffort === null || (isCatalogId(reasoningEffort) && reasoningEffort.length <= 64))
+    && (permissionMode === null || isPermissionMode(permissionMode))
+    && (interactionMode === null || isInteractionMode(interactionMode))
+    && (fastMode === null || typeof fastMode === 'boolean')
+    && (retryText === undefined ? retryExtras === undefined : isText(retryText) && retryText.trim() !== '' && isExtras(retryExtras))
+}
+
+function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
+  if (!Array.isArray(value) || value.length > maximumHeldQuestions) return false
+  // Bound the total before building a single JSON string out of up to 200 long questions.
+  let bytes = 0
+  for (const item of value) {
+    if (!isContinuation(item, true)) return false
+    bytes += Buffer.byteLength(JSON.stringify(item))
+    if (bytes > maximumBytes) return false
+  }
+  return true
+}
+
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats } = value
+  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats }
+  if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
+  if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
+  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -239,7 +301,12 @@ async function readFile(file: string, limit: number): Promise<string | null> {
     try {
       return await readSafeUtf8File(file, label, limit)
     } catch (error) {
-      if (error instanceof SafeDataReadLimitError) return null
+      if (error instanceof SafeDataReadLimitError) {
+        // A file beyond the format limit is invalid. A smaller allowance only
+        // means another draft took the room, possibly just the fallback marker.
+        if (limit < maximumBytes) throw error
+        return null
+      }
       if (attempt === readAttempts) {
         // The system said no (in use, not allowed, a faulty disk). Anything else is about what the file is.
         if (error instanceof Error && 'code' in error) throw error
@@ -279,6 +346,7 @@ async function store(file: string, content: string | null, attempts = removeAtte
 async function dropAside(slot: Slot): Promise<void> {
   if (slot.aside) await store(asideOf(slot.file), null)
   slot.aside = undefined
+  slot.asideBytes = undefined
 }
 
 function asideHasWords({ aside }: Slot): boolean {
@@ -314,15 +382,23 @@ async function put(slot: Slot, content: string | null): Promise<boolean> {
 }
 
 /** Another program holds on to words that were sent, or that have been changed since. Until it lets go, a second file says what is true instead of exactly that content. */
-async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
+async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): Promise<'too-large' | void> {
   const content = contentOf({ entry })
   const { written } = slot
   if (written === undefined || (counts(slot) && slot.aside?.content === content)) return
   const instead = written === null ? '' : digest(written)
+  const file = `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`
+  const bytes = Buffer.byteLength(file)
+  if (entry && bytes > limit) return 'too-large'
+  // Other conversations can be saved while the atomic write is in progress.
+  const previous = slot.asideBytes
+  slot.asideBytes = Math.max(previous ?? 0, bytes)
   try {
-    await store(asideOf(slot.file), `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`)
+    await store(asideOf(slot.file), file)
     slot.aside = { content, instead }
+    slot.asideBytes = entry ? bytes : undefined
   } catch (error) {
+    slot.asideBytes = previous
     noteCause(slot, error)
     // Neither works. It is tried again like any other write.
   }
@@ -331,7 +407,8 @@ async function putAside(slot: Slot, entry: Entry | null): Promise<void> {
 /** Throws while one of the two files cannot be read. */
 async function fill(slot: Slot, limit: number): Promise<void> {
   const content = await readFile(slot.file, limit)
-  const beside = slot.aside ? parseFile(await readFile(asideOf(slot.file), limit)) : null
+  const second = slot.aside ? await readFile(asideOf(slot.file), limit) : null
+  const beside = parseFile(second)
   const unpack = (value: unknown) => {
     const draft = parseDraft(value)
     return draft?.conversationId === slot.conversationId ? pack(draft) : null
@@ -343,6 +420,7 @@ async function fill(slot: Slot, limit: number): Promise<void> {
     slot.aside = { content: contentOf({ entry }), instead: typeof beside?.instead === 'string' ? beside.instead : '' }
     if (beside && (content === null || slot.aside.instead === digest(content))) {
       slot.entry = entry
+      slot.asideBytes = entry && second ? Buffer.byteLength(second) : undefined
       slot.written = content
       return
     }
@@ -388,8 +466,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
 
   /** False while the words of last time cannot be read. */
   function ready(shelf: Shelf, slot: Slot): Promise<boolean> {
-    const used = [...shelf.values()].reduce((sum, { entry }) => sum + (entry?.bytes ?? 0), 0)
-    slot.filling ??= fill(slot, Math.max(1, maximumBytes - used)).then(() => {
+    slot.filling ??= fill(slot, Math.max(1, roomFor(shelf, slot).bytes)).then(() => {
       // Something is left to be tidied up beside it.
       if (slot.aside) schedule(shelf, slot, settledDelay)
       return true
@@ -419,18 +496,18 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       // A file nobody could read may be from a newer version. It stays until there is something to put in its place.
       let done = mayGo && ((content === null && slot.written === undefined && !settled) || await put(slot, content))
       if (!done && mayGo && foundIn(slot) !== content && slot.written !== content) {
-        await putAside(slot, entry)
+        const aside = await putAside(slot, entry, roomFor(shelf, slot).bytes)
         // Taking the old words away needs no room on the disk, and makes some. The new ones are safe beside them, if they fit there.
         // While somebody types this comes round every second, and a file that is held has just refused five times.
         // Where there is room, clearing first would only open a gap in which neither the old ones nor the new ones are there.
         const emptied = content !== null && foundIn(slot) === content
           ? await store(slot.file, null, settled ? removeAttempts : 1).then(() => { slot.written = null; return true }, () => false)
-          : settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
+          : aside !== 'too-large' && settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
         if (emptied) done = await put(slot, content)
       }
       if (settled && foundIn(slot) !== content) slot.settled = true
       // The words are still held here. The next change tries again, and so does leaving.
-      if (!done) schedule(shelf, slot, retryDelay)
+      if (!done) schedule(shelf, slot, slot.cause === 'in-use' && !isSentKept(slot) ? heldSendRetryDelay : retryDelay)
       // The home page may have been waiting for this one.
       const home = shelf.get(null)
       if (home && home !== slot && home.settled && home.timer && isSentKept(slot)) schedule(shelf, home, settledDelay)
@@ -482,15 +559,17 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const slot = shelf.get(draft.conversationId) ?? createSlot(folderOf(owner), draft.conversationId)
       shelf.set(draft.conversationId, slot)
       if (!await ready(shelf, slot)) throw new Error('unread')
-      const next = draft.text.trim() || draft.unconfirmedText ? pack(draft) : null
-      const others = [...shelf.values()].flatMap(({ entry }) => entry && entry !== slot.entry ? [entry.bytes] : [])
-      const fits = !next || (others.length < maximumDrafts && others.reduce((sum, bytes) => sum + bytes, next.bytes) <= maximumBytes)
-      const settles = !next || !fits || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
-      slot.entry = fits ? next : null
+      const next = draft.text.trim() || draft.unconfirmedText || draft.extras?.length || draft.continuation?.retryText || draft.heldQuestions?.length ? pack(draft) : null
+      const room = roomFor(shelf, slot)
+      // Refusing an edit must not schedule a deletion or replace a pending write.
+      if (next && (room.drafts <= 0 || next.bytes > room.bytes)) return { kept: false, problem: 'no-room' }
+      const settles = !next || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
+        || next.draft.continuation?.retryText !== slot.entry?.draft.continuation?.retryText
+        || !isDeepStrictEqual(next.draft.heldQuestions, slot.entry?.draft.heldQuestions)
+      slot.entry = next
       if (settles) slot.settled = true
       const written = new Promise<void>(resolve => { slot.waiting.push(resolve) })
       schedule(shelf, slot, settles ? settledDelay : typingDelay)
-      if (!fits) return { kept: false, problem: 'no-room' }
       await written
       return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written', ...(slot.cause ? { cause: slot.cause } : {}) }
     },
@@ -530,7 +609,7 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

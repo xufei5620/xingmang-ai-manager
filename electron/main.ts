@@ -39,12 +39,12 @@ import { createChatHistoryFlush } from './chat-history-flush'
 import { createManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
-import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
+import { calculateUiZoom, mainWindowMinimumSize, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
-import { fitOversizedWindow, recoverOffscreenWindow } from './window-recovery'
+import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
@@ -89,7 +89,7 @@ import { buildUnexpectedExitRelaunchArgs, describeUnexpectedExitError, recordUne
 import { clearDisplayCrashRecord, inspectDisplayLaunch, isDisplayCrash, pruneStaleDisplayCrashRecord, recordDisplayCrash, type DisplayLaunch } from './display-compat'
 import { ConfigBackupStore } from './backups'
 import { crashReportDist, crashReportDsn, crashReportEnvironmentName, crashReportRelease, crashReportSelfTestEnvironmentKey, shouldReportCrashes } from './crash-report'
-import { createCrashReporter } from './crash-reporter'
+import { createCrashReporter, createReportBudget } from './crash-reporter'
 import { collectRendererCallStack, mainHangReportInput, rendererHangReportInput, shouldReportHangsThisSession } from './hang-report'
 import { createMainHangWatchdog } from './main-hang-watchdog'
 import { classifyNetworkFailure } from './network-failure'
@@ -160,7 +160,8 @@ import { macosAppManagementSettingsUrl } from './macos-desktop-app-update'
 import { attachPlatformAuditLog } from './platform/runtime-log-bridge'
 import { migrateLegacyWindowsLoginItem } from './platform/system-service'
 import { recordStartupFailure, redactHomeDirectory } from './startup-log'
-import { syncXingmangImageMcpConfigs } from './config-files'
+import { inspectProviderConfig, syncXingmangImageMcpConfigs } from './config-files'
+import { readCrashReportRedaction } from './diagnostics-redaction'
 import { attachNotUtf8ConfigRewriteLog } from './config-files-context'
 import { configReadCacheMaxAgeMs } from './config-read-cache'
 import { rootedMainServiceOptions } from './main-service-options'
@@ -168,6 +169,8 @@ import {
   buildMacosInstallLocationNotice, buildMacosMoveFailureNotice, inspectMacosInstallLocation,
   moveMacosAppToApplications, type MacosInstallLocationChoice, type MacosInstallLocationNotice,
 } from './macos-install-location'
+import { probeRelayStatus } from './diagnostics-proxy-software-check'
+import { relayDirectProbeTimeoutMs } from './relay-no-proxy'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createChromiumSessionFetch } from './chromium-session-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
@@ -240,6 +243,7 @@ import {
   titleBarOverlayHeight,
   v1WindowChrome,
   windowIconFileName,
+  type MacMenuUiSwitch,
 } from './window-presentation'
 import { uiPageNames } from './ui-page-names'
 import { createUiSupportHost } from './bootstrap/ui-support-host'
@@ -427,8 +431,8 @@ function windowForContents(contents: WebContents): BrowserWindow {
 
 function setWindowMode(contents: WebContents, _mode: AppWindowMode): void {
   const target = windowForContents(contents)
-  const workArea = screen.getDisplayMatching(target.getBounds()).workAreaSize
-  target.setMinimumSize(Math.min(960, workArea.width), Math.min(560, workArea.height))
+  const minimum = mainWindowMinimumSize(screen.getDisplayMatching(target.getBounds()).workAreaSize)
+  target.setMinimumSize(minimum.width, minimum.height)
   windowPreferenceAppliers.get(contents)?.()
 }
 
@@ -448,13 +452,26 @@ function setWindowTheme(contents: WebContents, theme: AppTheme, customWindowButt
   windowPreferenceAppliers.get(contents)?.()
 }
 
-function recoverWindowPlacement(window: BrowserWindow, runtimeLog: RuntimeLogStore): void {
+function recoverWindowPlacement(
+  window: BrowserWindow,
+  runtimeLog: RuntimeLogStore,
+  systemService: Pick<SystemService, 'readStoredConfig'>,
+  mainUi?: UiShellSelection,
+): void {
   try {
-    const moved = recoverOffscreenWindow(window, screen)
+    const controls = mainUi && {
+      platform: process.platform,
+      customWindowButtons: mainUi.customWindowButtons,
+      zoom: window.webContents.getZoomFactor(),
+      readUiScale: () => systemService.readStoredConfig().uiScale,
+    }
+    const moved = recoverOffscreenWindow(window, screen, controls)
     if (moved) {
-      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '窗口不在任何一块屏幕上，已挪回主屏', { bounds: moved })
+      runtimeLog.log('info', 'window', 'window.recovered-offscreen', '已按屏幕可用区域调整窗口位置或大小', { bounds: moved })
       return
     }
+    // 主窗口已按按钮位置和工作区高度处理；其他窗口照旧按整窗大小收回。
+    if (controls) return
     const fitted = fitOversizedWindow(window, screen)
     if (fitted) runtimeLog.log('info', 'window', 'window.fitted-to-display', '窗口比所在屏幕的可用区域大，已收进这块屏', { bounds: fitted })
   } catch (error) {
@@ -472,7 +489,11 @@ function createWindow(
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
   const initialAppearance = resolveInitialWindowAppearance(stored.theme)
-  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id)
+  const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id, {
+    platform: process.platform,
+    customWindowButtons: uiShell.customWindowButtons,
+    zoom: calculateUiZoom(stored.windowState?.bounds?.width ?? 0, stored.uiScale),
+  })
   const palette = resolveWindowPalette(initialAppearance.theme, initialAppearance.highContrast)
   const windowIcon = path.join(app.getAppPath(), 'assets', 'brand', 'v3', windowIconFileName(process.platform))
   const window = new BrowserWindow({
@@ -496,6 +517,8 @@ function createWindow(
     },
   })
 
+  rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)
+
   // Electron 默认没有右键菜单，客户手动复制、粘贴只能靠这个。
   attachEditContextMenu(window.webContents, {
     popup: (template) => { Menu.buildFromTemplate(template).popup({ window }) },
@@ -515,12 +538,7 @@ function createWindow(
     if (placement.maximized) window.maximize()
     window.show()
   })
-  // 上面的 placement 只在创建时算一次，之后显示器还会变。托盘、第二个实例、
-  // 通知、任务栏还原，所有把窗口带出来的入口最后都走到 show 或 restore，挂在这里
-  // 一条都漏不掉。等这一轮事件走完再看，那时窗口的状态和位置才是最终的。
-  const recoverOnReveal = () => { setImmediate(() => recoverWindowPlacement(window, runtimeLog)) }
-  window.on('show', recoverOnReveal)
-  window.on('restore', recoverOnReveal)
+  watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))
   const applyPreferences = () => {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return
     const current = systemService.readStoredConfig()
@@ -532,7 +550,7 @@ function createWindow(
   let boundsTimer: ReturnType<typeof setTimeout> | undefined
   const saveWindowState = async () => {
     if (window.isDestroyed() || window.isMinimized() || window.isFullScreen()) return
-    const windowState = { bounds: window.getNormalBounds(), maximized: window.isMaximized() }
+    const windowState = { bounds: preferredWindowBounds(window, window.getNormalBounds()), maximized: window.isMaximized() }
     await systemService.updateStoredConfig({ version: 2, windowState })
   }
   windowPreferenceFlushers.set(window.webContents, async () => {
@@ -720,6 +738,7 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
     const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
     const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
     url.searchParams.set('theme', initial.theme)
+    if (uiShell.trayUiSwitch?.targetUi === 'classic') url.searchParams.set('classic', '1')
     return url.toString()
   }
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
@@ -740,9 +759,7 @@ function focusExistingWindow(): boolean {
   // 群聊画预览图、画布、付款都有自己的窗口，画图的那扇还是藏着的。只有主窗口登记过界面释放。
   const window = BrowserWindow.getAllWindows().find((candidate) => rendererReleases.has(candidate.webContents))
   if (!window || window.isDestroyed()) return false
-  if (window.isMinimized()) window.restore()
-  if (!window.isVisible()) window.show()
-  window.focus()
+  revealMainWindow(window)
   reloadIfRendererGone(window)
   return true
 }
@@ -887,7 +904,7 @@ function crashReportingEnabled(): boolean {
     // The fallback is the opt-out, not the default: if the preference cannot
     // be read at all, staying silent is the answer the user cannot object to.
     crashReporting: appValue(
-      () => readAppSettings(path.join(app.getPath('userData'), 'settings.json')).crashReporting,
+      () => new AppSettingsStore(path.join(app.getPath('userData'), 'settings.json')).read().crashReporting,
       false,
     ),
     env: process.env,
@@ -901,10 +918,14 @@ function crashReportingEnabled(): boolean {
  * can leave the machine is built and redacted by crash-report.ts; this only
  * supplies the runtime facts and answers "is the switch on".
  */
+const reportBudget = createReportBudget()
+let crashReportRedaction = () => readCrashReportRedaction(inspectProviderConfig)
 const crashReporter = createCrashReporter({
+  budget: reportBudget,
   dsn: crashReportDsn,
   clientName: `xingmang-ai-manager/${appValue(() => app.getVersion(), '0.0.0')}`,
   runtime: {
+    readRedaction: () => crashReportRedaction(),
     release: crashReportRelease(appValue(() => app.getVersion(), '0.0.0')),
     dist: crashReportDist(process.platform, process.arch),
     environment: crashReportEnvironmentName({
@@ -1075,6 +1096,15 @@ if (!hasSingleInstanceLock) {
     // Mac 菜单要在建主窗口之前设上，「设置…」（⌘,）点下去时才去找主窗口；主窗口建好之前点了不做事。
     let navigateFromAppMenu: ((target: RendererNavigationTarget) => void) | null = null
     let uiScaleFromAppMenu: ((shortcut: UiScaleShortcut, focusedWindow: BaseWindow | undefined) => void) | null = null
+    function installMacMenu(uiSwitch?: MacMenuUiSwitch): void {
+      const template = buildMacApplicationMenuTemplate(
+        '星芒AI管理工具',
+        (target) => navigateFromAppMenu?.(target),
+        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
+        uiSwitch,
+      )
+      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+    }
     if (process.platform === 'win32') {
       app.setAppUserModelId(windowsAppUserModelId)
       Menu.setApplicationMenu(null)
@@ -1089,12 +1119,7 @@ if (!hasSingleInstanceLock) {
     } else if (process.platform === 'darwin') {
       // BrowserWindow.icon does not control the Dock, especially under electron . in development.
       app.dock?.setIcon(path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'))
-      const template = buildMacApplicationMenuTemplate(
-        '星芒AI管理工具',
-        (target) => navigateFromAppMenu?.(target),
-        (shortcut, focusedWindow) => uiScaleFromAppMenu?.(shortcut, focusedWindow),
-      )
-      Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+      installMacMenu()
     } else {
       // Linux 窗口和 Windows 一样自己画标题栏；Electron 默认那套英文 File / Edit / View
       // 菜单会在按 Alt 时从窗口顶上冒出来，里面还有「强制重新加载」「开发者工具」。
@@ -1212,8 +1237,9 @@ if (!hasSingleInstanceLock) {
     })
     // 上次是不是意外退出的：读完就记成「说过了」，这次启动里一直挂在窗口能力上，界面据此说一句。
     let unexpectedExit: UnexpectedExitNotice | null = null
+    let exitTimes: readonly number[] = []
     try {
-      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now())
+      unexpectedExit = takeUnexpectedExitNotice(unexpectedExitRecordPath(managerDataDirectory), Date.now(), times => { exitTimes = times })
     } catch (error) {
       runtimeLog.exception('main', 'app.unexpected-exit.read-failed', error)
     }
@@ -1622,6 +1648,17 @@ if (!hasSingleInstanceLock) {
       // 查版本也走 Chromium：主进程自带的 Node fetch 不认公司或安全软件装在这台电脑
       // 上的证书，公司电脑装工具会卡在第一步（system-certificate-trust.ts）。
       registryFetch: downloadFetch,
+      relayReachableDirectly: async (url) => (
+        await probeRelayStatus(networkRoutes.siteDirectFetch, url, AbortSignal.timeout(relayDirectProbeTimeoutMs)) === 'ok'
+      ),
+      // 自动配置脚本卡住时 Chromium 一直不回话，等不到就当没开代理，不拖住打开。
+      relayBehindSystemProxy: async (url) => {
+        const result = await Promise.race([
+          networkRoutes.resolveSystemProxy(url),
+          new Promise<null>((resolve) => { setTimeout(() => resolve(null), relayDirectProbeTimeoutMs).unref() }),
+        ])
+        return parseChromiumProxyResult(result) !== null
+      },
       resolveSubprocessProxyEnvironment: async () => {
         // 临时线路本身就是回环端点，直接交给子进程；没有临时线路时仍然沿用
         // 系统代理那条老路（跨提权边界的过滤在 download-proxy.ts 里）。
@@ -1739,6 +1776,7 @@ if (!hasSingleInstanceLock) {
       readBillingAccountScope: () => readBillingAccountScope(),
     })
     const { diagnosticsService } = diagnostics
+    crashReportRedaction = diagnostics.crashReportRedaction
     const updateFeed = createUpdateFeed({ applicationPackage, routes: networkRoutes, runtimeLog })
     // Builds made with XINGMANG_UNSIGNED_RELEASE=1 carry no publisherName, so
     // electron-updater returns from verifySignature before the strict verifier
@@ -1747,11 +1785,11 @@ if (!hasSingleInstanceLock) {
     // (yoyo 2026-09-25), so the user's click is no longer the compensating step.
     const unsignedChannel = app.isPackaged && applicationPackage.xingmangUnsignedRelease === true
     const lastRunVersion = createLastRunVersionStore({ filePath: path.join(managerDataDirectory, 'last-run-version.json') })
-    const recordedVersion = lastRunVersion.read()
+    const launchVersions = lastRunVersion.readForLaunch(app.getVersion())
     const installedRelease = resolveInstalledRelease({
       currentVersion: app.getVersion(),
-      recordedVersion,
-      hadPriorRun,
+      recordedVersion: launchVersions.recordedVersion,
+      hadPriorRun: hadPriorRun && !launchVersions.rollbackRecordUnreadable,
       notes: readBundledReleaseNotes(app.getAppPath(), app.getVersion()),
     })
     if (installedRelease.justUpdated) {
@@ -1761,18 +1799,16 @@ if (!hasSingleInstanceLock) {
         bundledNotes: installedRelease.notes?.length ?? 0,
       })
     }
-    // 写失败最多下次启动再提示一次，不值得挡住启动。
-    if (recordedVersion !== app.getVersion()) {
-      void lastRunVersion.write(app.getVersion()).catch((error: unknown) => {
-        runtimeLog.log('warn', 'updater', 'version.record-failed', '上次运行版本没有记下来', {
-          error: error instanceof Error ? error.message : String(error),
-        })
+    // 历史版可能已写下当前版本，却没清理退回记录。是否需要写盘由两份记录一起决定。
+    void launchVersions.persist().catch((error: unknown) => {
+      runtimeLog.log('warn', 'updater', 'version.record-failed', '运行版本记录没有保存完整', {
+        error: error instanceof Error ? error.message : String(error),
       })
-    }
+    })
     // 窗口生命周期在主窗口建好后才有；更新在那之前不会下载完，这里先占个位。
     let updateQuitHandoff: { prepare(): Promise<void> | undefined; abort(): void } | null = null
     // 退出流程（窗口生命周期）在 IPC 注册之后才建好，先占个位。
-    let requestRelaunch: (() => Promise<boolean>) | null = null
+    let requestRelaunch: ((options?: { throwOnFailure: boolean }) => Promise<boolean>) | null = null
     // 更新页「确认重启安装」、托盘「重启并安装」前问那一句（主窗口建好后接上）；true = 照常装。
     let confirmUpdateInstall: (() => Promise<boolean>) | null = null
     // 「立即重启」电脑前问「创作」里还有没有在做的事（D10 那一问，主窗口建好后接上）；true = 照常重启。
@@ -1830,6 +1866,8 @@ if (!hasSingleInstanceLock) {
       systemService,
       chromiumSessionFetch,
       installedRelease,
+      rollbackFromVersion: launchVersions.rollbackFromVersion,
+      rollbackRecordUnreadable: launchVersions.rollbackRecordUnreadable,
       unsignedChannel,
       pendingUpdateAtLaunch,
       releaseGuardStore,
@@ -1951,31 +1989,22 @@ if (!hasSingleInstanceLock) {
         reducedMotion: storedAppearance.reducedMotion === true,
       }
     }
-    const usageStatsEnabled = (): boolean => {
-      let preference: boolean | undefined
-      try {
-        preference = new PlatformSettingsStore(platformPreferencesPath).read().privacy?.anonymousUsage
-      } catch {
-        return false
-      }
-      return shouldSendUsageStats({
-        packaged: app.isPackaged,
-        localBuild: applicationPackage.xingmangLocalBuild === true,
-        env: process.env,
-        preference,
-      })
-    }
+    const usagePreferences = new PlatformSettingsStore(platformPreferencesPath, storedSettings.theme)
+    const usageAllowed = () => shouldSendUsageStats({
+      packaged: app.isPackaged,
+      localBuild: applicationPackage.xingmangLocalBuild === true,
+      env: process.env,
+      preference: undefined,
+    })
+    const readUsageBatch = () => usageAllowed() ? usagePreferences.readUsageBatch() : null
     diagnostics.attachFeedbackDescribers({
       latestTraySystem: () => latestTraySystem,
-      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: usageStatsEnabled() }),
+      readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: readUsageBatch() !== null }),
     })
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
       focusMainWindow: () => {
-        if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-        if (managedMainWindow.isMinimized()) managedMainWindow.restore()
-        managedMainWindow.show()
-        managedMainWindow.focus()
+        if (managedMainWindow) revealMainWindow(managedMainWindow)
       },
       onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
@@ -2466,10 +2495,17 @@ if (!hasSingleInstanceLock) {
         : null
     }
     // 匿名使用统计（usage-stats.ts，yoyo 10-26 选的「推荐档」）：每天最多发成一次版本、系统、装了哪些工具、
-    // 更新和安装成没成功、卡住几次，不带账号和电脑编号。开关 usageStatsEnabled 在上面接反馈报告那里。
+    // 更新和安装成没成功、卡住几次，不带账号、电脑编号或隐私开关的批次号。
+    if (usageAllowed()) {
+      await usagePreferences.initializeUsageBatch().catch((error: unknown) => {
+        runtimeLog.exception('usage-stats', 'local.failed', error)
+      })
+    }
     const usageStats = createUsageStatsReporter({
       filePath: path.join(managerDataDirectory, 'usage-stats.json'),
-      isEnabled: usageStatsEnabled,
+      budget: reportBudget,
+      crashReportingEnabled,
+      readBatch: readUsageBatch,
       collect: async () => {
         const siteId = accounts.getSiteId()
         const accountState = accountService.getSessionState()
@@ -2492,15 +2528,16 @@ if (!hasSingleInstanceLock) {
           tools: usageToolInventory(scan, externalClients),
         }
       },
-      fetchImpl: (url, init) => chromiumSessionFetch(session.defaultSession)(url, init),
+      fetchImpl: sessionFetch,
+      fetchDirect: networkRoutes.siteDirectFetch,
       onSendFailure: (error) => {
         const reason = classifyNetworkFailure(error)
-        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次没发出去，过一会儿再试', reason ? { networkFailure: reason } : undefined)
+        runtimeLog.log('info', 'usage-stats', 'send.failed', '匿名使用统计这次未能确认送达', reason ? { networkFailure: reason } : undefined)
       },
       onLocalFailure: (error) => { runtimeLog.exception('usage-stats', 'local.failed', error) },
     })
     noteUsageEvent = (event) => { usageStats.record(event) }
-    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit' })
+    if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
     usageStats.start()
     // 客户端版本上报（client-version-report.ts，yoyo 11-20 选的「软件主动报给控制台」）：登录着才报，每天最多一次
     // 站点、这个站的用户编号、版本、系统、芯片，给 console.solov.cc 的用户详情用。跟上面的匿名统计是两路，不受那个开关管。
@@ -2537,7 +2574,7 @@ if (!hasSingleInstanceLock) {
       noteAccountChangedForVersionReport = () => { clientVersionReporter.accountChanged() }
       clientVersionReporter.start()
     }
-    // 设置里一关就删掉本机攒的计数（方案第 5 节「关掉后立刻停，计数文件一起删掉」），不等最多 6 小时后的那次定时检查。
+    // 开关落盘时旧批次已作废。这里立刻中断请求，清理本机计数，保留日报日期和尝试次数。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
     })
@@ -2963,12 +3000,11 @@ if (!hasSingleInstanceLock) {
       stalled: () => accounts.stalledAccount() !== null,
       onFailure: (error, attempt) => runtimeLog.exception('account', 'session.restore.retry-failed', error, { attempt }),
     })
-    // 预算先到时界面拿到的是「正在恢复」。恢复成功会照常发一次会话变化；没恢复
-    // 成（没有保存的账号、登录已失效）时账号并没有变化，没人会发，界面就会一直停在
-    // 「正在恢复」——这里补发一次。联不上而登录留着时账号服务自己发过了。
+    // 预算先到时界面拿到的是「正在恢复」。没有保存的登录时账号没变化，需要补发一次。
+    // 恢复成功、明确失效和暂时联不上时账号服务都已经发过了。
     void accountRestore.catch(() => false).then((restored) => {
       accountRestoreRetry.schedule()
-      if (restored || accounts.stalledAccount() || !accountStartupGate.releasedEarly()) return
+      if (restored || accounts.stalledAccount() || accounts.hasExpiredRestore() || !accountStartupGate.releasedEarly()) return
       sendToMainWindow('onAccountSessionChanged', accounts.client.getSessionState())
     })
     // 加速宿主建窗口不等（第 4 条，0.2.22 性能体检），开机也不读加速文件（S-3，0.2.24 启动速度深查）：上次崩溃
@@ -3424,7 +3460,10 @@ if (!hasSingleInstanceLock) {
         return await managedMainWindow.webContents.executeJavaScript(`!document.getElementById('xm-root')?.childElementCount`) === true
       },
       canReturnToClassic: uiShell.trayUiSwitch?.targetUi === 'classic',
-      returnToClassic: async () => {
+      isSignedOut: () => !accountStartupGate.pending() && !accounts.restoringAccount() && !accounts.stalledAccount()
+        && !accountService.getSessionState().authenticated,
+      returnToClassic: async (from) => {
+        if (from === 'interface') return await uiServices?.switchTrialUi() ?? false
         // 兜底页上已经问过要停掉几个任务，退出时不再问第二遍。
         runningWorkConfirmed = true
         try { return await uiServices?.switchTrialUi() ?? false } finally { runningWorkConfirmed = false }
@@ -3463,6 +3502,8 @@ if (!hasSingleInstanceLock) {
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
     const nativeChatOptions: NativeChatServiceOptions = {
+      latestBalance: () => latestTrayBalance && latestTrayBalanceAt !== null
+        ? { quota: latestTrayBalance.quota, quotaPerUnit: latestTrayBalance.quotaPerUnit, readAt: latestTrayBalanceAt } : null,
       currentLease: () => resolveOrcaAccountLeaseFromSession(
         accounts.getSiteId(),
         accounts.client.getSessionState(),
@@ -3480,7 +3521,8 @@ if (!hasSingleInstanceLock) {
       onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,
-      // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
+      // 会扣费：直接连不出去才跟随系统代理，一句话只送到一次（direct-first-fetch.ts）。
+      fetchImpl: networkRoutes.chatFetch,
       routes: networkRoutes.relayRouting,
       coordinator: chatCredentials,
       codexhostHost,
@@ -3526,7 +3568,7 @@ if (!hasSingleInstanceLock) {
         ))
         mainRendererRelease?.reportActivity(activity.busy, work)
       },
-      relaunchApp: async () => (requestRelaunch ? requestRelaunch() : false),
+      relaunchApp: async () => await requestRelaunch?.({ throwOnFailure: true }) ?? false,
       retrySignIn: () => accountRestoreRetry.retryNow(),
       account: {
         realmAccounts: accounts,
@@ -3748,8 +3790,7 @@ if (!hasSingleInstanceLock) {
         if (!mainWindowShown && !mainWindow.isVisible()) app.hide()
       })
     }
-    // 拔掉外接显示器、改了系统缩放时正开着的窗口（主窗口、画布、付款窗口）也挪回来、
-    // 比屏幕大的收进屏幕；缩在托盘里的等下次显示时再看。
+    // 拔屏、改分辨率或缩放后，主窗口看按钮，其他窗口看标题栏和大小。藏在托盘里的等下次显示。
     // 稍等一下再看：Windows 自己也会挪一部分窗口，别跟系统抢。
     let displayChangeTimer: ReturnType<typeof setTimeout> | undefined
     const onDisplaysChanged = () => {
@@ -3757,7 +3798,7 @@ if (!hasSingleInstanceLock) {
       displayChangeTimer = setTimeout(() => {
         displayChangeTimer = undefined
         for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog)
+          if (!window.isDestroyed() && window.isVisible()) recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)
         }
       }, 500)
     }
@@ -3770,9 +3811,7 @@ if (!hasSingleInstanceLock) {
     })
     const showMainWindow = () => {
       if (mainWindow.isDestroyed()) return
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.show()
-      mainWindow.focus()
+      revealMainWindow(mainWindow)
       reloadIfRendererGone(mainWindow)
     }
     // 以前发给在前面的那个窗口：画布、付款窗口在前时发进了它们，没人接；主窗口缩在托盘里时发到了却不出来（#1210）。
@@ -4041,7 +4080,7 @@ if (!hasSingleInstanceLock) {
           if (!update) return 'quit'
         }
         const version = update.version
-        const installMethod = updaterService.getState().installMethod
+        const { installMethod, pausedAfterRollback } = updaterService.getState()
         // 上面等的那几秒里系统可能已经开始关机：不装、不问，也不记「退出时试过了」。
         const decision = decideQuitInstall({ autoUpdate: updaterService.autoUpdateEnabled(), version, record: pendingUpdateRecord, installMethod, systemShuttingDown: lifecycle.isSystemShuttingDown, standardAccount })
         if (decision === 'later') {
@@ -4070,7 +4109,7 @@ if (!hasSingleInstanceLock) {
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
         if (!mainWindow.isVisible()) showMainWindow()
-        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback)
+        const prompt = quitInstallPrompt(update.version, installMethod, process.platform, update.rollback, pausedAfterRollback)
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: closeTitle,
           message: prompt.message,
@@ -4123,14 +4162,17 @@ if (!hasSingleInstanceLock) {
         return hold
       },
       onUpdateQuitAborted: () => {
+        createAccountClient.resumeAfterAbortedQuit()
         canvasProjectFileInbox.resumeAfterAbortedQuit()
         accountRestoreRetry.resumeAfterAbortedQuit()
         uiServices?.resumeAfterAbortedQuit()
       },
-      prepareToQuit: async () => {
+      prepareToQuit: async (reason) => {
         canvasProjectFileInbox.suspendForQuit()
         videoStudioRequests.cancelPending()
         accountRestoreRetry.suspendForQuit()
+        // 服务端可能已经换过登录凭据了。和其它清理并行，仍受窗口退出总时限约束。
+        const refreshing = createAccountClient.suspendForQuit()
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。
         if (acceleration?.hasPossibleSession()) runtimeLog.log('info', 'network', 'acceleration.quit.stop', '退出前断开加速、改回网络设置')
@@ -4140,7 +4182,11 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit()])
+        try {
+          await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit(reason)])
+        } finally {
+          await refreshing
+        }
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
@@ -4241,12 +4287,23 @@ if (!hasSingleInstanceLock) {
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
     }
-    requestRelaunch = async () => {
+    requestRelaunch = async (options) => {
       relaunchRequested = true
       runtimeLog.log('info', 'window', 'relaunch.requested', '用户要求重开软件')
       const result = await lifecycle.requestQuit()
       if (result !== 'quit-requested') relaunchRequested = false
+      // 试用界面用 false 表示客户取消。系统重开失败时要还原偏好并让登录页提示重试。
+      if (result === 'failed' && options?.throwOnFailure) throw new Error('星芒未能重新打开，请重试')
       return result === 'quit-requested' && relaunchRequested
+    }
+    // 菜单栏右侧的图标可能看不到。等重开流程接好，应用名菜单里也给同一个切换入口。
+    if (process.platform === 'darwin' && uiShell.trayUiSwitch) {
+      installMacMenu({
+        label: uiShell.trayUiSwitch.label,
+        onSwitch: () => {
+          void uiServices?.switchTrialUi().catch((error) => runtimeLog.exception('window', 'ui.menu-switch.failed', error))
+        },
+      })
     }
     // 运行中没人接住的异常：不让 Electron 弹那个英文框、带着坏状态接着跑，而是记一笔、
     // 收拾好加速和聊天记录后退出，10 分钟内头一次就自动重开（见 unexpected-exit.ts）。

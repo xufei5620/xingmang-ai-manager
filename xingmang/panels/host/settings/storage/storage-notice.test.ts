@@ -14,7 +14,7 @@ describe('storage notice', () => {
   })
 
   it('points at the folder of an earlier installation instead of asking for a new one', () => {
-    const earlierFolder = { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 3, missingWorks: 0 }
+    const earlierFolder = { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 3, boards: 0, missingWorks: 0 }
     expect(describeStorageNotice({ ...ready, state: 'missing', earlierFolder })?.text).toBe('找到以前的素材文件夹')
   })
 })

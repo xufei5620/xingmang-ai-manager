@@ -67,6 +67,27 @@ describe('main process window events', () => {
     expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
   })
 
+  it('recovers the main controls on desktop, tray, notification and display changes', () => {
+    const { source } = mainSource()
+    expect(moduleFunction(source, 'focusExistingWindow').getText(source)).toContain('revealMainWindow(window)')
+    const startup = startupCallback(source).getText(source)
+    expect(startup).toContain('onOpen: showMainWindow')
+    expect(startup).toMatch(/const showMainWindow = \(\) => \{[^}]*revealMainWindow\(mainWindow\)/)
+    expect(startup).toMatch(/focusMainWindow: \(\) => \{[^}]*revealMainWindow\(managedMainWindow\)/)
+    expect(startup).toContain("screen.on('display-removed', onDisplaysChanged)")
+    expect(startup).toContain("screen.on('display-metrics-changed', onDisplaysChanged)")
+    expect(startup).toContain('recoverWindowPlacement(window, runtimeLog, systemService, window === mainWindow ? uiShell : undefined)')
+    expect(moduleFunction(source, 'createWindow').getText(source)).toContain('watchMainWindowRecovery(window, () => recoverWindowPlacement(window, runtimeLog, systemService, uiShell))')
+    expect(moduleFunction(source, 'recoverWindowPlacement').getText(source)).toContain('readUiScale: () => systemService.readStoredConfig().uiScale')
+  })
+
+  it('keeps the preferred normal bounds across cold starts while the display is smaller', () => {
+    const { source } = mainSource()
+    const create = moduleFunction(source, 'createWindow').getText(source)
+    expect(create).toContain('rememberWindowFit(window, stored.windowState?.bounds, placement.bounds)')
+    expect(create).toContain('bounds: preferredWindowBounds(window, window.getNormalBounds())')
+  })
+
   it('routes startup and stream events through the same checked main window and queues navigation', () => {
     const source = readMainWiringSource()
     for (const event of [
@@ -557,6 +578,8 @@ describe('main process update install handoff', () => {
     // Both failed updates and failed Mac uninstalls use this lifecycle callback.
     const aborted = lifecycle.match(/onUpdateQuitAborted: \(\) => \{([^}]*)\}/)?.[1]
     const prepare = lifecycle.slice(lifecycle.indexOf('prepareToQuit:'), lifecycle.indexOf('flushWindowState:'))
+    expect(prepare).toContain('createAccountClient.suspendForQuit()')
+    expect(aborted).toContain('createAccountClient.resumeAfterAbortedQuit()')
     for (const service of ['canvasProjectFileInbox', 'accountRestoreRetry']) {
       expect(prepare).toContain(service + '.suspendForQuit()')
       expect(aborted).toContain(service + '.resumeAfterAbortedQuit()')
@@ -647,6 +670,12 @@ describe('main process application protocol', () => {
 })
 
 describe('main process hang reports', () => {
+  it('uses the current settings store privacy decision even before startup normalization', () => {
+    const { source } = mainSource()
+    const body = moduleFunction(source, 'crashReportingEnabled').getText(source)
+    expect(body).toContain("new AppSettingsStore(path.join(app.getPath('userData'), 'settings.json')).read().crashReporting")
+  })
+
   // 卡住时上报卡在哪（hang-report.ts）：跟着「自动发送错误报告」开关走、只在抽中的那部分打开里抓、一次打开各报一回。
   it('asks the renderer where it is stuck only when sampled, switched on and not asked yet', () => {
     const { source } = mainSource()
@@ -979,7 +1008,9 @@ describe('main process startup order', () => {
     const feed = moduleFunction(source, 'createUpdateFeed')
     const orders: Array<[ts.FunctionDeclaration, string[]]> = [
       [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'useUpdateFeedLine']],
-      [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'updaterService.restoreServiceSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
+      // 摆开关那一步自己是个小函数（开机没读出来时还要再摆一次），里面确实交给了更新服务才算数。
+      [innerFunction(innerFunction(feed, 'createUpdater'), 'restoreSavedSwitches'), ['serviceSwitchesStore.read', 'updaterService.restoreServiceSwitches']],
+      [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'restoreSavedSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
     ]
     for (const [owner, order] of orders) {
       const calls = directCallPositions(source, owner, order)
@@ -1143,7 +1174,7 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('uiServices?.onOnline()')
     // 1.0 各领域：换账号要等它们停下，退出、重启、闲时安装都看它们还有没有活。
     expect(sourceText).toContain('Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(),')
-    expect(sourceText).toContain('uiServices?.prepareToQuit()])')
+    expect(sourceText).toContain('uiServices?.prepareToQuit(reason)])')
     expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
     // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。

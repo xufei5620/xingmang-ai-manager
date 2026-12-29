@@ -35,6 +35,7 @@ import {
   ensureSafeDataDirectory,
   localPathPresentSync,
   readSafeUtf8File,
+  renameWithTransientRetry,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { assertPlainDirectory, ensureTrustedDirectory, protectedDirectoryAclTimeoutMs } from './trusted-temp'
@@ -195,14 +196,55 @@ async function verifyInstallation(directory: string, options: HarnessLocationOpt
   return { version: release.version, entrypoint: path.join(pkg, release.bin) }
 }
 
+function temporarilyUnavailable(error: unknown): boolean {
+  return isRecord(error) && (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES'
+    || error.code === 'EAGAIN' || error.code === 'ETXTBSY')
+}
+
+/** 和换目录一样最多五次。每次从头核对路径、文件和摘要，不重跑下载，也不重试校验失败。 */
+async function retryFileCheck<T>(check: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    signal?.throwIfAborted()
+    try {
+      return await check()
+    } catch (error) {
+      if (!temporarilyUnavailable(error) || attempt === 4) throw error
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20 * (2 ** attempt)))
+  }
+}
+
+function localCheckTimedOut(error: unknown): boolean {
+  // runCommand reports a code, while execFile's own deadline kills the child with SIGTERM.
+  return isRecord(error) && (error.code === 'TIMED_OUT' || error.code === 'ETIMEDOUT'
+    || (error.killed === true && error.signal === 'SIGTERM'))
+}
+
+function checkDirectoryTimeout(cause: unknown): void {
+  if (localCheckTimedOut(cause)) throw new Error('DeepSeek Harness 安装目录权限核对超时', { cause })
+}
+
+async function currentInstallation(options: HarnessLocationOptions): Promise<HarnessInstallation | null> {
+  const directory = path.join(harnessRoot(options), release.version)
+  if (protectedWindows(options) && !isTrustedHighIntegrityExecutable(directory)) {
+    try {
+      await verifyExistingWindowsInstallation(directory)
+    } catch (error) {
+      // A missed deadline is not evidence that the installed version needs replacing.
+      checkDirectoryTimeout(error)
+      return null
+    }
+  }
+  return verifyInstallation(directory, options).catch((error: unknown) => {
+    if (temporarilyUnavailable(error)) throw error
+    return null
+  })
+}
+
 /** Read-only. Never run an existing dsh just to discover its version. */
 export async function inspectHarnessInstallation(options: HarnessLocationOptions): Promise<HarnessInstallation | null> {
   try {
-    const directory = path.join(harnessRoot(options), release.version)
-    if (protectedWindows(options) && !isTrustedHighIntegrityExecutable(directory)) {
-      await verifyExistingWindowsInstallation(directory)
-    }
-    return await verifyInstallation(directory, options)
+    return await currentInstallation(options)
   } catch {
     return null
   }
@@ -395,7 +437,7 @@ async function installInto(
   if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装')
   options.signal?.throwIfAborted()
   options.onProgress?.({ phase: 'verifying', percent: null })
-  await verifyInstallation(stage, options)
+  await retryFileCheck(() => verifyInstallation(stage, options), options.signal)
 }
 
 async function assertManagedTarget(active: string, replacing = false): Promise<void> {
@@ -420,21 +462,72 @@ async function assertManagedTarget(active: string, replacing = false): Promise<v
   }
 }
 
+function directoryIdentity(directory: string): string {
+  assertNoReparseComponents(directory, label)
+  assertPlainDirectory(directory, process.platform)
+  const stats = fs.lstatSync(directory, { bigint: true })
+  return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
+}
+
+function sameDirectory(directory: string, identity: string): boolean {
+  try {
+    return directoryIdentity(directory) === identity
+  } catch {
+    return false
+  }
+}
+
+function harnessMoves(active: string, stage: string, workspace: string, options: HarnessInstallOptions) {
+  const transaction = path.dirname(stage)
+  const original = directoryIdentity(active)
+  const staged = directoryIdentity(stage)
+  const backup = path.join(transaction, 'previous-prefix')
+  return {
+    async rename(from: string, to: string) {
+      const expected = from === backup || to === backup ? original : staged
+      const forward = to === backup || from === stage
+      async function beforeMove() {
+        // Cancellation may stop promotion, but must never stop restoring the old version.
+        if (forward) options.signal?.throwIfAborted()
+        if (from === active) await assertManagedTarget(active, true)
+        if (!sameDirectory(transaction, workspace) || !sameDirectory(from, expected)) {
+          throw new Error('DeepSeek Harness 安装目录已变化，请重新检测')
+        }
+        assertTrustedLocation(from, options)
+        assertNoReparseComponents(to, label)
+        if (localPathPresentSync(to)) throw new Error('DeepSeek Harness 安装位置已被占用，未改动原文件')
+        if (forward) options.signal?.throwIfAborted()
+      }
+      // The shared transaction already retries retirement. Never multiply its retry budget.
+      if (from !== active && to !== active) {
+        await beforeMove()
+        return fs.promises.rename(from, to)
+      }
+      await renameWithTransientRetry(from, to, beforeMove)
+    },
+  }
+}
+
 /** The caller owns the InstallationQueue claim for both this tool and the selected Node runtime. */
 export async function ensureHarnessInstallation(options: HarnessInstallOptions): Promise<HarnessInstallation> {
   options.signal?.throwIfAborted()
   const node = await resolveHarnessNodeBinary(options.nodeExecutable, options)
   const root = harnessRoot(options)
   const trustedOnly = protectedWindows(options)
-  if (trustedOnly) await ensureTrustedDirectory(managedProductRoot())
-  if (trustedOnly || process.platform !== 'win32') await ensureTrustedDirectory(root)
-  else ensureSafeDataDirectory(root, label)
+  try {
+    if (trustedOnly) await ensureTrustedDirectory(managedProductRoot())
+    if (trustedOnly || process.platform !== 'win32') await ensureTrustedDirectory(root)
+    else ensureSafeDataDirectory(root, label)
+  } catch (error) {
+    checkDirectoryTimeout(error)
+    throw error
+  }
   assertTrustedLocation(root, options)
 
   const transaction = await fs.promises.mkdtemp(path.join(root, 'install-'))
+  const workspace = directoryIdentity(transaction)
   let preserve = false
   try {
-    assertPlainDirectory(transaction, process.platform)
     const clean = {
       HOME: transaction, USERPROFILE: transaction, TEMP: transaction, TMP: transaction, TMPDIR: transaction,
       PATH: path.dirname(node),
@@ -443,10 +536,13 @@ export async function ensureHarnessInstallation(options: HarnessInstallOptions):
     const result = await options.executeCommand({ executable: node, argv: ['--version'] }, {
       env, cwd: transaction, trustedOnly, trustedPaths: [transaction], timeoutMs: 10_000,
       signal: options.signal, maxOutputBytes: 4096,
+    }).catch((cause: unknown) => {
+      if (localCheckTimedOut(cause)) throw new Error('DeepSeek Harness 运行环境版本检查超时', { cause })
+      throw cause
     })
     if (!supportsHarnessNode(result.stdout.trim())) throw new Error('请先升级到 DeepSeek Harness 支持的 Node.js 版本')
     options.signal?.throwIfAborted()
-    const current = await inspectHarnessInstallation(options)
+    const current = await retryFileCheck(() => currentInstallation(options), options.signal)
     if (current) return current
     const active = path.join(root, release.version)
     await assertManagedTarget(active, true)
@@ -457,14 +553,16 @@ export async function ensureHarnessInstallation(options: HarnessInstallOptions):
     assertPlainDirectory(active, process.platform)
     options.signal?.throwIfAborted()
     const swapped = await replaceManagedNpmPrefixAtomically(active, stage, transaction, async () => {
-      await verifyInstallation(active, options)
-    })
+      await retryFileCheck(() => verifyInstallation(active, options), options.signal)
+    }, harnessMoves(active, stage, workspace, options))
     preserve = !swapped.backupRetired
     return { version: release.version, entrypoint: path.join(active, 'node_modules', release.name, release.bin) }
   } catch (error) {
     if (error instanceof ManagedNpmRollbackError) preserve = true
     throw error
   } finally {
-    if (!preserve) await fs.promises.rm(transaction, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+    if (!preserve && sameDirectory(transaction, workspace)) {
+      await fs.promises.rm(transaction, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+    }
   }
 }

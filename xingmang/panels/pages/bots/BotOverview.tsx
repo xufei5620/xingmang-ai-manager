@@ -1,6 +1,7 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
-import { useRef, useState, type FormEvent, type ReactNode } from 'react'
+import type { UiDomainError } from '../../../core/common'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
@@ -9,7 +10,7 @@ import { ActionButton, usePending } from './ActionButton'
 import { BirdTile } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
 import { formatRunTime, limits, maxBirdsOnBranch, resolvePose, resolveTone } from './bot-state'
-import type { ActionResult, BotsActions, MailBot, SuggestedKind } from './types'
+import type { ActionResult, BotsActions, MailBot, RequestDraft, SuggestedKind } from './types'
 
 export const suggestedBots: Readonly<Record<SuggestedKind, { readonly name: string; readonly description: string; readonly action: string }>> = {
   mail: { name: '邮件助手', description: '每天早上汇总待回复和即将到期的邮件', action: '连接邮箱' },
@@ -21,33 +22,141 @@ const examples = ['每天 21:30 汇总销售表', '每天生成 10 道口算题'
 
 interface DescribeBoxProps {
   initialRequest?: string
+  failedRequest?: string
+  requestDraft?: RequestDraft
   voiceButton?: ReactNode
   onDescribe(request: string): ActionResult
 }
 
+type RequestStatus =
+  | { kind: 'reading' | 'editing' | 'saved' }
+  | { kind: 'unreadable'; reason: string }
+  | { kind: 'failed'; reason: string; writing: ReturnType<RequestDraft['save']> }
+
+function requestFailure({ code, customerMessage }: UiDomainError): string {
+  switch (code) {
+    case 'UNAUTHENTICATED': return '请先登录，再重试。'
+    case 'ACCOUNT_SWITCHED': return '账号已切换，请确认当前账号后重试。'
+    case 'SECURE_STORAGE_UNAVAILABLE': return '系统安全存储不可用，请恢复后重试。'
+    default: return customerMessage || '请稍后重试。'
+  }
+}
+
+/** 与主程序 bot-input.ts 的 cleanLine 一致。生成配置用整理后的一行，输入框保留原来的写法。 */
+function sameRequest(text: string, returned: string): boolean {
+  const line = (value: string) => value.normalize('NFC').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+  return line(text) === line(returned)
+}
+
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest = '', voiceButton, onDescribe }: DescribeBoxProps) {
-  const [request, setRequest] = useState(initialRequest)
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+  // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
+  const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
+  const [request, setRequest] = useState(returned ?? '')
+  const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
+  const [readAttempt, setReadAttempt] = useState(0)
+  const latestWrite = useRef<Promise<boolean> | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const [pending, run] = usePending()
   const empty = request.trim() === ''
-  // 已经交给 AI 去写的、点例子填进去的，丢了也不用重打。
-  useUnsavedText('Bot 的描述', !empty && !pending && request.trim() !== initialRequest.trim() && !examples.includes(request))
+  const busy = pending || status.kind === 'reading'
+  useEffect(() => {
+    if (!requestDraft) return
+    let current = true
+    async function restore(drafts: RequestDraft) {
+      const previous = drafts.pending
+      if (previous) {
+        const reply = await previous.done
+        if (!current) return
+        if (!reply.ok && returned === undefined) {
+          setRequest(previous.text)
+          setStatus({ kind: 'failed', reason: requestFailure(reply.error), writing: previous.done })
+          return
+        }
+        drafts.handled(previous.done)
+      }
+      const reply = await drafts.read()
+      if (!current) return
+      if (!reply.ok) {
+        setStatus({ kind: 'unreadable', reason: requestFailure(reply.error) })
+      } else if (returned !== undefined && (reply.data === null || !sameRequest(reply.data, returned))) {
+        change(returned)
+      } else {
+        setRequest(reply.data ?? '')
+        setStatus({ kind: 'saved' })
+      }
+    }
+    void restore(requestDraft)
+    return () => {
+      current = false
+      latestWrite.current = null
+    }
+  }, [requestDraft, returned, readAttempt])
+
+  function save(drafts: RequestDraft, text: string): Promise<boolean> {
+    setStatus({ kind: 'editing' })
+    const writing = drafts.save(text)
+    const saved = writing.then((reply): boolean => {
+      if (latestWrite.current !== saved) return false
+      latestWrite.current = null
+      setStatus(reply.ok ? { kind: 'saved' } : { kind: 'failed', reason: requestFailure(reply.error), writing })
+      return reply.ok
+    })
+    latestWrite.current = saved
+    return saved
+  }
+
+  function change(text: string) {
+    setRequest(text)
+    if (!requestDraft || (status.kind === 'unreadable' && text.trim() === '' && returned === undefined)) return
+    void save(requestDraft, text)
+  }
+
+  // 已经在写的不能承诺「不保存」。确定失败了再问，清空没成功也要问。
+  const unsaved = status.kind === 'failed' || (status.kind === 'unreadable' && returned !== undefined) || (!requestDraft && !empty && request !== returned)
+  const askBeforeLeaving = unsaved && (request === returned || !examples.includes(request))
+  useUnsavedText(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', askBeforeLeaving)
+  useEffect(() => {
+    if (status.kind !== 'failed' || !requestDraft) return
+    if (!askBeforeLeaving) return requestDraft.handled(status.writing)
+    // 切换账号的菜单可能已经打开。失败提示在页面上时，菜单仍要等客户决定。
+    return requestDraft.showFailure(status.writing)
+  }, [askBeforeLeaving, requestDraft, status])
+
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (!empty) run(() => onDescribe(request.trim()))
+    if (!busy && !empty) run(async () => {
+      // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
+      if (requestDraft && status.kind !== 'saved') {
+        const writing = latestWrite.current ?? save(requestDraft, request)
+        if (!await writing) return
+      }
+      await onDescribe(request.trim())
+    })
   }
   return (
     <>
       <form className="bots-describe" onSubmit={submit}>
-        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} onChange={(event) => setRequest(event.target.value)} />
+        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
         {voiceButton}
-        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || pending}><Icon name="arrow-up" size={20} /></button>
+        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
       </form>
+      {status.kind === 'unreadable' && (
+        <p role="status">上次的描述没有读出来。{status.reason} <Button disabled={busy} onClick={() => {
+          setStatus({ kind: 'reading' })
+          setReadAttempt((attempt) => attempt + 1)
+        }}>重新读取</Button></p>
+      )}
+      {status.kind === 'failed' && (
+        <p role="status">
+          {request === '' ? '旧的任务描述没有清除，下次打开时可能还会出现。' : '任务描述没有保存。'}{status.reason}{' '}
+          <Button disabled={busy} onClick={() => change(request)}>{request === '' ? '重试清除' : '重试保存'}</Button>
+        </p>
+      )}
       <div className="bots-examples">
-        {examples.map((example) => <button key={example} type="button" className="bots-chip" onClick={() => {
+        {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy} onClick={() => {
           // 只填进输入框，客户看过、点了生成才用 AI。
-          setRequest(example)
+          change(example)
           input.current?.focus()
         }}>{example}</button>)}
       </div>
@@ -72,7 +181,7 @@ export function SuggestedBots({ kinds, onAdd }: { kinds: ReadonlyArray<Suggested
 export const presetKinds: ReadonlyArray<SuggestedKind> = ['mail', 'news', 'tidy']
 
 /** 一个 Bot 都没有时看到的：现成的几只已经站好了。 */
-export function BotWelcome({ kinds, voiceButton, actions }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions }) {
+export function BotWelcome({ kinds, voiceButton, actions, requestDraft }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft }) {
   const birds = kinds.map((kind): PerchedBird => ({ id: kind, avatar: kind, pose: 'rest', name: suggestedBots[kind].name, tone: 'quiet', statusLabel: suggestedBots[kind].action, onOpen: () => actions.onAddSuggested(kind) }))
   return (
     <ScrollArea>
@@ -92,7 +201,7 @@ export function BotWelcome({ kinds, voiceButton, actions }: { kinds: ReadonlyArr
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} />
+          <DescribeBox voiceButton={voiceButton} onDescribe={actions.onDescribe} requestDraft={requestDraft} />
         </div>
       </div>
     </ScrollArea>

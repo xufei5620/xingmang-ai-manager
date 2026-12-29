@@ -381,9 +381,8 @@ async function prepareSandbox() {
   await fs.mkdir(userData)
   await fs.rm(reviewDirectory, { recursive: true, force: true })
   await fs.mkdir(reviewDirectory, { recursive: true })
-  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, theme: 'light',
-    checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true,
-    officialProviders: ['claude', 'codex', 'gemini', 'grok'] }), 'utf8')
+  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, workspace: userHome, theme: 'light',
+    checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true }), 'utf8')
   await fs.writeFile(bootstrap, `(${bootFixture.toString()})(${JSON.stringify({ userHome, userData, projectRoot,
     png: fixturePng(64, 64, [30, 140, 120]).toString('base64'),
     entry: path.join(projectRoot, 'dist-electron/platform/entry.js'), catalog: path.join(projectRoot, 'dist-electron/catalog.js') })})\n`, 'utf8')

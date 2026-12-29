@@ -1,7 +1,7 @@
 import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'change-model'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'change-model'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -18,6 +18,8 @@ export interface StopCause {
   customerMessage?: string
   /** 主程序退回来的那一句：没有交出去过。 */
   unsent?: boolean
+  /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
+  canFork?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -35,6 +37,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  fork: '新开一条接着聊',
   retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'change-model': '更换模型',
 }
 
@@ -51,6 +54,13 @@ function describeCause(cause: StopCause): StopNotice {
   const { hasProgress, providerName } = cause
   const resume = resumeAction(hasProgress)
   switch (cause.code ?? (cause.reason && codesByReason[cause.reason])) {
+    case 'CONVERSATION_IN_USE': {
+      const notice = { tone: 'warning', icon: 'circle-pause', title: '这段对话正在 Codex 里打开着' } as const
+      if (!cause.unsent || hasProgress || cause.requestSent || cause.canFork === undefined) return { ...notice, actions: [] }
+      return cause.canFork
+        ? { ...notice, detail: '完全退出 Codex 后可以重试，也可以接着这些内容新开一条', actions: actions('fork', 'retry') }
+        : { ...notice, detail: '完全退出 Codex 后可以重试', actions: actions('retry') }
+    }
     case 'PROVIDER_RESPONSE_FAILED':
     case 'PROVIDER_UNAVAILABLE':
       return hasProgress
@@ -63,10 +73,34 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_EXITED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
     case 'INSUFFICIENT_BALANCE':
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+      if (hasProgress) return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '已保留本轮进度', actions: actions('continue') }
+      if (cause.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+        return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
+      }
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
+    case 'CHAT_ALLOWANCE_LIMIT': {
+      const message = cause.customerMessage ?? ''
+      const key = /^对话密钥（尾号 [A-Za-z0-9_-]{4}）/.exec(message)?.[0] ?? '对话密钥'
+      const period = quotaPeriod(message)
+      if (period) return { tone: 'warning', icon: 'settings', title: `${key}的${period}限额已用完`, detail: '下一周期开始时自动恢复', actions: actions(resume) }
+      const title = message.includes('剩余额度不足') ? `${key}的剩余额度不足以支付本次请求` : `${key}的额度上限已用完`
+      return { tone: 'warning', icon: 'settings', title, detail: '请在「设置 › API Key」中找到这把密钥，点「更多」里的「改额度」调高上限', actions: actions(resume) }
+    }
+    case 'SUBSCRIPTION_LIMIT': {
+      const message = cause.customerMessage ?? ''
+      const period = quotaPeriod(message)
+      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费方式', actions: actions(resume) }
+      const title = message.startsWith('没有生效的订阅') ? '没有生效的订阅'
+        : message.startsWith('订阅额度已用完') ? '订阅额度已用完' : '订阅额度暂不可用'
+      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费方式', actions: actions(resume) }
+    }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':
+      if (cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
+        return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送后将自动更换新密钥', actions: actions(resume) }
+      }
       return { tone: 'warning', icon: 'settings', title: `${providerName} 未完成配置`, detail: '配置后可继续此对话', actions: actions('configure') }
     case 'UNAUTHENTICATED':
       return { tone: 'warning', icon: 'log-in', title: '登录已失效', detail: '重新登录后可继续此对话', actions: actions('sign-in') }
@@ -83,6 +117,10 @@ function describeCause(cause: StopCause): StopNotice {
     default:
       return { tone: 'danger', icon: 'circle-alert', title: hasProgress ? '回答已中断' : '回答失败', detail: '未返回具体原因', actions: actions(resume) }
   }
+}
+
+function quotaPeriod(message: string): string | undefined {
+  return /的([1-9]\d{0,2}小时|每日|每周|每月)限额已用完/.exec(message)?.[1]
 }
 
 /** 什么都没做、请求却已经发出去的，重试之前要说清可能再扣一次。 */

@@ -62,6 +62,11 @@ export type FirstRunInstallPhase = (typeof FIRST_RUN_INSTALL_PHASES)[number]
 export type FirstRunInstallFailureKind =
   | 'network'
   | 'antivirus-or-permission'
+  | 'file-busy'
+  | 'file-access'
+  | 'permission-check'
+  | 'permission-timeout'
+  | 'runtime-timeout'
   | 'disk-space'
   | 'elevation-declined'
   | 'integrity-or-trust'
@@ -84,6 +89,10 @@ export interface FirstRunInstallState {
   readonly providerId: string | null
   readonly phase: FirstRunInstallPhase
   readonly failureKind: FirstRunInstallFailureKind | null
+  /** 仅在安装器确认连接超时时给。没有问题编号也能说清超时。 */
+  readonly networkTimeout?: true
+  /** 仅在主进程能确定这次安装失败的编号时提供，界面不从提示语推断。 */
+  readonly problemCode?: string
   readonly requiresElevationConfirmation: boolean
   readonly elevationPrompt: FirstRunElevationPrompt | null
   /** 仅驻留内存的重启生效标记（如运行环境安装返回需要重启），下次启动自动清零。 */

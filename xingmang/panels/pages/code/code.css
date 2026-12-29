@@ -31,9 +31,8 @@
 .xm-column-folder:is(:hover, :focus-within):has(> .code-project-more) > .xm-column-name { padding-right: 66px; }
 
 /* 顶上一排 */
-.code-bar { position: absolute; left: 18px; right: 146px; top: 10px; height: 44px; display: flex; align-items: center; gap: 9px; }
+.code-bar { position: absolute; left: 18px; right: 14px; top: 10px; height: 44px; display: flex; align-items: center; gap: 9px; }
 .code-bar.wide { left: 12px; }
-[data-platform='macos'] .code-bar { right: 14px; }
 .code-bar > h1 { font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .code-bar .code-expand { margin: 0 -4px 0 -6px; }
 .code-bar .code-folder { width: 32px; height: 32px; margin-left: -4px; color: var(--ink-3); }
@@ -88,6 +87,9 @@
 /* 右上角的按钮：指到这一格才出现 */
 .code-window-actions { position: absolute; z-index: 3; right: 0; top: 0; bottom: 0; display: flex; align-items: center; gap: 2px; padding: 0 5px 0 26px; background: linear-gradient(90deg, transparent, var(--fill) 24px); border-radius: 0 14px 0 0; opacity: 0; pointer-events: none; transition: opacity .14s; }
 .code-window:hover > .code-window-title > .code-window-actions, .code-window-actions:focus-within { opacity: 1; pointer-events: auto; }
+/* 操作数量随窗口变化。出现时由标题让位，不能盖住等待确认的提示。 */
+.code-window:hover > .code-window-title > .xm-pending-tag + .code-window-actions,
+.code-window-title > .xm-pending-tag + .code-window-actions:focus-within { position: static; flex: none; padding: 0; background: none; }
 .code-window-body { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .code-cell-note { position: absolute; left: 20px; right: 20px; top: 30%; text-align: center; color: var(--ink-3); font-size: 14px; }
 .code-panel-icon { width: 24px; display: grid; place-items: center; }

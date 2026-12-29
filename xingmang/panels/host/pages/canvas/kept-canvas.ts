@@ -32,7 +32,8 @@ function keep(accountScope: object, controller: CanvasController): KeptCanvas {
 }
 
 function releaseWhenSaved(entry: KeptCanvas): void {
-  if (!entry.shown && entry.controller.countUnsaved() === 0) entry.release()
+  // 受理回话没到时，盘上可能已经有了请求编号，但要把图放回来的仍是这一份。
+  if (!entry.shown && !entry.controller.getState().submitting && entry.controller.countUnsaved() === 0) entry.release()
 }
 
 /** 画布页开着的时候叫。交回的那一下是离开：都存上了就放掉，下次从头读；还有没存上的留着，回来接着画。 */

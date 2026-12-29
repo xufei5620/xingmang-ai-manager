@@ -20,7 +20,10 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
     recovery: {
       takeOver: vi.fn(options.takeOver ?? (async () => report)),
       chooseFirstRoot: vi.fn(),
-      mediaRoots: { describe: vi.fn(async () => ({ directory: '/data/甲', name: '甲' })) },
+      mediaRoots: {
+        describe: vi.fn(async () => ({ directory: '/data/甲', name: '甲' })),
+        continueMove: vi.fn<(_userId: number, options: { signal: AbortSignal }) => Promise<null>>(),
+      },
     },
     videoService: { resumeUser: vi.fn(async () => []) },
     chatVideoService: { resumeUser: vi.fn(async () => { throw new Error('offline') }) },
@@ -74,6 +77,41 @@ describe('storage domain', () => {
     // Paid for, but the disk is full or gone: quitting now would lose it.
     f.business.generationDesk.countUnsavedResults.mockReturnValue(2)
     expect(f.runtime.activeWork?.()).toContainEqual({ label: '作品保存', count: 2, mayCost: true })
+    f.runtime.dispose?.()
+  })
+
+  it('stops a move on expiry without quiesce and drains it before taking over the same account once', async () => {
+    const f = fixture({ takeOver: async () => ({ ...report, mediaRoot: 'moving' }) })
+    const { recovery } = f.business
+    let finish!: () => void
+    recovery.mediaRoots.continueMove.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(null) }))
+    await vi.waitFor(() => expect(f.events.at(-1)).toMatchObject({ snapshot: { state: 'move-paused' } }))
+    await f.runtime.service.continueMove()
+    const signal = recovery.mediaRoots.continueMove.mock.calls[0][1].signal
+    const original = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
+    const restored = { ...original, sessionRevision: 3 }
+    f.runtime.accountChanged?.({ previous: original, lease: original, userChanged: false })
+    expect(signal.aborted).toBe(false)
+    expect(recovery.takeOver).toHaveBeenCalledTimes(1)
+    f.events.length = 0
+    f.setLease(null)
+    f.runtime.accountChanged?.({ previous: original, lease: null, userChanged: true })
+    f.runtime.accountChanged?.({ previous: null, lease: null, userChanged: false })
+    try {
+      expect(signal.aborted).toBe(true)
+      expect(f.events).toEqual([{ type: 'account-scope-reset', sessionRevision: 0, lease: null }])
+      f.setLease(restored)
+      f.runtime.accountChanged?.({ previous: null, lease: restored, userChanged: true })
+      f.runtime.transitionSettled?.()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(recovery.takeOver).toHaveBeenCalledTimes(1)
+    } finally {
+      finish()
+    }
+    await vi.waitFor(() => expect(f.events.at(-1)).toMatchObject({ sessionRevision: 3, snapshot: { state: 'move-paused' } }))
+    expect(recovery.takeOver).toHaveBeenCalledTimes(2)
+    expect(recovery.mediaRoots.continueMove).toHaveBeenCalledTimes(1)
+    expect(f.business.unsavedImages.flush).not.toHaveBeenCalled()
     f.runtime.dispose?.()
   })
 

@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { isMediaRootMoving } from '../media-root-setup'
 import { RecoveryBusy, type RecoverySession } from '../recovery-account'
 import { recoveryRoot } from '../recovery-delivery'
 import { assertRecoveryRoot, openEarlierRecoveryRoots, type EarlierRecoveryRoots, type RecoveryRoot } from '../recovery-media-root'
@@ -14,6 +15,8 @@ export interface CanvasFolder {
   change<T>(work: (root: RecoveryRoot) => Promise<T>): Promise<T>
   /** 只读用，不占锁。 */
   read<T>(work: (root: RecoveryRoot) => Promise<T>): Promise<T>
+  /** 正在换文件夹，或者上次换到一半停下了。这时候读写都不行，说成“还不能用”客户会以为坏了。 */
+  isMoving(): boolean
   /** 换到现在这个文件夹以前用过的那几个。只许读。硬盘没接上的不在里面。 */
   earlier(): Promise<EarlierRecoveryRoots>
 }
@@ -74,6 +77,7 @@ export function createCanvasFolders(capture: (userId: number) => RecoverySession
       assertCurrent: () => session.assertCurrent(),
       change: (work) => run(work, true),
       read: (work) => run(work, false),
+      isMoving: () => isMediaRootMoving(session),
       async earlier() {
         session.assertCurrent()
         const at = performance.now()

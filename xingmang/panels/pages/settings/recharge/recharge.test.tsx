@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { canPayAgain, describeKeptOrder, describePayment, type PaymentRecord } from '../purchase/payment-view'
 import { RechargePage, type RechargeData, type RechargePageProps } from './RechargePage'
-import { cleanCustomAmount, findCustomAmountProblem, resolveTopupAmount, resolveTopupStep, type TopupMethod } from './recharge-view'
+import { cleanCustomAmount, describeTier, findCustomAmountProblem, resolveTopupAmount, resolveTopupStep, type TopupMethod } from './recharge-view'
 
 const alipay: TopupMethod = { id: 'alipay', label: '支付宝', mark: 'alipay', minimum: 10 }
 const ready: Extract<RechargeData, { status: 'ready' }> = { status: 'ready', amounts: [20, 100], minimum: 5, methods: [alipay], supportsCodes: true, recentOrders: [] }
@@ -67,6 +67,47 @@ describe('recharge amount', () => {
 })
 
 describe('recharge page', () => {
+  it('shows the credit, gift and resulting balance before the payable price arrives', () => {
+    const tier = { status: 'loading', credited: 120, bonus: 20 } as const
+    const html = draw({ data: { ...ready, tiers: new Map([[100, tier]]) }, balanceCurrency: 'USD', quote: tier })
+    expect(html).toContain('$248.50')
+    expect(html.match(/送 \$20/g)).toHaveLength(2)
+    expect(html).toMatch(/当前余额[\s\S]*充值<\/dt><dd>\$100\.00[\s\S]*赠送<\/dt><dd>\+\$20\.00[\s\S]*充值后余额[\s\S]*正在获取金额/)
+    expect(html).toContain('到账 $120')
+    expect(html.match(/正在获取金额/g)).toHaveLength(1)
+    expect(html).not.toContain('立即支付 ¥')
+  })
+
+  it('names every amount by what is paid, what arrives and what is given', () => {
+    expect(describeTier('$200', { status: 'ready', payable: 200, credited: 220, bonus: 20 }, 'USD')).toBe('支付 ¥200，到账 $220，送 $20')
+    expect(describeTier('$200', { status: 'loading', credited: 220, bonus: 20 }, 'USD')).toBe('到账 $220，送 $20')
+    expect(describeTier('$200', { status: 'failed', credited: null }, 'USD')).toBe('$200')
+    expect(describeTier('$200', { status: 'ready', payable: 180, credited: null }, 'USD')).toBe('支付 ¥180')
+    expect(describeTier('档位 200', { status: 'ready', payable: 180, payableUnknown: true, credited: null }, 'USD')).toBe('档位 200，以付款页为准')
+    expect(describeTier('$200', undefined, 'USD')).toBe('$200')
+  })
+
+  it('splits the receipt so that it adds up to the new balance', () => {
+    const html = draw({ balance: 10, balanceCurrency: 'USD', quote: { status: 'ready', payable: 200, credited: 220, bonus: 20 } })
+    expect(html).toMatch(/充值<\/dt><dd>\$200\.00[\s\S]*赠送<\/dt><dd>\+\$20\.00[\s\S]*充值后余额<\/dt><dd>\$230\.00/)
+    expect(draw({ quote: { status: 'ready', payable: 90, credited: 100, bonus: null } })).not.toContain('赠送')
+  })
+
+  it('never writes what arrives in the place of a price it could not read', () => {
+    const tiers = new Map([[100, { status: 'failed', credited: 100 } as const]])
+    expect(draw({ data: { ...ready, amounts: [100], tiers }, balanceCurrency: 'USD' })).toContain('<b>—</b><span>到账 $100</span>')
+    const waiting = new Map([[100, { status: 'loading', credited: 100 } as const]])
+    expect(draw({ data: { ...ready, amounts: [100], tiers: waiting }, balanceCurrency: 'USD' })).toMatch(/recharge-price-loading"><\/i><span>到账 \$100</)
+  })
+
+  it('keeps a known balance projection on price failure and never invents a gift', () => {
+    const html = draw({ balanceCurrency: 'USD', quote: { status: 'failed', credited: 100 } })
+    expect(html).toContain('$228.50')
+    expect(html).toContain('重新获取金额')
+    expect(html).not.toContain('送')
+    expect(html).not.toContain('立即支付')
+  })
+
   it('shows what the site returned and the price on the button', () => {
     const html = draw()
     expect(html).toContain('¥228.50')
@@ -84,6 +125,15 @@ describe('recharge page', () => {
     expect(unsure).not.toContain('$60')
     for (const quote of [{ status: 'loading' }, { status: 'failed' }] as const) expect(draw({ ...dollars, quote })).not.toContain('到账')
     expect(draw({ ...dollars, choice: null })).not.toContain('到账')
+  })
+
+  it('leaves an unconfirmed charge and its currency to the payment page everywhere', () => {
+    const tier = { status: 'ready', payable: 103, payableUnknown: true, credited: null, bonus: null } as const
+    const html = draw({ data: { ...ready, amounts: [100], tiers: new Map([[100, tier]]) }, balanceCurrency: 'USD', quote: tier })
+    // 档位的读屏名字、档位、右边小票各一处。
+    expect(html.match(/以付款页为准/g)).toHaveLength(3)
+    expect(html).toContain('去付款页确认')
+    expect(html).not.toMatch(/¥|103|到账|赠送/)
   })
 
   it('does not invent numbers when the balance or the price is unknown', () => {

@@ -33,6 +33,37 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
 }
 
 describe('install bar', () => {
+  it('shows the problem code with the original explanation and actions on both installation surfaces', () => {
+    const view = { status: 'failed', failure: 'network', percent: null, problemCode: 'P01-ds-dl-cut' } as const
+    const installActions = { ...actions, onCheckNetwork: nothing }
+    const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={installActions} />)
+    const card = renderConversation({ install: view, installActions })
+    for (const html of [bar, card]) {
+      for (const text of ['网络连接中断', '恢复连接后可继续安装', '重试', '检测网络', view.problemCode, 'aria-label="复制问题编号"']) {
+        expect(html).toContain(text)
+      }
+    }
+    expect(renderConversation({ install: view, message: { text: '周报', attachments: [], failure: 'network' } })).not.toContain(view.problemCode)
+  })
+
+  it('shows connection timeouts with retry and network checks on the home bar and waiting card', () => {
+    const view = { status: 'failed', failure: 'network', networkTimeout: true, percent: null, problemCode: 'P01-cx-dl-time' } as const
+    const installActions = { ...actions, onCheckNetwork: nothing }
+    const codex = { id: 'codex', name: 'Codex', logo: 'openai' } as const
+    const bar = renderToStaticMarkup(<InstallBar target={codex} view={view} platform="windows" actions={installActions} />)
+    const card = renderConversation({ target: codex, install: view, installActions })
+    for (const html of [bar, card]) {
+      for (const text of ['连接超时', '重试', '检测网络', view.problemCode, 'aria-label="复制问题编号"']) expect(html).toContain(text)
+      expect(html).not.toMatch(/网络连接中断|安装文件不完整|已清理/)
+    }
+  })
+
+  it('keeps the copy action hidden when an older host returns only the failure reason', () => {
+    const view = { status: 'failed', failure: 'network', percent: null } as const
+    const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={actions} />)
+    for (const html of [bar, renderConversation({ install: view })]) expect(html).not.toContain('复制问题编号')
+  })
+
   it('writes no number when the size is unknown', () => {
     const html = renderToStaticMarkup(<InstallBar target={target} view={{ status: 'installing', stage: 'download', percent: null }} platform="windows" actions={actions} />)
     expect(html).toContain('正在安装 DeepSeek')
@@ -123,7 +154,9 @@ describe('smaller parts', () => {
   it('writes no count it does not know and keeps the notice inside the window', () => {
     expect(describeKept(3, true)).toBe('3 个 AI 工具和 API Key 已保留。')
     expect(describeKept(undefined, false)).toBe('AI 工具已保留。')
-    expect(placeNotice({ right: 224, top: 734, height: 38 }, 900)).toEqual({ left: 240, bottom: 74 })
-    expect(placeNotice({ right: 56, top: 520, height: 34 }, 560).bottom).toBe(12)
+    expect(placeNotice({ right: 224, top: 734, height: 38 }, 900)).toEqual({ left: 240, bottom: 74, arrow: 66 })
+    expect(placeNotice({ right: 56, top: 520, height: 34 }, 560).bottom).toBe(8)
+    // 提示贴到底边以后，箭头改成自己往下跟，仍对着那一行的中间。
+    expect(placeNotice({ right: 56, top: 476, height: 28 }, 560)).toEqual({ left: 72, bottom: 8, arrow: 55 })
   })
 })

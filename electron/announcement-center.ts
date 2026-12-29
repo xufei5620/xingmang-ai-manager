@@ -6,7 +6,7 @@ import {
   type AnnouncementEntry,
   type AnnouncementTextSection,
 } from './announcement-content'
-import { activePromos, localDayKey } from './announcement-promos'
+import { activePromos, localDayKey, resolvePromoKind } from './announcement-promos'
 import {
   emptyAnnouncementRecord,
   mergeAnnouncementIds,
@@ -40,6 +40,7 @@ export interface AnnouncementCenterItem {
   readonly preview: string
   readonly publishedAt: string | null
   readonly endsAt: string | null
+  readonly ended?: true
   readonly unread: boolean
   readonly muted: boolean
 }
@@ -80,7 +81,7 @@ export interface AnnouncementCenter {
   snapshot(): AnnouncementCenterSnapshot
   /** 读不到时抛错；手上的旧内容照旧。 */
   refresh(mode?: RelayNoticeReadMode): Promise<void>
-  /** 没有这一条给 null。 */
+  /** 没有这一条、等配图的时候被站点撤下了，都给 null。 */
   open(id: string): Promise<AnnouncementCenterDetail | null>
   /** 只标还在的、没读过的。 */
   markRead(ids: readonly string[]): Promise<void>
@@ -112,6 +113,8 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
 
   function toItem(entry: AnnouncementEntry, current: AnnouncementRecord, at: number): AnnouncementCenterItem {
     const promo = activePromos(toPromoSources([entry]), at)[0]
+    // 旧式系统公告从来不算活动，也就说不上结束。
+    const ended = !promo && entry.timeline !== undefined && resolvePromoKind(entry.title) !== null
     return {
       id: entry.id,
       kind: promo?.kind ?? 'announcement',
@@ -119,6 +122,7 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
       preview: buildAnnouncementPreview(entry.text),
       publishedAt: entry.publishedAt,
       endsAt: promo?.endsExplicitly ? new Date(promo.endsAt).toISOString() : null,
+      ...(ended ? { ended } : {}),
       unread: !isAnnouncementRead(entry, current),
       muted: current.promoMuted.includes(entry.id),
     }
@@ -260,6 +264,8 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
         // 没记上不挡客户看正文。
         serialize(() => markRead([entry])).catch((error: unknown) => options.onError('mark-read', error)),
       ])
+      // 按编号认：断网读不到时手上还是旧的那一份，不会当成撤下。
+      if (!entries.some((candidate) => candidate.id === id)) return null
       return {
         announcement: toItem(entry, record ?? emptyAnnouncementRecord, now()),
         sections: buildAnnouncementSections(entry.text),

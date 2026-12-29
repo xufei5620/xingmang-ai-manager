@@ -160,6 +160,22 @@ describe('host session', () => {
     const { view } = mount(createFakeBridge({ account: { getSession: async () => uiOk(createFakeSession({ userId: null, expiredNotice })) } }))
     await settle()
     expect(view.state).toMatchObject({ phase: 'signed-out', loginHint: 'member@example.com' })
+    expect(view.state).toMatchObject({ loginMessage: '登录已过期' })
+  })
+
+  it('shows why the startup retry signed out and clears the notice on the next login', async () => {
+    const fake = createFakeBridge({ account: { getSession: async () => uiOk(createFakeSession({
+      userId: null, restoring: { userId: 7, retrying: true, customerMessage: '正在重试' },
+    })) } })
+    const { view } = mount(fake)
+    await settle()
+    expect(view.state).toMatchObject({ phase: 'restoring', loginMessage: null })
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+    expect(view.state.phase).toBe('restoring')
+    fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: createFakeSession({ userId: null, revision: 2, expiredNotice }) })
+    expect(view.state).toMatchObject({ phase: 'signed-out', loginMessage: '登录已过期' })
+    fake.emit.account({ type: 'session-changed', sessionRevision: 3, session: createFakeSession({ revision: 3 }) })
+    expect(view.state).toMatchObject({ phase: 'signed-in', loginMessage: null })
   })
 
   it('goes to the app while the last sign-in is still being restored', async () => {

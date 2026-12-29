@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildCodexRelayDotenv } from './codex-relay-dotenv'
 import { AppSettingsStore } from './app-settings'
 import type { ProviderId } from './catalog'
 import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
@@ -349,9 +350,18 @@ describe('disposeToolRoutes', () => {
         return () => { timers.splice(timers.indexOf(timer), 1) }
       },
       toolRouteNow: () => 1_000_000_000_000,
+      relayBehindSystemProxy: async () => true,
+      relayReachableDirectly: async (url) => url.startsWith('https://xm-direct.solov.cc/'),
     }, root)
+    const inherited = Object.entries(process.env).filter(([key]) => key.toUpperCase() === 'NO_PROXY').map(([, value]) => value)
+    // Codex 桌面端按旧线路写过放行的那几行：换了线路要跟着换成试得通的新线路。
+    const dotenv = path.join(roots.codexHome, '.env')
+    fs.writeFileSync(dotenv, buildCodexRelayDotenv('MINE=1\n', 'xm.solov.cc') ?? '', 'utf8')
 
     await expect(provided(service.followToolRoutes, 'followToolRoutes')({ reason: 'route-changed' })).resolves.toEqual({ rewritten: ['codex'] })
+    await vi.waitFor(() => {
+      expect(fs.readFileSync(dotenv, 'utf8')).toBe(buildCodexRelayDotenv('MINE=1\n', 'xm-direct.solov.cc', inherited))
+    }, { timeout: 10_000 })
     expect(timers.map((timer) => timer.delayMs).sort((left, right) => left - right)).toEqual([60_000, toolRouteRetryDelayMs])
 
     // 退出时调：几个定时器都撤掉，进程不会因为它们多等。调两次也不出错。

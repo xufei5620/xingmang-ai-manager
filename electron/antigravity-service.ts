@@ -943,6 +943,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       fetchImpl: deps.fetch,
       signal,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
+      onInstallStarting: () => onProgress?.({ target: 'cli', phase: 'installing', percent: null }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
       ...checks,
@@ -1006,7 +1007,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 两个入口使用同一队列和资源锁，但经典版安装之后会签密钥。不得让经典版复用工作台任务再接着写设置。
   type WorkbenchInstallGate = () => void | Promise<void>
   const activeInstalls = new Map<AntigravityTarget,
-    { kind: 'classic', task: Promise<void> } | {
+    { kind: 'classic', task: Promise<void>, requestSignal?: AbortSignal } | {
       kind: 'workbench'
       assertInstallAllowed: WorkbenchInstallGate
       assertCurrent?: () => void
@@ -1152,22 +1153,25 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     target: AntigravityTarget,
     resolveKey: AntigravityKeyResolver,
     onProgress?: (progress: AntigravityProgress) => void,
+    requestSignal?: AbortSignal,
   ): Promise<AntigravityInstallResult> {
     if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
     assertSupported()
-    shutdown.signal.throwIfAborted()
+    const signal = requestSignal ? AbortSignal.any([shutdown.signal, requestSignal]) : shutdown.signal
+    signal.throwIfAborted()
     const active = activeInstalls.get(target)
-    if (active?.kind === 'workbench') throw new Error(otherInstallMessage)
+    // 不能让另一个入口取消当前请求，或在自己点过取消后接着用另一轮的结果写设置。
+    if (active && (active.kind === 'workbench' || active.requestSignal !== requestSignal)) throw new Error(otherInstallMessage)
     await (active?.task ?? queueInstall(target,
-      () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress),
-      (task) => activeInstalls.set(target, { kind: 'classic', task }),
-      onProgress,
+      () => target === 'cli' ? installCliNow(onProgress, undefined, signal) : installDesktopNow(onProgress, undefined, signal),
+      (task) => activeInstalls.set(target, { kind: 'classic', task, requestSignal }),
+      onProgress, signal,
     ))
     // 系统安装器已经开始时不打断它，等它回来也不再替已退出的应用签密钥、改配置。
-    shutdown.signal.throwIfAborted()
+    signal.throwIfAborted()
     // Mac 上命令行装好了，让客户自己开的终端能直接敲 agy（同以前，只是那一段不再读设置）。
     if (target === 'cli') await ensureCliOnPath()
-    shutdown.signal.throwIfAborted()
+    signal.throwIfAborted()
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
@@ -1175,7 +1179,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 签密钥要等网络，写又要排在别的写后面：这中间换了账号，上一个账号的那把不写（#2375 B01），同后台跟的那一步。
     const owner = deps.accountOwner?.() ?? null
     const assertOwner = () => {
-      shutdown.signal.throwIfAborted()
+      signal.throwIfAborted()
       if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
     }
     try {

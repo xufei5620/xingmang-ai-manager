@@ -29,7 +29,8 @@ function installFakeBridge() {
   const folderSnapshot = () => ({ sessionRevision: 1, state: disk.folder, displayLocation: disk.folder === 'missing' ? null : disk.place, missingWorks: 0, createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0 })
   const setFolder = (next) => { change(next); emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folderSnapshot() }) }
   /** 主进程真去读文件夹，读不了就都是这一句。 */
-  const onDisk = (act) => async (input) => disk.folder === 'ready' ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
+  const usable = () => disk.folder === 'ready' && !disk.gone
+  const onDisk = (act) => async (input) => usable() ? act(input) : fail('FOLDER_NOT_READY', '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。')
   /** 盘上的读回来总要一会儿。页面这时候没了，等着读完再存的那一笔就没有了。 */
   const late = (act) => async (input) => {
     const answer = await act(input)
@@ -96,7 +97,7 @@ function installFakeBridge() {
       list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
-          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: disk.folder === 'ready', maximumNodes: 500 }),
+          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: usable(), maximumNodes: 500 }),
           getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
@@ -147,7 +148,7 @@ function installFakeBridge() {
         },
         storage: {
           getState: async () => ok(folderSnapshot()),
-          recheck: record('recheck', async () => { setFolder({}); return ok(folderSnapshot()) }),
+          recheck: record('recheck', async () => { setFolder(disk.gone === 'lost' ? { folder: 'unavailable' } : {}); return ok(folderSnapshot()) }),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
           browseForPlace: async () => ok(null),
           browseForExistingFolder: async () => ok(null),
@@ -164,7 +165,7 @@ function installFakeBridge() {
   }
   /**
    * 点了会花钱的画布，只给用得上的用例：`disk.paid.turns` 是早先那几次的记录，全都没查清，
-   * 没说「重新生成」的一次也不收。`asks` 是说了以后还要再问几遍。
+   * 没说「重新生成」的一次也不收。`asks` 是说了以后还要再问几遍。指定 `board` 的用例单独模拟画布的出图结果。
    */
   const refusePaid = ({ startNew }) => {
     if (startNew && !(disk.paid.asks > 0)) return false
@@ -172,17 +173,40 @@ function installFakeBridge() {
     return true
   }
   const paidWork = (name, placeOf, toOutputs) => record(name, async (input) => {
-    if (refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+    const board = input.projectId && disk.paid.board
+    if (board === 'interrupt-retry' && input.retryOutputId) {
+      change({ paid: { ...disk.paid, board: 'fail-first' } })
+      return fail('ACCOUNT_SWITCHED', '请先核对结果。')
+    }
+    if (!board && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
     const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
-    return ok({ turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) })
+    const turn = { turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) }
+    if (!board) return ok(turn)
+    // 主进程已经记下结果。窗口在等回话时关掉，重开只能靠盘上的记录找回这次生成。
+    for (const output of turn.outputs) Object.assign(output, (board === 'fail-first' || board === 'interrupt-retry') && !input.retryOutputId
+      ? { status: 'failed', charge: 'not-charged' }
+      : { status: 'done', assetId: crypto.randomUUID() })
+    change({ paid: { ...disk.paid, turns: [...disk.paid.turns, turn] } })
+    if (board === 'miss-once') {
+      change({ paid: { ...disk.paid, missRead: true } })
+      return fail('UNAVAILABLE', '请先核对结果。')
+    }
+    if (board === 'lose-reply') return new Promise(() => {})
+    return ok(turn)
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
     getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
     listPrompts: async () => ok([{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }]),
-    listTurns: async ({ place, projectId }) => ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId)),
+    listTurns: async ({ place, projectId }) => {
+      if (disk.paid.missRead) {
+        change({ paid: { ...disk.paid, missRead: false } })
+        return fail('READ_FAILED', '没有读到')
+      }
+      return ok(disk.paid.turns.filter((turn) => turn.place === place && turn.projectId === projectId))
+    },
     importPictures: async () => ok({ assets: [{ assetId: 'product', kind: 'image', title: '商品', origin: 'imported', width: 320, height: 320, createdAt: new Date().toISOString() }], skipped: 0 }),
-    getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。'),
+    ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
   }
@@ -327,6 +351,125 @@ export default function register({ check, open, visit }) {
       if (done[way]) await page.waitForFunction((name) => window.fakeHost.calls.some(([other]) => other === name), done[way])
       assert.deepEqual(await savedWords(page), [`先画的,${way}`], way)
     }
+  })
+
+  check('a board prompt survives going home and reopening the window, and stays cleared', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await draw(page, '画布文字')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '画布文字')
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('画布半句')
+    await page.getByRole('button', { name: '首页' }).first().click()
+    await page.locator('.composer').waitFor()
+    await openCanvas(page)
+    await cards(page).first().click()
+    assert.equal(await prompt.inputValue(), '画布半句')
+    await reopen(page)
+    await cards(page).first().click()
+    assert.equal(await prompt.inputValue(), '画布半句')
+    await prompt.fill('')
+    await page.getByRole('button', { name: '首页' }).first().click()
+    await page.locator('.composer').waitFor()
+    await reopen(page)
+    await cards(page).first().click()
+    assert.equal(await prompt.inputValue(), '')
+    await words(page).getByText('画布文字').waitFor()
+  })
+
+  check('closing immediately after typing just a board prompt saves it without generating', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('只有描述')
+    await closeWindow(page)
+    await closeQuestion(page).waitFor()
+    assert.deepEqual(await savedWords(page), [''])
+    assert.equal((await called(page, 'generateImages')).length, 0)
+    await reopen(page)
+    await cards(page).first().click()
+    assert.equal(await prompt.inputValue(), '只有描述')
+  })
+
+  check('a board recovers the picture without generating again when the window missed the reply', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'lose-reply' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('一杯咖啡')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).paid.turns.length > 0)
+    assert.equal((await called(page, 'generateImages')).length, 1)
+
+    await reopen(page)
+    await cards(page).first().click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal(await page.locator('[data-node]').count(), 1)
+    assert.equal(await page.locator('[data-node] .canvas-node-state.problem').count(), 0)
+    assert.equal(await page.getByRole('button', { name: '重试' }).count(), 0)
+    assert.equal(await prompt.inputValue(), '')
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  check('a library prompt checks the missing board ticket before generating again', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'miss-once' } })
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+    await page.getByRole('button', { name: '添加到画布，暖橙水果' }).click()
+    const generate = page.locator('.canvas-prompt-tools > .xm-button')
+    await generate.click()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).paid.missRead === false)
+    await stopClicking(page)
+    await generate.click()
+    await page.waitForFunction(() => document.querySelector('[data-node] .canvas-node-body > img')
+      || window.fakeHost.calls.filter(([name]) => name === 'generateImages').length > 1)
+    assert.equal((await called(page, 'generateImages')).length, 1)
+    assert.equal(await page.locator('[data-node] .canvas-node-body > img').count(), 1)
+    await reopen(page)
+    await cards(page).first().click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal(await page.locator('[data-node] .canvas-node-body > img').count(), 1)
+  })
+
+  check('a board reopened after a refused retry shows the original charge and lets the customer retry once', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'interrupt-retry' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    await page.getByRole('textbox', { name: '描述你想生成的图片' }).fill('咖啡')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    const retry = page.locator('[data-node]').getByRole('button', { name: '重试' })
+    await retry.click()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).paid.board === 'fail-first')
+    await reopen(page)
+    await cards(page).first().click()
+    const label = page.locator('[data-node] .canvas-node-state small')
+    await label.waitFor()
+    assert.equal(await label.textContent(), '未扣费')
+    assert.equal((await called(page, 'generateImages')).length, 0)
+    await retry.click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal((await called(page, 'generateImages')).length, 1)
+    assert.equal(await page.locator('[data-node]').count(), 1)
+  })
+
+  check('retrying one of two failed pictures keeps the board prompt for the other one', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'fail-first' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('两杯咖啡')
+    await page.locator('.canvas-board-prompt .canvas-chip').first().click()
+    await page.getByRole('menu').getByRole('radio', { name: '2 张' }).click()
+    await page.keyboard.press('Escape')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    const retry = page.locator('[data-node]').getByRole('button', { name: '重试' })
+    await retry.nth(1).waitFor()
+    await retry.first().click()
+    await page.locator('[data-node] .canvas-node-body > img').waitFor()
+    assert.equal(await retry.count(), 1)
+    assert.equal(await prompt.inputValue(), '两杯咖啡')
+    assert.deepEqual((await called(page, 'generateImages')).map(([{ count }]) => count), [2, 1])
   })
 
   check('leaving the canvas page keeps an unsaved board and offers the way back', async (page) => {
@@ -901,6 +1044,27 @@ export default function register({ check, open, visit }) {
     await undo.click()
     await toast.getByText('上次没发出去的文字暂时读不出来').waitFor()
     await words(page).getByText('删错了').waitFor()
+  })
+
+  check('a disk that went away unnoticed is named as missing, with the way back in sight', async (page) => {
+    // 盘是开着软件时拔的：设置那边还写着一切正常，只有画布读不了。
+    await openHost(page, { gone: 'lost' })
+    await page.getByRole('button', { name: '无限画布' }).first().click()
+    await folderPage(page).getByRole('heading', { name: '素材文件夹找不到了' }).waitFor()
+    await folderPage(page).getByText('硬盘可能没有接上').waitFor()
+    await folderPage(page).getByRole('button', { name: '找回原文件夹' }).waitFor()
+    assert.equal(await folderPage(page).getByText('生成的图片和视频保存在此处').count(), 0)
+  })
+
+  check('trying a folder again that still cannot be used says so', async (page) => {
+    await openHost(page, { gone: 'stuck' })
+    await page.getByRole('button', { name: '无限画布' }).first().click()
+    await folderPage(page).getByRole('heading', { name: '素材文件夹还用不了' }).waitFor()
+    await folderPage(page).getByRole('alert').getByText('素材文件夹还是用不了').waitFor()
+    await page.evaluate(() => window.fakeHost.setFolder({ gone: undefined }))
+    // 盘接好了，再试一次就进去。
+    await folderPage(page).getByRole('button', { name: '再试一次' }).click().catch(() => undefined)
+    await folderPage(page).waitFor({ state: 'detached' })
   })
 
   check('a folder that disappears while drawing keeps the board, and it is saved into the next folder', async (page) => {

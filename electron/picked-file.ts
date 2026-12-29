@@ -36,14 +36,34 @@ export async function inspectPickedFile(filePath: string, maximumBytes: number):
   return size !== null && size > maximumBytes ? 'too-large' : 'unreadable'
 }
 
+/** 只说“这张图片”的话换成点名的。一次选了好几张，不点名客户不知道是哪一张。开头不是在说图片的原样还回去。 */
+export function namePicture(message: string, name: string): string {
+  return message.replace(/^(?:这张|该)?(?:图片|文件)/, () => `“${name}”`)
+}
+
+/** 一起选来的几个里，没加上的一个。`reason` 已经点了名，直接给客户看。 */
+export interface RefusedFile {
+  readonly name: string
+  readonly reason: string
+}
+
+/** 好的已经加上了，再说哪几个没加上：一个说清原因，多了只说几张。提示一次只看得见一条，全念出来放不下。 */
+export function describeRefusedFiles(refused: readonly RefusedFile[], unit = '张'): string | undefined {
+  if (refused.length === 0) return undefined
+  const [{ name, reason }] = refused
+  return refused.length === 1 ? reason : `“${name}”等 ${refused.length} ${unit}打不开。`
+}
+
 /** `message` 会进运行日志，不带文件名；`customerMessage` 只给界面看，点名是哪一张。 */
 export class PickedPictureError extends Error {
   // The log writes down every own field of an error, so the sentence with the name must not be one.
   readonly #customerMessage: string
 
-  constructor(problem: PickedFileProblem, filePath: string, maximumBytes: number) {
-    super(describePickedPicture(problem, null, maximumBytes))
-    this.#customerMessage = describePickedPicture(problem, attachmentName(filePath), maximumBytes)
+  /** 读得出来、但不是能用的图，给的是检查时那句没点名的话。 */
+  constructor(problem: PickedFileProblem | Error, filePath: string, maximumBytes: number) {
+    const name = attachmentName(filePath)
+    super(problem instanceof Error ? problem.message : describePickedPicture(problem, null, maximumBytes))
+    this.#customerMessage = problem instanceof Error ? namePicture(problem.message, name) : describePickedPicture(problem, name, maximumBytes)
   }
 
   get customerMessage(): string {

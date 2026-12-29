@@ -1,12 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomBytes as nodeRandomBytes } from 'node:crypto'
+import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto'
 import { lookup as nodeLookup } from 'node:dns/promises'
 import https from 'node:https'
 import { BlockList, isIP, type LookupFunction } from 'node:net'
 import { Readable } from 'node:stream'
 import {
   assertNoReparseComponents,
+  assertSafeDataFile,
   ensureSafeDataDirectory,
   removeSafeDataFile,
   writeAtomicSafeBinaryFile,
@@ -16,6 +17,7 @@ import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
+import { assetPublicationDirectory, resumeAssetPublication, storeAssetBytes, type AssetPublicationWarning } from './ai-asset-publication'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { readBoundedResponseBytes } from './bounded-response'
 import { describeInsufficientDiskSpace, paidGenerationMinimumFreeBytes, readDiskSpace, type DiskSpaceReading } from './disk-space'
@@ -47,7 +49,7 @@ const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
 const AI_ASSET_WRITE_FAILED_ERROR_CODE = 'AI_IMAGE_WRITE_FAILED'
 /** 生成前试写失败时挂在错误上的 code，与「已生成但保存失败」那类扣过费的错误区分开。 */
 export const AI_OUTPUT_UNWRITABLE_ERROR_CODE = 'AI_OUTPUT_UNWRITABLE'
-/** 付过钱的图写不进去、但已经交给 keepUnsaved 暂存好了：生图那边据此换一句「先替你收着」（深查 S-1）。 */
+/** 付过钱的图已在盘上，等原件完成保存或从暂存补存，生图那边据此提示不要重复生成。 */
 export const AI_IMAGE_KEPT_UNSAVED_ERROR_CODE = 'AI_IMAGE_KEPT_UNSAVED'
 /**
  * 同上，但暂存文件夹也写不进、只留在内存里：一退出就没了，生图那边要多说一句「先别退出」
@@ -150,8 +152,14 @@ export type AiAssetProxyFetch = (input: string, init: RequestInit) => Promise<Re
 /** 暂存收在哪：disk = 软件自己的数据文件夹（重开还在），memory = 只在内存里（退出就没了）。 */
 export type AiImageKeptPlace = 'disk' | 'memory'
 
+/** The existing two-argument handoff forwards this view unchanged, including from project stores. */
+export type UnsavedImageBytes = Buffer & { readonly publishedAssetId?: string }
+
 export interface AiAssetStoreOptions {
   outputRoot: string
+  /** Private main-process journal directory for isolated store fixtures. */
+  publicationDirectory?: string
+  onPublicationRecordUnavailable?: AssetPublicationWarning
   fetchImpl?: AiAssetFetch
   trustedProxyFetchImpl?: AiAssetProxyFetch
   dnsLookup?: AiAssetDnsLookup
@@ -176,7 +184,7 @@ export interface AiAssetStoreOptions {
    * AI_IMAGE_KEPT_UNSAVED_ERROR_CODE；回 'memory' 表示只留在内存里，换成 AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE；
    * 回 null 或它自己出错，照旧是写不进去那个错误。
    */
-  keepUnsaved?: (userId: number, bytes: Buffer) => Promise<AiImageKeptPlace | null>
+  keepUnsaved?: (userId: number, bytes: UnsavedImageBytes) => Promise<AiImageKeptPlace | null>
 }
 
 interface OwnedAssetRecord {
@@ -665,6 +673,8 @@ export async function readBoundedOwnedFile(requestedPath: string, maximumBytes: 
 
 export class AiAssetStore {
   private readonly outputRoot: string
+  private readonly publicationDirectory?: string
+  private readonly onPublicationRecordUnavailable?: AssetPublicationWarning
   private readonly fetchImpl: AiAssetFetch
   private readonly trustedProxyFetchImpl: AiAssetProxyFetch
   private readonly dnsLookup: AiAssetDnsLookup
@@ -676,12 +686,14 @@ export class AiAssetStore {
   private readonly downloadRetryDelaysMs: readonly number[]
   private readonly unwritableGuidance: string
   private readonly readDiskSpace: (target: string) => Promise<DiskSpaceReading | null>
-  private readonly keepUnsaved: ((userId: number, bytes: Buffer) => Promise<AiImageKeptPlace | null>) | undefined
+  private readonly keepUnsaved: AiAssetStoreOptions['keepUnsaved']
   private readonly records = new Map<string, OwnedAssetRecord>()
   private readonly locator: OwnedAssetLocator
 
   constructor(options: AiAssetStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
+    this.publicationDirectory = assetPublicationDirectory(options.publicationDirectory)
+    this.onPublicationRecordUnavailable = options.onPublicationRecordUnavailable
     this.fetchImpl = options.fetchImpl ?? defaultPinnedAiAssetFetch
     this.trustedProxyFetchImpl = options.trustedProxyFetchImpl ?? ((input, init) => fetch(input, init))
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup
@@ -808,7 +820,7 @@ export class AiAssetStore {
       throw new Error('本地图片路径无效')
     }
     const bytes = await readBoundedOwnedFile(filePath, this.maximumImageBytes)
-    return this.persist(userId, bytes, null, undefined, scopedLocalAssetId(this.outputRoot, userId, bytes))
+    return this.persist(userId, bytes, null, { preferredAssetId: scopedLocalAssetId(this.outputRoot, userId, bytes) })
   }
 
   /**
@@ -836,7 +848,29 @@ export class AiAssetStore {
   async storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset> {
     assertUserId(userId)
     if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new Error('图片内容无效')
-    return this.persist(userId, bytes, null, undefined, scopedLocalAssetId(this.outputRoot, userId, bytes))
+    return this.persist(userId, bytes, null, { preferredAssetId: scopedLocalAssetId(this.outputRoot, userId, bytes) })
+  }
+
+  async restorePublishedImage(userId: number, bytes: Buffer, assetId: string, check?: () => void): Promise<AiStoredAsset> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    check?.()
+    try {
+      const original = await this.readOwned(userId, assetId)
+      if (original.bytes.equals(bytes)) return original.asset
+    } catch (error) {
+      // A sharing violation is not evidence that the original is lost. Leave
+      // the stash intact so the next attempt rejoins the same publication.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code && code !== 'ENOENT') throw error
+    }
+    // A missing/invalid receipt gives us no authority over the old names.
+    // The stash's id is a lookup hint, never a write destination. Bind the
+    // independent fallback to this generation as well as the scoped bytes.
+    check?.()
+    const fallback = createHash('sha256').update('xingmang-restored-image-v1\0')
+      .update(assetId).update(scopedLocalAssetId(this.outputRoot, userId, bytes)).digest('base64url')
+    return this.persist(userId, bytes, null, { preferredAssetId: fallback, check })
   }
 
   async readOwned(userId: number, assetId: string): Promise<AiOwnedAssetRead> {
@@ -861,6 +895,7 @@ export class AiAssetStore {
    */
   async resolveOwnedFilePath(userId: number, assetId: string): Promise<string> {
     const record = await this.resolveOwned(userId, assetId)
+    if (!assertSafeDataFile(record.filePath, FILE_LABEL)) throw new Error(MISSING_ASSET_MESSAGE)
     return record.filePath
   }
 
@@ -888,6 +923,9 @@ export class AiAssetStore {
       mediaType: 'image',
       filePattern: /^xingmang-([A-Za-z0-9_-]{43})\.(png|jpg|webp)$/,
       label: FILE_LABEL,
+      resumeLinkedFile: filePath => resumeAssetPublication(
+        { userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes,
+      ),
       onFile: (assetId, filePath) => this.locator.remember(userId, assetId, filePath),
     })
   }
@@ -928,6 +966,7 @@ export class AiAssetStore {
         const batch = await Promise.all(candidates.slice(offset, offset + 4).map(async (candidate) => {
           try {
             const filePath = path.join(directory, candidate.entry.name)
+            await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes)
             const bytes = await readBoundedOwnedFile(filePath, this.maximumImageBytes, true)
             const inspection = inspectAiImage(bytes)
             if (inspection.extension !== candidate.extension) throw new Error('AI 图片扩展名与内容不一致')
@@ -1048,11 +1087,10 @@ export class AiAssetStore {
   }
 
   /**
-   * The two paths whose bytes were paid for. When writing them out fails, the
-   * bytes go to keepUnsaved before the same error is rethrown: this is the
-   * last moment anything holds them, and the person has already been charged.
-   * Bytes that failed validation are not kept, since storing them later would
-   * fail the same way.
+   * Paid images have random ids. If the published original can already be
+   * recovered, importing the stash by content would create a second id.
+   * Keep the fallback for every other write failure, including a missing
+   * receipt or an unverified pair. Invalid image bytes are never stashed.
    */
   private async persistPaid(
     userId: number,
@@ -1060,11 +1098,16 @@ export class AiAssetStore {
     declaredMime: string | null,
     meta?: AiAssetMetadata,
   ): Promise<AiStoredAsset> {
+    let cleanupPending = false
+    let publishedAssetId: string | undefined
     try {
-      return await this.persist(userId, bytes, declaredMime, meta)
+      return await this.persist(userId, bytes, declaredMime, {
+        meta, onPublished: id => { publishedAssetId = id }, onCleanupPending: () => { cleanupPending = true },
+      })
     } catch (error) {
-      if (this.keepUnsaved && (error as { code?: unknown }).code === AI_ASSET_WRITE_FAILED_ERROR_CODE) {
-        const kept = await this.keepUnsaved(userId, bytes).catch(() => null)
+      if ((error as { code?: unknown }).code === AI_ASSET_WRITE_FAILED_ERROR_CODE) {
+        const pending = publishedAssetId ? Object.assign(bytes.subarray(), { publishedAssetId }) : bytes
+        const kept = cleanupPending ? 'disk' : await this.keepUnsaved?.(userId, pending).catch(() => null)
         if (kept === 'disk') Object.assign(error as Error, { code: AI_IMAGE_KEPT_UNSAVED_ERROR_CODE })
         if (kept === 'memory') Object.assign(error as Error, { code: AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE })
       }
@@ -1076,9 +1119,15 @@ export class AiAssetStore {
     userId: number,
     bytes: Buffer,
     declaredMime: string | null,
-    meta?: AiAssetMetadata,
-    preferredAssetId?: string,
+    options: {
+      meta?: AiAssetMetadata
+      preferredAssetId?: string
+      check?: () => void
+      onPublished?: (id: string) => void
+      onCleanupPending?: () => void
+    } = {},
   ): Promise<AiStoredAsset> {
+    const { meta, preferredAssetId, onCleanupPending } = options
     if (bytes.length > this.maximumImageBytes) throw new Error('单张图片超过 64 MB 安全上限')
     const inspection = inspectAiImage(bytes, declaredMime)
     const revisedPrompt = normalizeRevisedPrompt(meta)
@@ -1088,6 +1137,7 @@ export class AiAssetStore {
     if (preferredAssetId) {
       const existing = await this.readMatchingContent(userId, assetId, bytes)
       if (existing) return existing
+      options.check?.()
     }
     const accountRoot = path.join(this.outputRoot, `user-${userId}`)
     const directory = path.join(accountRoot, dateDirectoryName(this.now()))
@@ -1096,27 +1146,16 @@ export class AiAssetStore {
       throw new Error('AI 图片输出路径越界')
     }
     const temporaryPath = path.join(directory, `.${asset.fileName}.${this.randomBytes(16).toString('hex')}.tmp`)
-    let finalLinked = false
     try {
       ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
       ensureSafeDataDirectory(accountRoot, FILE_LABEL)
       ensureSafeDataDirectory(directory, FILE_LABEL)
-      const handle = await fs.promises.open(temporaryPath, 'wx', 0o600)
-      try {
-        await handle.writeFile(bytes)
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
-      // A same-directory hard link publishes the fully-synced inode in one
-      // exclusive operation: unlike rename on POSIX it cannot overwrite an
-      // existing random-id collision.
-      await fs.promises.link(temporaryPath, filePath)
-      finalLinked = true
-      await fs.promises.rm(temporaryPath)
+      await storeAssetBytes({
+        userId, filePath, temporaryPath, publicationDirectory: this.publicationDirectory,
+        onPublished: () => options.onPublished?.(assetId),
+        onPublicationRecordUnavailable: this.onPublicationRecordUnavailable, onCleanupPending,
+      }, bytes)
     } catch (error) {
-      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
-      if (finalLinked) await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
       if ((error as NodeJS.ErrnoException).code === 'EEXIST' && preferredAssetId) {
         const existing = await this.readMatchingContent(userId, assetId, bytes)
         if (existing) return existing
@@ -1183,6 +1222,7 @@ export class AiAssetStore {
       if (known && this.records.get(assetId) === known) this.records.delete(assetId)
       throw new Error(MISSING_ASSET_MESSAGE)
     }
+    await resumeAssetPublication({ userId, filePath, publicationDirectory: this.publicationDirectory }, this.maximumImageBytes)
     if (known && known.filePath === filePath) return known
     const bytes = await this.readRecordedFile(assetId, filePath)
     const inspection = inspectAiImage(bytes)

@@ -1,4 +1,5 @@
 import type { AgentFailureKind, AgentProvider } from './agent-port'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type {
   TeamworkApproval,
   TeamworkArtifact,
@@ -31,6 +32,7 @@ const interruptionMessages: Readonly<Record<AgentFailureKind | 'app-restarted', 
   'local-network-offline': '网络已断开，请检查网络后继续。',
   'service-unreachable': '暂时连接不上，可稍后再试或换一个 AI。',
   'service-busy': '当前使用的人较多，可稍后再试或换一个 AI。',
+  'conversation-in-use': CHAT_CONVERSATION_IN_USE_MESSAGE,
   'insufficient-balance': '余额不足，请充值后继续。',
   'no-available-account': '暂时没有可用的服务，可稍后再试或换一个 AI。',
   'tool-exited': '程序意外退出，未完成的部分需要继续。',

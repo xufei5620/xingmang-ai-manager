@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { InstallFinished } from '../agents/agents-service'
+import type { InstallFailureObserver } from '../usage-stats'
+import { isActiveProviderId } from '../catalog'
 import type { DiskSpaceReading } from '../disk-space'
+import { isInstallCancelledError } from '../install-cancellation'
+import type { InstallFailureReason, InstallFailureStep } from '../install-failure-codes'
+import { buildProblemCode } from '../problem-reports/codes'
 import type { FirstRunArtifacts } from './artifacts'
 import {
   builtinDefaultProviderId,
@@ -12,7 +17,7 @@ import {
 } from './default-tool'
 import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, installFailureMessages, measureDiskShortage, restartMessage } from './install-failure'
+import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallFailureReason, restartMessage } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
@@ -77,6 +82,7 @@ export interface FirstRunServiceOptions {
   readonly artifacts: FirstRunArtifacts
   /** 首页替客户装的有结果了。装好以后接着发他写好的那句话的不叫，等回答出来再说。 */
   readonly onInstallFinished?: (finished: InstallFinished) => void
+  readonly onInstallFailure?: InstallFailureObserver
   readonly metrics?: FirstRunMetrics
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, message: string, detail?: Record<string, unknown>) => void
   readonly now?: () => Date
@@ -134,7 +140,7 @@ interface Session {
   resolution: FirstRunDefaultToolResolution
   install: FirstRunInstallState
   pending: PendingSend | null
-  /** 正在装的那一次。换了工具就换掉，前一次的结果回来也不认。 */
+  /** 首页正在看的那一次。换了工具，前一次的结果不再改首页。 */
   run: InstallRun | null
   /** 换账号期间停下的、或者不该在那时候开始的安装，换完再接着装。 */
   paused: Pick<InstallRun, 'providerId' | 'elevationConfirmed'> | null
@@ -147,6 +153,27 @@ type ServiceError = UiResult<never, FirstRunErrorCode>
 const installingPhases: ReadonlySet<FirstRunInstallPhase> = new Set(['checking', 'queued', 'installing-runtime', 'installing-tool', 'verifying'])
 function waitsForInstall(phase: FirstRunInstallPhase): boolean {
   return phase === 'waiting-elevation' || installingPhases.has(phase)
+}
+
+/** 首页的提示会把几种原因合成一句。只用安装器的判定和实际进度，不能从提示语反推编号。 */
+function resolveInstallProblemCode(
+  providerId: string,
+  progress: FirstRunInstallProgress['step'] | 'check',
+  kind: FirstRunInstallFailureKind,
+  reason: InstallFailureReason,
+): string | undefined {
+  const target = providerId === builtinDefaultProviderId ? 'deepseek' : providerId
+  if (target !== 'deepseek' && !isActiveProviderId(target)) return
+  if (!progress || progress === 'cancelling' || kind === 'elevation-declined' || kind === 'unknown') return
+
+  let step: InstallFailureStep
+  if (progress === 'check' || progress === 'configure') step = progress
+  else if (reason === 'integrity') step = 'verify'
+  // 运行环境的下载和系统安装共用 runtime 进度，网络故障发生在取安装包时。
+  else if (progress === 'download' || progress === 'official-download' || (progress === 'runtime' && kind === 'network')) step = 'download'
+  else if (progress === 'install' || progress === 'runtime') step = 'install'
+  else return
+  return buildProblemCode({ kind: 'install', target, step, reason }) ?? undefined
 }
 
 function createRelease(): { readonly promise: Promise<void>; release(): void } {
@@ -310,7 +337,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     phase: FirstRunInstallPhase,
     customerMessage: string,
     extra: {
-      failureKind?: FirstRunInstallFailureKind; retryable?: boolean; actionHint?: UiActionHint
+      failureKind?: FirstRunInstallFailureKind; problemCode?: string; networkTimeout?: true; retryable?: boolean; actionHint?: UiActionHint
       step?: FirstRunInstallState['step']; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace; interrupted?: boolean
       retryPage?: FirstRunInstallState['retryPage']
     } = {},
@@ -320,6 +347,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       providerId,
       phase,
       failureKind: extra.failureKind ?? null,
+      ...(extra.networkTimeout ? { networkTimeout: true } : {}),
+      ...(extra.problemCode ? { problemCode: extra.problemCode } : {}),
       requiresElevationConfirmation: waitingElevation,
       elevationPrompt: waitingElevation ? elevationPrompt : null,
       restartRequired,
@@ -526,8 +555,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     emitPending(target)
   }
 
-  function failInstall(target: Session, providerId: string, error: unknown, diskSpace: FirstRunDiskSpace | null = null): void {
-    const failure = classifyInstallFailure(error)
+  function failInstall(
+    target: Session, providerId: string, error: unknown,
+    failure = classifyInstallFailure(error), details: Pick<FirstRunInstallState, 'diskSpace' | 'problemCode' | 'networkTimeout'> = {},
+  ): void {
     options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
       providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
     })
@@ -535,8 +566,9 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       restartRequired = true
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
-      setInstall(target, buildInstallState(providerId, 'failed', failure.message ?? installFailureMessages[failure.kind], {
-        failureKind: failure.kind, retryable: failure.retryable ?? true, ...(diskSpace ? { diskSpace } : {}),
+      const message = details.networkTimeout ? '网络连接超时，请检查网络后重试。' : failure.message ?? installFailureMessages[failure.kind]
+      setInstall(target, buildInstallState(providerId, 'failed', message, {
+        failureKind: failure.kind, retryable: failure.retryable ?? true, ...details,
       }))
     }
     pausePending(target)
@@ -551,13 +583,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   async function finishInstall(target: Session, providerId: string): Promise<void> {
-    target.run = null
     const provider = effectiveProvider(target)
     if (provider?.availability !== 'ready') {
-      // 安装服务说装好了、列表里却还是没有：多半是装完就被安全软件删了，绝不说「已就绪」。
-      failInstall(target, providerId, new Error(provider?.availability === 'not-installed' ? 'EPERM' : '安装后仍不可用'))
-      return
+      // 再次检测仍然找不到工具，不足以推断文件被删或操作系统拒绝了访问。
+      throw new Error(provider?.availability === 'not-installed' ? '安装后仍未检测到工具' : '安装后仍不可用')
     }
+    target.run = null
     target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: false }
     setInstall(target, buildInstallState(providerId, 'ready', `${provider.displayName} 已就绪。`))
     emitResolution(target)
@@ -629,6 +660,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   async function runInstall(target: Session, run: InstallRun, resumed: boolean): Promise<void> {
     const { providerId, elevationConfirmed } = run
     const previous = settling.get(providerId)
+    let inInstaller = false
+    let step: FirstRunInstallProgress['step']
 
     function owns(): boolean {
       return !disposed && session === target && target.run === run
@@ -655,7 +688,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!owns()) return
       if (diskSpace) {
         target.run = null
-        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], { failureKind: 'disk-space', diskSpace }))
+        options.onInstallFailure?.(providerId, { code: 'ENOSPC' }, 'check')
+        setInstall(target, buildInstallState(providerId, 'failed', installFailureMessages['disk-space'], {
+          failureKind: 'disk-space', diskSpace, problemCode: resolveInstallProblemCode(providerId, 'check', 'disk-space', 'disk-full'),
+        }))
         pausePending(target)
         return
       }
@@ -693,10 +729,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         }
         return outcome
       })
+      inInstaller = true
       const installing = installer.install({
         signal: run.controller.signal,
         onProgress(progress) {
           if (run.cancelled) return
+          step = progress.step
           const { cancellable } = progress
           const percent = progress.percent ?? null
           // 首页改选了别家以后，那一页还看着这一次。
@@ -713,6 +751,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       let installed = false
       try {
         await installing
+        inInstaller = false
         installed = true
       } finally {
         shared?.finish(installed)
@@ -722,16 +761,26 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!owns()) return
       await finishInstall(target, providerId)
     } catch (error) {
-      if (!owns()) return
       if (run.cancelled) {
-        declineInstall(target)
+        if (owns()) declineInstall(target)
         return
       }
+      // 改选工具后，原安装器仍在跑。只记它自己的结果，不让过期的检查、取消或换账号算一次失败。
+      if (!owns() && (!inInstaller || run.controller.signal.aborted || !isCurrent(target))) return
       const failure = classifyInstallFailure(error)
+      if (!failure.restart) options.onInstallFailure?.(providerId, error, step)
+      if (!owns()) return
       const diskSpace = !failure.restart && failure.kind === 'disk-space' ? await measureDiskShortage(options.readInstallDiskSpace) : null
       if (!owns()) return
       target.run = null
-      failInstall(target, providerId, error, diskSpace)
+      // 授权确认、排队和装好后重新读列表时也可能抛错，不能当成安装器在上一步失败了。
+      const reason = failure.restart ? 'unknown' : resolveInstallFailureReason(failure.kind, error)
+      const problemCode = inInstaller && target.install.phase !== 'queued' && !failure.restart && !isInstallCancelledError(error)
+        ? resolveInstallProblemCode(providerId, target.install.step, failure.kind, reason)
+        : undefined
+      failInstall(target, providerId, error, failure, {
+        problemCode, ...(reason === 'timeout' ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}),
+      })
     }
   }
 

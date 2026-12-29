@@ -25,6 +25,8 @@ export interface StoredTask {
   readonly before?: LocalSlot
   /** 连着没做成几次，做成一次或客户点了继续就清零。 */
   readonly failures: number
+  /** 只留当前连续未完成的几轮，便于晚到的回执只订正自己的那一次。旧文件没有这一项。 */
+  readonly failureRunIds?: readonly string[]
 }
 
 export type StoredRunStatus = AutomationRunStatus
@@ -44,6 +46,9 @@ export interface StoredRun {
   readonly trigger: AutomationRunView['trigger']
   readonly status: StoredRunStatus
   readonly failureReason: AutomationFailureReason | null
+  /** 安装前只知道从哪一版退出。再读到记录时才知道有没有装成。 */
+  readonly pendingUpdateFrom?: string
+  readonly updateInterrupted?: true
   readonly pauseReason: AutomationPauseReason | null
   readonly skipReason: AutomationSkipReason | null
   readonly summary: string
@@ -55,6 +60,8 @@ export interface StoredRun {
   readonly requestIds: readonly string[]
   /** 真的交出去过几次。确定没发出去的不算。 */
   readonly sentCount: number
+  /** 有失败回执，但本轮是否交出去还不确定。恢复后也不能据此重新发送。 */
+  readonly sendUncertain?: true
   readonly hasProgress: boolean
   readonly pendingRequestId: string | null
   /** 这两项说的是 pendingRequestId 那一项，它没了就不算数。 */
@@ -67,6 +74,8 @@ export interface StoredRun {
 }
 
 export interface AutomationState {
+  /** 登录过期停下的，下一次登录只排以后的时段。普通关机、休眠仍会补跑。 */
+  readonly skipCatchUp?: true
   readonly tasks: readonly StoredTask[]
   /** 最近的在前。 */
   readonly runs: readonly StoredRun[]
@@ -94,7 +103,7 @@ const runStatuses: ReadonlySet<string> = new Set<StoredRunStatus>([
 ])
 const failureReasons: ReadonlySet<string> = new Set<AutomationFailureReason>([
   'network', 'insufficient-balance', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
-  'app-restarted', 'account-switched', 'other',
+  'app-restarted', 'account-switched', 'conversation-in-use', 'other',
 ])
 const changeActions: ReadonlySet<string> = new Set<AutomationPendingChange['action']>(['create', 'modify', 'delete', 'move', 'several'])
 
@@ -125,6 +134,7 @@ export function isStoredTask(value: unknown): value is StoredTask {
     && (value.folder === null || (isRecord(value.folder) && isText(value.folder.folderId) && isText(value.folder.displayName)))
     && typeof value.notifyOnCompletion === 'boolean' && isLocalSlot(value.after)
     && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
+    && (value.failureRunIds === undefined || (Array.isArray(value.failureRunIds) && value.failureRunIds.every((id) => isText(id, 64))))
 }
 
 function isPendingChange(value: unknown): value is AutomationPendingChange {
@@ -139,12 +149,15 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && (value.trigger === 'schedule' || value.trigger === 'catch-up' || value.trigger === 'trial')
     && typeof value.status === 'string' && runStatuses.has(value.status)
     && (value.failureReason === null || (typeof value.failureReason === 'string' && failureReasons.has(value.failureReason)))
+    && (value.pendingUpdateFrom === undefined || isShortText(value.pendingUpdateFrom))
+    && (value.updateInterrupted === undefined || value.updateInterrupted === true)
     && (value.pauseReason === null || value.pauseReason === 'ran-too-long' || value.pauseReason === 'failed-repeatedly')
     && (value.skipReason === null || value.skipReason === 'still-running' || value.skipReason === 'awaiting-customer' || value.skipReason === 'paused')
     && isText(value.summary) && isNullable(value.scheduledFor, isIsoDate) && isIsoDate(value.startedAt)
     && isNullable(value.endedAt, isIsoDate) && isNullable(value.conversationId, isShortText)
     && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
     && Number.isSafeInteger(value.sentCount)
+    && (value.sendUncertain === undefined || value.sendUncertain === true)
     && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)
     && (value.pendingChange === undefined || isNullable(value.pendingChange, isPendingChange))
     && (value.declineOnly === undefined || typeof value.declineOnly === 'boolean')
@@ -154,7 +167,7 @@ export function isStoredRun(value: unknown): value is StoredRun {
 
 /** 还要客户处理的一直留着；结果没确认的不因为数量满了被挤掉，满 90 天才清。 */
 function mustKeep(run: StoredRun, oldest: number): boolean {
-  if (run.status === 'unconfirmed') return Date.parse(run.startedAt) >= oldest
+  if (run.status === 'unconfirmed') return run.pauseReason !== null || Date.parse(run.startedAt) >= oldest
   return run.status !== 'completed' && run.status !== 'stopped' && run.status !== 'failed' && run.status !== 'skipped'
 }
 
@@ -181,13 +194,15 @@ export function createAutomationStore({ userDataPath, storage }: {
   })
   return {
     async read(owner) {
-      const loaded = await file.read(owner, ({ tasks, runs }) => (
-        Array.isArray(tasks) && tasks.every(isStoredTask) && Array.isArray(runs) && runs.every(isStoredRun) ? { tasks, runs } : null
-      ))
+      const loaded = await file.read<AutomationState>(owner, ({ tasks, runs, skipCatchUp }) => {
+        if (skipCatchUp !== undefined && skipCatchUp !== true) return null
+        if (!Array.isArray(tasks) || !tasks.every(isStoredTask) || !Array.isArray(runs) || !runs.every(isStoredRun)) return null
+        return skipCatchUp ? { tasks, runs, skipCatchUp } : { tasks, runs }
+      })
       if (!loaded) return { tasks: [], runs: [] }
       return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
     },
-    write: (owner, { tasks, runs }) => file.write(owner, { tasks, runs }),
+    write: (owner, { tasks, runs, skipCatchUp }) => file.write(owner, { tasks, runs, skipCatchUp }),
     refreshPrevious: (owner) => file.refreshPrevious(owner),
   }
 }

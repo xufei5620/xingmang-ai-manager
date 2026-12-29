@@ -2,6 +2,9 @@ import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow } from 'electron'
 import { askUiCloseChoice, dismissUiCloseChoice } from '../../platform/close-choice-bridge'
+import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt } from '../../quit-blocking-tasks'
+import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs } from '../../renderer-release'
+import { closeWindowDomain } from '../../ui-bridge/domains/close-window'
 import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
 
@@ -101,6 +104,132 @@ describe('close window domain', () => {
     active.contents.emit(reason)
     expect(active.runtime.activeWork?.()).toEqual([expect.objectContaining({ count: 0 })])
     expect(active.contents.eventNames()).toEqual([])
+  })
+
+  it('keeps a pending support screenshot in the tray and warns before quitting or restarting', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'screenshot' })
+    const work = runtime.activeWork?.().filter(({ count }) => count > 0)
+    expect(work).toEqual([{ label: '客服截图', count: 1, mayCost: false, unsaved: true }])
+    expect(buildChatReplyQuitPrompt([], work)?.message).toContain('客服截图')
+    expect(buildUnfinishedRestartWorkPrompt([], work)?.detail).toContain('客服截图')
+    const release = vi.fn(() => true)
+    const tray = createRendererRelease({
+      hiddenInTray: () => true,
+      mainBlocker: () => runtime.activeWork?.().some(({ count }) => count > 0) ? 'working' : null,
+      release,
+      reload: vi.fn(),
+      log: vi.fn(),
+    })
+    tray.reportActivity(false)
+    tray.noteHidden()
+    await vi.advanceTimersByTimeAsync(rendererReleaseDelayMs)
+    expect(release).not.toHaveBeenCalled()
+    expect(runtime.activeWork?.().filter(({ count }) => count > 0)).toEqual(work)
+    void askUiCloseChoice({ runningTaskCount: 1 })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 0, unsavedBoardCount: 0, supportDraft: 'screenshot' })
+    dismissUiCloseChoice()
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(runtime.activeWork?.().some(({ count }) => count > 0)).toBe(false)
+    await vi.advanceTimersByTimeAsync(rendererReleaseRecheckMs)
+    expect(release).toHaveBeenCalledOnce()
+    tray.dispose()
+    expect(contents.eventNames()).toEqual([])
+  })
+
+  it('asks again about a screenshot that arrived while deciding to quit and ignores the first answer on replay', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    await runtime.service.reportUnsaved({ boardCount: 1 })
+    const decision = askUiCloseChoice({ runningTaskCount: 3 })
+    const { requestId } = lastAsked()
+    await runtime.service.confirmShown({ requestId })
+    await runtime.service.reportUnsaved({ boardCount: 1, supportDraft: 'screenshot' })
+    const quit = { requestId, choice: 'quit', remember: true } as const
+    await runtime.service.answer(quit)
+    const warning = lastAsked()
+    expect(warning).toMatchObject({ supportDraft: 'screenshot', runningTaskCount: 2, unsavedBoardCount: 1 })
+    expect(warning.requestId).not.toBe(requestId)
+    expect(await runtime.service.answer(quit)).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
+    await runtime.service.confirmShown({ requestId: warning.requestId })
+    await runtime.service.answer({ requestId: warning.requestId, choice: 'cancel', remember: false })
+    expect(await decision).toEqual({ decision: 'cancel', remember: false })
+    expect(runtime.activeWork?.()).toContainEqual({ label: '客服截图', count: 1, mayCost: false, unsaved: true })
+  })
+
+  it('asks about a new image even when unsaved text was shown, then accepts one informed quit', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'text' })
+    const decision = askUiCloseChoice({ runningTaskCount: 1 })
+    const { requestId } = lastAsked()
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'both' })
+    await runtime.service.answer({ requestId, choice: 'quit', remember: false })
+    expect(lastAsked()).toMatchObject({ supportDraft: 'both', runningTaskCount: 0 })
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'screenshot' })
+    await runtime.service.answer({ requestId: lastAsked().requestId, choice: 'quit', remember: true })
+    expect(await decision).toEqual({ decision: 'quit', remember: true })
+    expect(active.events).toHaveLength(2)
+  })
+
+  it('never blocks hiding, cancelling or quitting with only saved text', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    for (const choice of ['background', 'cancel', 'quit'] as const) {
+      await runtime.service.reportUnsaved({ boardCount: 0 })
+      const decision = askUiCloseChoice({ runningTaskCount: 0 })
+      const { requestId } = lastAsked()
+      await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: choice === 'quit' ? 'text' : 'screenshot' })
+      if (choice === 'quit') await runtime.service.reportUnsaved({ boardCount: 0 })
+      await runtime.service.answer({ requestId, choice, remember: false })
+      expect(await decision).toEqual({ decision: choice === 'background' ? 'hide' : choice, remember: false })
+    }
+    expect(active.events).toHaveLength(3)
+  })
+
+  it('hands back an unshown second question even when the initial question was acknowledged', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    const decision = askUiCloseChoice({ runningTaskCount: 0 })
+    const { requestId } = lastAsked()
+    await runtime.service.confirmShown({ requestId })
+    await vi.advanceTimersByTimeAsync(closePromptShownBudgetMs)
+    await runtime.service.reportUnsaved({ boardCount: 0, supportDraft: 'screenshot' })
+    await runtime.service.answer({ requestId, choice: 'quit', remember: false })
+    expect(await runtime.service.confirmShown({ requestId })).toMatchObject({ ok: false })
+    await vi.advanceTimersByTimeAsync(closePromptShownBudgetMs)
+    expect(await decision).toBeNull()
+    expect(active.events.at(-1)).toEqual({ type: 'close-withdrawn', requestId: lastAsked().requestId })
+  })
+
+  it('keeps support drafts distinct from boards and running tasks and clears them on reload', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    await runtime.service.reportUnsaved({ boardCount: 2, supportDraft: 'both' })
+    const work = runtime.activeWork?.() ?? []
+    const prompt = buildUnfinishedRestartWorkPrompt([], work)
+    expect(prompt?.detail).toContain('2 个画布')
+    expect(prompt?.detail).toContain('客服截图')
+    expect(prompt?.detail).toContain('文字')
+    void askUiCloseChoice({ runningTaskCount: 1 + work.reduce((total, item) => total + item.count, 0) })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 2, supportDraft: 'both' })
+    dismissUiCloseChoice()
+    contents.emit('did-navigate')
+    expect(runtime.activeWork?.().some(({ count }) => count > 0)).toBe(false)
+  })
+
+  it('accepts only the state of a support draft, never its content', () => {
+    active = fixture()
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    expect(parse({ boardCount: 0 })).toEqual({ boardCount: 0 })
+    for (const supportDraft of ['text', 'screenshot', 'both']) {
+      expect(parse({ boardCount: 0, supportDraft })).toEqual({ boardCount: 0, supportDraft })
+    }
+    for (const invalid of [{ supportDraft: 'other' }, { screenshot: 'private' }, { supportDraft: {} }, { boardCount: -1 }]) {
+      expect(() => parse({ boardCount: 0, ...invalid })).toThrow()
+    }
   })
 
   it('leaves the native question in place once the new interface is gone', async () => {

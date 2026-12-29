@@ -1,5 +1,5 @@
-import type { DiagnosticsDomainService, DiagnosticsLink, DiagnosticsSupportTopic } from '../core/diagnostics-contract'
-import { requireBoundedStringArray, requireEnumValue, requirePlainObject, requireSingleLineId, UiBridgeValidationError } from '../validators'
+import type { DiagnosticsDomainService, DiagnosticsLink, DiagnosticsSupportDraft, DiagnosticsSupportTopic } from '../core/diagnostics-contract'
+import { requireBoolean, requireBoundedStringArray, requireEnumValue, requirePlainObject, requireSingleLineId, UiBridgeValidationError } from '../validators'
 import { defineUiDomain } from './define'
 
 const topics: ReadonlySet<DiagnosticsSupportTopic> = new Set(['problem', 'billing', 'suggestion'])
@@ -19,7 +19,16 @@ function issueInput(value: unknown): { readonly issueId: string } {
   return { issueId: requireSingleLineId(requirePlainObject(value, ['issueId'], '检测项').issueId, '检测项') }
 }
 
-// 全部不用登录：检测、日志、联系客服都是这台电脑自己的事，登录不上的时候正好要用它们。这里没有一个方法读写账号的数据。
+export function parseSupportDraft(value: unknown): DiagnosticsSupportDraft {
+  const input = requirePlainObject(value, ['topic', 'text', 'includeReport'], '客服草稿')
+  return {
+    topic: requireEnumValue(input.topic, topics, '留言类型'),
+    text: requireText(input.text, '留言'),
+    includeReport: requireBoolean(input.includeReport, '附带诊断报告'),
+  }
+}
+
+// 登录不上也能检测、看日志、联系客服。读写草稿只认界面上这一次登录。
 export const diagnosticsDomain = defineUiDomain<DiagnosticsDomainService>()({
   id: 'diagnostics',
   events: 'device',
@@ -56,6 +65,8 @@ export const diagnosticsDomain = defineUiDomain<DiagnosticsDomainService>()({
     },
     getServiceStatus: { log: 'quiet-success', login: 'optional', input: 'none' },
     getSupportContact: { log: 'quiet-success', login: 'optional', input: 'none' },
+    getSupportDraft: { log: 'secret', input: 'none' },
+    saveSupportDraft: { log: 'secret', input: parseSupportDraft },
     createSupportReport: { log: 'normal', login: 'optional', input: 'none' },
     captureWindow: { log: 'normal', login: 'optional', input: 'none' },
     copySupportMessage: {

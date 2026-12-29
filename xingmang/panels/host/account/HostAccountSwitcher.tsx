@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { UiActionHint } from '../../../core/index'
 import type { AccountDomainService, AccountSavedEntry } from '../../../core/account-contract'
+import { useAccountLeave } from '../../app/account-leave'
 import { AccountSwitcher } from '../../pages/account/AccountSwitcher'
+import { useSupportWarning } from '../../pages/account/SupportDraftWarning'
 import type { SavedAccount } from '../../pages/account/types'
 import { useSettingsAction } from '../../pages/settings/use-settings-action'
 import type { UiDomainApis } from '../bridge'
@@ -64,11 +66,15 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   const entries = data.status === 'ready' ? data.value : []
   const urls = useSavedAvatars(avatars, entries)
   const [switchingId, setSwitchingId] = useState<string>()
-  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint }>()
+  const [failure, setFailure] = useState<{ readonly message: string; readonly actionHint?: UiActionHint; readonly problemCode?: string }>()
   const shownFailure = failure ?? (data.status === 'failed' ? data : undefined)
   /** 等客户点头以后再做的那一步。 */
   const [waiting, setWaiting] = useState<{ readonly runningTaskCount: number; readonly unsavedBoardCount: number; readonly proceed: () => void }>()
   const { run } = useSettingsAction()
+  const { pending } = useSupportWarning()
+  const { guard, question } = useAccountLeave('before-open')
+  // 这一次只为草稿询问，等候时已经存好就撤掉询问，不替客户点继续。
+  if (waiting && !pending && !waiting.runningTaskCount && !waiting.unsavedBoardCount) setWaiting(undefined)
 
   // 去登录页登别的账号，登成了一样会停掉正在答的，所以走之前也问。
   function askFirst(proceed: () => void): void {
@@ -77,7 +83,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
   }
 
   function askAbout(unsavedBoardCount: number, proceed: () => void): void {
-    if (runningTaskCount > 0 || unsavedBoardCount > 0) setWaiting({ runningTaskCount, unsavedBoardCount, proceed })
+    if (runningTaskCount > 0 || unsavedBoardCount > 0 || pending) setWaiting({ runningTaskCount, unsavedBoardCount, proceed })
     else proceed()
   }
 
@@ -89,19 +95,21 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
     setSwitchingId(entry.savedAccountId)
     let expired = false
     let actionHint: UiActionHint | undefined
+    let problemCode: string | undefined
     onSwitching(true)
     const result = await run(async () => {
       const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
       if (outcome.ok) return { ok: true }
       expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
       actionHint = outcome.error.actionHint
+      if ('problemCode' in outcome.error && typeof outcome.error.problemCode === 'string') problemCode = outcome.error.problemCode
       return { ok: false, message: outcome.error.customerMessage }
     }).finally(() => onSwitching(false))
     if (!result) return
     setSwitchingId(undefined)
     if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
     else if (expired) onSignIn({ kind: 'expired', username: entry.username })
-    else setFailure({ message: result.message, actionHint })
+    else setFailure({ message: result.message, actionHint, problemCode })
   }
 
   async function remove(savedAccountId: string) {
@@ -118,11 +126,13 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
     else setFailure({ message: result.message, actionHint })
   }
 
+  if (question) return question
   return (
     <AccountSwitcher
       accounts={entries.map((entry) => toSavedAccount(entry, urls.get(entry.savedAccountId)))}
       switchingId={switchingId}
       failure={shownFailure?.message}
+      problemCode={failure?.problemCode}
       failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,
@@ -136,10 +146,10 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       onBack={onBack}
       onSwitch={(id) => {
         const entry = entries.find(({ savedAccountId }) => savedAccountId === id)
-        if (entry) askFirst(() => void switchTo(entry))
+        if (entry) guard(() => askFirst(() => void switchTo(entry)))
       }}
       onRemove={(id) => void remove(id)}
-      onAdd={() => askFirst(() => onSignIn({ kind: 'add' }))}
+      onAdd={() => guard(() => askFirst(() => onSignIn({ kind: 'add' })))}
     />
   )
 }

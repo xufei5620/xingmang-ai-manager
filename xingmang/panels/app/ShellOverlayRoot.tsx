@@ -3,6 +3,7 @@ import { classNames } from '../ui/class-names'
 import { DialogWindowContext } from '../ui/Dialog'
 import { OverlayRootContext } from '../ui/Popover'
 import { Toast, type ToastMessage } from '../ui/Toast'
+import { ProblemReportingNotice } from './ProblemReportingNotice'
 import type { DesktopPlatform } from './types'
 import { WindowControls, type WindowActions } from './WindowControls'
 
@@ -43,7 +44,7 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
       <DialogWindowContext.Provider value={dialogWindow}>
-        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} onKeyDown={props.onKeyDown}>
+        <div className="xm-app" data-theme={props.theme} data-platform={props.platform} data-collapsed={props.collapsed} onKeyDown={props.onKeyDown}>
           {props.children}
           <div
             className="xm-overlay-root"
@@ -51,6 +52,7 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
             data-collapsed={props.collapsed}
             data-signed-out={props.signedOut ? 'true' : undefined}
           >
+            <ProblemReportingNotice />
             {props.overlays}
             {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
           </div>

@@ -187,5 +187,7 @@ export function resolveDeadline(text: string, receivedAt: Date): string | null {
   const [day] = found
   if (wanted !== undefined && fromDay(day).weekday !== wanted) return null
   // 差得太远的多半是认错了：合同号、旧信里引用的日期。
-  return day >= received - 366 && day <= received + 366 * 3 ? formatDay(day) : null
+  if (day < received - 366 || day > received + 366 * 3) return null
+  const formatted = formatDay(day)
+  return parseDayText(formatted) === day ? formatted : null
 }

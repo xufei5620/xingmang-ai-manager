@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
+const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 
 const root = path.resolve(__dirname, '..')
@@ -54,8 +55,10 @@ test('packaging only includes runtime PNG/ICO icons from assets/brand/v3 without
   const { files, extraResources, extraMetadata } = loadPackagingConfig()
   assert.ok(files.includes('dist-canvas/**/*'))
   assert.ok(files.includes('dist-orca/**/*'))
-  assert.equal(files.includes('dist-panels/**/*'), false)
-  assert.equal('xingmangUi' in extraMetadata, false)
+  // No one asked for an interface here, so the version in package.json decides.
+  const opensNextUi = resolvePackageUi({}) === '1.0'
+  assert.equal(files.includes('dist-panels/**/*'), opensNextUi)
+  assert.equal('xingmangUi' in extraMetadata, opensNextUi)
   assert.ok(files.includes('assets/brand/v3/*.{png,ico}'))
   assert.equal(files.includes('assets/**/*'), false)
   for (const directory of [

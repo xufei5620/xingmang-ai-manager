@@ -17,7 +17,8 @@ const maximumCoordinate = 1_000_000
 const identifierPattern = /^[A-Za-z0-9_-]{1,64}$/
 
 export interface StoredCanvasProject {
-  readonly version: 1
+  /** 只有带新字段的画布才提升版本，旧版提示更新，不会把它当坏文件用备份盖掉。 */
+  readonly version: 1 | 2 | 3
   readonly projectId: string
   /** 改过几次，只留在文件里。交给界面的是 `canvasRevision`。 */
   readonly revision: number
@@ -74,12 +75,34 @@ function isEdge(value: unknown): value is CanvasBoardEdge {
   return hasExactKeys(value, ['id', 'from', 'to']) && isIdentifier(value.id) && isIdentifier(value.from) && isIdentifier(value.to)
 }
 
+/** 每个位置都得有编号。数组的空位会被 every 跳过，写成 JSON 却会多出 null，下一次就打不开了。 */
+function isTrackingList<T>(value: unknown, limit: number, check: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= limit && [...value].every(check)
+}
+
+function isPromptDraft(value: unknown): value is NonNullable<CanvasBoardDocument['promptDraft']> {
+  return hasExactKeys(value, ['text'], ['turnId', 'remainingOutputIds'])
+    && typeof value.text === 'string' && value.text.length > 0 && value.text.length <= 8_000 && !value.text.includes('\0')
+    && isAbsentOr(value.turnId, isRecoveryUuid)
+    && isAbsentOr(value.remainingOutputIds, (ids) => value.turnId === undefined && isTrackingList(ids, 4, isRecoveryUuid) && isUnique(ids))
+}
+
+function isPendingTurn(value: unknown): value is NonNullable<CanvasBoardDocument['pendingTurns']>[number] {
+  return hasExactKeys(value, ['turnId'], ['retryOutputId']) && isRecoveryUuid(value.turnId) && isAbsentOr(value.retryOutputId, isRecoveryUuid)
+}
+
+export function canvasDocumentVersion(document: CanvasBoardDocument): StoredCanvasProject['version'] {
+  if (document.pendingTurns || document.promptDraft?.remainingOutputIds) return 3
+  return document.promptDraft ? 2 : 1
+}
+
 /**
  * 工程内容合不合规。界面交上来的和盘上读出来的用同一套：多一个字段、连线连到没有的格子、编号重复，整份不收。
  * 悄悄丢掉一格，客户要到下次打开才发现少了东西。
  */
 export function isCanvasBoardDocument(value: unknown): value is CanvasBoardDocument {
-  if (!hasExactKeys(value, ['nodes', 'edges'])) return false
+  if (!hasExactKeys(value, ['nodes', 'edges'], ['promptDraft', 'pendingTurns']) || !isAbsentOr(value.promptDraft, isPromptDraft)) return false
+  if (!isAbsentOr(value.pendingTurns, (items) => isTrackingList(items, maximumCanvasNodes, isPendingTurn) && isUnique(items.map(({ turnId }) => turnId)))) return false
   const { nodes, edges } = value
   if (!isArrayOf(nodes, 0, maximumCanvasNodes, isNode) || !isArrayOf(edges, 0, maximumCanvasEdges, isEdge)) return false
   const nodeIds = new Set(nodes.map(({ id }) => id))
@@ -110,19 +133,27 @@ export function readStoredCanvasProject(text: string, projectId: string): Stored
     return { state: 'damaged' }
   }
   if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number'
-    && Number.isSafeInteger(value.version) && value.version > 1) return { state: 'newer-version' }
+    && Number.isSafeInteger(value.version) && value.version > 1) {
+    // 只认自己写过的两种扩展。其余未识别的新版照旧保留，不能回退到旧备份。
+    if (!('document' in value)) return { state: 'newer-version' }
+    const { document } = value
+    const draft = value.version === 2 && hasExactKeys(document, ['nodes', 'edges', 'promptDraft'])
+    const tracking = value.version === 3 && hasExactKeys(document, ['nodes', 'edges'], ['pendingTurns', 'promptDraft'])
+      && (document.pendingTurns !== undefined || hasExactKeys(document.promptDraft, ['text', 'remainingOutputIds']))
+    if (!draft && !tracking) return { state: 'newer-version' }
+  }
   if (!hasExactKeys(value, ['version', 'projectId', 'revision', 'name', 'createdAt', 'updatedAt', 'deletedAt', 'classicId', 'document'])
-    || value.version !== 1 || value.projectId !== projectId || !isRecoveryUuid(projectId)
+    || !isOneOf(value.version, [1, 2, 3] as const) || value.projectId !== projectId || !isRecoveryUuid(projectId)
     || !isIntegerBetween(value.revision, 1, Number.MAX_SAFE_INTEGER)
     || !isCanvasProjectName(value.name)
     || !isCanvasTimestamp(value.createdAt) || !isCanvasTimestamp(value.updatedAt)
     || (value.deletedAt !== null && !isCanvasTimestamp(value.deletedAt))
     || (value.classicId !== null && !matches(value.classicId, /^[a-f0-9-]{36}$/))
-    || !isCanvasBoardDocument(value.document)) return { state: 'damaged' }
+    || !isCanvasBoardDocument(value.document) || value.version !== canvasDocumentVersion(value.document)) return { state: 'damaged' }
   return {
     state: 'ready',
     project: {
-      version: 1, projectId, revision: value.revision, name: value.name, createdAt: value.createdAt, updatedAt: value.updatedAt,
+      version: value.version, projectId, revision: value.revision, name: value.name, createdAt: value.createdAt, updatedAt: value.updatedAt,
       deletedAt: value.deletedAt, classicId: value.classicId, document: value.document,
     },
   }

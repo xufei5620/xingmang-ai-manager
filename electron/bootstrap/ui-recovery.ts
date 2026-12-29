@@ -22,7 +22,9 @@ export interface UiRecoveryOptions {
   /** 界面挂载点里有没有东西。 */
   isInterfaceEmpty(): Promise<boolean>
   readonly canReturnToClassic: boolean
-  returnToClassic(): Promise<boolean>
+  /** 登录界面与首页共用同一页，点击时只认主进程当前的登录状态。 */
+  isSignedOut?(): boolean
+  returnToClassic(from: UiRecoveryPage): Promise<boolean>
   /** 问不到就回 undefined，不能当成 0：0 会让客户不经询问就停掉任务。 */
   countRunningTasks(): number | undefined
   createSupportQr(): Promise<string>
@@ -139,9 +141,14 @@ export function createUiRecovery(options: UiRecoveryOptions): UiRecovery {
       return { ok: true, data: { opened: true } }
     },
     async returnToClassic() {
-      if (!options.canReturnToClassic || page !== 'crash') throw new Error('现在不能切回经典界面')
-      if (!await options.returnToClassic()) throw new Error('没有切回经典界面')
-      return { ok: true, data: { restarting: true } }
+      if (disposed || !options.canReturnToClassic || page === 'dialog' || (page === 'interface' && !options.isSignedOut?.())) {
+        throw new Error('现在不能切回经典界面')
+      }
+      const from = page
+      const restarting = await options.returnToClassic(from)
+      // 登录页还会问一次是否退出。兜底页已经问过，收到成功回复就会一直等重启。
+      if (!restarting && from === 'crash') throw new Error('没有切回经典界面')
+      return { ok: true, data: { restarting } }
     },
   }
 

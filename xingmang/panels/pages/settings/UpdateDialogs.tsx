@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import symbolDark from '../../assets/brand/symbol-dark.svg'
 import symbolStandard from '../../assets/brand/symbol-standard.svg'
 import { Button } from '../../ui/controls'
+import { useDeliberateClick } from '../../ui/deliberate-click'
 import { OverlayRootContext } from '../../ui/Popover'
 import { CheckRow, FailureLine, ProgressBar } from './SettingsParts'
 import { SettingsSubdialog } from './SettingsSubdialog'
@@ -35,6 +36,17 @@ export function RestartDialog({ runningTaskCount, onLater, onRestart, onClose }:
     <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onLater}>任务完成后更新</Button><Button variant="primary" onClick={onRestart}>立即重启</Button></>}>
       <h2>重启并更新？</h2>
       <p>{runningTaskCount} 个任务正在进行，将会中断，重启后需手动继续。</p>
+    </SettingsSubdialog>
+  )
+}
+
+/** 从左侧栏点的“重启更新”，页面上没有地方写重启前要知道的那一句（例如 Mac 会弹密码框），所以先在这里说。 */
+export function RestartNoteDialog({ version, note, onRestart, onClose }: { version: string; note: string; onRestart(): void; onClose(): void }) {
+  const press = useDeliberateClick()
+  return (
+    <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>稍后</Button><Button variant="primary" onClick={(event) => press(event, onRestart)}>立即重启</Button></>}>
+      <h2>重启并更新到 {version}？</h2>
+      <p>{note}</p>
     </SettingsSubdialog>
   )
 }

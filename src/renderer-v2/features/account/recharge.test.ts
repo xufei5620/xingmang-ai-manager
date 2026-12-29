@@ -130,7 +130,7 @@ describe('recharge', () => {
       expect(planPriceText({ priceAmount: value, currency: 'USD' })).toBe(`$${text}`)
       expect(planPriceText({ priceAmount: value, currency: 'CNY' })).toBe(`¥${text}`)
       expect(orderTitle({ amount: value, tradeNo: 'USR7NOabc123' }, false)).toBe(`充值 $${text}`)
-      expect(orderTitle({ amount: value, tradeNo: 'sub2_trade-31' }, true)).toBe(`充值 ¥${text}`)
+      expect(orderTitle({ amount: value, tradeNo: 'sub2_trade-31' }, true)).toBe('充值')
       expect(creditedMoney(value)).toBe(`$${text}`)
     }
   })
@@ -323,12 +323,30 @@ describe('recharge', () => {
     expect(orderPaidText({ money: 10, paymentProvider: 'stripe', paymentMethod: 'stripe' })).toBe('10.00')
     expect(orderPaidText({ money: 0, paymentProvider: 'epay', paymentMethod: 'alipay' })).toBeNull()
     expect(orderTitle({ amount: 10, tradeNo: 'USR7NOabc123' }, false)).toBe('充值 $10')
-    expect(orderTitle({ amount: 70, tradeNo: 'sub2_trade-31' }, true)).toBe('充值 ¥70')
+    expect(orderTitle({ amount: 70, tradeNo: 'sub2_trade-31' }, true)).toBe('充值')
     expect(orderTail({ status: 'pending', tradeNo: 'A' }, 'A')).toBe('，支付窗口已打开')
     expect(orderTail({ status: 'pending', tradeNo: 'A' }, 'B')).toBe('，未付款不会产生扣费')
     expect(orderTail({ status: 'failed', tradeNo: 'A' }, null)).toBe('，支付未完成，未扣款')
     expect(orderTail({ status: 'expired', tradeNo: 'A' }, null)).toBe('，支付失败，未扣款')
     expect(orderTail({ status: 'success', tradeNo: 'A' }, null)).toBe('')
+  })
+
+  it('uses the reported payment currency on historical orders even when the channel suggests otherwise', () => {
+    const order = { money: 7.15, paidCurrency: ' usd ', paymentProvider: 'alipay', paymentMethod: 'alipay' }
+    expect(orderPaidText(order, true)).toBe('$7.15')
+    expect(orderPaidText({ ...order, paidCurrency: 'CNY', paymentProvider: 'stripe', paymentMethod: 'stripe' }, true)).toBe('¥7.15')
+    expect(orderPaidText(order, false)).toBe('¥7.15')
+  })
+
+  it('omits historical prices when the paid amount or its currency is unreliable', () => {
+    const order = { money: 7.15, paymentProvider: 'alipay', paymentMethod: 'alipay' }
+    expect(orderPaidText(order, true)).toBeNull()
+    for (const paidCurrency of [null, '', ' ', 'EUR']) {
+      expect(orderPaidText({ ...order, paidCurrency }, true)).toBeNull()
+    }
+    for (const money of [0, -1, NaN, Infinity, 7.155]) {
+      expect(orderPaidText({ ...order, money, paidCurrency: 'USD' }, true)).toBeNull()
+    }
   })
 
   it('reuses the overview runway wording without repeating the row label', () => {
@@ -347,7 +365,8 @@ describe('recharge', () => {
     for (const tradeNo of ['USR7NOabc1231760000000', 'ref_0a1b2c', 'WAFFO_PANCAKE-7-1760000000000-abcdef', 'XM-3']) {
       expect(isSubscriptionTradeNo(tradeNo)).toBe(false)
     }
-    expect(orderTitle({ amount: 0, tradeNo: 'SUBUSR7NOabc' }, true)).toBe('充值 ¥0')
+    expect(orderTitle({ amount: 0, tradeNo: 'SUBUSR7NOabc' }, true)).toBe('充值')
+    expect(orderTitle({ amount: 29, tradeNo: 'sub2_trade-31', kind: 'subscription' }, true)).toBe('开通订阅')
   })
 
   it('does not ask the customer to recheck the number of a subscription that has not been paid yet', () => {

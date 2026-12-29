@@ -1,7 +1,11 @@
+import { useState } from 'react'
+import { describeSupportLoss, useSupportWarning } from '../pages/account/SupportDraftWarning'
 import { Avatar } from '../ui/Avatar'
-import { MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
+import { Button, MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
+import { useDeliberateClick } from '../ui/deliberate-click'
 import { Icon, type IconName } from '../ui/Icon'
 import { PopoverCard } from '../ui/Popover'
+import { useAccountLeave } from './account-leave'
 import { formatBalance } from './balance'
 import type { FeatureId, OpenFeatures } from './features'
 import type { SidebarAccount, ThemeChoice } from './types'
@@ -40,6 +44,42 @@ interface AccountMenuEntry {
 
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
+  const { pending } = useSupportWarning()
+  const { guard, question, cancelSignOut } = useAccountLeave('after-menu')
+  const [asking, setAsking] = useState(false)
+  const confirm = useDeliberateClick()
+  if (asking && !pending) setAsking(false)
+  if (question) return question
+  if (cancelSignOut) {
+    return (
+      <PopoverCard>
+        <div className="account-switcher-ask" role="dialog" aria-label="退出登录" aria-describedby="sign-out-progress">
+          <p id="sign-out-progress" role="status">正在保存 Bot 描述，请稍候。</p>
+          <div><Button autoFocus onClick={cancelSignOut}>取消退出</Button></div>
+        </div>
+      </PopoverCard>
+    )
+  }
+
+  // 客服提醒在菜单里先问完。等 Bot 保存后直接交给页面，避免菜单和编辑框先后问同一笔失败。
+  function signOut() {
+    setAsking(false)
+    guard(props.onSignOut)
+  }
+
+  if (asking && pending) {
+    return (
+      <PopoverCard>
+        <div className="account-switcher-ask" role="alertdialog" aria-label="退出登录" aria-describedby="support-sign-out">
+          <p id="support-sign-out">{describeSupportLoss(pending, '退出登录')}</p>
+          <div>
+            <Button variant="quiet" autoFocus onClick={() => setAsking(false)}>取消</Button>
+            <Button variant="danger" onClick={(event) => confirm(event, signOut)}>退出登录</Button>
+          </div>
+        </div>
+      </PopoverCard>
+    )
+  }
 
   function renderRows(entries: ReadonlyArray<AccountMenuEntry>) {
     return entries.filter(({ target }) => openFeatures.has(target)).map(({ target, icon, label, hint = '', accentHint }) => (
@@ -73,7 +113,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={props.onSignOut} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending ? setAsking(true) : signOut()} />
       </PopoverCard>
     </>
   )

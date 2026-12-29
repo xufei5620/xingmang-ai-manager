@@ -510,12 +510,16 @@ export default function register({ check, open, visit }) {
   check('canvas assets load page by page while scrolling, not all at once', async (page) => {
     await openExtra(page, 'pagedAssets', '.canvas-assets')
     const shown = () => page.locator('.canvas-assets > button').count()
-    await page.waitForFunction(() => document.querySelector('.canvas-more-below').getBoundingClientRect().top > innerHeight + 600)
+    await page.waitForFunction(() => {
+      const mark = document.querySelector('.canvas-more-below')
+      return mark.getBoundingClientRect().top > mark.closest('.xm-scroll-view').getBoundingClientRect().bottom + 600
+    })
     await page.waitForTimeout(200)
     const first = await shown()
     assert.ok(first < 80)
     for (let step = 0; step < 30 && await shown() < 80; step += 1) {
-      await page.locator('.canvas-more-below').evaluate((mark) => mark.scrollIntoView())
+      // 数完到滚之间最后一页可能正好出来，那条记号就没了，不能等它。
+      await page.evaluate(() => document.querySelector('.canvas-more-below')?.scrollIntoView())
       await page.waitForTimeout(50)
     }
     assert.equal(await shown(), 80)

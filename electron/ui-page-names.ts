@@ -86,7 +86,7 @@ export interface UiPageNames {
     readonly enable: string
     readonly enableOnWebsite: string
     readonly confirmReplacement: string
-    /** 工具里那把密钥到期了，点哪颗按钮会问要不要换。1.0 里 Codex、Claude Code 的“开始使用”是去首页对话，不会问。 */
+    /** 工具里那把密钥到期了，点哪颗按钮会问要不要换。1.0 里 Codex、Claude Code 的“在星芒里用”是去首页对话，不会问。 */
     readonly replaceExpired: Readonly<Record<ActiveProviderId, string>>
     readonly resetUnreadableLimit: string
     readonly resetBeforeRevoke: string
@@ -207,11 +207,11 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     checkAgain: `到${newChecks}中检查网络和配置`,
     resume: '如需继续使用，请返回星芒重新打开',
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
-    openAgain: '点击「在终端中打开」或「开始使用」',
-    openCodexDesktopAgain: '点击「开始使用」',
+    openAgain: '点击「在终端中打开」或「打开」',
+    openCodexDesktopAgain: '点击「打开原版」',
     codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重试',
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
-    codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「开始使用」。'
+    codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「打开原版」。'
       + `仍失败，请在开始菜单搜索「${name}」并打开。能打开请联系客服，打不开可先用 Codex CLI，等商店更新。`,
     useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
     installButton: '「重试」',
@@ -238,8 +238,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
       confirmReplacement: '请联系客服',
       replaceExpired: {
         claude: '请在「AI 智能体」中点击 Claude Code 的「…」（管理），再点击「在终端中打开」，确认更换新密钥',
-        codex: '请在「AI 智能体」中点击 Codex 的「…」（管理），再点击「在终端中打开」（仅安装桌面端时，点击 Codex 桌面端的「开始使用」），确认更换新密钥',
-        grok: '请在「AI 智能体」中点击 Grok 的「开始使用」，确认更换新密钥',
+        codex: '请在「AI 智能体」中点击 Codex 的「…」（管理），再点击「在终端中打开」（仅安装桌面端时，点击 Codex 桌面端的「打开原版」），确认更换新密钥',
+        grok: '请在「AI 智能体」中点击 Grok 的「打开」，确认更换新密钥',
       },
       resetUnreadableLimit: '请联系客服',
       resetBeforeRevoke: '请联系客服',

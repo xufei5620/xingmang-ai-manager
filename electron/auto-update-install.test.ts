@@ -605,6 +605,16 @@ describe('system installer channel (Linux .deb)', () => {
     expect(quitInstallPrompt(null, 'system-installer').message).toBe('新版本已下载，是否立即安装？')
   })
 
+  it.each(['win32', 'darwin', 'linux'] as const)('explains how to resume a deferred download during a rollback hold on %s', (platform) => {
+    const prompt = quitInstallPrompt('1.0.0', platform === 'linux' ? 'system-installer' : null, platform, false, true)
+    expect(prompt.detail).toContain('设置 › 版本更新')
+    expect(prompt.detail).toContain('检查更新')
+    expect(prompt.detail).not.toContain('下次退出')
+    expect(prompt.buttons[1]).toBe('退出，暂不安装')
+    if (platform === 'darwin') expect(prompt.detail).toContain('钥匙串')
+    if (platform === 'linux') expect(prompt.detail).toContain('开机密码')
+  })
+
   it('warns Mac users about the keychain prompt in the quit question, and nobody else', () => {
     expect(quitInstallPrompt('0.2.12', null, 'darwin').detail)
       .toBe('安装耗时很短，完成后将自动打开。重启后 Mac 可能弹出钥匙串密码框，请输入本机开机密码并点击「始终允许」。如暂不安装，更新将保留，下次退出时将再次询问。')

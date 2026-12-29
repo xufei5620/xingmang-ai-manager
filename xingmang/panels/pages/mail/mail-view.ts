@@ -100,9 +100,13 @@ export const mailRegionalDomains: typeof MAIL_REGIONAL_DOMAINS = {
   genericCodes: ['ai', 'cc', 'co', 'fm', 'gg', 'im', 'io', 'la', 'ly', 'me', 'sh', 'so', 'to', 'tv', 'vc', 'ws'],
 }
 
+function mailSuffix(address: string): string {
+  return address.slice(address.lastIndexOf('@') + 1).trim().toLowerCase()
+}
+
 /** 看地址的后缀认，认不出的是 null。跟主进程的是同一套（electron/mail/providers.ts）。 */
 function findDomain(address: string): MailDomain | null {
-  const domain = address.slice(address.lastIndexOf('@') + 1).trim().toLowerCase()
+  const domain = mailSuffix(address)
   const known = new Map<string, MailDomain>(Object.entries(mailDomains)).get(domain)
   if (known !== undefined) return known
   const { names, genericCodes } = mailRegionalDomains
@@ -115,6 +119,23 @@ function findDomain(address: string): MailDomain | null {
 /** 看后缀认得出是哪一家的；认不出、现在接不了的是 null。 */
 export function findMailOwner(address: string): MailProviderId | null {
   return findDomain(address)?.providerId ?? null
+}
+
+function isCompleteAddress(address: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+}
+
+/** 包括认得但不能连接的邮箱，换掉它们时也要清空原来填的密码。 */
+export function isKnownMailAddress(address: string): boolean {
+  return isCompleteAddress(address) && findDomain(address) !== null
+}
+
+/** 公司域名可能由 Google 托管。已知但不支持的邮箱也没有 owner，仍要按原规则拒绝。 */
+export function needsGoogleConfirmation(providerId: MailProviderId, address: string, phase: 'typing' | 'finished' = 'finished'): boolean {
+  if (providerId !== 'gmail' || !isCompleteAddress(address) || findDomain(address) !== null) return false
+  // gmail.co 既可能还差一个 m，也可能就是客户填的完整后缀。离开输入框和提交时必须按完整地址核对。
+  const suffix = mailSuffix(address)
+  return phase === 'finished' || !Object.keys(mailDomains).some((domain) => domain.startsWith(suffix))
 }
 
 function nameAddress(name: string): string {
@@ -158,7 +179,7 @@ function describeCredentialProblem(providerId: MailProviderId, credential: strin
  * 填的是另一家的地址时，授权码多半也是那一家的，不挑它的错。
  */
 export function checkCredential(providerId: MailProviderId, address: string, credential: string, place: SwitchPlace = 'left'): CredentialProblems {
-  const isComplete = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.trim())
+  const isComplete = isCompleteAddress(address)
   const misplaced = isComplete ? describeAddressProblem(providerId, address, place) : null
   if (misplaced !== null) return { address: misplaced }
   const refused = describeCredentialProblem(providerId, credential)

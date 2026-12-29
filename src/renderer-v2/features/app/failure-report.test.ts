@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
 import type { RendererErrorPayload, XingmangApi } from '../../../../electron/ipc-contract'
 import { parseRendererError } from '../../../../electron/ipc/parsers/system'
 import { FailureBoundary } from './FailureBoundary'
@@ -16,10 +17,41 @@ function productionComponentStack(depth: number): string {
 }
 
 describe('renderer-v2 failure boundary report', () => {
+  it('protects the message, JavaScript stack and component frames before sending them', () => {
+    const error = new Error('请求失败 Bearer fixtureValue')
+    error.stack = 'Error: sample-person@example.invalid\n    at Page (/home/sample-person/index.js)\n    at render (xingmang://app/index.js:1:2)'
+    const report = parseRendererError(buildFailureBoundaryReport(error, '\n    at Page (/Users/sample-person/App.tsx)\n    at Root (token=fixtureValue)'))
+    expect(/fixtureValue|sample-person/.test(JSON.stringify(report))).toBe(false)
+    expect(report.message).toContain('请求失败')
+    expect(report.stack).toContain('at render (xingmang://app/index.js:1:2)')
+    expect(report.context).toContain('at Page')
+    expect(report.context).toContain('at Root')
+  })
+
+  it('recognises complete addresses before fitting each field with random inputs', () => {
+    fc.assert(fc.property(fc.integer({ min: 6, max: 12 }), fc.nat(), (room, id) => {
+      const field = (limit: number) => 'x'.repeat(limit - room - 1) + ' sample' + id + '@example.invalid'
+      const error = new Error(field(2000))
+      error.stack = field(6000)
+      const label = 'renderer-v2 error-boundary\n'
+      const report = parseRendererError(buildFailureBoundaryReport(error, field(256 - label.length)))
+      expect(report.message.length).toBeLessThanOrEqual(2000)
+      expect(report.stack!.length).toBeLessThanOrEqual(6000)
+      expect(report.context!.length).toBeLessThanOrEqual(256)
+      expect(report.context).toContain(label)
+      for (const value of [report.message, report.stack!, report.context!]) {
+        expect(value).toContain('xxxx')
+        expect(value.includes('sample')).toBe(false)
+      }
+    }))
+  })
+
   it('fits a real-depth component stack under the main-process cap instead of losing the report', () => {
     const componentStack = productionComponentStack(40)
     expect(componentStack.length).toBeGreaterThan(1500)
     const error = new TypeError("Cannot read properties of undefined (reading 'map')")
+    // A test runner's own stack may include its private /Users or /home path.
+    error.stack = 'TypeError: ' + error.message + '\n    at render (xingmang://app/assets/index.js:1:2)'
 
     const report = buildFailureBoundaryReport(error, componentStack)
     const parsed = parseRendererError(report)
@@ -28,6 +60,12 @@ describe('renderer-v2 failure boundary report', () => {
     expect(parsed.message).toBe("Cannot read properties of undefined (reading 'map')")
     expect(parsed.stack).toBe(error.stack)
     expect(parsed.level).toBe('error')
+  })
+
+  it('does not let an empty stack void the render report', () => {
+    const error = new Error('失败')
+    error.stack = ' \0\n'
+    expect(parseRendererError(buildFailureBoundaryReport(error)).stack).toBeUndefined()
   })
 
   it('keeps whole frames from the component that threw outward', () => {

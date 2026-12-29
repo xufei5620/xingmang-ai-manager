@@ -43,6 +43,13 @@ function readFolder(): readonly (readonly [string, string])[] {
 }
 
 describe('automation store', () => {
+  it('reads back a run blocked by an open Codex conversation', async () => {
+    const store = createAutomationStore({ userDataPath, storage: createStorage() })
+    const run = createRun({ status: 'failed', failureReason: 'conversation-in-use', conversationId: 'c1', hasProgress: true })
+    await store.write(owner, { tasks: [task], runs: [run] })
+    expect((await store.read(owner)).runs).toEqual([run])
+  })
+
   it('reads back what it wrote and leaves nothing readable on disk', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })
@@ -54,6 +61,18 @@ describe('automation store', () => {
     expect(await store.read(owner)).toEqual(state)
     expect(fs.readFileSync(findFile(), 'utf8')).not.toContain('妈妈')
     expect(await store.read({ ...owner, userId: '8' })).toEqual({ tasks: [], runs: [] })
+  })
+
+  it('keeps a one-time expiry marker with the scheduled tasks of just that account', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const state = { tasks: [task], runs: [], skipCatchUp: true } as const
+    await store.write(owner, state)
+    const reopened = createAutomationStore({ userDataPath, storage })
+    expect(await reopened.read(owner)).toEqual(state)
+    expect(await reopened.read({ ...owner, userId: '8' })).toEqual({ tasks: [], runs: [] })
+    await reopened.write(owner, { tasks: [task], runs: [] })
+    expect(await reopened.read(owner)).toEqual({ tasks: [task], runs: [] })
   })
 
   it('refuses a file that belongs to another account, is damaged or comes from a newer version', async () => {

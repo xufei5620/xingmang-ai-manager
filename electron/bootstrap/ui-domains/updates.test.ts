@@ -25,10 +25,11 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
       return () => listeners.delete(listener)
     },
   }
+  const confirm = vi.fn(async () => confirmed)
   const broadcastUpdate = vi.fn()
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const environment = {
-    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: vi.fn(async () => confirmed) },
+    hostOptions: { updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -39,12 +40,38 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
     current = updateSnapshot(change)
     for (const listener of listeners) listener(current)
   }
-  return { ...runtime, updater, events, push, listeners, broadcastUpdate, runtimeLog }
+  return { ...runtime, updater, confirm, events, push, listeners, broadcastUpdate, runtimeLog }
 }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('updates domain', () => {
+  it('publishes a rollback pause and its removal even without a change of phase', async () => {
+    const f = createFixture({ phase: 'not-available' })
+    f.push({ phase: 'not-available', pausedAfterRollback: true })
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({
+      type: 'update-changed', snapshot: expect.objectContaining({ pausedAfterRollback: true, state: { status: 'current' } }),
+    })
+    await expect(f.service.getState()).resolves.toMatchObject({ ok: true, data: { pausedAfterRollback: true } })
+    f.push({ phase: 'not-available', pausedAfterRollback: false })
+    expect(f.events).toHaveBeenCalledTimes(2)
+    expect(f.events.mock.lastCall?.[0].snapshot.pausedAfterRollback).toBeFalsy()
+    f.dispose?.()
+  })
+
+  it('waits for a new click if retrying a paused download finds a different version', async () => {
+    const f = createFixture({ phase: 'error', availableVersion: '1.0.1', failedStep: 'download', pausedAfterRollback: true })
+    f.updater.check.mockResolvedValue(updateSnapshot({ phase: 'available', availableVersion: '1.0.2', pausedAfterRollback: true }))
+    await f.service.download()
+    await settled()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    expect(f.updater.download).not.toHaveBeenCalled()
+    f.push({ phase: 'available', availableVersion: '1.0.2', pausedAfterRollback: true })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenCalledExactlyOnceWith({ ignoreDiskSpace: false })
+    f.dispose?.()
+  })
+
   it('starts the first check itself, since the 1.0 interface does not ask for it', async () => {
     const f = createFixture()
     await settled()
@@ -88,6 +115,34 @@ describe('updates domain', () => {
     expect(ready.updater.install).toHaveBeenCalledOnce()
   })
 
+  it('asks once however often the restart is pressed, and asks again next time', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    let answer: (confirmed: boolean) => void = () => undefined
+    f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    for (let press = 0; press < 12; press += 1) await expect(f.service.install()).resolves.toMatchObject({ ok: true })
+    expect(f.confirm).toHaveBeenCalledOnce()
+    answer(false)
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    await f.service.install()
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    answer(true)
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('does not install a version that replaced the one the customer was asked about', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    let answer: (confirmed: boolean) => void = () => undefined
+    f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+    await f.service.install()
+    f.push({ phase: 'not-available' })
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    answer(true)
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+  })
+
   it('checks again before it downloads what has failed or was cancelled, and stops there when nothing newer is left', async () => {
     for (const phase of ['error', 'cancelled'] as const) {
       const f = createFixture({ phase, availableVersion: '1.0.1', failedStep: 'download' })
@@ -116,6 +171,14 @@ describe('updates domain', () => {
 })
 
 describe('update snapshot', () => {
+  it('only attributes a pause to an unreadable version record while it is in force', () => {
+    const paused = buildUiUpdateSnapshot(updateSnapshot({ pausedAfterRollback: true, rollbackRecordUnreadable: true }))
+    expect(paused).toMatchObject({ pausedAfterRollback: true, rollbackRecordUnreadable: true })
+    const required = buildUiUpdateSnapshot(updateSnapshot({ requiredVersion: '1.0.1', rollbackRecordUnreadable: true }))
+    expect(required.pausedAfterRollback).toBeFalsy()
+    expect(required.rollbackRecordUnreadable).toBeFalsy()
+  })
+
   it.each([
     ['downloaded', 'install', 'UPDATE_HANDOFF_BLOCKED'],
     ['downloaded', 'install', 'UPDATE_SIGNATURE_REJECTED'],

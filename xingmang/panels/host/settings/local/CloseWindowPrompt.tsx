@@ -9,7 +9,7 @@ interface CloseWindowPromptProps {
   platform: DesktopPlatform
 }
 
-type Asked = Pick<Extract<UiCloseWindowEvent, { readonly type: 'close-asked' }>, 'requestId' | 'runningTaskCount' | 'unsavedBoardCount'>
+type Asked = Extract<UiCloseWindowEvent, { readonly type: 'close-asked' }>
 
 /** 设置里选了“每次询问”，点关闭按钮时主进程请这里问一句。没答应的话它会改用系统询问框。 */
 export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps) {
@@ -44,6 +44,7 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
       platform={platform}
       runningTaskCount={asked.runningTaskCount}
       unsavedBoardCount={asked.unsavedBoardCount}
+      supportDraft={asked.supportDraft}
       onConfirm={answer}
       onClose={() => answer('cancel', false)}
     />

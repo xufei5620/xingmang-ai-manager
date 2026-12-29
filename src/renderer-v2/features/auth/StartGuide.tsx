@@ -16,7 +16,7 @@ import { classifyOperationError, operationTargetOf, presentOperationError, type 
 import { speaksChinese, supportDetailOf, userFacingErrorMessage } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
-import { buildSupportBundle, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
+import { buildSupportBundle, copySupportText, supportCopyFailure, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
 import { errors } from '../../registry/errors'
 import { clearGuideLoginHandoff, clearGuideProgress, getGuideStorage, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
 import { buildGuideSetupResult, walletEmptyLead, type GuideSetupResult } from './guide-result'
@@ -547,7 +547,7 @@ function GuideStateCard({ tone, icon: Icon, title, children }: { tone: 'ok' | 'o
 }
 
 /** 复制成功只弹一句短提示并在按钮原地呈现 1.5s 已复制反馈；写不进剪贴板时提示留在框里。 */
-function GuideFirstTaskPrompt({ prompt, copiedNotice, disabled }: { prompt: string; copiedNotice: string; disabled: boolean }) {
+function GuideFirstTaskPrompt({ prompt, copiedNotice, disabled, onCopy }: { prompt: string; copiedNotice: string; disabled: boolean; onCopy: () => void }) {
   const [failed, setFailed] = useState(false)
   const [copied, setCopied] = useState(false)
   const timerRef = useRef<number | null>(null)
@@ -561,6 +561,7 @@ function GuideFirstTaskPrompt({ prompt, copiedNotice, disabled }: { prompt: stri
     }
   }, [])
   function copyPrompt() {
+    onCopy()
     if (!navigator.clipboard?.writeText) { setFailed(true); return }
     void navigator.clipboard.writeText(prompt).then(
       () => {
@@ -599,7 +600,14 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const [failureExits, setFailureExits] = useState<OperationAction[]>([])
   // 这次失败交给客服的那份（原因、原话、哪一步）；复制的是出错那一刻的内容。
   const [failureNote, setFailureNote] = useState<SupportFailure | null>(null)
-  const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed'; text: string } | null>(null)
+  const [supportCopy, setSupportCopy] = useState<{ state: 'checking' } | { state: 'canceled' } | { state: 'ok' | 'failed' | 'withheld'; text: string } | null>(null)
+  const hideSupport = supportCopy?.state === 'checking' || supportCopy?.state === 'withheld' || supportCopy?.state === 'canceled'
+  const supportRequest = useLatestRequest()
+  // 关掉登录、注册框还会回到同一次失败。取消等待时不能重新露出未经核对的原话或发送提示。
+  const cancelSupportCopy = () => {
+    supportRequest.invalidate()
+    setSupportCopy((copy) => !copy || copy.state === 'withheld' ? copy : { state: 'canceled' })
+  }
   // 这一轮引导里改用过的是哪个工具、结果如何：第 4 步据此说「已改用」还是「没能确认能用」。
   const [switched, setSwitched] = useState<{ route: GuideRoute; result: AccountSourceSwitchResult } | null>(null)
   // 改用、重新同步成功后替用户点「下一步」；还没登录时先去登录，登好了接着改。
@@ -673,8 +681,14 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     advanceAfterSwitch.current = null
     move('ready')
   }, [step, route, locked, readiness.prepared, readiness.connected])
-  const move = (nextStep: GuideStep) => { setStep(nextStep); if (route) saveProgress(route, nextStep) }
+  const move = (nextStep: GuideStep) => {
+    supportRequest.invalidate()
+    setSupportCopy(null)
+    setStep(nextStep)
+    if (route) saveProgress(route, nextStep)
+  }
   const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
+    supportRequest.invalidate()
     clearGuideProgress(getGuideStorage(), resumeKey)
     // 在引导完成页已经展示过该工具的首条使用提示，回到首页不再重复弹「运行第一条命令」造成双重引导压迫感。
     if (step === 'ready' && isGuideToolRoute(chosen) && readiness.prepared && readiness.connected) {
@@ -689,22 +703,23 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const stopAtInstallGate = (gate: InstallAccountGate) => {
     if (locked || !isGuideToolRoute(route)) return
     if (gate === 'login') {
-      writeGuideLoginHandoff(getGuideStorage(), { route, step: 'prepare' })
-      onLogin()
+      loginFromStep()
       return
     }
     onFailureAction?.('recharge')
   }
-  // 游客在后两步点「登录账号」「前往登录」「改用当前账号」：登好以后引导按新账号重开，以前回到第一步、选的工具也丢了。
+  // 游客在准备或后两步登录：登好以后引导按新账号重开，以前回到第一步、选的工具也丢了。
   // 记下停在哪个工具、哪一步，回来接着走（接手 #2375 的 F1）。「改用当前账号」不替他接着点：登的是哪个账号登完才看得到，
   // 回到这一步再点一次。
   const loginFromStep = () => {
     if (locked) return
+    cancelSupportCopy()
     if (isGuideToolRoute(route) && step !== 'choose') writeGuideLoginHandoff(getGuideStorage(), { route, step })
     onLogin()
   }
   const run = async (action: string, work: () => Promise<void>) => {
     if (lock.current || busy) return
+    supportRequest.invalidate()
     const ticket = owner.capture()
     lock.current = true; setPending(action); setError(''); setFailed(null); setFailureExits([]); setFailureNote(null); setSupportCopy(null)
     try { await work() }
@@ -724,12 +739,12 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const copySupport = () => {
     if (!support || !failureNote) return
     const text = buildSupportBundle(support, failureNote)
-    const ticket = owner.capture()
+    const ticket = supportRequest.begin()
+    setSupportCopy({ state: 'checking' })
     // 剪贴板写不进时把同一份摆出来让他自己选中，和错误框一个处理。
-    if (!navigator.clipboard?.writeText) { setSupportCopy({ state: 'failed', text }); return }
-    void navigator.clipboard.writeText(text).then(
+    void copySupportText(text, ticket).then(
       () => { if (ticket()) setSupportCopy({ state: 'ok', text }) },
-      () => { if (ticket()) setSupportCopy({ state: 'failed', text }) },
+      (error) => { if (ticket()) setSupportCopy(supportCopyFailure(error, text)) },
     )
   }
   const switchAccount = () => {
@@ -747,6 +762,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   // 跟「先在星芒里聊天」一样什么都不装：登录了就算走完，进视频剪辑页（画布在左边栏它上面那一行）。
   const startCreate = () => {
     if (signedIn) { complete('create', 'video'); return }
+    cancelSupportCopy()
     if (onCreateLogin) { onCreateLogin(); return }
     createAfterLogin.current = true
     onLogin()
@@ -851,7 +867,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     configured: tool?.configured,
     activity: installStepperActivity,
   }) : null
-  const pause = () => { if (locked) return; if (route) saveProgress(route, step); onBack?.() }
+  const pause = () => { if (locked) return; supportRequest.invalidate(); if (route) saveProgress(route, step); onBack?.() }
   const footer = <>
     {step !== 'ready' && onBack && <Button variant="ghost" disabled={locked} onClick={pause} testId="guide-pause">稍后继续</Button>}
     {onHelp && <Button variant="ghost" disabled={locked} onClick={onHelp} testId="guide-help">需要帮助</Button>}
@@ -888,7 +904,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
         </>}
         {step === 'prepare' && isGuideToolRoute(route) && installGate && (gatedInstall || gatedUpdate) && <p className="auth-guide-note" data-testid="guide-install-gate-note" data-gate={installGate}><Info size={15} aria-hidden="true" /><span>{installAccountGateNotice(installGate)}</span></p>}
         {step === 'prepare' && !signedIn && !(isGuideToolRoute(route) && (gatedInstall || gatedUpdate)) && <p className="auth-guide-note"><Info size={15} aria-hidden="true" /><span>登录后会自动连接账号。</span></p>}
-        {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={onLogin} testId="guide-login">登录账号</Button></div>}</>}
+        {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={loginFromStep} testId="guide-login">登录账号</Button></div>}</>}
         {step === 'connect' && isGuideToolRoute(route) && readiness.prepared && <>
           {keySyncFailure && <p className="auth-error" role="alert" data-testid="guide-key-sync-failure">{keySyncFailure.text}</p>}
           {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={conflict ? 'guide-config-conflict' : tool?.officialLoginRequired ? 'guide-official-login' : tool?.officialLoginUnknown ? 'guide-official-login-unknown' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : conflict ? describeConfigurationConflict(name) : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginUnknown ? `登录状态未确认。请在 ${name} 中核对官方账号后重新检测。` : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
@@ -905,18 +921,31 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
           {result && <GuideResultCard result={result} collapse />}
           {/* 只给那句中文：「新开一个终端，敲这一条」引导里不给（D46），点「打开」星芒就替他敲了，首页那份照旧。 */}
           {definition?.firstRun && readyToOpen && <FirstRunSteps key={`${route}:${tool?.freshFolder === true}`} name={name} firstRun={definition.firstRun} testId="guide-first-run" freshFolder={tool?.freshFolder === true} withCommand={false} />}
-          {result?.prompt && readyToOpen && <GuideFirstTaskPrompt key={route} prompt={result.prompt} copiedNotice={route === 'chat' ? '已复制，请粘贴到对话中发送' : `已复制，请粘贴到 ${spaceAfter(name)}中发送`} disabled={locked} />}
+          {result?.prompt && readyToOpen && <GuideFirstTaskPrompt key={route} prompt={result.prompt} copiedNotice={route === 'chat' ? '已复制，请粘贴到对话中发送' : `已复制，请粘贴到 ${spaceAfter(name)}中发送`} disabled={locked} onCopy={cancelSupportCopy} />}
           <div className="auth-guide-ready-actions">
             {!signedIn && !readyToOpen && <Button variant="primary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-ready-login">前往登录</Button>}
             {offerOtherFolder && readyToOpen && <Button variant="secondary" icon={FolderOpen} disabled={locked} onClick={() => launch(true)} testId="guide-open-tool-choose-folder">{chooseWorkspaceLabel}</Button>}
             {showRecharge && !walletFirst && route && <span className="auth-guide-recharge" data-testid="guide-recharge"><Button variant="ghost" icon={Zap} disabled={locked} onClick={() => recharge(route)} testId="guide-recharge-button">前往充值</Button></span>}
             {!signedIn && readyToOpen && <Button variant="secondary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-ready-login">前往登录</Button>}
-            {!signedIn && onRegister && <Button variant="secondary" icon={UserPlus} disabled={locked} onClick={onRegister} testId="guide-ready-register">注册新账号</Button>}
+            {!signedIn && onRegister && <Button variant="secondary" icon={UserPlus} disabled={locked} onClick={() => { cancelSupportCopy(); onRegister() }} testId="guide-ready-register">注册新账号</Button>}
             <span className="auth-footer-spacer" />
             <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-ready-rescan">重新检测</Button>
           </div>
         </>}
-        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
+        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}
+        {!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}
+        {/* 错误目录的正文也可能要求发送原文。核对未通过时只显示已知原因或失败的操作。 */}
+        {error && <p className="auth-error" role="alert" data-testid="guide-error">{hideSupport && failed ? failureNote?.reason ?? `${failed.action}失败。` : error}</p>}
+        {error && !hideSupport && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}
+        {error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">
+          {replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}
+          {failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}
+          {support && failureNote && supportCopy?.state !== 'withheld' && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}
+          {onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}
+        </div>}
+        {error && supportCopy && supportCopy.state !== 'canceled' && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'checking' ? '正在检查要复制的内容…' : supportCopy.state === 'withheld' ? supportCopy.text : supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}
+        {error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}
+        {storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
       </div>
     </div>
   </Dialog>

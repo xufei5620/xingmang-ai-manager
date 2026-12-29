@@ -1,11 +1,4 @@
 .agents-page { position: absolute; inset: 0; }
-/* 窗口按钮浮在大图上时是白的，滚过大图以后换回平常的样子 */
-.xm-main:has(.agents-page) .xm-window-controls { background: #0c2a5847; border-radius: 11px; }
-.xm-main:has(.agents-page) .xm-window-controls button:not(:hover) { color: #fff; }
-.xm-main:has(.agents-page) .xm-window-controls button:not(.close):hover { background: #fff3; color: #fff; }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls { background: var(--panel); border-radius: 12px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls button:not(.close:hover) { color: var(--ink-2); }
-.xm-main:has(.agents-page[data-scrolled='true']) .xm-window-controls button:not(.close):hover { background: var(--hover); }
 
 .agents-page > .xm-scroll > .xm-scroll-view > div { position: relative; }
 .agents-hero { position: absolute; left: 0; right: 0; top: 0; height: 300px; background-repeat: no-repeat; background-size: auto, max(1230px, 102.9cqi) auto; background-position: 0 0, -17px -74px; mask: linear-gradient(#000 46%, #0000 90%); }
@@ -25,7 +18,7 @@
 .agents-fold { padding-right: 4px !important; }
 .agents-grid { display: grid; gap: 14px; }
 .agents-grid.command-line { grid-template-columns: repeat(5, 1fr); }
-/* 名字长的那张自己宽一点，“开始使用”不盖住名字 */
+/* 两个入口的桌面卡可以多占一点宽度。 */
 .agents-grid.desktop { grid-template-columns: repeat(4, minmax(min-content, 1fr)); }
 .agents-grid.more { grid-template-columns: repeat(5, 1fr); gap: 11px 14px; }
 @container xm-main (max-width: 1190px) {
@@ -35,6 +28,12 @@
 @container xm-main (max-width: 960px) {
   .agents-grid.command-line, .agents-grid.more { grid-template-columns: repeat(3, 1fr); }
   .agents-grid.desktop { grid-template-columns: repeat(2, minmax(min-content, 1fr)); }
+}
+@container xm-main (max-width: 750px) {
+  .agents-grid.command-line { grid-template-columns: repeat(2, 1fr); }
+}
+@container xm-main (max-width: 665px) {
+  .agents-grid.desktop { grid-template-columns: 1fr; }
 }
 
 .agents-card { background: var(--card); border-radius: 18px; box-shadow: 0 0 0 1px var(--line), var(--shadow-card); font-variant-numeric: tabular-nums; }
@@ -46,12 +45,18 @@
 .xm-app[data-theme='dark'] .agents-cover { box-shadow: inset 0 0 0 200px #0b152633; }
 .agents-cover > .agents-tile { box-shadow: 0 0 0 1px #14284a12, 0 8px 20px #0a1c3a47; transition: .2s; }
 .agents-command-line:hover .agents-tile { transform: scale(1.06); }
-.agents-command-line-body { padding: 13px 14px 14px 16px; }
+.agents-command-line-body { padding: 10px 12px 14px 14px; }
+.agents-card-title { display: flex; align-items: center; height: 28px; margin: 0 -8px 9px 0; }
+.agents-card-title > b { flex: 1; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agents-card-title .xm-icon-button { width: 32px; height: 32px; }
+.agents-card-title .agents-update { padding: 0 6px; height: 32px; }
 /* 卡片最窄时，最长的那句和按钮要并排放得下。 */
 .agents-command-line-body :is(button.agents-note, .agents-failure) { font-size: 12px; letter-spacing: -.2px; margin: 0 -7px 0 -4px; }
 .agents-command-line-body .agents-failure:first-child { margin-left: 2px; }
-.agents-command-line-body > b { display: block; font-size: 16px; margin-bottom: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agents-actions { display: flex; align-items: center; gap: 4px; min-height: 36px; margin-left: -2px; }
+.agents-actions:has(.agents-launch) { flex-wrap: wrap; }
+.agents-launch { display: flex; flex-basis: 100%; gap: 8px; }
+.agents-launch .xm-button:not(:only-child) { padding: 0 8px; }
 .agents-retry { padding: 0 11px; }
 .xm-button.quiet.agents-update { color: var(--blue); }
 .agents-card-progress { flex: 1; }
@@ -61,7 +66,7 @@
 .agents-failure { font-size: 12px; color: var(--danger); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 6px; }
 :is(button.agents-note, .agents-failure):hover { text-decoration: underline; text-underline-offset: 3px; }
 
-.agents-desktop { display: flex; align-items: center; gap: 10px; height: 74px; padding: 0 6px 0 12px; }
+.agents-desktop { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 6px 6px 6px 12px; }
 .agents-desktop-name { flex: 1; }
 .agents-desktop-name > b { display: block; font-size: 15px; white-space: nowrap; }
 /* 说明再长也不撑宽卡片，放不下的收成省略号 */
@@ -69,8 +74,9 @@
 [data-large-text='true'] :is(.agents-desktop-name > b, .agents-note, .agents-failure) { white-space: normal; line-height: 1.3; text-wrap: balance; }
 .agents-desktop-progress { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .agents-desktop-progress > .agents-progress { flex: 1; }
-.agents-desktop-actions { display: flex; align-items: center; gap: 2px; flex: none; }
-.agents-desktop .xm-button { padding: 0 11px; }
+.agents-desktop-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.agents-desktop .xm-button { padding: 0 9px; }
+.agents-desktop .xm-button + .xm-button { margin-left: 4px; }
 .agents-desktop .xm-icon-button { width: 32px; }
 
 .agents-more-tool { display: flex; align-items: center; gap: 11px; height: 60px; padding: 0 14px 0 11px; border-radius: 15px; transition: .14s; }
@@ -117,6 +123,7 @@
 .agents-background { flex: 1; color: var(--ink-3); font-size: 14px; }
 .xm-button.quiet.agents-uninstall-button { color: var(--danger); }
 .agents-dialog-heading { display: block; font-size: 15px; margin-bottom: 10px; }
+.agents-opening-hint { color: var(--ink-2); font-size: 14px; line-height: 1.6; margin-bottom: 14px; }
 
 .agents-sources { display: grid; gap: 10px; }
 .agents-sources > button { position: relative; padding: 13px 14px; border-radius: 15px; transition: .14s; }

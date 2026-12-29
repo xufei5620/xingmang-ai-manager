@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { app } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
+import * as assetPublication from '../ai-asset-publication'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiVideoAssetStore } from '../ai-video-asset-store'
 import * as aiOutputLocation from '../ai-output-location'
@@ -154,6 +155,35 @@ describe('realm businesses', () => {
       expect.objectContaining({ userId: 7, assetId: stored.assetId, reason: '磁盘满了' }))
     await writer.readImageDataUri(7, 'img')
     expect(references.readImageDataUri).toHaveBeenCalledWith(7, 'img')
+  })
+
+  it('logs only the reason for unavailable publication records in both libraries', async () => {
+    const recordRoot = fs.mkdtempSync(path.join(tempRoot, 'xm-record-'))
+    const workspace = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-workspace-'))
+    directories.push(recordRoot, workspace)
+    vi.spyOn(assetPublication, 'assetPublicationDirectory').mockReturnValue(recordRoot)
+    const log = vi.fn()
+    const solov = create({ runtimeLog: { log, exception: vi.fn() } as unknown as RuntimeLogStore }).ensureBusiness('solov')
+    const project = (await solov.canvasProjects.create(7, '项目', workspace)).project
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const [file, flags] = args
+      if (typeof file === 'string' && path.dirname(file) === recordRoot && flags === 'wx') {
+        throw Object.assign(new Error('private path ' + file), { code: 'ENOSPC' })
+      }
+      return open(...args)
+    })
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const bytes = Buffer.from('000000146674797069736f6d0000000069736f6d0000000d6d646174766964656f', 'hex')
+    await solov.assetStore.storeBase64(7, png)
+    await solov.canvasProjectAssets.storeBase64(7, png, { projectId: project.id })
+    await solov.videoAssets.storeMp4(7, bytes, { taskId: 'global' })
+    await solov.canvasProjectAssets.storeMp4(7, bytes, { taskId: 'project', projectId: project.id })
+    expect(log.mock.calls.filter(call => call[2] === 'asset.publication.record-unavailable')).toEqual(
+      Array.from({ length: 4 }, () => [
+        'warn', 'ai-chat', 'asset.publication.record-unavailable', '保存记录暂时无法写入，本次继续保存作品', { code: 'ENOSPC' },
+      ]),
+    )
   })
 
   // 融合第 5 步：作品库里列出来的画布作品放在项目自己的文件夹里，对话拿它当附图要读得到。

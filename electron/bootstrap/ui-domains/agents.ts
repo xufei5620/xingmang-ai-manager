@@ -3,12 +3,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
+import { createMacCodexSettings, readToolSettings } from '../../agents/codex-settings'
 import { createHostOperations } from '../../agents/host-operations'
+import { probeMacosCodexLaunchTime } from '../../macos-codex-app'
 import { createExternalShellLauncher } from '../../system-shell'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
 import type { AgentsDomainService } from '../../ui-bridge/core/agents-contract'
+import { createInstallFailureObserver } from '../../usage-stats'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
 // 顺序就是按钮的顺序；Esc、关掉弹框都算取消。
@@ -30,6 +33,9 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const installs = resolveToolInstalls(environment)
   const agents = createAgentsService({
     platform: environment.platform,
+    readSettings: provider => readToolSettings(provider, hostOptions.providerRoots),
+    macCodexLaunchTime: probeMacosCodexLaunchTime,
+    macCodexSettings: createMacCodexSettings(environment.userDataDirectory, hostOptions.providerRoots),
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
     operations,
     system: {
@@ -66,6 +72,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       await shell.openPath(directory)
     },
     onInstallFinished: (finished) => { environment.notifyWhenAway(buildInstallNotice(finished)) },
+    onInstallFailure: createInstallFailureObserver(hostOptions.observeOperation),
     runtimeLog: environment.runtimeLog,
   })
   let disposed = false

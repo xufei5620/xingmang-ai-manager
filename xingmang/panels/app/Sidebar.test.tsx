@@ -23,7 +23,6 @@ function render(change: Partial<SidebarProps> = {}): string {
       onRecharge={doNothing}
       onReloadBalance={doNothing}
       onOpenAccount={doNothing}
-      onOpenMessages={doNothing}
       onNoticeAction={doNothing}
       {...change}
     />,
@@ -53,6 +52,13 @@ describe('sidebar', () => {
     expect(html).toContain('aria-label="Alex 的账号"')
   })
 
+  it('offers a restart only once a new version is ready, and says which one even as an icon', () => {
+    expect(render()).not.toContain('重启更新')
+    const update = { version: '1.0.1', onRestart: doNothing }
+    expect(readButtons(render({ update }))).toContain('重启更新到 1.0.1')
+    expect(render({ update, collapsed: true })).toContain('data-tip="重启更新到 1.0.1"')
+  })
+
   it('still warns about a low balance when collapsed, where the balance itself is hidden', () => {
     expect(render({ collapsed: true })).not.toContain('去充值')
     expect(render({ collapsed: true, account: lowBalanceAccount })).toContain('余额 $0.86，去充值')
@@ -76,12 +82,6 @@ describe('sidebar', () => {
     expect(html).toContain('role="status" title="正在读取余额"')
     expect(html).not.toContain('读取失败')
     expect(render({ account: { ...sidebarAccount, balanceLoading: true } })).toBe(render())
-  })
-
-  it('announces unread messages and caps the badge', () => {
-    expect(render()).toContain('aria-label="消息，2 条未读"')
-    expect(render({ account: { ...sidebarAccount, unreadCount: 120 } })).toContain('99+')
-    expect(render({ account: { ...sidebarAccount, unreadCount: 0 } })).toContain('aria-label="消息"')
   })
 
   it('shows a service notice with its action in both widths', () => {

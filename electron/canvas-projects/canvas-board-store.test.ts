@@ -45,6 +45,68 @@ describe('canvas board store', () => {
     expect((await again.list(folder)).map((entry) => entry.state)).toEqual(['ready', 'ready'])
   })
 
+  it('round-trips a board prompt only in its account and omits it from copies and cleared boards', async () => {
+    const { fixture, folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const document = { ...empty, promptDraft: { text: '  星光 🌃  ', turnId: randomUUID() } }
+    await store.save(folder, projectId, canvasRevision(empty), document)
+    const readVersion = () => JSON.parse(fs.readFileSync(projectFile(fixture, projectId), 'utf8')).version
+    expect(readVersion()).toBe(2)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    await fixture.switchAccount(8)
+    expect(await store.list(fixture.folder())).toEqual([])
+    await expect(store.open(fixture.folder(), projectId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await fixture.switchAccount(7)
+    const back = fixture.folder()
+    expect((await store.open(back, projectId)).project.document).toEqual(document)
+    await expect(store.save(back, projectId, canvasRevision(empty), empty)).rejects.toMatchObject({ code: 'CHANGED_ELSEWHERE' })
+    await store.save(back, projectId, canvasRevision(document), empty)
+    expect(readVersion()).toBe(1)
+    expect((await store.open(back, projectId)).project.document).toEqual(empty)
+  })
+
+  it('accepts only a bounded board prompt and an optional turn id', () => {
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '字'.repeat(8000) })).toBe(true)
+    expect(valid({ text: '一杯茶', turnId: randomUUID() })).toBe(true)
+    for (const bad of [null, '', {}, { text: '' }, { text: 'a\0b' }, { text: '字'.repeat(8001) }, { text: 'a', turnId: 'test' }, { text: 'a', other: true }]) {
+      expect(valid(bad)).toBe(false)
+    }
+  })
+
+  it('keeps pending board requests and unfinished outputs out of copies and older formats', async () => {
+    const { folder, store } = await opened()
+    const { projectId } = await store.create(folder, '海报', empty)
+    const retryOutputId = randomUUID()
+    const document = {
+      ...empty,
+      pendingTurns: [{ turnId: randomUUID() }, { turnId: randomUUID(), retryOutputId }],
+      promptDraft: { text: '两张', remainingOutputIds: [retryOutputId, randomUUID()] },
+    }
+    const saved = await store.save(folder, projectId, canvasRevision(empty), document)
+    expect(saved.version).toBe(3)
+    expect((await store.open(folder, projectId)).project.document).toEqual(document)
+    expect((await store.duplicate(folder, projectId)).document).toEqual(empty)
+    const waiting = { ...empty, pendingTurns: document.pendingTurns }
+    expect((await store.save(folder, projectId, canvasRevision(document), waiting)).version).toBe(3)
+    expect((await store.save(folder, projectId, canvasRevision(waiting), empty)).version).toBe(1)
+  })
+
+  it('bounds registration and retry tracking to unique known identifiers', () => {
+    const turnId = randomUUID()
+    const ticket = { turnId, retryOutputId: randomUUID() }
+    expect(isCanvasBoardDocument({ ...empty, pendingTurns: [ticket] })).toBe(true)
+    for (const pendingTurns of [[], new Array(1), [ticket, ticket], [{ turnId: 'bad' }], [{ turnId, extra: 1 }], [{ turnId, retryOutputId: 'bad' }], Array.from({ length: maximumCanvasNodes + 1 }, () => ({ turnId: randomUUID() }))]) {
+      expect(isCanvasBoardDocument({ ...empty, pendingTurns })).toBe(false)
+    }
+    const valid = (promptDraft: unknown) => isCanvasBoardDocument({ ...empty, promptDraft })
+    expect(valid({ text: '四张', remainingOutputIds: Array.from({ length: 4 }, () => randomUUID()) })).toBe(true)
+    expect(valid({ text: '两张', turnId, remainingOutputIds: [randomUUID()] })).toBe(false)
+    for (const remainingOutputIds of [[], new Array(1), ['bad'], [turnId, turnId], Array.from({ length: 5 }, () => randomUUID())]) {
+      expect(valid({ text: '两张', remainingOutputIds })).toBe(false)
+    }
+  })
+
   it('refuses to save over a newer copy and leaves that copy alone', async () => {
     const { folder, store } = await opened()
     const { projectId } = await store.create(folder, '海报', empty)
@@ -123,6 +185,30 @@ describe('canvas board store', () => {
     expect(copy.name).toBe('海报 副本')
     expect((await store.duplicate(folder, projectId)).name).toBe('海报 副本 2')
     expect(copy.document.nodes).toEqual([node('a'), node('b', { state: 'planned' })])
+  })
+
+  it('is counted when a backup is found again, without what was deleted and without touching the folder', async () => {
+    const fixture = await canvasFixture()
+    const store = createCanvasBoardStore({ shelf: 'projects/v1' })
+    const folder = fixture.folder()
+    await store.create(folder, '海报', board('a'))
+    const broken = await store.create(folder, '打不开的', board('b'))
+    const removed = await store.create(folder, '不要了', board('c'))
+    await store.remove(folder, removed.projectId)
+    fs.writeFileSync(projectFile(fixture, broken.projectId), '{')
+    fs.rmSync(`${projectFile(fixture, broken.projectId)}.bak`, { force: true })
+    // 重装以后：这台电脑上的登记没了，文件夹还在。
+    fs.rmSync(path.join(fixture.userData, 'media-roots'), { recursive: true })
+    expect(await fixture.inbox.mediaRoots.inspect(7, fixture.mediaRoot)).toEqual({ kind: 'rebuild', works: 0, boards: 2, missing: 0 })
+    expect(fs.readFileSync(projectFile(fixture, broken.projectId), 'utf8')).toBe('{')
+    // 只有画布、没有图片的也算以前的文件夹，不在别处另建一个空的。
+    expect(await fixture.inbox.mediaRoots.findEarlier(7, [fixture.mediaRoot])).toEqual({
+      present: true, usable: { directory: fixture.mediaRoot, works: 0, boards: 2 },
+    })
+    // 画布那一格读不了，照样找得回来，只是不说有几个。
+    fs.rmSync(path.join(fixture.account(), 'projects', 'v1'), { recursive: true })
+    fs.writeFileSync(path.join(fixture.account(), 'projects', 'v1'), '')
+    expect(await fixture.inbox.mediaRoots.inspect(7, fixture.mediaRoot)).toMatchObject({ works: 0, boards: null })
   })
 
   it('keeps every account and every site to itself', async () => {

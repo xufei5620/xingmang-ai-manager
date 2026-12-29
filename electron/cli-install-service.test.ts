@@ -10,6 +10,7 @@ import { createCliInstallService, fetchNpmPackageReleaseMetadata, type CliInstal
 import { resolveCliInstallVersion } from './cli-verified-versions'
 import * as grokInstaller from './grok-installer'
 import { InstallCancelledError } from './install-cancellation'
+import { usageEventForOperation } from './usage-stats'
 import type { InstallProgress } from './ipc-contract'
 import * as linuxGrok from './linux-grok'
 import * as darwinGrok from './macos-grok'
@@ -74,6 +75,18 @@ function rendererTarget() {
 }
 
 describe('cli install service', () => {
+  it('retains the preflight stage without changing the error that reaches the caller', async () => {
+    const disk = Object.freeze(new Error('ENOSPC'))
+    const { service } = createService({
+      inspectCliTool: async () => ({ status: { installed: false, version: null, path: null, installDirectory: null }, installation: null }),
+    }, {}, (context) => {
+      context.assertInstallDiskSpace = async () => { throw disk }
+    })
+    await expect(service.installCli('claude', rendererTarget().target)).rejects.toBe(disk)
+    const event = usageEventForOperation({ channel: 'cli:install', args: ['claude'], durationMs: 1, failed: true, error: disk })
+    expect(event).toEqual({ kind: 'install', target: 'claude', category: 'machine', detail: { step: 'check', reason: 'disk-full' } })
+  })
+
   it('stops waiting for an aborted npm request and closes a response that arrives late', async () => {
     let reply!: (response: Response) => void
     const response = new Promise<Response>(resolve => { reply = resolve })

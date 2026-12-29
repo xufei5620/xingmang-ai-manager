@@ -2,6 +2,7 @@ import type { RuntimeLogEntry } from '../runtime-log'
 import type { DiagnosticsLogEntry, DiagnosticsLogSourceId } from '../ui-bridge/core/diagnostics-contract'
 import { describeBundleLogEntry } from './bundle'
 import type { BundleRedactor } from './redactor'
+import { cutAtBreak } from '../wrapped-secrets'
 
 /** 页面一次最多画这么多条，导出也只到这里。 */
 export const logViewLimit = 500
@@ -29,7 +30,7 @@ export function logSourceId(source: string): DiagnosticsLogSourceId {
 }
 
 function clip(value: string, limit: number): string {
-  return value.length > limit ? `${value.slice(0, limit)}…` : value
+  return value.length > limit ? `${cutAtBreak(value, limit)}…` : value
 }
 
 function describeDetail(detail: Record<string, unknown> | null, redactor: BundleRedactor): string | undefined {
@@ -45,19 +46,21 @@ function describeDetail(detail: Record<string, unknown> | null, redactor: Bundle
 }
 
 export function presentLogEntries(entries: readonly RuntimeLogEntry[], redactor: BundleRedactor): DiagnosticsLogEntry[] {
+  const canHide = redactor.isClean('已隐去')
   return entries
     .filter(({ level }) => level !== 'debug')
     .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
     .slice(0, logViewLimit)
     .map((entry) => {
       const detail = describeDetail(entry.detail, redactor)
+      const message = clip(redactor.text(entry.message).replace(/\s+/g, ' ').trim(), messageLimit)
+      const body = detail === undefined ? { message } : { message, detail }
       return {
         id: entry.id,
         at: entry.timestamp,
         level: entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warning' : 'info',
         sourceId: logSourceId(entry.source),
-        message: clip(redactor.text(entry.message).replace(/\s+/g, ' ').trim(), messageLimit),
-        ...(detail === undefined ? {} : { detail }),
+        ...(canHide && !redactor.isClean(JSON.stringify(body), Object.values(body)) ? { message: '已隐去' } : body),
       }
     })
 }

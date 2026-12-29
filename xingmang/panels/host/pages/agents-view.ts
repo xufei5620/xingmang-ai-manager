@@ -1,5 +1,6 @@
 import type { AgentsSnapshot, AgentToolFailure, AgentToolId, AgentToolSnapshot, AgentToolStatus } from '../../../core/agents-contract'
 import type { DesktopPlatform } from '../../app/types'
+import { agentChatProvider } from '../../pages/agents/agents-state'
 import type { AgentCover, AgentFailure, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
 import { describeFailure, describeInstall, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
@@ -10,16 +11,14 @@ interface AgentLook {
   readonly group: AgentTool['group']
   readonly logo: ProviderLogoName
   readonly cover?: AgentCover
-  /** 首页对话里是哪一家。没有的，「开始使用」打开它自己的窗口或终端。 */
-  readonly chatProviderId?: string
   /** 这家自己的账号叫什么。 */
   readonly official?: string
 }
 
 export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
-  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek', chatProviderId: 'dsh' },
-  codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', chatProviderId: 'codex', official: 'ChatGPT 账号' },
-  claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', chatProviderId: 'claude', official: 'Claude 账号' },
+  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
+  codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
+  claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
   'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
@@ -34,7 +33,7 @@ export function isAgentToolId(id: string): id is AgentToolId {
 
 /** 首页对话里的这一家，在「AI 智能体」是哪张卡片。 */
 export function findAgentToolId(chatProviderId: string): AgentToolId | undefined {
-  return Object.keys(agentLooks).filter(isAgentToolId).find((id) => agentLooks[id].chatProviderId === chatProviderId)
+  return Object.keys(agentLooks).filter(isAgentToolId).find((id) => agentLooks[id].group === 'command-line' && agentChatProvider(id) === chatProviderId)
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
@@ -85,7 +84,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
 
 export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform): AgentTool[] {
   return snapshot.tools.map((tool) => {
-    const { official: _official, chatProviderId, ...look } = agentLooks[tool.id]
+    const { official: _official, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
     const listed = tool.modelId === null ? [] : [...new Set([tool.modelId, ...models[tool.id] ?? []])]
     return {
@@ -100,7 +99,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       locationLabel: tool.locationLabel ?? undefined,
       canOpenLocation: tool.canOpenLocation,
       // DeepSeek 只在对话里用，没有自己的终端界面。
-      canOpenInTerminal: chatProviderId !== undefined && tool.id !== 'deepseek',
+      canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
     }

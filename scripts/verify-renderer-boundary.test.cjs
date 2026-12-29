@@ -61,6 +61,8 @@ const valueImportable = [
   // Codex「DeepSeek 开放平台」来源的地址、两个型号、创建密钥那一页、密钥格式和五句报错，主进程和配置框共用一份；
   // 只 import pasted-api-key。
   'electron/deepseek-platform',
+  // 客服复制和主进程报告共用文本核对，仅依赖 redaction-patterns 和 wrapped-secrets。
+  'electron/diagnostic-bundle/redactor',
   // 更新因磁盘空间不够没下时那句话，系统通知与首页气泡、更新页共用一份（第二十二批 2）。
   'electron/disk-space-copy',
   // 注册验证码去空白、换半角、6 位十六进制转小写，注册框提交前与主进程收注册请求共用一份（表单 F8）；文件本身什么都不 import。
@@ -107,6 +109,8 @@ const valueImportable = [
   'electron/ui-page-names',
   'electron/usage-date-range',
   'electron/versions',
+  // 编码文本只用浏览器和 Node 共用的字节转换，直接依赖只有 redaction-patterns。
+  'electron/wrapped-secrets',
   // 视频剪辑「一句话出片」的分镜上限和读回答，主进程和剪辑页共用一份；文件本身什么都不 import。
   'electron/video-studio-plan',
 ]

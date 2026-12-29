@@ -11,6 +11,7 @@ import { createCanvasRunService, type CanvasRunPublication } from './canvas-run-
 import type { CanvasNodeExecutionContext } from './canvas-run-engine'
 import { CanvasRunStore } from './canvas-run-store'
 import type { CanvasRunAsset, CanvasRunCacheEntry, CanvasRunGraph, CanvasRunRecord, CanvasRunScope } from './canvas-run-contract'
+import { until } from './until.test-support'
 
 function workflow(): CanvasRunGraph {
   return {
@@ -222,7 +223,7 @@ describe('createCanvasRunService', () => {
         return (run?.events ?? []).filter((event) => event.type === 'node-stage' && event.progress === 30)
       }
 
-      await vi.waitFor(async () => expect(progressEvents(await service.getRun(7, 'run-progress'))).toHaveLength(1))
+      await until(async () => expect(progressEvents(await service.getRun(7, 'run-progress'))).toHaveLength(1))
       expect(runOnDisk()?.nodes[0].state).toBe('running')
       expect(progressEvents(runOnDisk())).toHaveLength(0)
 
@@ -274,7 +275,7 @@ describe('createCanvasRunService', () => {
         return state.runs.find((run) => run.runId === 'run-quit')?.nodes[0].latestProgress
       }
 
-      await vi.waitFor(async () => expect((await service.getRun(7, 'run-quit'))?.nodes[0].latestProgress).toBe(45))
+      await until(async () => expect((await service.getRun(7, 'run-quit'))?.nodes[0].latestProgress).toBe(45))
       expect(progressOnDisk()).toBeUndefined()
 
       await service.flush()
@@ -355,7 +356,7 @@ describe('createCanvasRunService', () => {
       service.start({ userId: 7, ownerId: 10, graphRevision: revision, graph, scope: { kind: 'all' } }),
       service.start({ userId: 7, ownerId: 20, graphRevision: revision, graph, scope: { kind: 'all' } }),
     ])
-    await vi.waitFor(() => expect(gates.size).toBe(2))
+    await until(() => expect(gates.size).toBe(2))
     expect(service.cancelOwner(10)).toBe(1)
     gates.get(20)?.()
     await expect(first.promise).resolves.toMatchObject({ status: 'cancelled' })
@@ -376,10 +377,10 @@ describe('createCanvasRunService', () => {
     expect(service.hasActiveRuns()).toBe(false)
     const run = await service.start({ userId: 7, ownerId: 10, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
     expect(service.hasActiveRuns()).toBe(true)
-    await vi.waitFor(() => expect(gate.finish).toBeDefined())
+    await until(() => expect(gate.finish).toBeDefined())
     gate.finish?.()
     await expect(run.promise).resolves.toMatchObject({ status: 'succeeded' })
-    await vi.waitFor(() => expect(service.hasActiveRuns()).toBe(false))
+    await until(() => expect(service.hasActiveRuns()).toBe(false))
   })
 
   it('requires the current account when cancelling a run owned by a shared canvas sender', async () => {
@@ -402,7 +403,7 @@ describe('createCanvasRunService', () => {
       graph,
       scope: { kind: 'all' },
     })
-    await vi.waitFor(() => expect(release).toBeDefined())
+    await until(() => expect(release).toBeDefined())
     expect(service.cancel(handle.runId, 10, 8)).toBe(false)
     expect(service.cancel(handle.runId, 10, 7)).toBe(true)
     release?.()
@@ -420,7 +421,7 @@ describe('createCanvasRunService', () => {
     }
     const service = createCanvasRunService({ store: memoryStore(), randomUUID: () => 'run-frame', executors, preparations: { complete } })
     const handle = await service.start({ userId: 7, ownerId: 10, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
-    await vi.waitFor(() => expect(release).toBeDefined())
+    await until(() => expect(release).toBeDefined())
     const completion = { runId: handle.runId, operationId: 'attempt-1', kind: 'frame' as const, outcome: 'failed' as const }
 
     const refusal = '该帧不在等待中，可能已超时或运行已停止'
@@ -433,7 +434,7 @@ describe('createCanvasRunService', () => {
 
     release?.()
     await expect(handle.promise).resolves.toMatchObject({ status: 'succeeded' })
-    await vi.waitFor(() => expect(service.hasActiveRuns()).toBe(false))
+    await until(() => expect(service.hasActiveRuns()).toBe(false))
     await expect(service.completePreparation(7, 10, completion)).rejects.toThrow(refusal)
     expect(complete).toHaveBeenCalledTimes(1)
 
@@ -467,8 +468,8 @@ describe('createCanvasRunService', () => {
     }
     const service = createCanvasRunService({ store, randomUUID: () => 'run-image', executors })
     const handle = await service.start({ userId: 7, ownerId: 10, projectId: preparation.projectId, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
-    await vi.waitFor(() => expect(release).toBeDefined())
-    await vi.waitFor(async () => expect((await service.listRuns(7))[0]?.imagePreparations).toEqual([preparation]))
+    await until(() => expect(release).toBeDefined())
+    await until(async () => expect((await service.listRuns(7))[0]?.imagePreparations).toEqual([preparation]))
     expect(await service.getRun(7, 'run-image')).toMatchObject({ imagePreparations: [preparation] })
     expect((await service.listRuns(7, preparation.projectId))[0].imagePreparations).toEqual([preparation])
     expect((await service.listRuns(8))[0]).not.toHaveProperty('imagePreparations')
@@ -476,7 +477,7 @@ describe('createCanvasRunService', () => {
 
     release?.()
     await expect(handle.promise).resolves.toMatchObject({ status: 'succeeded' })
-    await vi.waitFor(() => expect(service.hasActiveRuns()).toBe(false))
+    await until(() => expect(service.hasActiveRuns()).toBe(false))
     expect((await service.listRuns(7))[0]).not.toHaveProperty('imagePreparations')
     // Whatever a record read back from the file says is never handed on.
     store.runs[0] = { ...store.runs[0], status: 'running', imagePreparations: [preparation] }
@@ -513,7 +514,7 @@ describe('createCanvasRunService', () => {
     const second = await service.start({
       userId: 7, ownerId: 9, projectId: 'project-a', graphRevision: revision, graph, scope: { kind: 'to-node', nodeId: 'right' },
     })
-    await vi.waitFor(() => expect(gates.size).toBe(2))
+    await until(() => expect(gates.size).toBe(2))
 
     await expect(service.start({
       userId: 7, ownerId: 9, projectId: 'project-a', graphRevision: revision, graph, scope: { kind: 'to-node', nodeId: 'left' },
@@ -1001,7 +1002,7 @@ describe('canvas run download recovery', () => {
       service.subscribe((publication) => { if (publication.event.type === 'run-download-held') published.push(publication) })
       const graph = pictureWorkflow()
       const handle = await service.start({ userId: 7, ownerId: 9, projectId, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
-      await vi.waitFor(() => expect(dispatched).toBeTypeOf('string'))
+      await until(() => expect(dispatched).toBeTypeOf('string'))
       handle.cancel()
       // The picture came back after the stop but did not download; the link is held.
       held.add(dispatched)
@@ -1052,7 +1053,7 @@ describe('canvas run download recovery', () => {
     await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: 'older-run', nodeId: 'text' })).resolves.toEqual(busy)
     // A running run is never marked, whatever is held.
     expect((await service.listRuns(7))[0].nodes[0]).not.toHaveProperty('recoverableDownload')
-    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    await until(() => expect(release).toBeTypeOf('function'))
     release()
     await handle.promise
     expect(heldDownloads.retryDownload).not.toHaveBeenCalled()

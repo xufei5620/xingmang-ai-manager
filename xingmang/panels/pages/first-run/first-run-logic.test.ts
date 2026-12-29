@@ -22,10 +22,28 @@ function pendingSend(patch: Partial<FirstRunPendingSendSnapshot>): FirstRunPendi
 }
 
 describe('reading the install state', () => {
+  it('passes the host problem code only for a failed installation and never derives it from the message', () => {
+    const problemCode = 'P01-ds-dl-cut'
+    const failed = installState({ phase: 'failed', failureKind: 'network', customerMessage: '网络连接中断' })
+    expect(readInstallView({ ...failed, problemCode }, false)).toEqual({ status: 'failed', failure: 'network', percent: null, problemCode })
+    expect(readInstallView(failed, false)).not.toHaveProperty('problemCode')
+    expect(readInstallView({ ...failed, phase: 'ready', problemCode }, false)).toEqual({ status: 'ready' })
+  })
+
   it('keeps the pending cancellation visible on the home page', () => {
     const view = readInstallView(installState({ phase: 'installing-runtime', step: 'cancelling' }), false)
     expect(view).toEqual({ status: 'installing', stage: 'cancelling', percent: null })
     expect(describeStage('cancelling')).toBe('已取消，正在等待系统安装结束')
+  })
+
+  it('uses only a host timeout flag for the network timeout wording', () => {
+    const failed = installState({ phase: 'failed', failureKind: 'network', retryable: true, networkTimeout: true })
+    const view = readInstallView(failed, false)
+    expect(view).toMatchObject({ status: 'failed', failure: 'network', networkTimeout: true })
+    expect(describeInstall(view!, 'Codex', 'windows').title).toContain('连接超时')
+    const older = installState({ phase: 'failed', failureKind: 'network', problemCode: 'P01-cx-dl-time', customerMessage: 'ETIMEDOUT 连接超时' })
+    expect(describeInstall(readInstallView(older, false)!, 'Codex', 'windows').title).toBe('网络连接中断')
+    expect(readInstallView({ ...failed, phase: 'ready' }, false)).toEqual({ status: 'ready' })
   })
 
   it('shows a percentage only when the main process really has one', () => {
@@ -68,7 +86,10 @@ describe('reading the install state', () => {
 })
 
 describe('install wording', () => {
-  const failures: InstallFailure[] = ['network', 'blocked', 'disk', 'authorization', 'administrator', 'damaged', 'unknown']
+  const failures: InstallFailure[] = [
+    'network', 'blocked', 'disk', 'authorization', 'administrator', 'damaged', 'unknown',
+    'file-busy', 'file-access', 'permission-check', 'permission-timeout', 'runtime-timeout',
+  ]
   const views: InstallView[] = [
     { status: 'missing' }, { status: 'queued' }, { status: 'installing', stage: 'runtime', percent: null }, { status: 'needs-authorization' },
     { status: 'authorizing' }, { status: 'restart' }, { status: 'ready' }, ...failures.map((failure) => ({ status: 'failed', failure, percent: null }) as const),

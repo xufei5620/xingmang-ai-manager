@@ -672,11 +672,14 @@ describe('codex history', () => {
       'user:停下',
       'assistant: [stopped]',
       'user:余额不够',
-      'assistant: [failed insufficient-balance]',
+      'assistant: [failed]',
       'user:没收尾',
       'assistant: [stopped app-restarted]',
     ])
     expect(result.data).toMatchObject({ title: '你好', modelId: 'gpt-x', updatedAt: AT, incomplete: false })
+    // A tool's usage limit alone says nothing about the customer's balance.
+    expect(result.data.messages[9]?.failure).toMatchObject({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'retry' })
+    expect(result.data.messages[9]?.failure?.customerMessage).not.toContain('充值')
     expect(result.data.messages[0]!.attachments).toEqual([expect.objectContaining({ name: '说明[1].txt', kind: 'text', sizeBytes: 15 })])
     expect(result.data.messages[2]!.activity).toMatchObject({ command: 'ls', output: 'b\n', durationMs: 7 })
     expect(result.data.messages[5]!.fileChanges).toMatchObject({

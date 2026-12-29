@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { AgentInstallFailureReason } from '../../../core/agents-contract'
 import type { FirstRunInstallState } from '../../../core/first-run-contract'
 import { describeInstall, readInstallView } from '../../pages/first-run/install-copy'
-import { agentLooks, blankSnapshot, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
+import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
   it('shows every tool as unread instead of checking forever when the first read fails', () => {
@@ -40,6 +40,11 @@ describe('agents page view', () => {
     ['administrator-required', { failureKind: 'elevation-declined', retryable: false }, '需要管理员账号', '重试'],
     ['disk-space', { failureKind: 'disk-space' }, '磁盘空间不足', '重试'],
     ['antivirus-or-permission', { failureKind: 'antivirus-or-permission' }, '安装文件被安全软件拦截', '重试'],
+    ['file-access', { failureKind: 'file-access' }, '无法访问安装文件', '重试'],
+    ['file-busy', { failureKind: 'file-busy' }, '安装文件被占用', '重试'],
+    ['permission-check', { failureKind: 'permission-check' }, '无法确认安装目录权限', '重试'],
+    ['permission-timeout', { failureKind: 'permission-timeout' }, '核对安装权限超时', '重试'],
+    ['runtime-timeout', { failureKind: 'runtime-timeout' }, '检查运行环境超时', '重试'],
     ['integrity-or-trust', { failureKind: 'integrity-or-trust' }, '安装文件不完整', '重试'],
     ['needs-restart', { phase: 'needs-restart' }, '需要重启电脑', undefined],
   ])('words a failed install (%s) exactly like the home page does', (reason, state, title, retryLabel) => {
@@ -72,6 +77,9 @@ describe('agents page view', () => {
   it('offers the terminal only for tools that start on the home page and have one', () => {
     const tools = toAgentTools(blankSnapshot('unknown'), {}, 'windows')
     expect(tools.filter(({ canOpenInTerminal }) => canOpenInTerminal).map(({ id }) => id)).toEqual(['codex', 'claude'])
+    expect(findAgentToolId('codex')).toBe('codex')
+    expect(findAgentToolId('dsh')).toBe('deepseek')
+    expect(findAgentToolId('grok')).toBeUndefined()
   })
 
   it('only accepts tools it knows', () => {

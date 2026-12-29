@@ -101,12 +101,14 @@ describe('going back to a folder whose disk was away', () => {
     expect(f.relay).toHaveBeenCalledTimes(2)
   })
 
+  // Every picture and every move checks some fifteen thousand paths, a second or
+  // two each on a slow Windows disk: a story told in one test ran past the time
+  // limit there (#2755), so going back and forth is told in the next one.
   it('shows the works of both folders, each once', async () => {
     const f = await twoDisks()
     await f.draw('旧一')
     f.relay.mockRejectedValueOnce(lost())
     await f.draw('旧的没查清')
-    await f.draw('旧二')
     await f.lose(f.first, f.second)
     await f.draw('新一')
     await f.draw('新二')
@@ -114,17 +116,31 @@ describe('going back to a folder whose disk was away', () => {
     await f.plug(f.first)
     await f.restart()
     await f.move(f.first)
-    const both = { turns: ['旧一 done', '旧的没查清 unconfirmed', '旧二 done', '新一 done', '新二 done'], assets: ['新二', '新一', '旧二', '旧一'] }
+    const both = { turns: ['旧一 done', '旧的没查清 unconfirmed', '新一 done', '新二 done'], assets: ['新二', '新一', '旧一'] }
     expect(await f.shown()).toEqual(both)
     const page = dataOf(await f.service.listAssets({ limit: 50 }))
     for (const { assetId } of page.assets) expect(await f.service.getAssetImage({ assetId, size: 'thumbnail' })).toMatchObject({ ok: true })
     // What the version before the last change was, stays one that knows nearly everything.
     expect(readJson(f.list(f.first, 'library.json.bak')).assets).toHaveLength(2)
-    // Back and forth once more: nothing twice, nothing gone.
+    expect(f.relay).toHaveBeenCalledTimes(4)
+  })
+
+  it('has nothing twice and nothing gone after going back and forth once more', async () => {
+    const f = await twoDisks()
+    f.relay.mockRejectedValueOnce(lost())
+    await f.draw('旧的没查清')
+    await f.draw('旧一')
+    await f.lose(f.first, f.second)
+    await f.draw('新一')
+    await f.plug(f.first)
+    await f.restart()
+    await f.move(f.first)
+    const both = { turns: ['旧的没查清 unconfirmed', '旧一 done', '新一 done'], assets: ['新一', '旧一'] }
+    expect(await f.shown()).toEqual(both)
     await f.move(f.second)
     await f.move(f.first)
     expect(await f.shown()).toEqual(both)
-    expect(f.relay).toHaveBeenCalledTimes(5)
+    expect(f.relay).toHaveBeenCalledTimes(3)
   })
 
   it('does not bring back what was put away, and undoing it still works', async () => {

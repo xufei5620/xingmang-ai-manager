@@ -31,7 +31,7 @@ export interface FeedbackSupport {
   identity: string
   lastFailure?: string
   open: () => void
-  copyIdentity: () => void
+  copyIdentity: () => Promise<boolean> | void
 }
 /** sequence 每次加一：已经在那个页签上、再点一次「查看日志」也照样清掉筛选、选好来源。 */
 export interface FeedbackRequest {

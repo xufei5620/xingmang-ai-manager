@@ -70,6 +70,7 @@ export type AutomationFailureReason =
   | 'insufficient-balance'
   | 'ai-unavailable'
   | 'ai-busy'
+  | 'conversation-in-use'
   | 'tool-exited'
   | 'folder-unavailable'
   | 'app-restarted'
@@ -97,6 +98,8 @@ export interface AutomationRunView {
   readonly trigger: 'schedule' | 'catch-up' | 'trial'
   readonly status: AutomationRunStatus
   readonly failureReason: AutomationFailureReason | null
+  /** 确认因安装更新而停下，回来时更新没装成。只用于「已停止」的提示，不授权重发。 */
+  readonly updateInterrupted?: true
   readonly pauseReason: AutomationPauseReason | null
   readonly skipReason: AutomationSkipReason | null
   /** 完成后回答的第一句；没有就是空字符串。 */

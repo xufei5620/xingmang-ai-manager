@@ -83,8 +83,14 @@ function isCredentialFailure(error: unknown): boolean {
   return new RegExp(`${credential}.{0,24}${invalid}|${invalid}.{0,24}${credential}`, 'i').test(message)
 }
 
+// Match the four visible characters in the settings list. Never use a short
+// or malformed credential itself as the label when its tail is unavailable.
+export function chatKeyDisplayTail(key: string): string | undefined {
+  return key.length >= 16 && /^[a-zA-Z0-9_-]{4}$/.test(key.slice(-4)) ? key.slice(-4) : undefined
+}
+
 export class ChatKeyQuotaExhaustedError extends Error {
-  constructor() {
+  constructor(readonly keyTail?: string) {
     super(chatKeyQuotaExhaustedMessage)
     this.name = 'ChatKeyQuotaExhaustedError'
   }
@@ -158,7 +164,7 @@ export function createChatCredentialCoordinator(options: {
       } catch (error) {
         // 这把聊天 Key 自己设的上限用完了：换一把新的会悄悄绕过它，所以停在这里。
         if (isKeyQuotaExhaustedMessage(error instanceof Error ? error.message : String(error))) {
-          throw new ChatKeyQuotaExhaustedError()
+          throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
         }
         if (!isCredentialFailure(error)) throw error
         // new-api 用到 0 之后回的 401 和 Key 被删一样，只能去密钥列表里认一下。
@@ -169,7 +175,7 @@ export function createChatCredentialCoordinator(options: {
             throw new Error(chatKeyStatusUnknownMessage)
           })
         assertSameSession(accountService, userId, revision)
-        if (capUsedUp) throw new ChatKeyQuotaExhaustedError()
+        if (capUsedUp) throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
         // A revoked/expired server key must not poison the local cache. The
         // normal provision flow below reuses another usable key or creates a
         // replacement, and the new secret is encrypted back into the store.

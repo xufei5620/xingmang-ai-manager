@@ -10,7 +10,7 @@ import { messageEntries, messagesNow } from './messages'
 export { sidebarApps, sidebarEntries } from '../app/navigation'
 
 // 界面稿里的示例数据，只给截图比对和离线预览用，正式界面不许引用这个目录。
-export const sidebarAccount: SidebarAccount = { name: 'Alex', balance: '128.50', unreadCount: 2 }
+export const sidebarAccount: SidebarAccount = { name: 'Alex', balance: '128.50' }
 export const lowBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: '0.86', balanceLow: true }
 export const unreadBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: null }
 export const loadingBalanceAccount: SidebarAccount = { ...unreadBalanceAccount, balanceLoading: true }
@@ -33,6 +33,9 @@ export const announcement: Announcement = {
   imageTitle: '想做什么，交给星芒',
   actionLabel: '立即体验',
 }
+
+/** 窗口顶上那一行公告。 */
+export const sampleNews = '系统维护：1 月 3 日 02:00 至 04:00 暂停服务'
 
 export const searchEntries: ReadonlyArray<SearchEntry> = [
   ...pageSearchEntries,

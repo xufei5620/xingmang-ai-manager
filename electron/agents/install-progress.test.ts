@@ -8,6 +8,16 @@ import { customerSentence, describeInstallFailure, keepForward, progressChange }
 const codex = { kind: 'cli', provider: 'codex' } as const
 
 describe('install progress', () => {
+  it('hides cancellation through the system download and restores it for the official fallback', () => {
+    const target = { kind: 'external', tool: 'claudeDesktop' } as const
+    const change = (cancellable: boolean, percent: number | null) => progressChange(target, 'external-clients:install-progress', {
+      tool: target.tool, phase: 'downloading', switchedToOfficial: percent !== null, percent, cancellable,
+    })
+    expect(change(false, null)).toEqual({ kind: 'running', step: 'install', percent: null, cancellable: false })
+    expect(keepForward('install', change(true, 0)!)).toMatchObject({ step: 'official-download', percent: 0, cancellable: true })
+    expect(keepForward('install', change(true, 42)!)).toMatchObject({ step: 'official-download', percent: 42, cancellable: true })
+  })
+
   it('reports real Claude Desktop fallback progress only on the official download', () => {
     const target = { kind: 'external', tool: 'claudeDesktop' } as const
     const afterSwitch = (percent: number | null, switchedToOfficial = true) => keepForward('install', progressChange(
@@ -25,7 +35,9 @@ describe('install progress', () => {
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'download', message: '' })).toEqual({ kind: 'running', step: 'download', percent: null })
     expect(progressChange(codex, 'cli:install-progress', { provider: 'codex', stage: 'verify', message: '' })).toMatchObject({ step: 'install' })
     expect(progressChange({ kind: 'codex-desktop' }, 'desktop:codex-install-progress', { phase: 'installing', percent: 80 })).toMatchObject({ step: 'install', cancellable: false })
-    expect(progressChange({ kind: 'antigravity', target: 'cli' }, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toMatchObject({ percent: 5, cancellable: false })
+    const agy = { kind: 'antigravity', target: 'cli' } as const
+    expect(progressChange(agy, 'antigravity:install-progress', { target: 'cli', phase: 'downloading', percent: 5 })).toEqual({ kind: 'running', step: 'download', percent: 5 })
+    expect(progressChange(agy, 'antigravity:install-progress', { target: 'cli', phase: 'installing' })).toMatchObject({ step: 'install', cancellable: false })
   })
 
   // 真的 Codex 安装就是这个顺序：查版本、装运行环境、下载、写入，第一个源不行时再换源下载一遍。
@@ -94,7 +106,7 @@ describe('install progress', () => {
     ['DeepSeek Harness 安装失败：国内 npm 镜像：下载源出错；npm 官方源：下载源出错（错误码 E429）。', 'network'],
     ['已取消管理员授权，未安装 Node.js', 'elevation-declined'],
     ['此 Windows 账号没有管理员权限，请使用管理员账号登录', 'administrator-required'],
-    ['EPERM: operation not permitted, rename', 'antivirus-or-permission'],
+    ['EPERM: operation not permitted, rename', 'file-access'],
     ['请重启电脑后再安装', 'needs-restart'],
   ])('sorts %s the way the home page does', (raw, reason) => {
     expect(describeInstallFailure(new Error(raw), 'install', codex)).toMatchObject({ kind: 'failed', task: 'install', reason })
@@ -107,8 +119,23 @@ describe('install progress', () => {
     const kept = describeInstallFailure(running, 'install', { kind: 'external', tool: 'workbuddy' })
     expect(kept).toMatchObject({ title: '安装未完成', detail: running.message })
     expect(kept.reason).toBeUndefined()
-    expect(describeInstallFailure(new Error('EPERM: rename'), 'install', { kind: 'external', tool: 'workbuddy' }).reason).toBe('antivirus-or-permission')
+    expect(describeInstallFailure(new Error('EPERM: rename'), 'install', { kind: 'external', tool: 'workbuddy' }).reason).toBe('file-access')
     expect(describeInstallFailure(new Error('Codex 正在运行，文件被占用，请先关闭它再试'), 'update', codex)).toMatchObject({ title: '更新未完成', detail: 'Codex 正在运行，文件被占用，请先关闭它再试' })
+  })
+
+  it.each([
+    ['EBUSY: rename C:\\Users\\private', 'file-busy', '占用'],
+    ['EPERM: rename C:\\Users\\private', 'file-access', '访问'],
+    ['无法确认 DeepSeek Harness 安装目录权限', 'permission-check', '权限'],
+    ['DeepSeek Harness 安装目录权限核对超时', 'permission-timeout', '超时'],
+    ['DeepSeek Harness 运行环境版本检查超时', 'runtime-timeout', '运行环境'],
+  ])('keeps the local DeepSeek failure on both pages without guessing a cause (%#)', (raw, reason, word) => {
+    const error = new Error(raw)
+    const failure = describeInstallFailure(error, 'install', { kind: 'deepseek' })
+    expect(failure.reason).toBe(reason)
+    expect(classifyInstallFailure(error)).toEqual({ restart: false, kind: reason })
+    expect(failure.detail).toContain(word)
+    expect(failure.detail).not.toMatch(/安全软件|网络|private|EPERM|EBUSY/)
   })
 
   it('never puts English, technical words, or local paths on screen', () => {

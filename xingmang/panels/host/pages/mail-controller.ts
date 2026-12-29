@@ -1,5 +1,5 @@
 import type {
-  MailAppState, MailBody, MailDomainService, MailRef, MailReminder, MailReport, MailSettingsChange,
+  MailAppState, MailBody, MailDomainService, MailProviderId, MailRef, MailReminder, MailReport, MailSettingsChange,
 } from '../../../core/mail-contract'
 import { describeDay } from '../../pages/mail/mail-view'
 import { createReplyWorkStore, type ReplyWorkStore } from '../../pages/mail/reply-work'
@@ -9,15 +9,30 @@ import type { UiDomainApi } from '../bridge'
 
 export type MailApi = UiDomainApi<MailDomainService>
 
+interface MailConnection { readonly mailboxId: string }
+
 /** 换一页再回来还在的那些：停在哪一屏、写到一半的回信。换了人就是另一份。 */
 export interface MailPageMemory {
   view: MailView
   readonly replyWork: ReplyWorkStore
+  /** 首次连接跨页、跨登录续期。只记哪家在等，不存邮箱地址和授权码。 */
+  connecting: MailProviderId | null
+  connectionPage?: {
+    recheck(): Promise<void>
+    finish(failure?: string): void
+  }
+  /** 去别页再回来时也要能认出断开的邮箱，保留其余邮箱的草稿。 */
+  readonly connections: Map<string, MailConnection>
+  readonly draftOwners: Map<string, string>
 }
 
 export interface MailSnapshot {
   readonly state: MailAppState | null
   readonly stateFailure: string | null
+  /** 只让当前页保住原表单。未核实连接结果前，不能拿这份旧状态发起操作。 */
+  readonly unconfirmedSetup: MailAppState | null
+  readonly connectionFailure: string | null
+  readonly connecting: MailProviderId | null
   readonly view: MailView
   readonly report: MailReport | null
   readonly reportFailure: string | null
@@ -57,7 +72,7 @@ const lostStart = '未能确认是否已开始，请先查看汇报'
 const lostAnswer = '未收到结果，可能已扣费。再次点击将重新发送并扣费。'
 
 export function createMailPageMemory(): MailPageMemory {
-  return { view: latestView, replyWork: createReplyWorkStore() }
+  return { view: latestView, replyWork: createReplyWorkStore(), connecting: null, connections: new Map(), draftOwners: new Map() }
 }
 
 async function settle<T>(call: Promise<Reply<T>>, fallback = lostReply): Promise<Reply<T>> {
@@ -77,11 +92,14 @@ export function createMailController(options: MailControllerOptions): MailContro
   const listeners = new Set<() => void>()
   const reports = new Map<string, MailReport>()
   const bodies = new Map<string, MailBody>()
-  const reading = new Set<string>()
+  const disconnected = new Set<string>()
+  let reading = new Set<string>()
   let isRunning = false
-  let hasHeardState = false
+  let readingState: symbol | undefined
   let state: MailAppState | null = null
   let stateFailure: string | null = null
+  let unconfirmedSetup: MailAppState | null = null
+  let connectionFailure: string | null = null
   let reportFailure: { readonly id: string; readonly message: string } | null = null
   let bodyFailure: { readonly id: string; readonly message: string } | null = null
   /** 改设置一个接一个存，每次都带上刚存好的版本号。 */
@@ -101,11 +119,12 @@ export function createMailController(options: MailControllerOptions): MailContro
   function buildSnapshot(): MailSnapshot {
     const reportId = shownReportId()
     const mailId = shownMailId()
+    const report = reportId === null ? null : reports.get(reportId) ?? null
     return {
-      state, stateFailure, view: memory.view,
-      report: reportId === null ? null : reports.get(reportId) ?? null,
+      state, stateFailure, unconfirmedSetup, connectionFailure, view: memory.view, connecting: memory.connecting,
+      report,
       reportFailure: reportFailure?.id === reportId ? reportFailure?.message ?? null : null,
-      body: mailId === null ? null : bodies.get(mailId) ?? null,
+      body: mailId !== null && report?.items.some((mail) => mail.mailId === mailId) ? bodies.get(mailId) ?? null : null,
       bodyFailure: bodyFailure?.id === mailId ? bodyFailure?.message ?? null : null,
     }
   }
@@ -121,19 +140,57 @@ export function createMailController(options: MailControllerOptions): MailContro
     const reportId = shownReportId()
     const mailId = shownMailId()
     if (reportId === null) return
-    if (!reports.has(reportId) && reportFailure?.id !== reportId) void readReport(reportId)
-    else if (mailId !== null && reports.has(reportId) && !bodies.has(mailId) && bodyFailure?.id !== mailId) void readBody({ reportId, mailId })
+    const report = reports.get(reportId)
+    if (!report && reportFailure?.id !== reportId) void readReport(reportId)
+    else if (mailId !== null && report?.items.some((mail) => mail.mailId === mailId) && !bodies.has(mailId) && bodyFailure?.id !== mailId) void readBody({ reportId, mailId })
+  }
+
+  function mailboxOf(mailId: string): string | undefined {
+    for (const report of reports.values()) {
+      const mail = report.items.find((item) => item.mailId === mailId)
+      if (mail) return mail.mailboxId
+    }
+    return memory.draftOwners.get(mailId)
+  }
+
+  /** 汇报换掉或离开页面时，只有写过回信的才需要跨页面记住归属。 */
+  function releaseReport(reportId: string): void {
+    const report = reports.get(reportId)
+    if (!report) return
+    for (const { mailId, mailboxId } of report.items) {
+      const { chosen, instruction } = memory.replyWork.get(mailId)
+      if (chosen !== null || instruction) memory.draftOwners.set(mailId, mailboxId)
+      else memory.draftOwners.delete(mailId)
+    }
+    reports.delete(reportId)
+  }
+
+  function cacheReport(report: MailReport): boolean {
+    if (report.items.some(({ mailboxId }) => disconnected.has(mailboxId))) return false
+    releaseReport(report.reportId)
+    reports.set(report.reportId, report)
+    return true
+  }
+
+  function clearContent(): void {
+    // 同一编号下可能是多个邮箱的信。换一组在读记录，让旧请求既不能写回来，也不挡重读。
+    reading = new Set()
+    for (const id of reports.keys()) releaseReport(id)
+    bodies.clear()
+    reportFailure = null
+    bodyFailure = null
   }
 
   async function readReport(reportId: string): Promise<void> {
-    if (reading.has(reportId)) return
-    reading.add(reportId)
+    const batch = reading
+    if (batch.has(reportId)) return
+    batch.add(reportId)
     const result = await settle(api.getReport({ reportId }), '未能读取汇报，请重试')
-    reading.delete(reportId)
-    if (!isRunning) return
+    batch.delete(reportId)
+    if (!isRunning || batch !== reading) return
     // 读的时候已经听到新的了，慢的这份不盖上去。
     if (result.ok) {
-      if (!reports.has(reportId)) reports.set(reportId, result.data)
+      if (!reports.has(reportId) && !cacheReport(result.data)) reportFailure = { id: reportId, message: '汇报内容已变化，请重新读取' }
     } else if (result.error.code === 'REPORT_NOT_FOUND' && memory.view.screen === 'report' && memory.view.reportId === reportId) memory.view = { ...memory.view, reportId: null }
     else reportFailure = { id: reportId, message: result.error.customerMessage }
     publish()
@@ -142,21 +199,48 @@ export function createMailController(options: MailControllerOptions): MailContro
 
   async function readBody(mail: MailRef): Promise<void> {
     const { mailId } = mail
-    if (reading.has(mailId)) return
-    reading.add(mailId)
+    const batch = reading
+    if (batch.has(mailId)) return
+    batch.add(mailId)
     const result = await settle(api.readMail(mail), '未能读取这封邮件，请重试')
-    reading.delete(mailId)
-    if (!isRunning) return
+    batch.delete(mailId)
+    if (!isRunning || batch !== reading) return
     if (result.ok) bodies.set(mailId, result.data)
     else if (!bodies.has(mailId)) bodyFailure = { id: mailId, message: result.error.customerMessage }
     publish()
   }
 
+  function forgetDisconnected(gone: ReadonlySet<string>): void {
+    for (const id of gone) disconnected.add(id)
+    const { view } = memory
+    if (view.screen === 'report' && view.mailId !== null) {
+      const owner = mailboxOf(view.mailId)
+      if (!owner || gone.has(owner)) memory.view = { ...view, mailId: null }
+    }
+    clearContent()
+    for (const [id, owner] of memory.draftOwners) if (gone.has(owner)) memory.draftOwners.delete(id)
+    memory.replyWork.retain(new Set(memory.draftOwners.keys()))
+  }
+
   function takeState(next: MailAppState): void {
+    readingState = undefined
     state = next
     stateFailure = null
+    unconfirmedSetup = null
+    if (next.mailboxes.length) connectionFailure = null
+    // 连接状态先落盘，随后清理有可能失败。收到状态就要清，不能等断开操作报成功。
+    const gone = new Set(memory.connections.keys())
+    for (const { mailboxId } of next.mailboxes) {
+      gone.delete(mailboxId)
+      disconnected.delete(mailboxId)
+      if (!memory.connections.has(mailboxId)) memory.connections.set(mailboxId, { mailboxId })
+    }
+    if (gone.size > 0) {
+      for (const id of gone) memory.connections.delete(id)
+      forgetDisconnected(gone)
+    }
     const listed = new Set(next.reports.map(({ reportId }) => reportId))
-    for (const reportId of reports.keys()) if (!listed.has(reportId)) reports.delete(reportId)
+    for (const reportId of reports.keys()) if (!listed.has(reportId)) releaseReport(reportId)
     const { view } = memory
     // 看着的那份被新的一份顶掉了：跟到最新的，点开的信还在就接着看。
     if (view.screen === 'report' && view.reportId !== null && !listed.has(view.reportId)) memory.view = { ...view, reportId: null }
@@ -167,7 +251,7 @@ export function createMailController(options: MailControllerOptions): MailContro
 
   function takeReport(next: MailReport): void {
     const before = reports.get(next.reportId)
-    reports.set(next.reportId, next)
+    if (!cacheReport(next)) return
     if (reportFailure?.id === next.reportId) reportFailure = null
     const mailId = shownMailId()
     const summaryOf = (report: MailReport | undefined) => report?.items.find((mail) => mail.mailId === mailId)?.summary
@@ -185,15 +269,38 @@ export function createMailController(options: MailControllerOptions): MailContro
     else notify({ text: `${text}。原汇报已清理，请到邮箱中查看` })
   }
 
-  async function readState(): Promise<void> {
-    hasHeardState = false
+  async function readState(after?: 'connect' | 'disconnect'): Promise<void> {
+    // 进页面、连接和断开后的重读共用一个标记，较早的回音不能盖掉新状态。
+    const request = Symbol()
+    readingState = request
     const result = await settle(api.getState(), '未能读取，请重试')
-    if (!isRunning || hasHeardState) return
+    if (!isRunning || readingState !== request) return
+    readingState = undefined
     if (result.ok) takeState(result.data)
     else {
+      // 连接可能已经成功。没读到新状态时只让客户重新读取，不让旧表单再连一次。
+      if (after === 'connect' && !state?.mailboxes.length) {
+        unconfirmedSetup = state
+        state = null
+      }
+      // 断开的回音丢失，又读不到现状时先收起旧内容；确认断开后才丢草稿。
+      if (after === 'disconnect') {
+        clearContent()
+        state = null
+      }
       stateFailure = result.error.customerMessage
+      if (state?.cleanupNotice) notify({ text: stateFailure })
       publish()
     }
+  }
+
+  const connectionPage = {
+    recheck: () => readState('connect'),
+    finish(failure?: string) {
+      // 旧表单的结果只在本页说明，不能排进全局提示队列，在下一次连接后才冒出来。
+      connectionFailure = state?.mailboxes.length || unconfirmedSetup ? null : failure ?? null
+      publish()
+    },
   }
 
   function show(view: MailView): void {
@@ -222,6 +329,7 @@ export function createMailController(options: MailControllerOptions): MailContro
         if (!state) return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: lostReply } }
         const result = await settle(api.updateSettings({ ...change, expectedRevision: state.settings.revision }))
         if (result.ok) {
+          if (!state) return result
           state = { ...state, settings: result.data }
           publish()
           return result
@@ -233,22 +341,31 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   /** 点的时候还在存的设置，存好了才发；没存成的（比如刚打开的过滤）不能当没事接着发。 */
-  async function afterSaving<T>(work: () => Promise<Reply<T>>, lost: string): Promise<Reply<T>> {
+  async function afterSaving<T>(work: () => Promise<Reply<T>>, lost: string, mailId?: string): Promise<Reply<T>> {
     const before = saveFailures
+    const batch = reading
+    const mailboxId = mailId === undefined ? undefined : mailboxOf(mailId)
+    const owner = mailboxId === undefined ? undefined : memory.connections.get(mailboxId)
+    // 同一邮箱重连后邮件编号可能相同，旧回信或译文不能放到新连接里。
+    const current = () => owner ? !disconnected.has(owner.mailboxId) && memory.connections.get(owner.mailboxId) === owner : batch === reading
     let waited: Promise<void> | null = null
     while (waited !== saving) {
       waited = saving
       await waited
     }
     if (saveFailures !== before) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '设置未保存，本次未发送，请重试' } }
-    return settle(work(), lost)
+    if (!current()) return { ok: false, error: { code: 'MAILBOX_NOT_FOUND', customerMessage: '邮箱连接已变化，本次未发送' } }
+    const result = await settle(work(), lost)
+    if (mailId !== undefined && !current()) return { ok: false, error: { code: 'MAILBOX_NOT_FOUND', customerMessage: '邮箱已断开，未保留本次结果，可能已扣费' } }
+    return result
   }
 
   async function startRun<T>(work: () => Promise<Reply<T>>, reportId?: string): Promise<Reply<T>> {
+    const batch = reading
     const result = await afterSaving(work, lostStart)
-    if (!result.ok && result.isLost && isRunning) {
+    if (!result.ok && result.isLost && isRunning && batch === reading) {
       // 开没开始以主进程为准，重新读一遍现状给客户看。
-      if (reportId !== undefined) reports.delete(reportId)
+      if (reportId !== undefined) releaseReport(reportId)
       await readState()
       readMissing()
     }
@@ -256,9 +373,10 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   async function begin(work: () => Promise<Reply<MailReport>>): Promise<Reply<MailReport>> {
+    const batch = reading
     const result = await startRun(work)
-    if (result.ok && isRunning) {
-      if (!reports.has(result.data.reportId)) reports.set(result.data.reportId, result.data)
+    if (result.ok && isRunning && batch === reading) {
+      if (!reports.has(result.data.reportId)) cacheReport(result.data)
       memory.view = latestView
       await readState()
     }
@@ -273,29 +391,52 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   async function changeMail(mail: MailRef, change: Parameters<MailApi['changeMail']>[0]['change']): Promise<Reply<MailReport>> {
+    const batch = reading
     const result = await settle(api.changeMail({ ...locate(mail), change }))
-    if (result.ok && isRunning) takeReport(result.data)
+    if (result.ok && isRunning && batch === reading) takeReport(result.data)
     return result
   }
 
   const actions: MailActions = {
+    clearConnectionFailure() {
+      if (connectionFailure === null) return
+      connectionFailure = null
+      publish()
+    },
     async connect(input) {
+      if (memory.connecting) return { error: '正在连接，请稍候' }
+      if (!state) return { error: '请先重新读取邮箱状态' }
+      const first = !state.enabled && state.mailboxes.length === 0
+      const form = memory.view
+      if (first) {
+        connectionFailure = null
+        memory.connecting = input.providerId
+        publish()
+      }
       const result = await settle(api.connectMailbox(input))
+      if (first) {
+        // 旧表单已经离开时，交给同一账号当前打开的页面重读。失败也不要标红后来填的内容。
+        if (result.ok || result.isLost || result.error.code === 'MAILBOX_ALREADY_CONNECTED') await memory.connectionPage?.recheck()
+        memory.connecting = null
+        const failure = !result.ok && (!isRunning || memory.view !== form) ? result.error.customerMessage : undefined
+        memory.connectionPage?.finish(failure)
+      }
       if (!result.ok) {
         const { code, customerMessage } = result.error
         return { error: customerMessage, ...(code === 'INVALID_INPUT' ? { field: 'address' } : code === 'CREDENTIAL_REJECTED' ? { field: 'credential' } : {}) }
       }
-      if (isRunning) await readState()
+      if (!first && isRunning) await readState()
       return { data: null }
     },
     async disconnect(mailboxId) {
+      const connection = memory.connections.get(mailboxId)
       const result = await settle(api.disconnectMailbox({ mailboxId }))
-      if (!result.ok) return { error: result.error.customerMessage }
-      memory.replyWork.retain(new Set([...reports.values()].flatMap(({ items }) => items.filter((mail) => mail.mailboxId !== mailboxId).map((mail) => mail.mailId))))
-      reports.clear()
-      bodies.clear()
-      if (isRunning) takeState(result.data)
-      return { data: null }
+      if (connection && memory.connections.get(mailboxId) === connection) {
+        if (result.ok && isRunning) takeState(result.data)
+        else if (result.ok) forgetDisconnected(new Set([mailboxId]))
+        else if (isRunning) await readState('disconnect')
+      }
+      return result.ok ? { data: null } : { error: result.error.customerMessage }
     },
     async readClipboard() {
       try {
@@ -322,8 +463,9 @@ export function createMailController(options: MailControllerOptions): MailContro
     setFiltered(category, filtered) { void saveSettings({ filtered: { [category]: filtered }, ...(filtered ? {} : { allowConfirmed: [category] }) }) },
     setSenderBlocked(senderId, blocked) {
       void enqueue(async () => {
+        const batch = reading
         const result = await settle(api.setSenderBlocked({ senderId, blocked }))
-        if (result.ok && state) {
+        if (result.ok && state && batch === reading) {
           state = { ...state, frequentSenders: result.data }
           publish()
         }
@@ -337,9 +479,10 @@ export function createMailController(options: MailControllerOptions): MailContro
     },
     runNow() { void begin(() => api.runNow({ clientRequestId: crypto.randomUUID() })).then(tell) },
     rerun(reportId, aiFamily) {
+      const batch = reading
       const isSwitched = reports.get(reportId)?.aiFamily !== aiFamily
       void startRun(() => api.rerun({ reportId, aiFamily, clientRequestId: crypto.randomUUID(), ...(isSwitched ? { switchConfirmed: true as const } : {}) }), reportId).then((result) => {
-        if (result.ok && isRunning && !reports.has(reportId)) takeReport(result.data)
+        if (result.ok && isRunning && batch === reading && !reports.has(reportId)) takeReport(result.data)
         tell(result)
       })
     },
@@ -361,9 +504,9 @@ export function createMailController(options: MailControllerOptions): MailContro
       const result = await changeMail(mail, { kind: 'reminder', on })
       return result.ok ? { data: null } : { error: result.error.customerMessage }
     },
-    draftReply: async (mail, source) => toAction(await afterSaving(() => api.draftReply({ ...locate(mail), source }), lostAnswer)),
+    draftReply: async (mail, source) => toAction(await afterSaving(() => api.draftReply({ ...locate(mail), source }), lostAnswer, mail.mailId)),
     async translate(mail) {
-      const result = await afterSaving(() => api.translateMail(locate(mail)), lostAnswer)
+      const result = await afterSaving(() => api.translateMail(locate(mail)), lostAnswer, mail.mailId)
       const body = bodies.get(mail.mailId)
       if (result.ok && body) {
         bodies.set(mail.mailId, { ...body, translation: result.data })
@@ -388,18 +531,20 @@ export function createMailController(options: MailControllerOptions): MailContro
     },
     start() {
       isRunning = true
+      memory.connectionPage = connectionPage
       const unsubscribe = api.subscribe((event) => {
         if (!isRunning) return
-        if (event.type === 'state') {
-          hasHeardState = true
-          takeState(event.state)
-        } else if (event.type === 'report') takeReport(event.report)
+        if (event.type === 'state') takeState(event.state)
+        else if (event.type === 'report') takeReport(event.report)
         else remind(event.reminder)
       })
       void readState()
       return () => {
         isRunning = false
+        readingState = undefined
+        if (memory.connectionPage === connectionPage) delete memory.connectionPage
         unsubscribe()
+        clearContent()
       }
     },
   }

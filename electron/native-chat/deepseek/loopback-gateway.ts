@@ -54,10 +54,15 @@ export interface DeepSeekLoopbackUpstreamTarget {
 
 export interface DeepSeekLoopbackUpstreamError {
   readonly statusCode: number
+  /** An error inside a successful HTTP response, not an HTTP rejection. */
+  readonly inStream?: true
+  /** Earlier data was not a confirmed heartbeat, including malformed or oversized lines. */
+  readonly answerStarted?: true
   readonly code?: string
   readonly kind?: string | null
   readonly message: string
-  readonly errorObject?: unknown
+  /** The full redacted response body, including the error envelope when present. */
+  readonly errorObject?: Readonly<Record<string, unknown>>
 }
 
 export interface DeepSeekLoopbackGatewayOptions {
@@ -227,12 +232,13 @@ function buildUpstreamErrorRecord(
   const rec = isPlainObject(errorObj) ? errorObj : undefined
   const code = typeof rec?.code === 'string' && rec.code.trim() ? redactSecret(rec.code.trim(), apiKey) : undefined
   const kind = typeof rec?.type === 'string' && rec.type.trim() ? redactSecret(rec.type.trim(), apiKey) : undefined
-  const detail = redactSecret(extractRelayErrorDetail(redactedParsed) || safeBody.slice(0, 512).trim(), apiKey)
+  const detail = redactSecret(extractRelayErrorDetail(redactedParsed) || safeBody.trim().slice(0, 512), apiKey)
   return {
     statusCode,
     ...(code ? { code } : {}),
     ...(kind ? { kind } : {}),
-    message: detail || `Upstream returned HTTP ${String(statusCode)}`,
+    // “Upstream” is evidence of a forwarded refusal only when the site supplied it.
+    message: detail || `HTTP ${String(statusCode)}`,
     ...(isPlainObject(redactedParsed) ? { errorObject: redactedParsed } : {}),
   }
 }
@@ -371,6 +377,7 @@ export async function startDeepSeekLoopbackGateway(
     apiKey: string | undefined,
     onUsage: (usage: NativeChatTokenUsage) => void,
     onError: (errRecord: DeepSeekLoopbackUpstreamError) => void,
+    answerStarted = false,
   ): void {
     if (!isPlainObject(parsed)) return
     if (isPlainObject(parsed.error)) {
@@ -388,6 +395,8 @@ export async function startDeepSeekLoopbackGateway(
       const status = typeof errSub?.status === 'number' ? errSub.status : 403
       onError({
         statusCode: status,
+        inStream: true,
+        ...(answerStarted ? { answerStarted: true as const } : {}),
         ...(code ? { code } : {}),
         ...(kind ? { kind } : {}),
         message: msg || 'Upstream stream error',
@@ -625,6 +634,7 @@ export async function startDeepSeekLoopbackGateway(
         }
 
         const sseDecoder = isSse ? new StringDecoder('utf8') : null
+        let answerStarted = false
         let sseBuffer = ''
         let sseLineOverflow = false
         const jsonChunks: Buffer[] = []
@@ -633,14 +643,25 @@ export async function startDeepSeekLoopbackGateway(
 
         const processSseLine = (rawLine: string) => {
           const line = rawLine.trim()
-          if (!line || !line.startsWith('data:')) return
-          const payload = line.slice(5).trim()
-          if (!payload || payload === '[DONE]') return
-          try {
-            recordUsageFromParsed(JSON.parse(payload), targetApiKey, setUsageForRequest, setErrorForRequest)
-          } catch {
-            // 忽略非 JSON SSE 行
+          const isData = line.startsWith('data:')
+          // 历史站排队保活后可能直接接普通 JSON，只认整行的错误对象，不从正文或工具参数里找。
+          if (!isData && !line.startsWith('{')) return
+          const payload = isData ? line.slice(5).trim() : line
+          if (!payload) return
+          if (payload === '[DONE]' || (!isData && Buffer.byteLength(rawLine) > maxErrorBodyBytes)) {
+            answerStarted = true
+            return
           }
+          try {
+            const parsed: unknown = JSON.parse(payload)
+            if (isPlainObject(parsed) && parsed.type === 'ping' && Object.keys(parsed).length === 1) return
+            if (isData || (isPlainObject(parsed) && isPlainObject(parsed.error))) {
+              recordUsageFromParsed(parsed, targetApiKey, setUsageForRequest, setErrorForRequest, answerStarted)
+            }
+          } catch {
+            // 无法确认前面只有保活时，后续报错不能用来提示客户充值。
+          }
+          answerStarted = true
         }
 
         await readBoundedResponseChunks(
@@ -667,12 +688,17 @@ export async function startDeepSeekLoopbackGateway(
                 while (newlineIndex !== -1) {
                   const line = sseBuffer.slice(0, newlineIndex)
                   sseBuffer = sseBuffer.slice(newlineIndex + 1)
-                  processSseLine(line)
+                  if (Buffer.byteLength(line, 'utf8') <= DEFAULT_MAX_SSE_LINE_BYTES) {
+                    processSseLine(line)
+                  } else {
+                    answerStarted = true
+                  }
                   newlineIndex = sseBuffer.indexOf('\n')
                 }
                 if (Buffer.byteLength(sseBuffer, 'utf8') > DEFAULT_MAX_SSE_LINE_BYTES) {
                   sseBuffer = ''
                   sseLineOverflow = true
+                  answerStarted = true
                 }
               }
             } else if (!jsonInspectOverflow) {

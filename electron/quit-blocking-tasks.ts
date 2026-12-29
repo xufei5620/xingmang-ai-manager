@@ -2,6 +2,7 @@ import { cliCatalog, isProviderId } from './catalog'
 import { externalClientNames, isExternalToolId } from './external-client-contract'
 import type { InstallationQueueSnapshot } from './installation-queue'
 import type { RendererRestartWork } from './ipc-contract'
+import type { PendingSupportDraft } from './ui-bridge/core/close-window-contract'
 import { updateInstallLaunchTimeoutCode, type UpdateSnapshot } from './updater'
 import { isUpdateBelowRequiredVersion } from './versions'
 
@@ -105,8 +106,19 @@ function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
   return [...counts].map(([label, count]) => `${label}还有 ${count} 项未完成`)
 }
 
+export const supportDraftLabels: Readonly<Record<PendingSupportDraft, string>> = {
+  text: '客服草稿文字',
+  screenshot: '客服截图',
+  both: '客服截图和未保存的文字',
+}
+
 function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string[] {
-  return work.flatMap(({ label, count, unsaved }) => unsaved && count > 0 ? [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`] : [])
+  return work.flatMap(({ label, count, unsaved }) => {
+    if (!unsaved || count <= 0) return []
+    // 客服截图只在内存里，没有“存好”按钮。
+    if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]
+    return [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`]
+  })
 }
 
 /** 退出、重启就没了的东西，没有时返回 null。关窗口时的系统框选了退出不再问第二遍，也用这一份（main.ts）。 */

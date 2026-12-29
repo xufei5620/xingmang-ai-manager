@@ -305,9 +305,9 @@ describe('DeepSeek loopback HTTP gateway', () => {
       readonly expectedCode: string
     }> = [
       { status: 401, body: { error: { message: `无效的令牌 ${secret}`, code: 'invalid_api_key' } }, expectedCode: 'TOOL_NOT_CONFIGURED' },
-      { status: 402, body: { error: { message: 'Payment Required', code: 'insufficient_balance' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
+      { status: 402, body: { error: { message: 'Payment Required', code: 'insufficient_balance' } }, expectedCode: 'MODEL_TEMPORARILY_UNAVAILABLE' },
       { status: 403, body: { error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
-      { status: 403, body: { error: { message: 'token quota is not enough', code: 'pre_consume_token_quota_failed' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
+      { status: 403, body: { error: { message: 'token quota is not enough', code: 'pre_consume_token_quota_failed' } }, expectedCode: 'CHAT_ALLOWANCE_LIMIT' },
       { status: 413, body: { error: { message: 'context_length_exceeded' } }, expectedCode: 'CONTEXT_FULL' },
       { status: 429, body: { error: { message: 'rate limit exceeded' } }, expectedCode: 'PROVIDER_RESPONSE_FAILED' },
       { status: 503, body: { error: { message: 'upstream unavailable' } }, expectedCode: 'NETWORK_ERROR' },
@@ -342,13 +342,16 @@ describe('DeepSeek loopback HTTP gateway', () => {
       const recorded = gateway.getLastUpstreamError()
       expect(recorded).toBeDefined()
       expect(recorded?.message).not.toContain(secret)
+      const payload = recorded!.errorObject
+      expect(JSON.stringify(payload)).not.toContain(secret)
+      expect(payload).toMatchObject({ error: expect.any(Object) })
       const mapped = mapErrorToNativeChatError({
         statusCode: recorded!.statusCode,
         code: recorded!.code,
         kind: recorded!.kind,
         message: recorded!.message,
-        error: recorded!.errorObject,
-      })
+        error: payload?.error,
+      }, { quotaContext: { siteId: 'xm' } })
       expect(mapped.code).toBe(c.expectedCode)
     }
 
@@ -592,6 +595,76 @@ describe('DeepSeek loopback HTTP gateway', () => {
     expect(sseErr).toBeDefined()
     expect(sseErr?.message).toContain('[REDACTED]')
     expect(JSON.stringify(sseErr)).not.toContain(opaqueSecret)
+  })
+
+  it.each([
+    ['bare JSON', 'queue heartbeats'],
+    ['SSE', 'queue heartbeats'],
+    ['quoted text and tool input', 'queue heartbeats'],
+    ['oversized bare JSON', 'queue heartbeats'],
+    ['SSE', 'output'],
+    ['bare JSON', 'output'],
+    ['SSE', 'malformed data'],
+    ['bare JSON', 'oversized data'],
+    ['SSE', 'split oversized data'],
+  ])('handles %s across chunks following %s', async (format, prefix) => {
+    const apiKey = 'opaque-gateway-fixture'
+    const error = { type: 'billing_error', message: 'insufficient balance' }
+    const sample = JSON.stringify({ error })
+    const frames = [
+      { choices: [{ delta: { content: sample } }] },
+      { choices: [{ delta: { tool_calls: [{ function: { arguments: sample } }] } }] },
+    ]
+    const chunks = ['data: {"type": "ping"}\r\n\r\n'.repeat(2)]
+    const afterOutput = prefix !== 'queue heartbeats'
+    const ignored = format === 'quoted text and tool input' || format === 'oversized bare JSON'
+    if (format === 'quoted text and tool input' || prefix === 'output') {
+      chunks.push(...frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`))
+    } else if (prefix === 'malformed data') {
+      chunks.push('data: {incomplete\n\n')
+    } else if (prefix.endsWith('oversized data')) {
+      const large = 'data: ' + 'x'.repeat(2 * 1024 * 1024)
+      if (prefix === 'split oversized data') chunks.push(large, '\n\n')
+      else chunks.push(large + '\n\n')
+    }
+    if (format === 'quoted text and tool input') {
+      chunks.push(JSON.stringify({ result: { error }, usage: { input_tokens: 42 } }), '\n{"error":')
+    } else if (format === 'oversized bare JSON') {
+      chunks.push(JSON.stringify({ error, padding: '文'.repeat(40) }), '\n')
+    } else {
+      const json = JSON.stringify({ error: { ...error, trace: apiKey } })
+      if (format === 'SSE') chunks.push('event: error\ndata: ')
+      chunks.push(json.slice(0, 8), json.slice(8))
+    }
+    const gateway = await startDeepSeekLoopbackGateway({
+      maxErrorBodyBytes: 128,
+      turnGate: createOpenTurnGate(),
+      resolveUpstream: async () => ({ baseUrl: 'https://relay.invalid/v1', apiKey }),
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(Buffer.from(chunk))
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    cleanups.push(() => gateway.close())
+    const response = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{"stream":true}',
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+    const failure = gateway.getLastUpstreamError()
+    expect(gateway.hasSucceededRequestInTurn()).toBe(ignored)
+    if (ignored) {
+      expect(failure).toBeUndefined()
+    } else {
+      expect(failure).toMatchObject({ inStream: true, errorObject: { error } })
+      expect(Boolean(failure?.answerStarted)).toBe(afterOutput)
+      expect(JSON.stringify(failure)).not.toContain(apiKey)
+    }
   })
 
   it('recovers from SSE >2MB line overflow and parses trailing SSE usage in the same chunk', async () => {

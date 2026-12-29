@@ -1,6 +1,6 @@
 // 一键检测里「其他代理软件」这一项：系统设置里开着的代理（客户自己的翻墙软件、加速器、公司代理）有没有挡住星芒。
 // 原来「电脑中的代理设置」那一项顺带说一句系统代理，只看端口开没开，说不出经它到底连不连得上星芒；星芒自己连不上时
-// 会改走直连（proxy-bypass.ts），可 Codex（命令行和桌面端）、Claude 桌面端照旧跟着系统代理走，客户只看到工具连不上
+// 会改走直连（proxy-bypass.ts），可 Claude 桌面端照旧跟着系统代理走，客户只看到工具连不上
 // （客户问题归类第 3 类）。这里真的经系统代理连一次星芒，再直接连一次，两边一比就知道是不是它挡的路。
 //
 // 只读：不改系统代理，不替客户退出代理软件，按钮只是打开系统自己的代理设置页。结论和报告里只写本机端口或「别的机器」，
@@ -99,7 +99,8 @@ export const proxySoftwareSummaries = {
   get timeout() { return `电脑当前较为繁忙，此项未能检查完成，请稍后${uiPageNames().checkItems.recheck}。` },
 } as const
 
-const affectedTools = 'Codex（命令行和桌面端）、Claude 桌面端'
+// 从星芒打开的命令行工具和 Codex 桌面端会直接连（relay-no-proxy.ts、codex-relay-dotenv.ts）；Claude 桌面端只认系统代理。
+const bypassed = '星芒以及从星芒打开的 Codex 和命令行工具将自动改为直接连接'
 
 /** 「打开系统代理设置」只有 Windows、Mac 有（proxy-bypass.ts 的 networkSettingsTarget），同首页断网横条那一颗。 */
 function proxySettingsButton(platform: NodeJS.Platform): boolean {
@@ -121,17 +122,18 @@ export function proxySoftwareOutcome(finding: ProxySoftwareFinding, platform: No
   if (kind === 'blocking') {
     return {
       state: 'warn',
-      summary: `${where}，但通过该代理无法连接星芒。星芒将自动改为直接连接，无需处理；${affectedTools}会使用该代理，将无法连接。`
-        + '使用这几个工具时，请在代理软件中将星芒设为直连，或先退出代理软件。',
+      summary: `${where}，但通过该代理无法连接星芒。${bypassed}，无需处理；Claude 桌面端会使用该代理，将无法连接。`
+        + '使用 Claude 桌面端时，请在代理软件中将星芒设为直连，或先退出代理软件。',
       details: { ...details, ...fix },
     }
   }
+  // 代理没在运行时没再试直接连（inspectProxySoftware），所以只说「能够直接连接时」。
   const lead = port === null
     ? '系统设置中仍开启着代理（使用其他机器上的代理），但该代理无法连接。'
     : `系统设置中仍开启着代理（本机 ${port} 端口），但该代理软件未在运行。`
   return {
     state: 'warn',
-    summary: `${lead}星芒将自动改为直接连接；${affectedTools}仍会尝试使用该代理，将无法连接。`
+    summary: `${lead}能够直接连接时，${bypassed}；Claude 桌面端仍会尝试使用该代理，将无法连接。`
       + `请打开该代理软件，或${button ? uiPageNames().checkItems.systemProxy : '在系统设置中'}关闭代理。`,
     details: { ...details, ...fix },
   }

@@ -1,6 +1,9 @@
-import { useEffect, useRef } from 'react'
-import type { CloseWindowDomainService } from '../../core/close-window-contract'
+import { useContext, useEffect, useLayoutEffect, useRef } from 'react'
+import type { CloseWindowDomainService, PendingSupportDraft } from '../../core/close-window-contract'
+import { AccountLeaveContext } from '../app/account-leave'
+import { useSupportWarning } from '../pages/account/SupportDraftWarning'
 import type { ToastMessage } from '../ui/Toast'
+import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
@@ -18,25 +21,43 @@ export function describeUnsavedBoards(count: number): string {
   return `有 ${count} 个画布还没存上`
 }
 
-/** 没存上的画布：数一变就告诉主进程，关软件之前由它来问；离开画布页还没存上的提醒一声；回到窗口时再存一次。 */
+/** 关窗前要提醒的内容一变就告诉主进程。只有画布能在回到窗口时自动重存。 */
 export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast, onBackToCanvas }: UnsavedWorkOptions): UnsavedWork {
   const work = unsavedWorkOf(accountScope)
+  const accountLeave = useContext(AccountLeaveContext)
+  useLayoutEffect(() => {
+    if (!accountLeave) return
+    accountLeave.current = () => pendingBotSave(accountScope)
+    return () => { delete accountLeave.current }
+  }, [accountLeave, accountScope])
   const latest = useRef({ showToast, onBackToCanvas })
   useEffect(() => { latest.current = { showToast, onBackToCanvas } })
-  /** 主进程手上记着的数。界面刚打开时是 0，不用报。 */
-  const reported = useRef(0)
+  const { report: reportSupport } = useSupportWarning()
+  const reported = useRef<{ boardCount: number; supportDraft?: PendingSupportDraft } | null>({ boardCount: 0 })
 
-  useEffect(() => {
-    if (!closeWindow) return undefined
+  useLayoutEffect(() => {
     function report(): void {
+      const supportDraft = work.supportDraft
+      reportSupport(supportDraft)
+      if (!closeWindow) return
       const boardCount = work.count()
-      if (boardCount === reported.current) return
-      reported.current = boardCount
-      void closeWindow?.reportUnsaved({ boardCount }).catch(() => undefined)
+      if (boardCount === reported.current?.boardCount && supportDraft === reported.current.supportDraft) return
+      const next = supportDraft ? { boardCount, supportDraft } : { boardCount }
+      reported.current = next
+      // 没报成，缩到托盘或回到窗口时补报。晚到的失败不能撤掉新状态。
+      const failed = () => { if (reported.current === next) reported.current = null }
+      void closeWindow.reportUnsaved(next).then((result) => { if (!result.ok) failed() }, failed)
     }
     report()
-    return work.subscribe(report)
-  }, [work, closeWindow])
+    const unsubscribe = work.subscribe(report)
+    document.addEventListener('visibilitychange', report)
+    window.addEventListener('focus', report)
+    return () => {
+      unsubscribe()
+      document.removeEventListener('visibilitychange', report)
+      window.removeEventListener('focus', report)
+    }
+  }, [work, closeWindow, reportSupport])
 
   useEffect(() => {
     // 客户可能刚去腾了地方、插回了硬盘。

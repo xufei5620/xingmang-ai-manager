@@ -7,7 +7,7 @@ describe('canvas messages', () => {
   it('sends the customer to a settings page by the name that page really has', () => {
     const settings = readFileSync(join(__dirname, '../../xingmang/panels/app/settings.ts'), 'utf8')
     const named = Object.values(canvasMessages).flatMap((message) => [...message.matchAll(/「设置 › ([^」]+)」/g)].map(([, name]) => name))
-    expect(named).toHaveLength(1)
+    expect(named).toHaveLength(2)
     for (const name of named) expect(settings).toContain(`label: '${name}'`)
   })
 })

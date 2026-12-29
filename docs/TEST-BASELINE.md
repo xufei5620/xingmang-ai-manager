@@ -222,6 +222,7 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 换成等事件以后少了轮询白送的那几十毫秒，用例要是悄悄靠过它，本地当场就红，把它真正依赖的那件事也等上，别加 `setTimeout`。这次碰到三种：等到第二个 `thread/start` 就 notify 第三轮做完，那时第三个 `turn/start` 还没交出去，对不上编号（先 `requestedUntil('turn/start', 3)`）；等到「收到」就去点卸载，那时还没开始起 Codex（先 `s.spawnAsked(1)`）；假时钟下 `vi.waitFor` 每轮会把假时钟拨前 50 毫秒，三条十分钟自动拒绝的用例原来靠它让审批晚于这一轮开始，等事件后两者落在同一刻，第二次五分钟进度跟十分钟期限撞在同一下、排到「已自动拒绝」后面（用例里显式 `advanceTimersByTimeAsync(1_000)`，写明 Codex 过一会儿才问）。
 - 用了假时钟的，别在 `vi.waitFor` 里反复读那份正在保存的文件（2026-12-27，#2741 的 `quit-called-off.test.ts`，Windows 上连红两次）。Windows 上文件正被读着就换不掉，`renameWithTransientRetry` 隔一会儿再试；可是假时钟由 `vi.waitFor` 每一轮拨一下，重试的那一刻正好也是下一次读的那一刻，五次全落空，存档就停在上一步。改成看最近一次交去加密保存的内容，全存完了再读一次盘。Linux、Mac 上换得掉，本地看不出来。
 - 想知道哪些用例靠「盘够快」才过，把盘放慢跑一遍（2026-12-28，#2743）：在 `electron/safe-local-data.ts` 的两个写入函数和 `readSafeUtf8File` 开头各加一句等 100 到 200 毫秒（计时器在模块开头先存一份真的，假时钟的用例才不会卡住），跑完改回来，不要提交。红的分两种：用一小段固定时间等某件事的，改成等那件事本身；等得对、只是 `vi.waitFor` 的 1 秒不够的，用 `electron/until.test-support.ts` 的 `until`，它等到为止，整条用例的时限照旧管着。「没有再多做什么」这种反过来的核对才用固定的一小段。手机遥控的用例自己数着真的读写，这样放慢会全红，不算。
+- `e2e/panels-overlays.test.mjs` 的用例共用一个浏览器页面，别在里面用 `page.clock`（2026-12-29，#2756）：假时钟换页以后还在，停住了就再也没人开，后面第一条等计时器的用例一直等下去，整台跑满 10 分钟，日志里看不出是哪一条。要卡准「隔多久」的，让页面自己在动画帧里做那一步。
 
 ### 匿名统计重试要等两条线路都失败，再推进时钟（2026-12-22，#2571）
 
@@ -464,6 +465,7 @@ Playwright 的 `ElectronApplication.evaluate` 报这句（V8 原话 `Promise was
 - 根因（沿用 10-08，当时查过 V8 源码、在容器里复现过）：V8 15.1 及以前，调试口对「等这个 promise」只挂弱引用；主进程正在跑启动的 JS 时来一次垃圾回收，就把它收走了。函数体其实跑了，丢的只是回答。跟 Defender、跟「主进程卡死」都无关。
 - 两种扛法都在 `e2e/fixture-readiness.mjs`（12-01 对过代码）：`mainProcessCallInOwnTask` 另起一轮任务跑函数体，是根治，`realm-account-smoke`、`canvas-kernel-smoke`、`verify-app` 在用；`replayCollectedPromise` 是丢了重放，`electron-ci-smoke`、`onboarding-smoke`、`renderer-v2-native`、`renderer-v2-native-close-race` 在用。
 - 仓库现在的 Electron 45.7.0 带的是 V8 15.6（`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`；45.4.1 时 12-01 验过一次，升到 45.7.0 后 12-16 再验，还是 15.6）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
+- 画面用例走的是 Playwright 自带的 Chromium，跟 Electron 不是一个版本：12-28 还是 151（V8 15.1），照样会丢。`page.evaluate` 里叫假主程序发事件的，换一轮任务再回话，写法见 `e2e/panels/tool-install.mjs` 的 `inOwnTask`（页面有内容安全策略，`mainProcessCallInOwnTask` 用不了）。
 
 ### 红过一次、没查清的一条
 

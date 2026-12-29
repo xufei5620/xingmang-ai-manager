@@ -1,4 +1,4 @@
-import type { UiAccountLease, UiResult, UiUnsubscribe } from './common'
+import type { UiAccountLease, UiDomainError, UiResult, UiUnsubscribe } from './common'
 
 export type AccountErrorCode =
   | 'UNAUTHENTICATED'
@@ -312,14 +312,25 @@ export type AccountDomainEvent =
       readonly lease: UiAccountLease | null
     }
 
+export interface AccountLoginError extends UiDomainError<AccountErrorCode> {
+  /** 本机没读到当前账号的登录信息，还没有向服务提交密码。 */
+  readonly storedCredentialUnavailable?: true
+  /** 主进程按固定表生成的可复制短编号，不含原始错误或账号信息。 */
+  readonly problemCode?: string
+}
+
+export type AccountLoginResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: AccountLoginError }
+
 export interface AccountDomainService {
   getCapabilities(): Promise<UiResult<AccountCapabilitiesSnapshot, AccountErrorCode>>
   getSession(): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
-  login(input: AccountLoginInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
-  submitTwoFactorCode(input: AccountTwoFactorInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
+  login(input: AccountLoginInput): Promise<AccountLoginResult<AccountLoginOutcome>>
+  submitTwoFactorCode(input: AccountTwoFactorInput): Promise<AccountLoginResult<AccountSessionSnapshot>>
   /** 输验证码那一页点了返回。登录着别的账号时，那个账号照旧在线。有 `customerMessage` 就要显示：找回密码途中，原密码已经作废。 */
   cancelTwoFactorLogin(): Promise<UiResult<{ readonly cancelled: true; readonly customerMessage?: string }, AccountErrorCode>>
-  reauthenticate(input: AccountReauthenticateInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
+  reauthenticate(input: AccountReauthenticateInput): Promise<AccountLoginResult<AccountLoginOutcome>>
   getRememberedLogin(): Promise<UiResult<AccountRememberedLoginSnapshot, AccountErrorCode>>
   clearRememberedLogin(): Promise<UiResult<{ readonly cleared: true }, AccountErrorCode>>
   sendRegistrationCode(input: AccountEmailCodeInput): Promise<UiResult<AccountCodeSentResult, AccountErrorCode>>
@@ -329,7 +340,7 @@ export interface AccountDomainService {
   /** 新密码没设上、账号眼下只认临时密码时，由主进程写进剪贴板，界面拿不到它。 */
   copyResetTemporaryPassword(): Promise<UiResult<{ readonly copied: true }, AccountErrorCode>>
   listSavedAccounts(): Promise<UiResult<readonly AccountSavedEntry[], AccountErrorCode>>
-  switchSavedAccount(input: AccountSwitchSavedInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
+  switchSavedAccount(input: AccountSwitchSavedInput): Promise<AccountLoginResult<AccountSessionSnapshot>>
   removeSavedAccount(input: AccountRemoveSavedInput): Promise<UiResult<{ readonly removed: true }, AccountErrorCode>>
   logout(): Promise<UiResult<AccountLogoutResult, AccountErrorCode>>
   getProfile(): Promise<UiResult<AccountProfileSnapshot, AccountErrorCode>>

@@ -90,6 +90,10 @@ export interface CanvasBoardEdge {
 export interface CanvasBoardDocument {
   readonly nodes: readonly CanvasBoardNode[]
   readonly edges: readonly CanvasBoardEdge[]
+  /** 原稿先跟整轮。单张重试后，改记这一批里还没成功的几张，最多四张。 */
+  readonly promptDraft?: { readonly text: string; readonly turnId?: string; readonly remainingOutputIds?: readonly string[] }
+  /** 受理回话还没到。按请求编号查回原单，重试只接替指定的那一格。 */
+  readonly pendingTurns?: readonly { readonly turnId: string; readonly retryOutputId?: string }[]
 }
 
 export interface CanvasProjectSummary {
@@ -178,7 +182,7 @@ export interface CanvasImportResult {
   readonly assets: readonly CanvasAssetSummary[]
   /** 选了、但没加进来的张数：格式不行、太大、读不出来。一张都没加进来时整个算失败，不走这里。 */
   readonly skipped: number
-  /** 为什么没加进来，直接给客户看；原因多时只说两种。 */
+  /** 为什么没加进来，直接给客户看：一张写原因，多张只写第一张的名字和张数。 */
   readonly skippedReason?: string
 }
 

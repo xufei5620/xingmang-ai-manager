@@ -47,7 +47,6 @@ function HelpPreview({ initial, context }: { initial: Partial<SupportSession>; c
 export default definePreviewPage<Partial<SupportSession>>({
   id: 'help',
   place: 'main',
-  overHero: true,
   data: {},
   scenarios: {
     帮助与客服1_首页: {},

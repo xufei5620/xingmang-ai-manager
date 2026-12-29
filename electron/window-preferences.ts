@@ -21,6 +21,12 @@ export interface WindowDisplay {
   workArea: WindowBounds
 }
 
+export interface WindowControlLayout {
+  platform: string
+  customWindowButtons: boolean
+  zoom: number
+}
+
 export interface WindowPlacement {
   bounds: WindowBounds
   minimumSize: { width: number; height: number }
@@ -87,30 +93,54 @@ function intersectionArea(bounds: WindowBounds, workArea: WindowBounds): number 
   return width * height
 }
 
+function mostVisibleDisplay(bounds: WindowBounds, displays: readonly WindowDisplay[]): WindowDisplay | undefined {
+  let display: WindowDisplay | undefined
+  let visibleArea = 0
+  for (const candidate of displays) {
+    const area = intersectionArea(bounds, candidate.workArea)
+    if (area > visibleArea) {
+      display = candidate
+      visibleArea = area
+    }
+  }
+  return display
+}
+
+// 窗口还在这块屏上就尽量少挪，整块屏都拔了才居中。
+function positionInWorkArea(area: WindowBounds, width: number, height: number, preferred?: WindowBounds): WindowBounds {
+  return {
+    x: preferred ? clamp(preferred.x, area.x, area.x + area.width - width) : area.x + Math.round((area.width - width) / 2),
+    y: preferred ? clamp(preferred.y, area.y, area.y + area.height - height) : area.y + Math.round((area.height - height) / 2),
+    width,
+    height,
+  }
+}
+
+export function mainWindowMinimumSize(area: Pick<WindowBounds, 'width' | 'height'>) {
+  return { width: Math.min(960, area.width), height: Math.min(560, area.height) }
+}
+
 export function resolveWindowPlacement(
   saved: AppWindowState | undefined,
   displays: readonly WindowDisplay[],
   primaryId: WindowDisplay['id'],
+  controls?: WindowControlLayout,
 ): WindowPlacement {
   const available = displays.filter((display) => parseBounds(display.workArea))
   const primary = available.find((display) => display.id === primaryId) ?? available[0]
   if (!primary) throw new Error('No usable display work area')
 
   const state = parseWindowState(saved)
-  let display = primary
-  let visibleArea = 0
-  if (state) {
-    for (const candidate of available) {
-      const area = intersectionArea(state.bounds, candidate.workArea)
-      if (area > visibleArea) {
-        display = candidate
-        visibleArea = area
-      }
-    }
+  const visible = state && mostVisibleDisplay(state.bounds, available)
+  const area = (visible ?? primary).workArea
+  const minimumSize = mainWindowMinimumSize(area)
+  // 冷启动也保留客户贴边、跨屏摆好的位置，但旧引导页留下的小窗口仍要补足最小尺寸。
+  if (state && controls && state.bounds.width >= minimumSize.width && state.bounds.height >= minimumSize.height
+    && windowControlsVisible(state.bounds, available, controls)) {
+    const bounds = fitMainWindowHeight(state.bounds, available, controls) ?? state.bounds
+    minimumSize.height = Math.min(minimumSize.height, bounds.height)
+    return { ...state, bounds, minimumSize, restored: true }
   }
-
-  const area = display.workArea
-  const minimumSize = { width: Math.min(960, area.width), height: Math.min(560, area.height) }
   // The initial target limits are not restoration limits: preserve an existing
   // large user layout when it still fits the selected display.
   const width = state
@@ -119,25 +149,15 @@ export function resolveWindowPlacement(
   const height = state
     ? clamp(state.bounds.height, minimumSize.height, area.height)
     : clamp(Math.round(area.height * 0.85), minimumSize.height, Math.min(900, area.height))
-  const center = {
-    x: area.x + Math.round((area.width - width) / 2),
-    y: area.y + Math.round((area.height - height) / 2),
-  }
   return {
-    bounds: {
-      x: state && visibleArea > 0 ? clamp(state.bounds.x, area.x, area.x + area.width - width) : center.x,
-      y: state && visibleArea > 0 ? clamp(state.bounds.y, area.y, area.y + area.height - height) : center.y,
-      width,
-      height,
-    },
+    bounds: positionInWorkArea(area, width, height, visible ? state?.bounds : undefined),
     minimumSize,
     maximized: state?.maximized ?? (area.width < FIRST_RUN_MAXIMIZE_BELOW_WIDTH || area.height < 720),
     restored: state !== undefined,
   }
 }
 
-// 标题栏是用户唯一能抓住窗口拖回来的地方。它在任何一块屏幕上还露出一截抓得住
-// 的，就当是用户自己拖到边上的，不去动它；只有整条标题栏都够不着才挪。
+// 其他窗口没有主窗口的按钮布局，仍按标题栏能否抓住判断。
 const TITLE_BAND_HEIGHT = 36
 const REACHABLE_TITLE_WIDTH = 100
 const REACHABLE_TITLE_HEIGHT = 20
@@ -164,26 +184,31 @@ export function isWindowTitleReachable(bounds: WindowBounds, displays: readonly 
  * 窗口创建之后显示器还会变：白天拖到外接屏上、缩到托盘，晚上拔线回家再从托盘
  * 唤出，窗口就停在一块已经不存在的屏幕坐标上。`visible` 是窗口此刻的实际位置
  * （最大化时就是最大化后的位置），`restore` 是还原尺寸；够不着时按还原尺寸挪回
- * 主屏居中。返回 null 表示不用动，或者根本没有能用的屏幕可挪。
+ * 主屏居中。主窗口还要能点到窗口按钮，能看见就保留原样，够不着才挪到占得最多的
+ * 那块屏。返回 null 表示不用动，或者根本没有能用的屏幕可挪。
  */
 export function resolveRecoveredWindowBounds(
   visible: WindowBounds,
   restore: WindowBounds,
   displays: readonly WindowDisplay[],
   primaryId: WindowDisplay['id'],
+  controls?: WindowControlLayout,
 ): WindowBounds | null {
   const available = displays.filter((display) => parseBounds(display.workArea))
   const primary = available.find((display) => display.id === primaryId) ?? available[0]
-  if (!primary || isWindowTitleReachable(visible, available)) return null
-  const area = primary.workArea
-  const width = clamp(restore.width, Math.min(960, area.width), area.width)
-  const height = clamp(restore.height, Math.min(560, area.height), area.height)
-  return {
-    x: area.x + Math.round((area.width - width) / 2),
-    y: area.y + Math.round((area.height - height) / 2),
-    width,
-    height,
+  if (!primary) return null
+  if (controls) {
+    if (windowControlsVisible(visible, available, controls)) return null
+    const display = mostVisibleDisplay(visible, available)
+    const area = (display ?? primary).workArea
+    const width = Math.min(restore.width, area.width)
+    const height = Math.min(restore.height, area.height)
+    return positionInWorkArea(area, width, height, display ? restore : undefined)
   }
+  if (isWindowTitleReachable(visible, available)) return null
+  const area = primary.workArea
+  const minimumSize = mainWindowMinimumSize(area)
+  return positionInWorkArea(area, clamp(restore.width, minimumSize.width, area.width), clamp(restore.height, minimumSize.height, area.height))
 }
 
 // 显示器之间按 DIP 换算后可能差一两个点的缝，不算露在屏幕外面。
@@ -218,8 +243,70 @@ function isCoveredByWorkAreas(bounds: WindowBounds, areas: readonly WindowBounds
   return true
 }
 
+function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): boolean {
+  const { platform, customWindowButtons, zoom } = controls
+  const right = bounds.x + bounds.width
+  const areas = displays.map((display) => display.workArea)
+  function onScreen(x: number, y: number): boolean {
+    return areas.some((area) => containsPoint(area, x, y))
+  }
+  function reachable(x: number, y: number): boolean {
+    if (onScreen(x, y)) return true
+    // 只容忍两块屏之间的换算缝隙，不能把任务栏或桌面外侧也算进去。
+    return areas.some((area) => {
+      const endX = area.x + area.width
+      const endY = area.y + area.height
+      return (x > endX && x < endX + COVERAGE_TOLERANCE && containsPoint(area, endX, y) && onScreen(endX + COVERAGE_TOLERANCE, y))
+        || (y > endY && y < endY + COVERAGE_TOLERANCE && containsPoint(area, x, endY) && onScreen(x, endY + COVERAGE_TOLERANCE))
+    })
+  }
+  if (platform === 'darwin') {
+    // window-presentation.ts 中原生红黄绿按钮的中心，不跟着网页缩放。
+    const left = bounds.x + (customWindowButtons ? 20 : 16)
+    const y = bounds.y + (customWindowButtons ? 22 : 20)
+    return [6, 26, 46].every((offset) => reachable(left + offset, y))
+  }
+  if (customWindowButtons) {
+    // shell.css：三个 42×34 按钮距右 10、距上 17，登录后外层再往里 8。
+    // 两种页面都要点得到每个按钮的中心，按钮之间和四周的空白可以跨过屏幕边缘。
+    return [0, 8].every((inset) => [31, 73, 115].every((offset) =>
+      reachable(right - (offset + inset) * zoom, bounds.y + (34 + inset) * zoom)))
+  }
+  // 经典界面的系统窗口按钮宽度不跟随网页缩放。
+  return isCoveredByWorkAreas({ x: right - 138, y: bounds.y, width: 138, height: 36 * zoom }, areas)
+}
+
+// 三键可用时尽量保留横向位置。窗口本身放得下，底部的对话输入区也可能在任务栏下面。
+export function fitMainWindowHeight(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): WindowBounds | null {
+  const occupied = displays.filter(({ workArea }) => parseBounds(workArea) && intersectionArea(bounds, workArea) > 0)
+  if (occupied.length === 0) return null
+  if (occupied.length > 1 && isCoveredByWorkAreas(bounds, occupied.map((display) => display.workArea))) return bounds
+  // 三键横跨接缝时，逐块排除不影响按钮的屏，避免把下方的第三块屏算进共同高度。
+  const single = occupied.find((display) => windowControlsVisible(bounds, [display], controls))
+  let carrying = single ? [single] : occupied
+  if (!single) {
+    for (const display of occupied) {
+      const rest = carrying.filter((other) => other !== display)
+      if (windowControlsVisible(bounds, rest, controls)) carrying = rest
+    }
+  }
+  const bottom = Math.min(...carrying.map(({ workArea }) => workArea.y + workArea.height))
+  if (bounds.y + bounds.height <= bottom) return bounds
+  const top = Math.max(...carrying.map(({ workArea }) => workArea.y))
+  if (carrying.some(({ workArea }) => workArea.y !== top || workArea.y + workArea.height !== bottom)) {
+    // 错开的屏只重叠一小条时，移到能放下的那块。两边都放不下的超宽跨屏布局照旧保留。
+    const fallback = mostVisibleDisplay(bounds, carrying.filter(({ workArea }) => workArea.width >= bounds.width))
+    if (!fallback) return bounds
+    if (bottom - top < mainWindowMinimumSize(fallback.workArea).height) {
+      return positionInWorkArea(fallback.workArea, bounds.width, Math.min(bounds.height, fallback.workArea.height), bounds)
+    }
+  }
+  const height = Math.min(bounds.height, bottom - top)
+  return { ...bounds, y: bottom - height, height }
+}
+
 /**
- * 拔掉外接屏或者改了系统缩放，系统会把窗口挪到剩下那块屏上，但大小（DIP）照旧：
+ * 画布、付款等独立窗口：拔掉外接屏或者改了系统缩放，系统会把窗口挪到剩下那块屏上，但大小（DIP）照旧：
  * 1440×900 的窗口落到 1280×672 的笔记本工作区里，底部压在任务栏后面，右上角的
  * 关闭键跑到屏幕外。标题栏还抓得住，`resolveRecoveredWindowBounds` 不会管它。
  *
@@ -235,15 +322,7 @@ export function resolveFittedWindowBounds(
   displays: readonly WindowDisplay[],
 ): WindowBounds | null {
   const available = displays.filter((display) => parseBounds(display.workArea))
-  let display: WindowDisplay | undefined
-  let visibleArea = 0
-  for (const candidate of available) {
-    const area = intersectionArea(bounds, candidate.workArea)
-    if (area > visibleArea) {
-      display = candidate
-      visibleArea = area
-    }
-  }
+  const display = mostVisibleDisplay(bounds, available)
   if (!display) return null
   const area = display.workArea
   if (bounds.width <= area.width && bounds.height <= area.height) return null

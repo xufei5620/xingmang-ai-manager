@@ -134,7 +134,6 @@ function InviteHostPage({ domains, dark, showToast, navigate }: HostPageProps<'i
 export const invitePage = defineHostPage({
   id: 'invite',
   requires: ['invites'],
-  overHero: true,
   // 入口在账号菜单里，左侧栏不出。
   Page: InviteHostPage,
 })

@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { describeProgress, describeStatus, installLabel, installStepsFor, isBusy, spaceAfter } from './agents-state'
+import { agentChatProvider, deepSeekInstalled, describeProgress, describeStatus, installLabel, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -22,11 +22,38 @@ function Plain({ children }: { children: ReactNode }) {
   return <span className="agents-plain">{children}</span>
 }
 
+/** 卡片和管理弹窗给出同样的去处，命令行的管理弹窗保留「在终端中打开」。 */
+export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
+  id: string
+  onLaunch: AgentsPageProps['onLaunch']
+  onOpenInTerminal?: AgentsPageProps['onOpenInTerminal']
+  primary?: boolean
+}) {
+  const variant = primary ? 'primary' : undefined
+  if (!agentChatProvider(id)) return <Button variant={variant} onClick={() => onLaunch(id, 'original')}>打开</Button>
+  const home = <Button variant={variant} onClick={() => onLaunch(id, 'home')}>在星芒里用</Button>
+  if (id === 'deepseek') return home
+  if (onOpenInTerminal) return <><Button onClick={() => onOpenInTerminal(id)}>在终端中打开</Button>{home}</>
+  return <>{home}<Button onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
+}
+
+function OpeningHint({ tool }: { tool: AgentTool }) {
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">{deepSeekInstalled}</p>
+  const inChat = agentChatProvider(tool.id)
+  if (tool.group === 'desktop' && !inChat) return null
+  return (
+    <p className="agents-opening-hint">
+      {tool.group === 'command-line' && (tool.canOpenInTerminal ? '没有单独的应用图标，点「在终端中打开」即可使用。' : '没有单独的应用图标，点「打开」可在终端中使用。')}
+      {inChat && '首页对话使用当前登录账号，下方的账号来源用于原版。'}
+    </p>
+  )
+}
+
 function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccount: boolean }) {
   const steps = installStepsFor(ownAccount)
   const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
   const current = steps.findIndex(({ id }) => id === stage)
-  const title = status.step === 'cancelling' || status.step === 'official-download'
+  const title = status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
     ? describeProgress({ ...status, percent: null })
     : status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
   return (
@@ -102,7 +129,7 @@ export function AgentDialog(props: AgentDialogProps) {
   const managed = 'sources' in tool ? tool : undefined
   const close = () => props.onOpenTool(undefined)
   const install = () => props.onInstall(tool.id)
-  const openInTerminal = managed?.canOpenInTerminal && <Button onClick={() => props.onOpenInTerminal(tool.id)}>在终端中打开</Button>
+  const launchButtons = <LaunchButtons id={tool.id} onLaunch={props.onLaunch} onOpenInTerminal={managed?.canOpenInTerminal ? props.onOpenInTerminal : undefined} primary={status.kind === 'installed'} />
   const showsUninstall = confirming && status.kind === 'installed'
 
   const body = (() => {
@@ -112,6 +139,12 @@ export function AgentDialog(props: AgentDialogProps) {
       case 'unknown': return <div className="agents-card agents-message"><Icon name="circle-alert" size={21} /><div><b>未能检测安装状态</b><p>现有的安装和配置没有改动</p></div></div>
       case 'failed': return <div className="agents-card agents-message failed" role="alert"><Icon name="circle-alert" size={21} /><div><b>{status.title}</b><p>{status.detail}</p></div></div>
       case 'not-installed': {
+        if (requiresManualInstall(tool.id)) return (
+          <div className="agents-card agents-message">
+            <Icon name="info" size={21} />
+            <div><b>请自行安装 WorkBuddy</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
+          </div>
+        )
         if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
         const source = managed.sources.find(({ id }) => id === 'account')
         return (
@@ -121,7 +154,7 @@ export function AgentDialog(props: AgentDialogProps) {
           </div>
         )
       }
-      case 'installed': return managed ? <InstalledDetails {...props} tool={managed} /> : <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row></div>
+      case 'installed': return managed ? <><OpeningHint tool={managed} /><InstalledDetails {...props} tool={managed} /></> : <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row></div>
     }
   })()
 
@@ -131,16 +164,17 @@ export function AgentDialog(props: AgentDialogProps) {
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
-      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && <>{openInTerminal}<Button onClick={() => props.onLaunch(tool.id)}>开始使用</Button></>}{status.retryLabel && <Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button>}{status.restartLabel && props.onRestartComputer && <Button variant="primary" onClick={props.onRestartComputer}>{status.restartLabel}</Button>}</>
-      case 'not-installed': return <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && launchButtons}{status.retryLabel && <Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button>}{status.restartLabel && props.onRestartComputer && <Button variant="primary" onClick={props.onRestartComputer}>{status.restartLabel}</Button>}</>
+      case 'not-installed': return requiresManualInstall(tool.id)
+        ? <><Button variant="quiet" onClick={close}>取消</Button><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
+        : <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
       case 'installed': return (
         <>
           {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setConfirming(true)}>卸载</Button>}
           {!confirming && managed?.canReinstall && <Button variant="quiet" onClick={() => props.onReinstall(tool.id)}>重新安装</Button>}
           <span className="xm-spacer" />
           {status.updateVersion && <Button onClick={() => props.onUpdate(tool.id)}>更新</Button>}
-          {openInTerminal}
-          <Button variant="primary" onClick={() => props.onLaunch(tool.id)}>开始使用</Button>
+          {launchButtons}
         </>
       )
     }

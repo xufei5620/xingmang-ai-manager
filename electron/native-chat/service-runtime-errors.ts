@@ -1,9 +1,7 @@
-import {
-  matchRelayQuotaFailureMessage, relayQuotaFailureInMessage, relayQuotaFailureMessages,
-} from '../relay-quota-failure'
+import { modelProbeFailurePrefix } from '../relay-quota-failure'
 import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode } from './types'
+import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode, type NativeChatQuotaContext } from './types'
 
 export function runtimeError(code: NativeChatErrorCode): NativeChatAdapterError {
   const safe = mapErrorToNativeChatError({ code })
@@ -24,7 +22,7 @@ function isOffline(error: unknown): boolean {
 
 // No raw backend message, cause, status payload, group name or storage warning
 // may survive this boundary, even on an explicitly customerSafe error.
-export function safeAccountError(error: unknown): NativeChatAdapterError {
+export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaContext): NativeChatAdapterError {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
   if (code === 'STALE' || code === 'BUSY' || /账号(?:刚刚|已)切换/.test(message)) return runtimeError('ACCOUNT_SWITCHED')
@@ -37,15 +35,14 @@ export function safeAccountError(error: unknown): NativeChatAdapterError {
       customerMessage: networkFailureMessages.offline, retryable: true, actionHint: 'retry',
     })
   }
-  const quota = matchRelayQuotaFailureMessage(message) ?? relayQuotaFailureInMessage(message)
-  const normalized = mapErrorToNativeChatError(error, { fallbackCode: 'PROVIDER_UNAVAILABLE' })
-  if (quota === 'keyLimit' || (normalized.code === 'INSUFFICIENT_BALANCE' && normalized.actionHint === 'configure-tool')) {
-    return new NativeChatAdapterError('INSUFFICIENT_BALANCE', relayQuotaFailureMessages.keyLimit, {
-      customerMessage: relayQuotaFailureMessages.keyLimit, actionHint: 'configure-tool',
-    })
+  if (/当前账号不可使用分组/.test(message)) return runtimeError('TOOL_NOT_CONFIGURED')
+  const start = message.indexOf(modelProbeFailurePrefix)
+  const probe = start < 0 ? null : /^\s*(\d{3})(?!\d)/.exec(message.slice(start + modelProbeFailurePrefix.length))
+  const normalized = mapErrorToNativeChatError(probe ? { statusCode: Number(probe[1]), message } : error,
+    { fallbackCode: 'PROVIDER_UNAVAILABLE', quotaContext })
+  if (normalized.code === 'CHAT_ALLOWANCE_LIMIT' || normalized.code === 'SUBSCRIPTION_LIMIT') {
+    return new NativeChatAdapterError(normalized.code, normalized.customerMessage, normalized)
   }
-  if (quota === 'balance') return runtimeError('INSUFFICIENT_BALANCE')
-  if (quota === 'keyInvalid' || /当前账号不可使用分组/.test(message)) return runtimeError('TOOL_NOT_CONFIGURED')
   return runtimeError(normalized.code)
 }
 

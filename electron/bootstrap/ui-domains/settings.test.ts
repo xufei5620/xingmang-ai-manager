@@ -1,5 +1,9 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
-import type { AppSettings, AppSettingsUpdate } from '../../app-settings'
+import { AppSettingsStore, type AppSettings, type AppSettingsUpdate } from '../../app-settings'
 import type { PlatformPreferences, PlatformSystemState } from '../../platform/contract'
 import { settingsDomain, uiSettingKeys } from '../../ui-bridge/domains/settings'
 import { createSettingsRuntime } from './settings'
@@ -87,6 +91,58 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
 }
 
 describe('settings domain', () => {
+  it('marks unreadable error reporting unavailable and never accepts a notice from an older backup', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-reporting-settings-'))
+    try {
+      const filePath = path.join(directory, 'settings.json')
+      const store = new AppSettingsStore(filePath)
+      const f = createFixture({ service: { readStoredConfig: () => store.read(), updateStoredConfig: (update) => store.update(update) } })
+      await store.update({ version: 2, problemReportingNoticeShown: true })
+      await store.update({ version: 2, crashReporting: false })
+      fs.writeFileSync(filePath, '{')
+      await expect(f.service.getSettings()).resolves.toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: false }, unavailable: expect.arrayContaining(['sendErrorReports']) },
+      })
+      await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toMatchObject({
+        ok: false, error: { code: 'SAVE_FAILED' },
+      })
+      expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+      await store.normalize()
+      const recovered = await f.service.getSettings()
+      expect(recovered).toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: false }, problemReportingNoticeShown: false },
+      })
+      if (recovered.ok) expect(recovered.data.unavailable).not.toContain('sendErrorReports')
+      await expect(f.service.updateSettings({ sendErrorReports: true })).resolves.toMatchObject({
+        ok: true, data: { settings: { sendErrorReports: true }, problemReportingNoticeShown: false },
+      })
+      await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toMatchObject({
+        ok: true, data: { problemReportingNoticeShown: true },
+      })
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps local settings usable when platform preferences become unreadable', async () => {
+    const f = createFixture()
+    vi.spyOn(f.platform, 'getState').mockImplementation(() => { throw new Error('malformed preferences') })
+    await expect(f.service.getSettings()).resolves.toMatchObject({
+      ok: true, data: { unavailable: expect.arrayContaining(['shareUsageStatistics']), settings: { shareUsageStatistics: false } },
+    })
+    await expect(f.messages!.read()).resolves.toMatchObject([{ key: 'sending:errors' }])
+    await expect(f.service.updateSettings({ sendErrorReports: false })).resolves.toMatchObject({
+      ok: true, data: { settings: { sendErrorReports: false } },
+    })
+  })
+
+  it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('does not confirm %s if the saved value cannot be verified', async (key) => {
+    const f = createFixture()
+    f.updateStoredConfig.mockResolvedValue(f.environment.systemService.readStoredConfig())
+    f.platform.setPrivacyPreference.mockResolvedValue(f.platform.getState())
+    await expect(f.service.updateSettings({ [key]: false })).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+  })
+
   it('tells the message centre when a tool has something to say or a switch changed', async () => {
     const f = createFixture()
     const seen = vi.fn()
@@ -107,6 +163,52 @@ describe('settings domain', () => {
       },
     })
     expect(JSON.stringify(await f.service.getSettings())).not.toContain('/home/lin')
+  })
+
+  it('records the problem reporting notice separately without changing either privacy switch', async () => {
+    const f = createFixture({ stored: { crashReporting: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true } })
+    await f.platform.setPrivacyPreference('anonymousUsage', false)
+    f.platform.setPrivacyPreference.mockClear()
+    const before = await f.service.getSettings()
+    if (!before.ok) throw new Error(before.error.customerMessage)
+    expect(before.data.problemReportingNoticeShown).toBe(false)
+    expect(before.data.settings).not.toHaveProperty('problemReportingNoticeShown')
+    expect(before.data.settings).toMatchObject({ sendErrorReports: false, shareUsageStatistics: false })
+    const shown = { ...before.data, problemReportingNoticeShown: true }
+    await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toEqual({ ok: true, data: shown })
+    expect(f.updateStoredConfig).toHaveBeenCalledExactlyOnceWith({ version: 2, problemReportingNoticeShown: true })
+    expect(f.platform.setPrivacyPreference).not.toHaveBeenCalled()
+    expect(f.hostOptions.onSettingsChanged).not.toHaveBeenCalled()
+    expect(f.hostOptions.setWindowTheme).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenLastCalledWith({ type: 'settings-changed', snapshot: shown })
+    await expect(f.service.getSettings()).resolves.toEqual({ ok: true, data: shown })
+  })
+
+  it('does not record a problem reporting notice when saving all ordinary settings', async () => {
+    const f = createFixture()
+    const before = await f.service.getSettings()
+    if (!before.ok) throw new Error(before.error.customerMessage)
+    const update = settingsDomain.methods.updateSettings.input(before.data.settings)
+    await expect(f.service.updateSettings(update)).resolves.toMatchObject({ ok: true, data: { problemReportingNoticeShown: false } })
+    expect(f.updateStoredConfig.mock.calls[0][0]).not.toHaveProperty('problemReportingNoticeShown')
+  })
+
+  it('keeps the notice pending and allows retry after an unsuccessful write', async () => {
+    const f = createFixture()
+    f.updateStoredConfig.mockRejectedValueOnce(new Error('disk'))
+    const update = { problemReportingNoticeShown: true } as const
+    await expect(f.service.updateSettings(update)).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED', retryable: true } })
+    expect(f.events).toHaveBeenLastCalledWith({ type: 'settings-changed', snapshot: expect.objectContaining({ problemReportingNoticeShown: false }) })
+    await expect(f.service.updateSettings(update)).resolves.toMatchObject({ ok: true, data: { problemReportingNoticeShown: true } })
+  })
+
+  it('requires the notice to be present in the stored snapshot before reporting success', async () => {
+    const f = createFixture()
+    f.updateStoredConfig.mockResolvedValueOnce(f.environment.systemService.readStoredConfig())
+    await expect(f.service.updateSettings({ problemReportingNoticeShown: true })).resolves.toMatchObject({
+      ok: false, error: { code: 'SAVE_FAILED', retryable: true },
+    })
+    await expect(f.service.getSettings()).resolves.toMatchObject({ ok: true, data: { problemReportingNoticeShown: false } })
   })
 
   it('changes the line of the account service this package belongs to only', async () => {
@@ -207,6 +309,22 @@ describe('settings domain', () => {
 })
 
 describe('settings requests', () => {
+  it('accepts only a standalone true for the problem reporting notice', () => {
+    const parse = settingsDomain.methods.updateSettings.input
+    const mark = { problemReportingNoticeShown: true } as const
+    expect(parse(mark)).toEqual(mark)
+    expect(uiSettingKeys).not.toContain('problemReportingNoticeShown')
+    for (const value of [false, 1, 'true', {}, null, undefined]) {
+      expect(() => parse({ problemReportingNoticeShown: value })).toThrow()
+    }
+    expect(() => parse({ ...mark, shareUsageStatistics: false })).toThrow()
+    expect(() => parse({ ...mark, sendErrorReports: undefined })).toThrow()
+    expect(() => parse({ ...mark, extra: 1 })).toThrow()
+    fc.assert(fc.property(fc.jsonValue(), (value) => {
+      if (value !== true) expect(() => parse({ problemReportingNoticeShown: value })).toThrow()
+    }))
+  })
+
   it('takes known fields with known values only', () => {
     const { updateSettings, saveInstructions } = settingsDomain.methods
     expect(updateSettings.input({ scale: '125', route: 'auto' })).toEqual({ scale: '125', route: 'auto' })

@@ -1,12 +1,15 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as bundleRedaction from '../../diagnostic-bundle/redactor'
 import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../../diagnostics'
 import type { RuntimeLogEntry } from '../../runtime-log'
 import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
+import * as localData from '../../safe-local-data'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
-import type { DiagnosticsDomainEvent } from '../../ui-bridge/core/diagnostics-contract'
+import type { DiagnosticsDomainEvent, DiagnosticsDomainService } from '../../ui-bridge/core/diagnostics-contract'
 import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
 import type { UiSupportHost } from '../ui-support-host'
 import { createDiagnosticsRuntime, readInstallPercent, resolveExportPath } from './diagnostics'
@@ -15,7 +18,19 @@ import type { UiDomainEnvironment } from './types'
 const relayKey = 'sk-test-0123456789abcdefABCDEF'
 const directories: string[] = []
 
+const protection = vi.hoisted(() => ({ available: true, encrypt: vi.fn((text: string) => Buffer.from(Buffer.from(text).toString('hex'))) }))
+vi.mock('electron', () => ({
+  safeStorage: {
+    isEncryptionAvailable: () => protection.available,
+    encryptString: protection.encrypt,
+    decryptString: (bytes: Buffer) => Buffer.from(bytes.toString(), 'hex').toString(),
+  },
+}))
+
 afterEach(() => {
+  protection.available = true
+  protection.encrypt.mockClear()
+  vi.restoreAllMocks()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -37,11 +52,12 @@ function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): Runtim
 const chatEntry = logEntry('9', { source: 'chat', event: 'chat.failed', level: 'error', message: '客户写的原话', detail: { prompt: '客户写的原话', status: 500 } })
 
 interface FixtureOptions {
+  readonly directory?: string
   readonly checkOnStartup?: boolean
   readonly startupQuiet?: Promise<void>
 }
 
-function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }, platform: NodeJS.Platform = 'win32', { checkOnStartup = false, startupQuiet = Promise.resolve() }: FixtureOptions = {}) {
+function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccountLease | null = { siteId: 'xm', userId: 7, sessionRevision: 1 }, platform: NodeJS.Platform = 'win32', { checkOnStartup = false, startupQuiet = Promise.resolve(), directory }: FixtureOptions = {}) {
   const downloads = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-support-'))
   directories.push(downloads)
   const support: UiSupportHost = {
@@ -87,6 +103,11 @@ function createFixture(overridden: Partial<UiSupportHost> = {}, lease: UiAccount
     installNodeRuntime: vi.fn(async () => ({ installed: true })),
   }
   const runtime = createDiagnosticsRuntime({
+    userDataDirectory: directory ?? downloads,
+    captureAccount() {
+      const current = account.lease
+      return current && { lease: current, isCurrent: () => account.lease === current }
+    },
     support,
     systemService,
     platform,
@@ -352,6 +373,39 @@ describe('diagnostics domain', () => {
     expect(text).not.toContain(relayKey)
   })
 
+  it('copies the words and the fresh report after re-login even if the screenshot is gone', async () => {
+    const { service, support, runtime, account } = createFixture()
+    const shot = await service.captureWindow()
+    const previous = account.lease
+    if (!shot.ok || !previous) throw new Error('missing setup')
+    account.lease = null
+    runtime.accountChanged?.({ previous, lease: null, userChanged: true })
+    account.lease = { ...previous, sessionRevision: 3 }
+    runtime.accountChanged?.({ previous: null, lease: account.lease, userChanged: true })
+    const report = await service.createSupportReport()
+    if (!report.ok) throw new Error('no report')
+    const result = await service.copySupportMessage({ topic: 'problem', text: '保留这句', reportId: report.data.reportId, screenshotId: shot.data.screenshotId })
+    expect(result).toEqual({ ok: true, data: { screenshotIncluded: false, screenshotMissing: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('保留这句'), undefined)
+    expect(vi.mocked(support.copy).mock.calls[0][0]).toContain(report.data.report)
+    expect(report.data).toMatchObject({ screenshotAvailable: false })
+  })
+
+  it('keeps a valid picture on renewal and never substitutes a different one for a stale handle', async () => {
+    const { service, support, runtime, account } = createFixture()
+    const shot = await service.captureWindow()
+    if (!shot.ok) throw new Error('no screenshot')
+    runtime.accountChanged?.({ previous: account.lease, lease: account.lease, userChanged: false })
+    const message = { topic: 'problem', text: '问题', reportId: null, screenshotId: shot.data.screenshotId } as const
+    expect(await service.createSupportReport()).toMatchObject({ ok: true, data: { screenshotAvailable: true } })
+    expect(await service.copySupportMessage(message)).toEqual({ ok: true, data: { screenshotIncluded: true } })
+    await service.captureWindow()
+    expect(await service.copySupportMessage(message)).toMatchObject({ ok: true, data: { screenshotMissing: true } })
+    expect(support.copy).toHaveBeenLastCalledWith(expect.stringContaining('问题'), undefined)
+    expect(await service.copySupportMessage({ ...message, reportId: 'old' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(support.copy).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps the report the customer sees when an earlier request finishes later', async () => {
     const finish: Array<(text: string) => void> = []
     const fixture = createFixture({ buildFeedbackReport: () => new Promise((resolve) => { finish.push(resolve) }) })
@@ -396,6 +450,404 @@ describe('diagnostics domain', () => {
   })
 })
 
+describe('local support drafts', () => {
+  const draft = { topic: 'billing', text: '  订单\n还没写完  ', includeReport: false } as const
+
+  it('restores the exact draft for the same owner after restarting without a screenshot or a report', async () => {
+    const first = createFixture()
+    await first.service.captureWindow()
+    await first.service.createSupportReport()
+    expect(await first.service.saveSupportDraft(draft)).toMatchObject({ ok: true })
+    first.runtime.dispose?.()
+    const other = createFixture({}, { siteId: 'api', userId: 7, sessionRevision: 2 }, 'win32', { directory: first.downloads })
+    expect(await other.service.getSupportDraft()).toEqual({ ok: true, data: null })
+    other.account.lease = { siteId: 'xm', userId: 8, sessionRevision: 3 }
+    expect(await other.service.getSupportDraft()).toEqual({ ok: true, data: null })
+    other.account.lease = { siteId: 'xm', userId: 7, sessionRevision: 4 }
+    expect(await other.service.getSupportDraft()).toEqual({ ok: true, data: draft })
+    expect(first.support.copy).not.toHaveBeenCalled()
+    expect(first.support.openExternal).not.toHaveBeenCalled()
+  })
+
+  it('orders rapid edits, flushes on quit and never brings back a cleared draft', async () => {
+    const { service, runtime, downloads } = createFixture()
+    const writes = ['一', '二', '三'].map((text) => service.saveSupportDraft({ ...draft, text }))
+    await runtime.prepareToQuit?.()
+    const restarted = createFixture({}, undefined, 'win32', { directory: downloads })
+    expect(await restarted.service.getSupportDraft()).toEqual({ ok: true, data: { ...draft, text: '三' } })
+    await Promise.all(writes)
+    await Promise.all([service.saveSupportDraft(draft), service.saveSupportDraft({ ...draft, text: '' })])
+    expect(await restarted.service.getSupportDraft()).toEqual({ ok: true, data: null })
+  })
+
+  it('never uses a shared file while signed out or writes plaintext when protection is unavailable', async () => {
+    const { service, account, downloads } = createFixture({}, null)
+    expect((await service.getSupportDraft()).ok).toBe(false)
+    expect((await service.saveSupportDraft(draft)).ok).toBe(false)
+    account.lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    protection.available = false
+    expect((await service.saveSupportDraft(draft)).ok).toBe(false)
+    expect(fs.readdirSync(downloads)).toEqual([])
+  })
+
+  it('coalesces edits queued behind a slow write and flushes the last one', async () => {
+    const { service, runtime, downloads } = createFixture()
+    const write = localData.writeAtomicSafeUtf8File
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let start!: () => void
+    const started = new Promise<void>((resolve) => { start = resolve })
+    const calls = vi.spyOn(localData, 'writeAtomicSafeUtf8File').mockImplementationOnce(async (...args) => {
+      await write(...args)
+      start()
+      await held
+    })
+    const first = service.saveSupportDraft(draft)
+    await started
+    const edits = Array.from({ length: 20 }, (_, index) => service.saveSupportDraft({ ...draft, text: `新草稿${index}` }))
+    const flushed = runtime.prepareToQuit?.()
+    release()
+    await flushed
+    await Promise.all([first, ...edits])
+    expect(await createFixture({}, undefined, 'win32', { directory: downloads }).service.getSupportDraft())
+      .toEqual({ ok: true, data: { ...draft, text: '新草稿19' } })
+    expect(calls).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects stale writes and unreadable, foreign or newer files without overwriting them', async () => {
+    const { service, account, downloads } = createFixture()
+    const writing = service.saveSupportDraft(draft)
+    account.lease = { siteId: 'api', userId: 7, sessionRevision: 2 }
+    expect((await writing).ok).toBe(false)
+    expect(fs.readdirSync(downloads)).toEqual([])
+    expect((await service.saveSupportDraft(draft)).ok).toBe(true)
+    const file = path.join(downloads, 'support-drafts', 'api-7.dat')
+    const content = fs.readFileSync(file, 'utf8')
+    expect(content).not.toContain('还没写完')
+    const original = { version: 1, siteId: 'api', userId: 7, draft }
+    expect(JSON.parse(protection.encrypt.mock.calls[0][0])).toEqual(original)
+    for (const record of [null, { ...original, version: 2 }, { ...original, siteId: 'xm' }, { ...original, userId: 8 }]) {
+      const unreadable = record ? protection.encrypt(JSON.stringify(record)).toString('base64') : 'unreadable'
+      fs.writeFileSync(file, unreadable)
+      expect((await service.getSupportDraft()).ok).toBe(false)
+      expect((await service.saveSupportDraft(draft)).ok).toBe(false)
+      expect((await service.saveSupportDraft({ ...draft, text: '' })).ok).toBe(false)
+      expect(fs.readFileSync(file, 'utf8')).toBe(unreadable)
+    }
+  })
+
+  it('binds both methods to the displayed session and accepts no attachments, reports or owner in the draft', () => {
+    const { getSupportDraft, saveSupportDraft } = diagnosticsDomain.methods
+    for (const method of [getSupportDraft, saveSupportDraft]) {
+      expect(method.log).toBe('secret')
+      expect(method.login).toBeUndefined()
+    }
+    const parse = saveSupportDraft.input as (value: unknown) => unknown
+    for (const change of [{ screenshot: 'pic' }, { report: 'summary' }, { userId: 1 }, { text: 'a'.repeat(20_001) }, { text: '\0' }, { topic: 'other' }]) {
+      expect(() => parse({ ...draft, ...change })).toThrow()
+    }
+    fc.assert(fc.property(fc.string({ unit: 'binary' }), fc.boolean(), fc.string(), (text, includeReport, field) => {
+      const input = { ...draft, text, includeReport }
+      if (text.includes('\0')) expect(() => parse(input)).toThrow()
+      else expect(parse(input)).toEqual(input)
+      if (!Object.hasOwn(input, field)) expect(() => parse({ ...input, [field]: text })).toThrow()
+    }))
+  })
+})
+
+describe('diagnostic and support output privacy', () => {
+  it('keeps usable records in a mixed log on screen and in all exports', async () => {
+    const messages = ['之前正常', '{"tokens":1200}', '{"tokens":{"input":1200}}', '中间正常',
+      '{\\"password\\":\\"fixtureMarker', '-----BEGIN PRIVATE KEY----- fixtureMarker -----END PRIVATE KEY-----', '最后正常']
+    const entries = messages.map((message, index) => logEntry(String(index), { message }))
+    const fixture = createFixture({ readLogs: async () => entries })
+    const listed = await fixture.service.listLogs()
+    expect(listed.ok).toBe(true)
+    if (!listed.ok) throw new Error('no logs')
+    expect(listed.data).toHaveLength(messages.length)
+    const exported = await fixture.service.exportLogs({ entryIds: entries.map(({ id }) => id) })
+    expect(exported).toMatchObject({ ok: true, data: { count: messages.length } })
+    const file = fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')
+    for (const output of [listed.data.map(({ message }) => message).join('\n'), file]) {
+      for (const message of messages.slice(0, 4).concat('最后正常')) expect(output).toContain(message)
+      expect(output).not.toContain('fixtureMarker')
+    }
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: true })
+    expect(entries.map(({ message }) => message)).toEqual(messages)
+  })
+
+  it('isolates an unverifiable body without changing the other rows with random inputs', async () => {
+    let message = ''
+    const fixture = createFixture({ readLogs: async () => [logEntry('1'), logEntry('2', { message }), logEntry('3'), logEntry('4')] })
+    const create = bundleRedaction.createBundleRedactor
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementation((context) => {
+      const original = create(context)
+      return { ...original, isClean: (value, fields) => !value.includes('未能核对') && original.isClean(value, fields) }
+    })
+    await fc.assert(fc.asyncProperty(fc.string(), async (text) => {
+      message = '未能核对' + text
+      const result = await fixture.service.listLogs()
+      if (!result.ok) throw new Error('missing rows')
+      expect(result.data.map((row) => row.message)).toEqual(['第 4 条', '第 3 条', '已隐去', '第 1 条'])
+      expect(await fixture.service.copyLog({ entryId: '2' })).toMatchObject({ ok: true })
+      expect(vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]).toMatch(/install\/x 已隐去$/)
+    }), { numRuns: 25 })
+  })
+
+  it.each([
+    '忘记密码 abc@qq.com',
+    '忘记密码，邮箱 abc@qq.com',
+    '重置密码，账号：abc@qq.com',
+    '我的账号 abc@qq.com 忘记密码',
+    '修改密码 abc@qq.com',
+    '忘记密码~',
+  ])('copies a short password request in support messages: %s', async (text) => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [null, preview.data.reportId]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: true })
+      const copied = vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]
+      expect(copied?.split('\n')[1]).toBe(text.replace('abc@qq.com', 'a***@qq.com'))
+      expect(copied).not.toContain('abc@qq.com')
+    }
+  })
+
+  it('asks for a new support message if only a label survives privacy filtering', async () => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '关于验证码：示例内容', reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('重新描述') } })
+    }
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it.each(['xm', 'api'] as const)('requires a problem before copying support text or attachments on %s', async (siteId) => {
+    const fixture = createFixture({ packageSite: siteId }, { siteId, userId: 7, sessionRevision: 1 })
+    const preview = await fixture.service.createSupportReport()
+    const shot = await fixture.service.captureWindow()
+    if (!preview.ok || !shot.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      const copy = (text: string) => fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: shot.data.screenshotId })
+      const write = vi.mocked(fixture.support.copy)
+      write.mockClear()
+      for (const text of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2']) {
+        expect(await copy(text)).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('重新描述') } })
+      }
+      expect(write).not.toHaveBeenCalled()
+      expect(await copy('登录失败，验证码：示例内容')).toMatchObject({ ok: true, data: { screenshotIncluded: true } })
+      expect(write.mock.calls[0][0]).toBe('遇到问题\n登录失败，验证码：[REDACTED]' + (reportId ? '\n\n' + preview.data.report : ''))
+    }
+  })
+
+  it('does not let an attached report stand in for a problem lost while filtering the subject and body together', async () => {
+    const fixture = createFixture({ buildFeedbackReport: async () => '报告\n打不开' })
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    const create = bundleRedaction.createBundleRedactor
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementation((context) => {
+      const original = create(context)
+      return { ...original, text: (value, limit) => original.text(value, limit).replace('遇到问题\n打不开', '遇到问题\n[REDACTED]') }
+    })
+    for (const reportId of [preview.data.reportId, null]) {
+      const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '打不开', reportId, screenshotId: null })
+      expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('重新描述') } })
+    }
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it.each(['install', 'main', 'window'])('preserves a permitted %s log body on every exit even for a matching identity', async (source) => {
+    const entry = logEntry('1', { source, message: '空间不足 ' + source + ' ' + relayKey })
+    const fixture = createFixture({ identityNames: [source], readLogs: async () => [entry, chatEntry] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: true, data: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('空间不足 [USER]') })]) })
+    expect(await fixture.service.copyLog({ entryId: entry.id })).toMatchObject({ ok: true })
+    expect(await fixture.service.exportLogs({ entryIds: [entry.id, chatEntry.id] })).toMatchObject({ ok: true })
+    const file = fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')
+    for (const text of [file, vi.mocked(fixture.support.copy).mock.calls[0][0]]) {
+      expect(text).toContain('空间不足 [USER]')
+      expect(text).not.toContain(relayKey)
+      expect(text).not.toContain(chatEntry.message)
+    }
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: true })
+  })
+
+  it('refuses a support message reduced to a field label and a mask', async () => {
+    const fixture = createFixture()
+    const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '验证码：示例内容', reportId: null, screenshotId: null })
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes generated log fields from the same words in user content on every exit', async () => {
+    const at = '2026-12-28T01:02:03.456Z'
+    const id = at + ':3456:12'
+    const entry = logEntry(id, { timestamp: at, level: 'error', message: '操作失败 error' })
+    const fixture = createFixture({ identityNames: ['error', 'level', 'message', 'sourceId'], readLogs: async () => [entry] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: true, data: [{ id, at, level: 'error', message: '操作失败 [USER]' }] })
+    expect(await fixture.service.copyLog({ entryId: id })).toMatchObject({ ok: true })
+    expect(fixture.support.copy).toHaveBeenCalledWith(expect.stringContaining('ERROR install/x 操作失败 [USER]'))
+    expect(await fixture.service.exportLogs({ entryIds: [id] })).toMatchObject({ ok: true })
+    expect(fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')).toContain('ERROR install/x 操作失败 [USER]')
+    expect(entry.message).toBe('操作失败 error')
+  })
+
+  it('tells the customer when a required part could not be collected instead of saving silently', async () => {
+    const fixture = createFixture({ latestReport: () => { throw new Error('fixture') } })
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringMatching(/未能|未保存/) } })
+    expect(fs.readdirSync(fixture.downloads)).toHaveLength(0)
+    const noSystem = createFixture({ systemName: async () => { throw new Error('fixture') } })
+    expect(await noSystem.service.exportBundle()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('未保存') } })
+    expect(fs.readdirSync(noSystem.downloads)).toHaveLength(0)
+  })
+
+  it('keeps a Chinese problem description on the clipboard with and without the report', async () => {
+    const fixture = createFixture()
+    const preview = await fixture.service.createSupportReport()
+    if (!preview.ok) throw new Error('missing preview')
+    for (const reportId of [preview.data.reportId, null]) {
+      for (const text of ['关于验证码：点了发送以后界面一直卡住。', '重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+        '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
+        const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
+        expect(result.ok).toBe(true)
+        expect(vi.mocked(fixture.support.copy).mock.calls.at(-1)?.[0]).toContain(text)
+      }
+    }
+  })
+
+  it('uses the same in-memory snapshot when formatting and checking one report', async () => {
+    const known = ['syntheticValue']
+    const redactionSecrets = vi.fn(() => known)
+    const buildFeedbackReport = vi.fn(async () => '正常 syntheticValue')
+    const fixture = createFixture({ buildFeedbackReport, redactionSecrets })
+    const report = await fixture.service.createSupportReport()
+    expect(report).toMatchObject({ ok: true, data: { report: '正常 [REDACTED]' } })
+    expect(buildFeedbackReport).toHaveBeenCalledExactlyOnceWith(expect.any(Function), known)
+    expect(redactionSecrets).toHaveBeenCalledOnce()
+  })
+
+  afterEach(() => { vi.restoreAllMocks() })
+
+  function refuseOutput() {
+    const create = bundleRedaction.createBundleRedactor
+    const isClean = vi.fn((_value: string) => false)
+    vi.spyOn(bundleRedaction, 'createBundleRedactor').mockImplementationOnce((context) => ({ ...create(context), isClean }))
+    return isClean
+  }
+
+  it.each([
+    ['listLogs', (service: DiagnosticsDomainService) => service.listLogs(), 'READ_FAILED', /第 1 条/],
+    ['exportLogs', (service: DiagnosticsDomainService) => service.exportLogs({ entryIds: ['1'] }), 'WRITE_FAILED', /第 1 条\n$/],
+    ['copyLog', (service: DiagnosticsDomainService) => service.copyLog({ entryId: '1' }), 'WRITE_FAILED', /第 1 条$/],
+    ['createSupportReport', (service: DiagnosticsDomainService) => service.createSupportReport(), 'READ_FAILED', /报告.*\n.*略去 6 字/],
+    ['copyText', (service: DiagnosticsDomainService) => service.copyText({ text: '账号编号 7' }), 'WRITE_FAILED', /^账号编号 7$/],
+  ] as const)('withholds the finished output of %s if the final check fails', async (_action, invoke, code, expected) => {
+    const fixture = createFixture()
+    const isClean = refuseOutput()
+    const result = await invoke(fixture.service)
+    if (_action === 'listLogs' || _action === 'exportLogs' || _action === 'copyLog') {
+      expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected), expect.arrayContaining([expect.stringContaining('第 1 条')]))
+    } else {
+      expect(isClean).toHaveBeenLastCalledWith(expect.stringMatching(expected))
+    }
+    expect(result).toMatchObject({ ok: false, error: { code } })
+    expect(JSON.stringify(result)).not.toMatch(/第 1 条|略去 6 字|Alice|账号编号 7/)
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+    expect(fs.readdirSync(fixture.downloads)).toEqual([])
+  })
+
+  it('checks the exact message including the preview before copying any text or picture', async () => {
+    const fixture = createFixture()
+    const info = await fixture.service.createSupportReport()
+    const shot = await fixture.service.captureWindow()
+    if (!info.ok || !shot.ok) throw new Error('missing preview')
+    const isClean = refuseOutput()
+    const result = await fixture.service.copySupportMessage({
+      topic: 'problem', text: '  打不开  ', reportId: info.data.reportId, screenshotId: shot.data.screenshotId,
+    })
+    expect(isClean).toHaveBeenLastCalledWith(`遇到问题\n打不开\n\n${info.data.report}`)
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('rejects a report if a value in the preview has become sensitive since it was shown', async () => {
+    const secrets: string[] = []
+    const fixture = createFixture({ redactionSecrets: () => secrets, buildFeedbackReport: async () => '报告 containsFixtureMarker' })
+    const info = await fixture.service.createSupportReport()
+    if (!info.ok) throw new Error('missing preview')
+    expect(info.data.report).toContain('containsFixtureMarker')
+    secrets.push('containsFixtureMarker')
+    const result = await fixture.service.copySupportMessage({ topic: 'problem', text: '打不开', reportId: info.data.reportId, screenshotId: null })
+    expect(result).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED' } })
+    expect(fixture.support.copy).not.toHaveBeenCalled()
+  })
+
+  it('preserves ordinary account lines and checks any private text supplied to the same method', async () => {
+    const fixture = createFixture({ redactionSecrets: () => ['fixtureMarker'] })
+    const normal = '星芒 AI 1.0.0，Windows 11\n账号编号 7'
+    expect(await fixture.service.copyText({ text: normal })).toEqual({ ok: true, data: { copied: true } })
+    expect(fixture.support.copy).toHaveBeenCalledWith(normal)
+    expect(await fixture.service.copyText({ text: `${normal}\nC:\\Users\\Alice\\work.txt fixtureMarker` })).toMatchObject({ ok: true })
+    const [text] = vi.mocked(fixture.support.copy).mock.calls[1]
+    expect(text).toContain(normal)
+    expect(text).not.toMatch(/Alice|fixtureMarker/)
+  })
+
+  it.each([
+    { id: 'customer@example.test' },
+    { timestamp: 'C:\\Users\\Alice\\local.txt' },
+  ])('never sends private log metadata to the renderer: %o', async (metadata) => {
+    const fixture = createFixture({ readLogs: async () => [logEntry('1', metadata)] })
+    expect(await fixture.service.listLogs()).toMatchObject({ ok: false, error: { code: 'READ_FAILED' } })
+  })
+
+  it('keeps normal log references, API routes and status codes even when a PID looks like a login name', async () => {
+    const at = '2026-12-26T11:00:02.000Z'
+    const id = `${at}:12345:9`
+    const message = 'POST /v1/messages 502'
+    const entry = logEntry(id, { timestamp: at, level: 'warn', source: 'network', message, detail: { status: 502, attempts: 2 } })
+    const fixture = createFixture({
+      userHome: 'C:\\Users\\12345', codexHome: 'C:\\Users\\12345\\.codex', identityNames: ['12345'],
+      readLogs: async () => [entry],
+    })
+    expect(await fixture.service.listLogs()).toEqual({
+      ok: true, data: [{ id, at, level: 'warning', sourceId: 'network', message, detail: 'status: 502\nattempts: 2' }],
+    })
+    expect(await fixture.service.copyLog({ entryId: id })).toEqual({ ok: true, data: { copied: true } })
+    expect(fixture.support.copy).toHaveBeenCalledWith(`${at} WARN network/x ${message} {"status":502,"attempts":2}`)
+  })
+
+  it('redacts known values before clipping and keeps the original log intact with random inputs', async () => {
+    let secret = ''
+    let entry = logEntry('1')
+    const fixture = createFixture({ redactionSecrets: () => [secret], readLogs: async () => [entry] })
+    await fc.assert(fc.asyncProperty(fc.nat(), fc.integer({ min: 290, max: 299 }), async (number, length) => {
+      secret = `fixtureMarker-${number}`
+      const original = `${'测'.repeat(length)}${secret} 后续`
+      entry = logEntry('1', { message: original, detail: { reason: original } })
+      const logs = await fixture.service.listLogs()
+      if (!logs.ok) throw new Error('missing log')
+      const shown = logs.data[0]
+      for (const line of [shown.message, shown.detail]) {
+        expect(line).toContain('测'.repeat(length))
+        expect(line).not.toContain('f')
+      }
+      expect(entry).toMatchObject({ message: original, detail: { reason: original } })
+      const result = await fixture.service.copySupportMessage({
+        topic: 'suggestion', text: `请看 ${secret} C:\\Users\\Alice\\work.txt\n保留这行`, reportId: null, screenshotId: null,
+      })
+      expect(result).toEqual({ ok: true, data: { screenshotIncluded: false } })
+      const [message, image] = vi.mocked(fixture.support.copy).mock.calls.at(-1)!
+      expect(message).toContain('功能建议\n请看')
+      expect(message).toContain('保留这行')
+      expect(message).not.toMatch(/Alice|fixtureMarker|work\.txt/)
+      expect(image).toBeUndefined()
+    }))
+  })
+})
+
 describe('diagnostics input', () => {
   it('refuses a missing field, an extra field and a wrong type on every method', () => {
     const valid: Record<string, Record<string, unknown>> = {
@@ -405,6 +857,7 @@ describe('diagnostics input', () => {
       exportLogs: { entryIds: ['1'] },
       copyLog: { entryId: '1' },
       revealExport: { exportId: 'a' },
+      saveSupportDraft: { topic: 'suggestion', text: 'x', includeReport: false },
       copySupportMessage: { topic: 'problem', text: 'x', reportId: null, screenshotId: null },
       copyText: { text: 'x' },
       openLink: { link: 'support' },

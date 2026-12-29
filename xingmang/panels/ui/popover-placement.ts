@@ -13,8 +13,8 @@ interface PlacementInput {
 
 const gap = 10
 const edge = 12
-// 主面板距窗口顶边 8，拖动条和页面标题高 56。左下角的固定菜单也得给它们让位。
-const titleBarBottom = 64
+// 窗口最上面那一条高 44（styles/shell.css 的 --bar），菜单不盖住它，窗口才一直拖得动。左下角的固定菜单也得让位。
+const titleBarBottom = 50
 
 export function popoverMaxHeight({ top = 0, bottom }: PopoverPlacement): string {
   const reserved = bottom === undefined ? top + edge : titleBarBottom + bottom

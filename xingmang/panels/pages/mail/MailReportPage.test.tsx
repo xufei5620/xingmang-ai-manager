@@ -1,0 +1,89 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import type { MailReport } from '../../../core/mail-contract'
+import { mailNow, mailState, quietReport, stoppedReport, todayReport } from '../../fixtures/mail'
+import { MailReportPage } from './MailReportPage'
+import { createReplyWorkStore } from './reply-work'
+import type { MailActions } from './types'
+
+const nothing = () => {}
+const done = async () => ({ data: null })
+const actions: MailActions = {
+  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true,
+  setDailyTime: done, setAiFamily: nothing, setFiltered: nothing, setSenderBlocked: nothing, setKeywords: done,
+  acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing,
+  setDone: nothing, setBucket: nothing, setImportant: nothing, setReminder: done,
+  draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
+}
+const empty: MailReport = {
+  ...todayReport, receivedCount: 0, items: [], filtered: { verification: 0, bank: 0, medical: 0, payroll: 0, custom: 0 },
+}
+
+function draw(report: MailReport): string {
+  const data = { state: mailState, now: mailNow, report, reportFailure: null, body: null, bodyFailure: null, disclosure: () => '' }
+  return renderToStaticMarkup(<MailReportPage data={data} report={report} mailId={null} actions={actions} replyWork={createReplyWorkStore()} onView={nothing} notify={nothing} />)
+}
+
+describe('MailReportPage counts', () => {
+  it('keeps the received count separate from skipped mail without assuming an order', () => {
+    const html = draw({ ...todayReport, skippedCount: 4 })
+    expect(html).toContain('23 封新邮件，3 封待回复')
+    expect(html).toContain('另有 4 封未处理')
+    expect(html).not.toMatch(/最新|更旧|无法确认收件日期/)
+  })
+
+  it('shows how many were skipped even when none could be received', () => {
+    const html = draw({ ...empty, skippedCount: 6 })
+    expect(html).toContain('6 封邮件未处理</h1>')
+    expect(html).not.toMatch(/没有新邮件|最新的 0 封/)
+  })
+
+  it('counts uncertain dates within the skipped total, never as new mail', () => {
+    const html = draw({ ...empty, skippedCount: 5, undatedCount: 2 })
+    expect(html).toContain('5 封邮件未处理</h1>')
+    expect(html).toContain('其中 2 封无法确认收件日期')
+    expect(html).not.toContain('新邮件')
+  })
+
+  it('still explains uncertain dates alongside received mail', () => {
+    const html = draw({ ...quietReport, skippedCount: 3, undatedCount: 3 })
+    expect(html).toContain('14 封新邮件')
+    expect(html).toContain('3 封无法确认收件日期')
+    expect(html).not.toMatch(/无需处理|最新|更旧/)
+  })
+
+  it('reports yesterday’s outstanding count as a snapshot without asking to retry it', () => {
+    for (const report of [quietReport, { ...empty, date: quietReport.date }]) {
+      const html = draw({ ...report, skippedCount: 3, undatedCount: 2 })
+      expect(html).toContain('当时')
+      expect(html).toMatch(/3 封(邮件)?未处理/)
+      expect(html).toContain('2 封无法确认收件日期')
+      expect(html).not.toContain('重试')
+    }
+    expect(draw({ ...empty, skippedCount: 3, undatedCount: 2 })).toContain('可点“立即更新”重试')
+  })
+
+  it('does not ask for a retry in a historical report after the mailbox recovered', () => {
+    const failed = { ...empty, status: 'mailbox-failed' as const, failedMailboxIds: ['box-qq'] }
+    const html = draw({ ...failed, date: quietReport.date })
+    expect(html).toContain('当时')
+    expect(html).not.toMatch(/重试|重新连接后/)
+    expect(draw(failed)).toContain('请检查网络后重试')
+  })
+
+  it('keeps the count when all received tasks have been marked done', () => {
+    const html = draw({ ...todayReport, skippedCount: 4, items: todayReport.items.map((mail) => ({ ...mail, done: true })) })
+    expect(html).toContain('23 封新邮件')
+    expect(html).toContain('另有 4 封未处理')
+  })
+
+  it('preserves normal, in-progress and failed reports', () => {
+    expect(draw(empty)).toContain('没有新邮件')
+    expect(draw(quietReport)).toContain('14 封新邮件，无需处理')
+    const running = draw({ ...empty, status: 'running', phase: 'receiving', skippedCount: 5, undatedCount: 2 })
+    expect(running).toContain('正在收取邮件')
+    expect(running).not.toMatch(/未处理|无法确认收件日期/)
+    expect(draw({ ...empty, status: 'mailbox-failed', skippedCount: 5 })).toContain('未能收取邮件')
+    expect(draw({ ...stoppedReport, skippedCount: 5 })).toContain('已收取 23 封，尚未分析')
+  })
+})

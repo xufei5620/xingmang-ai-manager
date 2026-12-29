@@ -299,8 +299,11 @@ async function prepareSandbox() {
   await fs.mkdir(userHome)
   await fs.mkdir(userData)
   await fs.mkdir(reviewDirectory, { recursive: true })
-  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, theme: 'dark',
-    checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true, officialProviders: ['claude', 'codex', 'gemini', 'grok'] }), 'utf8')
+  // A settings file without a workspace is not one the client ever wrote: it is
+  // kept as found and never saved over (app-settings.ts), so a preference this
+  // run writes later, closing without asking included, would not be read back.
+  await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, workspace: userHome, theme: 'dark',
+    checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true }), 'utf8')
   for (const [file, packageSite] of [[bootstrap, 'xm'], [historyBootstrap, 'api']]) {
     await fs.writeFile(file, `(${bootFixture.toString()})(${JSON.stringify({ userHome, userData, projectRoot, packageSite,
       entry: path.join(projectRoot, 'dist-electron/platform/entry.js'), catalog: path.join(projectRoot, 'dist-electron/catalog.js') })})\n`, 'utf8')
@@ -426,10 +429,10 @@ const restoredCloseBudgetMs = 5_000
 const restoredExitBudgetMs = 10_000
 async function closeWhileRestoring(packageSite = 'xm') {
   progress('launching an instance that is closed while it restores the saved account')
-  // The settings file seeded above has no workspace, so the first start already
-  // replaced it with valid defaults, and those ask on close: a modal dialog, not
-  // an exit. Only this start needs to quit on close, so only it gets the
-  // preference, written onto whatever the earlier starts left behind.
+  // The settings file seeded above says nothing about closing, and the default
+  // is to ask: a modal dialog, not an exit. Only this start needs to quit on
+  // close, so only it gets the preference, written onto whatever the earlier
+  // starts left behind.
   const settingsPath = path.join(userData, 'settings.json')
   const settings = JSON.parse(await fs.readFile(settingsPath, 'utf8'))
   await fs.writeFile(settingsPath, JSON.stringify({ ...settings, closeBehavior: 'quit' }), 'utf8')

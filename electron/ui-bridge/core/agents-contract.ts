@@ -120,6 +120,8 @@ export interface AgentSetModelInput extends AgentToolInput {
 
 export interface AgentsAccepted {
   readonly accepted: true
+  /** 保存后旧窗口可能仍在使用之前的设置，仅含固定的退出指引。 */
+  readonly restartHint?: string
 }
 
 export type AgentsDomainEvent =
@@ -128,13 +130,23 @@ export type AgentsDomainEvent =
       readonly sessionRevision: number
       readonly snapshot: AgentsSnapshot
     }
+  /** 客户取消打开时只结束等待，不显示提示。 */
+  | {
+      readonly type: 'launch-cancelled'
+      readonly sessionRevision: number
+      readonly toolId: AgentToolId
+    }
   /** 做完了、没做成，或者要客户自己动手的一句话。 */
   | {
       readonly type: 'notice'
       readonly sessionRevision: number
       readonly toolId: AgentToolId
+      /** 打开结果要能跟着切页；设置变更的自检结果和退出指引要完整显示。 */
+      readonly action?: 'launch' | 'change'
       readonly tone: 'success' | 'problem'
       readonly message: string
+      /** 跟自检结果分开显示，避免长提示把余额或额度说明挤掉。 */
+      readonly restartHint?: string
     }
 
 /**

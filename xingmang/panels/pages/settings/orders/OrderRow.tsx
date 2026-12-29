@@ -26,6 +26,7 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
   const { kind, planTitle, method, amount, status, canContinue, currency, creditCurrency, day, time, paidTime, number, creditedAmount, monthlyQuota, invoice } = order
   const { tone, label } = orderStatuses[status]
   const isCode = kind === 'code'
+  const useCheckout = currency === null && !isCode
   return (
     <RecordRow
       expanded={expanded}
@@ -37,7 +38,9 @@ export function OrderRow({ order, today, recent, expanded, onToggle, onContinueP
           <span className="faint">{describeOrderTime({ day, time }, today, recent)}</span>
           <span className="title">{orderKindLabels[kind]}{planTitle && ` · ${planTitle}`}</span>
           {method ? <span className="marked"><PaymentMark method={method} size={method === 'balance' ? 19 : 20} /><span>{paymentMethodLabels[method]}</span></span> : <span className="faint">—</span>}
-          <b className={classNames(status !== 'paid' && status !== 'pending' && 'faint')}>{amount === null ? '—' : formatMoney(amount, currency)}</b>
+          <b className={classNames(useCheckout && 'order-price-note', status !== 'paid' && status !== 'pending' && 'faint')}>
+            {amount !== null && currency ? formatMoney(amount, currency) : useCheckout ? '以付款页为准' : '—'}
+          </b>
           <StateLabel tone={tone} label={label} />
         </>
       )}

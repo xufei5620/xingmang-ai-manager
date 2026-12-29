@@ -1,12 +1,20 @@
-import { redactDiagnosticText } from '../diagnostics-redaction'
-import { maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
-import { cutAtBreak, decodePercent, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
+// @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
+import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
-// 诊断包、运行日志页、联系客服那份报告共用的一道。先走全仓那张密钥样式表和目录替换
-// （redaction-patterns.ts、diagnostics-redaction.ts），再补只有这里才要管的几样：
-// 别人目录下的绝对路径、单独出现的本机用户名和电脑名、对象存储签名、机器人凭据。
+// 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 4
+export const bundleRedactorVersion = 7
+
+// 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
+const plainMessageSources: ReadonlySet<string> = new Set([
+  'main', 'window', 'config', 'updater', 'install', 'maintenance', 'system', 'network', 'account', 'display',
+  'security', 'diagnostics', 'client-version', 'payment', 'invoice',
+])
+
+export function canIncludeLogMessage(source: string): boolean {
+  return plainMessageSources.has(source)
+}
 
 export interface BundleRedactionContext {
   readonly userHome: string
@@ -15,20 +23,51 @@ export interface BundleRedactionContext {
   readonly identityNames: readonly string[]
   /** 各工具配置里真写着的密钥、客户自己的 DeepSeek 密钥。 */
   readonly secrets: readonly string[]
+  /** 经典诊断报告还用本机分隔符表示已知的工具路径。 */
+  readonly classic?: boolean
 }
 
 export interface BundleRedactor {
-  text(value: string): string
+  text(value: string, limit?: number): string
   /** 整个对象过一遍：键名像密钥的值整个拿掉，其余字符串逐个过 text。普通单词的键名是代码写死的，原样留着。 */
   value(value: unknown): unknown
-  /** 写进包里之前最后核对：还能找到已知的密钥或个人目录就回 false。 */
-  isClean(value: string): boolean
+  /** 仅固定格式的成品可分开提供全部动态字段，防止协议字样和本机名相撞。 */
+  isClean(value: string, fields?: readonly unknown[]): boolean
 }
 
 const redacted = '[REDACTED]'
 // 一条日志没有这么长。再长的只留前面：几兆的内容要处理好几秒，这段时间软件是卡住的。
 const maximumValue = 200_000
 const userLabel = '[USER]'
+
+export class ReportPrivacyError extends Error {
+  constructor() {
+    super('内容没有通过隐私检查，请重新生成')
+  }
+}
+
+/** 整份报告有自己的大小预算，不适用单条日志的截断上限。 */
+export function redactReportText(redactor: BundleRedactor, value: string): string {
+  const result = redactor.text(value, Number.POSITIVE_INFINITY)
+  if (!redactor.isClean(result)) throw new ReportPrivacyError()
+  return result
+}
+
+/** Only for a record built here with literal keys. Unknown objects, including
+ * nested log details, must still go through value() with their keys intact. */
+export function redactReportFields(redactor: BundleRedactor, record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).map(([name, value]) => [
+    name, isSensitiveField(name, value) ? redacted : redactor.value(value),
+  ]))
+}
+
+const localAddress = /(?<![\w.])(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168|169\.254)\.\d{1,3}\.\d{1,3}(?![\w.])/g
+const localAddressV6 = /(?<![\w:])(?:f[cd][a-f\d]{2}|fe[89ab][a-f\d]):[a-f\d:]*:[a-f\d:]+(?:%[\w.-]+)?/gi
+const certificateSection = /(收到的证书 \d+: )[^\r\n]*?(?=，Node 校验 |[\r\n]|$)/g
+
+export function redactReportNetwork(value: string): string {
+  return value.replace(localAddress, '[IP]').replace(localAddressV6, '[IP]').replace(certificateSection, '$1[REDACTED]')
+}
 
 // 对象存储的临时签名（COS 的 q-*、S3 / R2 的 X-Amz-*）。整段网址的查询参数前面已经整个拿掉，
 // 这里管的是单独打印出来的参数。
@@ -48,6 +87,7 @@ function redactParameters(value: string): string {
 
 function redactPlainSecrets(value: string): string {
   return redactParameters(redactSecretPatterns(value))
+    .replace(/(\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s"'<>?#]+)[?#][^\s"'<>，。；）]*/gi, '$1?[REDACTED]')
 }
 
 // 飞书的 app id 和按前缀认的 tenant / user access token。app_secret、tenant_access_token、bot_token
@@ -80,10 +120,6 @@ const knownFile = /^(?:(?:config|auth|settings|settings\.local|managed-settings|
 // 文件名里也会有空格：有后缀的读到后缀为止，读不到的到空白为止。
 const spacedFileTail = /^(?:(?!\s[A-Za-z]:)[^\\/:*?"<>|\r\n]){0,120}?\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9])/
 
-const secretKeyName = /(?:api[_-]?key|secret|token|password|passwd|cookie|credential|authorization|private[_-]?key)s?$/i
-
-const plainKeyName = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -100,8 +136,10 @@ function restoreSeparators(value: string): string {
     .replace(/file:\/\/(?=[^/\s])/gi, '\\\\')
 }
 
-function fileLabel(name: string): string {
+function fileLabel(name: string, classic = false): string {
   if (!name) return ''
+  if (name === '[文件') return '/[文件'
+  if (classic && /^(?:tool|custom-node(?:\.exe)?)$/i.test(name)) return '/' + name
   if (name.startsWith(userLabel.slice(0, -1))) return `/${userLabel.slice(0, -1)}`
   if (knownFile.test(name)) return `/${name}`
   return `/[文件]${/\.[A-Za-z0-9]{1,8}$/.exec(name)?.[0] ?? ''}`
@@ -127,15 +165,6 @@ function replacePaths(value: string, pattern: RegExp, label: (match: RegExpExecA
     scan.lastIndex = kept
   }
   return result + value.slice(kept)
-}
-
-function absoluteLabel(_match: RegExpExecArray, fileName: string): string {
-  return `[ABSOLUTE_PATH]${fileLabel(fileName)}`
-}
-
-/** 停在那个目录这一层时，点后面的是人名或电脑名，不是后缀。 */
-function neighbourLabel(match: RegExpExecArray, fileName: string): string {
-  return /[\\/]/.test(match[1]) ? absoluteLabel(match, fileName) : '[ABSOLUTE_PATH]'
 }
 
 function labelledPathLabel(match: RegExpExecArray, fileName: string): string {
@@ -193,8 +222,18 @@ const gluedLabel = /(?<![A-Za-z0-9])(?:~|%USERPROFILE%|\[CODEX_HOME\])[\p{L}\p{N
 // 写进包里的是 JSON，换行也是反斜杠开头，不能当成分隔符。
 const gluedLabelLeft = /(?<![A-Za-z0-9])(?:~|%USERPROFILE%|\[CODEX_HOME\])[\p{L}\p{N}._-][^\\/\s"]{0,254}(?:\/|\\\\|\\(?![nrtbfu"]))/iu
 
+// 占位符里也有 HOME、USER 这样的常见登录名，系统生成的 ISO 时间和日志编号也可能恰好包含纯数字登录名。
+const reservedText = /(?:\[(?:CODEX_HOME|USER|ABSOLUTE_PATH|REDACTED|REDACTED_EMAIL|TRUNCATED|MEDIA|IP)\]|%USERPROFILE%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(?::\d+:\d+)?)/g
+const nextLabel = /(?<=\s)(?=(?:~|%USERPROFILE%|\[CODEX_HOME\])[\\/])/gi
+const remainingDrivePath = /(?<![a-z0-9\\])[a-z]:[\\/]{1,4}[^\\/:\s"'<>()[\]{}]/i
+
+// 在 JSON 解开以后看，否则日志里的“盘符加冒号”和下一行之间的换行转义也像路径。
+function isSafeReportField(text: string): boolean {
+  return !remainingDrivePath.test(restoreSeparators(text)) && redactParameters(text) === text
+}
+
 export function createBundleRedactor(context: BundleRedactionContext): BundleRedactor {
-  const secrets = [...new Set(context.secrets.map((entry) => entry.trim()).filter((entry) => entry.length >= 6))]
+  const secrets = [...new Set(context.secrets.map((entry) => entry.trim()).filter((entry) => entry.length >= 3))]
   const homeName = context.userHome.split(/[\\/]+/).filter(Boolean).at(-1) ?? ''
   const names = [...new Set([homeName, ...context.identityNames])]
   const patterns = identityPatterns(names)
@@ -202,64 +241,111 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     const source = homeSource(directory)
     return source ? [{ label, pattern: new RegExp(source, 'giu'), neighbour: neighbourPattern(source) }] : []
   })
-  const secretForms = secrets.flatMap((entry) => [entry, encodeURIComponent(entry)])
+  const secretForms = [...new Set(secrets.flatMap((entry) => [entry, encodeURIComponent(entry)]))]
+    .sort((left, right) => right.length - left.length)
 
   function hideKnownSecrets(value: string): string {
     return secretForms.reduce((rest, secret) => rest.replaceAll(secret, redacted), value)
   }
 
-  function text(value: string): string {
-    let result = cutAtBreak(value, maximumValue).replace(embeddedMedia, '[MEDIA]')
-    if (value.length > maximumValue) result += ' [TRUNCATED]'
-    // 先去密钥：密钥里带斜杠时，后面换路径会把它拆开，就认不出来了。
-    result = hideKnownSecrets(result)
-    // 编码过的要在还原分隔符之前看：还原了一半就解不开了。
-    result = redactWrappedSecrets(result, {
-      redactPlain: (plain) => redactPlainSecrets(hideKnownSecrets(plain)),
-      hideAllPacked: true,
-      mentions: (decoded) => homes.some(({ pattern }) => decoded.search(pattern) !== -1) || patterns.some((pattern) => decoded.search(pattern) !== -1),
-    })
-    result = restoreSeparators(result)
-    for (const { label, pattern, neighbour } of homes) {
-      result = replacePaths(result, neighbour, neighbourLabel)
-      result = result.replace(pattern, label)
-    }
-    result = result.replace(personalFolder, `$1${userLabel}`)
-    for (const pattern of [windowsPath, posixPath, otherPosixPath]) result = replacePaths(result, pattern, absoluteLabel)
-    result = replacePaths(result, labelledPath, labelledPathLabel)
-    result = redactDiagnosticText(result, { userHome: context.userHome, codexHome: context.codexHome, sensitiveValues: secretForms })
-    result = result.replace(signedUrlParameter, `$1${redacted}`)
-    for (const shape of botCredentialShapes) result = result.replace(shape, redacted)
-    for (const pattern of patterns) result = result.replace(pattern, userLabel)
-    result = result.replace(gluedLabel, userLabel)
-    return maskEmailAddresses(result)
+  function mentions(value: string): boolean {
+    const personal = value.replace(reservedText, ' ')
+    return homes.some(({ pattern }) => value.search(pattern) !== -1) || patterns.some((pattern) => personal.search(pattern) !== -1)
   }
 
-  function redactValue(input: unknown, depth: number): unknown {
+  function absoluteLabel(_match: RegExpExecArray, name: string): string {
+    return '[ABSOLUTE_PATH]' + fileLabel(name, context.classic)
+  }
+
+  function labelled(match: RegExpExecArray, name: string): string {
+    // 经典的工作目录占位名和日志探针名用来核对本机的工具位置。
+    if (context.classic && /^(?:~[\\/]project|\[CODEX_HOME\][\\/]logs[\\/]probe\.txt)$/i.test(match[0])) return match[0]
+    return labelledPathLabel(match, name)
+  }
+
+  function protect(value: string): string {
+    return redactWrappedSecrets(value, {
+      redactPlain: (plain) => redactPlainSecrets(hideKnownSecrets(plain)),
+      closeMaskedFields: true,
+      hideAllPacked: true,
+      mentions,
+    })
+  }
+
+  function text(value: string, limit = maximumValue): string {
+    value = redactTruncatedSuffix(value, secretForms)
+    // 先在有界输入上认完跨越显示上限的字段，再决定展示多少字。
+    const source = value.slice(0, limit + Math.max(4096, secretForms[0]?.length ?? 0))
+    let result = protect(source.replace(embeddedMedia, '[MEDIA]'))
+    if (/%[0-9a-f]{2}/i.test(result)) {
+      const decoded = decodePercent(result)
+      if (mentions(decoded)) result = protect(decoded)
+    }
+    result = restoreSeparators(result)
+    for (const { label, pattern, neighbour } of homes) {
+      result = replacePaths(result, neighbour, (match, name) => /[\\/]/.test(match[1]) ? absoluteLabel(match, name) : '[ABSOLUTE_PATH]')
+      result = result.replace(pattern, label)
+    }
+    result = result.replace(personalFolder, '$1' + userLabel)
+    for (const pattern of [windowsPath, posixPath, otherPosixPath]) result = replacePaths(result, pattern, absoluteLabel)
+    result = result.split(nextLabel).map((piece) => replacePaths(piece, labelledPath, labelled)).join('')
+    result = redactReportNetwork(redactSecretPatterns(hideKnownSecrets(result)))
+    result = result.replace(signedUrlParameter, '$1' + redacted)
+    for (const shape of botCredentialShapes) result = result.replace(shape, redacted)
+    if (patterns.some((pattern) => result.search(pattern) !== -1)) {
+      result = result.split(new RegExp('(' + reservedText.source + ')', 'g'))
+        .map((part, index) => index % 2 ? part : patterns.reduce((shown, pattern) => shown.replace(pattern, userLabel), part)).join('')
+    }
+    result = maskEmailAddresses(result.replace(gluedLabel, userLabel))
+    // 路径换成记号之后，左右两段可能连成新的参数或编码片段。
+    if (result !== source) result = protect(result)
+    return result.length > limit || source.length < value.length ? cutAtBreak(result, limit) + ' [TRUNCATED]' : result
+  }
+
+  function redactValue(input: unknown, ancestors: Set<object>): unknown {
     if (typeof input === 'string') return text(input)
     if (typeof input === 'number') return Number.isFinite(input) ? input : null
     if (typeof input === 'boolean' || input === null) return input
-    if (depth >= 8) return '[TRUNCATED]'
-    if (Array.isArray(input)) return input.map((entry) => redactValue(entry, depth + 1))
-    if (typeof input === 'object') {
+    if (typeof input !== 'object') return null
+    if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) return redacted
+    if (ancestors.size >= 8 || ancestors.has(input)) return '[TRUNCATED]'
+    ancestors.add(input)
+    try {
+      if (Array.isArray(input)) {
+        const privateArgs = new Set(credentialArgumentValues(input.map((arg) => typeof arg === 'string' ? arg : '')))
+        return input.map((entry) => privateArgs.has(entry) ? redacted : redactValue(entry, ancestors))
+      }
       return Object.fromEntries(Object.entries(input).map(([key, entry]) => [
-        plainKeyName.test(key) ? key : text(key),
-        secretKeyName.test(key) && typeof entry === 'string' ? redacted : redactValue(entry, depth + 1),
+        text(key),
+        isSensitiveField(key, entry) ? redacted : redactValue(entry, ancestors),
       ]))
+    } finally {
+      ancestors.delete(input)
     }
-    return null
   }
 
-  function isClean(value: string): boolean {
+  function isClean(value: string, fields?: readonly unknown[]): boolean {
+    // A local name like "status" must not invalidate the schema. Only the
+    // identity check is scoped to data supplied by the formatter. Credentials,
+    // paths, network data and encoded content still cover the whole output.
+    if (fields && !isClean(JSON.stringify(fields.filter((field) => typeof field !== 'number')))) return false
+    if (!isSecretFree(value, isSafeReportField) || gluedLabelLeft.test(value) || redactReportNetwork(value) !== value) return false
+    // JSON 会再包一层转义。逐层检查而不把解开的内容写回成品。
     const unescaped = value.replaceAll('\\\\', '\\')
-    const decoded = [unescapeOnce(value)]
-    // 写进包里时又包了一层 JSON，里面原来就可能有两层。
-    while (decoded.length < 4) decoded.push(unescapeOnce(decoded[decoded.length - 1]))
-    const forms = [value, unescaped, restoreSeparators(unescaped), decodePercent(unescaped), ...decoded]
-    return !gluedLabelLeft.test(value) && forms.every((form) => (
-      !secrets.some((secret) => form.includes(secret)) && !homes.some(({ pattern }) => form.search(pattern) !== -1)
-    ))
+    const forms = new Set([value, unescaped, restoreSeparators(unescaped), decodePercent(unescaped)])
+    let current = value
+    for (let index = 0; index < 4; index += 1) {
+      const decoded = unescapeOnce(current)
+      if (decoded === current) break
+      forms.add(decoded)
+      current = decoded
+    }
+    for (const form of forms) {
+      if (secretForms.some((secret) => form.includes(secret)) || form.search(posixPath) !== -1) return false
+      if (fields ? homes.some(({ pattern }) => form.search(pattern) !== -1) : mentions(form)) return false
+    }
+    return redactWrappedSecrets(value, { redactPlain: hideKnownSecrets, mentions, hideAllPacked: true }) === value
   }
 
-  return { text, value: (input) => redactValue(input, 0), isClean }
+  return { text, value: (input) => redactValue(input, new Set()), isClean }
 }

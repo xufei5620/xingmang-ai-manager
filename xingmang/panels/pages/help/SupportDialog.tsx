@@ -49,7 +49,7 @@ export function SupportDialog(props: SupportDialogProps) {
   async function capture(take: NonNullable<SupportDialogProps['onCaptureScreenshot']>) {
     const result = await actions.run('capture', take, '截取失败，请重试')
     if (!result) return
-    if (result.ok) props.onDraftChange({ screenshot: result.screenshot })
+    if (result.ok) change({ screenshot: result.screenshot })
     else onNotify({ text: result.message })
   }
 
@@ -59,6 +59,8 @@ export function SupportDialog(props: SupportDialogProps) {
       setError('请输入问题描述')
       return
     }
+    // 重新打开草稿后可能一次也没改过。复制没成功就关窗，仍要保留这份内容。
+    edited.current = true
     setError(undefined)
     const result = await actions.run('copy', () => props.onCopyMessage(message), '复制失败，请重试')
     if (!result) return
@@ -67,7 +69,10 @@ export function SupportDialog(props: SupportDialogProps) {
       return
     }
     edited.current = false
-    setCopied(describeCopied(message, result.screenshotIncluded))
+    if (result.screenshotMissing) {
+      props.onDraftChange({ screenshot: undefined })
+      setCopied(`${describeCopied({ ...message, screenshotId: null }, false)}。截图没有保留，请重新截取`)
+    } else setCopied(describeCopied(message, result.screenshotIncluded))
   }
 
   async function openConversation() {
@@ -81,7 +86,7 @@ export function SupportDialog(props: SupportDialogProps) {
   }
 
   function close() {
-    props.onClose(edited.current && draft.text.trim() !== '')
+    props.onClose(edited.current && (!!draft.text || !!draft.screenshot))
   }
 
   function renderReport() {
@@ -132,7 +137,7 @@ export function SupportDialog(props: SupportDialogProps) {
           {error !== undefined && <div className="support-error" role="alert">{error}</div>}
           {renderReport()}
         </div>
-        <Button variant="primary" className="support-submit" disabled={copying || reportPending} onClick={() => void copy()}>
+        <Button variant="primary" className="support-submit" disabled={copying || capturing || reportPending} onClick={() => void copy()}>
           {copying ? '正在复制' : reportPending ? '正在生成诊断报告' : '复制并联系客服'}
         </Button>
       </>
@@ -149,6 +154,7 @@ export function SupportDialog(props: SupportDialogProps) {
           <Button onClick={() => setCopied(undefined)}>返回修改</Button>
           <Button variant="primary" disabled={actions.isBusy('open')} onClick={() => void openConversation()}>打开客服对话<Icon name="arrow-up-right" size={15} /></Button>
         </div>
+        {props.onSent && <Button variant="quiet" onClick={props.onSent}>已发送，清空草稿</Button>}
       </div>
     )
   }

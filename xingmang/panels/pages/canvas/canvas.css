@@ -14,9 +14,9 @@
 .canvas-nothing .xm-button { margin-top: 14px; }
 /* 提示条平时在标题那一行的中间。画板标题旁的名字、“未能保存”长短不定，窗口一窄或开了大字，别的页的标题和搜索框也挨到中间：放到那一行下面。
    往下放就跟左栏里的几项一样高了，所以放在左栏右边那一块的中间，写不下就换行，不压着左栏。 */
-.xm-app:has(.canvas-board, .canvas-section) > .xm-overlay-root > .xm-toast { --canvas-left: 268px; top: 64px; left: calc(50% + var(--canvas-left) / 2); width: max-content; max-width: calc(100% - var(--canvas-left) - 24px); height: auto; min-height: 44px; padding-block: 6px; line-height: 1.5; white-space: normal; }
+.xm-app:has(.canvas-board, .canvas-section) > .xm-overlay-root > .xm-toast { --canvas-left: 268px; top: calc(var(--bar) + 56px); left: calc(50% + var(--canvas-left) / 2); width: max-content; max-width: calc(100% - var(--canvas-left) - 24px); height: auto; min-height: 44px; padding-block: 6px; line-height: 1.5; white-space: normal; }
 [data-large-text='true'] .xm-app:has(.canvas-board, .canvas-section) > .xm-overlay-root > .xm-toast { --canvas-left: 294px; }
-.xm-app:has(.canvas-filters) > .xm-overlay-root > .xm-toast { top: 114px; }
+.xm-app:has(.canvas-filters) > .xm-overlay-root > .xm-toast { top: calc(var(--bar) + 106px); }
 /* 素材文件夹没选好时的那一页，借用设置里那一段。 */
 .canvas-folder { width: min(620px, 100%); margin: 0 auto; padding: 72px 24px 40px; color: var(--ink-2); text-align: center; }
 .canvas-folder > svg { display: block; margin: 0 auto; }
@@ -75,6 +75,17 @@
 .canvas-prompt.multiline .canvas-prompt-tools { margin-left: -4px; }
 /* 视频那一条最长，窗口最小又放大了界面时放不下：换到下一行，不让「生成」顶到框外面、压在滚动条底下。 */
 .canvas-floating-prompt .canvas-prompt-tools { flex-wrap: wrap; justify-content: flex-end; }
+/* 画板按描述框的高度给下方缩放按钮留了位置。始终占一行，先收紧间距，再省略长型号。 */
+.canvas-board-prompt { container: board-prompt / inline-size; }
+.canvas-board-prompt .canvas-model-bar { flex-shrink: 1; min-width: 0; }
+.canvas-board-prompt .canvas-model-bar button:not(.canvas-model-choice) { flex: none; }
+.canvas-board-prompt .canvas-model-choice { min-width: 0; }
+.canvas-board-prompt .canvas-model-choice > span { overflow: hidden; text-overflow: ellipsis; }
+.canvas-board-prompt .canvas-model-choice > svg { flex: none; }
+@container board-prompt (max-width: 572px) {
+  .canvas-prompt-tools { gap: 3px; }
+  .canvas-prompt .canvas-chip, .canvas-model-bar button { padding-inline: 6px; gap: 4px; }
+}
 .canvas-prompt-tools > .xm-button { margin-left: 6px; padding: 0 18px; }
 .canvas-prompt.multiline .canvas-prompt-tools > .xm-button { margin-left: 2px; padding: 0 14px; }
 .canvas-prompt-tools > .canvas-add { width: 36px; height: 36px; border-radius: 50%; background: var(--fill); }
@@ -196,9 +207,11 @@
 
 /* 查看素材 */
 .xm-dialog-layer:has(> .canvas-viewer) > .xm-dialog-scrim { background: #0b1424e6; }
-.xm-dialog-layer.xm-dialog-layer > .canvas-viewer { position: absolute; inset: 0; width: auto !important; margin: 0; pointer-events: none; }
+/* 看大图时关闭按钮就在窗口按钮那个角上，点偏一点会把整个软件关掉，所以窗口按钮先收起来；顶上那一条照样能拖窗口。 */
+.xm-dialog-layer:has(> .canvas-viewer) > .xm-dialog-window > .xm-window-controls { display: none; }
+.xm-dialog-layer.xm-dialog-layer > .canvas-viewer { position: absolute; inset: 0; width: auto !important; margin: 0; pointer-events: none; -webkit-app-region: none; }
 .canvas-viewer-keys { display: contents; }
-.canvas-viewer-keys > * { pointer-events: auto; }
+.canvas-viewer-keys > * { pointer-events: auto; -webkit-app-region: no-drag; }
 .canvas-viewer-picture { position: absolute; left: 150px; right: 150px; top: 48px; bottom: 118px; display: grid; place-items: center; pointer-events: none; }
 .canvas-viewer-picture > :is(img, video) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .canvas-viewer-picture > :is(video, button) { pointer-events: auto; }
@@ -409,4 +422,8 @@
   .canvas-edit-tools button { height: 62px; gap: 4px; }
   .canvas-mask-tools.compact { gap: 2px; padding: 5px; }
   .canvas-mask-tools.compact > i { margin: 1px 6px; }
+}
+/* 最小的窗口：图标和名字排成一行，省出两排的高 */
+@container xm-main (max-height: 520px) {
+  .canvas-edit-tools button { flex-direction: row; height: 42px; gap: 6px; }
 }

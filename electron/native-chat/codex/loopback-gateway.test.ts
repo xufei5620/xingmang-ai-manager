@@ -271,6 +271,75 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     })
   })
 
+  it.each([
+    ['bare JSON', 'queue heartbeats'],
+    ['SSE', 'queue heartbeats'],
+    ['quoted text and tool input', 'queue heartbeats'],
+    ['oversized bare JSON', 'queue heartbeats'],
+    ['SSE', 'output'],
+    ['bare JSON', 'output'],
+    ['SSE', 'malformed data'],
+    ['bare JSON', 'oversized data'],
+    ['SSE', 'split oversized data'],
+  ])('handles %s across chunks following %s', async (format, prefix) => {
+    const apiKey = 'opaque-gateway-fixture'
+    const error = { type: 'billing_error', message: 'insufficient balance' }
+    const sample = JSON.stringify({ error })
+    const frames = [
+      { type: 'response.output_text.delta', delta: sample },
+      { type: 'response.function_call_arguments.delta', delta: sample },
+    ]
+    const chunks = ['data: {"type": "ping"}\r\n\r\n'.repeat(2)]
+    const afterOutput = prefix !== 'queue heartbeats'
+    const ignored = format === 'quoted text and tool input' || format === 'oversized bare JSON'
+    if (format === 'quoted text and tool input' || prefix === 'output') {
+      chunks.push(...frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`))
+    } else if (prefix === 'malformed data') {
+      chunks.push('data: {incomplete\n\n')
+    } else if (prefix.endsWith('oversized data')) {
+      const large = 'data: ' + 'x'.repeat(2 * 1024 * 1024)
+      if (prefix === 'split oversized data') chunks.push(large, '\n\n')
+      else chunks.push(large + '\n\n')
+    }
+    if (format === 'quoted text and tool input') {
+      chunks.push(JSON.stringify({ result: { error }, usage: { input_tokens: 42 } }), '\n{"error":')
+    } else if (format === 'oversized bare JSON') {
+      chunks.push(JSON.stringify({ error, padding: '文'.repeat(40) }), '\n')
+    } else {
+      const json = JSON.stringify({ error: { ...error, trace: apiKey } })
+      if (format === 'SSE') chunks.push('event: error\ndata: ')
+      chunks.push(json.slice(0, 8), json.slice(8))
+    }
+    const gateway = await startCodexLoopbackGateway({
+      maxErrorBodyBytes: 128,
+      turnGate: makeOpenTurnGate(),
+      resolveUpstream: async () => ({ baseUrl: 'https://relay.invalid/v1', apiKey }),
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(Buffer.from(chunk))
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+    })
+    openGateways.push(gateway)
+    const response = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{"stream":true}',
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+    const failure = gateway.getLastUpstreamError()
+    if (ignored) {
+      expect(failure).toBeUndefined()
+    } else {
+      expect(failure).toMatchObject({ inStream: true, errorObject: { error } })
+      expect(Boolean(failure?.answerStarted)).toBe(afterOutput)
+      expect(JSON.stringify(failure)).not.toContain(apiKey)
+    }
+  })
+
   it('recovers from >2MB SSE single line overflow without stalling or OOM and still extracts subsequent usage', async () => {
     const upstream = await startFakeUpstream((_req, _body, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' })

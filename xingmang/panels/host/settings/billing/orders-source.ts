@@ -1,4 +1,5 @@
 import type { InvoiceOrder } from '../../../../core/invoice-contract'
+import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { BillingCapabilities, BillingDomainService, BillingErrorCode, TopupOrder } from '../../../../core/billing-contract'
 import type { UiResult } from '../../../../core/common'
 import { uiOk } from '../result'
@@ -41,10 +42,16 @@ export async function readRecentOrders(billing: Pick<BillingDomainService, 'topu
   return result.ok ? uiOk(result.data.orders) : result
 }
 
-/** openTradeNo 是还能回到付款页的那一单，别的待支付订单都接不上了。 */
-export function toOrderRecords(orders: readonly TopupOrder[], siteId: BillingCapabilities['siteId'], openTradeNo: string | null, invoiceOrders: readonly InvoiceOrder[] = []): OrderRecord[] {
+/** 站点说待支付还不够，主程序还得认得这一单，能让客户继续核对。 */
+export function openTradeNos(payment: PaymentSnapshot | null): ReadonlySet<string> {
+  const numbers = new Set(payment?.otherConfirmableTradeNos)
+  if (payment?.canReopen) numbers.add(payment.tradeNo)
+  return numbers
+}
+
+export function toOrderRecords(orders: readonly TopupOrder[], siteId: BillingCapabilities['siteId'], resumable: ReadonlySet<string> | null, invoiceOrders: readonly InvoiceOrder[] = []): OrderRecord[] {
   return [...orders]
     .filter(({ createdAt }) => Number.isFinite(Date.parse(createdAt)))
     .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt) || right.id - left.id)
-    .map((order) => toOrderRecord(order, siteId, invoiceOrders, openTradeNo))
+    .map((order) => toOrderRecord(order, siteId, invoiceOrders, resumable?.has(order.tradeNo) ? order.tradeNo : null))
 }

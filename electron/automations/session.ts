@@ -4,8 +4,9 @@ import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationHostPort, AutomationNotice, AutomationSendResult,
 } from './conversation-port'
 import {
-  CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
-  replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored, summarizeAnswer, toRunView, toTaskView,
+  clearFailures, completeRun, CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, isPaused, markUnconfirmed,
+  needsCustomer, rememberedLine, reopenRun, replaceRun, replaceTask, resolveResume, resolveSkipReason, settleRestored,
+  settleTurn, toRunView, toTaskView, type TurnReceipt,
 } from './run-state'
 import { correctMark, isAutomationSchedule, localSlot, type SlotMark } from './schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
@@ -16,6 +17,7 @@ import {
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
   type AutomationTaskDraft, type AutomationTaskView,
 } from '../ui-bridge/core/automation-contract'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { UnattendedRateLimiter } from './unattended-rate-limiter'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 
@@ -33,9 +35,20 @@ export interface AutomationEnvironment {
   readonly now: () => Date
   readonly setTimer: (callback: () => void, delayMs: number) => () => void
   readonly startDelay?: (taskId: string) => number
+  readonly currentVersion?: string
   /** 只收种类和报错，不收任务名、内容和文件夹。 */
   readonly onError: (error: unknown) => void
 }
+
+export interface AutomationQuit {
+  readonly updateFrom?: string
+  readonly chatStopped?: Promise<void>
+}
+
+export type AutomationClose =
+  | { reason: 'app-restarted'; quit?: AutomationQuit }
+  | { reason: 'account-switched'; transitionSettled?: Promise<void> }
+  | { reason: 'account-expired' }
 
 /** 一个账号的自动任务。换账号就关掉这一份，另开一份。 */
 export interface AutomationSession {
@@ -66,7 +79,8 @@ export interface AutomationSession {
   /** 唤醒、网络恢复以后可以叫一下。 */
   wake(): void
   resumed(): void
-  close(reason: 'app-restarted' | 'account-switched'): Promise<void>
+  close(cause: AutomationClose): Promise<void>
+  disconnect(): Promise<void>
 }
 
 type TurnEndEvent = Extract<AutomationConversationEvent, { type: 'stopped' | 'failed' }>
@@ -95,6 +109,8 @@ interface Flight {
 const MAX_CONCURRENT_RUNS = 2
 const MAX_ACTIVE_MS = 3_600_000
 const STOP_TIMEOUT_MS = 20_000
+/** 退出清理一共两秒，留出时间把未确认的结果写盘。 */
+const QUIT_STOP_TIMEOUT_MS = 1_000
 const OPEN_TIMEOUT_MS = 60_000
 /** AI 工具冷启动会慢，给得宽一些；到时还没回应按「不知道发没发出去」算。 */
 const SEND_TIMEOUT_MS = 3 * 60_000
@@ -109,6 +125,44 @@ export function normalizeTitle(title: string, content: string): string {
 
 function isShortId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 200
+}
+
+/** 停止动作也在写盘队列里等工具，回执必须先同步接住，不能排在停止动作后面。 */
+function collectTurnResults() {
+  const results = new Map<string, TurnReceipt>()
+  const privateAnswers = new Set<string>()
+  let check = (): void => undefined
+  function resultFor(run: StoredRun) {
+    const id = run.requestIds.at(-1)
+    return id && run.conversationId ? results.get(`${id}:${run.conversationId}`) : undefined
+  }
+  return {
+    receive(event: AutomationConversationEvent) {
+      if (event.type === 'waiting' && event.kind === 'answer' && !event.canRemember) privateAnswers.add(event.conversationId)
+      if (event.type !== 'completed' && event.type !== 'stopped' && event.type !== 'failed') return
+      if (!event.clientRequestId) return
+      const key = `${event.clientRequestId}:${event.conversationId}`
+      const previous = results.get(key)
+      if (previous && (previous.type === 'completed' || previous.stillOpen === false)) return
+      results.set(key, event.type === 'completed' && privateAnswers.has(event.conversationId) ? { ...event, text: '' } : event)
+      check()
+    },
+    clear() {
+      results.clear()
+      privateAnswers.clear()
+      check = () => undefined
+    },
+    finished(runs: readonly StoredRun[]): Promise<void> {
+      return new Promise((resolve) => {
+        check = () => {
+          if (runs.every(resultFor)) resolve()
+        }
+        check()
+      })
+    },
+    resultFor,
+    askedSecret: (run: StoredRun) => !!run.conversationId && privateAnswers.has(run.conversationId),
+  }
 }
 
 function assertRequestId(clientRequestId: string): void {
@@ -136,11 +190,18 @@ export function createAutomationSession(
   // 只在登录、续期时记下，到点时不去读当前登录：那时可能已经换了人。
   initialLease: UiAccountLease,
   onChange: () => void,
+  onExpirySaved?: () => void,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
+  const signedInAt = localSlot(now())
   let state: AutomationState = { tasks: [], runs: [] }
   let chain: Promise<unknown> = Promise.resolve()
   let closed = false
+  let closing = false
+  const results = collectTurnResults()
+  // 只给这次退出时仍在做的任务标原因，不能把以前未确认的那一轮算成这次更新停下的。
+  const interruptedByQuit = new Map<string, string | undefined>()
+  let cancelStop: (() => void) | undefined
   let lease = initialLease
   const flights = new Map<string, Flight>()
   const waiting: string[] = []
@@ -174,6 +235,9 @@ export function createAutomationSession(
     }
     await store.write(owner, pruned)
     state = pruned
+    // record 写不进去也会在内存里继续。直到这份进度真的写成，换回账号仍要跳过过期时段。
+    onExpirySaved?.()
+    onExpirySaved = undefined
     onChange()
   }
 
@@ -217,6 +281,7 @@ export function createAutomationSession(
   }
 
   function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string, requestId?: string): void {
+    if (closing) return
     try {
       // 接着做以后又停下来，是另一件事，要再提醒。
       const key = [run.runId, run.requestIds.length, kind, requestId ?? ''].join(':')
@@ -245,6 +310,7 @@ export function createAutomationSession(
     if (!run) return
     if (run.pauseReason === 'ran-too-long') notify(run, 'paused', '已经运行 1 小时，先停下了')
     else if (run.pauseReason === 'failed-repeatedly') notify(run, 'paused', '连着 3 次没做成，先停下了')
+    else if (run.failureReason === 'conversation-in-use') notify(run, 'failed', CHAT_CONVERSATION_IN_USE_MESSAGE)
     else notify(run, 'failed', run.failureReason === 'insufficient-balance' ? '余额不足，未完成' : '未完成')
   }
 
@@ -290,7 +356,7 @@ export function createAutomationSession(
   function claimDue(due: DueTask): Promise<DueTaskOutcome> {
     return enqueue(async () => {
       const task = state.tasks.find((item) => item.taskId === due.taskId)
-      if (closed || !task?.enabled) return 'claimed'
+      if (closing || !task?.enabled) return 'claimed'
       // 到点那一刻客户刚好在保存：定时器手里可能还是旧的。领过的、时间已经改掉的都不再跑。
       if (due.slot <= task.after || JSON.stringify(due.schedule) !== JSON.stringify(task.schedule)) return 'claimed'
       await settleAnswered((run) => run.taskId === task.taskId)
@@ -355,6 +421,7 @@ export function createAutomationSession(
   }
 
   function launch(run: StoredRun, requestedByCustomer: boolean): void {
+    if (closing) return
     const held = flights.get(run.runId)
     const flight = addFlight(run, requestedByCustomer)
     if (held) {
@@ -374,7 +441,7 @@ export function createAutomationSession(
   function pump(): void {
     const occupied = [...flights.values()].filter((flight) => flight.occupying)
     for (const runId of [...waiting]) {
-      if (closed || occupied.length >= MAX_CONCURRENT_RUNS) return
+      if (closing || occupied.length >= MAX_CONCURRENT_RUNS) return
       const flight = flights.get(runId)
       if (flight && occupied.some((other) => other.folderKey === flight.folderKey)) continue
       waiting.splice(waiting.indexOf(runId), 1)
@@ -428,15 +495,7 @@ export function createAutomationSession(
     return enqueue(async () => {
       const run = state.runs.find((item) => item.runId === runId)
       if (closed || run?.status !== 'running') return
-      if (!await stopRunning(run)) {
-        notify(findRun(runId), 'failed', '结果未确认，请查看')
-        return
-      }
-      await record(replaceRun(state, runId, (item) => ({
-        ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, endedAt: isoNow(),
-      })))
-      land(runId)
-      notifyFailure(runId)
+      await stopRunning(run, true)
     })
   }
 
@@ -451,39 +510,54 @@ export function createAutomationSession(
     }
   }
 
-  /** 停止在队里等着做，对话那边没有回应也不能把后面的全堵住。返回有没有确认停下。 */
-  async function stopConversation(conversationId: string | null): Promise<boolean> {
-    if (!conversationId) return true
+  /** 叫停只是清理请求。结果只从对应的回执中取。 */
+  async function stopConversation(conversationId: string | null, interrupted?: Promise<false>): Promise<void> {
+    if (!conversationId) return
     try {
-      return await withDeadline(conversations.stop({ lease, conversationId }).then(() => true), STOP_TIMEOUT_MS, false)
+      const stopping = conversations.stop({ lease, conversationId, forQuit: true })
+      await withDeadline(interrupted ? Promise.race([stopping, interrupted]) : stopping, STOP_TIMEOUT_MS, undefined)
     } catch (error) {
       environment.onError(error)
-      return false
     }
   }
 
-  /** 停下一次还没结束的。没确认停下的，AI 可能还在做、还在扣费：记「结果未确认」，不给重试，晚到的结果照常收。 */
-  async function stopRunning(run: StoredRun): Promise<boolean> {
+  /** 还没发出的可以直接取消。交出去之后，停止调用返回只说明清理结束，不代表本轮的结果。 */
+  async function stopRunning(run: StoredRun, timedOut = false): Promise<void> {
     const { runId } = run
     const flight = flights.get(runId)
     flight?.controller.abort()
     const index = waiting.indexOf(runId)
     if (index >= 0) waiting.splice(index, 1)
-    // 还没交出去的，没有什么要停。
-    if (run.status === 'queued') return true
-    // 正交到一半：先叫停，让它早点有结果；有了结果再停一次，不然叫停时它还没开始，后来反而自己跑起来。
-    if (flight?.sent) void stopConversation(run.conversationId)
-    const sent = flight?.sent ? await withDeadline(flight.sent, STOP_TIMEOUT_MS, null) : undefined
-    if (sent?.outcome === 'not-sent') {
-      state = replaceRun(state, runId, (item) => ({ ...item, sentCount: item.sentCount - 1 }))
-      return true
+    let unsent = run.status === 'queued' || (run.status === 'awaiting-answer' && run.pendingRequestId === null)
+    if (!unsent && !closing) {
+      // 退出另有统一的收尾时限，不能让单次停止的 20 秒等待挡住它。
+      const interrupted = new Promise<false>((resolve) => { cancelStop = () => resolve(false) })
+      try {
+        if (flight?.sent) {
+          void stopConversation(run.conversationId, interrupted)
+          const sent = await withDeadline(Promise.race([flight.sent, interrupted]), STOP_TIMEOUT_MS, null)
+          if (sent && sent.outcome === 'not-sent') {
+            unsent = true
+            state = replaceRun(state, runId, (item) => ({ ...item, sentCount: item.sentCount - 1 }))
+          }
+        }
+        if (!closing && !unsent) await stopConversation(run.conversationId, interrupted)
+      } finally {
+        cancelStop = undefined
+      }
     }
-    if (sent !== null && await stopConversation(run.conversationId)) return true
-    await record(replaceRun(state, runId, (item) => ({
-      ...item, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt: isoNow(),
-    })))
-    holdPlace(runId, flight)
-    return false
+    if (closing) return
+    const receipt = results.resultFor(run) ?? flight?.earlyEnd
+    if (results.askedSecret(run)) state = replaceRun(state, runId, (item) => ({ ...item, askedSecret: true, canRemember: false }))
+    results.clear()
+    if (unsent) {
+      await record(replaceRun(state, runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
+      land(runId)
+    } else if (receipt) {
+      await finishTurn(run, receipt, timedOut)
+    } else {
+      await finishUnconfirmed(runId, true)
+    }
   }
 
   async function finishFailed(runId: string, reason: AutomationFailureReason): Promise<void> {
@@ -518,6 +592,7 @@ export function createAutomationSession(
         return
       }
     }
+    if (closed || signal.aborted) return
     // 重新打开软件、重新登录以后，要先把原来的对话接上，可能要等一会儿。这时还没记成「已经交出去」：
     // 客户点停止、停用、删除，换账号、准备退出，都停在这里，接上了也不发。
     const reconnecting = conversations.reconnect({ lease, conversationId, folderId: queued.folderId })
@@ -567,13 +642,13 @@ export function createAutomationSession(
     if (signal.aborted) {
       // 停的那边会等它有结果再停。等不及、已经记了「结果未确认」的，到这里才停得下来；
       // 又重新开始过的不归这一次管，不能把新的停掉。
-      if (sent.outcome !== 'not-sent' && (closed || flights.get(runId) === flight)) await stopConversation(conversationId)
+      if (!closing && sent.outcome !== 'not-sent' && flights.get(runId) === flight) await stopConversation(conversationId)
       return
     }
     await enqueue(async () => {
       const { status } = findRun(runId)
       // 事件比发送的结果先到，做完了、停在那里等客户的，已经记好了，不要改回去。
-      if (closed || (status !== 'sending' && status !== 'running')) return
+      if (closing || flights.get(runId) !== flight || (status !== 'sending' && status !== 'running')) return
       if (sent.outcome === 'accepted') {
         if (status === 'sending') {
           await record(replaceRun(state, runId, (run) => ({ ...run, status: 'running' })))
@@ -589,23 +664,21 @@ export function createAutomationSession(
         await finishFailed(runId, sent.reason)
         return
       }
-      await finishUnconfirmed(runId, sent.outcome === 'timed-out' || flight.earlyEnd?.stillOpen === true)
+      if (flight.earlyEnd) await applyEvent(flight.earlyEnd)
+      else await finishUnconfirmed(runId, sent.outcome === 'timed-out')
     })
   }
 
   async function finishUnconfirmed(runId: string, stillOpen: boolean): Promise<void> {
-    await record(markUnconfirmed(state, runId, isoNow()))
+    await record(markUnconfirmed(state, runId, isoNow(), flights.get(runId)?.outcome !== 'accepted'))
     if (stillOpen) holdPlace(runId, flights.get(runId))
     else land(runId)
-    if (findRun(runId).status === 'paused') notifyFailure(runId)
+    if (isPaused(findRun(runId))) notifyFailure(runId)
     else notify(findRun(runId), 'failed', '结果未确认，请查看')
   }
 
   async function finishCompleted(run: StoredRun, text: string, costLabel: string | null, stillOpen = false): Promise<void> {
-    await record(replaceTask(replaceRun(state, run.runId, (item) => ({
-      ...item, status: 'completed', summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
-      costLabel: costLabel ?? item.costLabel, endedAt: isoNow(),
-    })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+    await record(completeRun(state, run, text, costLabel, isoNow()))
     if (stillOpen) holdPlace(run.runId, flights.get(run.runId))
     else land(run.runId)
   }
@@ -616,7 +689,7 @@ export function createAutomationSession(
    */
   async function settleAnswered(match: (run: StoredRun) => boolean): Promise<void> {
     for (const run of state.runs.filter((item) => item.status === 'awaiting-answer' && item.pendingRequestId === null && match(item))) {
-      if (closed || run.conversationId === null) continue
+      if (closing || run.conversationId === null) continue
       const text = await withDeadline(conversations.readNewAnswer({ lease, conversationId: run.conversationId }), READ_ANSWER_TIMEOUT_MS, null)
         .catch((error: unknown) => {
           environment.onError(error)
@@ -628,16 +701,17 @@ export function createAutomationSession(
 
   /** 客户在对话里自己接着聊，只认这个任务最近的那一次，不把很久以前的又变成进行中。 */
   function canRejoin(run: StoredRun): boolean {
-    if (run.status !== 'unconfirmed' && !isAwaiting(run) && resolveResume(run) === null) return false
+    if (!isAwaiting(run) && resolveResume(run) === null) return false
     return state.runs.find((item) => item.taskId === run.taskId && item.status !== 'skipped')?.runId === run.runId
   }
 
   async function applyEvent(event: AutomationConversationEvent): Promise<void> {
     const run = state.runs.find((item) => item.conversationId === event.conversationId)
-    if (closed || !run) return
+    if (!run || (closed && run.status !== 'unconfirmed')) return
+    if ('clientRequestId' in event && event.clientRequestId != null && event.clientRequestId !== run.requestIds.at(-1)) return
     const { runId } = run
     const flight = flights.get(runId)
-    const inTurn = run.status === 'sending' || run.status === 'running' || isAwaiting(run) || run.status === 'unconfirmed'
+    const inTurn = run.status === 'sending' || run.status === 'running' || isAwaiting(run)
     switch (event.type) {
       case 'turn-started':
         if (run.status === 'sending') {
@@ -645,8 +719,8 @@ export function createAutomationSession(
           if (flight) startClock(runId, flight)
         } else if (event.clientRequestId === null && canRejoin(run)) {
           await record(replaceTask(replaceRun(state, runId, (item) => ({
-            ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null,
-          })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+            ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null, updateInterrupted: undefined,
+          })), run.trigger === 'trial' ? null : run.taskId, clearFailures))
           resumeFlight(run, true)
         }
         return
@@ -654,6 +728,11 @@ export function createAutomationSession(
         if (inTurn && !run.hasProgress) await record(replaceRun(state, runId, (item) => ({ ...item, hasProgress: true })))
         return
       case 'waiting':
+        if (run.status === 'unconfirmed' && event.kind === 'answer' && !event.canRemember && !run.askedSecret) {
+          // 迟到的问题不再打开答题入口，但随后的回答仍要按保密规则处理。
+          await record(replaceRun(state, runId, (item) => ({ ...item, askedSecret: true, canRemember: false })))
+          return
+        }
         if (!inTurn || run.pendingRequestId === event.requestId) return
         const askedSecret = run.askedSecret === true || (event.kind === 'answer' && !event.canRemember)
         await record(replaceRun(state, runId, (item) => ({
@@ -681,54 +760,47 @@ export function createAutomationSession(
         resumeFlight(run, false).attended = true
         return
       case 'completed':
-        if (!inTurn) return
-        await finishCompleted(run, event.text, event.costLabel ?? null, event.stillOpen)
-        // 不把回答的内容放进通知：锁屏、投屏时别人也看得到。
-        if (run.notifyOnCompletion) notify(run, 'completed', '已完成')
-        return
       case 'stopped':
       case 'failed':
-        if (inTurn) await finishTurn(run, event)
+        if (event.clientRequestId && (inTurn || run.status === 'unconfirmed')) await finishTurn(run, event)
     }
   }
 
-  async function finishTurn(run: StoredRun, event: TurnEndEvent): Promise<void> {
+  async function finishTurn(run: StoredRun, event: TurnReceipt, timedOut = false): Promise<void> {
     const { runId } = run
     const flight = flights.get(runId)
-    if (flight && flight.outcome !== 'accepted' && (run.status === 'sending' || run.status === 'running')) {
-      // 发送的结果还没轮到记。说不准发没发出去的也会先报一声「没做成」，照那个写就会给「重试」，再扣一次。
+    if (event.type !== 'completed' && flight?.outcome === 'pending' && !flight.controller.signal.aborted) {
+      // 失败回执可能在发送调用返回前到达。等它确定能否重试，退出则直接按回执保存。
       flight.earlyEnd = event
-      if (flight.outcome !== 'timed-out') return
-    }
-    if (event.stillOpen || flight?.outcome === 'timed-out') {
-      if (event.type === 'failed') await finishUnconfirmed(runId, event.stillOpen === true)
-      else {
-        await record(replaceRun(state, runId, (item) => ({
-          ...item, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, endedAt: isoNow(),
-        })))
-        if (event.stillOpen) holdPlace(runId, flight)
-        else land(runId)
-      }
       return
     }
-    if (event.hasProgress) state = replaceRun(state, runId, (item) => ({ ...item, hasProgress: true }))
-    if (event.type === 'failed') await finishFailed(runId, event.reason)
-    else {
-      await record(replaceRun(state, runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
-      land(runId)
-    }
+    const next = settleTurn(state, run, event, isoNow(), {
+      reason: timedOut ? 'ran-too-long' : interruptedByQuit.has(runId) ? 'app-restarted' : undefined,
+      updateFrom: interruptedByQuit.get(runId),
+      sendUncertain: !!flight && flight.outcome !== 'accepted',
+    })
+    if (next === state) return
+    await record(next)
+    if (event.stillOpen !== false) holdPlace(runId, flight)
+    else land(runId)
+    if (closing) return
+    const ended = findRun(runId)
+    if (ended.status === 'completed' && run.notifyOnCompletion) notify(run, 'completed', '已完成')
+    else if (isPaused(ended) || ended.status === 'failed') notifyFailure(runId)
+    else if (ended.status === 'unconfirmed') notify(run, 'failed', '结果未确认，请查看')
   }
 
   async function haltRun(run: StoredRun): Promise<void> {
+    if (run.status === 'unconfirmed') {
+      await record(replaceRun(state, run.runId, (item) => ({ ...item, pauseReason: null })))
+      return
+    }
     if (run.status === 'paused') {
       // 早就停下了，只是还等着客户处理。
       await record(replaceRun(state, run.runId, (item) => ({ ...item, status: 'stopped', pauseReason: null })))
       return
     }
-    // 先停再记：停的时候对话那边会报一声「已停止」，跟这里记的是同一件事。
-    if (!await stopRunning(run)) return
-    await record(replaceRun(state, run.runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
-    land(run.runId)
+    await stopRunning(run)
   }
 
   async function haltTask(taskId: string, match: (run: StoredRun) => boolean): Promise<void> {
@@ -767,7 +839,20 @@ export function createAutomationSession(
     }
     const endedAt = isoNow()
     const { tasks, runs } = loaded.restored ? settleRestored(loaded, now()) : loaded
-    await record({ tasks, runs: runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) })
+    // 跳过登录失效期间的计划，与清掉标记和恢复上次中断的任务一起写盘。
+    let reopened: AutomationState = {
+      tasks: onExpirySaved || loaded.skipCatchUp
+        ? tasks.map((task) => task.enabled && task.after < signedInAt ? { ...task, after: signedInAt } : task)
+        : tasks,
+      runs,
+    }
+    for (const run of runs) {
+      const next = reopenRun(run, endedAt, environment.currentVersion)
+      if (next === run) continue
+      reopened = next.status === 'unconfirmed' ? markUnconfirmed(reopened, run.runId, endedAt, run.status === 'sending')
+        : replaceRun(reopened, run.runId, () => next)
+    }
+    await record(reopened)
     if (loaded.restored && !restored) {
       restored = true
       announceFile('restored', '任务文件损坏，已恢复上一次保存的内容')
@@ -783,7 +868,7 @@ export function createAutomationSession(
     loading = own
     own.catch((error: unknown) => {
       loading = null
-      if (closed) return
+      if (closing) return
       environment.onError(error)
       loadFailures += 1
       // 新版本写的，更新以前再读多少次也一样：马上说一次，不再每分钟读。
@@ -824,7 +909,30 @@ export function createAutomationSession(
     })
   }
 
+  async function stopForAccountChange(running: readonly StoredRun[], cause: Exclude<AutomationClose, { reason: 'app-restarted' }>): Promise<void> {
+    if (!running.length) return
+    // 旧登录可能先失效。收到拒绝后仍要等对话服务报完这一轮，不能把拒绝当作已经停稳。
+    const receipts = results.finished(running)
+    const stopped = Promise.all(running.map(async (run) => {
+      if (!run.conversationId || results.resultFor(run)) return
+      try {
+        return await conversations.stop({ lease, conversationId: run.conversationId })
+      } catch (error) {
+        environment.onError(error)
+        return 'unconfirmed'
+      }
+    }))
+    // 主窗口换人结束后不会再有回执。没有回执的只标为未确认，不让新账号等满时限。
+    const settled = cause.reason === 'account-expired' ? receipts
+      : cause.transitionSettled ?? stopped.then(replies => replies.includes('unconfirmed') ? receipts : undefined)
+    await withDeadline(Promise.race([receipts, settled]), STOP_TIMEOUT_MS, undefined)
+  }
+
+  // 停止和退出共用同一批回执。退出等待结束后，迟到的结果仍能订正未确认的那一轮。
+  let draining = false
   const unsubscribe = conversations.subscribe((event) => {
+    if (cancelStop || draining) results.receive(event)
+    if (draining) return
     void enqueue(() => applyEvent(event)).catch(environment.onError)
   })
 
@@ -883,12 +991,12 @@ export function createAutomationSession(
     setEnabled: (taskId, enabled) => mutate(async () => {
       const task = findTask(taskId)
       if (task.enabled !== enabled) {
-        const next: StoredTask = { ...task, enabled, revision: task.revision + 1, after: localSlot(now()), before: undefined, failures: 0 }
+        const next: StoredTask = { ...clearFailures(task), enabled, revision: task.revision + 1, after: localSlot(now()), before: undefined }
         // 重新启用就是不再等那一次了，不然它还挡着，到点又不跑。
         await (enabled ? save : saveHalted)({
           ...replaceTask(state, taskId, () => next),
-          runs: state.runs.map((run) => (enabled && run.taskId === taskId && run.status === 'paused'
-            ? { ...run, status: 'stopped', pauseReason: null } : run)),
+          runs: state.runs.map((run) => (enabled && run.taskId === taskId && isPaused(run)
+            ? { ...run, status: run.status === 'paused' ? 'stopped' : run.status, pauseReason: null } : run)),
         })
         armTask(next)
         if (!enabled) await haltTask(taskId, isBusy)
@@ -901,7 +1009,7 @@ export function createAutomationSession(
       await saveHalted({ ...state, tasks: state.tasks.filter((item) => item !== task) })
       scheduler.cancel(taskId)
       removed.set(taskId, { task, index })
-      await haltTask(taskId, (run) => isActive(run) || run.status === 'paused')
+      await haltTask(taskId, (run) => isActive(run) || isPaused(run))
       return null
     }),
     restoreTask: (taskId) => mutate(async () => {
@@ -951,9 +1059,9 @@ export function createAutomationSession(
         throw new AutomationError('ALREADY_RUNNING', '这个任务正在运行。')
       }
       await save(replaceTask(replaceRun(state, runId, (item) => ({
-        ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null,
+        ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null, updateInterrupted: undefined,
         requestIds: [...item.requestIds, clientRequestId],
-      })), run.taskId, (task) => ({ ...task, failures: 0 })))
+      })), run.taskId, clearFailures))
       launch(findRun(runId), true)
       return viewRun(runId)
     }),
@@ -995,8 +1103,15 @@ export function createAutomationSession(
     }),
     wake: () => scheduler.wake(),
     resumed: () => scheduler.resumed(),
-    async close(reason) {
-      if (closed) return
+    async disconnect() {
+      unsubscribe()
+      await chain
+    },
+    async close(cause) {
+      if (closing) return
+      closing = true
+      draining = true
+      cancelStop?.()
       scheduler.dispose()
       cancelReload()
       for (const flight of flights.values()) {
@@ -1006,22 +1121,43 @@ export function createAutomationSession(
       waiting.length = 0
       await enqueue(async () => {
         closed = true
-        unsubscribe()
+        const reason = cause.reason === 'account-expired' ? 'account-switched' : cause.reason
+        const quit = cause.reason === 'app-restarted' ? cause.quit : undefined
         const active = state.runs.filter(isActive)
-        const stopped = new Set<string>()
-        await Promise.all(active.map(async (run) => {
-          if (await stopConversation(run.conversationId)) stopped.add(run.runId)
-        }))
-        const endedAt = isoNow()
-        // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
-        if (active.length > 0) {
-          await record({
-            ...state,
-            runs: state.runs.map((run) => (run.status === 'running' && stopped.has(run.runId)
-              ? { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
-              : interruptRun(run, reason, endedAt))),
-          })
+        const running = active.filter((run) => run.status !== 'queued' && !(run.status === 'awaiting-answer' && run.pendingRequestId === null))
+        if (reason === 'app-restarted') {
+          for (const run of running) interruptedByQuit.set(run.runId, quit?.updateFrom)
         }
+        if (cause.reason !== 'app-restarted') {
+          await stopForAccountChange(running, cause)
+        } else if (quit?.chatStopped) {
+          // 对话服务整体的收尾不能代替某一轮的回执，也不必等其他对话。
+          void quit.chatStopped.catch(environment.onError)
+          await withDeadline(results.finished(running), QUIT_STOP_TIMEOUT_MS, undefined)
+        } else {
+          await Promise.all(running.map((run) => stopConversation(run.conversationId)))
+        }
+        draining = false
+        const endedAt = isoNow()
+        let next = state
+        for (const run of state.runs) {
+          const flight = flights.get(run.runId)
+          const result = results.resultFor(run) ?? flight?.earlyEnd
+          const sendUncertain = !!flight && flight.outcome !== 'accepted'
+          if (results.askedSecret(run)) next = replaceRun(next, run.runId, (item) => ({ ...item, askedSecret: true, canRemember: false }))
+          if (result) {
+            next = settleTurn(next, run, result, endedAt, { reason, updateFrom: quit?.updateFrom, sendUncertain })
+          } else if (isActive(run)) {
+            const confirmed = run.status === 'queued'
+            const interrupted = interruptRun(run, reason, endedAt, { confirmed, updateFrom: quit?.updateFrom })
+            next = interrupted.status === 'unconfirmed' ? markUnconfirmed(next, run.runId, endedAt, sendUncertain)
+              : replaceRun(next, run.runId, () => interrupted)
+          }
+        }
+        results.clear()
+        if (reason === 'account-switched' || !next.runs.some((run) => run.status === 'unconfirmed')) unsubscribe()
+        if (cause.reason === 'account-expired' && next.tasks.some((task) => task.enabled)) next = { ...next, skipCatchUp: true }
+        await record(next)
         flights.clear()
       })
     },

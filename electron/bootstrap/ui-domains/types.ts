@@ -21,6 +21,7 @@ import type { SourceMessages } from '../../message-center/types'
 import type { MessageSource } from '../../ui-bridge/core/messages-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiDomainServices } from '../../ui-bridge/domains/types'
+import type { QuitReason } from '../../window-lifecycle'
 
 /**
  * 一段活开始时是哪个账号。活做完、写结果、发事件之前先问一句 `isCurrent()`：
@@ -160,6 +161,12 @@ export interface UiDomainActiveWork {
   readonly unsaved?: true
 }
 
+export interface UiDomainQuit {
+  readonly reason: QuitReason
+  /** 对话和各领域并行收尾。这里只表明等完了，工具是否关掉要看各自的回话。 */
+  readonly chatStopped?: Promise<void>
+}
+
 export interface UiDomainRuntime<TService> {
   readonly service: TService
   /** 要换账号了：停掉在做的活。最多等 10 秒，过了就不等，晚到的结果靠 `isCurrent()` 挡住。 */
@@ -181,7 +188,7 @@ export interface UiDomainRuntime<TService> {
   /** 要出现在消息中心的：做完的、没做成的、等客户处理的。领域编号要先写进 `MessageSource`。 */
   readonly messages?: SourceMessages
   /** 客户已经确定退出：把还没写完的写完，最多等 2 秒。 */
-  prepareToQuit?(): void | Promise<void>
+  prepareToQuit?(quit?: UiDomainQuit): void | Promise<void>
   /** 准备退出以后又没退成（更新没装上）：接着干活。停着的那段不发请求，被停下的也不自动再发。 */
   quitAborted?(): void | Promise<void>
   dispose?(): void

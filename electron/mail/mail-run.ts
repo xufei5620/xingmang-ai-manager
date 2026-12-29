@@ -2,7 +2,7 @@ import type { MailAiFamily, MailReportStatus } from '../ui-bridge/core/mail-cont
 import type { MailConnectionFailure } from './imap-session'
 import { countMailsWithinLimit, type MailConclusion, type MailModelFailure } from './mail-ai'
 import { resolveDeadline } from './mail-dates'
-import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredMailState, StoredReminder, StoredReport } from './mail-records'
+import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredMailState, StoredRecheck, StoredReminder, StoredReport } from './mail-records'
 import { findBlockReason, type MailBlockReason, type MailRuleSettings } from './mail-rules'
 
 /** 一次整理里怎么合并、挑哪些发、结果怎么记，全是纯函数；写盘和发请求在 mail-service.ts。 */
@@ -17,8 +17,10 @@ export function reviewMail(mail: StoredMail, rules: MailRuleSettings): 'allowed'
   return mail.truncated && rules.blockedKeywords.some((keyword) => !mail.checkedKeywords.includes(keyword)) ? 'unverifiable' : 'allowed'
 }
 
+export type KnownMail = StoredMail | StoredFilteredMail | StoredRecheck
+
 /** 已经交给过 AI，钱可能花了。这样的信只有客户点了“重新分析”才能再发。 */
-function wasHandedOver(mail: StoredMail | StoredFilteredMail): boolean {
+export function wasHandedOver(mail: KnownMail): boolean {
   return isKept(mail) ? mail.state !== 'waiting' && mail.state !== 'unsent' : mail.wasSent === true
 }
 
@@ -50,9 +52,12 @@ export interface MailboxOutcome {
   readonly received: readonly (StoredMail | StoredFilteredMail)[]
   readonly knownIds: readonly string[]
   readonly skipped: number
+  readonly undated?: number
+  readonly retryMailIds?: readonly string[]
+  readonly recheckIds?: ReadonlySet<string>
 }
 
-function isKept(mail: StoredMail | StoredFilteredMail): mail is StoredMail {
+function isKept(mail: KnownMail): mail is StoredMail {
   return 'state' in mail
 }
 
@@ -62,17 +67,31 @@ function byNewest(left: StoredMail, right: StoredMail): number {
 
 /** 新的一份接着同一天那份往下写：收过的信一封不丢，结论、草稿、客户改过的都带过来。 */
 export function mergeReceived(
-  report: StoredReport, previous: StoredReport | null, outcomes: readonly MailboxOutcome[], findKnown: (mailId: string) => StoredMail | StoredFilteredMail | undefined, rules: MailRuleSettings,
+  report: StoredReport, previous: StoredReport | null, outcomes: readonly MailboxOutcome[], findKnown: (mailId: string) => KnownMail | undefined, rules: MailRuleSettings,
 ): StoredReport {
   const merged = new Map<string, StoredMail | StoredFilteredMail>()
+  const rechecks = new Map(previous?.rechecks?.map((mail) => [mail.mailId, mail]))
   for (const mail of [...previous?.mails ?? [], ...previous?.filtered ?? []]) merged.set(mail.mailId, mail)
-  for (const { knownIds, received } of outcomes) {
+  function priorMail(id: string): KnownMail | undefined {
+    return merged.get(id) ?? rechecks.get(id) ?? findKnown(id)
+  }
+  for (const { knownIds, received, recheckIds } of outcomes) {
+    for (const mailId of recheckIds ?? []) {
+      const known = priorMail(mailId)
+      if (!known) continue
+      merged.delete(mailId)
+      rechecks.set(mailId, { mailId, mailboxId: known.mailboxId, wasSent: wasHandedOver(known) })
+    }
     for (const mailId of knownIds) {
       const known = findKnown(mailId)
-      if (known) merged.set(mailId, known)
+      if (known && (isKept(known) || 'reason' in known)) {
+        rechecks.delete(mailId)
+        merged.set(mailId, known)
+      }
     }
     for (const mail of received) {
-      const known = merged.get(mail.mailId) ?? findKnown(mail.mailId)
+      const known = priorMail(mail.mailId)
+      rechecks.delete(mail.mailId)
       if (!known || !wasHandedOver(known)) merged.set(mail.mailId, mail)
       else if (isKept(known)) merged.set(mail.mailId, known)
       // 发过以后被挡下、规则又放宽了重新下载回来的：钱可能已经花过了，不能当成新信自动再发。
@@ -91,12 +110,19 @@ export function mergeReceived(
     else mails.push(mail.state === 'unsent' ? { ...mail, state: 'waiting' } : mail)
   }
   const failed = outcomes.filter(({ failure }) => failure !== null).map(({ mailboxId }) => mailboxId)
+  function counts(key: 'skipped' | 'undated'): Record<string, number> {
+    const result: Record<string, number> = {}
+    for (const outcome of outcomes) {
+      const { mailboxId, failure } = outcome
+      const amount = failure === null || outcome.skipped > 0 ? outcome[key] : previous?.[key]?.[mailboxId]
+      if (amount) result[mailboxId] = amount
+    }
+    return result
+  }
   return {
     ...report, mails: mails.sort(byNewest), filtered, failedMailboxIds: failed,
-    skipped: {
-      ...Object.fromEntries(failed.flatMap((mailboxId) => previous?.skipped[mailboxId] ? [[mailboxId, previous.skipped[mailboxId]]] : [])),
-      ...Object.fromEntries(outcomes.filter(({ failure, skipped }) => failure === null && skipped > 0).map(({ mailboxId, skipped }) => [mailboxId, skipped])),
-    },
+    ...(rechecks.size ? { rechecks: [...rechecks.values()] } : {}),
+    skipped: counts('skipped'), undated: counts('undated'),
   }
 }
 
@@ -218,28 +244,34 @@ export function adoptOutcomes(report: StoredReport, analyzed: StoredReport): Sto
     isChanged = true
     return { ...mail, state: other.state, conclusion: other.conclusion }
   })
-  const filtered = report.filtered.map((mail) => {
+  function rememberHandover<T extends StoredFilteredMail | StoredRecheck>(mail: T): T {
     const other = known.get(mail.mailId)
     if (mail.wasSent || !other || !wasHandedOver(other)) return mail
     isChanged = true
     return { ...mail, wasSent: true as const }
-  })
+  }
+  const filtered = report.filtered.map(rememberHandover)
+  const rechecks = report.rechecks?.map(rememberHandover)
   if (!isChanged) return report
-  const next = { ...report, mails, filtered }
+  const next = { ...report, mails, filtered, rechecks }
   return next.status === 'ready' ? finishReport(next) : settle(next)
 }
 
 export function listMailboxIds(reports: readonly StoredReport[], reminders: readonly StoredReminder[]): ReadonlySet<string> {
-  return new Set([...reports.flatMap(({ mails, filtered, failedMailboxIds }) => [...[...mails, ...filtered].map(({ mailboxId }) => mailboxId), ...failedMailboxIds]), ...reminders.map(({ mailboxId }) => mailboxId)])
+  const ids = reports.flatMap(({ mails, filtered, rechecks, failedMailboxIds, skipped }) => [
+    ...[...mails, ...filtered, ...rechecks ?? []].map(({ mailboxId }) => mailboxId), ...failedMailboxIds, ...Object.keys(skipped),
+  ])
+  return new Set([...ids, ...reminders.map(({ mailboxId }) => mailboxId)])
 }
 
 /** 断开邮箱：它的信从每份汇报里拿走。剩下的可能是空的，见 isEmptyReport。 */
 export function removeMailbox(report: StoredReport, mailboxId: string): StoredReport {
   const others = <T extends { readonly mailboxId: string }>(items: readonly T[]) => items.filter((item) => item.mailboxId !== mailboxId)
-  const skipped = Object.fromEntries(Object.entries(report.skipped).filter(([id]) => id !== mailboxId))
-  return settle({ ...report, mails: others(report.mails), filtered: others(report.filtered), skipped, failedMailboxIds: report.failedMailboxIds.filter((id) => id !== mailboxId) })
+  const { [mailboxId]: _skipped, ...skipped } = report.skipped
+  const { [mailboxId]: _undated, ...undated } = report.undated ?? {}
+  return settle({ ...report, mails: others(report.mails), filtered: others(report.filtered), rechecks: report.rechecks && others(report.rechecks), skipped, undated, failedMailboxIds: report.failedMailboxIds.filter((id) => id !== mailboxId) })
 }
 
-export function isEmptyReport({ mails, filtered, failedMailboxIds }: StoredReport): boolean {
-  return mails.length + filtered.length + failedMailboxIds.length === 0
+export function isEmptyReport({ mails, filtered, rechecks, failedMailboxIds, skipped }: StoredReport): boolean {
+  return mails.length + filtered.length + (rechecks?.length ?? 0) + failedMailboxIds.length === 0 && !Object.values(skipped).some((amount) => amount > 0)
 }

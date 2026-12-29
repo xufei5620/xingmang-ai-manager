@@ -1,6 +1,6 @@
 import { AI_CHAT_LIMITS } from './ai-chat-protocol'
 import { inspectAiImage, type AiOwnedAssetRead, type AiStoredAsset } from './ai-asset-store'
-import { PickedPictureError, type PickedFileProblem } from './picked-file'
+import { attachmentName, PickedPictureError, type PickedFileProblem, type RefusedFile } from './picked-file'
 
 // 聊天里附带的图片只从两处来：系统的选文件框和剪贴板（截图，或在文件夹里复制的图片文件），
 // 都在主进程里拿，渲染层给不出任何路径或字节（I15 同一思路：渲染层只拿到存好之后的引用）。
@@ -51,9 +51,10 @@ export interface ChatAttachmentService {
   /**
    * pickFiles 换掉默认的选文件框：要贴在自己窗口上的那几处用。
    * limit 是一条消息最多几张，不写就按对话页的来；remaining 照它核对，所以自己有上限的地方要一起给。
+   * 给了 onRefused，坏的一张张交给它，好的照样存；全都坏了还是整个算失败。不给就一张坏的都不存。
    */
-  pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>, limit?: number): Promise<AiStoredAsset[]>
-  paste(userId: number, remaining: number, limit?: number): Promise<AiStoredAsset[]>
+  pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>, limit?: number, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]>
+  paste(userId: number, remaining: number, limit?: number, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]>
   readDataUri(userId: number, assetId: string): Promise<string>
 }
 
@@ -105,21 +106,37 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     }
   }
 
-  async function storeFiles(userId: number, remaining: number, paths: readonly string[]): Promise<AiStoredAsset[]> {
-    if (paths.length > remaining) throw new Error(`该消息还可添加 ${remaining} 张图片，本次选择了 ${paths.length} 张，请减少选择数量`)
-    // Everything is read and checked before anything is stored, so one bad
-    // file leaves no half-added batch behind.
-    const prepared: Buffer[] = []
-    for (const filePath of paths) {
-      let bytes: Buffer
-      try {
-        bytes = await options.store.readLocalFile(filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
-      } catch {
-        const problem = await options.store.inspectLocalFile(filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
-        throw new PickedPictureError(problem, filePath, CHAT_ATTACHMENT_LIMITS.sourceBytes)
-      }
-      prepared.push(prepareChatImage(bytes, options.codec))
+  async function prepareFile(filePath: string): Promise<Buffer> {
+    const { sourceBytes } = CHAT_ATTACHMENT_LIMITS
+    let bytes: Buffer
+    try {
+      bytes = await options.store.readLocalFile(filePath, sourceBytes)
+    } catch {
+      throw new PickedPictureError(await options.store.inspectLocalFile(filePath, sourceBytes), filePath, sourceBytes)
     }
+    try {
+      return prepareChatImage(bytes, options.codec)
+    } catch (error) {
+      throw new PickedPictureError(error instanceof Error ? error : 'unreadable', filePath, sourceBytes)
+    }
+  }
+
+  async function storeFiles(userId: number, remaining: number, paths: readonly string[], onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
+    if (paths.length > remaining) throw new Error(`该消息还可添加 ${remaining} 张图片，本次选择了 ${paths.length} 张，请减少选择数量`)
+    // Everything is read and checked before anything is stored, so a page
+    // that cannot say what was left out gets no half-added batch.
+    const prepared: Buffer[] = []
+    const refused: PickedPictureError[] = []
+    for (const filePath of paths) {
+      try {
+        prepared.push(await prepareFile(filePath))
+      } catch (error) {
+        if (!(error instanceof PickedPictureError) || !onRefused) throw error
+        refused.push(error)
+        onRefused({ name: attachmentName(filePath), reason: error.customerMessage })
+      }
+    }
+    if (prepared.length === 0 && refused.length > 0) throw refused[0]
     // The store is content-addressed, so two copies of one picture under
     // different names come back as the same asset. A message may not carry
     // an image twice (the protocol rejects it), so each asset is returned once.
@@ -131,22 +148,22 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     return assets
   }
 
-  async function pick(userId: number, remaining: number, pickFiles = options.pickFiles, limit: number = AI_CHAT_LIMITS.imagesPerMessage): Promise<AiStoredAsset[]> {
+  async function pick(userId: number, remaining: number, pickFiles = options.pickFiles, limit: number = AI_CHAT_LIMITS.imagesPerMessage, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
     assertRemaining(remaining, limit)
     const paths = await pickFiles()
     if (!paths.length) return []
-    return storeFiles(userId, remaining, paths)
+    return storeFiles(userId, remaining, paths, onRefused)
   }
 
   // 截图在前：剪贴板里位图和文件都有时照旧用位图，以前贴得进来的一张都不变。
   // 没有位图才看是不是在文件夹里复制了图片文件，跟选文件框选来的走同一套检查（J4）。
-  async function paste(userId: number, remaining: number, limit: number = AI_CHAT_LIMITS.imagesPerMessage): Promise<AiStoredAsset[]> {
+  async function paste(userId: number, remaining: number, limit: number = AI_CHAT_LIMITS.imagesPerMessage, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
     assertRemaining(remaining, limit)
     const bytes = await options.readClipboardImage()
     if (bytes && bytes.length > 0) return [await options.store.storeLocalBytes(userId, prepareChatImage(bytes, options.codec))]
     const paths = await options.readClipboardFiles()
     if (!paths.length) return []
-    return storeFiles(userId, remaining, paths)
+    return storeFiles(userId, remaining, paths, onRefused)
   }
 
   async function readDataUri(userId: number, assetId: string): Promise<string> {

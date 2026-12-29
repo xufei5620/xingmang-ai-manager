@@ -38,6 +38,8 @@ export interface HostUiState {
   readonly restoringMessage: string | null
   /** 过期的那个账号，填在登录页上。 */
   readonly loginHint: string | null
+  /** 启动时上次登录已失效，跟登录框里预填的账号分开。 */
+  readonly loginMessage: string | null
   /** 密码对了，还差两步验证。界面重新加载以后接着输验证码。 */
   readonly pendingTwoFactor: boolean
 }
@@ -81,6 +83,7 @@ export function createInitialHostState(search = ''): HostUiState {
     balanceLoading: false,
     restoringMessage: null,
     loginHint: null,
+    loginMessage: null,
     pendingTwoFactor: false,
   }
 }
@@ -103,6 +106,7 @@ export function signOut(current: HostUiState, phase: 'signed-out' | 'restoring' 
     balanceLoading: false,
     restoringMessage: null,
     loginHint: null,
+    loginMessage: null,
   }
 }
 
@@ -127,6 +131,7 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
       sessionRevision: session.sessionRevision,
       restoringMessage: null,
       loginHint: null,
+      loginMessage: null,
     }
   }
   if (session.restoring) {
@@ -134,7 +139,7 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
   }
   // 软件开着的时候过期，原来的页面留着；一打开就是过期的，没有页面可留，直接到登录页。
   if (session.expiredNotice && current.accountUserId !== null) return expireSession(known, session.expiredNotice)
-  return { ...signOut(known), loginHint: session.expiredNotice?.identifierHint ?? null }
+  return { ...signOut(known), loginHint: session.expiredNotice?.identifierHint ?? null, loginMessage: session.expiredNotice?.customerMessage ?? null }
 }
 
 export function applyBalanceSnapshot(current: HostUiState, balance: BillingBalanceSnapshot): HostUiState {
@@ -283,8 +288,10 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
         applyAccount((current) => current.accountUserId === null ? current : expireSession(current, event.notice))
       } else if (event.type === 'account-scope-reset') {
         accountUpdatedByEvent = true
-        // 登录还在的，跟着来的 session-changed 会说清是谁；同一个人续上登录不能清他的东西。
-        if (event.lease === null) applyAccount((current) => current.phase === 'expired' ? current : signOut(current))
+        // 恢复中还没接入任何账号，等紧接着的会话说明结果。提前打开登录页会让它
+        // 读不到过期原因，之后也不能重建表单补提示，否则会冲掉刚输入的内容。
+        if (event.lease === null) applyAccount((current) =>
+          current.phase === 'expired' || current.phase === 'restoring' ? current : signOut(current))
       } else if (event.type === 'profile-changed') {
         applyName(event.profile)
       }

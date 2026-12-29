@@ -38,14 +38,63 @@ describe('AgentsPage', () => {
   it('offers open for installed tools and update only when there is one', () => {
     const html = renderToStaticMarkup(<AgentsPage {...base} />)
     expect(card(html, 'Codex')).toContain('更新')
-    expect(card(html, 'Claude Code')).toContain('开始使用')
+    expect(card(html, 'Claude Code')).toContain('在星芒里用')
     expect(card(html, 'Claude Code')).not.toContain('更新')
+  })
+
+  it('offers only real destinations on each installed card', () => {
+    const tools = agentTools.map((tool) => ({ ...tool, status: { kind: 'installed' } as const }))
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    for (const tool of tools) {
+      const shown = card(html, tool.name)
+      const labels = Array.from(shown.matchAll(/>([^<>]+)<\/button>/g), (match) => match[1])
+      const expected = ['codex', 'claude', 'codex-desktop'].includes(tool.id)
+        ? ['在星芒里用', '打开原版']
+        : tool.id === 'deepseek' ? ['在星芒里用'] : ['打开']
+      expect(labels, tool.name).toEqual(expected)
+      expect(shown).toContain(`管理 ${tool.name}`)
+    }
+  })
+
+  it('keeps both destinations off cards that cannot be opened', () => {
+    for (const status of [
+      { kind: 'checking' }, { kind: 'not-installed' }, { kind: 'unknown' },
+      { kind: 'running', percent: 30, step: 'download' },
+      { kind: 'failed', shortLabel: '安装失败', title: '安装失败', detail: '请重试', retryLabel: '重试' },
+    ] as const) {
+      const tools = agentTools.map((tool) => ({ ...tool, status }))
+      const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} moreTools={[]} />)
+      expect(html).not.toMatch(/>(在星芒里用|打开原版|打开)<\/button>/)
+    }
   })
 
   it('does not offer to install a tool it failed to detect', () => {
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'grok', { status: { kind: 'unknown' } })} />)
     expect(card(html, 'Grok')).toContain('重新检测')
     expect(card(html, 'Grok')).not.toContain('安装</button>')
+  })
+
+  it('keeps a manual WorkBuddy setup out of bulk installation', () => {
+    const tools = withStatus(withStatus(agentTools, 'antigravity', { status: { kind: 'installed' } }), 'workbuddy', { status: { kind: 'not-installed' } })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, 'WorkBuddy')).toContain('安装</button>')
+    expect(card(html, 'WorkBuddy')).toContain('需自行安装')
+    expect(card(html, 'WorkBuddy')).not.toContain('重试')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
+  })
+
+  it('does not offer to resume a manual WorkBuddy setup after an interrupted install', () => {
+    const tools = withStatus(agentTools, 'workbuddy', { status: { kind: 'not-installed', interrupted: true } })
+    const shown = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), 'WorkBuddy')
+    expect(shown).toContain('需自行安装')
+    expect(shown).not.toMatch(/上次没装完|继续安装|打开<\/button>/)
+  })
+
+  it.each([['antigravity', 'Antigravity'], ['antigravity-desktop', 'Antigravity 桌面端']] as const)('explains why %s can no longer be cancelled', (id, name) => {
+    const tools = withStatus(agentTools, id, { status: { kind: 'running', step: 'install', percent: null, uncancellable: true } })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, name)).toContain('正在安装，请稍等')
+    expect(card(html, name)).not.toContain('取消安装')
   })
 
   it('hides cancel once the system installer has taken over', () => {
@@ -89,7 +138,8 @@ describe('AgentsPage', () => {
   it('still opens a tool whose update failed, and installs nothing when nothing is missing', () => {
     const failed = { kind: 'failed', installed: true, shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(withStatus(agentTools, 'codex', { status: failed }), 'antigravity', { status: { kind: 'installed' } })} />)
-    expect(card(html, 'Codex')).toContain('开始使用')
+    expect(card(html, 'Codex')).toContain('在星芒里用')
+    expect(card(html, 'Codex')).toContain('打开原版')
     expect(card(html, 'Codex')).toContain('重试')
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
   })
