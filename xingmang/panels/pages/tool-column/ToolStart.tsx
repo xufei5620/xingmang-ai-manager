@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { MenuRow } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ConversationComposer, type ConversationComposerProps } from '../conversation/ConversationComposer'
 import { ConversationFrame, type ConversationHeader } from '../conversation/ConversationFrame'
+import { DefaultFolderOption, defaultFolderLabel, defaultFolderNote } from '../home/ComposerMenus'
 import './tool-column.css'
 
 /** 在哪个已有的项目里新建。 */
@@ -23,14 +24,13 @@ interface ToolStartProps {
   composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'onStop'>
 }
 
-const newFolderLabel = '新文件夹'
-
 function FolderChooser({ project, folders, folderId, onFolderChange, onBrowseFolder }: Pick<ToolStartProps, 'project'> & Pick<ConversationComposerProps, 'folders' | 'folderId' | 'onFolderChange' | 'onBrowseFolder'>) {
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
+  const noteId = useId()
   if (!onFolderChange) return null
   const checked = <Icon name="check" size={16} className="xm-menu-check" />
-  const isNew = folderId === null && project === undefined
+  const isDefault = folderId === null && project === undefined
   const relink = project?.missing ? project.onChooseFolder : undefined
   const choose = (action: () => void) => () => {
     setOpen(false)
@@ -38,16 +38,17 @@ function FolderChooser({ project, folders, folderId, onFolderChange, onBrowseFol
   }
   return (
     <>
-      <button ref={anchor} type="button" className="tool-start-folder" title="工作文件夹" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={isNew ? 'folder-plus' : 'folder'} size={16} /><span>{project?.name ?? folders.find(({ id }) => id === folderId)?.name ?? newFolderLabel}</span>{project?.missing && <em>不可用</em>}<Icon name="chevron-down" size={15} />
+      <button ref={anchor} type="button" className="tool-start-folder" title="工作文件夹" aria-describedby={isDefault ? noteId : undefined} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name="folder" size={16} /><span>{project?.name ?? folders.find(({ id }) => id === folderId)?.name ?? defaultFolderLabel}</span>{project?.missing && <em>不可用</em>}<Icon name="chevron-down" size={15} />
       </button>
+      {isDefault && <small id={noteId} className="tool-start-folder-note">{defaultFolderNote}</small>}
       {open && (
-        <Popover compact anchor={anchor} width={264} label="工作文件夹" onClose={() => setOpen(false)}>
+        <Popover compact anchor={anchor} width={288} label="工作文件夹" onClose={() => setOpen(false)}>
           <PopoverCard>
             {project && (relink
               ? <MenuRow icon="folder-search" label="重新选择项目文件夹" onSelect={choose(relink)} />
               : <MenuRow icon="folder" label={project.name} trailing={checked} onSelect={() => setOpen(false)} />)}
-            <MenuRow icon="folder-plus" label={newFolderLabel} trailing={isNew && checked} onSelect={choose(() => onFolderChange(null))} />
+            <DefaultFolderOption selected={isDefault} onSelect={choose(() => onFolderChange(null))} />
             {folders.map(({ id, name }) => <MenuRow key={id} icon="folder" label={name} trailing={folderId === id && checked} onSelect={choose(() => onFolderChange(id))} />)}
             <div className="xm-menu-rule" />
             <MenuRow icon="folder-search" label="选择其他文件夹" onSelect={choose(onBrowseFolder)} />

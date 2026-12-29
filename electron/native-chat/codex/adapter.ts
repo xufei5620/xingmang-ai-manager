@@ -189,6 +189,7 @@ export interface CodexNativeChatAdapterOptions {
    * and on Windows every command as well.
    */
   readonly askBeforeEveryWrite?: boolean
+  readonly workspaceNotice?: string
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
 }
 
@@ -2626,13 +2627,18 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       },
     }
 
+    const additionalContext = {
+      ...(platform === 'win32' ? windowsTextFileContext : {}),
+      ...(options.workspaceNotice ? { xingmang_shared_workspace: { kind: 'application', value: options.workspaceNotice } } : {}),
+    }
+
     try {
       const replyRaw = await session.client.request(
         'turn/start',
         {
           threadId: session.threadId,
           input: turnInputItems,
-          ...(platform === 'win32' ? { additionalContext: windowsTextFileContext } : {}),
+          ...(Object.keys(additionalContext).length ? { additionalContext } : {}),
           approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode, askBeforeEveryWrite, platform),
           approvalsReviewer: 'user',
           sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder, askBeforeEveryWrite),

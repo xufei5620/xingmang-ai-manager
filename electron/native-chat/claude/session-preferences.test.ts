@@ -42,9 +42,9 @@ describe('what the customer set for Claude Code', () => {
       }
       require(${JSON.stringify(script)})
     `)
-    async function open(readPreferences?: () => ClaudeSessionPreferences, nativeSessionId?: string) {
+    async function open(readPreferences?: () => ClaudeSessionPreferences, nativeSessionId?: string, workspaceNotice?: string) {
       const adapter = createClaudeNativeChatAdapter({
-        resolveCredentials: () => null, tempRootDir: path.join(root, 'settings'), readPreferences,
+        resolveCredentials: () => null, tempRootDir: path.join(root, 'settings'), readPreferences, workspaceNotice,
         resolveCommand: async () => ({ executable: process.execPath, argv: [launcher] }),
         env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: path.join(root, 'config') },
       })
@@ -75,6 +75,17 @@ describe('what the customer set for Claude Code', () => {
     expect(later.argv).toContain('--resume')
     expect(later.request.appendSystemPrompt).toBe(buildClaudeSystemPromptAddition(''))
     expect(later.settings).not.toHaveProperty('attribution')
+  })
+
+  it('keeps the shared workspace notice out of the arguments and settings and preserves custom instructions', async () => {
+    const { open } = sandbox()
+    const notice = '测试用共用目录说明'
+    const first = await open(undefined, undefined, notice)
+    expect(first.request.appendSystemPrompt).toBe(notice)
+    const later = await open(() => ({ instructions: '先说结论', hidesCommitAttribution: true }), '3f0c0b52-9f3f-4b8e-8f43-0d5b4b1f7a10', notice)
+    expect(later.request.appendSystemPrompt).toContain(buildClaudeSystemPromptAddition('先说结论'))
+    expect(later.request.appendSystemPrompt?.split(notice)).toHaveLength(2)
+    expect(JSON.stringify([first.argv, first.settings, later.argv, later.settings])).not.toContain(notice)
   })
 
   it('says nothing extra to the conversations the app runs by itself', async () => {

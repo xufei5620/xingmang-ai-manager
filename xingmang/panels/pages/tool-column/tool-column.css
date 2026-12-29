@@ -90,6 +90,9 @@
 .tool-start-folder:is(:hover, [aria-expanded='true']) { background: var(--fill); color: var(--ink); }
 .tool-start-folder span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-start-folder svg { flex: none; }
+.tool-start-folder-note { margin-top: -8px; font-size: 13px; color: var(--ink-3); text-align: center; }
+/* 菜单里已有同一句，保留原来的占位，别在菜单旁露出半个字。 */
+.tool-start-folder[aria-expanded='true'] + .tool-start-folder-note { visibility: hidden; }
 .tool-start-folder em { font-style: normal; color: var(--gold); flex: none; }
 
 @media (max-height: 699px) { .tool-switcher { margin-bottom: 4px; } .xm-column.tool-column > .xm-nav-item { height: 34px; } .tool-column-heading { margin-top: 4px; } }

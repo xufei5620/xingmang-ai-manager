@@ -107,7 +107,7 @@ async function resolveTool(...args: Parameters<typeof resolveCliCommand>): Retur
 
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
-  return ({ providerId, lease: owner, conversationId, deepSeekResume, isCurrent, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
+  return ({ providerId, lease: owner, conversationId, deepSeekResume, isCurrent, workspaceNotice, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
@@ -253,7 +253,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       switch (providerId) {
         case 'codex':
           return createCodexNativeChatAdapter({
-            getQuotaContext,
+            getQuotaContext, workspaceNotice,
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
             ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
@@ -261,7 +261,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
           })
         case 'claude':
           return createClaudeNativeChatAdapter({
-            getQuotaContext,
+            getQuotaContext, workspaceNotice,
             windowsExecutionMode: deps.windowsExecutionMode, resolveAttachment, fetchImpl: guardedFetch(),
             resolveCommand: resolveTool, toolMemory: deps.claudeTools, readPreferences: deps.readClaudePreferences,
             onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
@@ -272,7 +272,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
           })
         case 'dsh':
           return createDeepSeekNativeChatAdapter({
-            getQuotaContext,
+            getQuotaContext, workspaceNotice,
             codexhostHost: deps.codexhostHost, resolveAttachment, getSensitiveValues,
             resolveRuntime: async ({ purpose }) => {
               assertCurrent()

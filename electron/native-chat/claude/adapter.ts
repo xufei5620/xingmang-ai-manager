@@ -169,6 +169,7 @@ export interface ClaudeNativeChatAdapterDependencies {
   toolMemory?: ClaudeToolMemory<ClaudeToolKnowledge>
   /** Read again for every session that opens, so a change counts from the next one. */
   readPreferences?: () => ClaudeSessionPreferences
+  workspaceNotice?: string
   onTiming?: (step: 'find' | 'version' | 'models' | 'launch', milliseconds: number) => void
   onLog?: (level: 'info' | 'warn' | 'error', event: string, meta?: Record<string, unknown>) => void
 }
@@ -2960,8 +2961,11 @@ export function createClaudeNativeChatAdapter(
 
       const initTimeout = input.timeoutMs ?? probeTimeoutMs
       // Over stdin, not on the command line: it is free text, and Windows would show it to every program.
-      const initResult = await client.initialize(initTimeout, preferences
-        ? { appendSystemPrompt: buildClaudeSystemPromptAddition(preferences.instructions) } : undefined)
+      const appendSystemPrompt = [
+        deps.workspaceNotice,
+        preferences && buildClaudeSystemPromptAddition(preferences.instructions),
+      ].filter(Boolean).join('\n\n')
+      const initResult = await client.initialize(initTimeout, appendSystemPrompt ? { appendSystemPrompt } : undefined)
       deps.onTiming?.('launch', Math.round(performance.now() - launchedAt))
 
       if (startEpoch !== accountEpoch) {

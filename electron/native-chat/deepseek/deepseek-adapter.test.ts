@@ -523,6 +523,26 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     },
   )
 
+  it.each([false, true])('keeps the shared workspace notice in the system prompt and out of the user message (resume: %s)', async resume => {
+    const mock = createMockCodexhostHost()
+    const workspaceNotice = '测试用共用目录说明'
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host, userHome: makeTempDir(), workspaceNotice,
+      resolveRuntime: async () => ({ models: ['deepseek-chat'] }),
+      resolveUpstream: async () => { throw new Error('unexpected upstream request') },
+    })
+    cleanups.push(() => adapter.close().then(() => undefined))
+    const { nativeSessionId } = await adapter.openOrResumeSession({
+      projectFolder: makeTempDir(), permissionMode: 'ask', nativeSessionId: resume ? 'existing' : null,
+    })
+    const text = '新建一份报告'
+    await adapter.sendMessage({ nativeSessionId, requestId: 'write', text, permissionMode: 'ask' })
+    const opened = (resume ? mock.calls.resumes : mock.calls.opens)[0]
+    expect(opened.systemPrompt).toBe('You are a helpful AI assistant.\n\n' + workspaceNotice)
+    expect(mock.calls.sends.map(send => send.text)).toEqual([text])
+    expect(JSON.stringify(mock.calls.sends)).not.toContain(workspaceNotice)
+  })
+
   it('supports resuming official DSH sessions via nativeSessionId and maps 403/500 errors without retry', async () => {
     const userHome = makeTempDir('dsh-resume-u-')
     const projectDir = makeTempDir('dsh-resume-ws-')

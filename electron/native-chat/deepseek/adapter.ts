@@ -130,6 +130,7 @@ export interface DeepSeekRuntimeSpec {
 
 export interface DeepSeekNativeChatAdapterDeps {
   readonly codexhostHost: CodexhostHost
+  readonly workspaceNotice?: string
   readonly resolveRuntime: (input: {
     readonly purpose: 'read-options' | 'session'
     readonly projectFolder?: string
@@ -927,6 +928,9 @@ export function createDeepSeekNativeChatAdapter(
         cwd: input.projectFolder,
         profile: 'default' as const,
         sessionScope: 'home' as const,
+        // The worker uses systemPrompt as the persona prefix, replacing the
+        // native-workspace default in xingmang-isolation.ts. Keep that prefix.
+        ...(deps.workspaceNotice ? { systemPrompt: 'You are a helpful AI assistant.\n\n' + deps.workspaceNotice } : {}),
         permissionMode: wirePermission,
         ...(selectedModelId ? { model: selectedModelId } : {}),
         ...(input.reasoningEffort ? { thinkingOptionId: input.reasoningEffort } : {}),
