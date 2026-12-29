@@ -18,6 +18,36 @@ function createFixture(initial: Partial<AppSettings> = {}, usage: boolean | null
 
 const told = { crashReportingNoticeShown: true, usageStatsNoticeShown: true } as const
 
+describe('the remote pause notice', () => {
+  it('shares an in-flight read and keeps other reminders when the disk is busy', async () => {
+    const pending = vi.fn(async () => true).mockRejectedValueOnce(new Error('busy'))
+    const markRead = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('disk full'))
+    const messages = createSettingsMessages({
+      readStored: () => ({ version: 2, ...told, toolRouteRestartHint: restartHint } as AppSettings),
+      readUsageSharing: () => true, updateStored: vi.fn(), remoteNotice: { pending, markRead },
+    })
+    const updates = vi.fn()
+    messages.subscribe(updates)
+    const keys = async () => (await messages.read()).map(({ key }) => key)
+    const restart = 'restart:1798000000000'
+    expect(await keys()).toEqual([restart])
+    const retry = Promise.all([keys(), keys()])
+    messages.refresh()
+    expect(updates).toHaveBeenLastCalledWith(null)
+    const both = ['remote-paused', restart]
+    expect(await retry).toEqual([both, both])
+    expect(pending).toHaveBeenCalledTimes(2)
+    await expect(messages.markRead!(both)).rejects.toThrow('disk full')
+    expect(await keys()).toEqual(both)
+    await messages.markRead!(both)
+    messages.forget()
+    expect(await keys()).toEqual([])
+    messages.refresh()
+    expect(updates).toHaveBeenLastCalledWith([])
+    expect(markRead).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('telling the customer what is sent', () => {
   it.each([
     [true, true, '会自动发送错误报告和匿名使用统计'],

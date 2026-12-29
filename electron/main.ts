@@ -264,7 +264,7 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
-import { isRemoteControlOffered } from './remote-control/offered'
+import { resolveRemoteControlMode, resolveRemoteTrayState } from './remote-control/offered'
 import { sharedRemoteSystemLock } from './remote-control/system-lock'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
@@ -3189,6 +3189,7 @@ if (!hasSingleInstanceLock) {
     }
     // 托盘那一项「关掉手机遥控」跟着有没有渠道开着走，「打开手机遥控」跟着都关着时齐没齐走（YF-8）。
     // 状态快照来得勤（每条消息、每次连上断开都有一份），只在这两样真变了时重建托盘菜单。
+    const remoteMode = resolveRemoteControlMode(uiShell.activeUi, app.isPackaged)
     let trayRemoteControlOn = false
     let trayRemoteControlReady = false
     const followRemoteForTray = (snapshot: CodexRemoteSnapshot) => {
@@ -3208,7 +3209,7 @@ if (!hasSingleInstanceLock) {
       codexEnv: rootedOptions.codexExtensions.env,
       providerRoots: rootedOptions.system.providerRoots,
       windowsExecution: windowsCliExecution,
-      newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged),
+      mode: remoteMode,
       enqueueLaunch: (launch) => systemService.enqueueCodexRemoteLaunch(launch),
       onStateChanged: (snapshot) => {
         codexRemoteKeepAwake.observe(snapshot)
@@ -3230,15 +3231,16 @@ if (!hasSingleInstanceLock) {
         return state.authenticated && state.account ? `${siteId}:${state.account.userId}` : `${siteId}:guest`
       },
     })
-    // 开机时遥控一个都没开、也还没推过快照：先读一份，托盘才知道该不该出「打开手机遥控」。
-    void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))
-    // 客户自己打开了「打开星芒时自动打开遥控」（YF-9，默认关）才替他连配对过人的渠道；没打开时什么都不做。
-    void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
+    // 经典遥控不用时不为托盘读取渠道凭据。新遥控的开关另由 sharedRemoteSystemLock 通知。
+    if (remoteMode === 'classic') {
+      void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))
+      void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
+    }
     releaseCodexRemote = (action) => codexRemote.releaseCodex(action)
     resetCodexRemoteSession = (reason) => codexRemote.resetCodexSession(reason)
     // 状态文件关掉、放开了哪样：开着的遥控当场停（设置页跟着换那句话），「下好了」那句和托盘加速那一行跟着改。
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
-      void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
+      if (remoteMode === 'classic') void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
       void orcaWorkbenchHost.syncRemoteFeatureEnabled().catch((cause: unknown) => runtimeLog.exception('workbench', 'workbench.feature-sync.failed', cause))
       refreshIdleInstall()
       applicationTray?.updateSnapshot()
@@ -4599,8 +4601,7 @@ if (!hasSingleInstanceLock) {
             installing: installKeepAwake.reasons().includes('install'),
             downloadingUpdate: installKeepAwake.reasons().includes('update-download'),
           }),
-          remoteControlOn: codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current',
-          remoteControlReady: trayRemoteControlReady,
+          ...resolveRemoteTrayState(remoteMode, codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current', trayRemoteControlReady),
         }
       },
       onOpen: showMainWindow,

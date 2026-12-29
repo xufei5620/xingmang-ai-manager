@@ -4,7 +4,7 @@ import path from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from '../../account-work-gate'
-import { isRemoteControlOffered } from '../../remote-control/offered'
+import { resolveRemoteControlMode, type RemoteControlMode } from '../../remote-control/offered'
 import { countRealTimers, createFakeChannel, createFakeChats, other, xiaoming, type FakeChannel } from '../../remote-control/remote-control.test-support'
 import { sharedRemoteSystemLock } from '../../remote-control/system-lock'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
@@ -17,6 +17,7 @@ import { createCodexRemote, resolveCodexRemoteAvailability, type CodexRemoteWind
 import { readMainWiringSource } from '../main-source.test-support'
 import { createUiDomainsHost } from './host'
 import { createRemoteControlRuntime } from './remote-control'
+import { createSettingsRuntime } from './settings'
 import type { UiDomainEnvironment } from './types'
 import { resolveUnattendedParts } from './unattended'
 
@@ -446,7 +447,7 @@ describe('remote control in the 1.0 host', () => {
 describe('the classic remote control and the 1.0 one', () => {
   const phonePlace = '当前使用的是新界面，请在新界面的「手机遥控」中开启。'
 
-  function classicRemote(newInterface: boolean) {
+  function classicRemote(mode: RemoteControlMode) {
     const classic = createCodexRemote({
       managerDataDirectory: userDataDirectory,
       runtimeLog: { log: vi.fn() } as never,
@@ -459,7 +460,7 @@ describe('the classic remote control and the 1.0 one', () => {
       enqueueLaunch: (launch) => launch(),
       onStateChanged: () => undefined,
       platform: 'win32',
-      newInterface,
+      mode,
     })
     disposals.push(() => classic.dispose())
     return classic
@@ -478,7 +479,7 @@ describe('the classic remote control and the 1.0 one', () => {
     await until(() => expect(sharedRemoteSystemLock.holder()).toBeNull())
     const workspace = path.join(userDataDirectory, 'project')
     await fs.promises.mkdir(workspace)
-    const settings = classicRemote(false)
+    const settings = classicRemote('classic')
     await settings.addWorkspace(workspace)
     await settings.setAutoStart(true)
     settings.dispose()
@@ -487,7 +488,7 @@ describe('the classic remote control and the 1.0 one', () => {
 
   it('keeps the classic one out while the 1.0 one is on, then lets it in', async () => {
     await pairedBefore()
-    const classic = classicRemote(false)
+    const classic = classicRemote('classic')
     const current = createFixture({ classic })
     expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: true })
     await expect(classic.setChannelEnabled('feishu', true)).rejects.toThrow('新界面的手机遥控正开着，请先在那里关闭。')
@@ -502,7 +503,7 @@ describe('the classic remote control and the 1.0 one', () => {
 
   it('keeps the 1.0 one out while the classic one is on, then lets it in', async () => {
     await pairedBefore()
-    const classic = classicRemote(false)
+    const classic = classicRemote('classic')
     const current = createFixture({ classic })
     await classic.setChannelEnabled('feishu', true)
     expect(await current.call('setEnabled', { channel: 'feishu', enabled: true })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
@@ -514,7 +515,7 @@ describe('the classic remote control and the 1.0 one', () => {
 
   it('never opens both when they are switched on in the same moment', async () => {
     await pairedBefore()
-    const classic = classicRemote(false)
+    const classic = classicRemote('classic')
     const current = createFixture({ classic })
     await current.state()
     const [older, newer] = await Promise.all([
@@ -527,7 +528,7 @@ describe('the classic remote control and the 1.0 one', () => {
 
   it('leaves the classic one shut in the new interface and says where to go', async () => {
     await pairedBefore()
-    const classic = classicRemote(true)
+    const classic = classicRemote('current')
     await classic.startOnLaunch()
     expect(classic.hasEnabledChannel()).toBe(false)
     await expect(classic.setChannelEnabled('feishu', true)).rejects.toThrow(phonePlace)
@@ -550,15 +551,66 @@ describe('the classic remote control and the 1.0 one', () => {
     expect(channels.fake?.said().at(-1)).toBe('遥控已在电脑上关闭。')
   })
 
-  // 都连过、配对过，两边都设了自动打开：没开放时新的这套要像没有一样，经典那套要跟以前一样。
+  function settingsWith(codexRemote: ReturnType<typeof classicRemote>) {
+    const settings = createSettingsRuntime({
+      systemService: { readStoredConfig: () => ({ version: 2, crashReportingNoticeShown: true }) },
+      hostOptions: { codexRemote },
+    } as unknown as UiDomainEnvironment, {
+      platformService: () => null, homeDirectory: userDataDirectory, chooseDirectory: async () => null,
+    })
+    disposals.push(() => settings.dispose?.())
+    return settings.messages!
+  }
+
+  it('keeps one unread pause notice until acknowledged without changing either original file', async () => {
+    await pairedBefore()
+    electron.isPackaged = true
+    const originalFiles = () => Promise.all(['settings.json', 'credential-feishu.bin'].map((file) =>
+      fs.promises.readFile(path.join(userDataDirectory, 'codex-remote', file))))
+    const before = await originalFiles()
+    const reopen = () => settingsWith(classicRemote(resolveRemoteControlMode('1.0', electron.isPackaged)))
+    const first = reopen()
+    const messages = await first.read()
+    expect(messages).toEqual([{
+      key: 'remote-paused', category: 'announcement', title: '手机遥控在这个版本暂时不可用',
+      detail: '原来的绑定都还在', read: false, at: null, target: { kind: 'notice' },
+    }])
+    await first.markRead!(['restart:123'])
+    expect(await first.read()).toEqual(messages)
+    const next = reopen()
+    expect(await next.read()).toEqual(messages)
+    await next.markRead!(['remote-paused'])
+    expect(await next.read()).toEqual([])
+    expect(await reopen().read()).toEqual([])
+    expect(await originalFiles()).toEqual(before)
+    expect(channels.fake?.starts).toBe(0)
+  })
+
+  it('leaves a manual setup alone and never posts the pause notice in a working mode', async () => {
+    await pairedBefore()
+    for (const mode of ['classic', 'current'] as const) {
+      expect(await settingsWith(classicRemote(mode)).read()).toEqual([])
+    }
+    const previous = classicRemote('classic')
+    await previous.setAutoStart(false)
+    previous.dispose()
+    const classic = classicRemote('paused')
+    await classic.startOnLaunch()
+    expect(await settingsWith(classic).read()).toEqual([])
+    await expect(classic.setChannelEnabled('feishu', true)).rejects.toThrow('手机遥控在这个版本暂时不可用')
+    expect(channels.fake?.starts).toBe(0)
+  })
+
+  // 两边都配对过、开过自动打开。安装版没有管理入口，只有源码运行仍能从经典那套连。
   it.each<[string, boolean, string]>([
-    ['the installed app', true, '1'], ['a run from source that did not ask for it', false, ''],
-  ])('stays out of sight until it is offered, and leaves the classic one as it was: %s', async (_name, isPackaged, preview) => {
+    ['the installed app', true, ''], ['the installed app with a preview flag', true, '1'],
+    ['a run from source that did not ask for it', false, ''],
+  ])('offers no new remote and keeps the classic one off in packaged 1.0: %s', async (_name, isPackaged, preview) => {
     await pairedBefore()
     electron.isPackaged = isPackaged
     vi.stubEnv('XINGMANG_REMOTE_CONTROL_PREVIEW', preview)
     vi.clearAllMocks()
-    const classic = classicRemote(isRemoteControlOffered(isPackaged))
+    const classic = classicRemote(resolveRemoteControlMode('1.0', isPackaged))
     const current = createFixture({ classic })
     expect(await current.offered()).toEqual({ ok: true, data: { ready: [], failed: [] } })
     for (const result of [await current.call('getSnapshot'), await current.connect(), await current.call('setEnabled', { channel: 'feishu', enabled: true })]) {
@@ -566,6 +618,8 @@ describe('the classic remote control and the 1.0 one', () => {
     }
     current.finishSwitch(other)
     current.finishSwitch(xiaoming)
+    current.host.onResumed()
+    current.host.onOnline()
     expect(current.host.activeWork()).toEqual([])
     await current.host.prepareToQuit()
     expect(current.requested).toEqual([])
@@ -574,6 +628,18 @@ describe('the classic remote control and the 1.0 one', () => {
     expect(electron.start).not.toHaveBeenCalled()
     expect([current.chats.listenerCount(), current.featureListeners.size]).toEqual([0, 0])
     await classic.startOnLaunch()
+    if (isPackaged) {
+      expect(classic.hasEnabledChannel()).toBe(false)
+      await classic.resetCodexSession('config-changed')
+      await classic.applyAvailability()
+      await classic.startOnLaunch()
+      expect(await classic.enableReadyChannels()).toMatchObject({ opened: [], failure: '手机遥控在这个版本暂时不可用' })
+      expect(channels.fake?.starts).toBe(0)
+      expect(await classic.snapshot()).toMatchObject({
+        available: false, autoStart: true, channels: { feishu: { hasCredential: true, boundPeer: expect.any(Object) } },
+      })
+      return
+    }
     expect(classic.hasEnabledChannel()).toBe(true)
     expect(channels.fake?.starts).toBe(1)
   })
@@ -583,7 +649,10 @@ describe('the classic remote control and the 1.0 one', () => {
     const registry = await fs.promises.readFile(path.join(__dirname, 'registry.ts'), 'utf8')
     expect(registry).toContain("export { createRemoteControlRuntime as remoteControl } from './remote-control'")
     const main = readMainWiringSource()
-    expect(main).toContain("newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged)")
+    expect(main).toContain('const remoteMode = resolveRemoteControlMode(uiShell.activeUi, app.isPackaged)')
+    expect(main).toContain('mode: remoteMode,')
+    expect(main).toMatch(/if \(remoteMode === 'classic'\) \{\s+void codexRemote\.snapshot\(\).*\s+void codexRemote\.startOnLaunch\(\)/)
+    expect(main).toContain('...resolveRemoteTrayState(remoteMode,')
     expect(main).toContain('sharedRemoteSystemLock.turnOff()')
     expect(main).toContain('sharedRemoteSystemLock.subscribe(')
   })
