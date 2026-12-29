@@ -21,6 +21,10 @@ function installFakeBridge() {
   ]
   /** `setup.held` 里写的那个调用先不回话，等用例说放行。 */
   let release = () => undefined
+  let heldSettings
+  function holdSettings() {
+    heldSettings = new Promise((resolve) => { release = resolve })
+  }
   // 只快进这一页的读取期限。等重试成功后再放行旧请求，确认它不能盖掉新的内容。
   if (setup.stalledRead) {
     const schedule = window.setTimeout.bind(window)
@@ -168,7 +172,7 @@ function installFakeBridge() {
       }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
       subscribe: listen('chat') },
-    window: { getState: async () => ok({ platform: setup.platform ?? 'windows', maximized: false, theme: setup.theme ?? 'light' }), retrySignIn: record('retrySignIn', async () => {
+    window: { openLink: record('openLink', async () => ok({ opened: true })), getState: async () => ok({ platform: setup.platform ?? 'windows', maximized: false, theme: setup.theme ?? 'light' }), retrySignIn: record('retrySignIn', async () => {
       if (setup.signInLost) {
         offline = false
         signedOut = true
@@ -201,7 +205,7 @@ function installFakeBridge() {
             if (setup.usageFailsAfterClean) setup.usageFails = true
             return ok({ freedBytes })
           }),
-          listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
+          listBackups: record('listBackups', async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 })),
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
           openLogs: record('openLogs', async () => ok({ opened: true })),
@@ -273,7 +277,10 @@ function installFakeBridge() {
           subscribe: listen('closeWindow'),
         },
         settings: {
-          getSettings: async () => read('settings', ok(snapshot)),
+          getSettings: async () => {
+            if (heldSettings) await heldSettings
+            return read('settings', ok(snapshot))
+          },
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
             if (setup.saveFails) return fail('SAVE_FAILED', setup.saveFailureMessage ?? '设置未能保存，请稍后重试。')
@@ -336,7 +343,7 @@ function installFakeBridge() {
     setup.accountsFail = false
   }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
-  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, setEntries, holdAccessRefresh, networkBack: () => { setup.networkBack = true }, reconnect }
+  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, setEntries, holdAccessRefresh, holdSettings, networkBack: () => { setup.networkBack = true }, reconnect }
 }
 
 export default function register({ check, open, visit }) {
@@ -1240,9 +1247,8 @@ export default function register({ check, open, visit }) {
       await openHost(page, { signedOut, problemReportingNoticeShown: false })
       const notice = problemNotice(page)
       const sentence = notice.getByRole('status')
-      // 没登录时打不开「数据隐私」，就说在设置里关，不给点了没用的按钮。
-      assert.equal(await sentence.innerText(), reportingBrief + (signedOut ? '，可在设置中关闭' : ''))
-      assert.equal(await notice.getByRole('button', { name: '查看' }).count(), signedOut ? 0 : 1)
+      assert.equal(await sentence.innerText(), reportingBrief)
+      assert.equal(await notice.getByRole('button', { name: '查看' }).count(), 1)
       assert.equal(await sentence.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
       if (signedOut) {
         const login = await page.locator('.login-panel').boundingBox()
@@ -1262,6 +1268,102 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await called(page, 'updateSettings'), [])
     })
   }
+
+  check('the sign-in notice opens only privacy controls and keeps both opt-outs after login', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openHost(page, { signedOut: true, problemReportingNoticeShown: false, domains: ['settings', 'storage', 'deviceData'] })
+    const privacy = settings(page)
+    const view = problemNotice(page).getByRole('button', { name: '查看' })
+    await problemNotice(page).waitFor()
+    assert.equal(await view.count(), 1)
+    await view.click()
+    await privacy.getByRole('heading', { name: '数据隐私' }).waitFor()
+    await privacy.getByText(reportingExplanation).waitFor()
+    assert.equal(await privacy.getByRole('switch').count(), 2)
+    assert.doesNotMatch(await privacy.innerText(), /占用空间|素材文件夹|备份与迁移|工具配置备份|运行日志|账号资料/)
+    for (const name of ['getStorageUsage', 'listBackups']) assert.deepEqual(await called(page, name), [])
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+    await privacy.getByRole('button', { name: '查看隐私政策' }).click()
+    assert.deepEqual(await called(page, 'openLink'), [[{ target: 'privacy' }]])
+    const search = privacy.getByPlaceholder('搜索设置')
+    for (const query of ['占用空间', '清理', '素材文件夹', '备份', '日志']) {
+      await search.fill(query)
+      assert.equal(await privacy.locator('.xm-setting-result').count(), 0, query)
+    }
+    await search.fill('错误上报')
+    await search.press('Enter')
+    await privacy.locator('.xm-setting-hit').filter({ hasText: '自动发送错误报告' }).waitFor()
+    const names = ['自动发送错误报告', '匿名使用统计']
+    for (const name of names) {
+      await privacy.getByRole('switch', { name, checked: true }).click()
+      await privacy.getByRole('switch', { name, checked: false }).waitFor()
+    }
+    await privacy.getByRole('button', { name: '关闭', exact: true }).click()
+    await page.locator('.login-submit').click()
+    await page.locator('.composer').waitFor()
+    await page.keyboard.press('Control+Comma')
+    await privacy.getByRole('button', { name: '数据隐私', exact: true }).click()
+    await privacy.getByRole('button', { name: '查看备份' }).waitFor()
+    for (const name of names) assert.equal(await privacy.getByRole('switch', { name, checked: false }).count(), 1)
+    assert.equal(await problemNotice(page).count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }], [{ sendErrorReports: false }], [{ shareUsageStatistics: false }]])
+  })
+
+  check('a sign-in privacy request does not acknowledge a notice before the switches load', async (page) => {
+    await openHost(page, { signedOut: true, problemReportingNoticeShown: false, domains: ['settings'] })
+    await problemNotice(page).waitFor()
+    await page.evaluate(() => window.fakeHost.holdSettings())
+    await problemNotice(page).getByRole('button', { name: '查看' }).click()
+    await settings(page).getByRole('heading', { name: '数据隐私' }).waitFor()
+    assert.equal(await settings(page).getByRole('switch').count(), 0)
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+    await page.evaluate(() => window.fakeHost.release())
+    await settings(page).getByRole('switch', { name: '匿名使用统计' }).waitFor()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'updateSettings'))
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+  })
+
+  check('leaving before the privacy switches arrive keeps the sign-in notice pending', async (page) => {
+    await openHost(page, { signedOut: true, problemReportingNoticeShown: false })
+    await problemNotice(page).waitFor()
+    await page.evaluate(() => window.fakeHost.holdSettings())
+    await problemNotice(page).getByRole('button', { name: '查看' }).click()
+    await settings(page).getByText('正在读取', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.release())
+    await problemNotice(page).getByRole('button', { name: '查看' }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+  })
+
+  check('the Mac settings command can reach the local privacy switches without device data', async (page) => {
+    await openHost(page, { signedOut: true, platform: 'macos', domains: ['settings'], failedDomains: ['deviceData'], privacy: { sendErrorReports: false }, problemReportingNoticeShown: false })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'settings' }))
+    const dialog = settings(page)
+    await dialog.getByRole('button', { name: '数据隐私', exact: true }).click()
+    await dialog.getByRole('switch', { name: '自动发送错误报告', checked: false }).waitFor()
+    await dialog.getByRole('switch', { name: '匿名使用统计', checked: true }).waitFor()
+    await dialog.getByPlaceholder('搜索设置').fill('隐私政策')
+    await dialog.getByPlaceholder('搜索设置').press('Enter')
+    await dialog.locator('.xm-setting-hit').filter({ hasText: '隐私政策' }).waitFor()
+    for (const name of ['openLink', 'updateSettings', 'getStorageUsage', 'listBackups']) assert.deepEqual(await called(page, name), [])
+  })
+
+  check('an inactive privacy link never counts as showing the reporting notice', async (page) => {
+    await hurryNotices(page, async () => {
+      await openHost(page, { problemReportingNoticeShown: false })
+      await openAccountMenu(page)
+      await page.getByTitle('切换账号').click()
+      await page.getByRole('menuitem', { name: '添加账号' }).click()
+      await page.getByRole('button', { name: '返回 示例' }).waitFor()
+      await page.waitForTimeout(1800)
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+      await page.getByRole('button', { name: '返回 示例' }).click()
+      await problemNotice(page).getByRole('button', { name: '查看' }).waitFor()
+      await problemNotice(page).waitFor({ state: 'detached' })
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+    })
+  })
 
   for (const [entry, role, name] of [
     ['adding an account', 'menuitem', '添加账号'],
@@ -2026,8 +2128,8 @@ export default function register({ check, open, visit }) {
 
     await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'settings' }))
     await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
-    for (const name of ['外观设置', '网络设置', '版本更新']) assert.equal(await settings(page).getByRole('button', { name, exact: true }).count(), 1)
-    for (const name of [/账号资料/, 'API Key', '对话偏好', '数据隐私', '订单发票']) assert.equal(await settings(page).getByRole('button', { name }).count(), 0)
+    for (const name of ['外观设置', '网络设置', '数据隐私', '版本更新']) assert.equal(await settings(page).getByRole('button', { name, exact: true }).count(), 1)
+    for (const name of [/账号资料/, 'API Key', '对话偏好', '订单发票']) assert.equal(await settings(page).getByRole('button', { name }).count(), 0)
     await settings(page).getByRole('button', { name: '网络设置', exact: true }).click()
 
     await page.evaluate(() => { window.fakeHost.networkBack(); void window.xingmangUi.window.retrySignIn() })
@@ -2373,6 +2475,8 @@ export default function register({ check, open, visit }) {
     await request('settings')
     await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
     assert.equal(await settings(page).getByRole('button', { name: 'API Key' }).count(), 0)
+    await settings(page).getByRole('button', { name: '数据隐私', exact: true }).click()
+    await settings(page).getByRole('switch', { name: '自动发送错误报告' }).waitFor()
     await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
     await request('updates')
     await settings(page).getByRole('heading', { name: '版本更新' }).waitFor()

@@ -30,10 +30,11 @@ export function readPageShortcut(event: KeyPress, platform: DesktopPlatform): Sh
   return event.key === ',' && !macos ? 'settings' : null
 }
 
-/** 跟点菜单同一个规矩：没登录、登录过期时没有菜单可点，按键也不开；登录还在恢复时照样去问，该说什么由打开的那一步说。 */
+/** 登录页和托盘一样能开本机设置。加账号和登录过期时先处理这一层，不换底下的页面。 */
 export function runPageShortcut(event: KeyPress, state: ShortcutState, dialogOpen: boolean, open: (page: ShortcutPage) => void): void {
   const page = readPageShortcut(event, state.platform)
-  if (page === null || (page === 'help' && state.webWorkOpen) || event.defaultPrevented || state.signingIn || (state.phase !== 'signed-in' && state.phase !== 'restoring')) return
+  if (page === null || (page === 'help' && state.webWorkOpen) || event.defaultPrevented || state.signingIn) return
+  if (state.phase !== 'signed-in' && state.phase !== 'restoring' && !(state.phase === 'signed-out' && page === 'settings')) return
   event.preventDefault()
   // 按住不放只算一次；弹窗开着时不把底下的页面换掉。
   if (!event.repeat && !dialogOpen) open(page)
