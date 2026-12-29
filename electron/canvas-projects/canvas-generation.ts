@@ -213,12 +213,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
             title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
           })
         } catch (error) {
-          if (!(error instanceof CanvasFailure) || error.code !== 'WRITE_FAILED') throw error
+          const reason = error instanceof CanvasFailure && error.code === 'WRITE_FAILED' ? error.message : null
+          if (turn.video && !reason) throw error
           account.folder.assertCurrent()
           options.log?.('canvas.turn.settle-failed', error)
           // 原图已经存好。保留完成状态和编号供客户另存，清单能写后重读记录会再补登记。
           outputs ??= [...shown.outputs]
-          outputs[index] = { ...output, customerMessage: `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${error.message}` }
+          const help = reason ?? '请点「保存图片」另存原图，稍后再打开画布。'
+          outputs[index] = { ...output, customerMessage: `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${help}` }
           continue
         }
         if (account.isCurrent()) account.assetsChanged()

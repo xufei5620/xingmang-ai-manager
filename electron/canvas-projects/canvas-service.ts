@@ -421,7 +421,11 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   /** 读得出来才往下走：文件不见了，不用先让客户选半天存到哪里。 */
   async function openExport(account: Account, assetId: string): Promise<Export> {
-    const known = await library.describe(account.folder, assetId)
+    // 清单可能正被占用，仍可按编号核验并另存原图。标题读不到就用默认名。
+    const known = await library.describe(account.folder, assetId).catch(() => {
+      account.folder.assertCurrent()
+      return null
+    })
     const { dialogs } = options
     async function openVideoExport(title: string): Promise<Export> {
       const name = buildPictureFileName(title, 'mp4')

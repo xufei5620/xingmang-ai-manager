@@ -131,6 +131,43 @@ describe('canvas service: generating pictures', () => {
     }
   })
 
+  it.each(['solov', 'solov-api'] as const)('offers the original after node removal even when the library backup cannot be read on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service, host, events } = f.open()
+    const { projectId, revision } = dataOf(await service.createProject({}))
+    const file = path.join(f.account(), 'projects', 'v1', 'library.json')
+    const previous = '{"version":1,"assets":[]}'
+    if (siteId === 'solov') fs.writeFileSync(file, previous)
+    fs.writeFileSync(file + '.bak', previous)
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { outputs: [{ outputId }] } = dataOf(await service.generateImages(draw({ projectId })))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const picture = { id: 'one', kind: 'image', title: '图', x: 0, y: 0, width: 80, height: 80, state: 'running', operationId: outputId } as const
+    const saved = dataOf(await service.saveProject({ projectId, baseRevision: revision, document: { nodes: [picture], edges: [] } }))
+    dataOf(await service.saveProject({ projectId, baseRevision: saved.revision, document: { nodes: [], edges: [] } }))
+    const open = fs.promises.open.bind(fs.promises)
+    const lock = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (args[0] === file + '.bak') throw Object.assign(new Error('private system details'), { code: 'EACCES' })
+      return open(...args)
+    })
+    const bytes = await solidPng(8, 8)
+    answer.release(relayAnswer({ data: [{ b64_json: bytes.toString('base64') }] }))
+    await f.idle(host)
+    const output = lastTurn(events).outputs[0]
+    expect(output).toMatchObject({ status: 'done', assetId: expect.any(String), customerMessage: expect.stringMatching(/已生成.*我的素材.*保存图片/) })
+    expect(output.customerMessage).not.toContain('private')
+    f.dialogs.pickSavePath.mockResolvedValueOnce('saved.png')
+    expect(dataOf(await service.exportPictures({ assetIds: [output.assetId!] })).saved).toBe(1)
+    expect(f.dialogs.writePicture).toHaveBeenCalledWith('saved.png', bytes)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(previous)
+    lock.mockRestore()
+    const again = f.open()
+    await Promise.all(Array.from({ length: 4 }, () => again.service.listTurns({ place: 'board', projectId }).then(dataOf)))
+    expect(dataOf(await again.service.listAssets({ limit: 20 })).assets).toMatchObject([{ assetId: output.assetId }])
+    expect(f.relay).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['ready', 'missing'])('offers the saved picture with a locked backup and a %s library, then registers it once after recovery', async (primary) => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
