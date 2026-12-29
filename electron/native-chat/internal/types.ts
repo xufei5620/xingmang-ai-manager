@@ -170,7 +170,7 @@ export type HostedChatEvent =
       readonly fileChanges: readonly HostedChatFileChange[] | null
     })
   | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
-  | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string })
+  | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string; readonly confirmed?: boolean })
   | (TurnScope & { readonly type: 'completed'; readonly toolClosed: boolean; readonly answer: string; readonly contextUsage: ChatContextUsage })
   | (TurnScope & { readonly type: 'stopped'; readonly toolClosed: boolean; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })
   | (TurnScope & { readonly type: 'failed'; readonly toolClosed: boolean; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean })

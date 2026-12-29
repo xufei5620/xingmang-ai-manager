@@ -23,10 +23,12 @@ export type GroupChatTurnEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly request: GroupChatPendingRequest
+      /** 对话服务确定要写到工作文件夹外。只能用来拒绝，不能凭未标记就答应。 */
+      readonly outsideWrite?: boolean
       /** 认得准是「只写这几个文件」才给；命令、删除、看不明白的给 null，交给客户。 */
       readonly writeTargets: GroupChatWriteTargets | null
     }
-  | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string }
+  | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string; readonly confirmed?: boolean }
   | { readonly type: 'completed'; readonly conversationId: string; readonly turnId: string; readonly answer: string }
   | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean }
   | {
@@ -64,7 +66,11 @@ export interface GroupChatPort {
   stop(input: GroupChatConversationInput): Promise<{ readonly closed: boolean; readonly unsent?: boolean }>
   /** 停下并放开这个对话占着的文件夹，closed 为 true 才算放开了。记录还在，以后照样能接着发。 */
   close(input: GroupChatConversationInput): Promise<{ readonly closed: boolean }>
-  respond(input: GroupChatConversationInput & { readonly response: GroupChatPendingResponse }): Promise<void>
+  respond(input: GroupChatConversationInput & {
+    readonly response: GroupChatPendingResponse
+    /** 只有群聊自己拒绝越界写入时带上，不从界面的 response 里取。 */
+    readonly reason?: string
+  }): Promise<void>
   /** 从工具自己的记录里读最近一次回复；读不到返回 null。 */
   readAnswer(input: GroupChatConversationInput): Promise<string | null>
   subscribe(listener: (event: GroupChatTurnEvent) => void): () => void

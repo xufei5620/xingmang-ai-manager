@@ -57,7 +57,7 @@ export interface NativeChatTurnExtras {
   /** Already checked by the caller. */
   readonly images?: readonly { readonly mimeType: NativeChatSupportedImageMime; readonly bytes: Buffer }[]
   /** Exactly the events of this turn, also while the account is being changed. */
-  onEvent?(event: ChatDomainEvent): void
+  onEvent?(event: ChatDomainEvent, receipt?: 'confirmed'): void
   onWriteTargets?(requestId: string, targets: readonly NativeWriteTarget[] | null, changes: readonly NativeFileChange[] | null): void
   /** The last call for this turn. Only `toolClosed` proves that the tool can no longer touch a file. */
   onSettled?(result: { readonly toolClosed: boolean; readonly progress: boolean }): void
@@ -73,6 +73,7 @@ interface TurnDeps {
   createRuntime: NativeChatRuntimeFactory
   selectDeepSeekGroup?: NativeChatAccountModels['selectDeepSeekGroup']
   openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log']
+  onUnrecognizedApproval?(providerId: ServiceProviderId, signature: string): void
   onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
 }
@@ -222,8 +223,8 @@ function begin(
     })
   }
 
-  function observe(event: ChatDomainEvent) {
-    try { extras.onEvent?.(structuredClone(event)) } catch { /* A caller cannot stop a turn by failing. */ }
+  function observe(event: ChatDomainEvent, receipt?: 'confirmed') {
+    try { extras.onEvent?.(structuredClone(event), receipt) } catch { /* A caller cannot stop a turn by failing. */ }
   }
 
   function measured(step: NativeChatTiming['step']) {
@@ -496,8 +497,9 @@ function begin(
     prompts = createNativeChatPrompts({
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       unattended: origin === 'remote' || origin === 'automation', plans: origin === 'home',
-      emit: event => { observe(event); scope.emit(event) },
+      emit: (event, receipt) => { observe(event, receipt); scope.emit(event) },
       onWriteTargets: (id, targets, changes) => extras.onWriteTargets?.(id, targets, changes),
+      onUnrecognizedApproval: signature => deps.onUnrecognizedApproval?.(providerId, signature),
       onQuestion: (request, given, state) => {
         const message = buildQuestionNote(request, given, `${turnId}-question-${request.requestId}`, state)
         stream?.note(message)

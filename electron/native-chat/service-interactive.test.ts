@@ -551,6 +551,153 @@ describe('native chat interactive prompts', () => {
       return buildNativeApproval({ ...permission, toolName, arguments: args }, root)
     }
 
+    it('names only the outside leaf and never offers it as a write target or preview', () => {
+      const file = path.join(root + '-other', 'private', 'index.html')
+      for (const [tool, args] of [
+        ['Write', { file_path: file, content: 'private text' }],
+        ['Edit', { filePath: '../private/index.html', new_string: 'private text' }],
+        ['write_file', { path: file, other: true }],
+        ['fileChange', { changes: [{ path: file, kind: { type: 'add' }, diff: 'private text' }] }],
+        ['apply_patch', { input: '*** Begin Patch\n*** Add File: ../private/index.html\n+private text\n*** End Patch' }],
+      ] as const) {
+        const result = build(tool, args)
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+          kind: 'edit-file', complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+        } })
+        expect(JSON.stringify(result.approval)).not.toContain('private')
+      }
+      const moved = build('fileChange', { changes: [{ path: 'old.txt', kind: { type: 'update', move_path: file } }] })
+      expect(moved.approval).toMatchObject({ complete: false, files: [], showCommandReasons: [{ code: 'outside-project-folder' }] })
+      const mixed = build('fileChange', { changes: [
+        { path: 'old.txt', kind: { type: 'delete' } }, { path: file, kind: { type: 'add' } },
+      ] })
+      expect(mixed).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+        kind: 'edit-file', complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+      } })
+    })
+
+    it.runIf(process.platform === 'win32')('never treats a Windows long path spelling as proof of an outside write or permission to write', () => {
+      const file = path.join(root, 'index.html')
+      fs.writeFileSync(file, 'old')
+      expect(build('Write', { file_path: file, content: 'new' }).approval).toMatchObject({
+        complete: true, files: [{ displayName: 'index.html', outsideProjectFolder: false }],
+      })
+      for (const [project, target] of [
+        [root, path.toNamespacedPath(file)], [path.toNamespacedPath(root), file],
+        ['\\\\server\\share\\work', '\\\\?\\UNC\\server\\share\\work\\index.html'],
+        ['\\\\?\\UNC\\server\\share\\work', '\\\\server\\share\\work\\index.html'],
+        [root, path.toNamespacedPath(root) + '\\..\\unknown.txt'],
+        [root, '\\\\.\\' + file], [root, '\\\\?\\Volume{unknown}\\index.html'],
+      ]) {
+        for (const [toolName, args] of [
+          ['Write', { file_path: target, content: 'new' }],
+          ['fileChange', { changes: [{ path: target, kind: { type: 'update' } }] }],
+          ['fileChange', { changes: [{ path: 'old.txt', kind: { type: 'update', move_path: target } }] }],
+          ['apply_patch', { input: '*** Begin Patch\n*** Update File: ' + target + '\n@@\n-old\n+new\n*** End Patch' }],
+        ] as const) {
+          expect(buildNativeApproval({ ...permission, toolName, arguments: args }, project)).toMatchObject({
+            writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] },
+          })
+        }
+      }
+      const outside = path.join(root + '-other', 'index.html')
+      for (const [project, target] of [[root, path.toNamespacedPath(outside)], [path.toNamespacedPath(root), outside]]) {
+        expect(buildNativeApproval({ ...permission, toolName: 'Write', arguments: { file_path: target } }, project)).toMatchObject({
+          writeTargets: null, fileChanges: null, approval: {
+            complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+          },
+        })
+      }
+    })
+
+    it.runIf(process.platform === 'win32')('keeps ambiguous Windows short names unapproved without claiming an outside write', () => {
+      const long = path.join(root, 'Project files')
+      const short = path.join(root, 'PROJEC~1')
+      fs.mkdirSync(long)
+      fs.writeFileSync(path.join(long, 'index.html'), 'old')
+      // 关掉短名的卷上也不能拿两种拼法的差别当作位置的证明。
+      for (const [project, spelling] of [[long, short], [short, long], [long, path.toNamespacedPath(short)]]) {
+        const file = path.join(spelling, 'index.html')
+        for (const [toolName, args] of [
+          ['Write', { file_path: file, content: 'new' }],
+          ['fileChange', { changes: [{ path: file, kind: { type: 'update' } }] }],
+          ['fileChange', { changes: [{ path: 'index.html', kind: { type: 'update', move_path: file } }] }],
+          ['apply_patch', { input: '*** Begin Patch\n*** Add File: ' + file + '\n+new\n*** End Patch' }],
+        ] as const) {
+          expect(buildNativeApproval({ ...permission, toolName, arguments: args }, project)).toMatchObject({
+            writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] },
+          })
+        }
+      }
+      // A short name in a shared ancestor or below an unrelated folder does not obscure the boundary.
+      const project = path.join(short, 'work')
+      const other = path.join(short, 'other', 'SUBFOL~1', 'file.txt')
+      expect(buildNativeApproval({ ...permission, toolName: 'Write', arguments: { file_path: other } }, project).approval)
+        .toMatchObject({ complete: false, files: [{ displayName: 'file.txt', outsideProjectFolder: true }] })
+    })
+
+    it.runIf(process.platform === 'win32')('never marks random local paths as outside just for their Windows prefix', () => {
+      fc.assert(fc.property(fc.array(fc.nat(), { maxLength: 8 }), parts => {
+        const file = path.join(root, ...parts.map(String), 'new.txt')
+        const result = build('Write', { file_path: path.toNamespacedPath(file) })
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] } })
+      }))
+    })
+
+    it('refuses a whole mixed patch in either order and only names the blocked leaves', async () => {
+      const add = (name: string) => ({ path: name, kind: { type: 'add' }, diff: 'private text' })
+      const inside = add('inside.html')
+      const outside = add('../private/other.html')
+      for (const changes of [[inside, outside], [outside, inside], [outside, inside, add('../private/more.css')]]) {
+        const files = changes.filter(change => change !== inside).map(change => ({
+          displayName: path.basename(change.path), outsideProjectFolder: true,
+        }))
+        const input = ['*** Begin Patch', ...changes.flatMap(change => ['*** Add File: ' + change.path, '+' + change.diff]), '*** End Patch'].join('\n')
+        for (const [toolName, args] of [['fileChange', { changes }], ['apply_patch', { input }]] as const) {
+          const result = build(toolName, args)
+          expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: { kind: 'edit-file', complete: false } })
+          expect(result.approval.files).toEqual(files)
+          expect(JSON.stringify(result.approval)).not.toContain('private')
+          const p = fixture()
+          p.add({ ...permission, toolName, arguments: args })
+          expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+          expect(p.guard.respondApproval).not.toHaveBeenCalled()
+        }
+      }
+    })
+
+    it('still names blocked writes after a move whose destination cannot be listed', () => {
+      const move = { path: 'inside.html', kind: { type: 'update', move_path: '../private/destination.html' } }
+      const add = { path: '../private/outside.css', kind: { type: 'add' } }
+      for (const changes of [[move, add], [add, move], [move, move, add]]) {
+        const result = build('fileChange', { changes })
+        expect(result).toMatchObject({ writeTargets: null, fileChanges: null, approval: {
+          kind: 'edit-file', complete: false, files: [{ displayName: 'outside.css', outsideProjectFolder: true }],
+          showCommandReasons: [{ code: 'outside-project-folder' }],
+        } })
+        expect(JSON.stringify(result.approval)).not.toMatch(/private|destination|inside/)
+      }
+    })
+
+    it('does not mistake an unclear local write for an outside one or reveal unsafe names', () => {
+      for (const args of [
+        { file_path: 'index.html', newOption: true }, { file_path: 'x.html', path: '../outside.html' },
+        { file_path: 'sub/../index.html' }, { file_path: 'index.html', content: '[TRUNCATED]' },
+      ]) {
+        const result = build('Write', args)
+        expect(result).toMatchObject({ writeTargets: null, approval: { complete: false, showCommandReasons: [] } })
+        expect(result.approval.files.every(file => !file.outsideProjectFolder)).toBe(true)
+      }
+      const unsafe = build('Write', { file_path: '../private/hidden\u202e.txt', content: 'secret' })
+      expect(unsafe.approval.files).toEqual([{ displayName: '项目外文件', outsideProjectFolder: true }])
+      expect(JSON.stringify(unsafe.approval)).not.toMatch(/secret|hidden|private/)
+      expect(build('Write', { file_path: '..' }).approval.files).toEqual([{ displayName: '项目外文件', outsideProjectFolder: true }])
+      const incomplete = build('Write', { file_path: '../index.html', content: '[TRUNCATED]' })
+      expect(incomplete).toMatchObject({ writeTargets: null, approval: {
+        complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
+      } })
+    })
+
     it('lets a new file come with new folders, unless something appears there meanwhile', () => {
       const file = path.join(root, 'site', 'css', 'main.css')
       const write = build('Write', { file_path: file, content: 'a\nb\n' })

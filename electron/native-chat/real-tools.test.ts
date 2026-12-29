@@ -7,8 +7,12 @@ import { crc32, deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CODEX_MODEL } from '../cli-model-defaults'
 import type { CodexhostHost } from '../codexhost-host'
+import { FakeFolders } from '../group-chat/fake-port.test-support'
+import { createHostedGroupChatPort } from '../group-chat/hosted-port'
+import { createGroupChatService } from '../group-chat/service'
 import { applyStandingInstructions } from '../standing-instructions'
 import { buildClaudeSystemPromptAddition } from './claude/session-preferences'
+import { createHostedChats } from './internal/hosted-chats'
 import { createNativeChatService, type NativeChatServiceOptions } from './service'
 import type { NativeChatTiming } from './types'
 import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
@@ -134,7 +138,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
   // Our relay asks for the line just before it lets a request out.
   const relay: { beforeRequest?: () => void } = {}
   const timings: NativeChatTiming[] = []
-  const build = () => createNativeChatService({
+  const serviceOptions: NativeChatServiceOptions = {
     onTiming: timing => { timings.push(timing) },
     currentLease: () => lease, chooseFolder: async () => project, userDataPath: path.join(root, 'data'),
     accountService: {
@@ -159,7 +163,8 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
       return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
     },
     ...more,
-  })
+  }
+  const build = () => createNativeChatService(serviceOptions)
   const chat = build()
   cleanups.push(() => chat.dispose())
   const events: ChatDomainEvent[] = []
@@ -191,7 +196,7 @@ async function start(provider: Provider, replies: (Reply | ((request: string) =>
     const file = path.join(root, 'data', 'native-chat', 'v1', lease.siteId, `user-${lease.userId}`, 'index.json')
     return decodeNativeChatIndex(lease, fs.readFileSync(file, 'utf8')).conversations.find(item => item.conversationId === id)
   }
-  return { timings, relay, chat, build, options, project, saved, requests, events, create, send, idle, answer, shown, until }
+  return { timings, relay, chat, build, serviceOptions, options, project, saved, requests, events, create, send, idle, answer, shown, until }
 }
 
 describe.runIf(tools)('released tools against a model on this machine', () => {
@@ -351,6 +356,74 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         }
         await f.idle()
         expect(fs.readFileSync(path.join(f.project, 'made.txt'), 'utf8')).toBe('hello\n')
+      })
+
+      it.runIf(provider === 'claude')('offers local writes without the publishing tools when using the relay', async () => {
+        const f = await start(provider, [{ text: '好了' }])
+        await f.send(await f.create())
+        await f.idle()
+        const body = JSON.parse(f.requests[0].slice(f.requests[0].indexOf(' ') + 1))
+        const names = body.tools.map((tool: { name: string }) => tool.name)
+        expect(names).toContain('Write')
+        expect(names.filter((name: string) => name === 'Artifact' || name === 'DesignSync')).toEqual([])
+      })
+
+      it.runIf(provider === 'claude')('names an outside page without allowing it and can write inside in the same turn', async () => {
+        const f = await start(provider, [
+          { text: '先写网页', write: '../outside.html' },
+          { text: '改在当前文件夹写', write: 'index.html' },
+          { text: '写好了' },
+        ])
+        const id = await f.create()
+        expect(await f.send(id, '写一个单页网页')).toMatchObject({ outcome: 'accepted' })
+        const denied = await f.answer(id, 'deny')
+        expect(denied.result.ok).toBe(true)
+        const inside = await f.answer(id, 'allow-once')
+        expect(inside.result.ok).toBe(true)
+        await f.idle()
+        expect(fs.existsSync(path.join(f.project, '..', 'outside.html'))).toBe(false)
+        expect(fs.readFileSync(path.join(f.project, 'index.html'), 'utf8')).toBe('hello\n')
+        expect(inside.request).toMatchObject({ approval: { complete: true, files: [{ displayName: 'index.html' }] } })
+        expect(denied.request).toMatchObject({
+          kind: 'permission', toolName: 'Write',
+          approval: { complete: false, files: [{ displayName: 'outside.html', outsideProjectFolder: true }] },
+        })
+      })
+
+      it.runIf(provider === 'claude')('redirects a group write to its copy without a customer prompt or another turn', async () => {
+        let work = ''
+        const f = await start(provider, [
+          { text: '准备网页', write: 'outside.html' },
+          () => ({ text: '写在当前文件夹', write: path.join(work, 'index.html') }),
+          { text: '写好了' },
+        ])
+        const hosted = createHostedChats(f.serviceOptions, f.chat)
+        const port = createHostedGroupChatPort({ port: hosted.port('group'), readImage: vi.fn() })
+        const open = port.openConversation
+        port.openConversation = input => {
+          work = input.folderPath
+          return open(input)
+        }
+        const group = createGroupChatService({
+          root: path.join(path.dirname(f.project), 'groups'), port, currentLease: () => lease,
+          folders: new FakeFolders(f.project), pictures: { draw: vi.fn(), dispose: vi.fn() },
+        })
+        cleanups.push(async () => { await group.prepareToQuit(); group.dispose(); port.dispose(); await hosted.dispose() })
+        const prompts: string[] = []
+        group.subscribe(event => {
+          if (event.type === 'group-updated' && event.group.members[0].pendingRequest) prompts.push(event.group.members[0].pendingRequest.requestId)
+        })
+        const started = await group.start({ providerIds: ['claude'], clientRequestId: 'make-site', folder: { kind: 'new' }, text: '做一个咖啡店网页' })
+        expect(started).toMatchObject({ ok: true })
+        await vi.waitFor(async () => {
+          const state = await group.getSnapshot()
+          expect(state.ok && state.data.groups[0]?.members[0]?.state).toBe('ready')
+        }, { timeout: 60_000, interval: 100 })
+        expect(prompts).toEqual([])
+        expect(f.requests).toHaveLength(3)
+        expect(f.requests[1]).toContain('只能写在当前文件夹里')
+        expect(fs.existsSync(path.join(f.project, 'outside.html'))).toBe(false)
+        expect(fs.readFileSync(path.join(work, 'index.html'), 'utf8')).toBe('hello\n')
       })
 
       it.runIf(provider === 'claude')('shows the plan and starts once the customer agrees', async () => {

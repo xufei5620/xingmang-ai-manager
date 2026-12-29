@@ -170,6 +170,22 @@ describe('hosted chats', () => {
     expect(g.adapters[0].getCalls().respondApproval).toMatchObject([{ decision: 'deny', reason: '写到副本里' }])
   })
 
+  it('marks a refusal confirmed as soon as the matching receipt arrives while the turn is still running', async () => {
+    const f = fixture({ defaultScript: { requireApproval: writeRequest('../outside.txt') } })
+    const { port, until, input, ref } = await f.start('group')
+    await port.send(input())
+    const opened = await until('approval-opened')
+    if (opened.type !== 'approval-opened') throw new Error('missing approval')
+    const { requestId } = opened.request
+    // Keep the turn open instead of ending it as soon as the fake receives a denial.
+    vi.spyOn(f.adapters[0], 'respondApproval').mockImplementationOnce(async ({ approvalId, decision }) =>
+      ({ approvalId, decision, accepted: true }))
+    take(await port.respondApproval({ ...ref, requestId, decision: 'deny', reason: '请在当前文件夹继续' }))
+    expect(await until('request-closed')).toMatchObject({ requestId, confirmed: true })
+    expect(port.getActiveTurnCount()).toBe(1)
+    take(await port.stop(ref))
+  })
+
   it.each([
     ['a command', { ...writeRequest(''), toolName: 'bash', arguments: { command: 'git status' } }, true],
     ['a write outside the project', writeRequest('../outside.txt'), false],

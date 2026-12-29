@@ -60,6 +60,7 @@ function titleFor(details: ChatApprovalDetails): string {
 }
 
 function statementFor(details: ChatApprovalDetails, complete: boolean): ApprovalView['statement'] {
+  if (details.kind === 'edit-file' && !details.files.length) return { text: '没法确认文件位置', from: 'incomplete' }
   if (!complete) return { text: '内容不完整，无法批准', from: 'incomplete' }
   if (details.kind === 'ambiguous-delete') return { text: '未能识别将删除哪些文件', from: 'app' }
   if (details.kind === 'delete-file' && details.trashDisposition !== 'unknown') {
@@ -83,12 +84,18 @@ function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
 }
 
 export function describeApproval(details: ChatApprovalDetails): ApprovalView {
-  const canAllow = isComplete(details)
+  // 移动文件时，主进程有时只能确认越界，不能安全列出文件名。
+  const outside = details.kind === 'edit-file' && (
+    details.files.some(file => file.outsideProjectFolder)
+    || details.showCommandReasons.some(reason => reason.code === 'outside-project-folder')
+  )
+  const canAllow = !outside && isComplete(details)
   const command = details.command?.trim() ? details.command : undefined
-  const statement = statementFor(details, canAllow)
+  const statement = outside ? { text: '在项目文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
   return {
     icon: icons[details.kind],
-    title: titleFor(details),
+    // 越界时只能列出确认不能改的文件，不能把这份清单当成整次修改的总数。
+    title: outside ? '修改文件' : titleFor(details),
     statement,
     danger: details.kind === 'delete-file' || details.kind === 'ambiguous-delete',
     tags: tagsFor(details),

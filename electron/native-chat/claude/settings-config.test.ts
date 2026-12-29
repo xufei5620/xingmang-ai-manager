@@ -238,7 +238,9 @@ describe('claude settings-config', () => {
     try {
       const parsed = JSON.parse(fs.readFileSync(handle.filePath, 'utf8')) as {
         env: Record<string, string>
+        permissions: { defaultMode: string; deny: string[] }
       }
+      expect(parsed.permissions).toEqual({ defaultMode: 'default', deny: ['Artifact', 'DesignSync'] })
       expect(parsed.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1')
       expect(parsed.env.CLAUDE_CODE_DISABLE_CRON).toBe('1')
       expect(parsed.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
@@ -347,6 +349,7 @@ describe('claude settings-config', () => {
       },
       permissions: {
         defaultMode: 'acceptEdits',
+        deny: ['Artifact', 'DesignSync'],
       },
       disableAllHooks: true,
     })

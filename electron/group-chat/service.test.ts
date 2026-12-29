@@ -2,11 +2,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createFakeNativeChatAdapter, type FakeNativeChatAdapter } from '../native-chat/fake-adapter.test-support'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { connectHostedChats } from '../native-chat/internal/hosted-chats'
+import { createChatDomain } from '../native-chat/service'
+import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
-import { createGroupChatService, listPreviewPages, type GroupChatService, type GroupChatServiceOptions } from './service'
+import { createGroupChatService, listPreviewPages, memberRequestId, type GroupChatService, type GroupChatServiceOptions } from './service'
 import { GroupChatStore, type StoredGroup } from './store'
 import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
 
@@ -499,9 +503,12 @@ describe('project folder checks', () => {
 
   it('starts over after quitting halfway through copying', async () => {
     folders.add('shop', { a: 'whole' })
-    port.beforeOpen = () => new Promise(() => undefined)
+    const opening = vi.fn(() => new Promise<void>(() => undefined))
+    port.beforeOpen = opening
     const group = data(await service.start(startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })))
     const groupRoot = path.join(root, 'data', 'xm-7', group.groupId)
+    // 副本出现时旧任务可能还没走到 beforeOpen。等它真的停住再松开新服务的入口。
+    await until(() => expect(opening).toHaveBeenCalledWith('codex'))
     await until(() => expect(fs.existsSync(path.join(groupRoot, 'work', 'codex', 'a'))).toBe(true))
     // 退出那一刻：base 只有半份，清单还没写。
     fs.rmSync(path.join(groupRoot, 'base.json'))
@@ -578,6 +585,170 @@ describe('stopping', () => {
 })
 
 describe('approvals', () => {
+  it.each(['delivery error', 'wrong receipt', 'unconfirmed receipt'] as const)('stops only the affected AI when the native queue closes without confirming a refusal: %s', async (failure) => {
+    const tools = new Map<string, FakeNativeChatAdapter>()
+    const currentLease = () => lease
+    const chat = createChatDomain({
+      currentLease, store: createNativeChatIndexStore(path.join(root, 'chats')),
+      chooseFolder: async () => null, defaultProjectPath: () => path.join(root, 'workspace'),
+      listAccountModels: async () => ['fake-model-standard'],
+      createRuntime({ providerId, conversationId }) {
+        const adapter = createFakeNativeChatAdapter({
+          providerId: providerId === 'dsh' ? 'deepseek' : providerId,
+          defaultScript: providerId === 'claude' ? {
+            requireApproval: { approvalId: 'write', toolName: 'write', summary: '写文件', arguments: { file_path: '../outside.html', content: 'x' } },
+          } : { completionText: '已完成' },
+        })
+        if (conversationId) tools.set(providerId, adapter)
+        if (providerId === 'claude') {
+          if (failure === 'delivery error') adapter.setRespondApprovalError(new Error('offline'))
+          else if (failure === 'unconfirmed receipt') vi.spyOn(adapter, 'respondApproval').mockImplementation(async ({ approvalId, decision }) => ({ accepted: false, approvalId, decision }))
+          else vi.spyOn(adapter, 'respondApproval').mockResolvedValue({ accepted: true, approvalId: 'other', decision: 'deny' })
+        }
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
+      },
+    })
+    const chats = connectHostedChats({ currentLease, home: chat, hidden: chat })
+    const native = chats.port('group')
+    const receipts: boolean[] = []
+    native.subscribe(event => {
+      if (event.type === 'request-closed') receipts.push(event.confirmed === true)
+    })
+    const hosted = createHostedGroupChatPort({ port: native, readImage: vi.fn() })
+    const stop = vi.spyOn(hosted, 'stop')
+    const log = vi.fn()
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() }, log })
+    try {
+      const { groupId } = data(await service.start(startInput({ providerIds: ['claude', 'codex'] })))
+      await until(() => expect(log).toHaveBeenCalledWith('respond', 'REQUEST_EXPIRED'))
+      expect(receipts).toEqual([false])
+      expect(stop).toHaveBeenCalledTimes(1)
+      const group = await untilStates(groupId, { claude: 'stopped', codex: 'ready' })
+      expect(group.members[0]).toMatchObject({
+        pendingRequest: null, failure: { customerMessage: expect.stringContaining('未能确认') },
+      })
+      expect(tools.get('claude')?.getCalls().stopTurn).toHaveLength(1)
+      expect(tools.get('codex')?.getCalls().stopTurn).toHaveLength(0)
+      for (const adapter of tools.values()) expect(adapter.getCalls().sendMessage).toHaveLength(1)
+    } finally {
+      await service.prepareToQuit()
+      hosted.dispose()
+      await chats.dispose()
+    }
+  })
+
+  async function hostedApprovals(providerIds: string[]) {
+    const chats = createFakeHostedChatPort({ origin: 'group', lease })
+    const hosted = createHostedGroupChatPort({ port: chats.port, readImage: vi.fn() })
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    const shown: string[] = []
+    service.subscribe((event) => {
+      if (event.type !== 'group-updated') return
+      for (const member of event.group.members) if (member.pendingRequest) shown.push(member.pendingRequest.requestId)
+    })
+    const project = folders.add('shop', { 'index.html': 'old' })
+    const input = startInput({ providerIds, folder: { kind: 'project', folderId: 'shop' } })
+    const { groupId } = data(await service.start(input))
+    await until(() => expect(chats.turns).toHaveLength(providerIds.length))
+    return { chats, groupId, project, shown, clientRequestId: input.clientRequestId }
+  }
+
+  it('refuses outside writes without asking and lets both AIs finish, preview and adopt their pages in the same turns', async () => {
+    const providerIds = ['codex', 'claude']
+    const { chats, groupId, project, shown, clientRequestId } = await hostedApprovals(providerIds)
+    for (const providerId of providerIds) {
+      const turn = chats.turns.find(({ input }) => input.clientRequestId === memberRequestId(clientRequestId, providerId))!
+      const work = chats.opened().find((input) => input.providerId === providerId)?.projectPath
+      if (!work) throw new Error('missing work folder')
+      const refused = turn.askApproval({
+        approval: { kind: 'edit-file', complete: false, files: [
+          { displayName: 'index.html', outsideProjectFolder: false },
+          { displayName: 'other.html', outsideProjectFolder: true },
+        ] },
+      })
+      expect(shown).toEqual([])
+      expect(await refused).toEqual({ decision: 'deny', reason: expect.stringContaining('只能写在当前文件夹里') })
+      const absolutePath = path.join(work, 'index.html')
+      expect(await turn.askApproval({ writeTargets: [{ absolutePath, change: 'modify' }] })).toEqual({ decision: 'allow-once' })
+      fs.writeFileSync(absolutePath, `<p>${providerId}</p>`)
+      turn.complete('已完成')
+    }
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    expect(chats.turns).toHaveLength(2)
+    expect(shown).toEqual([])
+    const page = path.join(project, 'index.html')
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    for (const providerId of providerIds) {
+      expect(data(await service.getPagePicture({ groupId, providerId, version: 1, device: 'desktop' }))).toMatchObject({ providerId, version: 1 })
+      expect(data(await adoptVersion(groupId, providerId)).adoption).toEqual({ providerId, version: 1 })
+      expect(fs.readFileSync(page, 'utf8')).toBe(`<p>${providerId}</p>`)
+    }
+  })
+
+  it('refuses outside moves but keeps commands, deletions and uncertain edits with the customer and ignores a supplied reason', async () => {
+    const { chats, groupId } = await hostedApprovals(['dsh'])
+    const [turn] = chats.turns
+    const outside = { code: 'outside-project-folder' } as const
+    const moved = turn.askApproval({ approval: { kind: 'edit-file', complete: false, files: [], showCommandReasons: [outside] } })
+    expect((await view(groupId)).members[0].pendingRequest).toBeNull()
+    expect(await moved).toEqual({ decision: 'deny', reason: expect.stringContaining('只能写在当前文件夹里') })
+    for (const kind of ['command', 'delete-file', 'edit-file'] as const) {
+      const decision = turn.askApproval({
+        approval: {
+          kind, complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: kind !== 'edit-file' }],
+          showCommandReasons: kind === 'edit-file' ? [] : [outside],
+        },
+      })
+      const { pendingRequest, state } = (await view(groupId)).members[0]
+      expect(state).toBe('awaiting')
+      data(await service.respond({ groupId, providerId: 'dsh', response: {
+        kind: 'permission', conversationId: turn.input.conversationId, requestId: pendingRequest!.requestId, decision: 'deny', reason: '界面给的理由',
+      } }))
+      expect(await decision).toEqual({ decision: 'deny' })
+    }
+    turn.complete()
+  })
+
+  it('keeps working when the tool already confirmed the refusal before the reply failed', async () => {
+    const { chats, groupId, shown } = await hostedApprovals(['claude'])
+    const { respondApproval } = chats.port
+    vi.spyOn(chats.port, 'respondApproval').mockImplementationOnce(async (input) => {
+      await respondApproval(input)
+      throw new Error('late failure')
+    })
+    const [turn] = chats.turns
+    const decision = turn.askApproval({
+      approval: { kind: 'edit-file', complete: false, files: [{ displayName: 'other.html', outsideProjectFolder: true }] },
+    })
+    expect(await decision).toMatchObject({ decision: 'deny' })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(states(await view(groupId))).toEqual({ claude: 'running' })
+    expect(shown).toEqual([])
+    turn.complete()
+  })
+
+  it.each(['rejected', 'unanswered'])('stops only that AI when an outside refusal is %s and never offers it to the customer', async (failure) => {
+    const { groupId } = await startRunning({ providerIds: ['claude', 'codex'] })
+    const send = port.last('claude')
+    const respond = vi.spyOn(port, 'respond')
+    if (failure === 'rejected') respond.mockRejectedValueOnce(new Error('closed'))
+    else respond.mockImplementationOnce(() => new Promise<void>(() => undefined))
+    const shown: string[] = []
+    service.subscribe((event) => {
+      if (event.type === 'group-updated' && event.group.members[0].pendingRequest) shown.push(event.group.members[0].pendingRequest.requestId)
+    })
+    port.emit(send, {
+      type: 'request-opened', request: { kind: 'permission', requestId: 'other', conversationId: send.conversationId },
+      writeTargets: { paths: [path.join(port.workFolder('codex'), 'index.html')] },
+    })
+    await untilStates(groupId, { claude: 'stopped', codex: 'running' })
+    expect(shown).toEqual([])
+    expect(port.stops).toEqual([send.conversationId])
+    expect(port.sends).toHaveLength(2)
+  })
+
   it('answers writes inside the own copy, refuses other places, and shows the rest', async () => {
     const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
     const send = port.last('codex')

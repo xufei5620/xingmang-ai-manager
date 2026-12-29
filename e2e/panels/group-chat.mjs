@@ -164,6 +164,29 @@ export default function register({ check, open }) {
     assert.equal(await covered(), false)
   })
 
+  check('Codex and Claude Code each show their own page and can be adopted from the enlarged preview', async (page) => {
+    const pictures = new Set()
+    for (const name of ['Codex', 'Claude Code']) {
+      await openGroupChat('5已完成')
+      await page.getByRole('button', { name: `全屏预览 ${name}`, exact: true }).click()
+      const zoomed = page.locator('.group-chat-card.zoomed')
+      const pictureOf = (card) => card.getByRole('img', { name: `${name} 做的网页`, exact: true }).evaluate(async (image) => {
+        await image.decode()
+        return image.currentSrc
+      })
+      const source = await pictureOf(zoomed)
+      pictures.add(source)
+      await zoomed.getByRole('button', { name: '采用此版本', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('heading', { name: `将 ${name} 的版本写入“花店”`, exact: true }).waitFor()
+      await dialog.getByRole('button', { name: '写入', exact: true }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await page.keyboard.press('Escape')
+      assert.equal(await pictureOf(page.locator('.group-chat-card.featured')), source)
+    }
+    assert.equal(pictures.size, 2)
+  })
+
   check('adopting keeps both copies and deletes nothing unless the customer changes it, and starts on Cancel', async (page) => {
     await openGroupChat('5已完成')
     await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
@@ -269,6 +292,50 @@ export default function register({ check, open }) {
     await dialog.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.group-chat-row', { hasText: '花店官网' }).count(), 0)
   })
+
+  for (const [width, height] of [[1440, 900], [960, 560]]) {
+    check(`an adopted page keeps its reply and resume action in reach at ${width}x${height}, even after reopening`, async (page) => {
+      await page.setViewportSize({ width, height })
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      await openGroupChat('6已采用')
+      const reason = '未能确认工具收到拒绝答复，本次任务未完成'
+      const reply = '我正在补充配送说明。'.repeat(width === 960 ? 20 : 1)
+      await page.evaluate(async ({ reason, reply }) => {
+        const { groupChatFixtures } = await import('/xingmang/panels/fixtures/group-chat.ts')
+        const [group] = groupChatFixtures.adopted.groups
+        groupChatFixtures.adopted.groups[0] = {
+          ...group,
+          members: group.members.map((member) => member.providerId === group.adoption.providerId
+            ? { ...member, state: 'stopped', hasProgress: true, answer: reply, failure: { code: 'REQUEST_EXPIRED', customerMessage: reason } }
+            : member),
+        }
+      }, { reason, reply })
+      const card = page.locator('.group-chat-card.featured')
+      const resume = card.getByRole('button', { name: '继续', exact: true })
+      for (const stage of ['first', 'reopened']) {
+        await page.getByRole('button', { name: '市集海报', exact: true }).click()
+        await page.getByRole('button', { name: '花店官网', exact: true }).click()
+        await resume.waitFor()
+        assert.equal(await card.locator('.group-chat-reply .xm-spacer').innerText(), reply)
+        assert.ok((await card.locator('.group-chat-strip').innerText()).includes(reason))
+        const visible = await card.evaluate((element) => {
+          const elements = ['header', '.group-chat-reply .xm-spacer', '.group-chat-strip .xm-spacer', '.group-chat-strip button']
+          return elements.map((selector) => {
+            const item = element.querySelector(selector)
+            const rect = item.getBoundingClientRect()
+            return item.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+          })
+        })
+        assert.deepEqual(visible, [true, true, true, true], stage)
+      }
+      await resume.click()
+      // 预览页用这条提示代替向主进程发送继续请求。
+      await page.getByText('这一步还没做', { exact: true }).waitFor()
+      await card.locator('.group-chat-reply').getByRole('button', { name: '关闭' }).click()
+      await card.locator('.group-chat-reply').waitFor({ state: 'detached' })
+      await resume.click({ trial: true })
+    })
+  }
 
   check('a second quick click never sends the follow-up still being written, nor stops the one just sent', async (page) => {
     await openGroupChat('6已采用')

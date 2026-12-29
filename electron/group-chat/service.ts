@@ -181,6 +181,7 @@ interface LiveMember {
   /** 这一轮已经来过它做事的消息，能确定它收到了。 */
   answering: boolean
   requests: GroupChatPendingRequest[]
+  readonly denials: Map<string, ReturnType<typeof setTimeout>>
   stopUnconfirmed: boolean
   turnId: string | null
   /** 编号还没回来时先到的消息。编号回来再对，上一轮迟到的不会当成这一轮的。 */
@@ -332,6 +333,7 @@ function createLiveMember(): LiveMember {
     answerUnsaved: false,
     keeping: Promise.resolve(),
     requests: [],
+    denials: new Map(),
     stopUnconfirmed: false,
     turnId: null,
     earlyEvents: null,
@@ -1236,11 +1238,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }): void {
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
-    member.failure = outcome.failure ?? null
+    // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
+    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
     live.activity = null
     live.requests = []
+    for (const timer of live.denials.values()) clearTimeout(timer)
+    live.denials.clear()
     live.stopUnconfirmed = false
     live.controller = null
     for (const waiter of [...live.waiters]) waiter()
@@ -1454,7 +1459,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
   }
 
-  function openRequest(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: Extract<GroupChatTurnEvent, { type: 'request-opened' }>): void {
+  function clearDenial(live: LiveMember, requestId: string): boolean {
+    clearTimeout(live.denials.get(requestId))
+    return live.denials.delete(requestId)
+  }
+
+  async function openRequest(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: Extract<GroupChatTurnEvent, { type: 'request-opened' }>): Promise<void> {
     const { request, conversationId, turnId } = event
     const askCustomer = (): void => {
       live.requests.push(request)
@@ -1462,23 +1472,35 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       emit(scope, group)
     }
     // 副本里写文件要不要自动答应，只看这一处。
-    const verdict = request.kind === 'permission' && member.state !== 'stopping'
-      ? judgeWriteTargets(scope.store.workRoot(group.record.groupId, member.providerId), event.writeTargets)
-      : 'ask'
+    const verdict = request.kind !== 'permission' ? 'ask' : event.outsideWrite ? 'deny'
+      : judgeWriteTargets(scope.store.workRoot(group.record.groupId, member.providerId), event.writeTargets)
     const { lease } = live
-    if (verdict === 'ask' || lease === null) {
-      askCustomer()
+    if (verdict === 'ask' || lease === null || member.state === 'stopping') {
+      if (verdict !== 'deny') askCustomer()
       return
     }
-    const decision = verdict === 'allow' ? 'allow-once' : 'deny'
-    port.respond({
-      ...conversationInput(scope, group, member, conversationId, controlLease(lease)),
-      response: { kind: 'permission', requestId: request.requestId, conversationId, decision },
-    }).catch((error: unknown) => {
+    const { requestId } = request
+    // 关闭卡片不代表工具收到了拒绝。只有核过回执才撤掉这次等待。
+    const stopIfPending = (): void => {
+      if (live.listening && live.turnId === turnId && clearDenial(live, requestId) && member.state !== 'stopping') {
+        member.failure = groupChatFailure(new GroupChatError('REQUEST_EXPIRED', '未能确认工具收到拒绝答复，本次任务未完成'))
+        void stopMember(scope, group, member)
+      }
+    }
+    if (verdict === 'deny') live.denials.set(requestId, setTimeout(stopIfPending, stopTimeoutMs))
+    try {
+      await port.respond({
+        ...conversationInput(scope, group, member, conversationId, controlLease(lease)),
+        response: { kind: 'permission', requestId, conversationId, decision: verdict === 'allow' ? 'allow-once' : 'deny' },
+        ...(verdict === 'deny' ? { reason: '只能写在当前文件夹里。请改用当前文件夹内的相对路径，在本轮继续完成任务。' } : {}),
+      })
+    } catch (error) {
       log('respond', error)
-      // 没答成，工具还在等。换成客户来答，别让它一直挂着。
-      if (live.listening && live.turnId === turnId) askCustomer()
-    })
+      if (verdict === 'deny') stopIfPending()
+      else if (live.listening && live.turnId === turnId) askCustomer()
+    } finally {
+      if (verdict === 'deny' && live.turnId === turnId) clearDenial(live, requestId)
+    }
   }
 
   /** null 是没存过，undefined 是读取失败。读取失败时不能用工具仅剩的最后一段覆盖整轮。 */
@@ -1501,6 +1523,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
   function applyTurnEvent(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, event: GroupChatTurnEvent): void {
     if (event.type === 'request-resolved') {
+      if (event.confirmed) clearDenial(live, event.requestId)
       live.requests = live.requests.filter((request) => request.requestId !== event.requestId)
       if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
       emit(scope, group)
@@ -1523,7 +1546,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         emitSoon(scope, group)
         return
       case 'request-opened':
-        openRequest(scope, group, member, live, event)
+        void openRequest(scope, group, member, live, event)
         return
       case 'completed':
       case 'stopped':

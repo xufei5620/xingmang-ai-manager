@@ -214,6 +214,23 @@ describe('M1-27 native chat service', () => {
     expect((await f.read(ids[1])).messages.length).toBeGreaterThanOrEqual(2)
   })
 
+  it('logs only tool and field names for an unrecognized approval, even with hostile field names', async () => {
+    const log = vi.fn()
+    const f = fixture({ defaultScript: { requireApproval: {
+      ...ask.requireApproval, toolName: 'Write', summary: 'private summary',
+      arguments: { file_path: 'private/index.html', content: 'private text', extra: { secret: 'private' }, '/private/key': 1 },
+    } } }, { log })
+    const conversationId = await f.create('claude')
+    take(await f.send(conversationId))
+    const { pendingRequest } = await f.read(conversationId)
+    expect(pendingRequest).toMatchObject({ approval: { complete: false } })
+    expect(log).toHaveBeenCalledExactlyOnceWith('native-chat.approval.unrecognized', {
+      providerId: 'claude', reason: 'Write(content,extra,file_path)',
+    })
+    take(await f.chat.respondInteractiveRequest({ kind: 'permission', conversationId, requestId: pendingRequest!.requestId, decision: 'deny' }))
+    await f.idle()
+  })
+
   it('a rejected request cannot be reused after the renderer comes back', async () => {
     const f = fixture({ defaultScript: ask })
     const id = await f.create('claude')

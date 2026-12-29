@@ -248,6 +248,9 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const turns = createTurns({
     scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming,
     selectDeepSeekGroup: deps.selectDeepSeekGroup,
+    onUnrecognizedApproval(providerId, reason) {
+      try { deps.log?.('native-chat.approval.unrecognized', { providerId, reason }) } catch { /* The card must still open. */ }
+    },
   })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,

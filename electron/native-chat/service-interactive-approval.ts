@@ -118,13 +118,54 @@ function fileIdentity(project: string, target: string, mayCreate: boolean): stri
   }
 }
 
+function singleFile(args: Record<string, unknown>): unknown {
+  const fields = ['file_path', 'filePath', 'path'].filter(key => key in args)
+  return fields.length === 1 ? args[fields[0]] : undefined
+}
+
+// Windows may report either side with a long-path prefix. Other device
+// namespaces cannot be compared reliably without opening the destination.
+function pathForOutsideCheck(value: string): string | null {
+  if (process.platform !== 'win32') return value
+  const plain = value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, '').replace(/^\\\\\?\\UNC\\/i, '\\\\')
+  // A verbatim path does not interpret ".." like a normal path.
+  if (plain !== value && path.normalize(plain) !== plain) return null
+  if (/^(?:[\\/]{2}[.?][\\/]|[\\/]\?\?[\\/]|[a-z]:(?![\\/]))/i.test(plain)) return null
+  return plain
+}
+
+// Only the first differing component can establish that the paths diverge.
+// It may be an 8.3 alias on either side. Do not open the candidate to check.
+function mayBeShortNameAlias(project: string, target: string): boolean {
+  const base = path.resolve(project).split(path.sep)
+  const parts = target.split(path.sep)
+  const index = base.findIndex((part, i) => part.toLowerCase() !== parts[i]?.toLowerCase())
+  return index >= 0 && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
+}
+
+// Negative evidence only. Never open or preview the file outside the project,
+// and never use a normalized name as proof that an operation can be allowed.
+function outsideFile(project: string | undefined, file: unknown): ChatApprovalFileItem | null {
+  if (!project || !path.isAbsolute(project) || typeof file !== 'string' || !file || file.length > 4096
+    || file.includes('\0') || (process.platform !== 'win32' && file.includes('\\'))) return null
+  const base = pathForOutsideCheck(project)
+  const candidate = pathForOutsideCheck(file)
+  if (!base || !candidate) return null
+  const target = path.resolve(base, candidate)
+  const relative = path.relative(base, target)
+  if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return null
+  if (process.platform === 'win32' && mayBeShortNameAlias(base, target)) return null
+  const leaf = path.basename(file)
+  const safe = visible(leaf, 255) && !/[<>:"|?*\t\n]|[. ]$/.test(leaf) && leaf === leaf.trim()
+  return { displayName: safe ? leaf : '项目外文件', outsideProjectFolder: true }
+}
+
 function fileScope(
   project: string | undefined, args: Record<string, unknown>, mayCreate: boolean, preview: (target: string) => ApprovalPreview | null,
 ): FileScope | null {
-  const fields = ['file_path', 'filePath', 'path'].filter(key => key in args)
-  if (fields.length !== 1 || !project || !path.isAbsolute(project) || path.resolve(project) !== project
+  if (!project || !path.isAbsolute(project) || path.resolve(project) !== project
     || project === path.parse(project).root || /^[\\/]{2}/.test(project)) return null
-  const file = args[fields[0]]
+  const file = singleFile(args)
   if (!visible(file, 4096) || file !== file.trim() || /^[\\/]{2}/.test(file)
     || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(file) && /^([a-z]:|[\\/])/i.test(file))
     || (process.platform !== 'win32' && file.includes('\\'))) return null
@@ -340,12 +381,34 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
         fileChanges = patch?.all ?? null
         if (patch && !patch.scopes) named = patch.items
       }
+      if (!fileChanges && Array.isArray(changes) && changes.length <= 64) {
+        let outsideMove = false
+        for (const change of changes) {
+          if (!isRecord(change) || !isRecord(change.kind) || (change.kind.type !== 'add' && change.kind.type !== 'update')) continue
+          const outside = outsideFile(projectPath, change.path)
+          if (outside) named.push(outside)
+          // Only the reason is certain for a move, but later entries may
+          // still name other blocked writes that the customer should see.
+          outsideMove ||= !!outsideFile(projectPath, change.kind.move_path)
+        }
+        if (outsideMove) showCommandReasons.push({ code: 'outside-project-folder' })
+      }
       if (deleting && scopes) trashDisposition = 'permanent'
-    } else if (onlyFields(args, fileFields)) {
-      const writes = name === 'write' || name === 'write_file'
-      const scope = fileScope(projectPath, args, writes, target => createApprovalPreviews().edit(args, writes, target))
-      scopes = scope && [scope]
-      fileChanges = scope && kind === 'edit-file' ? [scope.target] : null
+    } else {
+      if (onlyFields(args, fileFields)) {
+        const writes = name === 'write' || name === 'write_file'
+        const scope = fileScope(projectPath, args, writes, target => createApprovalPreviews().edit(args, writes, target))
+        scopes = scope && [scope]
+        fileChanges = scope && kind === 'edit-file' ? [scope.target] : null
+      }
+      const outside = !scopes && kind === 'edit-file' && outsideFile(projectPath, singleFile(args))
+      if (outside) named.push(outside)
+    }
+    if (named.some(file => file.outsideProjectFolder) || showCommandReasons.some(r => r.code === 'outside-project-folder')) {
+      // A mixed patch that also deletes a file still needs the same refusal
+      // for its outside write. A deletion by itself remains a deletion.
+      kind = 'edit-file'
+      aiPurpose = undefined
     }
     complete = !!scopes
   } else if (name === 'websearch') {
@@ -362,13 +425,16 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
 
   const shown = kind === 'edit-file' || kind === 'delete-file' ? withoutContents(args) : args
   const readable = !event.detailsTruncated && completeDetails(shown)
+  // A missing preview must not hide a known refusal. Outside items contain
+  // only a sanitized leaf, never the incomplete diff or its original path.
+  const files = scopes ? scopes.map(scope => scope.item) : named.filter(file => readable || file.outsideProjectFolder)
   complete = complete && readable && !wider && event.allowedDecisions.includes('allow-once')
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
     fileChanges: readable ? fileChanges : null,
     unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
     approval: {
-      kind, files: scopes ? scopes.map(scope => scope.item) : readable ? named : [], trashDisposition,
+      kind, files, trashDisposition,
       ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),
       showCommandReasons, queuePosition: 1, queueTotal: 1, complete,
     },
