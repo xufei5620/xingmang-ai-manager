@@ -19,6 +19,7 @@ import {
   runCommand,
   trustedCommandEnvironment,
 } from './command-runner'
+import { describeInsufficientDiskSpace, readDiskSpace } from './disk-space'
 import { npmFailureSentence, npmSourceFailure, type NpmFailurePart } from './failure-wording'
 import { supportsHarnessNode } from './harness-node-version'
 import { buildHarnessAclProbeScript } from './harness-windows-acl'
@@ -35,7 +36,6 @@ import {
   ensureSafeDataDirectory,
   localPathPresentSync,
   readSafeUtf8File,
-  renameWithTransientRetry,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { assertPlainDirectory, ensureTrustedDirectory, protectedDirectoryAclTimeoutMs } from './trusted-temp'
@@ -61,6 +61,9 @@ export interface HarnessInstallOptions extends HarnessLocationOptions {
   executeCommand: typeof runCommand
   signal?: AbortSignal
   onProgress?: (progress: HarnessInstallProgress) => void
+  /** Main process diagnostics only. Never forward command output or paths. */
+  onStep?: (step: 'manifest' | 'download' | 'verify' | 'replace' | 'retry',
+    detail?: { source: string } | { stage: string; attempt: number; code: string }) => void
 }
 
 export interface HarnessInstallation {
@@ -108,6 +111,13 @@ function harnessRoot(options: HarnessLocationOptions): string {
   if (path.relative(root, resolveRelocatedPath(root))) throw new Error('DeepSeek Harness 目录被重定向')
   assertNoReparseComponents(root, label)
   return root
+}
+
+/** 缓存和解包临时目录都建在私有安装根目录下，不一定和系统临时目录同盘。 */
+export async function assertHarnessDiskSpace(options: HarnessLocationOptions, probe = readDiskSpace): Promise<void> {
+  const root = harnessRoot(options)
+  const shortfall = describeInsufficientDiskSpace(await probe(root).catch(() => null))
+  if (shortfall) throw new Error(`DeepSeek Harness：${shortfall}`)
 }
 
 function assertTrustedLocation(file: string, options: HarnessLocationOptions): void {
@@ -196,19 +206,24 @@ async function verifyInstallation(directory: string, options: HarnessLocationOpt
   return { version: release.version, entrypoint: path.join(pkg, release.bin) }
 }
 
-function temporarilyUnavailable(error: unknown): boolean {
+function temporarilyUnavailable(error: unknown): error is { code: string } {
   return isRecord(error) && (error.code === 'EBUSY' || error.code === 'EPERM' || error.code === 'EACCES'
     || error.code === 'EAGAIN' || error.code === 'ETXTBSY')
 }
 
-/** 和换目录一样最多五次。每次从头核对路径、文件和摘要，不重跑下载，也不重试校验失败。 */
-async function retryFileCheck<T>(check: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+/** 一次本地操作最多五次。每次重新核对，不重跑下载，也不重试校验失败。 */
+async function retryLocalOperation<T>(
+  { signal, onStep }: Pick<HarnessInstallOptions, 'signal' | 'onStep'>, operation: string, check: () => Promise<T>,
+): Promise<T> {
+  let code: string | undefined
   for (let attempt = 0; ; attempt += 1) {
     signal?.throwIfAborted()
+    if (code) onStep?.('retry', { stage: operation, attempt: attempt + 1, code })
     try {
       return await check()
     } catch (error) {
       if (!temporarilyUnavailable(error) || attempt === 4) throw error
+      code = error.code
     }
     await new Promise((resolve) => setTimeout(resolve, 20 * (2 ** attempt)))
   }
@@ -346,9 +361,10 @@ function describeNpmFailures(failures: readonly { registry: string; error: unkno
 
 async function installInto(
   stage: string, transaction: string, node: string, env: NodeJS.ProcessEnv, options: HarnessInstallOptions,
-): Promise<void> {
+): Promise<{ directory: string; identity: string }> {
   const npm = await resolveHarnessNpmCli(node, options)
   options.signal?.throwIfAborted()
+  options.onStep?.('manifest', { source: npmRegistryLabel(npmOfficialRegistry) })
   const metadata = await fetchNpmPackageReleaseMetadata(npmOfficialRegistry, release.name, release.version, (input, init) => (
     options.registryMetadataFetch(input, {
       ...init, signal: options.signal && init?.signal ? AbortSignal.any([options.signal, init.signal]) : init?.signal,
@@ -360,6 +376,7 @@ async function installInto(
   const userConfig = path.join(transaction, 'user.npmrc')
   const globalConfig = path.join(transaction, 'global.npmrc')
   ensureSafeDataDirectory(cache, label)
+  const identity = directoryIdentity(cache)
   ensureSafeDataDirectory(stage, label)
   await writeAtomicSafeUtf8File(userConfig, '', label)
   await writeAtomicSafeUtf8File(globalConfig, '', label)
@@ -404,7 +421,8 @@ async function installInto(
     options.signal?.throwIfAborted()
     throw describeNpmFailures([{ registry: npmOfficialRegistry, error }])
   }
-  const readLock = () => readSafeUtf8File(path.join(stage, 'package-lock.json'), label, 16 * 1024 * 1024)
+  const readLock = () => retryLocalOperation(options, 'read-lock', () =>
+    readSafeUtf8File(path.join(stage, 'package-lock.json'), label, 16 * 1024 * 1024))
   const officialLock = await readLock()
   assertOfficialHarnessLock(officialLock ?? '')
   // 只让镜像传输官方清单已列出的压缩包。npm ci 逐个验证 SHA-512，切源也不重新解析版本。
@@ -412,6 +430,7 @@ async function installInto(
     options.onProgress?.({ phase: 'downloading', percent })
   })
   const download = async (registry: string) => {
+    options.onStep?.('download', { source: npmRegistryLabel(registry) })
     try {
       await untilStalled((signal) => (
         runNpm(['ci', '--replace-registry-host=always', '--loglevel=http'], npmDownloadCeilingMs, registry, signal, startAttempt())
@@ -434,10 +453,12 @@ async function installInto(
     }
   }
   if (failures.length > 0) throw describeNpmFailures(failures)
+  options.onStep?.('verify')
   if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装')
   options.signal?.throwIfAborted()
   options.onProgress?.({ phase: 'verifying', percent: null })
-  await retryFileCheck(() => verifyInstallation(stage, options), options.signal)
+  await retryLocalOperation(options, 'verify-staged', () => verifyInstallation(stage, options))
+  return { directory: cache, identity }
 }
 
 async function assertManagedTarget(active: string, replacing = false): Promise<void> {
@@ -482,6 +503,8 @@ function harnessMoves(active: string, stage: string, workspace: string, options:
   const original = directoryIdentity(active)
   const staged = directoryIdentity(stage)
   const backup = path.join(transaction, 'previous-prefix')
+  let retirementCode: string | undefined
+  let retirements = 0
   return {
     async rename(from: string, to: string) {
       const expected = from === backup || to === backup ? original : staged
@@ -500,10 +523,23 @@ function harnessMoves(active: string, stage: string, workspace: string, options:
       }
       // The shared transaction already retries retirement. Never multiply its retry budget.
       if (from !== active && to !== active) {
-        await beforeMove()
-        return fs.promises.rename(from, to)
+        retirements += 1
+        if (retirementCode) options.onStep?.('retry', { stage: 'retire', attempt: retirements, code: retirementCode })
+        try {
+          await beforeMove()
+          return await fs.promises.rename(from, to)
+        } catch (error) {
+          if (temporarilyUnavailable(error)) retirementCode = error.code
+          throw error
+        }
       }
-      await renameWithTransientRetry(from, to, beforeMove)
+      // Ownership checks can hit the same lock as rename. Share one retry budget
+      // and repeat all checks on each attempt, including when restoring a backup.
+      const operation = to === backup ? 'backup' : from === stage ? 'promote' : 'rollback'
+      await retryLocalOperation(forward ? options : { onStep: options.onStep }, operation, async () => {
+        await beforeMove()
+        await fs.promises.rename(from, to)
+      })
     },
   }
 }
@@ -526,6 +562,7 @@ export async function ensureHarnessInstallation(options: HarnessInstallOptions):
 
   const transaction = await fs.promises.mkdtemp(path.join(root, 'install-'))
   const workspace = directoryIdentity(transaction)
+  let cache: { directory: string; identity: string } | undefined
   let preserve = false
   try {
     const clean = {
@@ -542,18 +579,20 @@ export async function ensureHarnessInstallation(options: HarnessInstallOptions):
     })
     if (!supportsHarnessNode(result.stdout.trim())) throw new Error('请先升级到 DeepSeek Harness 支持的 Node.js 版本')
     options.signal?.throwIfAborted()
-    const current = await retryFileCheck(() => currentInstallation(options), options.signal)
+    const current = await retryLocalOperation(options, 'inspect', () => currentInstallation(options))
     if (current) return current
     const active = path.join(root, release.version)
-    await assertManagedTarget(active, true)
+    const checkTarget = () => retryLocalOperation(options, 'check-target', () => assertManagedTarget(active, true))
+    await checkTarget()
     const stage = path.join(transaction, 'package')
-    await installInto(stage, transaction, node, env, options)
-    await assertManagedTarget(active, true)
+    cache = await installInto(stage, transaction, node, env, options)
+    options.onStep?.('replace')
+    await checkTarget()
     ensureSafeDataDirectory(active, label)
     assertPlainDirectory(active, process.platform)
     options.signal?.throwIfAborted()
     const swapped = await replaceManagedNpmPrefixAtomically(active, stage, transaction, async () => {
-      await retryFileCheck(() => verifyInstallation(active, options), options.signal)
+      await retryLocalOperation(options, 'verify-installed', () => verifyInstallation(active, options))
     }, harnessMoves(active, stage, workspace, options))
     preserve = !swapped.backupRetired
     return { version: release.version, entrypoint: path.join(active, 'node_modules', release.name, release.bin) }
@@ -561,8 +600,14 @@ export async function ensureHarnessInstallation(options: HarnessInstallOptions):
     if (error instanceof ManagedNpmRollbackError) preserve = true
     throw error
   } finally {
-    if (!preserve && sameDirectory(transaction, workspace)) {
-      await fs.promises.rm(transaction, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+    // A retained backup can be the only recoverable copy. Only the separate
+    // npm cache created by this transaction is disposable in that case.
+    if (sameDirectory(transaction, workspace)) {
+      if (!preserve) {
+        await fs.promises.rm(transaction, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+      } else if (cache && sameDirectory(cache.directory, cache.identity)) {
+        await fs.promises.rm(cache.directory, { recursive: true, force: true }).catch(() => {})
+      }
     }
   }
 }

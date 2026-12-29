@@ -778,8 +778,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       const problemCode = inInstaller && target.install.phase !== 'queued' && !failure.restart && !isInstallCancelledError(error)
         ? resolveInstallProblemCode(providerId, target.install.step, failure.kind, reason)
         : undefined
+      // 本机权限和运行环境检查超时也用 time 编号，只有网络故障需要提示检查网络。
+      const networkTimeout = !failure.restart && failure.kind === 'network' && reason === 'timeout'
       failInstall(target, providerId, error, failure, {
-        problemCode, ...(reason === 'timeout' ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}),
+        problemCode, ...(networkTimeout ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}),
       })
     }
   }

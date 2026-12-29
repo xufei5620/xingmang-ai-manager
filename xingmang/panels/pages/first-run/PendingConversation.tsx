@@ -88,7 +88,7 @@ function BalanceRow({ balance, onRecharge }: { balance: PendingBalance; onRechar
 
 function InstallCard(props: PendingConversationProps) {
   const { balance, editing, install, installActions, onRecharge, platform, target } = props
-  const copy = describeInstall(install, target.name, platform)
+  const copy = describeInstall(install, target.name, platform, target.id)
   if (copy.tone === 'failed') {
     return (
       <div className="first-run-card failed" role="alert">
@@ -102,7 +102,11 @@ function InstallCard(props: PendingConversationProps) {
     return (
       <div className="first-run-card waiting" role="status">
         <Icon name={copy.icon === 'provider' ? 'shield-check' : copy.icon} size={22} className="first-run-tone" />
-        <span className="first-run-card-text"><b>{copy.title}</b><span>{install.status === 'restart' ? restartWithMessageDetail : copy.detail}</span></span>
+        <span className="first-run-card-text">
+          <b>{copy.title}</b>
+          {copy.spaceHint && <span>{copy.spaceHint}</span>}
+          <span>{install.status === 'restart' ? restartWithMessageDetail : copy.detail}</span>
+        </span>
         <InstallButtons copy={copy} actions={installActions} />
       </div>
     )
@@ -112,6 +116,7 @@ function InstallCard(props: PendingConversationProps) {
       <div className={classNames('first-run-card-title', copy.tone === 'ready' && 'ready')} role="status">
         {copy.tone === 'ready' && <Icon name="circle-check" size={20} className="first-run-tone" />}
         <b>{copy.title}</b>
+        {copy.spaceHint && <span>{copy.spaceHint}</span>}
         {copy.tone === 'ready' && (editing ? <span>保存后自动发送</span> : <span className="first-run-sending">正在发送</span>)}
         {install.status === 'installing' && install.percent !== null && <b className="percent xm-number" aria-hidden="true">{install.percent}%</b>}
         {install.status === 'missing' && <InstallButtons copy={copy} actions={installActions} />}
