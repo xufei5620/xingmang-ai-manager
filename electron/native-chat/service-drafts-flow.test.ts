@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatDomainService, ChatSelectAttachmentsResult } from '../ui-bridge/core/chat-contract'
+import type { ChatBridgeService, ChatDomainService, ChatSelectAttachmentsResult } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { failure, take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
@@ -20,6 +20,7 @@ interface Screen {
   reselectRetryAttachments(id: string): Promise<void>
   retryOrder(id: string): { onConfirm(): void } | undefined
   resend(id: string): void
+  chooseProjectFolder(projectId: string, from: string): Promise<{ conversationId?: string } | undefined>
   getState(): {
     readonly homeText: string
     readonly choices: Readonly<Record<string, unknown>>
@@ -33,7 +34,7 @@ const home = 'xm:314'
 
 afterEach(cleanUpServices)
 
-async function openScreen(chat: ChatDomainService): Promise<Screen> {
+async function openScreen(chat: ChatDomainService & Partial<Pick<ChatBridgeService, 'reselectProjectFolder'>>): Promise<Screen> {
   // The window's code has its own type check, which knows about JSX. Here only its behaviour matters.
   const file = path.join(__dirname, '../../xingmang/panels/host/chat/chat-session.ts')
   const { createChatSession }: { createChatSession(options: object): Screen } = await import(/* @vite-ignore */ pathToFileURL(file).href)
@@ -53,6 +54,44 @@ async function ready(screen: Screen): Promise<void> {
 }
 
 describe('words that were typed and not sent', () => {
+  it('has one copy on disk after changing folders even if killed before the old draft can be rewritten', async () => {
+    const { chat, create, build, read } = fixture()
+    const from = await create()
+    const to = await create()
+    const target = await read(to)
+    let hold = false
+    let writing: ReturnType<ChatDomainService['saveDraft']> | undefined
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    const screen = await openScreen({
+      ...chat,
+      sendMessage: async () => ({ ok: false, error: failure('PROJECT_FOLDER_NOT_FOUND') }),
+      reselectProjectFolder: async () => ({ ok: true, data: { canceled: false, folder: target.projectFolder } }),
+      createConversation: async () => ({ ok: true, data: target }),
+      async saveDraft(input) {
+        if (hold && input.conversationId === from && !input.text) await paused
+        writing = chat.saveDraft(input)
+        return writing
+      },
+    })
+    screen.signIn(home)
+    screen.open(from)
+    await ready(screen)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.status).toBe('ready'))
+    screen.setText(from, '这句话只留一份')
+    screen.send(from)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.outgoing).toMatchObject({ status: { code: 'PROJECT_FOLDER_NOT_FOUND' } }))
+    expect(await writing).toMatchObject({ ok: true, data: { kept: true } })
+    expect(take(await build().listDrafts()).drafts).toEqual([{ conversationId: from, text: '这句话只留一份' }])
+    hold = true
+    try {
+      expect(await screen.chooseProjectFolder('project', from)).toEqual({ conversationId: to })
+      expect(take(await build().listDrafts()).drafts).toEqual([{ conversationId: to, text: '这句话只留一份' }])
+    } finally {
+      release()
+    }
+  })
+
   it('recovers both parts of an oversized home merge without shortening it before a restart', async () => {
     const { chat, build } = fixture()
     const saved = '原'.repeat(199_998)

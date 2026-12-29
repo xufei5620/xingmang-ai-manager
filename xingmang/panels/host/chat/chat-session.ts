@@ -671,6 +671,7 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   const inFlight = new Set<string>()
+  const retryingFolder = new Set<string>()
   /** 发出去之前，对话里客户的最后一句是哪一条。后来读到的还是它，说明这一句没到。 */
   const askedBefore = new Map<string, string | undefined>()
 
@@ -1048,6 +1049,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const outgoingRepeats = keepBaseline ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
+    if (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND') retryingFolder.add(id)
     const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent({ ...view, ...composer }, text, attachments, skills)
     if (returned && !previous) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
@@ -1063,6 +1065,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
     inFlight.delete(id)
+    retryingFolder.delete(id)
     if (result.ok && result.data.accepted && result.data.conversationId === id && result.data.userMessageId) {
       ledgers.delete(id)
       const { userMessageId } = result.data
@@ -1150,16 +1153,20 @@ export function createChatSession(options: ChatSessionOptions) {
     const status = view?.outgoing?.status
     if (!view?.outgoing || status?.kind !== 'blocked' || !deadEndCodes.has(status.code)) return undefined
     const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
-    return { text, attachments, skills, detail, missing }
+    return { text, attachments, skills, detail, missing, view }
   }
 
   /** 已经放到别处了，这里不再留一份。`keepsWriting`：输入框里是后来写的，没有一起带走。 */
-  function clearUnsent(id: string, keepsWriting = false) {
-    patch(id, (current) => ({
+  function withoutUnsent(current: OpenConversation, keepsWriting: boolean): OpenConversation {
+    return {
       ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined,
       retryChoice: undefined, selectingRetry: false,
       ...(keepsWriting ? {} : { text: '', attachments: [], skills: [], restoredSkillIds: undefined, missing: undefined }),
-    }))
+    }
+  }
+
+  function clearUnsent(id: string, keepsWriting = false) {
+    patch(id, current => withoutUnsent(current, keepsWriting))
   }
 
   /** 没发成的那一句带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
@@ -1191,12 +1198,11 @@ export function createChatSession(options: ChatSessionOptions) {
   /**
    * 在刚选好的文件夹里新建一条，`from` 没发成的那一句放进它的输入框，等客户自己发。
    * 不经过首页：首页写着的是另一件事，混在一起会一次发出去。没建成就都不动，返回 undefined。
-   * 建的时候又往输入框里写了、加了东西的，那是下一句，整个留在原处。
+   * 从点重选起又往输入框里写了、加了东西的，那是下一句，整个留在原处。
    */
-  async function continueInFolder(from: string, folderId: string): Promise<string | undefined> {
-    const before = conversation(from)
-    const unsent = readUnsent(from)
-    if (!unsent || !before?.detail) return undefined
+  async function continueInFolder(from: string, folderId: string, unsent: NonNullable<ReturnType<typeof readUnsent>>): Promise<string | undefined> {
+    const before = unsent.view
+    if (!before.detail || !before.outgoing || conversation(from)?.outgoing !== before.outgoing) return undefined
     const { providerId } = before.detail
     const started = generation
     const choice = choiceFor(from)
@@ -1210,17 +1216,45 @@ export function createChatSession(options: ChatSessionOptions) {
     const { conversationId } = result.data
     show(conversationId, result.data)
     noteSummary(result.data)
-    const after = conversation(from)
     // 原来那一句已经不是这一笔了，搬过去就成了两份。
-    if (!after || after.outgoing !== before.outgoing) return undefined
-    const wrote = after.text !== before.text || after.attachments !== before.attachments || after.skills !== before.skills || after.missing !== before.missing
-    const { text, attachments, skills, missing } = wrote
-      ? { text: before.outgoing?.text ?? '', attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
+    const after = conversation(from)
+    const target = conversation(conversationId)
+    if (!after || after.outgoing !== before.outgoing || !target || target.outgoing || isBusy(target) || inFlight.has(conversationId)) return undefined
+    function wrote(current: OpenConversation): boolean {
+      return current.text !== before.text || current.attachments !== before.attachments
+        || current.skills !== before.skills || current.missing !== before.missing
+    }
+    const { text, attachments, skills, missing } = wrote(after)
+      ? { text: before.outgoing.text, attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
       : unsent
     // 建好的那条先出现在左栏，回话到以前可能已经点开写了字。
-    patch(conversationId, (current) => ({ ...current, choice, text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments], skills: joinSkills(skills, current.skills), missing: missing.length > 0 ? missing : undefined }))
-    clearUnsent(from, wrote)
-    return conversationId
+    function withMovedWords(current: OpenConversation): OpenConversation {
+      const extras = joinExtras(missing, current.missing ?? noExtras)
+      return {
+        ...current, choice, text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments],
+        skills: joinSkills(skills, current.skills), missing: extras.length ? extras : undefined,
+      }
+    }
+    inFlight.add(conversationId)
+    try {
+      const saved = await drafts.move(from, conversationId, withoutUnsent(after, wrote(after)), withMovedWords(target))
+      if (started !== generation) return undefined
+      const source = conversation(from)
+      const destination = conversation(conversationId)
+      if (!saved || !source || !destination || source.outgoing !== before.outgoing) {
+        notify('草稿没能移到新对话，请回原对话查看')
+        return undefined
+      }
+      // 一起换，避免订阅者把交接一半的画面又交给主程序。
+      update({ conversations: {
+        ...store.getState().conversations,
+        [from]: withoutUnsent(source, wrote(source)),
+        [conversationId]: withMovedWords(destination),
+      } })
+      return conversationId
+    } finally {
+      if (started === generation) inFlight.delete(conversationId)
+    }
   }
 
   async function pickFolder(open: () => ReturnType<typeof chat.selectProjectFolder>): Promise<ChatProjectFolderRef | null> {
@@ -1327,6 +1361,7 @@ export function createChatSession(options: ChatSessionOptions) {
     ledgers.clear()
     askedBefore.clear()
     inFlight.clear()
+    retryingFolder.clear()
     picking.clear()
     skillReads.clear()
     pendingDefaults.clear()
@@ -1553,21 +1588,26 @@ export function createChatSession(options: ChatSessionOptions) {
      * `from` 里没发出去的那一句放进新建好的对话，编号一起返回；没有要带的，选好的文件夹留给新建对话页。
      * 从点下去到搬完，这一句跟重试、发送共用同一把锁：两条路都走就会搬两份，或者把后来写的清掉。
      */
-    async chooseProjectFolder(projectId: string | undefined, from: string | undefined): Promise<{ readonly conversationId?: string } | undefined> {
+    async chooseProjectFolder(projectId: string | undefined, from: string | undefined, members: readonly string[] = []): Promise<{ readonly conversationId?: string } | undefined> {
       if (store.getState().folderMove) {
         notify('正在换到新文件夹，请稍候')
         return undefined
       }
-      // 正在重试，结果还没回来。
+      // 重试中提示卡已收起，项目菜单这时拿不到 from，仍要等同项目的重试结束。
+      if (members.some(id => retryingFolder.has(id))) {
+        notify('正在重试，请稍后再换文件夹')
+        return undefined
+      }
       if (from !== undefined && inFlight.has(from)) return undefined
       const started = generation
+      const unsent = from !== undefined ? readUnsent(from) : undefined
       update({ folderMove: { from } })
       if (from !== undefined) inFlight.add(from)
       try {
         const folder = await pickFolder(() => projectId === undefined ? chat.selectProjectFolder() : chat.reselectProjectFolder({ projectId }))
         if (!folder) return undefined
-        if (from !== undefined && readUnsent(from)) {
-          const conversationId = await continueInFolder(from, folder.folderId)
+        if (from !== undefined && unsent) {
+          const conversationId = await continueInFolder(from, folder.folderId, unsent)
           return conversationId === undefined ? undefined : { conversationId }
         }
         useFolder(folder)

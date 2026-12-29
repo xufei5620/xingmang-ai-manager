@@ -1416,6 +1416,8 @@ export interface ChatDraftsSnapshot {
 
 export interface ChatSaveDraftInput extends ChatDraft {
   readonly owner: ChatDraftOwner
+  /** 换文件夹时两份存档互相核对。新稿存妥前旧稿仍然完整，存妥后旧处只留这里的字和选择。 */
+  readonly folderMove?: { readonly from: string } | { readonly to: string; readonly text: string; readonly extras?: readonly ChatDraftExtra[] }
 }
 
 export interface ChatSaveDraftResult {

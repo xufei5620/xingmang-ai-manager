@@ -146,17 +146,19 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   let unread: ReadonlySet<string | null> = new Set()
   /** 已经交给主程序的，null 是首页。 */
   const handed = new Map<string | null, Handed>()
+  /** 交接的两份由 move 写，别让普通保存抢在交接回执之前清掉其中一份。 */
+  let moving: { from: string; to: string } | undefined
   /** 读回来了、那条对话还没打开。 */
   const waiting = new Map<string, ChatDraft>()
   // 再贴的截图也可能叫“截图”。每次补选都确认一次保存结果，之后的界面刷新不重复写。
   const handedSelections = new WeakSet<NonNullable<OpenConversation['outgoing']>>()
 
   function reportRisk() {
-    onRiskChange([...handed.values()].some(({ pending, lost }) => pending || lost))
+    onRiskChange(!!moving || [...handed.values()].some(({ pending, lost }) => pending || lost))
   }
 
   async function hand(id: string | null, words: Words): Promise<void> {
-    if (!kept) return
+    if (!kept || (moving && (id === moving.from || id === moving.to))) return
     if (unread.has(id)) {
       handed.set(id, { words, tooLong: false, pending: false, lost: !isEmpty(words) })
       return reportRisk()
@@ -236,6 +238,36 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     reportRisk()
   }
 
+  /** 旧稿先记下要送去的对话和交接后留下的内容。新稿回执之前，任一处失败都能从旧稿找回。 */
+  async function move(from: string, to: string, left: OpenConversation, next: OpenConversation): Promise<boolean> {
+    const source = getState().conversations[from]
+    if (!kept || !source || from === to || moving || unread.has(from) || unread.has(to)) return false
+    const { owner, maxTextLength } = kept
+    const original = wordsOf(source)
+    const remainder = wordsOf(left)
+    const destination = wordsOf(next)
+    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return false
+    const transfer = { from, to }
+    moving = transfer
+    reportRisk()
+    try {
+      const prepared = await chat.saveDraft({
+        owner, conversationId: from, ...original,
+        folderMove: { to, text: remainder.text, ...(remainder.extras && { extras: remainder.extras }) },
+      })
+      if (moving !== transfer || !prepared.ok || !prepared.data.kept || !getState().conversations[from] || !getState().conversations[to]) return false
+      const saved = await chat.saveDraft({ owner, conversationId: to, ...destination, folderMove: { from } })
+      if (moving !== transfer || !saved.ok || !saved.data.kept) return false
+      // 新处已经写好。原处在画面交接后再写，等待中补的字也由 follow 一起交。
+      handed.set(to, { words: destination, tooLong: false, pending: false, lost: false })
+      return true
+    } catch {
+      return false
+    } finally {
+      if (moving === transfer) moving = undefined
+    }
+  }
+
   function loadLater(owner: string, message: string) {
     clearTimeout(readAgain)
     readAgain = setTimeout(() => void load(owner), readAgainDelays[reads] ?? readAgainDelays.at(-1))
@@ -285,6 +317,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 输入框变了就叫一次；没变的不会再交。 */
     follow,
     load,
+    move,
 
     /** 打开一条对话时取走它的那一份，只取一次。 */
     take(id: string): ChatDraft | undefined {
@@ -303,6 +336,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 换人、退出。要在清画面之前叫，清掉的那一下不能当成客户自己删空。 */
     stop() {
       round += 1
+      moving = undefined
       kept = null
       unread = new Set()
       toldNotWritten = false

@@ -541,7 +541,7 @@ export function HostApp(props: HostAppProps) {
     const lists = toolLists?.getState()
     const members = listProjectConversations(lists, groupId)
     const from = talk && strandedKey.split('\n').includes(talk.conversationId) && findGroupId(lists, talk) === groupId ? talk : undefined
-    const chosen = await chat.chooseProjectFolder(members.length > 0 ? groupId : undefined, from?.conversationId)
+    const chosen = await chat.chooseProjectFolder(members.length > 0 ? groupId : undefined, from?.conversationId, members)
     // 换过文件夹、对话却没建成的，项目也已经是新的了，都要重读。
     void toolLists?.rereadProjects()
     if (!chosen) return

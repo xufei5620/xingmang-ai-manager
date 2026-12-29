@@ -866,6 +866,25 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('only passes bounded folder handoffs between distinct conversations', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '第一句\n第二句' }
+    const leaving = { to: 'conv-2', text: '第二句', extras: [{ kind: 'skill', name: '制表' }] }
+    for (const folderMove of [leaving, { from: 'conv-2' }]) {
+      await expect(run({ ...draft, folderMove })).resolves.toMatchObject({ ok: true })
+      expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith({ ...draft, folderMove })
+    }
+    for (const change of [
+      { conversationId: null }, { unconfirmedText: '发送中' },
+      ...[null, {}, { from: 'conv-1' }, { from: 'conv-2', text: '' }, { from: '../bad' }, { ...leaving, to: 'conv-1' },
+        { ...leaving, text: '字'.repeat(200_001) }, { ...leaving, extras: [{}] }, { ...leaving, path: '/bad' },
+      ].map(folderMove => ({ folderMove })),
+    ]) await expect(run({ ...draft, folderMove: leaving, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(2)
+    fixture.dispose()
+  })
+
   it('allows one bounded extra part only on a merged home draft', async () => {
     const fixture = createBridgeFixture()
     const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))

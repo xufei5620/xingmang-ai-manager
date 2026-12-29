@@ -9,7 +9,7 @@ import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatHeldQuestion, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatHeldQuestion, ChatSaveDraftInput, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
 import { isCatalogId, isCatalogModel } from './service-catalog-options'
 import type { NativeChatIndexStore } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
@@ -46,6 +46,8 @@ const readDelay = 100
 const removeAttempts = 5
 const removeDelay = 20
 
+type StoredDraft = Omit<ChatSaveDraftInput, 'owner'>
+
 export interface NativeChatDrafts {
   /**
    * Throws while the folder cannot be read. A file that is held or does not
@@ -57,7 +59,7 @@ export interface NativeChatDrafts {
    * complete draft stays in place. Throws while the words of last time cannot
    * be read, or they would be replaced unseen.
    */
-  save(owner: ChatDraftOwner, draft: ChatDraft): Promise<ChatSaveDraftResult>
+  save(owner: ChatDraftOwner, draft: StoredDraft): Promise<ChatSaveDraftResult>
   /** Without numbers, those of every conversation. The home page keeps its words. */
   forget(owner: ChatDraftOwner, conversationIds?: readonly string[]): Promise<void>
   /** Resolves once everything is on the disk, or cannot be put there. */
@@ -65,7 +67,7 @@ export interface NativeChatDrafts {
 }
 
 interface Entry {
-  readonly draft: ChatDraft
+  readonly draft: StoredDraft
   readonly json: string
   readonly bytes: number
 }
@@ -130,9 +132,12 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft, limit = maximumBytes): Entry {
-  const draft: ChatDraft = {
+function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions, folderMove }: StoredDraft, limit = maximumBytes): Entry {
+  const draft: StoredDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(folderMove && { folderMove: 'from' in folderMove ? { from: folderMove.from } : {
+      to: folderMove.to, text: folderMove.text, ...(folderMove.extras?.length && { extras: folderMove.extras.map(toExtra) }),
+    } }),
     ...(homeOverflow !== undefined && { homeOverflow }),
     ...(continuation && { continuation: packContinuation(continuation) }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
@@ -208,7 +213,14 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
   return true
 }
 
-function parseDraft(value: unknown): ChatDraft | null {
+function isFolderMove(value: unknown, id: string): value is NonNullable<StoredDraft['folderMove']> {
+  if (!isRecord(value)) return false
+  if ('from' in value) return Object.keys(value).length === 1 && validId(value.from) && value.from !== id
+  return Object.keys(value).every(key => key === 'to' || key === 'text' || key === 'extras')
+    && validId(value.to) && value.to !== id && isText(value.text) && isExtras(value.extras)
+}
+
+function parseDraft(value: unknown): StoredDraft | null {
   if (!isRecord(value)) return null
   const { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
@@ -218,11 +230,13 @@ function parseDraft(value: unknown): ChatDraft | null {
     || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) return null
   if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
   if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
-  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+  const { folderMove } = value
+  if (folderMove !== undefined && (conversationId === null || !text.trim() || unconfirmedText !== undefined || continuation || !isFolderMove(folderMove, conversationId))) return null
+  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions, folderMove }
 }
 
 /** Accept both versions of the disk record, never the compact form over IPC. */
-function parseStoredDraft(value: unknown): ChatDraft | null {
+function parseStoredDraft(value: unknown): StoredDraft | null {
   if (!Array.isArray(value)) return parseDraft(value)
   const [conversationId, sent, repeats, details] = value
   if (value.length !== 4 || !isText(sent) || !sent || typeof repeats !== 'number' || !isRecord(details)
@@ -555,7 +569,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
         // Where there is room, clearing first would only open a gap in which neither the old ones nor the new ones are there.
         const emptied = content !== null && foundIn(slot) === content
           ? await store(slot.file, null, settled ? removeAttempts : 1).then(() => { slot.written = null; return true }, () => false)
-          : aside !== 'too-large' && settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
+          : !entry?.draft.folderMove && aside !== 'too-large' && settled && (content === null || slot.cause !== 'in-use') && await put(slot, null)
         if (emptied) done = await put(slot, content)
       }
       if (settled && foundIn(slot) !== content) slot.settled = true
@@ -585,6 +599,24 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     schedule(shelf, slot, settledDelay)
   }
 
+  // Both files can survive a crash. Never infer a move from two equal sentences.
+  // Retire only the matching source, before an edit can replace the receipt.
+  async function finishFolderMove(shelf: Shelf, target: Slot): Promise<void> {
+    const receipt = target.entry?.draft.folderMove
+    if (!receipt || !('from' in receipt) || !isKept(target)) return
+    const source = shelf.get(receipt.from)
+    const draft = source?.entry?.draft
+    const move = draft?.folderMove
+    if (!source || !draft || !move || !('to' in move) || move.to !== target.conversationId) return
+    const { conversationId, heldQuestions } = draft
+    const { text, extras } = move
+    source.entry = text.trim() || extras?.length || heldQuestions?.length ? pack({ conversationId, text, extras, heldQuestions }) : null
+    // The prepared file may be the only copy of the next sentence. When the disk
+    // fills, don't free space by deleting it before its replacement is durable.
+    source.settled = source.entry === null
+    await write(shelf, source)
+  }
+
   return {
     async read(owner) {
       const shelf = await open(owner)
@@ -592,7 +624,18 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const isFirstLook = home?.filling === null
       const unread = []
       for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
-      const drafts = [...shelf.values()].flatMap(({ entry }) => entry ? [entry.draft] : [])
+      for (const slot of shelf.values()) if (slot.entry?.draft.folderMove) await finishFolderMove(shelf, slot)
+      const drafts: ChatDraft[] = []
+      for (const slot of shelf.values()) {
+        if (!slot.entry) continue
+        const { folderMove, ...draft } = slot.entry.draft
+        // The other half may still arrive when a locked file is released.
+        if (folderMove && 'to' in folderMove && unread.includes(folderMove.to)) {
+          unread.push(draft.conversationId)
+          continue
+        }
+        drafts.push(draft)
+      }
       // The app was killed after the words had arrived in a conversation and before they left the home page.
       // The same words written later, or with something else to go along, were typed once more.
       let moved = false
@@ -617,14 +660,23 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       const next = draft.text.trim() || draft.unconfirmedText || draft.extras?.length || draft.continuation?.retryText || draft.heldQuestions?.length ? pack(draft, limit) : null
       // Refusing an edit must not schedule a deletion or replace a pending write.
       if (next && (room.drafts <= 0 || next.bytes > room.bytes)) return { kept: false, problem: 'no-room' }
-      const settles = !next || next.draft.unconfirmedText !== slot.entry?.draft.unconfirmedText
-        || next.draft.continuation?.retryText !== slot.entry?.draft.continuation?.retryText
-        || !isDeepStrictEqual(next.draft.heldQuestions, slot.entry?.draft.heldQuestions)
+      const previous = slot.entry
+      const settles = !next || !!next.draft.folderMove || !!previous?.draft.folderMove || next.draft.unconfirmedText !== previous?.draft.unconfirmedText
+        || next.draft.continuation?.retryText !== previous?.draft.continuation?.retryText
+        || !isDeepStrictEqual(next.draft.heldQuestions, previous?.draft.heldQuestions)
       slot.entry = next
       if (settles) slot.settled = true
       const written = new Promise<void>(resolve => { slot.waiting.push(resolve) })
       schedule(shelf, slot, settles ? settledDelay : typingDelay)
       await written
+      // A refused transfer must not silently arrive on a later automatic retry.
+      if (next?.draft.folderMove) {
+        if (slot.entry !== next || !isKept(slot)) {
+          if (slot.entry === next) slot.entry = previous
+          return { kept: false, problem: 'not-written', ...(slot.cause && { cause: slot.cause }) }
+        }
+        await finishFolderMove(shelf, slot)
+      }
       return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written', ...(slot.cause ? { cause: slot.cause } : {}) }
     },
     async forget(owner, conversationIds) {
@@ -663,7 +715,7 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions', 'folderMove'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

@@ -1149,6 +1149,75 @@ describe('words that were not sent', () => {
       return { ...opened, gone, reselectProjectFolder, createConversation, view: (id: string) => session.getState().conversations[id], answerCreate: () => answerCreate() }
     }
 
+    it('leaves edits made while the folder picker is open in the original conversation', async () => {
+      const { session, reselectProjectFolder, createConversation, answerCreate, view } = await openMoving()
+      let choose!: () => void
+      reselectProjectFolder.mockImplementationOnce(() => new Promise(resolve => {
+        choose = () => resolve(uiOk({ canceled: false, folder: { folderId: 'f10', displayName: '网店（新）', isDefaultWorkspace: false } }))
+      }))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      session.setText('talk-2', '等着选时补的')
+      await session.addAttachments('talk-2', 'dialog')
+      session.toggleSkill('talk-2', '周报整理')
+      choose()
+      await settle()
+      answerCreate()
+      expect(await moving).toEqual({ conversationId: 'talk-3' })
+      expect(view('talk-2')).toMatchObject({ text: '等着选时补的', attachments: [{ attachmentId: 'a1' }], skills: [{ id: '周报整理' }] })
+      expect(view('talk-3')).toMatchObject({ text: '第一句', attachments: [], skills: [{ id: '周报整理' }] })
+      expect(createConversation.mock.calls[0][0].title).not.toContain('等着选时补的')
+    })
+
+    it('does not release the original words before the destination is on disk', async () => {
+      const { session, saveDraft, answerCreate, view, handed } = await openMoving()
+      let finish!: () => void
+      saveDraft.mockImplementation(input => input.conversationId === 'talk-3'
+        ? new Promise(resolve => { finish = () => resolve(uiOk({ kept: true })) })
+        : Promise.resolve(uiOk({ kept: true })))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      answerCreate()
+      await settle()
+      expect(handed.filter(draft => draft.conversationId === 'talk-2').at(-1)?.text).toBe('第一句')
+      expect(view('talk-2')?.outgoing?.text).toBe('第一句')
+      session.setText('talk-2', '等待写盘时补的')
+      finish()
+      expect(await moving).toEqual({ conversationId: 'talk-3' })
+      expect(view('talk-2')).toMatchObject({ text: '等待写盘时补的', outgoing: undefined })
+      expect(view('talk-3')?.text).toBe('第一句')
+      expect(handed.filter(draft => draft.conversationId === 'talk-2').at(-1)?.text).toBe('等待写盘时补的')
+    })
+
+    it('does not hand a prepared folder move to a different login', async () => {
+      const { session, saveDraft, answerCreate, view } = await openMoving()
+      let release!: () => void
+      saveDraft.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(uiOk({ kept: true })) }))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      answerCreate()
+      await settle()
+      expect(saveDraft).toHaveBeenLastCalledWith(expect.objectContaining({ conversationId: 'talk-2', folderMove: expect.objectContaining({ to: 'talk-3' }) }))
+      session.signIn('api:8')
+      release()
+      expect(await moving).toBeUndefined()
+      expect(saveDraft.mock.calls.some(([input]) => input.conversationId === 'talk-3')).toBe(false)
+      expect(view('talk-2')).toBeUndefined()
+      expect(view('talk-3')).toBeUndefined()
+    })
+
+    it('keeps the source available when the new draft does not fit', async () => {
+      const { session, saveDraft, answerCreate, view } = await openMoving()
+      saveDraft.mockImplementation(async input => uiOk(input.conversationId === 'talk-3'
+        ? { kept: false, problem: 'no-room' as const } : { kept: true }))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      answerCreate()
+      expect(await moving).toBeUndefined()
+      expect(view('talk-2')?.outgoing?.text).toBe('第一句')
+      expect(view('talk-3')?.text).toBe('')
+      expect(session.getState().folderMove).toBeNull()
+    })
+
     it('move once however many ways are tried meanwhile, and leave what was written later where it is', async () => {
       const { session, sendMessage, reselectProjectFolder, createConversation, answerCreate, view } = await openMoving()
       const moving = session.chooseProjectFolder('p1', 'talk-2')
@@ -1186,6 +1255,7 @@ describe('words that were not sent', () => {
         session.resend('talk-2')
         await settle()
         expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+        expect(await session.chooseProjectFolder('p1', undefined, ['talk-1', 'talk-2'])).toBeUndefined()
         expect(reselectProjectFolder).not.toHaveBeenCalled()
         answerRetry()
         await settle()
@@ -1193,6 +1263,8 @@ describe('words that were not sent', () => {
         expect(session.getState()).toMatchObject({ folderMove: null, homeText: '' })
         if (!accepted) expect(view('talk-2')?.outgoing).toMatchObject({ text: '第一句', status: { kind: 'blocked' } })
         expect(view('talk-3')).toBeUndefined()
+        expect(await session.chooseProjectFolder('p1', undefined, ['talk-1', 'talk-2'])).toEqual({})
+        expect(reselectProjectFolder).toHaveBeenCalledOnce()
       }
     })
 

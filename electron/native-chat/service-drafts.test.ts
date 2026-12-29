@@ -75,6 +75,51 @@ afterEach(async () => {
 })
 
 describe('the files with unsent words', () => {
+  it('recovers each sentence once on both sides of a folder move, including before the old file is cleared', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const attachment = { kind: 'attachment', name: '表.csv' } as const
+    const first = { conversationId: 'old', text: '第一句\n第二句', extras: [attachment] }
+    const left = { conversationId: 'old', text: '第二句', extras: [attachment] }
+    const next = { conversationId: 'new', text: '第一句' }
+    const separate = { conversationId: 'other', text: '第一句' }
+    const sending = { ...first, folderMove: { to: 'new', text: left.text, extras: left.extras } }
+    const receiving = { ...next, folderMove: { from: 'old' } }
+    await drafts.save(owner, separate)
+    await drafts.save(owner, sending)
+    expect(await restart()).toEqual([first, separate])
+    const prepared = readFileSync(path.join(folderOf(owner), 'talk-old.json'))
+    await drafts.save(owner, receiving)
+    expect(await restart()).toEqual([next, left, separate])
+    // Replay the exact state between the two atomic writes, before the original was retired.
+    writeFileSync(path.join(folderOf(owner), 'talk-old.json'), prepared)
+    expect(await restart()).toEqual([next, left, separate])
+    expect(await restart(colleague)).toEqual([])
+    await drafts.save(owner, left)
+    expect(await restart()).toEqual([next, left, separate])
+    await drafts.save(owner, first)
+    expect(await restart()).toEqual([next, first, separate])
+  })
+
+  it('does not drop a pending folder move on a matching sentence or a receipt for another conversation', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const first = { conversationId: 'old', text: '相同的字' }
+    const next = { ...first, conversationId: 'new' }
+    const sending = { ...first, folderMove: { to: 'new', text: '' } }
+    await drafts.save(owner, sending)
+    await drafts.save(owner, { ...next, folderMove: { from: 'other' } })
+    expect(await restart()).toEqual([next, first])
+    await drafts.save(owner, { ...next, folderMove: { from: 'old' } })
+    expect(await restart()).toEqual([next])
+  })
+
+  it('does not bring back the old words when the new draft is cleared immediately after a folder move', async () => {
+    const drafts = createNativeChatDrafts(root)
+    await drafts.save(owner, { conversationId: 'old', text: '带走', folderMove: { to: 'new', text: '' } })
+    await drafts.save(owner, { conversationId: 'new', text: '带走', folderMove: { from: 'old' } })
+    await drafts.save(owner, { conversationId: 'new', text: '' })
+    expect(await restart()).toEqual([])
+  })
+
   it('are written about once a second while somebody types, without waiting for a pause', async () => {
     const drafts = createNativeChatDrafts(root)
     let text = ''
@@ -215,6 +260,51 @@ describe('the files with unsent words', () => {
       onTestFinished(release)
       return release
     }
+
+    it('keeps the original through a refused folder move and never retries the refused copy', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const first = { conversationId: 'old', text: older }
+      await drafts.save(owner, { ...first, folderMove: { to: 'new', text: '' } })
+      const release = hold(['talk-new.json', 'after-talk-new.json'])
+      const result = await drafts.save(owner, { conversationId: 'new', text: older, folderMove: { from: 'old' } })
+      expect(result).toEqual({ kept: false, problem: 'not-written', cause: 'in-use' })
+      expect(await restart()).toEqual([first])
+      release()
+      await drafts.flush()
+      expect(await restart()).toEqual([first])
+    })
+
+    it('keeps the later sentence if the disk fills after the folder move receipt is written', async () => {
+      const drafts = createNativeChatDrafts(root)
+      await drafts.save(owner, { conversationId: 'old', text: older + '\n' + newer, folderMove: { to: 'new', text: newer } })
+      // Deleting still works on a full disk. Neither replacement could be written afterwards.
+      const write = vi.mocked(safeLocalData.writeAtomicSafeUtf8File)
+      const real = write.getMockImplementation()!
+      write.mockImplementation(async (...args) => {
+        if (isOfThisTest(args[0]) && args[0].endsWith('talk-old.json')) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+        return real(...args)
+      })
+      try {
+        expect(await drafts.save(owner, { conversationId: 'new', text: older, folderMove: { from: 'old' } })).toEqual({ kept: true })
+      } finally {
+        write.mockImplementation(real)
+      }
+      expect(await restart()).toEqual([{ conversationId: 'new', text: older }, { conversationId: 'old', text: newer }])
+    })
+
+    it('recovers the two sides of a folder move when the source could not be updated', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const extra = { kind: 'attachment', name: '同名.csv' } as const
+      await drafts.save(owner, { conversationId: 'old', text: older + '\n' + newer, extras: [extra], folderMove: { to: 'new', text: newer, extras: [extra] } })
+      const release = hold(['talk-old.json', 'after-talk-old.json'])
+      expect(await drafts.save(owner, { conversationId: 'new', text: older, extras: [extra], folderMove: { from: 'old' } })).toEqual({ kept: true })
+      expect(readSaved()).toHaveLength(2)
+      release()
+      expect(await restart()).toEqual([
+        { conversationId: 'new', text: older, extras: [extra] },
+        { conversationId: 'old', text: newer, extras: [extra] },
+      ])
+    })
 
     it.each([['the home page', null, 'home.json'], ['a conversation', 'talk-1', 'talk-talk-1.json']])('are there after a restart, and in one file again once it lets go: %s', async (_, conversationId, name) => {
       const drafts = createNativeChatDrafts(root)

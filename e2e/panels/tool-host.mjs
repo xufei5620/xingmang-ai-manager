@@ -265,6 +265,29 @@ export default function register({ check, open }) {
     assert.equal(await input(page).inputValue(), '首页写着的')
   })
 
+  check('the project menu cannot change folders while the open conversation retries and another still lacks the folder', async (page) => {
+    await enter(page)
+    await openTalk(page, '按供应商拆分明细')
+    await page.evaluate(() => { window.homeHost.goneFolder = '进货表整理' })
+    for (const [talk, words] of [['合并订单与退货记录', '甲的草稿'], ['按供应商拆分明细', '乙的草稿']]) {
+      await row(page, talk).click()
+      await titleIs(page, talk)
+      await input(page).fill(words)
+      await page.locator('.composer-send').click()
+      await page.getByText('找不到项目文件夹').waitFor({ timeout: 5000 })
+    }
+    await page.evaluate(() => { window.homeHost.holdSend = true })
+    await page.getByRole('button', { name: '重试', exact: true }).click()
+    assert.deepEqual((await calls(page, 'send')).map(({ text }) => text), ['甲的草稿', '乙的草稿', '乙的草稿'])
+    // 甲还缺文件夹，项目菜单仍有重选入口。乙正在重试，不能当成当前没有要带走的原话。
+    await projectMenu(page, '进货表整理')
+    await page.getByRole('menuitem', { name: '重新选择文件夹' }).evaluate(button => button.click())
+    assert.deepEqual(await calls(page, 'reselect'), [])
+    assert.deepEqual(await calls(page, 'select-folder'), [])
+    assert.deepEqual(await calls(page, 'create'), [])
+    assert.equal(await title(page).textContent(), '按供应商拆分明细')
+  })
+
   check('while the words are on their way to the new folder nothing else can take them, and what is written meanwhile stays', async (page) => {
     await enter(page)
     await openTalk(page, '按供应商拆分明细')
