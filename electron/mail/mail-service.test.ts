@@ -173,6 +173,20 @@ describe('connecting a mailbox', () => {
     }
   })
 
+  it.each(['qq', 'netease', 'icloud', 'gmail'] as const)('uses the ungrouped code for %s on the first connection', async (providerId) => {
+    const bench = await createMailBench()
+    const result = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abcd-efgh \u3000ijkl-\u200bmnop' })
+    expect(result.ok).toBe(true)
+    expect(JSON.stringify(result)).not.toContain(credential)
+  })
+
+  it('explains the difference between browser access and a Gmail connection', async () => {
+    const bench = await createMailBench()
+    bench.servers.gmail.options.greeting = '* BYE'
+    const result = await bench.service.connectMailbox({ providerId: 'gmail', address: addressOf.gmail, credential })
+    expect(result).toMatchObject({ ok: false, error: { code: 'MAILBOX_UNREACHABLE', retryable: true, customerMessage: expect.stringContaining('只在浏览器里能上 Google 还不够，网络工具要对整台电脑生效') } })
+  })
+
   it('says what to do next when it cannot connect', async () => {
     const bench = await createMailBench()
     async function sayFor(providerId: 'qq' | 'netease' | 'icloud' | 'gmail', change: { greeting?: string; login?: string }) {
@@ -191,7 +205,7 @@ describe('connecting a mailbox', () => {
     const off = '邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
     expect(await sayFor('qq', { login: 'NO Login fail. IMAP service is not open.' })).toBe(off)
     expect(await sayFor('netease', { login: 'NO LOGIN IMAP service disabled' })).toBe(off)
-    expect(await sayFor('gmail', { login: 'NO [ALERT] Your account is not enabled for IMAP use. (Failure)' })).toBe('邮箱未开启 IMAP 服务。请在邮箱网页的设置中开启，然后重试。')
+    expect(await sayFor('gmail', { login: 'NO [ALERT] Your account is not enabled for IMAP use. (Failure)' })).toBe('这个 Google 账号不允许通过 IMAP 收信。工作或学校账号请联系管理员。')
 
     // 断网、服务器忙，跟授权码没关系。
     for (const change of [{ greeting: '* BYE' }, { login: 'NO [UNAVAILABLE] busy' }, { login: 'close' }]) expect(await sayFor('qq', change)).toBe('暂时无法连接邮箱，请检查网络后重试')

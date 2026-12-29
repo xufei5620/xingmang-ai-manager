@@ -22,7 +22,7 @@ function memoryOf(accountScope: object): MailPageMemory {
   return memory
 }
 
-function MailHostPage({ domains, accountScope, signedIn, platform, back, showToast, navigate }: HostPageProps<'mail'>) {
+function MailHostPage({ domains, accountScope, signedIn, back, showToast, navigate }: HostPageProps<'mail'>) {
   const memory = memoryOf(accountScope)
   const [now, setNow] = useState(() => new Date())
   // navigate 每次画都是新的，写进下面的依赖会让数据一直重新读。
@@ -30,12 +30,10 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
   useEffect(() => { go.current = navigate }, [navigate])
   const controller = useMemo(() => createMailController({
     api: domains.mail, memory, shownReminders,
-    pasteKeys: platform === 'macos' ? '⌘V' : 'Ctrl+V',
-    readClipboard: () => navigator.clipboard.readText(),
     writeClipboard: (text) => navigator.clipboard.writeText(text),
     notify: showToast,
     openRecharge: () => { go.current('recharge') },
-  }), [domains, memory, platform, showToast])
+  }), [domains, memory, showToast])
 
   useEffect(() => controller.start(), [controller])
   useEffect(() => {

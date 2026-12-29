@@ -45,8 +45,6 @@ export interface MailControllerOptions {
   readonly memory: MailPageMemory
   /** 提醒过的编号，同一条只说一次。 */
   readonly shownReminders: Set<string>
-  readonly pasteKeys: string
-  readonly readClipboard: () => Promise<string>
   readonly writeClipboard: (text: string) => Promise<void>
   notify(message: ToastMessage): void
   openRecharge(): void
@@ -443,16 +441,6 @@ export function createMailController(options: MailControllerOptions): MailContro
         else if (isRunning) await readState('disconnect')
       }
       return result.ok ? { data: null } : { error: result.error.customerMessage }
-    },
-    async readClipboard() {
-      try {
-        const text = await options.readClipboard()
-        if (text) return text
-      } catch {
-        // 主窗口不放开读剪贴板：放开了，界面随时能看到客户复制过的密码。
-      }
-      notify({ text: `请按 ${options.pasteKeys} 粘贴` })
-      return ''
     },
     openWebmail(providerId, page) { void settle(api.openWebmail({ providerId, page })).then(tell) },
     async copy(text) {

@@ -1,5 +1,5 @@
 import type { ConnectionOptions } from 'node:tls'
-import { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, type MailDomain, type MailProviderId } from '../ui-bridge/core/mail-contract'
+import { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, type MailDomain, type MailProviderId, type MailWebPage } from '../ui-bridge/core/mail-contract'
 
 interface MailProvider {
   readonly name: string
@@ -37,19 +37,44 @@ export const mailProviders: Readonly<Record<MailProviderId, MailProvider>> = {
 export function describeRefusal(providerId: MailProviderId, failure: 'credential' | 'service-off'): string {
   const { serviceName, credentialName } = mailProviders[providerId]
   if (serviceName !== null) return `${failure === 'credential' ? '授权码不正确，或' : ''}邮箱未开启 ${serviceName} 服务。请按页面步骤开启服务，再粘贴新的授权码。`
+  if (providerId === 'gmail' && failure === 'service-off') return '这个 Google 账号不允许通过 IMAP 收信。工作或学校账号请联系管理员。'
   if (failure === 'service-off') return '邮箱未开启 IMAP 服务。请在邮箱网页的设置中开启，然后重试。'
   return `${credentialName}不正确，请重新生成并粘贴`
 }
 
+const mail126 = 'https://mail.126.com/'
+const mailYeah = 'https://mail.yeah.net/'
+const googleSecurity = 'https://myaccount.google.com/security'
+
 /** 给外链白名单用，全等匹配（I12）。 */
-export const mailWebUrls: readonly string[] = [...new Set(Object.values(mailProviders).flatMap(({ inboxUrl, credentialUrl }) => [inboxUrl, credentialUrl]))]
+export const mailWebUrls: readonly string[] = [...new Set([
+  ...Object.values(mailProviders).flatMap(({ inboxUrl, credentialUrl }) => [inboxUrl, credentialUrl]),
+  mail126, mailYeah, googleSecurity,
+])]
+
+/** 同一账号最多连接一个网易邮箱，复制回信时沿用它的后缀，不从来信里取网址。 */
+export function resolveMailWebUrl(providerId: MailProviderId, page: MailWebPage, connectedAddress?: string): string | null {
+  switch (page) {
+    case 'two-step': return providerId === 'gmail' ? googleSecurity : null
+    case 'credential-126': return providerId === 'netease' ? mail126 : null
+    case 'credential-yeah': return providerId === 'netease' ? mailYeah : null
+    case 'credential': return mailProviders[providerId].credentialUrl
+    case 'inbox':
+      if (providerId === 'netease' && connectedAddress) {
+        const domain = readDomain(connectedAddress)
+        if (domain === '126.com') return mail126
+        if (domain === 'yeah.net') return mailYeah
+      }
+      return mailProviders[providerId].inboxUrl
+  }
+}
 
 export function isMailProviderId(value: unknown): value is MailProviderId {
   return typeof value === 'string' && Object.hasOwn(mailProviders, value)
 }
 
 export function normalizeMailAddress(value: string): string | null {
-  const address = value.trim().toLowerCase()
+  const address = value.replace(/\p{Cf}/gu, '').trim().toLowerCase()
   return address.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(address) ? address : null
 }
 
@@ -97,9 +122,9 @@ export function mailLoginNames(providerId: MailProviderId, address: string): rea
   return providerId === 'icloud' ? [address.slice(0, address.lastIndexOf('@')), address] : [address]
 }
 
-/** 复制时夹进来的空格（全角的也算）、换行和看不见的字符都去掉，四家的授权码里都没有这些。苹果显示的横线留着。 */
+/** 和界面一样，先去掉分组横线、空格和复制时夹进的不可见字符。 */
 export function normalizeMailCredential(value: string): string | null {
-  const credential = value.replace(/[\s\p{Cc}\p{Cf}]/gu, '')
+  const credential = value.replace(/[\s\p{Cc}\p{Cf}-]/gu, '')
   return /^[\x21-\x7e]{6,64}$/.test(credential) ? credential : null
 }
 

@@ -22,7 +22,7 @@ import {
 import { buildNotices, type MailNotices } from './mail-notices'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
 import { normalizeSpace, splitMailParagraphs } from './mail-text'
-import { describeAddressProblem, describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential } from './providers'
+import { describeAddressProblem, describeRefusal, mailProviders, maskMailAddress, normalizeMailAddress, normalizeMailCredential, resolveMailWebUrl } from './providers'
 
 export interface MailServiceOptions {
   readonly createStore: (owner: RealmAccountOwner, isCurrent: () => boolean) => MailStore
@@ -1258,7 +1258,9 @@ export function createMailService(options: MailServiceOptions): MailService {
         if (error instanceof MailConnectionError && error.failure !== 'unreachable') throw new MailFailure('CREDENTIAL_REJECTED', describeRefusal(providerId, error.failure))
         const message = error instanceof MailConnectionError && error.detail === 'inbox-denied'
           ? '已登录邮箱，但邮箱拒绝了访问收件箱的请求。请登录网页版邮箱，检查安全设置后重试。'
-          : '暂时无法连接邮箱，请检查网络后重试'
+          : providerId === 'gmail'
+            ? '暂时无法连接 Gmail。只在浏览器里能上 Google 还不够，网络工具要对整台电脑生效。请检查网络后重试。'
+            : '暂时无法连接邮箱，请检查网络后重试'
         throw new MailFailure('MAILBOX_UNREACHABLE', message, { retryable: true })
       })
       let mailbox: StoredMailbox
@@ -1513,9 +1515,11 @@ export function createMailService(options: MailServiceOptions): MailService {
         store: (latest, translation) => ({ ...latest, translation }),
       })
     }),
-    openWebmail: ({ providerId, page }) => answer(async () => {
-      const { inboxUrl, credentialUrl } = mailProviders[providerId]
-      if (!await options.openUrl(page === 'inbox' ? inboxUrl : credentialUrl)) throw new MailFailure('SERVER_ERROR', '无法打开浏览器，请手动打开邮箱网页')
+    openWebmail: ({ providerId, page }) => answer(async (session) => {
+      const connected = session.profile.mailboxes.find((mailbox) => mailbox.providerId === providerId)
+      const url = resolveMailWebUrl(providerId, page, connected?.address)
+      if (!url) throw new MailFailure('INVALID_INPUT', '请选择对应的邮箱网页')
+      if (!await options.openUrl(url)) throw new MailFailure('SERVER_ERROR', '无法打开浏览器，请手动打开邮箱网页')
       return null
     }),
     subscribe(listener) {

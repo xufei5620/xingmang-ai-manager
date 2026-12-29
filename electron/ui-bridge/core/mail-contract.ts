@@ -17,6 +17,9 @@ export const MAIL_LIMITS = {
 
 export type MailProviderId = 'qq' | 'netease' | 'icloud' | 'gmail'
 
+/** 只选预设网页。网易收件箱由主进程按已连接的邮箱决定，不从界面传地址。 */
+export type MailWebPage = 'inbox' | 'credential' | 'credential-126' | 'credential-yeah' | 'two-step'
+
 /** 一个邮箱后缀归哪一家、客户平常怎么叫它。`providerId` 是 null 的现在还接不了。 */
 export interface MailDomain {
   readonly providerId: MailProviderId | null
@@ -397,6 +400,6 @@ export interface MailDomainService {
   draftReply(input: MailRef & { readonly source: MailReplyDraft['source'] }): MailResult<MailReplyDraft>
   translateMail(input: MailRef): MailResult<MailTranslation>
   /** 用系统浏览器打开这家邮箱的网页，地址写死在主进程。 */
-  openWebmail(input: { readonly providerId: MailProviderId; readonly page: 'inbox' | 'credential' }): MailResult<null>
+  openWebmail(input: { readonly providerId: MailProviderId; readonly page: MailWebPage }): MailResult<null>
   subscribe(listener: (event: MailEvent) => void): UiUnsubscribe
 }

@@ -19,6 +19,7 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
+  window.mailPages = []
   let connected
   let loseNextState = false
   const mail = new Proxy(service({
@@ -32,7 +33,12 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
       if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null })
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
-    connectMailbox: async ({ providerId, address }) => {
+    openWebmail: async (input) => {
+      window.mailPages.push(input)
+      return ok(null)
+    },
+    connectMailbox: async ({ providerId, address, credential }) => {
+      window.mailCodeNormalized = credential === 'abcdefghijklmnop'
       mailConnections.push(`${providerId} ${address}`)
       const outcome = holdConnection && await new Promise((resolve) => { window.finishConnection = resolve })
       if (outcome === true || outcome === 'lost-connected') {
@@ -605,6 +611,55 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  checkGmail('mail setup flags Outlook on blur, clears the warning on edit and submits only the compact code', async (page, address, credential) => {
+    for (const suffix of ['OUTLOOK.COM', 'hotmail.co.uk', 'live.com', 'msn.com']) {
+      await address.fill(`lin@${suffix}`)
+      await address.press('Tab')
+      assert.equal(await address.getAttribute('aria-invalid'), 'true')
+      assert.equal(await page.locator('#mail-address-note').textContent(), '暂不支持 Outlook 邮箱')
+      assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+      await address.fill('lin@gmail.com')
+      assert.equal(await address.getAttribute('aria-invalid'), 'false')
+    }
+    await credential.fill('abcd-efgh ijkl-\u3000mnop')
+    await credential.press('Enter')
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+    assert.equal(await page.evaluate(() => window.mailCodeNormalized), true)
+    await page.evaluate(() => window.finishConnection(false))
+  })
+
+  checkGmail('mail guides switch fixed links by suffix and never forward an address to the browser', async (page, address) => {
+    const links = page.locator('.mail-credential ol button')
+    assert.equal(await links.count(), 2)
+    await links.nth(0).click()
+    await links.nth(1).click()
+    await page.locator('.xm-column').getByRole('button', { name: '163 邮箱' }).click()
+    assert.equal(await links.count(), 3)
+    for (const suffix of ['126.com', 'YEAH.NET', '163.com']) {
+      await address.fill(`lin@${suffix}`)
+      assert.equal(await links.count(), 1)
+      assert.equal(await links.first().textContent(), `前往 mail.${suffix.toLowerCase()}`)
+      await links.first().click()
+    }
+    assert.deepEqual(await page.evaluate(() => window.mailPages), [
+      { providerId: 'gmail', page: 'two-step' }, { providerId: 'gmail', page: 'credential' },
+      { providerId: 'netease', page: 'credential-126' }, { providerId: 'netease', page: 'credential-yeah' },
+      { providerId: 'netease', page: 'credential' },
+    ])
+  })
+
+  checkGmail('mail setup handles invisible address characters and a long formatted paste without reading the clipboard', async (page, address, credential) => {
+    await address.fill('lin\u200b@gmail.co\u200dm')
+    await address.press('Tab')
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    await credential.fill(`abcd${' '.repeat(140)}efgh-ijkl mnop`)
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+    assert.equal(await page.evaluate(() => window.mailCodeNormalized), true)
+    await page.evaluate(() => window.finishConnection(false))
+  })
+
   async function beginConnection(page, address, credential) {
     await address.fill('lin@gmail.com')
     await credential.fill('abcdefghijklmnop')
@@ -857,15 +912,18 @@ export default function register({ check, open, visit }) {
 
   for (const succeeds of [true, false]) {
     checkGmail(`Gmail locks the submitted fields until a delayed ${succeeds ? 'success' : 'failure'}`, async (page, address, credential) => {
-      const paste = page.locator('.mail-connect').getByRole('button', { name: '粘贴' })
+      const hint = page.getByText('按 Ctrl+V（⌘V）粘贴', { exact: true })
       await address.fill('lin@gmail.com')
-      await credential.fill('abcdefghijklmnop')
       await page.evaluate(() => {
+        window.mailClipboardReads = 0
         Object.defineProperty(navigator, 'clipboard', { value: {
-          readText: () => new Promise((resolve) => { window.finishPaste = () => resolve('ponmlkjihgfedcba') }),
+          readText: async () => { window.mailClipboardReads++; throw new Error('denied') },
         } })
       })
-      await paste.click()
+      await hint.click()
+      assert.equal(await credential.evaluate((input) => input === document.activeElement), true)
+      await page.keyboard.insertText('abcdefghijklmnop')
+      assert.equal(await page.locator('.mail-connect').getByRole('button', { name: '粘贴' }).count(), 0)
       const connect = page.getByRole('button', { name: '连接', exact: true })
       if (succeeds) await connect.click()
       else await connect.evaluate((button) => {
@@ -876,9 +934,11 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
       assert.equal(await address.isEditable(), false)
       assert.equal(await credential.isEditable(), false)
-      assert.equal(await paste.isDisabled(), true)
+      assert.equal(await hint.isVisible(), true)
       await page.locator('.mail-connect').evaluate((form) => form.requestSubmit())
-      if (succeeds) await page.evaluate(() => window.finishPaste())
+      await credential.focus()
+      await page.keyboard.insertText('ponmlkjihgfedcba')
+      assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
       assert.equal(await address.inputValue(), 'lin@gmail.com')
       assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
       await page.evaluate((success) => window.finishConnection(success), succeeds)
@@ -886,11 +946,11 @@ export default function register({ check, open, visit }) {
         await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
       } else {
         await page.getByRole('alert').getByText('授权码不正确', { exact: true }).waitFor()
-        await page.evaluate(() => window.finishPaste())
+        assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
         assert.equal(await page.getByRole('alert').textContent(), '授权码不正确')
         assert.equal(await address.inputValue(), 'lin@gmail.com')
         assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
-        assert.equal(await paste.isEnabled(), true)
+        assert.equal(await credential.isEditable(), true)
         assert.equal(await credential.evaluate((input) => input === document.activeElement), true)
         await credential.fill('ponmlkjihgfedcba')
         await address.fill('mei@gmail.com')
@@ -909,7 +969,7 @@ export default function register({ check, open, visit }) {
       await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
       const address = page.getByLabel('邮箱地址')
       const credential = page.getByPlaceholder('16 位应用专用密码')
-      const paste = page.locator('.mail-connect').getByRole('button', { name: '粘贴' })
+      const hint = page.getByText('按 Ctrl+V（⌘V）粘贴', { exact: true })
       const connect = page.getByRole('button', { name: '连接', exact: true })
       const question = page.getByText('这个邮箱由 Google 提供吗？', { exact: true })
       const confirm = page.getByRole('button', { name: '是，由 Google 提供' })
@@ -924,7 +984,8 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await connections(), [])
       assert.equal(await question.isVisible(), true)
       assert.equal(await credential.count(), 0)
-      assert.equal(await paste.count(), 0)
+      assert.equal(await hint.count(), 0)
+      assert.equal(await page.locator('.mail-connect').getByRole('button', { name: '粘贴' }).count(), 0)
       assert.equal(await connect.isDisabled(), true)
       await page.getByRole('button', { name: '修改地址' }).click()
       assert.equal(await address.evaluate((element) => element === document.activeElement), true)
@@ -932,20 +993,22 @@ export default function register({ check, open, visit }) {
       assert.equal(await credential.inputValue(), '')
       assert.equal(await credential.evaluate((element) => element === document.activeElement), true)
 
-      // 只改 @ 前面的字再改回来，也要重问。旧的粘贴结果此时才到，不能替客户填上。
-      await credential.fill('abcdefghijklmnop')
+      // 只改 @ 前面的字再改回来，也要重问，不从剪贴板取回旧密码。
       await page.evaluate(() => {
+        window.mailClipboardReads = 0
         Object.defineProperty(navigator, 'clipboard', { value: {
-          readText: () => new Promise((resolve) => { window.finishPaste = () => resolve('abcdefghijklmnop') }),
+          readText: async () => { window.mailClipboardReads++; return 'abcdefghijklmnop' },
         } })
       })
-      await paste.click()
+      await hint.click()
+      await page.keyboard.insertText('abcdefghijklmnop')
+      assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
       await address.fill('mei@company.example')
       assert.equal(await question.isVisible(), true)
       await address.fill('lin@company.example')
       assert.equal(await question.isVisible(), true)
       await confirm.press('Enter')
-      await page.evaluate(() => window.finishPaste())
+      assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
       assert.equal(await credential.inputValue(), '')
       assert.deepEqual(await connections(), [])
       await credential.fill('abcdefghijklmnop')
@@ -1038,7 +1101,7 @@ export default function register({ check, open, visit }) {
           await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
           await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
           await page.locator('.mail-providers').getByRole('button', { name }).click()
-          await page.getByRole('heading', { name: `获取 ${name}` }).waitFor()
+          await page.getByRole('heading', { name: `获取 ${name === '163 邮箱' ? '网易邮箱' : name}` }).waitFor()
           const hidden = await page.evaluate(() => {
             // 从最上面看起，不替客户滚动。
             const view = document.querySelector('.xm-app-content .xm-scroll-view')
