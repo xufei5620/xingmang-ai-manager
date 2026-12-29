@@ -47,13 +47,54 @@ describe('retryFailedUpdateStep', () => {
 })
 
 describe('redownloadUpdate', () => {
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])('returns a different offer for confirmation (pause before %s, after %s)', async (before, after) => {
+    const failed = snapshot({ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', pausedAfterRollback: before })
+    const offered = snapshot({ phase: 'available', availableVersion: '1.0.2', pausedAfterRollback: after })
+    const api = { checkForUpdates: vi.fn(async () => offered), downloadUpdate: vi.fn(async () => snapshot({ phase: 'downloading' })) }
+    const next = await redownloadUpdate(api, failed)
+    expect(api.checkForUpdates).toHaveBeenCalledOnce()
+    expect(api.downloadUpdate).not.toHaveBeenCalled()
+    expect(next).toEqual({ ...offered, needsDownloadConfirmation: true })
+  })
+
+  it('keeps the replacement actionable when automatic updates are supported', async () => {
+    const failed = snapshot({ phase: 'error', availableVersion: '1.0.1' })
+    const offered = snapshot({ phase: 'available', availableVersion: '1.0.2', autoUpdateSupported: true })
+    const api = { checkForUpdates: vi.fn(async () => offered), downloadUpdate: vi.fn(async () => snapshot()) }
+    await expect(redownloadUpdate(api, failed)).resolves.toMatchObject({ availableVersion: '1.0.2', needsDownloadConfirmation: true })
+    expect(api.downloadUpdate).not.toHaveBeenCalled()
+  })
+
+  it('retries the same version directly even when automatic updates are paused', async () => {
+    const failed = snapshot({ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', pausedAfterRollback: true })
+    const offered = snapshot({ phase: 'available', availableVersion: '1.0.1', pausedAfterRollback: true })
+    const downloading = snapshot({ ...offered, phase: 'downloading' })
+    const api = { checkForUpdates: vi.fn(async () => offered), downloadUpdate: vi.fn(async () => downloading) }
+    await expect(redownloadUpdate(api, failed)).resolves.toBe(downloading)
+    expect(api.checkForUpdates).toHaveBeenCalledOnce()
+    expect(api.downloadUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('respects an explicit confirmation request even if the version matches', async () => {
+    const failed = snapshot({ phase: 'error', failedStep: 'download', availableVersion: '1.0.1' })
+    const offered = snapshot({ phase: 'available', availableVersion: '1.0.1', needsDownloadConfirmation: true })
+    const api = { checkForUpdates: vi.fn(async () => offered), downloadUpdate: vi.fn(async () => snapshot()) }
+    await expect(redownloadUpdate(api, failed)).resolves.toBe(offered)
+    expect(api.downloadUpdate).not.toHaveBeenCalled()
+  })
+
   it('re-checks before downloading so a rejected package has something to fetch', async () => {
     const downloading = snapshot({ phase: 'downloading', availableVersion: '0.2.13' })
     const api = {
       checkForUpdates: vi.fn(async () => snapshot({ phase: 'available', availableVersion: '0.2.13' })),
       downloadUpdate: vi.fn(async () => downloading),
     }
-    await expect(redownloadUpdate(api)).resolves.toBe(downloading)
+    await expect(redownloadUpdate(api, snapshot({ phase: 'error', availableVersion: '0.2.13' }))).resolves.toBe(downloading)
     expect(api.checkForUpdates).toHaveBeenCalledOnce()
     expect(api.downloadUpdate).toHaveBeenCalledOnce()
   })
@@ -61,14 +102,14 @@ describe('redownloadUpdate', () => {
   it('stops at the check when nothing is offered any more', async () => {
     const failed = snapshot({ phase: 'error', error: { code: 'ENOTFOUND', message: '连不上' }, failedStep: 'check' })
     const api = { checkForUpdates: vi.fn(async () => failed), downloadUpdate: vi.fn(async () => snapshot()) }
-    await expect(redownloadUpdate(api)).resolves.toBe(failed)
+    await expect(redownloadUpdate(api, snapshot({ phase: 'error' }))).resolves.toBe(failed)
     expect(api.downloadUpdate).not.toHaveBeenCalled()
   })
 
   it('never downloads an available candidate that is below requiredVersion', async () => {
     const below = snapshot({ phase: 'available', availableVersion: '1.0.2', requiredVersion: '1.0.3' })
     const api = { checkForUpdates: vi.fn(async () => below), downloadUpdate: vi.fn(async () => snapshot()) }
-    await expect(redownloadUpdate(api)).resolves.toBe(below)
+    await expect(redownloadUpdate(api, snapshot({ phase: 'error', availableVersion: '1.0.2' }))).resolves.toBe(below)
     expect(api.downloadUpdate).not.toHaveBeenCalled()
   })
 })

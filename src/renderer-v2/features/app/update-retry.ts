@@ -29,11 +29,14 @@ interface UpdateRetryApi {
   downloadUpdate: () => Promise<UpdateSnapshot>
 }
 
-export async function redownloadUpdate(api: UpdateRetryApi): Promise<UpdateSnapshot> {
+export async function redownloadUpdate(api: UpdateRetryApi, previous: UpdateSnapshot | null): Promise<UpdateSnapshot> {
   const checked = await api.checkForUpdates()
-  return checked.phase === 'available' && !isUpdateBelowRequiredVersion(checked)
-    ? api.downloadUpdate()
-    : checked
+  if (checked.phase !== 'available' || isUpdateBelowRequiredVersion(checked) || checked.needsDownloadConfirmation) return checked
+  // “重新下载”只同意刚才失败的那一版。换版后即使开着自动下载，气泡也要给出手动确认入口。
+  if (!checked.availableVersion || checked.availableVersion !== previous?.availableVersion) {
+    return { ...checked, needsDownloadConfirmation: true }
+  }
+  return api.downloadUpdate()
 }
 
 /**

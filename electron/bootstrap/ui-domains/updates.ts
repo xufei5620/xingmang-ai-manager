@@ -134,11 +134,15 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
   /** 有没做完的活要先问客户；问着的时候又点，不再问第二遍。 */
   let asking = false
 
-  async function install(): Promise<void> {
+  async function install(version: string): Promise<void> {
     if (asking) return
     asking = true
     try {
-      await installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed)
+      await installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed, (current) => {
+        // 新状态可能在系统询问仍打开时就发过了，答应后还要解释这一次为什么没有安装。
+        const snapshot = buildUiUpdateSnapshot(current)
+        for (const listener of listeners) listener({ type: 'update-changed', snapshot, installChangedFrom: version })
+      })
     } finally {
       asking = false
     }
@@ -165,12 +169,17 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         const ignoreDiskSpace = Boolean(selected.diskShortfall)
         return start('ui.download.failed', () => updater.download({ ignoreDiskSpace }))
       },
-      install: async () => {
+      install: async ({ version }) => {
         const selected = updater.getState()
-        if (selected.phase !== 'downloaded') return refuse('更新尚未下载完成')
         const outdated = outdatedState(selected)
         if (outdated) return refuse(outdated.blockedMessage ?? '已下载的版本过低，请重新检查更新。', !outdated.blockedMessage)
-        return start('ui.install.failed', install)
+        if (selected.availableVersion !== version) {
+          return refuse(selected.availableVersion
+            ? `更新已换成 ${selected.availableVersion}，请核对后重新点击安装`
+            : '原来的更新已不能安装，请重新检查更新。')
+        }
+        if (selected.phase !== 'downloaded') return refuse('更新尚未下载完成')
+        return start('ui.install.failed', () => install(version))
       },
       subscribe(listener) {
         listeners.add(listener)

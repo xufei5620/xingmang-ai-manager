@@ -1593,7 +1593,7 @@ export default function register({ check, open, visit }) {
     await readTheQuestion(page)
     await question.getByRole('button', { name: '立即重启' }).click()
     await question.waitFor({ state: 'detached' })
-    assert.deepEqual(await called(page, 'install'), [[]])
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
   })
 
   check('an update that would not install from the sidebar opens the page that says why', async (page) => {
@@ -1603,7 +1603,7 @@ export default function register({ check, open, visit }) {
     await restart.waitFor()
     await readTheQuestion(page)
     await restart.click()
-    assert.deepEqual(await called(page, 'install'), [[]])
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', failedStep: 'install', message: '安装程序被系统拦下' }))
     await settings(page).getByText('安装程序被系统拦下').waitFor()
     assert.equal(await restart.count(), 0)
@@ -1616,7 +1616,7 @@ export default function register({ check, open, visit }) {
     await restart.waitFor()
     await readTheQuestion(page)
     await restart.click()
-    assert.deepEqual(await called(page, 'install'), [[]])
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', version: '1.0.1', message: '未找到已下载的安装包，可能已被清理软件删除。' }))
     await settings(page).getByText('未找到已下载的安装包').waitFor()
     await settings(page).getByRole('button', { name: '重新下载' }).click()
@@ -1664,6 +1664,46 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '重启更新', exact: true }).click()
     await swapWhileAsked('1.0.4')
     assert.deepEqual(await called(page, 'install'), [])
+  })
+
+  check('a reinstall waits for a fresh click if the version changed during the unsaved text question', async (page) => {
+    await openHost(page, { domains: ['avatars', 'bots', 'settings', 'updates'], failedDomains: ['access'] })
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await page.getByRole('textbox', { name: '描述 Bot 的任务' }).fill('每周一整理报表')
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', failedStep: 'install', version: '1.0.1', message: '安装未完成' }))
+    await page.getByRole('button', { name: '版本 1.0.0' }).click()
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    const discard = async () => {
+      await question.waitFor()
+      await readTheQuestion(page)
+      await question.getByRole('button', { name: '不保存' }).click()
+      await question.waitFor({ state: 'detached' })
+    }
+    await settings(page).getByRole('button', { name: '重新安装' }).click()
+    await question.waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'ready', version: '1.0.2' }))
+    await discard()
+    assert.deepEqual(await called(page, 'install'), [])
+    await page.getByText('更新已换成 1.0.2，请重新点击“重启更新”').waitFor()
+    await settings(page).getByRole('button', { name: '重启更新', exact: true }).click()
+    await discard()
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.2' }]])
+  })
+
+  check('an interrupted reinstall explains the new version once and leaves outdated packages for a check', async (page) => {
+    await openSettings(page, {}, '版本更新')
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'failed', failedStep: 'install', version: '1.0.1', message: '安装未完成' }))
+    await settings(page).getByRole('button', { name: '重新安装' }).click()
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
+    await page.evaluate(() => window.fakeHost.emit('updates', {
+      type: 'update-changed', installChangedFrom: '1.0.1',
+      snapshot: { state: { status: 'ready', version: '1.0.2' }, currentVersion: '1.0.0', releases: [], required: false, needsSystemInstaller: false, installNote: null },
+    }))
+    await page.getByText('更新已换成 1.0.2，请重新点击“重启更新”').waitFor()
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'outdated', version: '1.0.2' }))
+    await settings(page).getByRole('button', { name: '检查更新', exact: true }).click()
+    assert.deepEqual(await called(page, 'check'), [[]])
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
   })
 
   check('the version in the corner opens the update page, and a failed download stays quiet', async (page) => {
