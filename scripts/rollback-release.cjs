@@ -135,7 +135,16 @@ function covers(platforms, platform) {
     || ['x64', 'arm64'].every((arch) => platforms.includes(platform + '-' + arch))
 }
 
-function withdrawal(status, version, platforms) {
+// 撤回坏版本要覆盖整份清单，退回的目标则只要有一种安装包被撤回就不能用。
+// Windows 只发 x64，Mac 两种芯片共用一份清单，Linux 两种架构分别发布。
+function targetBlocked(platform, blocked) {
+  if (!blocked) return true
+  if (platform === 'mac') return blocked.some((name) => name === 'mac' || name.startsWith('mac-'))
+  const pkg = platform === 'windows' ? 'windows-x64' : platform
+  return blocked.includes(pkg) || blocked.includes(pkg.split('-')[0])
+}
+
+function withdrawal(status, version, platforms, { site, target }) {
   const { applyBadVersions, validReleasePlatforms } = require('./service-status.cjs')
   const versions = status.badVersions ?? []
   const scopes = status.badVersionPlatforms ?? {}
@@ -143,6 +152,11 @@ function withdrawal(status, version, platforms) {
     && typeof scopes === 'object' && !Array.isArray(scopes), '撤回名单格式不明，停止回退')
   for (const [v, names] of Object.entries(scopes)) {
     check(versions.includes(v) && validReleasePlatforms(names), '撤回范围不明，停止回退')
+  }
+  if (versions.includes(target)) {
+    const blocked = validReleasePlatforms(scopes[target])
+    const conflict = platforms.find((platform) => targetBlocked(platform, blocked))
+    check(!conflict, `回退目标 ${target} 已在 ${site}/${conflict} 撤回，请核对目标版本和平台，停止回退`)
   }
   const existing = validReleasePlatforms(scopes[version])
   if (versions.includes(version) && (!existing || platforms.every((p) => covers(existing, p)))) return null
@@ -156,7 +170,7 @@ function withdrawal(status, version, platforms) {
   }
 }
 
-function prepareLegacyStatus(current, withdrawn, alreadySigned) {
+function prepareLegacyStatus(current, withdrawn, alreadySigned, destination) {
   const tokens = withdrawn.trim().split(/\s+/)
   const version = requirePlainVersion(tokens[0].split('@')[0], '撤回版本')
   check(compareReleaseVersions(version, '1.0.0') < 0 && compareReleaseVersions(version, '0.2.20') >= 0,
@@ -167,7 +181,7 @@ function prepareLegacyStatus(current, withdrawn, alreadySigned) {
       '旧版撤回必须指定同一版本和明确的平台')
     return platform
   })
-  const next = withdrawal(current, version, platforms)
+  const next = withdrawal(current, version, platforms, destination)
   if (!next && alreadySigned) return null
   return { ...(next ?? current), updatedAt: new Date().toISOString() }
 }
@@ -249,7 +263,7 @@ async function rollbackBatch({ record, scope, io }) {
     }
     io.verifyStatus(status)
     if (restored.length) {
-      check(!withdrawal(status, badVersion, restored.map((p) => p.platform)), key + ' 已恢复但缺少撤回保护，转人工处理')
+      check(!withdrawal(status, badVersion, restored.map((p) => p.platform), { site, target }), key + ' 已恢复但缺少撤回保护，转人工处理')
       for (const p of restored) feeds.add(p.key)
     }
     if (!hits.length) continue
@@ -260,7 +274,7 @@ async function rollbackBatch({ record, scope, io }) {
       check(allowed && !platforms.some((p) => allowed.some((v) => v === p || v.startsWith(p + '-') || p.startsWith(v + '-'))),
         key + ' 最低版本与退回范围冲突')
     }
-    const next = withdrawal(status, badVersion, platforms)
+    const next = withdrawal(status, badVersion, platforms, { site, target })
     if (next) changes.push({ key, next, original: baseline })
     audit({ key, platforms, action: next ? 'withdraw' : 'protected' })
   }
@@ -430,9 +444,20 @@ async function main(argv) {
     const { parseCurrentStatus } = require('./service-status.cjs')
     const { inspectStatusSignature } = require('./service-status-signature.cjs')
     const { readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
-    const current = parseCurrentStatus(fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null)
-    const signed = options.seed !== 'yes' && inspectStatusSignature(current, readPinnedPublicKeys()) === 'signed'
-    const next = prepareLegacyStatus(current, options.withdrawn, signed)
+    const { site } = options
+    check(site === 'xm' || site === 'api', '请选择要退回的站点')
+    const target = requirePlainVersion(options.target, '回退目标')
+    const text = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
+    const current = parseCurrentStatus(text)
+    const signature = text === null ? null : inspectStatusSignature(current, readPinnedPublicKeys())
+    const seeded = options.seed === 'yes'
+    const next = prepareLegacyStatus(current, options.withdrawn, !seeded && signature === 'signed', { site, target })
+    if (signature === 'unsigned' || signature === 'signature') {
+      const source = seeded ? '历史站沿用的星芒站' : site === 'api' ? '历史站' : '星芒站'
+      const reason = signature === 'unsigned' ? '还没有发布者签名' : '跟发布者签名对不上'
+      // 工作流用命令替换读取 stdout 的 sign / protected，提醒要单独送到日志。
+      console.warn(`::warning::${source}状态文件中的撤回名单、分批放量和最低版本${reason}，本次将重新签名，请核对这些设置。`)
+    }
     if (next) fs.writeFileSync(options.output, JSON.stringify(next, null, 2) + '\n')
     console.log(next ? 'sign' : 'protected')
     return

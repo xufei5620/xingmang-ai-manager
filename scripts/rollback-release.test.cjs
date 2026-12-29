@@ -1049,6 +1049,54 @@ test('requires valid protection after restoration and rejects malformed or confl
   assert.deepEqual(f.writes, [])
 })
 
+function withdrawTarget(f, site, platforms) {
+  const key = site + '/service-status.json'
+  const status = f.bodyOf(key)
+  status.badVersions.push(f.record.target)
+  if (platforms) status.badVersionPlatforms[f.record.target] = platforms
+  f.record.statuses[site] = f.put(key, 'status-' + site, JSON.stringify(status))
+}
+
+test('refuses a withdrawn rollback target at either site before signing or writing any part of the batch', async () => {
+  for (const site of ['xm', 'api']) {
+    for (const [platform, scopes] of [
+      ['windows', [null, ['windows'], ['windows-x64']]],
+      ['mac', [null, ['mac'], [' Mac-X64 '], ['linux', 'mac-arm64']]],
+    ]) {
+      for (const blocked of scopes) {
+        const f = batchFixture()
+        withdrawTarget(f, site, blocked)
+        const scope = [site + '/' + platform, site === 'xm' ? 'api/mac' : 'xm/windows']
+        f.io.sign = () => assert.fail('must check both sites before signing')
+        await assert.rejects(f.run(scope), /0\.2\.28.*撤回/)
+        assert.deepEqual(f.writes, [])
+      }
+    }
+  }
+})
+
+test('keeps unrelated target withdrawals intact and checks again when the selection grows', async () => {
+  const f = batchFixture()
+  withdrawTarget(f, 'api', ['mac-arm64'])
+  await f.run(['xm/mac', 'api/windows'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', 'api/service-status.json', 'xm/latest-mac.yml', 'api/latest.yml'])
+  assert.deepEqual(f.bodyOf('api/service-status.json').badVersionPlatforms['0.2.28'], ['mac-arm64'])
+  f.writes.length = 0
+  await f.run(['api/windows'])
+  await assert.rejects(f.run(['api/mac']), /0\.2\.28.*撤回/)
+  assert.deepEqual(f.writes, [])
+})
+
+test('rejects a previously restored but withdrawn target on a no-op retry', async () => {
+  const f = batchFixture()
+  await f.run(['xm/windows'])
+  // 复用真实回执，模拟旧作业已经恢复了清单，但状态里仍撤回目标版本。
+  withdrawTarget(f, 'xm', ['windows'])
+  f.writes.length = 0
+  await assert.rejects(f.run(['xm/windows']), /0\.2\.28.*撤回/)
+  assert.deepEqual(f.writes, [])
+})
+
 test('uses origin bytes, identity and the exact If-Match validator and never falls back to an unconditional put', () => {
   const { createOrigin } = require('./rollback-release.cjs')
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-r2-fake-'))
@@ -1092,18 +1140,33 @@ test('verifies the exact served bytes on retried requests, including length and 
 
 test('never signs or refreshes an already covered legacy withdrawal and refuses bare or mixed versions', () => {
   const { prepareLegacyStatus } = require('./rollback-release.cjs')
+  const destination = { site: 'xm', target: '0.2.26' }
   const current = { badVersions: ['0.2.27'], badVersionPlatforms: { '0.2.27': ['mac'] }, updatedAt: '2026-01-01T00:00:00.000Z' }
-  assert.equal(prepareLegacyStatus(current, '0.2.27@mac ', true), null)
-  assert.equal(prepareLegacyStatus({ badVersions: ['0.2.27'] }, '0.2.27@mac ', true), null)
-  assert.deepEqual(prepareLegacyStatus(current, '0.2.27@mac 0.2.27@windows ', true).badVersionPlatforms['0.2.27'], ['mac', 'windows'])
-  assert.ok(prepareLegacyStatus(current, '0.2.27@mac ', false))
+  assert.equal(prepareLegacyStatus(current, '0.2.27@mac ', true, destination), null)
+  assert.equal(prepareLegacyStatus({ badVersions: ['0.2.27'] }, '0.2.27@mac ', true, destination), null)
+  assert.deepEqual(prepareLegacyStatus(current, '0.2.27@mac 0.2.27@windows ', true, destination).badVersionPlatforms['0.2.27'], ['mac', 'windows'])
+  assert.ok(prepareLegacyStatus(current, '0.2.27@mac ', false, destination))
   for (const invalid of ['0.2.27', '0.2.27@win', '0.2.27@mac 0.2.26@windows', '1.0.0@mac']) {
-    assert.throws(() => prepareLegacyStatus(current, invalid, true), RollbackInputError)
+    assert.throws(() => prepareLegacyStatus(current, invalid, true, destination), RollbackInputError)
   }
 })
 
+test('checks the planned legacy target even when protected and distinguishes Linux packages', () => {
+  const { prepareLegacyStatus } = require('./rollback-release.cjs')
+  const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
+  const step = workflow.jobs.rollback.steps.find((entry) => /Withdraw the live version/.test(String(entry.name)))
+  const destination = { site: 'xm', target: '0.2.26' }
+  const prepare = (scope) => prepareLegacyStatus({
+    badVersions: ['0.2.26', '0.2.27'], badVersionPlatforms: { '0.2.26': [scope] },
+  }, '0.2.27@linux-arm64', true, destination)
+  assert.equal(prepare('linux-x64'), null)
+  assert.throws(() => prepare('linux-arm64'), /0\.2\.26.*撤回/)
+  assert.throws(() => prepare('linux'), /0\.2\.26.*撤回/)
+  assert.equal(step.env.TARGET, '${{ steps.plan.outputs.target }}')
+})
 
-function runWithdrawStep({ sites, withdrawn = '', historyWithdrawn = '', live = null, historyLive = null }) {
+
+function runWithdrawStep({ sites, withdrawn = '', historyWithdrawn = '', live = null, historyLive = null, simulateSigning = false }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const job = workflow.jobs.rollback
   const step = job.steps.find((entry) => /Withdraw the live version/.test(String(entry.name)))
@@ -1118,9 +1181,22 @@ function runWithdrawStep({ sites, withdrawn = '', historyWithdrawn = '', live = 
     for (const name of ['rollback-release.cjs', 'service-status.cjs', 'service-status-signature.cjs', 'update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs', 'merge-macos-free-artifacts.cjs']) {
       fs.copyFileSync(path.join(root, 'scripts', name), path.join(scripts, name))
     }
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-    const pinned = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
-    fs.writeFileSync(path.join(electron, 'update-package-signature.ts'), `// update-signing-keys:begin\nexport const keys = [\n  '${pinned}',\n]\n// update-signing-keys:end\n`)
+    const signingEnv = {}
+    if (simulateSigning) {
+      // 缺签、错签走原检查，只模拟验签通过和签发时刻。实际 Bash 步骤不能吞掉警告。
+      fs.writeFileSync(path.join(scripts, 'update-manifest-signature.cjs'), 'exports.readPinnedPublicKeys = () => []\n')
+      fs.writeFileSync(path.join(scripts, 'service-status-signature.cjs'), `
+const real = require(${JSON.stringify(require.resolve('./service-status-signature.cjs'))})
+exports.inspectStatusSignature = (status, keys) => status[real.SIGNATURE_FIELD] === 'signed'
+  ? 'signed' : real.inspectStatusSignature(status, keys)
+if (require.main === module && process.argv[2] === 'sign') console.log('sign ' + process.argv[4])
+`)
+    } else {
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+      const pinned = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+      fs.writeFileSync(path.join(electron, 'update-package-signature.ts'), `// update-signing-keys:begin\nexport const keys = [\n  '${pinned}',\n]\n// update-signing-keys:end\n`)
+      signingEnv.XINGMANG_UPDATE_SIGNING_KEY = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+    }
     if (live) fs.writeFileSync(path.join(served, 'xingmang-manager', 'service-status.json'), JSON.stringify(live))
     if (historyLive) fs.writeFileSync(path.join(served, 'xingmang-manager-api', 'service-status.json'), JSON.stringify(historyLive))
     fs.writeFileSync(path.join(bin, 'curl'), `#!/bin/bash
@@ -1139,7 +1215,8 @@ mkdir -p uploaded/"$(dirname "$key")"
 cp "$3" uploaded/"$key"
 `)
     for (const name of ['curl', 'aws']) fs.chmodSync(path.join(bin, name), 0o755)
-    const offlineWithdraw = `curl() { /bin/bash ./bin/curl "$@"; }
+    const offlineWithdraw = `exec 2>&1
+curl() { /bin/bash ./bin/curl "$@"; }
 aws() { /bin/bash ./bin/aws "$@"; }
 node() { "$TEST_NODE" "$@"; }
 ${step.run}`
@@ -1160,7 +1237,8 @@ ${step.run}`
         API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
         WITHDRAWN: withdrawn,
         API_WITHDRAWN: historyWithdrawn,
-        XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
+        TARGET: '0.2.26',
+        ...signingEnv,
       },
     })
     const files = {}
@@ -1173,6 +1251,47 @@ ${step.run}`
     fs.rmSync(workspace, { recursive: true, force: true })
   }
 }
+
+test('shows each legacy signature warning in the workflow log before signing, including a borrowed status', planOnly, () => {
+  const both = runWithdrawStep({
+    sites: 'xm api', withdrawn: '0.2.27@windows', historyWithdrawn: '0.2.27@mac', simulateSigning: true,
+    live: {}, historyLive: { [SIGNATURE_FIELD]: 'invalid' },
+  })
+  assert.equal(both.status, 0, both.log)
+  const beforeSigning = both.log.split(/^sign /m)[0]
+  assert.match(beforeSigning, /^::warning::星芒站.*没有发布者签名/m)
+  assert.match(beforeSigning, /^::warning::历史站.*发布者签名对不上/m)
+  assert.match(both.log, /^sign .*xm\/service-status\.json\nsign .*api\/service-status\.json/m)
+  const seeded = runWithdrawStep({
+    sites: 'api', historyWithdrawn: '0.2.27@mac', simulateSigning: true, live: { [SIGNATURE_FIELD]: 'invalid' },
+  })
+  assert.equal(seeded.status, 0, seeded.log)
+  assert.match(seeded.log, /^::warning::历史站.*星芒站.*发布者签名对不上.*\nsign .*api\/service-status\.json/m)
+})
+
+test('does not warn for valid or missing legacy status and still copies a signed seed', planOnly, () => {
+  const covered = { badVersions: ['0.2.27'], [SIGNATURE_FIELD]: 'signed' }
+  const both = runWithdrawStep({
+    sites: 'xm api', withdrawn: '0.2.27@windows', historyWithdrawn: '0.2.27@mac', simulateSigning: true, live: covered,
+  })
+  assert.equal(both.status, 0, both.log)
+  assert.doesNotMatch(both.log, /::warning::/)
+  assert.deepEqual(Object.keys(both.files), ['xingmang-manager-api'])
+  const blank = runWithdrawStep({ sites: 'api', historyWithdrawn: '0.2.27@mac', simulateSigning: true })
+  assert.equal(blank.status, 0, blank.log)
+  assert.doesNotMatch(blank.log, /::warning::/)
+})
+
+test('rejects a withdrawn legacy target before uploading either status, including a borrowed withdrawal', planOnly, () => {
+  const live = { badVersions: ['0.2.26'], badVersionPlatforms: { '0.2.26': ['mac-arm64'] } }
+  const result = runWithdrawStep({
+    sites: 'xm api', withdrawn: '0.2.27@windows', historyWithdrawn: '0.2.27@mac', simulateSigning: true, live,
+  })
+  assert.notEqual(result.status, 0)
+  assert.match(result.log, /0\.2\.26.*撤回/)
+  assert.doesNotMatch(result.log, /^sign /m)
+  assert.deepEqual(result.files, {})
+})
 
 test('each site withdraws the bad version in its own status file and a site with nothing to roll back is left alone', planOnly, () => {
   const live = { badVersions: ['0.2.5'], minimumVersion: '0.2.3' }

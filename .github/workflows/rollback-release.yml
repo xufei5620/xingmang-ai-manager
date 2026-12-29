@@ -296,6 +296,7 @@ jobs:
           API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           WITHDRAWN: ${{ steps.plan.outputs.withdrawn }}
           API_WITHDRAWN: ${{ steps.plan.outputs.api_withdrawn }}
+          TARGET: ${{ steps.plan.outputs.target }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
@@ -329,14 +330,17 @@ jobs:
                 *) echo "::error::历史站线上还没有状态文件、要照星芒站那份抄，可读取星芒站线上状态文件失败（HTTP $code），这次不改"; exit 1 ;;
               esac
             fi
-            action=$(node scripts/rollback-release.cjs legacy-status --seed "$seed" \
+            action=$(node scripts/rollback-release.cjs legacy-status --site "$site" --target "$TARGET" --seed "$seed" \
               --current "$RUNNER_TEMP/$site/current.json" \
               --output "$RUNNER_TEMP/$site/service-status.json" \
               --withdrawn "$withdrawn")
             if [ "$action" = protected ]; then echo "${label}已撤回指定平台，保留原签名和时间"; continue; fi
             [ "$action" = sign ] || exit 1
-            node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/$site/service-status.json"
             changed="$changed $site"
+          done
+          # 两站都核过目标版本、报完原状态的警告，再开始签名。任何一站出错都不上传。
+          for site in $changed; do
+            node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/$site/service-status.json"
           done
           for site in $changed; do
             case "$site" in
