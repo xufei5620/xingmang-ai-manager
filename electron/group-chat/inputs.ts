@@ -182,8 +182,11 @@ export function parseStartInput(value: unknown): Required<GroupChatStartInput> {
   }
 }
 
-export function parseFollowUpInput(value: unknown): Required<GroupChatFollowUpInput> {
+export function parseFollowUpInput(value: unknown): GroupChatFollowUpInput & Required<Pick<GroupChatFollowUpInput, 'references' | 'attachments'>> {
   const input = record(value)
+  const ids = input.replacePreviewIds
+  if (ids !== undefined && (!Array.isArray(ids) || !ids.length || ids.length > groupChatLimits.members
+    || !ids.every(isGroupId) || new Set(ids).size !== ids.length)) return fail()
   return {
     groupId: parseGroupId(input.groupId),
     clientRequestId: requestId(input.clientRequestId),
@@ -191,6 +194,7 @@ export function parseFollowUpInput(value: unknown): Required<GroupChatFollowUpIn
     providerIds: providerIds(input.providerIds),
     references: references(input.references),
     attachments: attachments(input.attachments),
+    ...(ids === undefined ? {} : { replacePreviewIds: [...ids] }),
   }
 }
 

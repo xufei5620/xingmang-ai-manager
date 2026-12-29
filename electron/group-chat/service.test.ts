@@ -283,6 +283,63 @@ describe('sending to several AIs at once', () => {
     expect(port.stops).toHaveLength(1)
   })
 
+  it.each(['stopped', 'failed'] as const)('keeps the original question and image when an unconfirmed %s event beats the send result', async (type) => {
+    const photo = { attachmentId: 'photo-1', name: '花.jpg', kind: 'image', sizeBytes: 9 }
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { a: '初稿' })
+    await untilStates(groupId, { codex: 'ready' })
+    port.outcome = (send) => {
+      if (type === 'stopped') port.emit(send, { type, hasProgress: true, sendUnconfirmed: true })
+      else port.emit(send, { type, hasProgress: true, sendUnconfirmed: true, failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+      return { status: 'unknown' }
+    }
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '参考这张图', attachments: [photo], providerIds: ['codex'] }))
+    await until(() => expect(service.runningCount()).toBe(0))
+    const member = (await view(groupId)).members[0]
+    expect(member.failure?.code).toBe('SEND_UNCONFIRMED')
+    expect(member.failure?.customerMessage).toContain('重复')
+    await reopen(groupId)
+    expect(port.sends).toHaveLength(2)
+    port.outcome = null
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(3))
+    expect(port.last('codex').text).toMatch(/^参考这张图\n\n这段话可能已经发过一次。/)
+    expect(port.last('codex').attachments).toEqual([photo])
+  })
+
+  it('does not treat waiting for a tool to exit as a receipt when a group restarts', async () => {
+    port.confirmStops = false
+    port.outcome = (send) => {
+      port.emit(send, { type: 'activity', label: '等待退出', sendUnconfirmed: true })
+      return { status: 'unknown' }
+    }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    await until(async () => {
+      const [member] = (await view(groupId)).members
+      expect(member.stopUnconfirmed || member.activity === '等待退出').toBe(true)
+    })
+    await service.prepareToQuit()
+    service.dispose()
+    service = createService()
+    const [member] = (await view(groupId)).members
+    expect(member.failure?.code).toBe('SEND_UNCONFIRMED')
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('trusts a matching acceptance that arrives after a provisional stop', async () => {
+    port.outcome = (send) => {
+      port.emit(send, { type: 'stopped', hasProgress: true, sendUnconfirmed: true })
+      return { status: 'accepted', turnId: send.turnId }
+    }
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'] })))
+    const stopped = await untilStates(groupId, { codex: 'stopped' })
+    expect(stopped.members[0].failure).toBeNull()
+    port.outcome = null
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toBe('继续')
+  })
+
   it('only continues when the tool turned out to have the request while it was being stopped', async () => {
     port.outcome = () => { throw new Error('pipe closed') }
     let closeStop: (result: { closed: boolean }) => void = () => undefined
@@ -1006,6 +1063,93 @@ describe('versions', () => {
     data(await service.followUp({ groupId, clientRequestId: nextRequest(), text, providerIds }))
     await until(() => expect(port.sends).toHaveLength(sent + providerIds.length))
   }
+
+  async function twoSavedVersions() {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'a.txt': '第一版' })
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '再改', ['codex'])
+    port.finish('codex', { 'a.txt': '第二版' })
+    await untilStates(groupId, { codex: 'ready' })
+    return { groupId, providerId: 'codex' }
+  }
+
+  async function stopWithUnfinishedFiles() {
+    const target = await twoSavedVersions()
+    await followUp(target.groupId, '加上标题', ['codex'])
+    const file = path.join(port.workFolder('codex'), 'a.txt')
+    fs.writeFileSync(file, '标题写了一半')
+    data(await service.stop(target))
+    await untilStates(target.groupId, { codex: 'stopped' })
+    return { target, file }
+  }
+
+  it.each([1, 2])('resumes unfinished files after browsing version %i and reopening', async (version) => {
+    const { target, file } = await stopWithUnfinishedFiles()
+    data(await service.selectVersion({ ...target, version: 1 }))
+    if (version === 2) data(await service.selectVersion({ ...target, version }))
+    await reopen(target.groupId)
+    expect((await view(target.groupId)).members[0].currentVersion).toBe(version)
+    data(await service.resume({ ...target, clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(4))
+    expect(fs.readFileSync(file, 'utf8')).toBe('标题写了一半')
+    expect(port.last('codex').text).toBe('继续')
+  })
+
+  it('requires a fresh confirmation to discard unfinished files for the selected version', async () => {
+    const { target, file } = await stopWithUnfinishedFiles()
+    const choose = async (version: number) => data(await service.selectVersion({ ...target, version })).members[0].replacePreviewId
+    const old = await choose(1)
+    expect(old).toEqual(expect.any(String))
+    const send = (replacePreviewIds?: unknown) => service.followUp({
+      groupId: target.groupId, clientRequestId: nextRequest(), text: '换个标题', providerIds: ['codex'], replacePreviewIds,
+    })
+    expect(await send()).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(await send(['../bad'])).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    const current = await choose(2)
+    expect(await send([old])).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(port.sends).toHaveLength(3)
+    expect(fs.readFileSync(file, 'utf8')).toBe('标题写了一半')
+    data(await send([current]))
+    await until(() => expect(port.sends).toHaveLength(4))
+    expect(fs.readFileSync(file, 'utf8')).toBe('第二版')
+    expect(port.last('codex').text).toContain('第 2 版')
+  })
+
+  it('remembers the restored version until the next request actually reaches the tool', async () => {
+    const target = await twoSavedVersions()
+    data(await service.selectVersion({ ...target, version: 1 }))
+    port.outcome = () => ({ status: 'rejected', failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+    await followUp(target.groupId, '没有送达', ['codex'])
+    await untilStates(target.groupId, { codex: 'failed' })
+    await reopen(target.groupId)
+    port.outcome = null
+    await followUp(target.groupId, '另提要求', ['codex'])
+    expect(port.last('codex').text).toContain('第 1 版')
+    port.finish('codex', { 'a.txt': '新标题' })
+    await untilStates(target.groupId, { codex: 'ready' })
+    await followUp(target.groupId, '再加一句', ['codex'])
+    expect(port.last('codex').text).toBe('再加一句')
+  })
+
+  it('forgets a preview when retrying a finished version save without sending again', async () => {
+    const target = await twoSavedVersions()
+    await followUp(target.groupId, '加上标题', ['codex'])
+    const full = vi.spyOn(fs.promises, 'copyFile').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    try {
+      port.finish('codex', { 'a.txt': '有标题的第三版' })
+      await untilStates(target.groupId, { codex: 'failed' })
+    } finally {
+      full.mockRestore()
+    }
+    data(await service.selectVersion({ ...target, version: 1 }))
+    data(await service.resume({ ...target, clientRequestId: nextRequest() }))
+    expect((await untilStates(target.groupId, { codex: 'ready' })).members[0].currentVersion).toBe(3)
+    expect(port.sends).toHaveLength(3)
+    await followUp(target.groupId, '再加一句', ['codex'])
+    expect(fs.readFileSync(path.join(port.workFolder('codex'), 'a.txt'), 'utf8')).toBe('有标题的第三版')
+    expect(port.last('codex').text).toBe('再加一句')
+  })
 
   async function answersOf(groupId: string, round: number) {
     return Object.fromEntries(data(await service.readRound({ groupId, round })).answers.map(({ providerId, text }) => [providerId, text]))
@@ -1874,6 +2018,58 @@ describe('writing a version into the project', () => {
     expect(data(await undoAsShown(groupId)).group).toMatchObject({ unrestoredFiles: [], adoption: null })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
     data(await service.deleteGroup({ groupId }))
+  })
+
+  it('keeps a partially undone adoption visible and protects its backup until the busy file is restored', async () => {
+    const { groupId, project, page } = await twoVersions({ 'extra.css': 'new' })
+    data(await adoptVersion(groupId, 'codex'))
+    const { previewId } = data(await service.previewUndo({ groupId }))
+    const rename = fs.promises.rename
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === page) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return rename(from, to)
+    })
+    try {
+      const result = data(await service.undoAdoption({ groupId, previewId }))
+      expect(result).toMatchObject({ restored: 1, blocked: ['index.html'] })
+      expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(false)
+      const notice = { unrestoredFiles: ['index.html'], unrestoredReason: 'busy', unrestoredNoticeId: expect.any(String) }
+      expect(result.group).toMatchObject(notice)
+      await reopen(groupId)
+      expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+      await until(async () => expect(await view(groupId)).toMatchObject(notice))
+      expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+      expect(await service.deleteGroup({ groupId })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+      expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    } finally {
+      busy.mockRestore()
+    }
+    expect(data(await undoAsShown(groupId)).group).toMatchObject({ unrestoredFiles: [], adoption: null })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    data(await service.deleteGroup({ groupId }))
+  })
+
+  it('requires another preview for a backup that was already unreadable before a partial undo', async () => {
+    const { groupId, page } = await twoVersions({ 'extra.css': 'new' })
+    data(await adoptVersion(groupId, 'codex'))
+    const records = path.join(root, 'data', 'xm-7', groupId, 'adoptions')
+    const folder = path.join(records, fs.readdirSync(records)[0], 'backup')
+    const backup = path.join(folder, fs.readdirSync(folder)[0])
+    fs.renameSync(backup, backup + '.away')
+    const preview = data(await service.previewUndo({ groupId }))
+    expect(preview.blocked).toEqual(['index.html'])
+    const result = data(await service.undoAdoption({ groupId, previewId: preview.previewId }))
+    expect(result).toMatchObject({ restored: 1, blocked: ['index.html'], group: { unrestoredFiles: ['index.html'], unrestoredNoticeId: null } })
+    fs.renameSync(backup + '.away', backup)
+    await reopen(groupId)
+    await until(async () => expect((await view(groupId)).unrestoredFiles).toEqual(['index.html']))
+    expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(['index.html'])
+    expect((await service.deleteGroup({ groupId })).ok).toBe(false)
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    const next = data(await service.previewUndo({ groupId }))
+    expect(next.restore).toEqual(['index.html'])
+    expect(data(await service.undoAdoption({ groupId, previewId: next.previewId })).group.unrestoredFiles).toEqual([])
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
   })
 
   it('finishes an undo that lost power halfway', async () => {

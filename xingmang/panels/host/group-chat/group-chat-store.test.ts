@@ -151,6 +151,17 @@ describe('the group chat page on real data', () => {
     expect(live.getState().followUps[group.groupId]).toEqual({ text: '', attachments: [] })
   })
 
+  it('passes the confirmed preview ids only with the follow-up they belong to', async () => {
+    const followUp = vi.fn(async () => ok(group))
+    const live = await open(createDomain({ followUp }).domain)
+    const input = { text: '改标题', attachments: [], providerIds: ['codex'], references: [] }
+    const replacePreviewIds = ['ab1234567890']
+    await live.followUp(group.groupId, { ...input, replacePreviewIds })
+    await live.followUp(group.groupId, input)
+    expect(followUp).toHaveBeenNthCalledWith(1, expect.objectContaining({ replacePreviewIds }))
+    expect(followUp).toHaveBeenNthCalledWith(2, expect.not.objectContaining({ replacePreviewIds }))
+  })
+
   it('does not erase a newer draft when an earlier follow-up is accepted', async () => {
     let accept: (result: unknown) => void = () => undefined
     const live = await open(createDomain({ followUp: () => new Promise((resolve) => { accept = resolve }) }).domain)

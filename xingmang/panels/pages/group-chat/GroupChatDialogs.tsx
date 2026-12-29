@@ -230,6 +230,21 @@ export function UndoReport({ restored, kept, blocked, busy, onOpenFile, onRetry,
   )
 }
 
+export function ReplaceVersionDialog({ versions, busy, onConfirm, onClose }: { versions: readonly string[]; busy?: boolean; onConfirm(): void; onClose(): void }) {
+  const guard = useSubmitOnceShown({ submitting: busy })
+  return (
+    <Dialog label="换回旧版并发送" width={480} className="group-chat-dialog" onClose={onClose}>
+      <h2>放弃未完成的修改？</h2>
+      <p>这次追问将从{versions.join('、')}开始。未完成的修改会被覆盖，无法恢复。</p>
+      <p>要保留这些修改，请取消后回到卡片接着做。</p>
+      <div className="group-chat-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <SettlingButton variant="danger" guard={guard} disabled={busy} onSubmit={onConfirm}>换回旧版并发送</SettlingButton>
+      </div>
+    </Dialog>
+  )
+}
+
 export function KeepDialog({ fileCount, busy, onKeep, onClose }: { fileCount: number; busy?: boolean; onKeep(): void; onClose(): void }) {
   return (
     <Dialog label="保留现状" width={480} className="group-chat-dialog" onClose={onClose}>

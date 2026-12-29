@@ -9,6 +9,7 @@ import {
   applyAdoption,
   emptyLedger,
   judgePath,
+  keepAdoptionAsIs,
   planAdoption,
   previewUndoAdoption,
   readJournal,
@@ -434,6 +435,104 @@ describe('adopting a version', () => {
     lock.release()
     expect(await undoAdoption(adoptionRoot)).toMatchObject({ changed: [], blocked: [] })
     expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
+  it('keeps a partially blocked undo and its backup across restarts until the file is free', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    const backup = path.join(adoptionRoot, 'backup', journal.operations.find((file) => file.path === 'a')!.backup!)
+    const lock = lockFile('a')
+    const result = await undoAdoption(adoptionRoot)
+    expect(result).toMatchObject({ restored: 1, blocked: ['a'], journal: { phase: 'undoing' } })
+    expect([read('a'), read('b')]).toEqual(['new', 'old'])
+    expect(await readJournal(adoptionRoot)).toEqual(result.journal)
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ restored: 0, blocked: ['a'], reason: 'busy' })
+    expect((await readJournal(adoptionRoot))?.phase).toBe('undoing')
+    expect(fs.readFileSync(backup, 'utf8')).toBe('old')
+    lock.release()
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ restored: 1, blocked: [], journal: { phase: 'undone' } })
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
+  })
+
+  it('keeps the confirmed selection and checks for later edits when resuming a blocked undo', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new', added: 'new' }))
+    put(target, { added: 'mine' })
+    const lock = lockFile('a')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, changed: ['added'], blocked: ['a'] })
+    lock.release()
+    // 同步软件又放回了原样，客户没同意删的仍不能删。受阻的那份被改过，先等客户确认。
+    put(target, { a: 'later', added: 'new' })
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ restored: 0, reason: 'changed', blocked: ['a'] })
+    expect(await recoverAdoption(adoptionRoot, { confirmed: true })).toMatchObject({ restored: 0, changed: ['a'], blocked: [], journal: { phase: 'undone' } })
+    expect([read('a'), read('b'), read('added')]).toEqual(['later', 'old', 'new'])
+  })
+
+  it('keeps files blocked at preview pending a fresh confirmation even after other files recover', async () => {
+    const base = put(target, { a: 'old', b: 'old', c: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new', c: 'new' }))
+    const backup = path.join(adoptionRoot, 'backup', journal.operations[2].backup!)
+    fs.writeFileSync(backup, 'unavailable')
+    const lock = lockFile('a')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({
+      restored: 1, blocked: ['c', 'a'], journal: { phase: 'undoing', pendingPreview: [2] },
+    })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 0, blocked: ['c', 'a'] })
+    lock.release()
+    fs.writeFileSync(backup, 'old')
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({
+      restored: 1, blocked: [], journal: { phase: 'applied', pendingPreview: [2] },
+    })
+    expect(await readJournal(adoptionRoot)).toEqual({ ...journal, pendingPreview: [2] })
+    expect((await recoverAdoption(adoptionRoot)).restored).toBe(0)
+    expect([read('a'), read('b'), read('c')]).toEqual(['old', 'old', 'new'])
+    expect((await previewUndoAdoption(adoptionRoot)).files.restore).toEqual(['c'])
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, blocked: [] })
+    expect(read('c')).toBe('old')
+    expect(await readJournal(adoptionRoot)).toEqual({ ...journal, phase: 'undone' })
+  })
+
+  it('records a partial undo blocked only at preview without authorizing the skipped file', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
+    const backup = path.join(adoptionRoot, 'backup', journal.operations[0].backup!)
+    fs.writeFileSync(backup, 'unavailable')
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 1, blocked: ['a'] })
+    fs.writeFileSync(backup, 'old')
+    expect(await readJournal(adoptionRoot)).toEqual({ ...journal, pendingPreview: [0] })
+    expect((await recoverAdoption(adoptionRoot, { confirmed: true })).restored).toBe(0)
+    expect([read('a'), read('b')]).toEqual(['new', 'old'])
+    expect((await previewUndoAdoption(adoptionRoot)).files.restore).toEqual(['a'])
+  })
+
+  it('rejects invalid pending previews and overlaps with already confirmed operations', async () => {
+    const { adoptionRoot, journal } = await adopt(put(target, { a: 'old' }), put(versionFiles, { a: 'new' }))
+    for (const entry of [
+      ...[[], [-1], [1], [0, 0], ['0'], null].map((pendingPreview) => ({ pendingPreview })),
+      { phase: 'undone', pendingPreview: [0] },
+      { phase: 'undoing', pendingPreview: [0] },
+      { phase: 'undoing', pendingPreview: [0], undoSelection: { indices: [0], retry: true } },
+      { phase: 'undoing', pendingPreview: [0], undoSelection: { indices: [], retry: false } },
+    ]) {
+      fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, ...entry }))
+      await expect(recoverAdoption(adoptionRoot)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    }
+    expect(read('a')).toBe('new')
+  })
+
+  it('preserves the backup still awaiting preview when the customer keeps a later edit', async () => {
+    const base = put(target, { a: 'old', b: 'old', c: 'old' })
+    const { adoptionRoot, journal } = await adopt(base, put(versionFiles, { a: 'new', b: 'new', c: 'new' }))
+    const backup = path.join(adoptionRoot, 'backup', journal.operations[2].backup!)
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({
+      ...journal, phase: 'undoing', undoSelection: { indices: [0, 1], retry: true }, pendingPreview: [2],
+    }))
+    put(target, { a: 'later', b: 'old' })
+    expect((await recoverAdoption(adoptionRoot)).reason).toBe('changed')
+    await keepAdoptionAsIs(adoptionRoot)
+    expect(await readJournal(adoptionRoot)).toEqual({ ...journal, pendingPreview: [2] })
+    expect(fs.readFileSync(backup, 'utf8')).toBe('old')
+    expect([read('a'), read('b'), read('c')]).toEqual(['later', 'old', 'new'])
   })
 
   it('does not count files it never reached as unrestored', async () => {

@@ -92,7 +92,13 @@ export function VersionCard(props: VersionCardProps) {
         <ScrollArea>{picture.status === 'none' ? <VersionFiles files={files} onOpenFile={props.onOpenFile} /> : <Picture picture={picture} device={device} name={name} />}</ScrollArea>
         {unfinished && (
           <div className="group-chat-feedback">
-            <div className="group-chat-strip" role="status"><span className="xm-spacer"><b>{unfinished.title}</b>{unfinished.detail}</span><Button small onClick={resume}>{unfinished.actionLabel}</Button></div>
+            <div className="group-chat-strip" role="status">
+              <span className="xm-spacer">
+                <b>{unfinished.title}</b>{unfinished.detail}
+                {member.replacePreviewId && <span> 仅预览第 {currentVersion} 版，点「{unfinished.actionLabel}」会保留未完成的修改。</span>}
+              </span>
+              <Button small onClick={resume}>{unfinished.actionLabel}</Button>
+            </div>
             {reply}
           </div>
         )}

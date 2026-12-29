@@ -32,10 +32,10 @@ import {
 } from './group-chat-state'
 import { GroupChatColumn } from './GroupChatColumn'
 import { GroupChatRounds, type ReadingPosition } from './GroupChatRounds'
-import { AdoptDialog, ConfirmUndoDialog, DeleteDialog, KeepDialog, UndoDialog } from './GroupChatDialogs'
+import { AdoptDialog, ConfirmUndoDialog, DeleteDialog, KeepDialog, ReplaceVersionDialog, UndoDialog } from './GroupChatDialogs'
 import { MemberPrompt } from './MemberPrompt'
 import { NewGroupChat } from './NewGroupChat'
-import type { GroupChatDevice, GroupChatPageProps, GroupChatPicture } from './types'
+import type { GroupChatDevice, GroupChatFollowUp, GroupChatPageProps, GroupChatPicture } from './types'
 import { VersionCard, type VersionCardLayout } from './VersionCard'
 import { formatFileSize } from '../conversation/format'
 
@@ -117,6 +117,8 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
   const [keepingId, setKeepingId] = useState<string | null>(null)
+  const [replacement, setReplacement] = useState<{ versions: string[]; followUp: GroupChatFollowUp } | null>(null)
+  const draft = props.followUpDraftOf(groupId)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const showsRounds = group.presentation === 'answers' || (content === 'rounds' && group.rounds.length > 1)
@@ -152,6 +154,16 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     document.addEventListener('keydown', closeOnEscape)
     return () => document.removeEventListener('keydown', closeOnEscape)
   }, [onZoom, zoomed])
+
+  function sendFollowUp(followUp: GroupChatFollowUp) {
+    const changes = group.members.flatMap(({ providerId, displayName, currentVersion, replacePreviewId }) =>
+      replacePreviewId && followUp.providerIds.includes(providerId) ? [{ id: replacePreviewId, label: `${displayName} 的第 ${currentVersion} 版` }] : [])
+    if (changes.length === 0) return props.onFollowUp(groupId, followUp)
+    setReplacement({
+      versions: changes.map(({ label }) => label),
+      followUp: { ...followUp, replacePreviewIds: changes.map(({ id }) => id) },
+    })
+  }
 
   function adopt(member: GroupChatMemberView, button: HTMLButtonElement) {
     const version = currentVersionOf(member)
@@ -243,12 +255,12 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
               chosenIds={chosenIds}
               onChosenChange={(chosenIds) => onDisplayChange({ chosenIds })}
               focusedId={featured?.providerId ?? null}
-              draft={props.followUpDraftOf(groupId)}
+              draft={draft}
               onDraftChange={(change) => props.onFollowUpDraftChange(groupId, change)}
               inputRef={input}
               tuning={props.tuning}
               busy={props.busy}
-              onSend={(followUp) => props.onFollowUp(groupId, followUp)}
+              onSend={sendFollowUp}
               onStopAll={() => props.onStop(groupId)}
               onUpload={() => props.onUpload(groupId)}
               onPasteFiles={() => props.onPasteFiles(groupId)}
@@ -257,6 +269,12 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
           )}
       </div>
       {zoomed && drawCard(zoomed, 'zoomed')}
+      {replacement && replacement.followUp.text === draft.text && replacement.followUp.attachments === draft.attachments && (
+        <ReplaceVersionDialog versions={replacement.versions} busy={props.busy} onClose={() => setReplacement(null)} onConfirm={() => {
+          setReplacement(null)
+          props.onFollowUp(groupId, replacement.followUp)
+        }} />
+      )}
       {keeping && keepingId !== null && <KeepDialog fileCount={keeping.files.length} busy={props.busy} onKeep={() => { setKeepingId(null); props.onKeepAsIs(groupId, keepingId) }} onClose={() => setKeepingId(null)} />}
       {destination && (
         <Popover compact anchor={adoptButton} width={316} label="保存到" onClose={() => setDestination(null)}>

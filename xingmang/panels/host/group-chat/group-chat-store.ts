@@ -553,7 +553,10 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     followUp: (groupId, followUp) => once(`send/${groupId}`, async () => {
       const draft = store.getState().followUps[groupId]
-      const input = { groupId, text: followUp.text, providerIds: followUp.providerIds, references: followUp.references, attachments: imagesOf(followUp.attachments) }
+      const input = {
+        groupId, text: followUp.text, providerIds: followUp.providerIds, references: followUp.references, attachments: imagesOf(followUp.attachments),
+        ...(followUp.replacePreviewIds ? { replacePreviewIds: followUp.replacePreviewIds } : {}),
+      }
       const result = await ask(() => domain.followUp({ clientRequestId: requestIdFor(groupId, input), ...input }), '发送失败，请重试')
       if (!result) return
       keeper.requests.delete(groupId)

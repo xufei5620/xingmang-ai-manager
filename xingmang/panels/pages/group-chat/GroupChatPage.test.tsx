@@ -241,6 +241,14 @@ describe('GroupChatPage', () => {
     expect(html).not.toContain('采用此版本')
   })
 
+  it('describes a partial undo and asks for a new preview when a file was never confirmed', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.unrestored
+    const pending = { ...group, undoPending: true as const, unrestoredFiles: ['index.html'] }
+    expect(draw({ ...rest, groups: [pending] })).toContain('撤销未完成')
+    const html = draw({ ...rest, groups: [{ ...pending, unrestoredNoticeId: null, unrestoredReason: null }] })
+    expect(html).toContain('重新确认撤销清单')
+  })
+
   it('offers to restore the folder left behind without blocking the one in use now', () => {
     const html = draw(groupChatUndrawnFixtures.earlierFolder)
     expect(html).toContain('“花店素材”上次写入未完成，2 个文件尚未改回写入前的内容')
@@ -269,6 +277,17 @@ describe('GroupChatPage', () => {
     expect(html).toContain('aria-label="移除 门头.jpg"')
     expect(html).toMatch(/<textarea\b[^>]*>换成蓝色<\/textarea>/)
     expect(draw(groupChatFixtures.done, { text: '换成蓝色\n  保留留白\n', attachments: [] })).toMatch(/<textarea\b[^>]*>换成蓝色\n  保留留白\n<\/textarea>/)
+  })
+
+  it('distinguishes browsing an earlier version from discarding unfinished edits', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'codex'
+      ? { ...member, state: 'stopped' as const, hasProgress: true, currentVersion: 1, replacePreviewId: 'ab1234567890' }
+      : member)
+    const html = draw({ ...rest, groups: [{ ...group, members, adoption: { providerId: 'codex', version: 2 } }] })
+    expect(card(html, 'Codex')).toContain('仅预览第 1 版')
+    expect(card(html, 'Codex')).toContain('保留未完成的修改')
+    expect(card(html, 'Codex')).toContain('>继续</button>')
   })
 
   it('limits the follow-up to an adopted member only while showing the featured version', () => {

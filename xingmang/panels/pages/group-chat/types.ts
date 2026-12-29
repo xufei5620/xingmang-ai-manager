@@ -75,6 +75,7 @@ export interface GroupChatFollowUp {
   providerIds: ReadonlyArray<string>
   attachments: ReadonlyArray<ComposerAttachment>
   references: ReadonlyArray<GroupChatVersionRef>
+  replacePreviewIds?: ReadonlyArray<string>
 }
 
 /** 以前那一轮里各家说了什么。正在读的没有这一项，没读到是 null，确实没有文字是空串。 */
