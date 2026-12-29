@@ -729,7 +729,7 @@ describe('results that could not be saved', () => {
     const arrived = new Promise<void>((resolve) => { answer = resolve })
     const { run: send, called } = watched(async (context: GenerationSendContext): Promise<GenerationReply> => {
       await arrived
-      await context.note({ taskId: 'task-1' })
+      await context.note({ gatewayRequestId: 'gateway-1', taskId: 'task-1' })
       return { kind: 'task' }
     })
     const running = f.desk.generate(7, value, send)
@@ -742,11 +742,26 @@ describe('results that could not be saved', () => {
     expect(f.desk.countUnsavedResults()).toBe(1)
     expect((await f.desk.list(8, f.projectId)).requests).toEqual([])
     expect(second.state.userId).toBe(8)
+    // Reopen the other account with a matching local request. An empty project would hide a misplaced task number.
+    await expect(second.desk.generate(8, value, async () => { throw new Error('reset') })).rejects.toThrow('reset')
+    const other = second.request(value)
+    expect(other).toMatchObject({ userId: '8', taskId: null, gatewayRequestId: null, recovery: null })
+    f.relogin()
+    expect(await f.desk.list(8, f.projectId)).toEqual({ requests: [other], damaged: 0 })
+    expect(second.request(value)).toEqual(other)
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    const task = vi.fn(async () => [mp4])
+    await expect(f.desk.recover(8, f.key(value), { task })).rejects.toThrow(/暂无可恢复/)
+    expect(task).not.toHaveBeenCalled()
     f.relogin()
     f.state.userId = 7
-    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ recovery: 'task', taskId: 'task-1' }])
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{
+      ...f.key(value), userId: '7', phase: 'pending_reconcile', recovery: 'task', gatewayRequestId: 'gateway-1', taskId: 'task-1',
+    }])
     expect(f.request(value).taskId).toBe('task-1')
     expect(f.desk.countUnsavedResults()).toBe(0)
+    expect(await f.desk.recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved', taskId: 'task-1' })
+    expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
   })
 
   it('downloads a short-lived address once for two clicks, and forgets it when it has expired', async () => {
@@ -1154,9 +1169,11 @@ describe('automatic work', () => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true })
     }))
     f.wait.mockImplementation(waitInLine)
-    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
+    const finished = automatic(f, runId, { unitCount: 8 })
+    await f.desk.generate(7, finished, picture)
     const send = vi.fn(picture)
-    const waiting = [8, 8].map((unitCount) => f.desk.generate(7, automatic(f, runId, { unitCount }), send))
+    const queued = [8, 8].map((unitCount) => automatic(f, runId, { unitCount }))
+    const waiting = queued.map((value) => f.desk.generate(7, value, send))
     const settled = Promise.allSettled(waiting)
     await Promise.race([called, settled])
     expect(f.wait).toHaveBeenCalled()
@@ -1164,6 +1181,15 @@ describe('automatic work', () => {
     expect((await settled).map((item) => item.status)).toEqual(['rejected', 'rejected'])
     await expect(f.desk.generate(7, automatic(f, runId), send)).rejects.toMatchObject({ kind: 'stopped' })
     expect(send).not.toHaveBeenCalled()
+    const saved = f.request(finished)
+    expect(saved.phase).toBe('saved')
+    expect(await f.desk.list(7, f.projectId)).toEqual({ requests: [saved], damaged: 0 })
+    expect(f.entry(finished)).toMatchObject({ runId, unitCount: 8 })
+    for (const value of queued) {
+      const key = f.key(value)
+      expect(fs.existsSync(f.requestFile(key))).toBe(false)
+      expect(fs.existsSync(f.entryFile(key))).toBe(false)
+    }
     await f.desk.generate(7, automatic(f, randomUUID()), send)
   })
 
@@ -1194,6 +1220,10 @@ describe('generation records with random inputs', () => {
     const owner = { siteId: 'solov' as const, userId: '7' }
     const parse = (record: unknown) => parseGenerationRequest(Buffer.from(JSON.stringify(record)), owner, f.key(value))
     expect(parse(good)).toEqual(good)
+    expect(() => parse({ ...good, siteId: 'solov-api' })).toThrow()
+    fc.assert(fc.property(fc.integer({ min: 1 }).filter((id) => String(id) !== owner.userId), (id) => {
+      expect(() => parse({ ...good, userId: String(id) })).toThrow()
+    }))
     fc.assert(fc.property(fc.string({ minLength: 1 }).filter((name) => !(name in good)), fc.jsonValue(), (name, extra) => {
       expect(() => parse(Object.fromEntries([...Object.entries(good), [name, extra]]))).toThrow()
     }))

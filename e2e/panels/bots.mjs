@@ -68,6 +68,7 @@ function installSetupHost() {
     subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
     getOverview: async () => {
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
+      if (location.search === '?bots-host=asking' && !bot) bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesAskingBot
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
         const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
         bot = { ...newsBot, scheduleEnabled: false, scheduleNeedsConfirmation: true, nextRunAt: null }
@@ -75,6 +76,7 @@ function installSetupHost() {
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
+    answerQuestion: record('answerQuestion', async () => save((await import('/xingmang/panels/fixtures/bots.ts')).salesDoneBot)),
     addPreset: record('addPreset', async ({ kind }) => {
       const { newsSetupBot, tidySetupBot } = await import('/xingmang/panels/fixtures/bots.ts')
       const news = { topics: [], sites: [], recommendedSources: { available: false, enabled: false } }
@@ -747,6 +749,18 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  check('the bot host receives the selected answer for the right question exactly once', async (page) => {
+    await enter(page, 'asking')
+    await page.locator('.bots-entry').getByText('销售对账').click()
+    await page.locator('.bots-body').getByRole('radio', { name: /不计入/ }).press('Space')
+    await button(page, '提交').press('Enter')
+    await page.locator('.bots-body').getByRole('radio', { name: /不计入/ }).waitFor({ state: 'detached' })
+    const replies = (await calls(page)).filter(([name]) => name === 'answerQuestion')
+    assert.deepEqual(replies.map(([, { companionId, requestId, answers }]) => ({ companionId, requestId, answers })), [
+      { companionId: 'sales', requestId: 'question-1', answers: { transfer: ['不计入'] } },
+    ])
+  })
 
   check('a bot question can be answered with the keyboard, and nothing is chosen in advance', async (page) => {
     await openBots('应用7_Bot_对账2待回答')

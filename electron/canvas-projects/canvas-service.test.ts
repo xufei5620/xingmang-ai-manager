@@ -8,6 +8,7 @@ import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasGenerateKitInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { isCanvasBoardDocument } from './canvas-document'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import { encodePng } from './canvas-pixels'
 import { buildPictureFileName } from './canvas-service'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
 
@@ -1029,6 +1030,7 @@ describe('canvas service: a board that is stored apart takes its records along',
 describe('canvas service: models', () => {
   it('lists the drawing models of the account and picks the cheapest group for each', async () => {
     const fixture = await canvasServiceFixture()
+    const resolveCredential = vi.spyOn(fixture.credentials, 'resolveCredential')
     const { service, host } = fixture.open()
     const { image, video } = dataOf(await service.getGenerationOptions())
     expect(image.map(({ id }) => id)).toEqual(['openai', 'google'])
@@ -1036,6 +1038,7 @@ describe('canvas service: models', () => {
     await service.generateImages(draw())
     await fixture.idle(host)
     expect(fixture.modelSource.listGroups).toHaveBeenCalledTimes(1)
+    expect(resolveCredential).toHaveBeenCalledExactlyOnceWith('画图便宜')
   })
 })
 
@@ -1206,6 +1209,39 @@ describe('canvas service: asking before a kit picture is paid for twice', () => 
 })
 
 describe('canvas service: local work', () => {
+  it.each(['cutout', 'upscale'] as const)('reports the stored %s picture once without sending a request', async (operation) => {
+    function subject(backgroundAlpha: number) {
+      const rgba = Buffer.alloc(5 * 3 * 4, Buffer.from([255, 255, 255, backgroundAlpha]))
+      rgba.set([255, 0, 0, 255], (5 + 2) * 4)
+      return { width: 5, height: 3, rgba }
+    }
+    const enlarged = await solidPng(10, 6)
+    const fixture = await canvasServiceFixture({ upscale: async () => enlarged })
+    const { service, host, events } = fixture.open()
+    const pixels = subject(255)
+    const bytes = await encodePng(pixels)
+    fixture.decoded.set(bytes.toString('base64'), pixels)
+    const source = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes }))
+    const { workId } = dataOf(operation === 'cutout'
+      ? await service.cutoutPicture({ assetId: source.assetId })
+      : await service.upscalePicture({ assetId: source.assetId, factor: 2 }))
+    await fixture.idle(host)
+
+    const { assets } = dataOf(await service.listAssets({ limit: 20 }))
+    expect(assets).toHaveLength(2)
+    expect(assets).toContainEqual(source)
+    const [asset] = assets.filter(({ assetId }) => assetId !== source.assetId)
+    const expected = operation === 'cutout' ? { title: '杯子 抠图', width: 5, height: 3 } : { title: '杯子 放大 2 倍', width: 10, height: 6 }
+    expect(asset).toMatchObject({ kind: 'image', origin: 'local', ...expected })
+    expect(events.filter(({ type }) => type === 'local-work-finished')).toEqual([{
+      type: 'local-work-finished', sessionRevision: fixture.state.revision, workId, asset,
+    }])
+    const image = dataOf(await service.getAssetImage({ assetId: asset.assetId, size: 'preview' }))
+    const result = operation === 'cutout' ? await encodePng(subject(0)) : enlarged
+    expect(image.dataUrl).toBe(`data:image/png;base64,${result.toString('base64')}`)
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
   it('crops, cuts out and reports each local job once, without a request', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

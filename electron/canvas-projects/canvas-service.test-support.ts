@@ -105,7 +105,7 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
     return { host, service: host.service, events, desk }
   }
   return {
-    ...fixture, login, relay, readKey, videoSender, videoCover, download, modelSource, dialogs, classic, decoded, log, open,
+    ...fixture, login, relay, readKey, videoSender, videoCover, download, modelSource, credentials: shared.credentials, dialogs, classic, decoded, log, open,
     /** 造一张能「解开」的图。 */
     async picture(width: number, height: number, color: readonly [number, number, number, number] = [255, 0, 0, 255]) {
       const bytes = await solidPng(width, height, color)

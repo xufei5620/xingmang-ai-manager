@@ -59,6 +59,7 @@ function installFakeBridge() {
     const turn = { ...last, outputs: [{ ...last.outputs[0], ...output }] }
     putTurn(turn)
     emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
+    return turn.outputs[0].outputId
   }
   const readModels = () => { disk.video.modelsUnread = false }
   let unsavedBoardCount = 0
@@ -1909,9 +1910,11 @@ export default function register({ check, open, visit }) {
       assert.equal(await page.getByRole('textbox', { name: '描述你想生成的视频' }).inputValue(), '')
       assert.equal(await page.getByRole('button', { name: '停止' }).count(), 0)
 
-      await settleVideo(page, { status: 'unconfirmed' })
+      const outputId = await settleVideo(page, { status: 'unconfirmed' })
       await page.locator('.canvas-video').getByText('结果待核对').waitFor()
+      assert.deepEqual(await called(page, 'checkOutput'), [])
       await page.getByRole('button', { name: '查询结果' }).click()
+      assert.deepEqual(await called(page, 'checkOutput'), [[{ turnId: order.clientRequestId, outputId }]])
       await settleVideo(page, { status: 'unconfirmed', customerMessage: '还没有取到视频，服务端可能还在做。' })
       await page.getByText('还没有取到视频，服务端可能还在做。').waitFor()
 

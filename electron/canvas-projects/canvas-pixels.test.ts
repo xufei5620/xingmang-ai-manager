@@ -1,3 +1,4 @@
+import { inflateSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { inspectAiImage } from '../ai-asset-store'
 import {
@@ -60,6 +61,17 @@ describe('canvas pixels', () => {
   it('makes only the selected part of the mask see-through', async () => {
     const mask = await encodeMaskPng(Uint8Array.from([1, 0]), 2, 1)
     expect(inspectAiImage(mask)).toMatchObject({ width: 2, height: 1 })
+    const chunks: Buffer[] = []
+    for (let offset = 8; offset < mask.length;) {
+      const length = mask.readUInt32BE(offset)
+      if (mask.toString('ascii', offset + 4, offset + 8) === 'IDAT') chunks.push(mask.subarray(offset + 8, offset + 8 + length))
+      offset += length + 12
+    }
+    // 一行未过滤的 RGBA8，首字节是过滤方式，后面每四个字节的最后一个是透明度。
+    expect([mask[24], mask[25]]).toEqual([8, 6])
+    const row = inflateSync(Buffer.concat(chunks))
+    expect(row[0]).toBe(0)
+    expect([row[4], row[8]]).toEqual([0, 255])
   })
 
   it('widens to the next shape a model accepts', () => {

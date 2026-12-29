@@ -20,7 +20,7 @@ export default function register({ check, open }) {
     }
   })
 
-  check('a transfer refuses too much, then moves the amount once even when Enter is pressed twice', async (page) => {
+  check('a transfer refuses too much, then moves the entered amount', async (page) => {
     await openInvite('邀请好友1_首页')
     await page.getByRole('button', { name: '转入余额', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '转入余额' })
@@ -35,10 +35,40 @@ export default function register({ check, open }) {
     // 账号里的钱是美元，页面和弹窗里一处人民币都不能有。
     for (const place of [dialog, page.locator('.invite-page')]) assert.doesNotMatch(await place.innerText(), /[¥￥]/)
     await amount.press('Enter')
-    await amount.press('Enter', { timeout: 300 }).catch(() => undefined)
     await page.locator('.xm-toast', { hasText: '已转入 $5.00' }).waitFor()
     assert.equal(await dialog.count(), 0)
     await page.locator('.invite-available', { hasText: '$7.00' }).waitFor()
+  })
+
+  check('a pending transfer accepts only one submission even with repeated Enter', async (page) => {
+    await openInvite('邀请好友1_首页')
+    // 预览点完就回话。单独挂同一个弹窗，让第一笔等到第二次提交以后再回来。
+    await page.evaluate(async () => {
+      const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
+      const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
+      const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
+      const { TransferDialog } = await import('/xingmang/panels/pages/invite/TransferDialog.tsx')
+      const { OverlayRootContext } = await import('/xingmang/panels/ui/Popover.tsx')
+      const host = ReactDom.createRoot(document.body.appendChild(document.createElement('div')))
+      const pending = new Promise((resolve) => { window.finishTransfer = () => resolve({ status: 'done' }) })
+      window.transfers = []
+      host.render(React.createElement(OverlayRootContext.Provider, { value: document.querySelector('.xm-overlay-root') },
+        React.createElement(TransferDialog, {
+          summary: { availableReward: 12, transferAllOnly: false }, balance: 128.5,
+          onTransfer(request) { window.transfers.push(request); return pending },
+          onClose: () => host.unmount(),
+        })))
+    })
+    const dialog = page.getByRole('dialog', { name: '转入余额' })
+    const amount = dialog.getByLabel('转入金额')
+    await amount.fill('5')
+    await amount.press('Enter')
+    await amount.press('Enter')
+    // 按钮变灰后浏览器可能拦住回车。把第二次提交直接送到表单，核对处理函数自己也会拦。
+    await dialog.locator('form').evaluate((form) => form.requestSubmit())
+    assert.deepEqual(await page.evaluate(() => window.transfers), [{ kind: 'amount', amount: 5 }])
+    await page.evaluate(() => window.finishTransfer())
+    await dialog.waitFor({ state: 'detached' })
   })
 
   check('an account that can only move everything cannot edit the amount', async (page) => {
