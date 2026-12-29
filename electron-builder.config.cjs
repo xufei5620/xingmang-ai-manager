@@ -34,11 +34,13 @@ function resolveUpdateUrl() {
   return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })
 }
 
-// 更新清单里的说明只带这一版那一节，为什么见 scripts/extract-release-notes.cjs 的 feedReleaseNotes。
-// 首节对不上这一版（测试包临时调高了版本号）才照原来把整份文件交给 electron-builder。
 function resolveReleaseInfo() {
-  const releaseNotes = feedReleaseNotes(fs.readFileSync(path.join(__dirname, 'release-notes.md'), 'utf8'), packageVersion)
-  return releaseNotes ? { releaseNotes } : { releaseNotesFile: 'release-notes.md' }
+  const source = fs.readFileSync(path.join(__dirname, 'release-notes.md'), 'utf8')
+  // 提取器只认版本号，会跳过「未发布」。和发布前置检查一样，先核对首个非空行。
+  const firstLine = source.trimStart().split('\n', 1)[0].trimEnd()
+  const releaseNotes = firstLine === packageVersion ? feedReleaseNotes(source, packageVersion) : null
+  // null 或省略字段都会让 electron-builder 自动查找整份历史说明。
+  return { releaseNotes: releaseNotes ?? '' }
 }
 
 const outputDirectory = process.env.XINGMANG_OUTPUT_DIR?.trim() || 'release'
