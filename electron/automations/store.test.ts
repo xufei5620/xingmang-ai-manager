@@ -50,6 +50,18 @@ describe('automation store', () => {
     expect((await store.read(owner)).runs).toEqual([run])
   })
 
+  it('keeps the reason and a late result together beyond the history window until the schedule resumes', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const finished = createRun({ startedAt: '2026-01-01T00:00:00.000Z', summary: '迟到的结果' })
+    const paused: StoredTask = { ...task, pause: { id: 'p', reason: 'ran-too-long', runId: finished.runId } }
+    const now = new Date('2026-12-26T10:00:00Z')
+    await store.write(owner, { tasks: [paused], runs: pruneRuns([finished], now, [paused]) })
+    const saved = await createAutomationStore({ userDataPath, storage }).read(owner)
+    expect(saved).toEqual({ tasks: [paused], runs: [finished] })
+    expect(pruneRuns(saved.runs, now, [task])).toEqual([])
+  })
+
   it('reads back what it wrote and leaves nothing readable on disk', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })

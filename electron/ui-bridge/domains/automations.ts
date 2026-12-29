@@ -62,8 +62,12 @@ export const automationsDomain = defineUiDomain<AutomationDomainService>()({
     setEnabled: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['taskId', 'enabled'], '任务开关')
-        return { taskId: requireIdentifier(input.taskId, '任务'), enabled: requireBoolean(input.enabled, '任务开关') }
+        const input = requirePlainObject(value, ['taskId', 'enabled', 'resumePauseId'], '任务开关')
+        const taskId = requireIdentifier(input.taskId, '任务')
+        const enabled = requireBoolean(input.enabled, '任务开关')
+        if (input.resumePauseId === undefined) return { taskId, enabled }
+        if (!enabled) fail('停用任务时不能继续计划')
+        return { taskId, enabled, resumePauseId: requireIdentifier(input.resumePauseId, '暂停编号') }
       },
     },
     removeTask: { log: 'normal', input: requireTaskRef },

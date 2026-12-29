@@ -5,7 +5,7 @@ import { isAutomationSchedule, isLocalSlot, type AutomationSchedule, type LocalS
 import {
   AUTOMATION_LIMITS,
   type AutomationFailureReason, type AutomationFolder, type AutomationPauseReason, type AutomationPendingChange, type AutomationRunStatus,
-  type AutomationRunView, type AutomationSkipReason,
+  type AutomationRunView, type AutomationSkipReason, type AutomationTaskView,
 } from '../ui-bridge/core/automation-contract'
 
 export interface StoredTask {
@@ -27,6 +27,8 @@ export interface StoredTask {
   readonly failures: number
   /** 只留当前连续未完成的几轮，便于晚到的回执只订正自己的那一次。旧文件没有这一项。 */
   readonly failureRunIds?: readonly string[]
+  /** 计划是否暂停与这一轮的最终结果分开保存。晚到的回执只能订正结果。 */
+  readonly pause?: AutomationTaskView['pause'] & { readonly runId: string }
 }
 
 export type StoredRunStatus = AutomationRunStatus
@@ -62,6 +64,8 @@ export interface StoredRun {
   readonly sentCount: number
   /** 有失败回执，但本轮是否交出去还不确定。恢复后也不能据此重新发送。 */
   readonly sendUncertain?: true
+  /** 本次确实没发，或收到了本轮的关闭回执。旧版只存了结果，不能凭它允许重发。 */
+  readonly settledRequestId?: string
   readonly hasProgress: boolean
   readonly pendingRequestId: string | null
   /** 这两项说的是 pendingRequestId 那一项，它没了就不算数。 */
@@ -135,6 +139,8 @@ export function isStoredTask(value: unknown): value is StoredTask {
     && typeof value.notifyOnCompletion === 'boolean' && isLocalSlot(value.after)
     && (value.before === undefined || isLocalSlot(value.before)) && Number.isSafeInteger(value.failures)
     && (value.failureRunIds === undefined || (Array.isArray(value.failureRunIds) && value.failureRunIds.every((id) => isText(id, 64))))
+    && (value.pause === undefined || (isRecord(value.pause) && isText(value.pause.runId, 64) && isText(value.pause.id, 64) && !!value.pause.id
+      && (value.pause.reason === 'ran-too-long' || value.pause.reason === 'failed-repeatedly' || value.pause.reason === 'awaiting-answer')))
 }
 
 function isPendingChange(value: unknown): value is AutomationPendingChange {
@@ -158,6 +164,7 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
     && Number.isSafeInteger(value.sentCount)
     && (value.sendUncertain === undefined || value.sendUncertain === true)
+    && (value.settledRequestId === undefined || isText(value.settledRequestId, 200))
     && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)
     && (value.pendingChange === undefined || isNullable(value.pendingChange, isPendingChange))
     && (value.declineOnly === undefined || typeof value.declineOnly === 'boolean')
@@ -171,10 +178,12 @@ function mustKeep(run: StoredRun, oldest: number): boolean {
   return run.status !== 'completed' && run.status !== 'stopped' && run.status !== 'failed' && run.status !== 'skipped'
 }
 
-export function pruneRuns(runs: readonly StoredRun[], now: Date): readonly StoredRun[] {
+export function pruneRuns(runs: readonly StoredRun[], now: Date, tasks: readonly StoredTask[] = []): readonly StoredRun[] {
   const oldest = now.getTime() - keepRunsMs
-  let room = AUTOMATION_LIMITS.runs - runs.filter((run) => mustKeep(run, oldest)).length
-  return runs.filter((run) => mustKeep(run, oldest) || (Date.parse(run.startedAt) >= oldest && room-- > 0))
+  const held = new Set(tasks.flatMap((task) => task.pause ? [task.pause.runId] : []))
+  const keep = (run: StoredRun) => held.has(run.runId) || mustKeep(run, oldest)
+  let room = AUTOMATION_LIMITS.runs - runs.filter(keep).length
+  return runs.filter((run) => keep(run) || (Date.parse(run.startedAt) >= oldest && room-- > 0))
 }
 
 /**

@@ -157,7 +157,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     }),
     createTask: ({ draft }) => answer((current) => current.createTask(draft)),
     updateTask: ({ taskId, revision, draft }) => answer((current) => current.updateTask(taskId, revision, draft)),
-    setEnabled: ({ taskId, enabled }) => answer((current) => current.setEnabled(taskId, enabled)),
+    setEnabled: ({ taskId, enabled, resumePauseId }) => answer((current) => current.setEnabled(taskId, enabled, resumePauseId)),
     removeTask: ({ taskId }) => answer((current) => current.removeTask(taskId)),
     restoreTask: ({ taskId }) => answer((current) => current.restoreTask(taskId)),
     tryTask: ({ clientRequestId, taskId, draft }) => answer((current) => current.tryTask(clientRequestId, taskId, draft)),

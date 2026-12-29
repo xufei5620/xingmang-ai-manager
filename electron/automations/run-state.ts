@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { localSlot, nextRunAt } from './schedule'
 import type { AutomationConversationEvent } from './conversation-port'
 import type { AutomationState, StoredRun, StoredTask } from './store'
@@ -37,15 +38,70 @@ export function resolveSkipReason(state: AutomationState, taskId: string): Autom
   const own = state.runs.filter((run) => run.taskId === taskId)
   if (own.some(isBusy)) return 'still-running'
   if (own.some(isAwaiting)) return 'awaiting-customer'
-  return own.some(isPaused) ? 'paused' : null
+  // 旧存档已在载入时补齐计划的暂停状态，不能再让某次执行的历史结果决定调度。
+  return state.tasks.some((task) => task.taskId === taskId && task.pause) ? 'paused' : null
 }
 
 export function isPaused(run: StoredRun): boolean {
-  return run.status === 'paused' || (run.status === 'unconfirmed' && run.pauseReason === 'failed-repeatedly')
+  return run.status === 'paused' || (run.status === 'unconfirmed' && run.pauseReason !== null)
+}
+
+export function pauseTask(state: AutomationState, run: StoredRun, reason: NonNullable<StoredTask['pause']>['reason']): AutomationState {
+  if (run.trigger === 'trial' || !run.taskId) return state
+  return replaceTask(state, run.taskId, (task) => task.pause ? task : { ...task, pause: { id: randomUUID(), reason, runId: run.runId } })
+}
+
+/** 旧版的暂停只记在那次执行上。撤销删除还可能只剩失败次数。 */
+export function restoreTaskPauses(state: AutomationState): AutomationState {
+  let next = state
+  for (const task of state.tasks) {
+    if (task.pause) continue
+    const own = state.runs.filter((run) => run.taskId === task.taskId && run.trigger !== 'trial' && run.status !== 'skipped')
+    const held = own.find((run) => isPaused(run) || run.status === 'awaiting-answer')
+    if (held) {
+      next = pauseTask(next, held, held.status === 'awaiting-answer' ? 'awaiting-answer' : held.pauseReason ?? 'failed-repeatedly')
+    } else if (task.failures >= MAX_CONSECUTIVE_FAILURES && own.length) {
+      next = pauseTask(next, own[0], 'failed-repeatedly')
+      if (own[0].status === 'unconfirmed') {
+        next = replaceRun(next, own[0].runId, (item) => ({ ...item, pauseReason: 'failed-repeatedly' }))
+      }
+    }
+  }
+  return next
+}
+
+/** 仅供「继续计划」。重试更早的记录也可能留下暂停标记，须一起撤销，否则重开时会被当成旧版暂停。 */
+export function resumeTask(state: AutomationState, taskId: string, now: Date): AutomationState {
+  const next = replaceTask(state, taskId, (task) => ({
+    ...clearFailures(task), pause: undefined, after: localSlot(now), before: undefined,
+  }))
+  return {
+    ...next,
+    runs: next.runs.map((run) => {
+      if (run.taskId !== taskId || run.trigger === 'trial' || !isPaused(run)) return run
+      const status = run.status === 'paused' ? run.failureReason ? 'failed' : 'stopped' : run.status
+      return { ...run, status, pauseReason: null }
+    }),
+  }
+}
+
+export function describeAutomationPause(run: Pick<StoredRun, 'status' | 'pauseReason'>): string {
+  if (run.status === 'unconfirmed') {
+    if (run.pauseReason === 'failed-repeatedly') return '结果未确认，连续 3 次未完成，已暂停'
+    if (run.pauseReason === 'ran-too-long') return '结果未确认，运行满 1 小时，已暂停'
+    return '结果未确认，请查看'
+  }
+  return run.pauseReason === 'failed-repeatedly' ? '连着 3 次没做成，先停下了' : '已经运行 1 小时，先停下了'
 }
 
 export function clearFailures(task: StoredTask): StoredTask {
   return { ...task, failures: 0, failureRunIds: undefined }
+}
+
+/** 客户手动再试，连续失败仍从这一次重新算。已经暂停的计划保留原来的编号和原因。 */
+export function restartRun(state: AutomationState, run: StoredRun, change: (item: StoredRun) => StoredRun): AutomationState {
+  const next = replaceRun(state, run.runId, change)
+  return run.trigger === 'trial' ? next : replaceTask(next, run.taskId, clearFailures)
 }
 
 /** 一轮未确认时已经计过一次。晚到的停止只扣回这一次，完成则清掉截至这一轮的连续失败。 */
@@ -58,14 +114,7 @@ function correctFailures(state: AutomationState, run: StoredRun, completed: bool
   if (!task || index < 0) return state
   const failureRunIds = completed ? ids.slice(index + 1) : ids.filter((id) => id !== run.runId)
   const failures = completed ? failureRunIds.length : Math.max(0, task.failures - 1)
-  const next = replaceTask(state, task.taskId, (item) => ({ ...item, failures, failureRunIds }))
-  if (failures >= MAX_CONSECUTIVE_FAILURES || task.failures < MAX_CONSECUTIVE_FAILURES) return next
-  return {
-    ...next,
-    runs: next.runs.map((item) => item.taskId === task.taskId && item.pauseReason === 'failed-repeatedly'
-      ? { ...item, pauseReason: null, status: item.status === 'paused' ? 'failed' : item.status }
-      : item),
-  }
+  return replaceTask(state, task.taskId, (item) => ({ ...item, failures, failureRunIds }))
 }
 
 export function failRun(state: AutomationState, runId: string, failureReason: AutomationFailureReason, endedAt: string): AutomationState {
@@ -78,11 +127,13 @@ export function failRun(state: AutomationState, runId: string, failureReason: Au
   const next = count ? replaceTask(state, task.taskId, (item) => ({
     ...item, failures: item.failures + 1, failureRunIds: [...(item.failureRunIds ?? []), runId].slice(-MAX_CONSECUTIVE_FAILURES),
   })) : failureReason === 'account-switched' ? correctFailures(state, run, false) : state
-  return replaceRun(next, runId, (item) => ({
+  return replaceRun(paused ? pauseTask(next, run, 'failed-repeatedly') : next, runId, (item) => ({
     ...item,
     status: paused ? 'paused' : 'failed',
     failureReason,
-    pauseReason: paused ? 'failed-repeatedly' : null,
+    pauseReason: run.pauseReason ?? (paused ? 'failed-repeatedly' : null),
+    settledRequestId: item.requestIds.at(-1),
+    pendingUpdateFrom: undefined,
     pendingRequestId: null,
     endedAt,
   }))
@@ -94,7 +145,7 @@ export function markUnconfirmed(state: AutomationState, runId: string, endedAt: 
   const failed = failRun(state, runId, 'other', endedAt)
   // 暂停的是以后的计划。本轮仍然只能查看，不能因第三次未完成就变成可以重试。
   return replaceRun(failed, runId, (run) => ({
-    ...run, status: 'unconfirmed', failureReason: null, hasProgress: true, canRemember: false,
+    ...run, status: 'unconfirmed', failureReason: null, hasProgress: true, canRemember: false, settledRequestId: undefined,
     sendUncertain: sendUncertain ? true : run.sendUncertain,
   }))
 }
@@ -104,7 +155,7 @@ export function completeRun(
   state: AutomationState, run: StoredRun, text: string, costLabel: string | null, endedAt: string,
 ): AutomationState {
   return replaceRun(correctFailures(state, run, true), run.runId, (item) => ({
-    ...item, status: 'completed', failureReason: null, pauseReason: null, sendUncertain: undefined,
+    ...item, status: 'completed', failureReason: null, pauseReason: null, sendUncertain: undefined, pendingUpdateFrom: undefined,
     summary: item.askedSecret ? '' : summarizeAnswer(text), hasProgress: true, pendingRequestId: null,
     costLabel: costLabel ?? item.costLabel, endedAt,
   }))
@@ -115,7 +166,7 @@ export type TurnReceipt = Extract<AutomationConversationEvent, { type: 'complete
 /** 正常运行、点停止、退出和退出撤回共用同一处判定。确认过的结果不再改写。 */
 export function settleTurn(
   state: AutomationState, run: StoredRun, receipt: TurnReceipt, endedAt: string,
-  options: { reason?: 'app-restarted' | 'account-switched' | 'ran-too-long'; updateFrom?: string; sendUncertain?: boolean } = {},
+  options: { reason?: 'app-restarted' | 'account-switched'; updateFrom?: string; sendUncertain?: boolean } = {},
 ): AutomationState {
   if (!receipt.clientRequestId || receipt.clientRequestId !== run.requestIds.at(-1) || receipt.conversationId !== run.conversationId
     || run.status === 'queued' || (!isActive(run) && run.status !== 'unconfirmed')) return state
@@ -130,8 +181,16 @@ export function settleTurn(
     }))
     return failRun(next, run.runId, receipt.reason, endedAt)
   }
-  return replaceRun(correctFailures(state, run, false), run.runId, (item) => {
-    if (options.reason === 'ran-too-long') return { ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, endedAt }
+  const pause = state.tasks.find((task) => task.taskId === run.taskId && task.pause?.runId === run.runId)?.pause
+  return replaceRun(correctFailures(state, run, false), run.runId, (original) => {
+    const item = { ...original, settledRequestId: receipt.clientRequestId }
+    // 计划的原因可能来自上一次尝试。手动继续后再停止，不是又超时或又有问题要答。
+    if (run.pauseReason === 'ran-too-long') {
+      return { ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, pendingUpdateFrom: undefined, endedAt }
+    }
+    if (pause?.reason === 'awaiting-answer' && (run.status === 'awaiting-answer' || (run.status === 'unconfirmed' && options.reason))) {
+      return { ...item, status: 'awaiting-answer', pendingRequestId: null, pendingUpdateFrom: undefined, endedAt: null }
+    }
     if (options.reason && item.status !== 'unconfirmed') {
       return interruptRun(item, options.reason, endedAt, { confirmed: true, updateFrom: options.updateFrom })
     }
@@ -148,7 +207,7 @@ export function interruptRun(
   stop?: { confirmed: boolean; updateFrom?: string },
 ): StoredRun {
   const stopped = {
-    status: 'stopped' as const, failureReason: reason, endedAt,
+    status: 'stopped' as const, failureReason: reason, endedAt, settledRequestId: run.requestIds.at(-1),
     ...(stop?.confirmed && stop.updateFrom ? { pendingUpdateFrom: stop.updateFrom } : {}),
   }
   switch (run.status) {
@@ -168,7 +227,7 @@ export function interruptRun(
         return { ...run, status: 'unconfirmed', hasProgress: true, pendingRequestId: null, canRemember: false, endedAt }
       }
       // 回答可以另发一条，批准只能交给当时的工具进程。
-      if (run.status === 'awaiting-answer') return { ...run, pendingRequestId: null }
+      if (run.status === 'awaiting-answer') return { ...run, pendingRequestId: null, settledRequestId: stopped.settledRequestId }
       return { ...run, ...stopped, hasProgress: true, pendingRequestId: null }
     default:
       return run
@@ -177,6 +236,15 @@ export function interruptRun(
 
 /** 撤回退出时还在原进程，安装失败后也会重开旧版。只在首次读回时判断，后续升级不改历史记录。 */
 export function reopenRun(run: StoredRun, endedAt: string, currentVersion?: string): StoredRun {
+  if (run.sentCount > 0 && (run.status === 'paused' || run.status === 'stopped' || run.status === 'failed'
+    || (run.status === 'awaiting-answer' && run.pendingRequestId === null))
+    && (!run.settledRequestId || run.settledRequestId !== run.requestIds.at(-1))) {
+    // 旧版在收尾超时和第三次结果不明时也曾留下可继续的状态。不能据此认定已关闭。
+    return {
+      ...run, status: 'unconfirmed', failureReason: null, pendingRequestId: null, canRemember: false,
+      hasProgress: true, pendingUpdateFrom: undefined, updateInterrupted: undefined, sendUncertain: true,
+    }
+  }
   if (run.status === 'stopped' && run.pendingUpdateFrom !== undefined) {
     return {
       ...run, pendingUpdateFrom: undefined,
@@ -262,8 +330,9 @@ export function toTaskView(task: StoredTask, state: AutomationState, now: Date):
     providerId: task.providerId,
     folder: task.folder,
     notifyOnCompletion: task.notifyOnCompletion,
-    nextRunAt: task.enabled ? nextRunAt(task.schedule, task.after, now) : null,
-    attentionRunId: state.runs.find((run) => run.taskId === task.taskId && needsCustomer(run))?.runId ?? null,
+    nextRunAt: task.enabled && !task.pause ? nextRunAt(task.schedule, task.after, now) : null,
+    attentionRunId: task.pause?.runId ?? state.runs.find((run) => run.taskId === task.taskId && needsCustomer(run))?.runId ?? null,
+    ...(task.pause ? { pause: { id: task.pause.id, reason: task.pause.reason } } : {}),
   }
 }
 
