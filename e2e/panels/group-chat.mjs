@@ -24,6 +24,10 @@ function installGroupChatHost(withGroup = false) {
         const pendingRequest = { ...codex.pendingRequest, approval: { ...codex.pendingRequest.approval, kind: 'command', files: [], command: 'ls', aiPurpose: '查看页面文件' } }
         groups[0] ??= { ...group, members: [claude, { ...codex, pendingRequest, activity: '正在运行命令' }] }
       }
+      if (location.search === '?two-versions' && !groups.length) {
+        const [group] = (await sample()).groupChatUndrawnFixtures.versionRounds.groups
+        groups.push({ ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, state: 'stopped' } : member) })
+      }
       return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
     },
     respond: async (input) => {
@@ -32,7 +36,14 @@ function installGroupChatHost(withGroup = false) {
       groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'running', activity: '已拒绝，等待 AI 回复', pendingRequest: null }] }
       return ok(groups[0])
     },
-    previewAdoption: async (input) => ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] }),
+    previewAdoption: async (input) => {
+      // 停下的那一家有两版，读清单要等测试放行。
+      if (location.search === '?two-versions') {
+        calls.push(input.version)
+        await new Promise((resolve) => { window.finishAdoptionPreview = resolve })
+      }
+      return ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] })
+    },
     adopt: async () => {
       groups[0] = { ...groups[0], adoption: { providerId: 'claude', version: 1, stopOthersId: '012345abcdef' } }
       return ok(groups[0])
@@ -125,6 +136,34 @@ export default function register({ check, open, visit }) {
       await codex.getByText('已停止', { exact: true }).waitFor()
       assert.deepEqual((await calls()).slice(1), [{ groupId: 'a1b2c3d4e5f6', afterAdoption: '012345abcdef' }])
       await page.locator('.group-chat-card.featured[data-provider="claude"]').waitFor()
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('switching versions while the file list is read adopts what was clicked last', async (shared) => {
+    await openGroupChat('5已完成')
+    const page = await shared.context().browser().newPage({ viewport: { width: 1280, height: 800 } })
+    try {
+      await visitGroupHost(page, shared, false, '?two-versions')
+      await page.locator('.xm-sidebar').getByRole('button', { name: 'AI 群聊' }).click()
+      await page.locator('.group-chat-entry').first().click()
+      const card = page.locator('.group-chat-card[data-provider="codex"]')
+      const dialog = page.getByRole('dialog')
+      const finish = () => page.evaluate(() => { const done = window.finishAdoptionPreview; delete window.finishAdoptionPreview; done() })
+      await card.getByRole('radio', { name: '版本 2' }).click()
+      await card.getByRole('button', { name: '采用第 2 版' }).click()
+      await page.waitForFunction(() => window.finishAdoptionPreview)
+      await card.getByRole('radio', { name: '版本 1' }).click()
+      // 切走以后，先点的那一版读完了也不弹出来。
+      await finish()
+      await page.waitForTimeout(100)
+      assert.equal(await dialog.count(), 0)
+      await card.getByRole('button', { name: '采用第 1 版' }).click()
+      await page.waitForFunction(() => window.finishAdoptionPreview)
+      await finish()
+      await dialog.getByRole('heading', { name: '将 Codex 的第 1 版写入“花店”', exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.groupActions), [2, 1])
     } finally {
       await page.close()
     }
@@ -306,6 +345,18 @@ export default function register({ check, open, visit }) {
       const saved = await page.evaluate(async () => (await window.xingmangUi.domains.forSession().groupChat.listFollowUpDrafts()).data)
       assert.deepEqual(saved.map(({ text, attachments }) => [text, attachments.map(({ name }) => name)]), [['换用这张图', ['门头.png']]])
       assert.deepEqual(await page.evaluate(() => window.groupFollowUps.map(({ text }) => text)), ['标题放大'])
+      // 只问一家：换页回来还是那一家，按一次只交给它。
+      const chosen = () => composer.locator('[role="checkbox"][aria-checked="true"]').evaluateAll((ticks) => ticks.map((tick) => tick.getAttribute('aria-label')))
+      while ((await chosen()).length > 1) await composer.locator('[role="checkbox"][aria-checked="true"]').last().click()
+      const only = await chosen()
+      assert.equal(only.length, 1)
+      await reopen()
+      assert.deepEqual(await chosen(), only)
+      await input.press('Enter')
+      await page.waitForFunction(() => window.groupFollowUps.length === 2)
+      const [everyone, one] = await page.evaluate(() => window.groupFollowUps.map(({ providerIds }) => providerIds.length))
+      assert.ok(everyone > 1)
+      assert.equal(one, 1)
     } finally {
       await page.close()
     }

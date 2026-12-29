@@ -74,7 +74,7 @@ export default function register({ check, open }) {
     assert.equal(await page.getByText('这一步还没做', { exact: true }).count(), 0)
     await card.getByRole('button', { name: '继续', exact: true }).click({ trial: true })
     await card.getByRole('button', { name: '采用第 1 版' }).click()
-    await page.getByRole('dialog').waitFor()
+    await page.getByRole('dialog').getByRole('heading', { name: /^将 Codex 的第 1 版写入/ }).waitFor()
     await page.getByRole('dialog').getByRole('button', { name: '写入', exact: true }).click()
     const chosen = page.locator('.group-chat-card.featured[data-provider="codex"]')
     await chosen.getByRole('button', { name: '重新选择' }).waitFor()

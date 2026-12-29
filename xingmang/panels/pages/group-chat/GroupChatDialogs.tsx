@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from 'react'
-import type { GroupChatAdoptInput, GroupChatAdoptionPreview, GroupChatConflict, GroupChatConflictChoice, GroupChatDeletionPreview, GroupChatMemberOption, GroupChatUndoPreview } from '../../../core/group-chat-contract'
+import type { GroupChatAdoptInput, GroupChatAdoptionPreview, GroupChatConflict, GroupChatConflictChoice, GroupChatDeletionPreview, GroupChatMemberOption, GroupChatUndoPreview, GroupChatView } from '../../../core/group-chat-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, Segmented, SettlingButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
@@ -7,7 +7,7 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
 import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { formatClock, formatFileSize, iconForFile, revealHidden } from '../conversation/format'
-import { logoOf } from './group-chat-state'
+import { logoOf, versionLabel } from './group-chat-state'
 
 const fileTones: Partial<Record<IconName, string>> = { image: 'image', sheet: 'sheet', package: 'package' }
 
@@ -54,6 +54,8 @@ interface AdoptDialogProps {
   /** 原来的文件夹不在了，这次另建一个。 */
   replacesMissingFolder?: boolean
   preview: GroupChatAdoptionPreview
+  /** 这份清单是哪个群聊的，用来看这一家有没有做过好几版。 */
+  group?: Pick<GroupChatView, 'members'>
   /** 正在写，0 到 100。 */
   writePercent?: number | null
   members: ReadonlyArray<GroupChatMemberOption>
@@ -63,7 +65,7 @@ interface AdoptDialogProps {
 }
 
 /** 写进项目之前一律先经过这里：新增、修改、要删的都列出来，删除另外勾。换一份预览要换 key，不沿用上一份的选择。 */
-export function AdoptDialog({ preview, writePercent = null, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
+export function AdoptDialog({ preview, group, writePercent = null, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
   const { providerId, folderName, conflicts, deletions, added, modified } = preview
   const asking = conflicts.length + deletions.length > 0
   // 用 Map：文件可以叫 constructor，空对象上查得到同名的东西。
@@ -73,6 +75,7 @@ export function AdoptDialog({ preview, writePercent = null, replacesMissingFolde
   const listId = useId()
   const logo = logoOf(providerId)
   const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
+  const label = versionLabel(group, preview)
   // 没有要写的也能采用：记下选的是哪一家，接着改才改它的。
   const nothing = added.length + modified.length === 0 && !asking
   const [sent, setSent] = useState(false)
@@ -89,7 +92,7 @@ export function AdoptDialog({ preview, writePercent = null, replacesMissingFolde
   }
   return (
     <Dialog label={`写入${folderName}`} width={720} className="group-chat-dialog" onClose={close}>
-      <div className="group-chat-dialog-title">{logo && <ProviderBadge name={logo} />}<h2>{replacesMissingFolder ? `将 ${name} 的版本保存到新文件夹“${folderName}”` : `将 ${name} 的版本写入“${folderName}”`}</h2></div>
+      <div className="group-chat-dialog-title">{logo && <ProviderBadge name={logo} />}<h2>{replacesMissingFolder ? `将 ${name} 的${label}保存到新文件夹“${folderName}”` : `将 ${name} 的${label}写入“${folderName}”`}</h2></div>
       {added.length + modified.length > 0
         ? <button type="button" className="group-chat-dialog-summary" aria-expanded={listOpen} aria-controls={listId} title={listOpen ? '收起文件' : '查看文件'} onClick={() => setListOpen(!listOpen)}>{describeAdoption(preview)}<Icon name={listOpen ? 'chevron-up' : 'chevron-down'} size={15} /></button>
         : <p>{describeAdoption(preview)}</p>}

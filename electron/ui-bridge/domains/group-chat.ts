@@ -26,7 +26,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
   events: 'account',
   methods: {
     listFollowUpDrafts: { log: 'secret', input: 'none' },
-    saveFollowUpDraft: { log: 'secret', input: checked(['groupId', 'text', 'clientRequestId', 'attachments', 'target'], parseFollowUpDraft) },
+    saveFollowUpDraft: { log: 'secret', input: checked(['groupId', 'text', 'clientRequestId', 'attachments', 'target', 'chosenIds', 'unconfirmed'], parseFollowUpDraft) },
     listFolders: { log: 'quiet-success', input: 'none' },
     chooseFolder: { log: 'normal', input: 'none' },
     chooseImages: { log: 'normal', input: checked(['attached', 'source'], parseChooseImagesInput) },

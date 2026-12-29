@@ -175,10 +175,14 @@ describe('the group chat domain', () => {
     const target = { providerIds: ['codex'], references: [{ providerId: 'codex', version: 1 }] }
     const draft = { groupId: '0123456789ab', text: '  图\n', clientRequestId: 'request-1', attachments: [image], target }
     expect(saveFollowUpDraft.input(draft)).toEqual(draft)
+    for (const chosenIds of [[], ['codex', 'claude']]) {
+      expect(saveFollowUpDraft.input({ ...draft, chosenIds, unconfirmed: true })).toEqual({ ...draft, chosenIds, unconfirmed: true })
+    }
     for (const invalid of [
       { userId: 8 }, { groupId: '' }, { clientRequestId: 'x' }, { text: '字'.repeat(100_001) },
       { attachments: [{ ...image, path: 'x' }] }, { attachments: [{ ...image, kind: 'file' }] },
       { attachments: [{ ...image, sizeBytes: 6 * 1024 ** 2 + 1 }] }, { attachments: [image, image] },
+      { chosenIds: 'codex' }, { chosenIds: ['codex', 'codex'] }, { chosenIds: ['../x'] }, { unconfirmed: false }, { unconfirmed: 1 },
       { target: { ...target, force: true } }, { target: { ...target, references: [{ ...target.references[0], extra: 1 }] } },
     ]) expect(() => saveFollowUpDraft.input({ ...draft, ...invalid })).toThrow()
   })

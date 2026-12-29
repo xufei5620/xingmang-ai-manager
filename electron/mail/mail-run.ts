@@ -108,7 +108,7 @@ export function mergeReceived(
     }
     const review = reviewMail(mail, rules)
     if (review !== 'allowed' && review !== 'unverifiable') filtered.push(toFilteredMail(mail, review, rules))
-    else mails.push(mail.state === 'unsent' && (!only || only.has(mail.mailboxId)) ? { ...mail, state: 'waiting' } : mail)
+    else mails.push(mail.state === 'unsent' && !only ? { ...mail, state: 'waiting' } : mail)
   }
   const failed = previous?.failedMailboxIds.filter((id) => only && !only.has(id)) ?? []
   for (const { mailboxId, failure } of outcomes) if (failure !== null) failed.push(mailboxId)
@@ -137,14 +137,14 @@ export interface MailBatch {
 /**
  * 挑这次要发的，从新到旧。规则刚收紧的当场挡下，超出一天字数的不发，请客户自己看。
  * 结果不明的只有客户点了“重新分析”（`isRerun`）才挑进来；这次没轮到的照旧是结果不明，不能变成没发过，
- * 不然下一次整理会不打招呼地再花一次钱。
+ * 不然下一次整理会不打招呼地再花一次钱。`only` 是这次只许发的那几封。
  */
 export function selectBatch(report: StoredReport, rules: MailRuleSettings, isRerun = false, only?: ReadonlySet<string>): MailBatch {
   const filtered = [...report.filtered]
   const candidates: StoredMail[] = []
   const unsent = new Set<string>()
   for (const mail of report.mails) {
-    if (only && !only.has(mail.mailboxId)) continue
+    if (only && !only.has(mail.mailId)) continue
     if (mail.state !== 'waiting' && !(isRerun && mail.state === 'unknown')) continue
     const review = reviewMail(mail, rules)
     if (review === 'allowed') candidates.push(mail)

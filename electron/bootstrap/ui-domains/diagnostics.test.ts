@@ -266,7 +266,7 @@ describe('diagnostics domain', () => {
     await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
     expect(await fixture.service.fixIssue({ issueId: 'provider-environment-override' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(await fixture.service.startCheck()).toMatchObject({ ok: false, error: { code: 'BUSY' } })
-    expect(fixture.runtime.activeWork?.()).toContainEqual({ label: '修复', count: 1, mayCost: false })
+    expect(fixture.runtime.activeWork?.()).toContainEqual({ label: '修复', count: 1, mayCost: false, keepsRunning: 1 })
     finish()
     await fixture.settled()
   })

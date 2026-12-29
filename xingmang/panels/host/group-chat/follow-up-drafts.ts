@@ -49,6 +49,15 @@ function imagesOf(keeper: GroupChatKeeper, attachments: readonly ComposerAttachm
   })
 }
 
+/** 发出去、删空以后，框里还勾着刚才那几家。 */
+function emptied({ chosenIds }: Pick<GroupChatFollowUpDraft, 'chosenIds'> = {}): GroupChatFollowUpDraft {
+  return chosenIds ? { ...emptyFollowUp, chosenIds } : emptyFollowUp
+}
+
+function choiceOf({ chosenIds, unconfirmed }: Pick<GroupChatFollowUpDraft, 'chosenIds' | 'unconfirmed'>): Pick<SavedDraft, 'chosenIds' | 'unconfirmed'> {
+  return { ...(chosenIds && { chosenIds }), ...(unconfirmed && { unconfirmed: true }) }
+}
+
 function display(keeper: GroupChatKeeper, groupId: string, draft: GroupChatFollowUpDraft): void {
   keeper.work = { ...keeper.work, followUps: { ...keeper.work.followUps, [groupId]: draft } }
 }
@@ -64,7 +73,9 @@ export function restoreFollowUps(keeper: GroupChatKeeper, groups: readonly Group
     const restored = { ...draft, attachments }
     keeper.followUp.drafts.set(groupId, restored)
     if (draft.target) keeper.requests.set(groupId, { content: contentOf(restored), id: clientRequestId })
-    display(keeper, groupId, { text, attachments: imageChips(attachments), ...(draft.target && { unconfirmed: true }) })
+    // 勾的人也要还原。按整组算的话，原来只问一家的话会发给每一家，多扣几份钱。
+    const chosenIds = draft.chosenIds ?? draft.target?.providerIds
+    display(keeper, groupId, { text, attachments: imageChips(attachments), ...choiceOf({ chosenIds, unconfirmed: Boolean(draft.target) || draft.unconfirmed }) })
   }
 }
 
@@ -131,18 +142,31 @@ export function retryFollowUpSaves(memory: FollowUpMemory, domain: GroupChatDoma
 export function editFollowUp(keeper: GroupChatKeeper, domain: GroupChatDomain, createId: () => string, groupId: string, draft: GroupChatFollowUpDraft): void {
   const memory = keeper.followUp
   const previous = memory.drafts.get(groupId)
+  const shown = keeper.work.followUps[groupId]
   const attachments = imagesOf(keeper, draft.attachments)
+  const blank = !draft.text && !attachments.length
+  display(keeper, groupId, blank ? emptied(draft) : draft)
+  // 框里本来就没有内容，只是改了勾选。磁盘上可能是正在发的那一句，不能拿空的盖掉它。
+  if (blank && !shown?.text && !shown?.attachments.length) return
+  const next = { groupId, text: draft.text, attachments, ...choiceOf(draft) }
+  // 字和图都没动，只改了勾选：上次发给谁、用的哪个编号还要留着核对。
+  if (previous?.target && contentOf({ ...next, target: previous.target }) === contentOf(previous)) {
+    void save(memory, domain, { ...next, clientRequestId: previous.clientRequestId, target: previous.target })
+    return
+  }
   const clientRequestId = previous && !previous.target ? previous.clientRequestId : createId()
-  display(keeper, groupId, draft.text || attachments.length ? draft : emptyFollowUp)
-  void save(memory, domain, { groupId, clientRequestId, text: draft.text, attachments })
+  void save(memory, domain, { ...next, clientRequestId })
 }
 
-function restoreFailed(keeper: GroupChatKeeper, sent: SavedDraft, domain: GroupChatDomain, createId: () => string): void {
+function restoreFailed(keeper: GroupChatKeeper, sent: SavedDraft, domain: GroupChatDomain, createId: () => string, uncertain: boolean): void {
+  const { target: _sentTo, ...plain } = sent
   const { groupId, text, attachments } = sent
   const next = keeper.work.followUps[groupId]
   if (!next?.text && !next?.attachments.length) {
-    display(keeper, groupId, { text, attachments: imageChips(attachments) })
-    if (keeper.followUp.drafts.get(groupId) !== sent) void save(keeper.followUp, domain, sent)
+    display(keeper, groupId, { text, attachments: imageChips(attachments), ...choiceOf({ chosenIds: next?.chosenIds ?? sent.chosenIds }) })
+    // 明确没发出去的不再记收件人，重开以后不会说成可能已发出。
+    if (!uncertain) void save(keeper.followUp, domain, { ...plain, clientRequestId: createId() })
+    else if (keeper.followUp.drafts.get(groupId) !== sent) void save(keeper.followUp, domain, sent)
     return
   }
   // 只把原来的字放回来，不替客户再发一次。保留粘贴代码的首行缩进和结尾空白。
@@ -150,6 +174,7 @@ function restoreFailed(keeper: GroupChatKeeper, sent: SavedDraft, domain: GroupC
   editFollowUp(keeper, domain, createId, groupId, {
     text: next.text ? text + (text.endsWith('\n') ? '' : '\n') + next.text : text,
     attachments: imageChips(images),
+    ...choiceOf({ chosenIds: next.chosenIds, unconfirmed: uncertain || next.unconfirmed }),
   })
 }
 
@@ -166,7 +191,7 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
     return
   }
   const previous = memory.drafts.get(groupId)
-  const draft = { groupId, text, attachments, target: { providerIds, references } }
+  const draft = { groupId, text, attachments, target: { providerIds, references }, ...choiceOf({ chosenIds: current?.chosenIds }) }
   const content = contentOf(draft)
   const known = keeper.requests.get(groupId)
   const clientRequestId = known?.content === content ? known.id : previous && !previous.target ? previous.clientRequestId : createId()
@@ -175,7 +200,7 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
   memory.pending.set(groupId, sent)
   // 先将这次的编号和接收方交给主进程，再发消息。成功时它只清同一编号，不碰后来写的下一句。
   const saved = save(memory, domain, sent)
-  display(keeper, groupId, emptyFollowUp)
+  display(keeper, groupId, emptied(current))
   memory.page?.refresh(groupId)
   let result
   try {
@@ -206,7 +231,7 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
       memory.accepted.set(groupId, result.data)
     }
   } else {
-    restoreFailed(keeper, sent, memory.page?.domain ?? domain, createId)
+    restoreFailed(keeper, sent, memory.page?.domain ?? domain, createId, uncertain)
     if (result?.error.code !== 'ACCOUNT_SWITCHED') memory.errors.set(groupId, result?.error.customerMessage ?? '还不能确认追问是否发出，请先查看群聊记录')
   }
   if (uncertain) display(keeper, groupId, { ...keeper.work.followUps[groupId], unconfirmed: true })

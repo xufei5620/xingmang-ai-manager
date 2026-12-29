@@ -73,6 +73,7 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       onRespond={context.notYet}
       onSelectVersion={context.notYet}
       onPreviewAdoption={(groupId, { providerId, version }) => change({ dialog: { kind: 'adopt', preview: { ...mockGroupChatAdoptionPreview, groupId, providerId, version } } })}
+      onDropAdoptionPreview={() => undefined}
       onBrowseDestination={context.notYet}
       onAdopt={() => {
         if (dialog?.kind !== 'adopt') return

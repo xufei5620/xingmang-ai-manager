@@ -51,6 +51,8 @@ function isStoredTask(value: unknown): boolean {
       && (value.execution.previous === undefined || typeof value.execution.previous === 'boolean')
       && (value.execution.reviewDenied === undefined || isTextList(value.execution.reviewDenied))
       && isTextList(value.execution.denied) && typeof value.execution.uncertain === 'boolean'))
+    && (value.notesDone === undefined || Number.isSafeInteger(value.notesDone))
+    && (value.ignoredNotes === undefined || (Array.isArray(value.ignoredNotes) && value.ignoredNotes.every((index) => Number.isSafeInteger(index))))
     && ['stage', 'automaticReworks', 'stepsDone'].every((name) => Number.isSafeInteger(value[name]))
     && ['removed', 'noteWaiting', 'contextOmitted', 'unchecked'].every((name) => typeof value[name] === 'boolean')
     && (value.interruption === null || isRecord(value.interruption)) && (value.decision === null || isRecord(value.decision))

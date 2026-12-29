@@ -6,7 +6,7 @@ import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets,
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则和静态站点表，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 10
+export const bundleRedactorVersion = 11
 
 // 代号也是域名的一部分。只认独立的代号和完整的主机名，不能把本站或第三方的地址一起遮掉。
 // 网址的参数和片段已经过通用脱敏，另一站的下载路径也不应留作安装指引。
@@ -298,6 +298,12 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     })
   }
 
+  function hideNames(value: string): string {
+    if (!patterns.some((pattern) => value.search(pattern) !== -1)) return value
+    return value.split(new RegExp('(' + reservedText.source + ')', 'g'))
+      .map((part, index) => index % 2 ? part : patterns.reduce((shown, pattern) => shown.replace(pattern, userLabel), part)).join('')
+  }
+
   function text(value: string, limit = maximumValue): string {
     value = redactTruncatedSuffix(value, secretForms)
     // 先在有界输入上认完跨越显示上限的字段，再决定展示多少字。
@@ -318,20 +324,24 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     result = redactReportNetwork(redactSecretPatterns(hideKnownSecrets(result)))
     result = result.replace(signedUrlParameter, '$1' + redacted)
     for (const shape of botCredentialShapes) result = result.replace(shape, redacted)
-    if (patterns.some((pattern) => result.search(pattern) !== -1)) {
-      result = result.split(new RegExp('(' + reservedText.source + ')', 'g'))
-        .map((part, index) => index % 2 ? part : patterns.reduce((shown, pattern) => shown.replace(pattern, userLabel), part)).join('')
-    }
+    result = hideNames(result)
     result = maskEmailAddresses(result.replace(gluedLabel, userLabel))
     // 路径换成记号之后，左右两段可能连成新的参数或编码片段。
-    if (result !== source) result = protect(result)
+    // 最后这一遍可能把转义还原，名字又认得出来，所以再认一次名字。
+    if (result !== source) result = hideNames(protect(result))
     // 提前替换域名会让邮箱失去可识别的后缀，反而留下完整的用户名。
     if (otherPackage) result = result.replace(otherPackage, redacted)
     return result.length > limit || source.length < value.length ? cutAtBreak(result, limit) + ' [TRUNCATED]' : result
   }
 
+  /** 藏完还过不了检查的，整段不写。只藏这一段，不能让它连累整份报告做不出来。 */
+  function checkedText(input: string): string {
+    const shown = text(input)
+    return shown === redacted || isClean(JSON.stringify(shown)) ? shown : redacted
+  }
+
   function redactValue(input: unknown, ancestors: Set<object>): unknown {
-    if (typeof input === 'string') return text(input)
+    if (typeof input === 'string') return checkedText(input)
     if (typeof input === 'number') return Number.isFinite(input) ? input : null
     if (typeof input === 'boolean' || input === null) return input
     if (typeof input !== 'object') return null

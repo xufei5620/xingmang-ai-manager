@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog, LaunchButtons } from './AgentDialog'
 import { AgentTile, DeepSeekAlternative, MoreToolTile, ProgressBar } from './AgentParts'
-import { announceProgress, deepSeekDesktopNotice, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
+import { announceProgress, deepSeekDesktopNotice, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall, spaceAfter } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -47,7 +47,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     case 'waiting':
     case 'running': return (
       <>
-        <div className="agents-card-progress"><div className="agents-percent">{describeProgress(status)}</div><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /></div>
+        <div className="agents-card-progress"><div className="agents-percent">{describeProgress(status)}</div><ProgressBar label={`${spaceAfter(tool.name)}${status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}进度`} percent={status.percent} /></div>
         <CancelButton tool={tool} onCancel={actions.onCancel} />
       </>
     )
@@ -134,7 +134,7 @@ function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions & P
         {tool.id === 'deepseek-desktop' && (status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed && status.retryLabel)) && (
           <p className="agents-desktop-notice" id="agents-deepseek-candidate">{deepSeekDesktopNotice}</p>
         )}
-        {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
+        {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${spaceAfter(tool.name)}${status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
         {status.kind === 'not-installed' && requiresManualInstall(tool.id)
           ? <span className="agents-note">需自行安装</span>
           : isPaused(status) && <span className="agents-note">{describeStatus(status)}</span>}

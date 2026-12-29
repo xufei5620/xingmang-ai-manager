@@ -69,7 +69,13 @@ interface Run {
   readonly only?: ReadonlySet<string>
   /** 客户刚重新连上了哪一家，不是网络自己恢复的。 */
   readonly isReconnect: boolean
-  pendingAnalysis?: Pick<StoredReport, 'status' | 'aiFamily'>
+  /** 客户重新连上后补到的那几封。只分析这几封，以前没分析成的等客户自己点。 */
+  catchUp?: {
+    readonly mailIds: ReadonlySet<string>
+    readonly aiFamily: StoredReport['aiFamily']
+    /** 以前那一批怎么停下的、当时用的哪个模型。重试入口照旧跟着它。 */
+    readonly pending: Pick<StoredReport, 'status' | 'aiFamily'> | null
+  }
   readonly controller: AbortController
   readonly isScheduled: boolean
   phase: MailRunPhase
@@ -895,9 +901,12 @@ export function createMailService(options: MailServiceOptions): MailService {
         session.reports.delete(run.reportId)
         emitReport(session, reportId)
       } else {
-        // 客户自己重新连上的那一家，补到的信接着分析。其他邮箱上次没分析成的不能跟着补发，也不能因为这一家成功就失去原来的重试入口。
-        if (run.only && previous && resolveRerun(previous).kind !== 'none') {
-          run.pendingAnalysis = { status: previous.status, aiFamily: previous.aiFamily }
+        // 客户自己重新连上的那一家，补到的信接着分析。以前没分析成的（不管哪一家）不能跟着补发，也不能因此失去原来的重试入口。
+        if (run.only) {
+          const pending = previous && resolveRerun(previous).kind !== 'none' ? { status: previous.status, aiFamily: previous.aiFamily } : null
+          run.catchUp = { mailIds: new Set(outcomes.flatMap(({ received }) => received.map(({ mailId }) => mailId))), aiFamily: restored.aiFamily, pending }
+          // 中途退出时，重试入口也要跟着原来那一批的模型。
+          if (pending) restored = { ...restored, aiFamily: pending.aiFamily }
         }
         await writeReport(session, restored)
         for (const { reportId } of sameDay) await dropReport(session, reportId)
@@ -959,9 +968,13 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   async function analyze(session: Session, run: Run, isRerun = false): Promise<void> {
-    function preservePending(report: StoredReport): StoredReport {
-      if (!run.pendingAnalysis || !report.mails.some((mail) => mail.state === 'waiting' && !run.only?.has(mail.mailboxId))) return report
-      return { ...report, ...run.pendingAnalysis }
+    const { catchUp } = run
+    /** 以前那一批还在等客户点时，状态和模型都留着它的。补到的这几封没分析成，也并进去一起重试。 */
+    function preservePending(report: StoredReport, failed = false): StoredReport {
+      if (!catchUp?.pending) return report
+      const isWaiting = report.mails.some(({ mailId, state }) => (state === 'waiting' || state === 'unknown') && !catchUp.mailIds.has(mailId))
+      if (!isWaiting) return { ...report, aiFamily: catchUp.aiFamily }
+      return failed ? { ...report, aiFamily: catchUp.pending.aiFamily } : { ...report, ...catchUp.pending }
     }
 
     requireActive(session)
@@ -972,9 +985,9 @@ export function createMailService(options: MailServiceOptions): MailService {
         requireActive(session)
         const report = session.reports.get(run.reportId)
         if (!report) return null
-        const batch = selectBatch(report, buildRules(session), isRerun, run.only)
+        const batch = selectBatch(report, buildRules(session), isRerun, catchUp?.mailIds)
         await writeReport(session, batch.mails.length === 0 ? preservePending(finishReport(batch.report)) : batch.report)
-        return { mails: batch.mails, version: session.rulesVersion, family: report.aiFamily }
+        return { mails: batch.mails, version: session.rulesVersion, family: catchUp ? catchUp.aiFamily : report.aiFamily }
       })
       if (!selected || selected.mails.length === 0) return
       requireActive(session)
@@ -1022,7 +1035,7 @@ export function createMailService(options: MailServiceOptions): MailService {
             const handovers = priorHandovers.map((entry) => entry.status === 'sent' && !connected.has(entry.mailboxId) ? { ...entry, status: 'disconnected' as const } : entry)
             await writeHistory(session, { ...session.history, handovers })
           }
-          await keepOutcome(session, applyModelFailure(report, mails, failure))
+          await keepOutcome(session, preservePending(applyModelFailure(report, mails, failure), true))
         })
         return
       }

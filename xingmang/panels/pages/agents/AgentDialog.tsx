@@ -56,9 +56,9 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
   const steps = installStepsFor(ownAccount)
   const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
   const current = steps.findIndex(({ id }) => id === stage)
-  const title = status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
+  const title = status.uninstalling || status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
     ? describeProgress({ ...status, percent: null })
-    : status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
+    : status.updating ? '正在更新' : '正在安装'
   return (
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>

@@ -604,6 +604,14 @@ export default function register({ check, open, visit }) {
     await uninstall.click()
     await confirm.getByRole('button', { name: '卸载', exact: true }).click()
     assert.deepEqual(await calls(page), [launch, ['agents.uninstall', { toolId: 'deepseek-desktop' }]])
+    const spoken = dialog.getByRole('status')
+    for (const [kind, words] of [['waiting', '等待卸载'], ['running', '正在卸载']]) {
+      await page.evaluate((next) => window.world.showAgent('deepseek-desktop', { kind: next, task: 'uninstall', step: 'install', percent: null, cancellable: false }), kind)
+      await dialog.locator('.agents-installing-title').getByText(words, { exact: true }).waitFor()
+      await dialog.locator('.agents-dialog-head').getByText(words, { exact: true }).waitFor()
+      assert.equal(await spoken.innerText(), words)
+      assert.equal(await card.locator('.agents-percent').innerText(), words)
+    }
     await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'not-installed' }))
     await dialog.getByText('DeepSeek 目前提供的是候选版', { exact: true }).waitFor()
     await dialog.getByRole('button', { name: '安装', exact: true }).waitFor()

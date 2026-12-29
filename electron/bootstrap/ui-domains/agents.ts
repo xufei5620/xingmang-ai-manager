@@ -130,7 +130,10 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       agents.accountSettled()
     },
     online: () => setup?.networkRecovered(),
-    activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
+    activeWork() {
+      const count = agents.activeCount()
+      return [{ label: toolInstallWorkLabel, count, mayCost: false, keepsRunning: count - agents.accountBoundCount() }]
+    },
     prepareToQuit() {
       agents.stopUninstallChecks()
       return closeToolInstalls(installs)

@@ -593,7 +593,11 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       run = { status: 'idle' }
       changed()
     },
-    activeWork: () => [{ label: '安装', count: installs.size, mayCost: false }, { label: '修复', count: changing ? 1 : 0, mayCost: false }],
+    activeWork() {
+      const fixing = changing ? 1 : 0
+      // 动的是这台电脑，不是哪个账号的，换人也做完。
+      return [{ label: '安装', count: installs.size, mayCost: false, keepsRunning: installs.size }, { label: '修复', count: fixing, mayCost: false, keepsRunning: fixing }]
+    },
     dispose() {
       disposed = true
       person += 1

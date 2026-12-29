@@ -29,7 +29,7 @@ vi.mock('../../agents/host-operations', () => ({
 vi.mock('../../agents/deepseek-terminal', () => ({ launchDeepSeekTerminal: state.terminal }))
 vi.mock('../../windows-processor', () => ({ inspectWindowsProcessorArchitecture: async () => 'x64' }))
 vi.mock('../../external-client-runtime', () => ({
-  createDeepSeekDesktopClient: () => ({ inspect: async () => ({ installed: true, version: '0.4.0-rc.2' }), launch: state.desktop }),
+  createDeepSeekDesktopClient: () => ({ locate: async () => ({ path: 'D:\\Apps\\DeepSeek Harness.exe', version: '0.4.0-rc.2' }), launch: state.desktop }),
 }))
 
 async function flush(): Promise<void> {
@@ -121,7 +121,7 @@ describe('agents runtime', () => {
     expect(setup.networkRecovered).toHaveBeenCalledTimes(1)
     for (const listener of state.focus) listener()
     expect(setup.foreground).toHaveBeenCalledTimes(1)
-    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0, mayCost: false }])
+    expect(runtime.activeWork?.()).toEqual([{ label: '工具安装', count: 0, mayCost: false, keepsRunning: 0 }])
   })
 
   it('checks a delegated uninstall only on main window focus with the read-only CLI lookup', async () => {

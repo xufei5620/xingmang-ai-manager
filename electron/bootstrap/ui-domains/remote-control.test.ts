@@ -112,6 +112,7 @@ function createFixture(options: { readonly execution?: CodexRemoteWindowsExecuti
     showMainWindow: vi.fn(),
     systemService: {} as never,
     nativeChat: null,
+    resolveConversationWorkspace: undefined,
     whenChatReady: async () => undefined,
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
     accountClient: {} as never,

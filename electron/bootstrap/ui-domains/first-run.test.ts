@@ -85,7 +85,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
     accountClient: {} as never, billing: {} as never, currentBusiness: (() => ({})) as never, notify: vi.fn(),
     hostedChats: () => null, support: {} as never, unattendedModel: () => null, windowsExecution: { mode: 'same-user' } as never,
     remoteFeatures: { isOff: () => false, assertOn: () => undefined, subscribe: () => () => undefined } as never,
-    launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null, whenChatReady: async () => undefined,
+    launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: true, previousVersion: '0.2.27' } as never }, nativeChat: null, resolveConversationWorkspace: undefined, whenChatReady: async () => undefined,
     hostOptions: {} as never, authorizeAccountRequest: vi.fn() as never, notifyCustomer: vi.fn(),
     sessionFetch: vi.fn(), routedRelayFetch: vi.fn(),
     urlPolicy: { rendererRoot: '/repo/dist-panels', devServerUrl: 'http://127.0.0.1:5173/' },

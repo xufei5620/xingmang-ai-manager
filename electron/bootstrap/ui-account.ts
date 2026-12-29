@@ -87,7 +87,7 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
         // 草稿和未保存的画布各有确认。任务只给固定类别、数量和费用提示，不转发领域自己的数据。
         const runningWork = activeWork()
           .filter(({ count, unsaved, message }) => count > 0 && !unsaved && !message)
-          .map(({ label, count, mayCost }) => ({ label, count, mayCost }))
+          .map(({ label, count, mayCost, keepsRunning }) => ({ label, count, mayCost, ...(keepsRunning ? { keepsRunning } : {}) }))
         return accountOk({ ...result.data, runningWork })
       },
       login: clearsSkillSecrets(async (input) => withLoginProblem(await service.login(input))),

@@ -206,7 +206,13 @@ export function parseFollowUpDraft(value: unknown) {
     if (image.kind !== 'image' || /[\\/\u0000-\u001f]/.test(image.name)) return fail()
     if (image.mimeType !== undefined && !/^image\/[a-zA-Z0-9.+-]+$/.test(image.mimeType)) return fail()
   }
-  const draft = { groupId: parseGroupId(input.groupId), clientRequestId: requestId(input.clientRequestId), text: input.text, attachments: images }
+  if (input.unconfirmed !== undefined && input.unconfirmed !== true) return fail()
+  const draft = {
+    groupId: parseGroupId(input.groupId), clientRequestId: requestId(input.clientRequestId), text: input.text, attachments: images,
+    // 一家都没勾也是客户自己的选择，不能换成整组。
+    ...(input.chosenIds !== undefined && { chosenIds: Array.isArray(input.chosenIds) && input.chosenIds.length === 0 ? [] : providerIds(input.chosenIds) }),
+    ...(input.unconfirmed === true && { unconfirmed: true as const }),
+  }
   if (input.target === undefined) return draft
   const target = record(input.target)
   if (Object.keys(target).some((key) => key !== 'providerIds' && key !== 'references') || !Array.isArray(target.references)) return fail()

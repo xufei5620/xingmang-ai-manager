@@ -1170,6 +1170,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     task.next = 'continue'
     // 只核销这一轮真的带出去且做完的补充。发送后才到的原话还要交给执行方。
     task.noteWaiting = task.notes.length > live.notesAtSend
+    task.notesDone = live.notesAtSend
     if (task.noteWaiting) {
       task.next = 'note'
       await startWork(team, task)
@@ -2274,6 +2275,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         if (isCoordinatorBusy(team)) return refuse('ACTION_NOT_ALLOWED', '主 AI 正在处理消息，请等它回复后再采用。')
         if (task.noteWaiting && action.kind === 'accept') return refuse('ACTION_NOT_ALLOWED', '还有补充要求未落实，请确认是否忽略后再采用。')
         if (!task.noteWaiting && action.kind === 'accept-without-note') return notNow()
+        if (task.noteWaiting) {
+          // 说好不再按这几条改，以后追问、重做和检查都不能再带上。
+          const from = task.notesDone ?? task.notes.length - 1
+          task.ignoredNotes = [...task.ignoredNotes ?? [], ...task.notes.flatMap((_note, index) => index >= from ? [index] : [])]
+        }
         task.noteWaiting = false
         const review = task.reviews.at(-1)
         if (review && review.verdict !== 'passed') task.reviews[task.reviews.length - 1] = { ...review, summary: review.summary ?? '由您确认通过' }

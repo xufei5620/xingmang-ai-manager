@@ -42,6 +42,8 @@ export interface GroupChatFollowUpDraft {
   attachments: ReadonlyArray<ComposerAttachment>
   /** 没收到上次的回话，改字后仍要提醒客户先核对记录。 */
   unconfirmed?: boolean
+  /** 客户勾的那几家，跟着草稿走。没勾过就是整组。 */
+  chosenIds?: ReadonlyArray<string>
 }
 
 export type GroupChatDevice = 'desktop' | 'phone'
@@ -103,6 +105,8 @@ export interface GroupChatActions {
   onSelectVersion(groupId: string, version: GroupChatVersionRef): void
   /** 打开确认写入的弹窗。没有文件夹的群聊在这时才定放到哪里；原来的文件夹不在了的，另存到新文件夹。 */
   onPreviewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Exclude<GroupChatFolderInput, { kind: 'none' }>): void
+  /** 清单还没出来就切到这一家的别的版本，刚才点的采用不算了。 */
+  onDropAdoptionPreview(groupId: string, providerId: string): void
   onBrowseDestination(groupId: string, version: GroupChatVersionRef): void
   onAdopt(input: GroupChatAdoptInput): void
   /** 普通撤销先看清单。只有恢复上次未完成的写入时，才带上客户看到的那条提示。 */
