@@ -77,6 +77,43 @@ function setup(overrides: {
 }
 
 describe('chat credential coordinator', () => {
+  const savedChat = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'sk-fixture-only' }
+
+  it('lists a cached legacy group read-only and never replaces an invalid key on a later read', async () => {
+    const { coordinator, store, modelService, accountService } = setup({ siteId: 'solov-api', cached: [savedChat] })
+    await expect(coordinator.prepareGroup(savedChat.group, { readOnly: true })).resolves.toEqual({ group: savedChat.group, models: ['gpt-5.4'], keyCreated: false })
+    modelService.fetchAvailableModels.mockRejectedValueOnce(new Error('服务返回 401'))
+    await expect(coordinator.prepareGroup(savedChat.group, { readOnly: true })).rejects.toThrow('生成')
+    expect(store.remove).not.toHaveBeenCalled()
+    expect(store.upsert).not.toHaveBeenCalled()
+    expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+    expect(accountService.listKeys).not.toHaveBeenCalled()
+  })
+
+  it('does not resume an old model lookup against a different account after a cached credential fails', async () => {
+    const f = setup({ siteId: 'solov-api', cached: [savedChat] })
+    f.modelService.fetchAvailableModels.mockImplementationOnce(async () => {
+      f.switchUser(8)
+      throw new Error('服务返回 401')
+    })
+    await expect(f.coordinator.prepareGroup(savedChat.group)).rejects.toThrow('账号已切换')
+    expect(f.accountService.listKeys).not.toHaveBeenCalled()
+    expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
+    expect(f.store.remove).not.toHaveBeenCalled()
+  })
+
+  it('stops before reading another page of keys if the login changes during the first page', async () => {
+    const f = setup({ siteId: 'solov-api', cached: [savedChat] })
+    f.modelService.fetchAvailableModels.mockRejectedValueOnce(new Error('服务返回 401'))
+    vi.mocked(f.accountService.listKeys).mockImplementationOnce(async () => {
+      f.switchUser(8)
+      return { page: 1, pageSize: 1, total: 2, keys: [{ id: 1 } as NewApiAccountKey] }
+    })
+    await expect(f.coordinator.prepareGroup(savedChat.group)).rejects.toThrow('账号已切换')
+    expect(f.accountService.listKeys).toHaveBeenCalledOnce()
+    expect(f.store.remove).not.toHaveBeenCalled()
+  })
+
   it('uses an encrypted local cache without provisioning and returns no key from prepareGroup', async () => {
     const cached: StoredChatKey = {
       userId: 7,

@@ -56,7 +56,9 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
     ? state.optionsFailure !== undefined && !state.options.video.length
     : state.optionsFailure === 'all' && !state.options.image.length
   const options: GenerationOptions = {
-    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : missingModels ? 'models-not-read' : undefined,
+    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready'
+      : state.optionsFailure === 'prepare' && section !== 'video' ? 'prepare-models' : missingModels ? 'models-not-read' : undefined,
+    onPrepareGeneration: controller.prepareOptions,
     onRecharge: () => navigate('recharge'),
     onChooseFolder: controller.chooseFolder,
     loading: state.readingOptions,
@@ -356,7 +358,8 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       section={state.section}
       features={state.overview?.features ?? nothingReady}
       modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
-        videoOnly: state.optionsFailure === 'video', loading: state.readingOptions, onReload: controller.retryOptions,
+        videoOnly: state.optionsFailure === 'video', needsPreparation: state.optionsFailure === 'prepare',
+        loading: state.readingOptions, onReload: controller.retryOptions,
       } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}
       boardName={state.board?.name}

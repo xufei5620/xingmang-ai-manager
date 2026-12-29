@@ -136,7 +136,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let disposed = false
   let suspended = false
   /** 停下的那一刻还没启用的草稿。没退成、还是同一个人，配置页开着的那份要能接着用。重新读成了才放下。 */
-  let keptDrafts: { readonly key: string; readonly ids: ReadonlySet<string> } | null = null
+  let keptDrafts: { readonly key: string; readonly ids: ReadonlySet<string>; readonly aiOptions: readonly ModelFamilyOption[] } | null = null
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
   let closing: Promise<unknown> = Promise.resolve()
 
@@ -177,6 +177,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
     const { lease, owner } = account
     if (keptDrafts?.key !== key) keptDrafts = null
+    // 恢复配置页不会重新走生成配置时的选 AI 步骤，后续每次编辑都要带回原来的选项。
+    if (keptDrafts?.ids.size) aiOptions = keptDrafts.aiOptions
     const session = createBotSession({
       owner, store, model: generation.model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
@@ -430,13 +432,21 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }
   }
 
+  function ownsLookup(session: BotSession): boolean {
+    const account = options.currentAccount()
+    return current?.session === session && account !== null && accountKey(account) === current.key
+  }
+
   /** 详情先显示本机内容。读模型期间切换、反复打开的 Bot 共用同一份结果，各自只补一次。 */
-  function refreshOptions(session: BotSession, botId?: string): Promise<void> {
+  async function refreshOptions(session: BotSession, botId?: string): Promise<void> {
+    // 草稿原文可能排队写了很久。旧会话既不能发起查询，也不能加入新会话正在读的那一份。
+    if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
     if (!readingOptions) {
       const readers = new Set<string>()
       const done = readOptions().then((options) => {
         if (current?.session !== session) return
         readingOptions = null
+        if (!ownsLookup(session)) return
         aiOptions = options
         for (const id of readers) {
           const live = session.peek(id)
@@ -496,7 +506,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   /** 新建时先用能用的那一家，省得一上来就要改。 */
   async function pickFamily(session: BotSession): Promise<StoredBot['ai']> {
     await refreshOptions(session)
-    if (current?.session !== session) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
+    if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
     return (aiOptions.find(({ family, available }) => family === defaultFamily && available) ?? aiOptions.find(({ available }) => available))?.family ?? defaultFamily
   }
 
@@ -553,7 +563,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     suspend() {
       suspended = true
       // 上一次的还没读回来就又停下：那份名单接着用，手上这份是空的。
-      if (current && !keptDrafts) keptDrafts = { key: current.key, ids: new Set(current.session.drafts().map(({ bot }) => bot.botId)) }
+      if (current && !keptDrafts) keptDrafts = { key: current.key, ids: new Set(current.session.drafts().map(({ bot }) => bot.botId)), aiOptions }
       return close()
     },
     async reopen() {

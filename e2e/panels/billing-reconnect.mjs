@@ -18,6 +18,11 @@ function installReconnectBridge() {
     return ok(await value(input))
   }
   const samples = () => import('/xingmang/panels/fixtures/billing.ts')
+  const accessListeners = new Set()
+  state.changeAccess = (sessionRevision) => {
+    state.sessionRevision = sessionRevision
+    for (const listener of accessListeners) listener({ type: 'access-changed', sessionRevision })
+  }
   const domains = {
     payments: service({ subscribe: quiet, getCurrent: async () => ok(null) }),
     invoice: service({
@@ -31,8 +36,11 @@ function installReconnectBridge() {
       })(query),
     }),
     access: service({
-      subscribe: quiet,
-      list: read('密钥', () => ({ entries: [], sessionRevision: 1, canEnable: true })),
+      subscribe: (listener) => {
+        accessListeners.add(listener)
+        return () => accessListeners.delete(listener)
+      },
+      list: read('密钥', () => ({ entries: [], sessionRevision: state.sessionRevision ?? 1, canEnable: true })),
       listModelScopes: read('模型', () => [{ scopeId: 'default', label: '全部模型' }]),
     }),
     usage: service({
@@ -100,12 +108,12 @@ export default function register({ check, visit }) {
     }, { failures, hold })
   }
 
-  async function online(page) {
-    await page.evaluate(() => {
-      window.reconnectReads.failures = {}
+  async function online(page, clearFailures = true) {
+    await page.evaluate((clearFailures) => {
+      if (clearFailures) window.reconnectReads.failures = {}
       for (let i = 0; i < 3; i += 1) window.dispatchEvent(new Event('online'))
       return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    })
+    }, clearFailures)
   }
 
   async function reads(page, names) {
@@ -135,6 +143,75 @@ export default function register({ check, visit }) {
       assert.deepEqual(await reads(page, wanted), [...before, ...wanted].sort())
     })
   }
+
+  for (const disconnected of [true, false]) {
+    scenario('counts ' + (disconnected ? 'a second disconnect and reconnect' : 'duplicate online events only once') + ' during a failing recharge retry', async (page, settings) => {
+      await settings.getByRole('button', { name: '用量明细' }).click()
+      await fail(page, { 充值方式: network })
+      await settings.getByRole('button', { name: '余额充值', exact: true }).click()
+      const failure = settings.getByText('充值方式读取失败')
+      await failure.waitFor()
+      await resetReads(page)
+      await fail(page, { 充值方式: network }, '充值方式')
+      await online(page, false)
+      if (disconnected) await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+      await online(page)
+      assert.deepEqual(await reads(page, ['充值方式']), ['充值方式'])
+      await page.evaluate(() => {
+        window.reconnectReads.release()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.deepEqual(await reads(page, ['充值方式']), disconnected ? ['充值方式', '充值方式'] : ['充值方式'])
+      if (disconnected) await settings.getByText('充值金额', { exact: true }).waitFor()
+      else await failure.waitFor()
+    })
+  }
+
+  for (const trigger of ['online', 'manual']) {
+    scenario('coalesces four reread clicks during a pending ' + trigger + ' recent order refresh', async (page, settings) => {
+      await settings.getByRole('button', { name: '用量明细' }).click()
+      await fail(page, { 订单: network })
+      await settings.getByRole('button', { name: '余额充值', exact: true }).click()
+      const failure = settings.getByText('订单读取失败')
+      await failure.waitFor()
+      await settings.getByRole('button', { name: /到账 \$20/ }).click()
+      await settings.getByRole('button', { name: '立即支付 ¥18' }).waitFor()
+      await resetReads(page)
+      await fail(page, {}, '订单')
+      if (trigger === 'online') await online(page)
+      else await reload(settings).click()
+      await reload(settings).evaluate((button) => {
+        for (let i = 0; i < 4; i += 1) button.click()
+      })
+      await page.evaluate(() => window.reconnectReads.release())
+      await failure.waitFor({ state: 'hidden' })
+      assert.deepEqual(await reads(page, ['订单', '余额', '充值方式', '报价']), ['订单'])
+      assert.equal(await settings.getByRole('button', { name: '立即支付 ¥18' }).isEnabled(), true)
+    })
+  }
+
+  scenario('discards a pending second reconnect when the order number changes', async (page, settings) => {
+    await page.evaluate(() => { window.reconnectReads.partial = true })
+    await fail(page, { 旧订单: network })
+    await settings.getByRole('button', { name: '订单发票' }).click()
+    await settings.getByText(/仅统计最近/).waitFor()
+    const search = settings.getByPlaceholder('搜索订单号')
+    await search.fill('USR-OLD')
+    await settings.getByText('旧订单读取失败').waitFor()
+    await resetReads(page)
+    await fail(page, { 旧订单: network }, '旧订单')
+    await online(page, false)
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+    await online(page)
+    await fail(page, {})
+    await search.fill('USR-NEW')
+    await settings.getByText('¥66.00').first().waitFor()
+    await page.evaluate(() => window.reconnectReads.release())
+    await online(page)
+    assert.equal(await search.inputValue(), 'USR-NEW')
+    assert.deepEqual(await page.evaluate(() => window.reconnectReads.calls.filter(([key]) => key === '旧订单').map(([, query]) => query.keyword)), ['USR-OLD', 'USR-NEW'])
+    assert.equal(await settings.getByText('旧订单读取失败').count(), 0)
+  })
 
   scenario('restores a failed selected quote without changing the amount or creating a payment', async (page, settings) => {
     await fail(page, { 报价: network })
@@ -268,6 +345,27 @@ export default function register({ check, visit }) {
     assert.equal(await name.inputValue(), '本机草稿')
     assert.equal(await period.isChecked(), true)
     assert.deepEqual(await reads(page, ['密钥', '模型']), ['密钥', '模型', '模型'].sort())
+  })
+
+  scenario('discards a pending second reconnect when the access session changes', async (page, settings) => {
+    await settings.getByRole('button', { name: 'API Key', exact: true }).click()
+    await settings.getByText('暂无 API Key').waitFor()
+    await fail(page, { 密钥: 'UNAVAILABLE' })
+    await page.evaluate(() => window.reconnectReads.changeAccess(1))
+    await settings.getByText('密钥读取失败').waitFor()
+    await resetReads(page)
+    await fail(page, { 密钥: 'UNAVAILABLE' }, '密钥')
+    await online(page, false)
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+    await online(page)
+    await fail(page, {})
+    await page.evaluate(() => window.reconnectReads.changeAccess(2))
+    await settings.getByText('密钥读取失败').waitFor({ state: 'hidden' })
+    await settings.getByText('暂无 API Key').waitFor()
+    await page.evaluate(() => window.reconnectReads.release())
+    await online(page)
+    assert.deepEqual(await reads(page, ['密钥']), ['密钥', '密钥'])
+    assert.equal(await settings.getByText('密钥读取失败').count(), 0)
   })
 
   scenario('does not retry a refusal or a closed key dialog', async (page, settings) => {

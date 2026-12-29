@@ -14,6 +14,7 @@ import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
 import * as bots from './bots-service'
 import type { BotsService } from './bots-service'
+import { createBotStore } from './bot-store'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
 
@@ -131,6 +132,39 @@ describe('local Bot details while the model list is pending', () => {
     expect(details).toEqual([])
     const changed = unwrap(await service.updateNewsSettings({ companionId, topics: ['本地'] }))
     expect(changed.aiOptions.some((option) => option.available)).toBe(false)
+  })
+
+  it('never starts a model lookup for a draft delayed across an account round trip', async () => {
+    await service.dispose()
+    const request = '每天核对销售表'
+    let started!: () => void
+    const reading = new Promise<void>((resolve) => { started = resolve })
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    async function readRequest() {
+      started()
+      await pending
+      return request
+    }
+    const listOptions = vi.fn(async () => [])
+    const complete = vi.fn(async () => '')
+    service = kit.createService({
+      store: { ...createBotStore({ userDataPath: kit.userData, storage: kit.storage }), readRequest },
+      model: { listOptions, complete },
+    })
+    const delayed = service.describeDraft({ request, clientRequestId: requestId() })
+    try {
+      await reading
+      kit.signIn('8')
+      kit.signIn('7')
+    } finally {
+      release()
+    }
+    expect(await delayed).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(listOptions).not.toHaveBeenCalled()
+    expect(complete).not.toHaveBeenCalled()
+    unwrap(await service.addPreset({ kind: 'news' }))
+    expect(listOptions).toHaveBeenCalledOnce()
   })
 })
 
@@ -869,6 +903,32 @@ async function waiting(): Promise<{ companionId: string; release: (answer: strin
 /** 点了「重启并安装」，新版本没装上，星芒还开着。 */
 describe('a quit that was called off', () => {
   const unauthenticated = { ok: false, error: { code: 'UNAUTHENTICATED' } }
+
+  it('keeps usable AI choices through renaming and switching a restored draft without regenerating it', async () => {
+    kit.answer = (request) => handOver(request, JSON.stringify({
+      name: '销售对账', description: '核对销售表', schedule: { frequency: 'daily', time: '21:30' }, needsFiles: true,
+    }))
+    const configured = new Promise<void>((resolve) => {
+      const stop = service.subscribe((event) => {
+        if (event.type !== 'draft-changed' || event.draft.phase !== 'configuring') return
+        stop()
+        resolve()
+      })
+    })
+    const { draftId } = unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
+    await configured
+    const draft = unwrap(await service.getOverview()).draft!
+    expect(draft.phase).toBe('configuring')
+    expect(draft.aiOptions).toContainEqual(expect.objectContaining({ family: 'gpt', available: true }))
+    await service.suspend()
+    kit.signIn('7')
+    await service.reopen()
+    const renamed = unwrap(await service.updateDraft({ draftId, revision: draft.revision, name: '新名字' }))
+    expect(renamed.aiOptions).toEqual(draft.aiOptions)
+    const changed = unwrap(await service.updateDraft({ draftId, revision: renamed.revision, ai: 'gpt' }))
+    expect(changed).toMatchObject({ draftId, name: '新名字', ai: 'gpt', aiOptions: draft.aiOptions })
+    expect(kit.requests).toHaveLength(1)
+  })
 
   it('goes on as if nothing had happened, the way the app connects it', async () => {
     system.folder = kit.downloads

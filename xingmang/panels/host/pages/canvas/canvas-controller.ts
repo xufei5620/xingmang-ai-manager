@@ -72,7 +72,7 @@ export interface CanvasViewState extends PendingCreations {
   /** 正在读有哪些型号。读完之前不能说“没有”。 */
   readonly readingOptions: boolean
   /** 没读成才要重试。账号确实没有可用型号的，不能叫客户反复查网络。 */
-  readonly optionsFailure?: 'all' | 'video'
+  readonly optionsFailure?: 'all' | 'video' | 'prepare'
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
@@ -249,14 +249,14 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
 
-  async function loadOptions(): Promise<void> {
+  async function loadOptions(request?: { readonly prepareForGeneration: true }): Promise<void> {
     const current = api
     const { overview } = state
     if (!current || connectionLifetime?.signal.aborted || optionRead || !overview?.folderReady || !(overview.features.image || overview.features.video)) return
     const pending = { reconnected: false }
     optionRead = pending
     set({ readingOptions: true })
-    const result = await ask(() => current.getGenerationOptions())
+    const result = await ask(() => request ? current.getGenerationOptions(request) : current.getGenerationOptions())
     if (optionRead !== pending) return
     optionRead = undefined
     if (!result.ok && result.error.code === 'FOLDER_NOT_READY') folderLost()
@@ -269,6 +269,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         options, readingOptions: false, optionsFailure: videoFailed ? 'video' : undefined,
         selections: videoFailed ? { ...selections, video: state.selections.video } : selections,
       })
+    } else if (result.error.code === 'MODEL_UNAVAILABLE') {
+      // 历史账号还没有可用的绘图密钥。联网和「重新读取」都不能替客户点「生成」。
+      set({ readingOptions: false, optionsFailure: 'prepare' })
     } else {
       // 断网时连图片的型号都没读到，主进程来不及单说视频。上回读到过的仍留着。
       const { options } = state
@@ -281,6 +284,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   function retryOptions(): void {
     if (state.optionsFailure) void loadOptions()
+  }
+
+  function prepareOptions(): void {
+    if (state.online && state.optionsFailure === 'prepare') void loadOptions({ prepareForGeneration: true })
   }
 
   function setOnline(online: boolean): void {
@@ -1576,6 +1583,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     answerUnresolved,
     setOnline,
     retryOptions,
+    prepareOptions,
     flush,
     lookForPictures: pictures.lookAgain,
     open,

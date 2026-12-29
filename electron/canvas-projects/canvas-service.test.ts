@@ -1245,6 +1245,21 @@ describe('canvas service: a board that is stored apart takes its records along',
 })
 
 describe('canvas service: models', () => {
+  it.each(['read', 'prepare'] as const)('stops before the first model request when the account changes during a group %s', async (action) => {
+    const fixture = await canvasServiceFixture()
+    const { service } = fixture.open()
+    const { modelSource, login } = fixture
+    modelSource.prepareModels = vi.fn(async () => ['gpt-image-2'])
+    vi.mocked(modelSource.listGroups).mockImplementationOnce(async () => {
+      login.switching = true
+      return [{ name: '画图', ratio: 1, image: true }]
+    })
+    const result = action === 'read' ? service.getGenerationOptions() : service.getGenerationOptions({ prepareForGeneration: true })
+    await expect(result).rejects.toThrow('账号正在切换')
+    expect(modelSource.listModels).not.toHaveBeenCalled()
+    expect(modelSource.prepareModels).not.toHaveBeenCalled()
+  })
+
   it('lists the drawing models of the account and picks the cheapest group for each', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host } = fixture.open()

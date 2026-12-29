@@ -190,6 +190,50 @@ const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], ta
 describe('canvas controller, recovering the model list', () => {
   const missed = uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
 
+  it('prepares legacy models only on Generate, never on reconnect or manual reload, and keeps the draft', async () => {
+    const fake = createFakeCanvas()
+    const controller = createCanvasController({ notify: vi.fn() })
+    const prepare = uiErr('MODEL_UNAVAILABLE', '点「生成」准备模型。')
+    const read = fake.service.getGenerationOptions
+    read.mockResolvedValueOnce(missed).mockResolvedValueOnce(prepare).mockResolvedValueOnce(prepare)
+    controller.setOnline(false)
+    controller.connect(fake.service)
+    await settleWork()
+    controller.open('image')
+    controller.image.setPrompt('海上大雾')
+    await controller.image.addReference()
+    const { references } = controller.getState()
+    controller.setOnline(true)
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBe('prepare')
+    controller.retryOptions()
+    await settleWork()
+    expect(read.mock.calls).toEqual([[], [], []])
+    controller.prepareOptions()
+    controller.prepareOptions()
+    await settleWork()
+    expect(read.mock.calls).toEqual([[], [], [], [{ prepareForGeneration: true }]])
+    expect(controller.getState()).toMatchObject({ prompt: '海上大雾', references, options: sampleOptions })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('never replays a failed explicit preparation if connectivity returns before it settles', async () => {
+    const fake = createFakeCanvas()
+    const controller = createCanvasController({ notify: vi.fn() })
+    const read = fake.service.getGenerationOptions
+    read.mockResolvedValueOnce(uiErr('MODEL_UNAVAILABLE', '点「生成」准备模型。'))
+    controller.connect(fake.service)
+    await settleWork()
+    read.mockResolvedValueOnce(missed)
+    controller.prepareOptions()
+    controller.setOnline(false)
+    controller.setOnline(true)
+    await settleWork()
+    expect(read.mock.calls).toEqual([[], [{ prepareForGeneration: true }], []])
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
   it('rereads only the models once when back online and keeps the draft, reference and choices made before the first list arrived', async () => {
     const fake = createFakeCanvas()
     const notify = vi.fn()

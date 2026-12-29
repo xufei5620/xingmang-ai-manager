@@ -1,4 +1,5 @@
 import { resolveAiModelCapability, type ImageResolution } from '../ai-chat-protocol'
+import { ChatGroupPreparationRequiredError } from '../chat-credential-coordinator'
 import { classifyImageModelFamily, imageModelAliasRank, imageModelDisplayName, supportsImageModelEdits, supportsImageModelMask } from '../ai-image-model-catalog'
 import type {
   CanvasGenerationModel, CanvasGenerationOptions, CanvasGenerationProvider, CanvasGenerationTask, CanvasProviderLogo,
@@ -9,6 +10,8 @@ export interface CanvasModelSource {
   /** 账号能用的分组，`image` 是专门出图的。 */
   listGroups(): Promise<readonly { readonly name: string; readonly ratio: number | string; readonly image?: true }[]>
   listModels(group: string): Promise<readonly string[]>
+  /** 仅限点「生成」后补齐历史账号缺少的密钥，普通读取不调用。 */
+  prepareModels?(group: string): Promise<readonly string[]>
 }
 
 /** 一个型号在哪个分组里用。同一个型号几个分组都有时，用倍率最低的那个。 */
@@ -119,7 +122,11 @@ export async function loadImageModels(source: CanvasModelSource): Promise<readon
   for (const candidates of [dedicated.slice(0, maximumImageGroups), groups.filter(({ image }) => !image).slice(0, maximumOtherGroups)]) {
     const listed = await Promise.all(candidates.map(async ({ name }) => {
       // 有一个分组没读出来，别的照样能用。
-      try { return { name, models: await source.listModels(name) } } catch { return null }
+      try { return { name, models: await source.listModels(name) } } catch (error) {
+        // 还没有准备好不等于没有这个型号。尤其不能跳过这一组，换到更贵的那组。
+        if (error instanceof ChatGroupPreparationRequiredError) throw new CanvasFailure('MODEL_UNAVAILABLE', error.message)
+        return null
+      }
     }))
     if (candidates.length && listed.every((entry) => entry === null)) throw new CanvasFailure('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
     const found = new Map<string, CanvasImageModel>()

@@ -240,7 +240,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       setPickedMethodId(payment.methodType)
       props.showToast({ text: '请重新选择充值金额和付款方式，核对后再付款。' })
     },
-    onSettled: refreshOrders,
+    onSettled: () => { void refreshOrders() },
   })
 
   const orderFailure = orders.status === 'failed' ? orders.message : ordersFailure
@@ -351,13 +351,13 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onContinuePayment={flow.resume}
         onRetry={() => {
           if (loaded.status === 'ready' && methods.length > 0) {
-            if (balanceFailure) void refreshBalance()
-            if (orderFailure) void refreshOrders()
+            if (balanceFailure) void refreshBalance('if-idle')
+            if (orderFailure) void refreshOrders('if-idle')
             return
           }
           if (!retry()) return
           refreshBalance()
-          refreshOrders()
+          void refreshOrders('if-idle')
         }}
       />
       {flow.dialog}

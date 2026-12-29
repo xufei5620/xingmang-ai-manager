@@ -468,7 +468,8 @@ export interface CanvasDomainService {
   removeAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>
   restoreAsset(input: { readonly assetId: string }): Promise<UiResult<null, CanvasErrorCode>>
 
-  getGenerationOptions(): Promise<UiResult<CanvasGenerationOptions, CanvasErrorCode>>
+  /** 无参只读。历史账号缺少绘图密钥时，客户点「生成」才准备模型，选好之前不出图。 */
+  getGenerationOptions(input?: { readonly prepareForGeneration: true }): Promise<UiResult<CanvasGenerationOptions, CanvasErrorCode>>
   listTurns(input: { readonly place: CanvasTurnPlace; readonly projectId?: string }): Promise<UiResult<readonly CanvasTurn[], CanvasErrorCode>>
   generateImages(input: CanvasGenerateImagesInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
   editImage(input: CanvasEditImageInput): Promise<UiResult<CanvasTurn, CanvasErrorCode>>

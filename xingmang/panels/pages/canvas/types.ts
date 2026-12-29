@@ -74,11 +74,12 @@ export interface GenerationSelection {
 }
 
 /** 现在生成不了的原因。 */
-export type GenerationBlock = 'offline' | 'insufficient-balance' | 'folder-not-ready' | 'models-not-read'
+export type GenerationBlock = 'offline' | 'insufficient-balance' | 'folder-not-ready' | 'models-not-read' | 'prepare-models'
 
 export interface GenerationOptions {
   /** 有它时，画布里所有会扣费的按钮都按不动，旁边写着为什么。 */
   block?: GenerationBlock
+  onPrepareGeneration?(): void
   onRecharge(): void
   /** 去设置里选素材文件夹。 */
   onChooseFolder(): void
