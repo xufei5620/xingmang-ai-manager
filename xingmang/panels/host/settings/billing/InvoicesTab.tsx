@@ -278,10 +278,9 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   }
 
   const defaultProfile = overview ? findProfile(overview.profiles, overview.defaults.profileId) : null
-  const failed = loadedOverview.status === 'failed' || firstPage.status === 'failed'
   const data: InvoicesData = overview && firstPage.status === 'ready'
     ? { status: 'ready', overview, requests: [...firstPage.value.requests, ...older?.requests ?? []], hasMore: (older ?? firstPage.value).nextCursor !== null }
-    : { status: failed ? 'failed' : 'loading' }
+    : loadedOverview.status === 'failed' ? loadedOverview : firstPage.status === 'failed' ? firstPage : { status: 'loading' }
 
   return (
     <>

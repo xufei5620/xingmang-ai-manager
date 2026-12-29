@@ -47,6 +47,25 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true) 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('updates domain', () => {
+  it('does not claim an update check succeeded when a rollback pause ends before the first check', () => {
+    const f = createFixture({ pausedAfterRollback: true })
+    f.push({ phase: 'idle', pausedAfterRollback: false })
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({
+      type: 'update-changed', snapshot: expect.objectContaining({ state: { status: 'idle' } }),
+    })
+    f.dispose?.()
+  })
+
+  it('publishes a confirmed result even when the first check finishes without a checking event', async () => {
+    const f = createFixture()
+    await expect(f.service.getState()).resolves.toMatchObject({ ok: true, data: { state: { status: 'idle' } } })
+    f.push({ phase: 'not-available', checkedAt: '2026-12-29T00:00:00.000Z' })
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({
+      type: 'update-changed', snapshot: expect.objectContaining({ state: { status: 'current' } }),
+    })
+    f.dispose?.()
+  })
+
   it('publishes a rollback pause and its removal even without a change of phase', async () => {
     const f = createFixture({ phase: 'not-available' })
     f.push({ phase: 'not-available', pausedAfterRollback: true })
@@ -411,6 +430,10 @@ describe('update snapshot', () => {
   })
 
   it.each([
+    [{ phase: 'idle', checkedAt: '2026-12-29T00:00:00.000Z' }, { status: 'idle' }],
+    [{ phase: 'available', availableVersion: null }, { status: 'idle' }],
+    [{ phase: 'cancelled', availableVersion: null }, { status: 'idle' }],
+    [{ phase: 'checking' }, { status: 'checking' }],
     [{ phase: 'not-available' }, { status: 'current' }],
     [{ phase: 'error', failedStep: 'check', error: { code: 'x', message: '网络异常' } }, { status: 'check-failed', message: '网络异常' }],
     [{ phase: 'error', failedStep: 'download', availableVersion: '1.0.1', error: { code: 'x', message: '网络异常' } }, { status: 'failed', version: '1.0.1', message: '网络异常' }],

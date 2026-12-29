@@ -1,6 +1,8 @@
 import type { UiResult, UiUnsubscribe } from './common'
 
 export type UiUpdateState =
+  /** 启动时或更新被撤回后，没有可据以判断是否最新的检查结果。 */
+  | { readonly status: 'idle' }
   | { readonly status: 'current' }
   | { readonly status: 'checking' }
   | { readonly status: 'check-failed'; readonly message: string }
