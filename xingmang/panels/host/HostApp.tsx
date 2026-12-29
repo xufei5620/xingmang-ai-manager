@@ -278,6 +278,11 @@ export function HostApp(props: HostAppProps) {
     const mounted = mountHostSession(activeBridge, {
       updateState: setHostState,
       chat,
+      // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
+      onAuthenticated: () => {
+        setLeftRelogin(null)
+        setLeaving((current) => current?.by === 'relogin' ? null : current)
+      },
       onPageRequested: (...args) => requestPage.current(...args),
       onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
     })
@@ -304,7 +309,6 @@ export function HostApp(props: HostAppProps) {
 
   const onSignedIn = useCallback((snapshot: AccountSessionSnapshot) => {
     session.current?.applySession(snapshot)
-    setLeftRelogin(null)
     setSigningInTo(null)
   }, [])
 

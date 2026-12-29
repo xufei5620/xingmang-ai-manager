@@ -16,7 +16,7 @@ function installFakeBridge() {
   const change = (next) => { Object.assign(disk, next); sessionStorage.setItem('canvas-host-disk', JSON.stringify(disk)) }
   change({})
   const calls = []
-  const listeners = { account: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
+  const listeners = { account: new Set(), window: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -84,6 +84,13 @@ function installFakeBridge() {
       reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
         ? { status: 'two-factor-required', expiresAt: new Date(Date.now() + 300_000).toISOString(), customerMessage: '请输入验证码' }
         : { status: 'authenticated', session: session({ sessionRevision: 3 }) })),
+      sendPasswordResetCode: async () => ok({}),
+      resetPassword: async () => ok({ status: 'needs-two-factor' }),
+      submitTwoFactorCode: async () => {
+        // 临时密码登录成功的会话通知先到，设置新密码的结果却未能确认。
+        signIn(true)
+        return fail('PASSWORD_CHANGE_UNCONFIRMED', '未能确认新密码是否生效')
+      },
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
         return ok({ loggedOut: true, sessionRevision: 2 })
@@ -99,7 +106,7 @@ function installFakeBridge() {
         emit('closeWindow', { type: 'close-asked', requestId: `close-${calls.length}`, runningTaskCount: 0, unsavedBoardCount })
         return ok({ closed: true })
       }),
-      subscribe: quiet,
+      subscribe: listen('window'),
     },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
@@ -260,11 +267,12 @@ function installFakeBridge() {
       return { ...domains, canvas: { ...domains.canvas, ...paidCanvas } }
     }
   }
-  const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+  const expire = (sessionRevision = 2) => emit('account', { type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
-  const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
+  const signIn = (pendingNewPasswordSetup = false) => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3, pendingNewPasswordSetup }) })
+  const requestHome = () => emit('window', { type: 'page-requested', page: 'home' })
   const turnChanged = (turn) => emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels, turnChanged, release }
+  window.fakeHost = { calls, change, setFolder, expire, signIn, requestHome, failDrafts, settleVideo, readModels, turnChanged, release }
 }
 
 export default function register({ check, open, visit }) {
@@ -1111,6 +1119,77 @@ export default function register({ check, open, visit }) {
     await words(page).getByText('还没存').waitFor()
     await saveFailed(page).waitFor({ state: 'detached' })
     assert.deepEqual(await savedWords(page), ['还没存'])
+  })
+
+  check('a restored session accepts tray navigation even when the final password change is unconfirmed', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.expire())
+    await page.getByRole('dialog', { name: '重新登录' }).getByRole('button', { name: '忘记密码' }).click()
+    await page.locator('[data-login-field="u"]').fill('member@example.test')
+    await page.getByRole('button', { name: '发送邮件' }).click()
+    await page.locator('[data-login-field="lnk"]').fill('https://example.test/user/reset?token=example-reset')
+    await page.locator('[data-login-field="npw"]').fill('example-password')
+    await page.getByRole('button', { name: '保存并登录' }).click()
+    await page.getByRole('textbox', { name: '6 位验证码' }).fill('123456')
+    await page.locator('.composer').waitFor()
+    await openCanvas(page)
+    await newBoard(page).waitFor()
+    await page.evaluate(() => window.fakeHost.requestHome())
+    await page.locator('.composer').or(page.getByText('请先完成登录或切换账号')).waitFor()
+    assert.equal(await page.locator('.composer').isVisible(), true)
+  })
+
+  check('a second expiry asks again before leaving an unsaved board after password recovery', async (page) => {
+    await openHost(page, { full: true })
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await page.evaluate(() => window.fakeHost.signIn())
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire(4))
+    await relogin.or(page.getByRole('heading', { name: '找回密码' })).waitFor()
+    assert.equal(await relogin.isVisible(), true)
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    const ask = page.getByRole('dialog', { name: '继续登录' })
+    await ask.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await words(page).getByText('还没存').waitFor()
+  })
+
+  check('a new expiry before the next paint does not reuse the password recovery step', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await page.evaluate(() => {
+      window.fakeHost.signIn(true)
+      window.fakeHost.expire(4)
+    })
+    await relogin.waitFor()
+    assert.equal(await page.getByRole('heading', { name: '找回密码' }).count(), 0)
+  })
+
+  check('an expiry confirmation still open when the session recovers is not reused on the next expiry', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    const ask = page.getByRole('dialog', { name: '继续登录' })
+    await ask.waitFor()
+    await page.evaluate(() => window.fakeHost.signIn())
+    await ask.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.expire(4))
+    await relogin.or(ask).first().waitFor()
+    assert.equal(await ask.count(), 0)
+    await relogin.getByRole('button', { name: '切换账号' }).click()
+    await page.getByRole('dialog', { name: '切换账号' }).getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
   })
 
   check('a computer that refuses every folder says why and does not keep asking', async (page) => {
