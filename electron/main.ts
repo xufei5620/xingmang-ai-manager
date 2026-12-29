@@ -254,6 +254,7 @@ import { createChatFileHost } from './bootstrap/chat-files'
 import { createUiChatHost } from './bootstrap/ui-chat'
 import { writeAtomicSafeUtf8File } from './safe-local-data'
 import { createUiRecovery, type UiCrashPageQuery, type UiRecovery } from './bootstrap/ui-recovery'
+import { createDeepSeekGroupChoice } from './native-chat/deepseek-group-choice'
 import { createHostedChats } from './native-chat/internal/hosted-chats'
 import { createNativeChatService, type NativeChatServiceOptions } from './native-chat/service'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
@@ -3502,6 +3503,10 @@ if (!hasSingleInstanceLock) {
     }) : null
     quitCleanup.add('ui-recovery', () => uiRecovery?.dispose())
     const nativeChatOptions: NativeChatServiceOptions = {
+      chooseDeepSeekGroup: createDeepSeekGroupChoice(
+        () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
+        (window, options) => dialog.showMessageBox(window, options),
+      ),
       latestBalance: () => latestTrayBalance && latestTrayBalanceAt !== null
         ? { quota: latestTrayBalance.quota, quotaPerUnit: latestTrayBalance.quotaPerUnit, readAt: latestTrayBalanceAt } : null,
       currentLease: () => resolveOrcaAccountLeaseFromSession(

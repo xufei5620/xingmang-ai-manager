@@ -191,6 +191,27 @@ describe('native chat catalog', () => {
     expect(await service.resolve(firstLease, 'dsh', saved, { providerId: 'dsh' }))
       .toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
     expect(index.defaults.dsh).toEqual(saved)
+    expect(await service.updateDefaults({ providerId: 'dsh', permissionMode: 'full-access' })).toMatchObject({ data: {
+      modelId: saved.modelId, permissionMode: 'full-access', missingNotices: [{ field: 'model', fallbackValue: null }],
+    } })
+    expect(index.defaults.dsh).toEqual({ ...saved, permissionMode: 'full-access' })
+  })
+
+  it('asks to choose again when no DeepSeek model has an unambiguous group, including a cached tool', async () => {
+    const { service, readOptions, listAccountModels } = fixture()
+    const raw = capabilities('dsh')
+    const modelId = 'deepseek-flash'
+    const saved = { ...preferences, modelId, interactionMode: null }
+    readOptions.mockResolvedValue({ ok: true, data: { ...raw, models: [{ ...raw.models[1], id: modelId }], defaultModelId: modelId } })
+    for (const cached of [false, true]) {
+      if (cached) {
+        listAccountModels.mockResolvedValue([modelId])
+        expect(await service.getProviderOptions({ providerId: 'dsh' })).toMatchObject({ ok: true })
+      }
+      listAccountModels.mockResolvedValue([])
+      expect(await service.resolve(firstLease, 'dsh', saved, { providerId: 'dsh' }))
+        .toMatchObject({ error: { code: 'MODEL_UNAVAILABLE', customerMessage: expect.stringContaining('重新选择') } })
+    }
   })
 
   it('never grants an implicit permission, even when a native tool advertises full access', async () => {

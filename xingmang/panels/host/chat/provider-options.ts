@@ -164,16 +164,29 @@ export function toSelection(provider: ComposerProvider, choice: ChatChoice, used
   }
 }
 
-/** 客户在菜单上点的一下，改出新的一份。换模型以后强度可能没有了，一并定好。 */
+/** 只记录菜单上确实点过的选项。用来显示的缺省值不能盖掉主程序还没读回的型号。 */
+export function chosenOptions(provider: ComposerProvider, change: Partial<ComposerSelection>): ChoiceChanges {
+  const fields: ChoiceChanges = {}
+  if (change.modelId !== undefined) fields.modelId = change.modelId
+  if (change.effortId !== undefined) fields.reasoningEffort = change.effortId
+  if (change.fast !== undefined) fields.fastMode = change.fast
+  if (change.planMode !== undefined) fields.interactionMode = change.planMode ? 'plan' : 'default'
+  if (change.permissionId === planPermissionId) fields.interactionMode = 'plan'
+  else if (isPermissionMode(change.permissionId)) {
+    fields.permissionMode = change.permissionId
+    if (listsPlanAsPermission(provider)) fields.interactionMode = 'default'
+  }
+  return fields
+}
+
 export function applySelectionChange(provider: ComposerProvider, choice: ChatChoice, change: Partial<ComposerSelection>): ChatChoice {
-  let next = choice
-  if (change.modelId !== undefined) next = { ...next, modelId: change.modelId }
-  if (change.effortId !== undefined) next = { ...next, reasoningEffort: change.effortId }
-  if (change.fast !== undefined) next = { ...next, fastMode: change.fast }
-  if (change.planMode !== undefined) next = { ...next, interactionMode: change.planMode ? 'plan' : 'default' }
-  if (change.permissionId === planPermissionId) next = { ...next, interactionMode: 'plan' }
-  else if (isPermissionMode(change.permissionId)) next = { ...next, permissionMode: change.permissionId, ...(listsPlanAsPermission(provider) ? { interactionMode: 'default' as const } : {}) }
-  return settleChoice(provider, next)
+  return settleChoice(provider, { ...choice, ...chosenOptions(provider, change) })
+}
+
+/** DeepSeek 的选项没读到、还没选型号，不能拿列表里的第一项代客户选付款分组。 */
+export function settleHomeChoice(provider: ComposerProvider, choice: ChatChoice): ChatChoice {
+  const settled = settleChoice(provider, choice)
+  return provider.id === 'dsh' && choice.modelId === null ? { ...settled, modelId: null, reasoningEffort: null } : settled
 }
 
 export type ChoiceChanges = Partial<ChatChoice>

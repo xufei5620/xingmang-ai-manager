@@ -1,7 +1,7 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
-import { sameChatModel } from './service-catalog-options'
+import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
 import type {
   ChatConversationDetail,
   ChatConversationSummary,
@@ -60,10 +60,10 @@ export function indexEntry(index: NativeChatIndex, id: string): IndexedConversat
   return entry
 }
 
-// Older records name the model but cannot tell us who paid. Leave the index
-// intact and ask for a choice once, even if only a single group offers it now.
+// A missing payer is checked against the account at send time. A missing
+// model, however, must never be inferred from the tool's current default.
 export function needsDeepSeekSelection(record: IndexedConversation): boolean {
-  return record.providerId === 'dsh' && (record.modelId === null || (record.nativeSessionId !== null && !record.deepSeekGroupHash))
+  return record.providerId === 'dsh' && record.modelId === null
 }
 
 export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
@@ -120,7 +120,7 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
     projectFolder: r.projectFolder, createdAt: r.createdAt, updatedAt: r.updatedAt,
-    modelId: needsDeepSeekSelection(r) ? null : r.modelId, reasoningEffort: r.reasoningEffort, permissionMode: r.permissionMode,
+    modelId: r.modelId, reasoningEffort: r.reasoningEffort, permissionMode: r.permissionMode,
     interactionMode: r.interactionMode, fastMode: r.fastMode,
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
@@ -196,9 +196,10 @@ export function createConversations({
     await folders.confirm(lease, room.record)
     scope.check(lease)
     const r = room.record
+    if (needsDeepSeekSelection(r) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
     const options = take(await catalog.resolve(lease, r.providerId, r, {
       ...changes(r.providerId, input), pendingAttachmentIds: input.pendingAttachmentIds,
-    }, r.projectPath))
+    }, r.projectPath, deepSeekResumeFor(r, input.modelId)))
     const patch = preferences(options, scope.now())
     room.record = await store.update(lease, draft => {
       scope.check(lease)

@@ -11,7 +11,7 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { sameChatModel } from './service-catalog-options'
+import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
 import { changes, checkRoom, indexEntry, needsDeepSeekSelection, preferences, updated } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
@@ -21,6 +21,8 @@ import type { NativeChatAttachments } from './service-attachments'
 import type { NativeFileChange, NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServicePreferences, ServiceProviderId } from './service-model'
+import type { NativeChatAccountModels } from './service-runtime-groups'
+import { DeepSeekGroupChoiceRequired } from './service-runtime-errors'
 import { isRetired } from './service-index-tidy'
 import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -69,6 +71,7 @@ interface TurnDeps {
   catalog: NativeChatCatalog
   folders: NativeChatFolders
   createRuntime: NativeChatRuntimeFactory
+  selectDeepSeekGroup?: NativeChatAccountModels['selectDeepSeekGroup']
   openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log']
   onTiming?: (timing: NativeChatTiming) => void
   attachments: NativeChatAttachments
@@ -408,13 +411,25 @@ function begin(
     check()
     const { providerId, projectPath } = record
     if (needsDeepSeekSelection(record) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
-    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
+    let resume = deepSeekResumeFor(record, input.modelId)
+    const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath, resume)))
     check()
     if (input.skillIds && !options.skillSupport.supported) reject('SKILL_UNSUPPORTED')
     const selection = preferences(options, scope.now())
-    const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
     const attached = deps.attachments.sizeOf(lease, request.attachmentIds) + attachments.reduce((total, item) => total + item.sizeBytes, 0)
     if (!sizes.fits(conversationId, input.text, attached)) reject('ATTACHMENT_LIMIT_EXCEEDED', conversationTooLargeMessage)
+    if (resume && !resume.deepSeekGroupHash && deps.selectDeepSeekGroup) {
+      if (!selection.modelId || !sameChatModel(providerId, resume.modelId, selection.modelId)) reject('MODEL_UNAVAILABLE')
+      const picked = await unlessStopped(deps.selectDeepSeekGroup({
+        lease, origin, signal: controller.signal, modelId: selection.modelId,
+      }))
+      check()
+      if (!picked) throw new DeepSeekGroupChoiceRequired()
+      if (!sameChatModel(providerId, resume.modelId, picked.modelId)) reject('MODEL_UNAVAILABLE')
+      resume = picked
+      selection.modelId = picked.modelId
+    }
+    const { modelId, permissionMode, interactionMode, reasoningEffort } = selection
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
@@ -428,16 +443,18 @@ function begin(
       files.set(ref.attachmentId, content)
     }
     runtime = deps.createRuntime({
-      lease, providerId, conversationId, isCurrent: () => current() && !stopping && !terminal,
+      lease, providerId, conversationId, deepSeekResume: resume, isCurrent: () => current() && !stopping && !terminal,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })
     guard = createNativeChatGuard(runtime.adapter, {
       initialSessionRevision: lease.sessionRevision, getSensitiveValues: runtime.getSensitiveValues, log: deps.openLog(providerId),
     })
-    const previousGroup = sameChatModel(providerId, record.modelId, modelId) ? record.deepSeekGroupHash : undefined
+    const previousGroup = sameChatModel(providerId, record.modelId, modelId)
+      ? record.deepSeekGroupHash ?? resume?.deepSeekGroupHash : undefined
     const binding = await unlessStopped(runtime.beginTurn({
       requestId, modelId, ...(previousGroup ? { deepSeekGroupHash: previousGroup } : {}),
+      ...(resume && (!previousGroup || resume.requireSingleDeepSeekGroup) ? { requireSingleDeepSeekGroup: true } : {}),
     }))
     check()
     await unlessStopped(folders.confirm(lease, record))
@@ -469,7 +486,7 @@ function begin(
       ...context, providerId,
       isCurrent: () => room.live?.turnId === turnId,
       emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
-      contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
+      contextWindowTokens: options.models.find(model => sameChatModel(providerId, model.id, modelId))?.contextWindowTokens,
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: startedAt, status: 'completed',
         ...(request.attachmentIds.length ? { attachments: attachments.slice(-request.attachmentIds.length) } : {}),

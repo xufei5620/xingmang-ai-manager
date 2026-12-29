@@ -27,10 +27,14 @@ export function resolveComposer(provider: ComposerProvider, selection: ComposerS
   }
 }
 
+export function isFlashModel(id: string | undefined): boolean {
+  return id === 'deepseek-flash' || id === 'deepseek-v4-flash'
+}
+
 function settleModel(provider: ComposerProvider, modelId: string | undefined): ComposerModel | undefined {
   const { models } = provider
   // DeepSeek 的不同型号可能由不同分组扣费。只有 Flash 的这两个名字指同款，沿用菜单里的在售名。
-  if (provider.id === 'dsh' && (modelId === 'deepseek-flash' || modelId === 'deepseek-v4-flash')) {
+  if (provider.id === 'dsh' && isFlashModel(modelId)) {
     return models.find(({ id }) => id === 'deepseek-flash') ?? models.find(({ id }) => id === 'deepseek-v4-flash')
   }
   const selected = models.find(({ id }) => id === modelId)

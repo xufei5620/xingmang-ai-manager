@@ -83,6 +83,17 @@ describe('native chat account model discovery', () => {
     expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
   })
 
+  it('requires exactly one payer for unbound history even with one active subscription across two Flash aliases', async () => {
+    const f = fixture(legacy)
+    const modelId = 'deepseek-v4-flash'
+    const request = { lease: legacy, providerId: 'dsh' as const, modelId, requireSingleDeepSeekGroup: true }
+    f.models.set('Plus', [modelId])
+    expect(await f.resolveGroup(request)).toBeNull()
+    f.models.set('文字', ['deepseek-v4-pro'])
+    expect(await f.resolveGroup(request)).toBe('Plus')
+    expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
   it('does not guess the default group if the recognized group is missing', async () => {
     const f = fixture()
     f.groups.splice(0, f.groups.length, { name: 'default' })

@@ -4,6 +4,7 @@ import {
   buildPreferences,
   catalogAttachmentLimits,
   CatalogFault,
+  deepSeekResumeFor,
   displayNames,
   emptyProvider,
   isCatalogId,
@@ -26,7 +27,7 @@ import type {
 import { networkFailureMessages } from '../network-failure'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { NativeChatAttachments } from './service-attachments'
-import type { IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
+import type { DeepSeekResume, IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import {
   isChatErrorCode,
   isInteractionMode,
@@ -46,8 +47,8 @@ export interface NativeChatCatalogDeps {
   now(): string
   defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
   verifyProject(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
-  readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string): Promise<NativeChatResult<NativeChatProviderOptions>>
-  listAccountModels(lease: UiAccountLease, provider: ServiceProviderId): Promise<readonly string[]>
+  readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string, resume?: DeepSeekResume): Promise<NativeChatResult<NativeChatProviderOptions>>
+  listAccountModels(lease: UiAccountLease, provider: ServiceProviderId, resume?: DeepSeekResume): Promise<readonly string[]>
   attachments?: Pick<NativeChatAttachments, 'limits' | 'warnings'>
   /** Also drops what is kept about the tools below this level. */
   forgetTool?(providerId?: ServiceProviderId): void
@@ -59,7 +60,7 @@ export interface NativeChatCatalog extends Pick<ChatDomainService,
   'listProviders' | 'getDefaultProvider' | 'setDefaultProvider' | 'getProviderOptions' | 'getDefaults' | 'updateDefaults'> {
   resolve(
     lease: UiAccountLease, providerId: ServiceProviderId, base: ServicePreferences | null,
-    changes: ChatUpdateDefaultsInput, projectFolder?: string,
+    changes: ChatUpdateDefaultsInput, projectFolder?: string, resume?: DeepSeekResume,
   ): CatalogResult<ChatProviderOptionsSnapshot>
   /** Drop what is known about one tool, or about all of them. */
   forget(providerId?: ServiceProviderId): void
@@ -209,31 +210,35 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     else unread.clear()
   }
 
-  function probe(lease: UiAccountLease, id: ServiceProviderId, folder?: string, selection?: ServicePreferences): Promise<ChatProviderOption> {
-    const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, id, folder ?? null])
+  function probe(
+    lease: UiAccountLease, id: ServiceProviderId, folder?: string, selection?: ServicePreferences, resume?: DeepSeekResume,
+  ): Promise<ChatProviderOption> {
+    // Only a previous session may offer its own model while its payer still
+    // needs confirmation. Never share that answer with a new conversation.
+    const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, id, folder ?? null, resume ?? null])
     const now = Date.now()
     const previous = known.get(key)
     if (previous && now >= previous.at && now - previous.at < knownFor) {
-      if (!selection || id !== 'dsh') return previous.answer
+      if ((!selection && !resume) || id !== 'dsh') return previous.answer
       // Reuse the installed tool's capabilities, never the account's choice of
       // payer or wire spelling for a new turn. Do not restart the tool to check a rename.
       return previous.answer.then(async provider => {
         check(lease)
-        const offered = await accountModels(lease, id)
+        const offered = await accountModels(lease, id, resume)
         const models = offeredModels(id, provider.models, offered)
         // The account may have resolved an ambiguity since the last probe.
         // A newly available model needs its own capabilities before we can send.
-        const requested = selection.modelId
+        const requested = selection?.modelId ?? resume?.modelId
         if (requested && offered.some(name => sameChatModel(id, name, requested))
           && !models.some(model => sameChatModel(id, model.id, requested))) {
           if (known.get(key) === previous) known.delete(key)
-          return probe(lease, id, folder)
+          return probe(lease, id, folder, undefined, resume)
         }
         if (!models.length) throw new CatalogFault('MODEL_UNAVAILABLE')
         return { ...provider, models }
       })
     }
-    const entry = { id, at: now, answer: ask(lease, id, folder), answered: false }
+    const entry = { id, at: now, answer: ask(lease, id, folder, resume), answered: false }
     known.set(key, entry)
     // A tool that could not answer is asked again next time.
     entry.answer.then(() => { entry.answered = true }, () => { if (known.get(key) === entry) known.delete(key) })
@@ -243,11 +248,11 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     return entry.answer
   }
 
-  async function ask(lease: UiAccountLease, id: ServiceProviderId, folder?: string): Promise<ChatProviderOption> {
+  async function ask(lease: UiAccountLease, id: ServiceProviderId, folder?: string, resume?: DeepSeekResume): Promise<ChatProviderOption> {
     check(lease)
     let native: NativeChatResult<NativeChatProviderOptions>
     try {
-      native = await deps.readOptions(lease, id, folder)
+      native = await (resume ? deps.readOptions(lease, id, folder, resume) : deps.readOptions(lease, id, folder))
     } catch (error) {
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw toolFault(id, error.code, error.actionHint)
       throw new CatalogFault('PROVIDER_UNAVAILABLE')
@@ -257,16 +262,16 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
       if (code !== 'TOOL_NOT_INSTALLED') throw toolFault(id, code, native.error.actionHint)
     }
-    const models = await accountModels(lease, id)
+    const models = await accountModels(lease, id, resume)
     // Checked last: do not send the customer to install a tool this account cannot use.
     if (!native.ok) throw new CatalogFault('TOOL_NOT_INSTALLED')
     return availableProvider(id, native.data, models)
   }
 
-  async function accountModels(lease: UiAccountLease, id: ServiceProviderId): Promise<readonly string[]> {
+  async function accountModels(lease: UiAccountLease, id: ServiceProviderId, resume?: DeepSeekResume): Promise<readonly string[]> {
     let models: readonly string[]
     try {
-      models = await deps.listAccountModels(lease, id)
+      models = await (resume ? deps.listAccountModels(lease, id, resume) : deps.listAccountModels(lease, id))
       unread.delete(id)
     } catch (error) {
       if (current(lease) && !(error instanceof NativeChatAdapterError && accountAnswered.has(error.code))) unread.add(id)
@@ -282,7 +287,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     if (!Array.isArray(models) || models.some((entry) => typeof entry !== 'string')) {
       throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
-    if (models.length === 0) throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
+    if (models.length === 0) {
+      if (id === 'dsh') throw new CatalogFault('MODEL_UNAVAILABLE', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。')
+      throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
+    }
     return models
   }
 
@@ -380,9 +388,12 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
           check(lease)
           if (conversation.billingSourceKind !== 'xingmang-account') throw new CatalogFault('UNSUPPORTED')
         }
-        const provider = await probe(lease, id, conversation?.projectPath)
+        const provider = await probe(lease, id, conversation?.projectPath, undefined, deepSeekResumeFor(conversation))
         const saved = conversation ?? index.defaults[id] ?? buildPreferences(null, query, deps.now())
-        return withFiles(lease, buildOptions(provider, resolvePreferences(provider, saved, query, false)), query.pendingAttachmentIds)
+        const selected = resolvePreferences(provider, saved, query, false)
+        const options = id === 'dsh' && conversation?.modelId === null
+          ? { ...selected, modelId: null, reasoningEffort: null } : selected
+        return withFiles(lease, buildOptions(provider, options), query.pendingAttachmentIds)
       })
     },
     getDefaults(input) {
@@ -415,7 +426,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         return defaults
       })
     },
-    resolve(lease, id, base, input, folder) {
+    resolve(lease, id, base, input, folder, resume) {
       return scoped(async (owner) => {
         const changes = parseChanges(input)
         if (providerId(changes.providerId) !== id) invalid()
@@ -423,7 +434,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         if (changes.modelId !== undefined && !sameChatModel(id, base?.modelId ?? null, changes.modelId) && changes.reasoningEffort === undefined) {
           saved.reasoningEffort = null
         }
-        const provider = await probe(owner, id, folder, saved)
+        const provider = await probe(owner, id, folder, saved, resume)
         return withFiles(owner, buildOptions(provider, resolvePreferences(provider, saved, changes, true)), changes.pendingAttachmentIds)
       }, lease)
     },

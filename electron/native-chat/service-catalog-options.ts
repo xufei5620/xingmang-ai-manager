@@ -11,7 +11,7 @@ import type {
   ChatSkillInvocationSupport,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
-import type { ServicePreferences, ServiceProviderId } from './service-model'
+import type { DeepSeekResume, IndexedConversation, ServicePreferences, ServiceProviderId } from './service-model'
 import { maxSkillsPerMessage } from './skill-names'
 import {
   isInteractionMode,
@@ -86,8 +86,15 @@ export function sameChatModel(id: ServiceProviderId, before: string | null, afte
   return before === after || (id === 'dsh' && before !== null && after !== null && deepSeekCatalogId(before) === deepSeekCatalogId(after))
 }
 
+export function deepSeekResumeFor(record: IndexedConversation | undefined, requested?: string): DeepSeekResume | undefined {
+  if (record?.providerId !== 'dsh' || !record.nativeSessionId || !record.modelId ||
+      (requested !== undefined && !sameChatModel('dsh', record.modelId, requested))) return undefined
+  return { modelId: record.modelId, deepSeekGroupHash: record.deepSeekGroupHash }
+}
+
 // The probe and account can see different spellings of the same Flash model.
-// Only the account decides the wire name. Its list already excludes ambiguous groups.
+// The account decides the wire name. An old session can still require an
+// explicit payer choice before the exact name is known.
 export function offeredModels<T extends { readonly id: string; readonly displayName: string }>(
   provider: ServiceProviderId, models: readonly T[], accountModels: readonly string[],
 ): T[] {

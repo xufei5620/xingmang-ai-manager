@@ -5,7 +5,7 @@ import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
-import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { canHoldQuestion, isMissingImage, retryImageConflict, retryProvider, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -44,20 +44,25 @@ function ConversationVisit(props: HostConversationProps) {
   const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
   const detail = view?.detail
+  const deepSeek = state.providers.find(candidate => candidate.id === 'dsh')
 
   useEffect(() => {
     chat.open(id)
-  }, [chat, id])
+  }, [chat, id, deepSeek])
   useFreshSkills(chat, id)
 
   const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
-  const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
+  const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
   const imageConflict = view && retryImageConflict(view, provider)
-  const retryHint = retry && (imageConflict
-    ? '请换一个能看图片的模型，或点「不重试了」'
+  const replacement: 'none' | 'ready' | 'choose' | undefined = view?.outgoing?.refusedModel
+    ? !provider.models.length ? 'none' : chat.choiceFor(id).modelId ? 'ready' : 'choose'
+    : undefined
+  const retryHint = retry && (replacement === 'none' ? '消息未发送，原话和附件仍在上方'
+    : replacement === 'choose' ? '请选择其他模型，再重试原消息'
+    : imageConflict ? '请换一个能看图片的模型，或点「不重试了」'
     : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
 
   function retryControls(item?: ChatHeldQuestion) {
@@ -68,7 +73,8 @@ function ConversationVisit(props: HostConversationProps) {
       onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
       onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
-      onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
+      replacement: item ? undefined : replacement,
+      onChangeModel: !item && (imageConflict || replacement === 'choose') ? () => chat.selectRetryModel(id) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
   }

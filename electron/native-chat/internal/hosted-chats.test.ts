@@ -10,7 +10,7 @@ import { createNativeChatIndexStore } from '../service-index'
 import type { NativeChatRuntimeFactory } from '../service-model'
 import { take } from '../service-scope'
 import { connectHostedChats } from './hosted-chats'
-import type { HostedChatEvent, HostedChatOrigin, HostedChatSendInput } from './types'
+import type { HostedChatEvent, HostedChatOrigin, HostedChatPort, HostedChatSendInput } from './types'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -44,7 +44,8 @@ function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number)
   function build() {
     const domain = (store: keyof typeof stores): NativeChatService => createChatDomain({
       currentLease: () => lease, createRuntime, store: stores[store], chooseFolder: async () => project,
-      listAccountModels: async () => ['fake-model-standard'], keepRecords: store === 'hidden' ? keepRecords : undefined,
+      listAccountModels: async () => config.options?.models?.map(model => model.id) ?? ['fake-model-standard'],
+      keepRecords: store === 'hidden' ? keepRecords : undefined,
       defaultProjectPath: () => path.join(root, 'workspace'),
     })
     const home = domain('home')
@@ -236,6 +237,46 @@ describe('hosted chats', () => {
     expect(await again.send(input('two'))).toMatchObject({ outcome: 'accepted' })
     expect(f.adapters).toHaveLength(2)
     expect(f.adapters[1].getCalls().openOrResumeSession).toMatchObject([{ nativeSessionId: 'native-' + ref.conversationId }])
+  })
+
+  it.each(['group', 'teamwork', 'automation'] as const)('continues an unbound Flash session after a %s restart', async origin => {
+    const modelId = 'deepseek-v4-flash'
+    const current = 'deepseek-flash'
+    const models = [modelId].map(id => ({ id, displayName: id, isDefault: true, supportsImages: true, supportsReasoningEffort: false }))
+    const f = fixture({ options: { models } })
+    const port = f.chats.port(origin)
+    const place = { lease: account, projectPath: f.project }
+    const { conversationId } = take(await port.open({ ...place, providerId: 'dsh', permission: 'ask', modelId }))
+    const input = { lease: account, conversationId, permission: 'ask', text: '请继续', clientRequestId: 'one' } as const
+    async function sendAndWait(target: HostedChatPort, request: HostedChatSendInput) {
+      const completed = new Promise<HostedChatEvent>(resolve => {
+        const unsubscribe = target.subscribe(event => {
+          if ((event.type === 'completed' || event.type === 'failed' || event.type === 'stopped') &&
+              event.clientRequestId === request.clientRequestId && event.conversationId === request.conversationId) {
+            unsubscribe()
+            resolve(event)
+          }
+        })
+      })
+      const sent = await target.send(request)
+      expect(sent).toMatchObject({ outcome: 'accepted' })
+      expect(await completed).toMatchObject({ type: 'completed', toolClosed: true })
+      return sent
+    }
+    await sendAndWait(port, input)
+    await f.chats.dispose()
+    await f.home.dispose()
+    const store = origin === 'automation' ? f.stores.home : f.stores.hidden
+    const [before] = (await store.read(account)).conversations
+    expect(before).toMatchObject({ conversationId, modelId, nativeSessionId: 'native-' + conversationId })
+    expect(before).not.toHaveProperty('deepSeekGroupHash')
+    models[0] = { ...models[0], id: current, displayName: current }
+    const restarted = f.build().chats.port(origin)
+    take(await restarted.resume({ ...place, conversationId }))
+    const sent = await sendAndWait(restarted, { ...input, clientRequestId: 'two' })
+    expect(await restarted.send({ ...input, clientRequestId: 'two' })).toEqual(sent)
+    expect(f.adapters).toHaveLength(2)
+    expect(f.adapters[1].getCalls().sendMessage).toMatchObject([{ modelId: current, nativeSessionId: before.nativeSessionId }])
   })
 
   it('says that it cannot read an answer from before the restart, instead of that there was none', async () => {
