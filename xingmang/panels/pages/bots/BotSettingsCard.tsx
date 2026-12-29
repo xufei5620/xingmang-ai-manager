@@ -143,6 +143,8 @@ function FolderFiles({ bot, change }: { bot: CompanionDetail; change: BotsAction
   const [pending, save] = usePending()
   const [chosen, setChosen] = useState<readonly string[] | null>(null)
   if (!folder?.allowed) return null
+  if (bot.fileScan === 'pending') return <p className="bots-file-hint">正在检查文件夹…</p>
+  if (bot.fileScan === 'failed') return <p className="bots-file-hint">未能读取文件夹，请检查文件夹是否可用，再重新打开这个 Bot。</p>
   if (!files.length) return bot.state === 'setup-required' ? <p className="bots-file-hint">这个文件夹里没有能读取的文件</p> : null
   const selectedFileIds = files.filter((file) => file.unsupportedReason === null && (chosen?.includes(file.fileId) ?? file.selected)).map((file) => file.fileId)
   const count = selectedFileIds.length

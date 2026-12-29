@@ -95,6 +95,59 @@ async function enabled(): Promise<CompanionDetail> {
 }
 
 describe('live bot recovery', () => {
+  it('keeps a paid trial until that draft can be read on a later sign-in', async () => {
+    const { draftId, result: saved, files } = await tried(result('对账单'))
+    kit.signOut()
+    const decrypt = vi.spyOn(kit.storage, 'decryptString').mockImplementationOnce(() => { throw new Error('暂时无法读取') })
+    try {
+      kit.signIn('7')
+      expect(unwrap(await service.getOverview())).toMatchObject({ unreadable: 1, draft: null })
+    } finally {
+      decrypt.mockRestore()
+    }
+    kit.signIn('8')
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+    kit.signIn('7')
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, files, result: saved })
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('rescans the replacement folder immediately when access is restored after switching accounts', async () => {
+    const { companionId } = await enabled()
+    kit.chosen = kit.downloads
+    kit.write('新店.csv', '商品,金额\n面包,3.00')
+    const { folder } = unwrap(await service.updateSettings({ companionId, chooseFolder: true }))
+    unwrap(await service.updateSettings({ companionId, folderAllowed: false }))
+    kit.signIn('8')
+    expect(unwrap(await service.getOverview()).companions).toHaveLength(0)
+    kit.signIn('7')
+    expect(unwrap(await read(companionId)())).toMatchObject({ files: [], folder: { allowed: false } })
+    const reopened = unwrap(await service.updateSettings({ companionId, folderAllowed: true }))
+    expect(reopened).toMatchObject({ state: 'setup-required', files: [{ name: '新店.csv', selected: false }] })
+    const selected = unwrap(await service.updateSettings({ companionId, folderId: folder!.folderId, selectedFileIds: [reopened.files[0]!.fileId] }))
+    expect(selected.files[0]!.selected).toBe(true)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('distinguishes a pending listing, an unavailable source and a verified empty folder', async () => {
+    const { companionId } = await enabled()
+    kit.chosen = kit.downloads
+    kit.write('原文件.csv')
+    unwrap(await service.updateSettings({ companionId, chooseFolder: true }))
+    unwrap(await service.updateSettings({ companionId, folderAllowed: false }))
+    fs.renameSync(kit.downloads, path.join(kit.home, '移走'))
+    const updates: CompanionDetail[] = []
+    const unsubscribe = service.subscribe((event) => {
+      if (event.type === 'companion-changed') updates.push(event.detail)
+    })
+    const missing = unwrap(await service.updateSettings({ companionId, folderAllowed: true }))
+    unsubscribe()
+    expect(updates[0]).toMatchObject({ fileScan: 'pending', files: [] })
+    expect(missing).toMatchObject({ fileScan: 'failed', files: [] })
+    fs.mkdirSync(kit.downloads)
+    expect(unwrap(await read(companionId)())).toMatchObject({ fileScan: 'ready', files: [] })
+  })
+
   it('does not return a restored draft when the account changes during its file scan', async () => {
     const { draftId } = await tried()
     kit.signOut()
@@ -644,6 +697,25 @@ describe('building a bot', () => {
       const done = await failedOutput(code)
       expect(done.stopDetail).toContain(reason)
       expect(done.currentRun?.summary).toContain(reason)
+      expect(kit.requests).toHaveLength(3)
+    })
+
+    it('requires a separate decision for new files after saving the pending sheet', async () => {
+      const done = await failedOutput('ENOSPC')
+      const { companionId } = done
+      fs.writeFileSync(path.join(shop, '新货.csv'), '商品,金额\n桂花,5\n')
+      const [pending] = unwrap(await service.getOverview()).companions
+      expect(pending).toMatchObject({ attentionKind: 'save-output', attentionText: expect.stringContaining('表格'), newFiles: [{ name: '新货.csv' }] })
+      const choose = { companionId, fileIds: [pending!.newFiles[0]!.fileId], decision: 'allow' as const }
+      expect(await service.decideNewFiles(choose)).toMatchObject({ ok: false })
+      kit.chosen = kit.downloads
+      unwrap(await service.openOutput({ companionId, fileId: (done.result as CompanionCustomResult).outputFiles[0]!.fileId }))
+      const ready = unwrap(await read(companionId)())
+      expect(ready).toMatchObject({ attentionKind: 'new-files', attentionText: expect.stringContaining('是否允许读取'), newFiles: [{ name: '新货.csv' }] })
+      expect(ready.files.filter((file) => file.selected).map((file) => file.name)).toEqual(['a.csv'])
+      expect(ready.waiting?.id).not.toBe(pending!.waiting?.id)
+      const allowed = unwrap(await service.decideNewFiles(choose))
+      expect(allowed.files.find((file) => file.name === '新货.csv')?.selected).toBe(true)
       expect(kit.requests).toHaveLength(3)
     })
 

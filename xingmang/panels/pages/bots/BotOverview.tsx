@@ -269,14 +269,15 @@ function QuickAnswers({ companionId, request, question, actions }: { companionId
 function AttentionButtons({ bot, actions }: { bot: CompanionSummary; actions: BotsActions }) {
   const { companionId, stopReason } = bot
   const open = () => actions.onOpenBot(companionId)
+  if (bot.attentionKind === 'save-output') return <Button onClick={open}>查看表格</Button>
   if (stopReason === 'insufficient-balance') return <Button variant="primary" onClick={actions.onRecharge}>充值</Button>
   if (stopReason === 'ran-too-long' || stopReason === 'failed-repeatedly') {
     return <><Button onClick={open}>查看</Button><ActionButton variant="primary" onAction={() => actions.onContinue(companionId)}>继续</ActionButton></>
   }
   if (bot.quickQuestion?.questions[0]) return <QuickAnswers companionId={companionId} request={bot.quickQuestion} question={bot.quickQuestion.questions[0]} actions={actions} />
   if (bot.state === 'awaiting-confirmation') return <Button onClick={open}>查看方案</Button>
-  if ((bot.state === 'idle' || bot.state === 'stopped') && bot.newFiles.length > 0) {
-    return <><ActionButton onAction={() => actions.onDecideNewFiles(companionId, 'ignore')}>忽略</ActionButton><ActionButton onAction={() => actions.onDecideNewFiles(companionId, 'allow')}>允许</ActionButton></>
+  if (bot.attentionKind === 'new-files' && bot.newFiles.length > 0) {
+    return <><ActionButton onAction={() => actions.onDecideNewFiles(bot, 'ignore')}>忽略</ActionButton><ActionButton onAction={() => actions.onDecideNewFiles(bot, 'allow')}>允许</ActionButton></>
   }
   return <Button onClick={open}>{bot.state === 'awaiting-answer' ? '回答' : '查看'}</Button>
 }
@@ -338,7 +339,7 @@ export function BotOverview({ overview, mail, now, newCompanionId, actions }: Bo
                 {waiting.map((bot) => (
                   <div key={bot.companionId} className="bots-attention">
                     <BirdTile avatar={bot.avatar} pose={resolvePose(resolveTone(bot))} size={48} />
-                    <div className="bots-grow"><b>{bot.name}</b><span title={bot.newFiles.map(({ name }) => name).join('、') || undefined}>{bot.attentionText ?? bot.statusLabel}</span></div>
+                    <div className="bots-grow"><b>{bot.name}</b><span title={bot.attentionKind === 'new-files' ? bot.newFiles.map(({ name }) => name).join('、') : undefined}>{bot.attentionText ?? bot.statusLabel}</span></div>
                     <AttentionButtons bot={bot} actions={actions} />
                   </div>
                 ))}

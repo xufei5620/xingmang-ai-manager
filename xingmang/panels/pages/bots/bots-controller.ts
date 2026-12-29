@@ -440,9 +440,9 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
     onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) }), options.memory().scope),
     onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
-    onDecideNewFiles: (companionId, decision) => onBot(companionId, 'files', async () => {
-      const files = currentBot(companionId)?.newFiles ?? server.overview?.companions.find((bot) => bot.companionId === companionId)?.newFiles ?? []
-      return (await call(() => options.service().decideNewFiles({ companionId, fileIds: files.map(({ fileId }) => fileId), decision }), showBot)).ok
+    // 排队期间名单可能变长。只处理客户点按钮时看到的那一份。
+    onDecideNewFiles: ({ companionId, newFiles }, decision) => onBot(companionId, 'files', async () => {
+      return (await call(() => options.service().decideNewFiles({ companionId, fileIds: newFiles.map(({ fileId }) => fileId), decision }), showBot)).ok
     }),
     onOpenOutput: (companionId, fileId) => once(`${companionId}:open`, async () => (await call(() => options.service().openOutput({ companionId, ...(fileId !== undefined && { fileId }) }))).ok),
     onPrint: (companionId, runId) => once(`${companionId}:print`, async () => (await call(() => options.service().printResult({ companionId, runId }))).ok),

@@ -96,19 +96,24 @@ function describeStatus(bot: StoredBot, state: CompanionState, activity: BotActi
   }
 }
 
-function describeAttention(bot: StoredBot, state: CompanionState, newFiles: number): string | null {
-  if (state === 'setup-required' && bot.kind === 'custom') return '请在权限里选择要读取的文件'
-  if (hasUnsavedOutput(bot)) return '表格尚未保存，请选择保存位置'
-  if (state === 'awaiting-answer') return bot.question!.items[0]!.question
-  if (state === 'stopped' && bot.stopReason !== null && bot.stopReason !== 'customer') return stopLabels[bot.stopReason][1]
+function describeAttention(bot: StoredBot, state: CompanionState, newFiles: number): Pick<CompanionSummary, 'attentionText' | 'attentionKind'> {
+  if (hasUnsavedOutput(bot)) return { attentionKind: 'save-output', attentionText: '表格尚未保存，请选择保存位置' }
+  if (state === 'setup-required' && bot.kind === 'custom') return { attentionText: '请在权限里选择要读取的文件' }
+  if (state === 'awaiting-answer') return { attentionText: bot.question!.items[0]!.question }
+  if (state === 'stopped' && bot.stopReason !== null && bot.stopReason !== 'customer') return { attentionText: stopLabels[bot.stopReason][1] }
   if (state === 'awaiting-confirmation' && bot.tidy) {
     const { files, folders } = countPlanned(bot.tidy)
-    return files === 0 ? '没有找到能归类的文件' : `将 ${files} 个文件整理到 ${folders} 个文件夹`
+    return { attentionText: files === 0 ? '没有找到能归类的文件' : `将 ${files} 个文件整理到 ${folders} 个文件夹` }
   }
   // 停过以后又来了新文件，照样要问。
-  if ((state === 'idle' || state === 'stopped') && newFiles > 0) return `发现 ${newFiles} 个新文件，是否允许读取？`
-  if (state === 'idle' && bot.kind === 'news' && bot.last?.outcome === 'few-results') return '资讯较少，建议添加来源'
-  return state === 'idle' && bot.tidy?.phase === 'moved' && bot.tidy.notMoved.length > 0 ? `整理未完成，剩余 ${bot.tidy.notMoved.length} 个文件` : null
+  if ((state === 'idle' || state === 'stopped') && newFiles > 0) {
+    return { attentionKind: 'new-files', attentionText: `发现 ${newFiles} 个新文件，是否允许读取？` }
+  }
+  if (state === 'idle' && bot.kind === 'news' && bot.last?.outcome === 'few-results') return { attentionText: '资讯较少，建议添加来源' }
+  if (state === 'idle' && bot.tidy?.phase === 'moved' && bot.tidy.notMoved.length > 0) {
+    return { attentionText: `整理未完成，剩余 ${bot.tidy.notMoved.length} 个文件` }
+  }
+  return { attentionText: null }
 }
 
 /** 勾选以后才出现、能读的文件。客户点「忽略」以后就不再算新的。 */
@@ -150,16 +155,16 @@ function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readon
 export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files }: SummaryContext): CompanionSummary {
   const state = resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
-  const attentionText = describeAttention(bot, state, newFiles.length)
+  const attention = describeAttention(bot, state, newFiles.length)
   const question = state === 'awaiting-answer' ? buildQuestion(bot, sessionRevision) : null
   return {
     companionId: bot.botId, kind: bot.kind, name: bot.name, avatar: bot.avatar,
     state, schedulePaused: bot.paused, stopReason: activity ? null : bot.stopReason,
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
-    needsCustomer: attentionText !== null, attentionText,
+    needsCustomer: attention.attentionText !== null, ...attention,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
     lastRun: bot.last,
-    waiting: attentionText === null ? null : identifyWaiting(bot, state, newFiles),
+    waiting: attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 

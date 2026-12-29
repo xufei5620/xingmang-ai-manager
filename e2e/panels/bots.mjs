@@ -76,10 +76,14 @@ function installSetupHost() {
         if (location.search === '?bots-host=review-with-bot') bot = newsBot
         return ok({ ...overview(), draft: { ...reviewDraft, failedAt: 'trying', stopReason: 'insufficient-balance', failureMessage: '余额不足' } })
       }
-      if (location.search === '?bots-host=unsaved' && !bot) {
-        const { salesDoneBot: sales } = await import('/xingmang/panels/fixtures/bots.ts')
+      if (['?bots-host=unsaved', '?bots-host=both'].includes(location.search) && !bot) {
+        const { salesDoneBot: sales, salesNewFilesBot } = await import('/xingmang/panels/fixtures/bots.ts')
         bot = {
           ...sales, nextRunAt: null, stopDetail: '文件未保存：磁盘空间不足',
+          ...(location.search === '?bots-host=both' && {
+            statusLabel: '文件待保存', attentionText: '表格尚未保存，请选择保存位置', attentionKind: 'save-output',
+            needsCustomer: true, newFiles: salesNewFilesBot.newFiles,
+          }),
           result: { ...sales.result, outputFiles: [{ ...sales.result.outputFiles[0], unsaved: true }] },
         }
       }
@@ -115,11 +119,13 @@ function installSetupHost() {
       return save({ news, state: news.topics.length && sites.length ? 'idle' : 'setup-required' })
     }),
     openOutput: record('openOutput', async () => {
-      const { salesDoneBot } = await import('/xingmang/panels/fixtures/bots.ts')
-      bot = salesDoneBot
+      const { salesDoneBot, salesNewFilesBot } = await import('/xingmang/panels/fixtures/bots.ts')
+      bot = location.search === '?bots-host=both' ? { ...salesNewFilesBot, attentionKind: 'new-files' } : salesDoneBot
       for (const listener of listeners) listener({ type: 'companion-changed', sessionRevision: 1, detail: bot })
+      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision: 1, overview: overview() })
       return ok(null)
     }),
+    decideNewFiles: record('decideNewFiles', () => save({ needsCustomer: false, newFiles: [], attentionText: null })),
     updateSettings: record('updateSettings', ({ chooseFolder, selectedFileIds, scheduleEnabled }) => {
       if (chooseFolder) return save({
         state: 'setup-required', folder: { folderId: 'fresh', displayName: '新店', allowed: true },
@@ -336,6 +342,29 @@ export default function register({ check, open, visit }) {
     assert.match(await warning.innerText(), /2 份 Bot 存档无法读取.*1 份 Bot 存档来自更高版本/)
     assert.equal(await page.locator('.bots-welcome').count(), 0)
     assert.deepEqual(await calls(page), [])
+  })
+
+  check('bot host separates saving the pending sheet from permission to read new files', async (page) => {
+    await enter(page, 'both')
+    const waiting = page.locator('.bots-attention')
+    await waiting.getByText(/表格尚未保存/).waitFor()
+    assert.deepEqual(await waiting.getByRole('button').allTextContents(), ['查看表格'])
+    assert.equal(await waiting.locator('span[title]').count(), 0)
+    await clickInSmallWindow(button(waiting, '查看表格'))
+    await button(page, '保存并打开表格').waitFor()
+    assert.equal(await button(page, '允许').count(), 0)
+    assert.deepEqual(await calls(page), [])
+    await clickInSmallWindow(button(page, '保存并打开表格'))
+    await button(page, '打开表格').waitFor()
+    await page.getByText('全部 Bot', { exact: true }).click()
+    await waiting.getByText(/是否允许读取/).waitFor()
+    assert.deepEqual(await calls(page), [['openOutput', { companionId: 'sales', fileId: 'sales-23' }]])
+    await clickInSmallWindow(button(waiting, '允许'))
+    await waiting.waitFor({ state: 'hidden' })
+    assert.deepEqual(await calls(page), [
+      ['openOutput', { companionId: 'sales', fileId: 'sales-23' }],
+      ['decideNewFiles', { companionId: 'sales', fileIds: ['批发_12月.xlsx', '退货登记.xlsx'], decision: 'allow' }],
+    ])
   })
 
   check('bot host saves the paid sheet and changes the source without sending another request', async (page) => {

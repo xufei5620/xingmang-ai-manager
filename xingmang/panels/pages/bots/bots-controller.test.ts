@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CompanionDetail, CompanionDomainEvent, CompanionDomainService, CompanionDraft } from '../../../core/companion-contract'
-import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, tidyBot } from '../../fixtures/bots'
+import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, salesNewFilesBot, tidyBot } from '../../fixtures/bots'
 import type { ToastMessage } from '../../ui/Toast'
 import { createBotsController } from './bots-controller'
 import { createMemoryUndo } from './memory-undo'
@@ -67,6 +67,16 @@ function shownBot(controller: ReturnType<typeof setUp>['controller']): Companion
 }
 
 describe('createBotsController', () => {
+  it('limits the decision to the files shown at the click even when the next listing arrives first', async () => {
+    const { companionId, newFiles } = salesNewFilesBot
+    const shown = { ...salesNewFilesBot, newFiles: newFiles.slice(0, 1) }
+    const { actions, calls, emit } = await openBot(shown, { decideNewFiles: () => ok(salesDoneBot) })
+    const decision = actions.onDecideNewFiles(shown, 'allow')
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: salesNewFilesBot })
+    await decision
+    expect(calls).toEqual([['decideNewFiles', { companionId, fileIds: [newFiles[0]!.fileId], decision: 'allow' }]])
+  })
+
   it('opens one custom picker and never replays a run or the old selection against its replacement', async () => {
     const id = salesDoneBot.companionId
     const folder = { folderId: 'new', displayName: '新销售表', allowed: true }
