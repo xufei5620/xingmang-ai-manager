@@ -30,7 +30,7 @@ const guides: Record<string, Record<string, string[]>> = {
     [navigation]: ['应用中心'],
     [apps]: ['AI 群聊'],
     'group-chat/GroupChatPage.tsx': ['新建群聊', '正在准备项目文件', '取消'],
-    'group-chat/NewGroupChat.tsx': ['新建文件夹', '项目文件夹', '发送'],
+    'group-chat/NewGroupChat.tsx': ['新建文件夹', '工作文件夹', '发送'],
     'group-chat/FolderMenu.tsx': ['不使用文件夹'],
     'group-chat/group-chat-state.ts': ['采用此版本', '继续', '重试', '未确认停止', '再次停止'],
     'group-chat/GroupChatDialogs.tsx': ['写入', '采用'],
@@ -57,7 +57,7 @@ const guides: Record<string, Record<string, string[]>> = {
   },
   automations: {
     [navigation]: ['自动任务'],
-    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '回答', '查看', '正在试运行', '取消', '停止', '继续', '重试'],
+    'automations/AutomationsPage.tsx': ['新建任务', '执行记录', '回答', '查看', '正在试运行', '取消', '停止本次', '继续', '重试'],
     'automations/TaskEditor.tsx': ['执行时间', '创建', '试运行'],
     'automations/automation-state.ts': ['待回答', '待确认', '结果未确认，请查看对话'],
   },
@@ -258,7 +258,7 @@ describe('help guides', () => {
     const steps = (id: string) => guide(id).steps.map(({ text }) => text).join(' ')
     expect(steps('home-chat')).toMatch(/当前模式.*移上去.*“权限”.*向上箭头.*“开始”.*方块.*“停止”/)
     expect(steps('teamwork')).toMatch(/向上箭头.*“开始”.*清单里的“开始”.*方块.*“停止”/)
-    expect(steps('group-chat')).toMatch(/文件夹按钮.*“新建文件夹”.*“项目文件夹”.*向上箭头.*“发送”.*方块.*“全部停止”/)
+    expect(steps('group-chat')).toMatch(/文件夹按钮.*“新建文件夹”.*“工作文件夹”.*向上箭头.*“发送”.*方块.*“全部停止”/)
     expect(steps('bots')).toMatch(/向上箭头.*“生成配置”/)
   })
 
@@ -282,7 +282,7 @@ describe('help guides', () => {
 
   it('keeps pending questions and approvals actionable after disabling a schedule', () => {
     const text = guide('automations').steps.map((step) => step.text).join('\n')
-    expect(text).toMatch(/关掉.*开关.*尝试停止/)
+    expect(text).toMatch(/关掉.*开关.*不会停止正在执行.*“停止本次”/)
     expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
   })
 

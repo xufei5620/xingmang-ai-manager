@@ -52,6 +52,21 @@ describe('agents state', () => {
     expect(filterTools(agentTools, '')).toHaveLength(agentTools.length)
   })
 
+  it.each([
+    ['Codex CLI', 'codex'],
+    ['Codex 命令行', 'codex'],
+    [' codex命令行版 ', 'codex'],
+    ['Codex Desktop', 'codex-desktop'],
+    ['Claude 桌面端', 'claude-desktop'],
+    ['Claude CLI', 'claude'],
+    ['  ClAuDe   CODE  ', 'claude'],
+    ['Grok CLI', 'grok'],
+    ['Antigravity 命令行', 'antigravity'],
+    ['Antigravity Desktop', 'antigravity-desktop'],
+  ])('finds only the matching edition for %s in the preview catalog', (query, id) => {
+    expect(filterTools(agentTools, query).map((tool) => tool.id)).toEqual([id])
+  })
+
   it('leaves the API key step out for tools with their own accounts', () => {
     expect(installStepsFor(true).map(({ id }) => id)).toEqual(['runtime', 'download', 'install'])
     expect(installStepsFor(false)).toHaveLength(4)

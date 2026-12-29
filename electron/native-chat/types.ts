@@ -808,7 +808,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   INVALID_INPUT: '操作未完成，请重试。',
   INSUFFICIENT_BALANCE: relayQuotaFailureMessages.balance,
   CHAT_ALLOWANCE_LIMIT: '对话密钥的额度上限已用完，请在「设置 › API Key」中选择「改额度」调高上限。',
-  SUBSCRIPTION_LIMIT: '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  SUBSCRIPTION_LIMIT: '订阅额度暂不可用，请检查订阅或调整扣费顺序。',
   MODEL_TEMPORARILY_UNAVAILABLE: '这个模型暂时用不了，换一个模型试试',
   BACKEND_GUARD_BLOCKED: '当前操作未通过安全校验或策略拦截，无法继续执行。',
   TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
@@ -838,7 +838,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   CONVERSATION_IN_USE: CHAT_CONVERSATION_IN_USE_MESSAGE,
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
   CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
-  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
+  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的工作文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
   SEND_UNCONFIRMED: '未能确认上一次发送的结果，请先核对对话内容。',
   FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
   FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
@@ -1035,8 +1035,8 @@ function quotaFailure(failure: StoredQuotaFailure): NativeChatNormalizedError {
       customerMessage = customerMessage.replace('对话密钥', key)
     }
   } else if (failure.code === 'SUBSCRIPTION_LIMIT') {
-    if (failure.reason === 'inactive') customerMessage = '没有生效的订阅，请检查订阅或调整扣费方式。'
-    if (failure.reason === 'exhausted') customerMessage = '订阅额度已用完，请查看订阅或调整扣费方式。'
+    if (failure.reason === 'inactive') customerMessage = '没有生效的订阅，请检查订阅或调整扣费顺序。'
+    if (failure.reason === 'exhausted') customerMessage = '订阅额度已用完，请检查订阅或调整扣费顺序。'
     if (isQuotaPeriod(failure.reason)) customerMessage = `订阅的${failure.reason}限额已用完，下一周期开始时自动恢复。`
   }
   return { code, chatErrorCode: code, customerMessage, retryable: RETRYABLE_ERROR_CODES.has(code), actionHint }

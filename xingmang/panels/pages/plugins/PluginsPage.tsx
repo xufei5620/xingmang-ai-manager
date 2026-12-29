@@ -5,7 +5,7 @@ import { Button, MenuRow, Segmented, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { ConnectServerDialog } from './ConnectServerDialog'
+import { ConnectServerDialog, connectServerTitle } from './ConnectServerDialog'
 import { ExtensionArtwork } from './ExtensionArtwork'
 import { ExtensionDetail } from './ExtensionDetail'
 import { LookFirstDialog } from './LookFirstDialog'
@@ -35,6 +35,9 @@ export interface PluginsPageProps {
 }
 
 type ItemAction = (item: ExtensionItem) => ReactNode
+
+// 外部服务和普通插件共用 plugin 这一类，搜索和“我的”都要让客户知道两种都在这里。
+const pluginSectionTitle = '插件和外部服务（MCP）'
 
 function ItemGrid({ items, action, onOpen }: { items: ReadonlyArray<ExtensionItem>; action: ItemAction; onOpen(id: string): void }) {
   return (
@@ -178,17 +181,17 @@ export function PluginsPage(props: PluginsPageProps) {
     if (query.trim()) {
       const found = searchItems(items, query)
       if (found.length === 0) return <div className="plugins-message"><img src={emptyBird} height={150} alt="" /><b>未找到相关结果</b><span>请尝试其他关键词</span></div>
-      return <>{section('插件', found.filter(({ kind }) => kind === 'plugin'), addAction)}{section('技能', found.filter(({ kind }) => kind === 'skill'), addAction)}</>
+      return <>{section(pluginSectionTitle, found.filter(({ kind }) => kind === 'plugin'), addAction)}{section('技能', found.filter(({ kind }) => kind === 'skill'), addAction)}</>
     }
     if (tab === 'plugins') return pluginsTab(bundles)
     if (tab === 'skills') return grid(listedItems(items, 'skill'), addAction)
-    return <>{section('插件', addedItems(items, 'plugin'), switchAction, emptyMine('插件', 'plugins'))}{section('技能', addedItems(items, 'skill'), switchAction, emptyMine('技能', 'skills'))}</>
+    return <>{section(pluginSectionTitle, addedItems(items, 'plugin'), switchAction, emptyMine('插件或外部服务（MCP）', 'plugins'))}{section('技能', addedItems(items, 'skill'), switchAction, emptyMine('技能', 'skills'))}</>
   }
 
   return (
     <div className="plugins-page">
       <PageHeader title="技能插件" meta={tabs.length > 1 && <span className="plugins-tabs"><Segmented label="看哪一页" options={tabs} value={tab} onChange={(next) => { setChosenTab(next); setQuery('') }} /></span>}>
-        <label className="plugins-search"><Icon name="search" size={17} /><input type="text" placeholder="搜索插件和技能" aria-label="搜索插件和技能" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <label className="plugins-search"><Icon name="search" size={17} /><input type="text" placeholder="搜索技能插件" aria-label="搜索技能插件" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
         {canCustomize && (
           <button ref={customize} type="button" className="xm-button primary" aria-haspopup="menu" aria-expanded={menuOpen} aria-busy={importing} onClick={() => setMenuOpen(!menuOpen)}>
             <Icon name={importing ? 'loader-circle' : 'plus'} size={17} />{importing ? '正在导入' : '自定义'}<Icon name="chevron-down" size={15} />
@@ -214,7 +217,7 @@ export function PluginsPage(props: PluginsPageProps) {
             {onCreateByConversation && <MenuRow icon="message-circle-plus" label="对话创建技能" onSelect={() => pickFromMenu(onCreateByConversation)} />}
             {onImportFolder && <MenuRow icon="folder-open" label="从文件夹导入" disabled={importing} onSelect={() => pickFromMenu(onImportFolder)} />}
             {onImportArchive && <MenuRow icon="file-stack" label="从压缩包导入" disabled={importing} onSelect={() => pickFromMenu(onImportArchive)} />}
-            {onConnectServer && <MenuRow icon="plug" label="连接 MCP 服务" onSelect={() => pickFromMenu(() => setConnecting(true))} />}
+            {onConnectServer && <MenuRow icon="plug" label={connectServerTitle} onSelect={() => pickFromMenu(() => setConnecting(true))} />}
           </div>
         </Popover>
       )}

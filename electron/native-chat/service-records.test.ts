@@ -232,7 +232,7 @@ describe('conversations after a restart', () => {
     // Without being told to remember, only a new choice opens it.
     const careful = f.build({ ...options, rememberFolders: false })
     expect(await careful.sendMessage(f.input(conversationId, 'two'))).toMatchObject({
-      ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: '请重新选择这段对话的项目文件夹，再继续。' },
+      ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND', customerMessage: '请重新选择这段对话的工作文件夹，再继续。' },
     })
     await careful.dispose()
     const second = f.build(options)
@@ -341,13 +341,14 @@ describe('the conversation list', () => {
     const again = f.build({ saveExport, history: record([
       said(1, 'user'), said(1, 'assistant', { messageId: 'r', role: 'reasoning', content: '秘密思考' }),
       said(1, 'assistant', { messageId: 'a', role: 'tool', content: '', activity: { activityId: 'a', sequence: 1, kind: 'command', status: 'failed', label: '检查文件', output: '输出内容' } }),
-      said(1, 'assistant', { messageId: 'b', role: 'tool', toolName: 'read_mcp_resource', content: '', activity: { activityId: 'b', sequence: 2, kind: 'read-file', status: 'completed', fileNames: ['a.txt'] } }),
+      said(1, 'assistant', { messageId: 'remote', role: 'tool', content: '', activity: { activityId: 'remote', sequence: 2, kind: 'connector', status: 'completed' } }),
+      said(1, 'assistant', { messageId: 'b', role: 'tool', toolName: 'read_mcp_resource', content: '', activity: { activityId: 'b', sequence: 3, kind: 'read-file', status: 'completed', fileNames: ['a.txt'] } }),
       said(1, 'assistant', { content: `写在 ${path.join(f.root, 'project', 'xm', '314', 'a.txt')}，密钥 sk-1234567890abcdefghijklmn` }),
     ]) })
     expect(take(await again.exportConversation({ conversationId: id }))).toEqual({ canceled: false })
     const [name, text] = saveExport.mock.calls[0] as unknown as [string, string]
     expect(name).toBe('只作为模拟消息，不能进索引.md')
-    expect(text).toContain('## 我\n\nuser 1\n\n- 运行命令：检查文件（失败）\n- 读取文件：a.txt\n\n## AI\n\n写在 a.txt，密钥 ')
+    expect(text).toContain('## 我\n\nuser 1\n\n- 运行命令：检查文件（失败）\n- 使用外部服务（MCP）\n- 读取文件：a.txt\n\n## AI\n\n写在 a.txt，密钥 ')
     expect(text).not.toMatch(/秘密思考|输出内容|sk-1234567890/)
     expect(text).not.toContain(f.root)
     saveExport.mockResolvedValueOnce(false)

@@ -95,11 +95,11 @@ function failure(code: ChatErrorCode, customerMessage: string): UiResult<never, 
 }
 
 function invalid() {
-  return failure('INVALID_INPUT', '无法使用这个项目文件夹，请重新选择。')
+  return failure('INVALID_INPUT', '无法使用这个工作文件夹，请重新选择。')
 }
 
 function switched() {
-  return failure('ACCOUNT_SWITCHED', '登录状态已变化，请重新选择项目文件夹。')
+  return failure('ACCOUNT_SWITCHED', '登录状态已变化，请重新选择工作文件夹。')
 }
 
 function sameLease(a: UiAccountLease, b: UiAccountLease): boolean {
@@ -276,7 +276,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
 
   const selectProjectFolder: ChatDomainService['selectProjectFolder'] = async input => {
     const scope = current()
-    if (!scope) return failure('UNAUTHENTICATED', '请登录后再选择项目文件夹。')
+    if (!scope) return failure('UNAUTHENTICATED', '请登录后再选择工作文件夹。')
     if (scope.choosing) return failure('INVALID_INPUT', '请先完成上一次文件夹选择。')
     scope.choosing = true
     try {
@@ -480,7 +480,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       const scope = current()
       if (!scope || !sameLease(lease, scope.lease)) reject('ACCOUNT_SWITCHED')
       if (folderIsGone(conversation.projectPath)) reject('PROJECT_FOLDER_NOT_FOUND')
-      reject('PROJECT_FOLDER_NOT_FOUND', '请重新选择这段对话的项目文件夹，再继续。')
+      reject('PROJECT_FOLDER_NOT_FOUND', '请重新选择这段对话的工作文件夹，再继续。')
     },
     grant(lease, chosen) {
       const scope = current()

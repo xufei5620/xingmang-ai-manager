@@ -237,10 +237,10 @@ export default function register({ check, open }) {
   preview('log search', '运行日志', ['搜索日志'])
   preview('inspiration search', '灵感广场', ['搜索灵感'])
   preview('inspiration replacements', '灵感广场_详情', [css('.inspiration-detail input')])
-  preview('plugin search', '技能插件', ['搜索插件和技能'])
+  preview('plugin search', '技能插件', ['搜索技能插件'])
   preview('plugin server', '技能插件', ['名称', '服务地址'], async (page) => {
     await button(page, '自定义').click()
-    await page.getByRole('menuitem', { name: '连接 MCP 服务' }).click()
+    await page.getByRole('menuitem', { name: '连接外部服务（MCP）' }).click()
   })
 
   // 登录、共用 Field、表单及设置子弹窗。限数字或自动规范化的框用合法的预编辑字符。

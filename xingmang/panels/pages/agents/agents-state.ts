@@ -75,16 +75,31 @@ export function describeStatus(status: AgentStatus): string {
   }
 }
 
-function matches(name: string, query: string): boolean {
-  return name.toLowerCase().includes(query.trim().toLowerCase())
+// 旧版提示和工具官网仍会出现这些名字。按卡片编号匹配，避免搜命令行时也选中同名桌面端。
+const toolAliases = new Map<string, readonly string[]>([
+  ['deepseek', ['DeepSeek Harness']],
+  ['codex', ['Codex CLI', 'Codex 命令行版']],
+  ['claude', ['Claude CLI', 'Claude 命令行版', 'Claude Code CLI', 'Claude Code 命令行版']],
+  ['grok', ['Grok CLI', 'Grok 命令行版']],
+  ['antigravity', ['Antigravity CLI', 'Antigravity 命令行版']],
+  ['codex-desktop', ['Codex Desktop', 'Codex 桌面版']],
+  ['claude-desktop', ['Claude Desktop', 'Claude 桌面端', 'Claude 桌面版']],
+  ['antigravity-desktop', ['Antigravity Desktop', 'Antigravity 桌面版']],
+])
+
+function searchText(text: string): string {
+  return text.replace(/\s+/g, '').toLowerCase()
 }
 
 export function filterTools(tools: ReadonlyArray<AgentTool>, query: string): ReadonlyArray<AgentTool> {
-  return tools.filter(({ name }) => matches(name, query))
+  const keyword = searchText(query)
+  return tools.filter(({ id, name }) => searchText(name).includes(keyword)
+    || toolAliases.get(id)?.some((alias) => searchText(alias).includes(keyword)))
 }
 
 export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): ReadonlyArray<MoreTool> {
-  return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
+  const keyword = searchText(query)
+  return tools.filter(({ id }) => searchText(moreToolCatalog[id].name).includes(keyword))
 }
 
 /** 停在半路的：上次没装完，或者等客户同意授权。卡片上要写出来，按钮写“继续安装”。 */

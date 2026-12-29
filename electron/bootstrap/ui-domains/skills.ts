@@ -12,6 +12,7 @@ import type { UiResult } from '../../ui-bridge/core/common'
 import type { SkillForChat, SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
 import {
   buildSkillsTable,
+  describeIncompleteList,
   providersByName,
   skillToolNames,
   summarizeToolResults,
@@ -216,7 +217,7 @@ export function createSkillsRuntime(
       savedCodexConnections = servers.filter(({ origin }) => origin === 'user').map(({ name, enabled }) => ({ name, enabled }))
     } catch (error) {
       runtimeLog.exception('main', 'skills.read-failed', error, { provider: 'codex' })
-      loadProblem = 'Codex 的连接没有读全'
+      loadProblem = describeIncompleteList('codex', 'mcp')
     }
   }
 
@@ -530,7 +531,7 @@ export function createSkillsRuntime(
         return () => listeners.delete(listener)
       },
     },
-    activeWork: () => [{ label: '插件和技能', count: working, mayCost: false }],
+    activeWork: () => [{ label: '技能插件', count: working, mayCost: false }],
     dispose() {
       disposed = true
       listeners.clear()

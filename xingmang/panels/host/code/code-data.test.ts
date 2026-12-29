@@ -13,6 +13,12 @@ function snapshot(conversations: readonly CodeWorkbenchConversation[] = [], last
 }
 
 describe('coding page data', () => {
+  it('uses the same customer names in the tool list and the new window menu', () => {
+    expect(toCodeTools([], snapshot()).map(({ name, fullName }) => [name, fullName])).toEqual([
+      ['DeepSeek', 'DeepSeek'], ['Codex', 'Codex'], ['Claude Code', 'Claude Code'],
+    ])
+  })
+
   it('offers every tool until the list is known, then only those this computer can use', () => {
     expect(toCodeTools([], snapshot()).map(({ id, installed }) => [id, installed])).toEqual([['deepseek', true], ['codex', true], ['claude-code', true]])
     const options = [{ id: 'codex', availability: 'ready' }, { id: 'claude', availability: 'not-installed' }, { id: 'dsh', availability: 'unsupported-on-platform' }] as const

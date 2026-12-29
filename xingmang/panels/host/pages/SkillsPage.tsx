@@ -79,7 +79,7 @@ export function watchSkills(
       if (result.ok) onOverview(result.data)
       else onError(result.error.customerMessage)
     })
-    .catch(() => { if (current && !heard) onError('插件和技能暂时读不到，请重新读取') })
+    .catch(() => { if (current && !heard) onError('技能插件暂时读不到，请重新读取') })
   return () => {
     current = false
     unsubscribe()

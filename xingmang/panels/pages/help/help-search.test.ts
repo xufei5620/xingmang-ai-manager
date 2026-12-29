@@ -87,7 +87,7 @@ describe('help content', () => {
 
   it('separates stopping a run, disabling a schedule and pending requests', () => {
     const text = article('automations').steps.map(({ text }) => text).join('\n')
-    expect(text).toMatch(/开关.*排队.*尝试停止.*已发出.*仍可能扣费/)
+    expect(text).toMatch(/开关.*排队.*不再定时运行.*不会停止正在执行.*“停止本次”.*已发出.*仍可能扣费/)
     expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
   })
 

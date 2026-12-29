@@ -255,6 +255,26 @@ export default function register({ check, open, visit }) {
     assert.deepEqual((await calls(page)).slice(-1), [['launch', { toolId: 'workbuddy' }]])
   }))
 
+  check('desktop names fit the installed cards and agent searches distinguish the two editions', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      const names = ['codex-desktop', 'claude-desktop', 'antigravity-desktop', 'workbuddy']
+      for (const name of names) window.world.addDesktop(name)
+      return Promise.all(names.map((id) => window.world.showAgent(id, { kind: 'installed', version: '1.0.0', updateVersion: null })))
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const grid = page.locator('.agents-grid.desktop')
+    await grid.getByRole('article', { name: 'Claude 桌面端' }).waitFor()
+    for (const width of [1440, 1200, 960]) {
+      await resize(page, { width, height: 760 })
+      assert.equal(await grid.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), true, `${width} 宽时桌面应用超出边界`)
+      assert.deepEqual(await findCut(grid), [])
+    }
+    for (const [query, id] of [['Codex CLI', 'codex'], ['Claude 桌面端', 'claude-desktop'], ['Claude Desktop', 'claude-desktop']]) {
+      await page.getByRole('textbox', { name: '搜索 AI 工具' }).fill(query)
+      assert.deepEqual(await page.locator('article[data-tool]').evaluateAll((cards) => cards.map((card) => card.dataset.tool)), [id])
+    }
+  }))
+
   check('desktop and Antigravity cards cancel downloads but not the system installer', (shared) => withHost(shared, async (page) => {
     const sizes = [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]
     const ids = ['codex-desktop', 'claude-desktop', 'antigravity-desktop', 'antigravity']
@@ -434,18 +454,18 @@ export default function register({ check, open, visit }) {
     await page.mouse.move(4, 4)
     for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
       await resize(page, size)
-      for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+      for (const name of ['DeepSeek', 'Codex 桌面端']) {
         const card = page.getByRole('article', { name, exact: true })
         await card.getByText('需要 Windows 授权').waitFor({ timeout: 3000 })
         await card.getByRole('button', { name: '继续安装' }).waitFor()
-        assert.equal((await card.innerText()).includes('至少 1 GB 可用空间'), name === 'DeepSeek Harness')
+        assert.equal((await card.innerText()).includes('至少 1 GB 可用空间'), name === 'DeepSeek')
         assert.deepEqual(await findCut(card), [], `${size.width} 宽时 ${name} 放不下`)
       }
       await shoot(page, `2-等授权-智能体-${size.width}`)
     }
-    const deepSeek = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
+    const deepSeek = page.getByRole('article', { name: 'DeepSeek', exact: true })
     await deepSeek.getByRole('button', { name: '需要 Windows 授权' }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek' })
     await dialog.getByRole('button', { name: '继续安装' }).waitFor()
     assert.match(await dialog.innerText(), /至少 1 GB 可用空间/)
     assert.deepEqual(await findCut(dialog.locator('.agents-dialog-body')), [])
@@ -453,7 +473,7 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'checking' }))
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText('正在检测').waitFor()
+    await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByText('正在检测').waitFor()
     await page.getByRole('button', { name: '首页' }).first().click()
     // 在「AI 智能体」装好以后，这一条跟着收掉。
     await page.evaluate(() => window.world.finish('dsh'))
@@ -463,16 +483,16 @@ export default function register({ check, open, visit }) {
   check('an installed tool says what to do next, and starting DeepSeek opens a new conversation with it', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => { window.world.missing('dsh') })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    const card = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
+    const card = page.getByRole('article', { name: 'DeepSeek', exact: true })
     await card.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.match(await card.innerText(), /至少 1 GB 可用空间/)
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true }))
     await card.getByRole('progressbar').waitFor()
     await page.evaluate(() => window.world.finish('dsh', 'DeepSeek Harness 已装好，可以开始对话'))
-    await page.getByText('DeepSeek Harness 已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor({ timeout: 3000 })
+    await page.getByText('DeepSeek 已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor({ timeout: 3000 })
     await shoot(page, '6-装好以后')
-    await card.getByRole('button', { name: '管理 DeepSeek Harness' }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+    await card.getByRole('button', { name: '管理 DeepSeek' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek' })
     await dialog.getByText('已装好，没有单独的应用图标，在星芒里用', { exact: true }).waitFor()
     assert.doesNotMatch(await dialog.innerText(), /1 GB/)
     assert.equal(await dialog.getByRole('button', { name: /打开原版|在终端中打开/ }).count(), 0)
@@ -488,7 +508,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /Codex/ }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor()
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
+    await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
     await startsWith(page, 'DeepSeek')
     await page.getByRole('button', { name: '返回 AI 智能体' }).waitFor()
     await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
@@ -628,15 +648,15 @@ export default function register({ check, open, visit }) {
         await page.evaluate(([why, disk]) => {
           return Promise.all(['deepseek', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'failed', task: 'install', reason: why, ...(disk ? { diskSpace: disk } : {}), shortLabel: '安装未完成', title: '安装未完成', detail: '' })))
         }, [reason, diskSpace])
-        for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+        for (const name of ['DeepSeek', 'Codex 桌面端']) {
           const card = page.getByRole('article', { name, exact: true })
           await card.getByText(title).waitFor({ timeout: 3000 })
           assert.deepEqual(await buttons(card), button ? [button] : [], `${name}：${title}`)
         }
         await shoot(page, `9-智能体-${reason}-${size.width}`)
-        assert.deepEqual(await findCut(page.getByRole('article', { name: 'DeepSeek Harness', exact: true })), [], `${size.width} 宽时“${title}”放不下`)
-        await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText(title).click()
-        const details = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+        assert.deepEqual(await findCut(page.getByRole('article', { name: 'DeepSeek', exact: true })), [], `${size.width} 宽时“${title}”放不下`)
+        await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByText(title).click()
+        const details = page.getByRole('dialog', { name: 'DeepSeek' })
         await details.getByText(title).waitFor()
         assert.equal((await details.getByRole('alert').locator('p').innerText()).replace(/。$/, ''), home[reason], `${title} 两页说明不一样`)
         assert.deepEqual(await buttons(details), button ? [button] : [])
@@ -1042,7 +1062,7 @@ export default function register({ check, open, visit }) {
       for (const step of steps) {
         await show(step)
         await shoot(page, `7-智能体-${step[0]}-${size.width}`)
-        for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+        for (const name of ['DeepSeek', 'Codex 桌面端']) {
           const card = page.getByRole('article', { name, exact: true })
           await card.getByRole('progressbar').waitFor()
           assertProgress(await card.innerText(), step, name)

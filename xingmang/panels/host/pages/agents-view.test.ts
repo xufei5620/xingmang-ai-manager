@@ -1,10 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentInstallFailureReason } from '../../../core/agents-contract'
 import type { FirstRunInstallState } from '../../../core/first-run-contract'
+import { filterTools } from '../../pages/agents/agents-state'
 import { describeInstall, readInstallView } from '../../pages/first-run/install-copy'
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it('distinguishes desktop cards from command-line tools and still finds their previous names', () => {
+    const tools = toAgentTools(blankSnapshot('unknown'), {}, 'windows')
+    expect(tools.map(({ shortName, name }) => shortName ?? name)).toEqual([
+      'DeepSeek', 'Codex', 'Claude Code', 'Grok', 'Antigravity',
+      'Codex 桌面端', 'Claude 桌面端', 'WorkBuddy', 'Antigravity 桌面端',
+    ])
+    expect(filterTools(tools, 'Claude Desktop').map(({ id }) => id)).toEqual(['claude-desktop'])
+    expect(filterTools(tools, 'DeepSeek Harness').map(({ id }) => id)).toEqual(['deepseek'])
+    expect(filterTools(tools, 'Codex CLI').map(({ id }) => id)).toEqual(['codex'])
+    expect(filterTools(tools, 'Codex 桌面端').map(({ id }) => id)).toEqual(['codex-desktop'])
+  })
+
   it('lets a customer choose the same official source to repair a damaged configuration', () => {
     const [base] = blankSnapshot('checking').tools
     const [tool] = toAgentTools({

@@ -198,7 +198,7 @@ describe('teamwork over the hosted chats', () => {
   it.each([
     ['TOOL_NOT_INSTALLED', '未安装'],
     ['TOOL_NOT_CONFIGURED', '未完成配置'],
-    ['SUBSCRIPTION_LIMIT', '订阅额度'],
+    ['SUBSCRIPTION_LIMIT', '订阅额度暂不可用，请检查订阅或调整扣费顺序'],
     ['CHAT_ALLOWANCE_LIMIT', '对话密钥'],
     ['PROVIDER_RESPONSE_FAILED', '回答中断'],
   ] as const)('describes %s on the failed plan without guessing a network or process failure', (code, detail) => {

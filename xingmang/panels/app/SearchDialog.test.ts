@@ -22,6 +22,21 @@ describe('search matching', () => {
     expect(first('开机启动')).toContain('开机自动启动')
   })
 
+  it('routes proxy searches to network settings without exposing unavailable pages', () => {
+    const target = matchSearchEntries(pageSearchEntries, allFeatures, '代理')[0]
+    expect(target?.setting).toMatchObject({ section: 'network', label: '网络设置', selector: '.xm-settings-header h1' })
+    const limited = Object.assign(new Set(allFeatures), { settingsSections: new Set(['general']) })
+    expect(matchSearchEntries(pageSearchEntries, limited, '代理')).toEqual([])
+  })
+
+  it('ranks the billing preference ahead of the usage filter for its old name', () => {
+    const targets = (query: string) => matchSearchEntries(pageSearchEntries, allFeatures, query).map((entry) => entry.setting)
+    const preference = { section: 'subscription', label: '扣费顺序', selector: '.plan-preference' }
+    expect(targets('扣费方式')[0]).toMatchObject(preference)
+    expect(targets('扣费顺序')[0]).toMatchObject(preference)
+    expect(targets('全部扣费方式')[0]).toMatchObject({ section: 'usage', tab: 'records' })
+  })
+
   it('can find every shipped setting and its visible choices within the seven results', () => {
     // 独立列出各页实际显示的名字。不要从被测索引生成这份名单，漏登时用例才会红。
     const labels = {

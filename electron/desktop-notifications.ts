@@ -148,7 +148,7 @@ export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate =
         : snapshot.installNeedsAdminPassword
           ? `新版 ${version} 正在后台下载；本机安装更新需要输入管理员密码，下载完成后不会自动安装。`
           : `新版 ${version} 正在后台下载，下载完成后将在关闭软件时自动安装。`
-      : snapshot.phase === 'downloaded' ? `版本 ${version} 已下载，可在「设置 › 版本更新」重启并安装。` : `版本 ${version} 已可下载。`,
+      : snapshot.phase === 'downloaded' ? `版本 ${version} 已下载，可在「设置 › 版本更新」${uiPageNames().restartToUpdate}。` : `版本 ${version} 已可下载。`,
   }
 }
 

@@ -1040,7 +1040,7 @@ export function createChatSession(options: ChatSessionOptions) {
         expireFork(id)
         return failed(replacementId === undefined
           ? '请在原对话点「重新发送」，确认是否仍被占用'
-          : '请在原对话点「重新发送」，重新核对项目文件夹')
+          : '请在原对话点「重新发送」，重新核对工作文件夹')
       }
       if (!result.ok) return failed(result.error.customerMessage)
       if (!result.data.forked) return failed(result.data.customerMessage)

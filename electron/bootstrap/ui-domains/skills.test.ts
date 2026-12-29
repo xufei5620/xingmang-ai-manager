@@ -128,6 +128,7 @@ describe('skills table', () => {
     expect(text).not.toContain('random@')
     expect(text).not.toContain('secret')
     expect(text).not.toContain('SKILL.md')
+    expect(table.items.find(({ name }) => name === 'shop')).toMatchObject({ kind: 'plugin', summary: '您自己添加的外部服务（MCP）' })
     expect(table.items.find(({ name }) => name === 'report')?.installs).toMatchObject([{ toolName: 'Codex', canToggle: true, canRemove: true }])
   })
 
@@ -143,7 +144,7 @@ describe('skills table', () => {
 
   it('says what could not be read instead of pretending nothing is installed', () => {
     const table = buildSkillsTable({ claude: 'failed', codex: { snapshot: snapshot('codex', [], ['plugin', 'mcp']) } }, catalog, { providers: ['claude', 'codex'], pluginProviders: ['claude'] })
-    expect(table.problems).toEqual(['Claude Code 里装了什么暂时读不到', 'Codex 的连接没有读全'])
+    expect(table.problems).toEqual(['Claude Code 里装了什么暂时读不到', 'Codex 的外部服务（MCP）没有读全'])
     expect(table.items.find(({ name }) => name === 'GitHub')?.addsTo).toEqual(['Codex'])
   })
 
@@ -230,7 +231,7 @@ describe('skills domain', () => {
     await fixture.open()
     expect(fixture.latest()).toMatchObject({ ready: true, hasTools: false, problems: [] })
     expect(fixture.latest().items.filter((item) => item.catalogId === null)).toMatchObject([{
-      name: 'shop', summary: '您自己添加的连接', addsTo: [],
+      name: 'shop', summary: '您自己添加的外部服务（MCP）', addsTo: [],
       installs: [{ toolName: 'Codex', enabled: false, canToggle: false, canRemove: false, note: '未安装' }],
     }])
     expect(JSON.stringify(fixture.latest())).not.toContain('secret')
@@ -255,6 +256,13 @@ describe('skills domain', () => {
     expect(fixture.item('shop').installs).toMatchObject([{ canToggle: true, canRemove: true }])
     expect(await fixture.call('removeItem', target)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
     expect(fixture.codex.listMcpServers).toHaveBeenCalledOnce()
+  })
+
+  it('names the external services that could not be read even when Codex is absent', async () => {
+    const fixture = createFixture({ dependencies: { readTools: async () => ({ providers: [], pluginProviders: [] }) } })
+    fixture.codex.listMcpServers.mockRejectedValueOnce(new Error('EPERM'))
+    await fixture.open()
+    expect(fixture.latest().problems).toEqual(['Codex 的外部服务（MCP）没有读全'])
   })
 
   it('has no warning or extra items when neither Codex nor its configuration exists', async () => {
@@ -306,7 +314,7 @@ describe('skills domain', () => {
     expect(await fixture.call('addItem', { itemId: id })).toEqual({ ok: true, data: { started: true } })
     expect(await fixture.call('addItem', { itemId: id })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(fixture.item('代码审查').busy).toBe(true)
-    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 1, mayCost: false }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '技能插件', count: 1, mayCost: false }])
     installing.resolve()
     await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: true, message: '已添加“代码审查”' }]))
     expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'install', source: 'code-review@claude-plugins-official' })
@@ -414,7 +422,7 @@ describe('skills domain', () => {
     picking.resolve('skill.zip')
     expect(await first).toEqual({ ok: true, data: { started: true } })
     expect(await fixture.call('importSkill', { from: 'archive' })).toMatchObject(busy)
-    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 2, mayCost: false }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '技能插件', count: 2, mayCost: false }])
     expect(extractArchive).not.toHaveBeenCalled()
 
     adding.resolve()

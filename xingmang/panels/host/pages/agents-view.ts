@@ -7,7 +7,6 @@ import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 interface AgentLook {
   readonly name: string
-  readonly shortName?: string
   readonly group: AgentTool['group']
   readonly logo: ProviderLogoName
   readonly cover?: AgentCover
@@ -16,15 +15,15 @@ interface AgentLook {
 }
 
 export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
-  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
+  deepseek: { name: 'DeepSeek', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
   codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
   claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
-  'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
-  'claude-desktop': { name: 'Claude Desktop', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
+  'codex-desktop': { name: 'Codex 桌面端', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
+  'claude-desktop': { name: 'Claude 桌面端', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
   workbuddy: { name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy' },
-  'antigravity-desktop': { name: 'Antigravity 桌面端', shortName: 'Antigravity', group: 'desktop', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+  'antigravity-desktop': { name: 'Antigravity 桌面端', group: 'desktop', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
 }
 
 export function isAgentToolId(id: string): id is AgentToolId {

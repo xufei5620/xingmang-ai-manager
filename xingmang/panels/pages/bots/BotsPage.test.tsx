@@ -157,10 +157,10 @@ describe('BotsPage', () => {
   it('shows a subscription pause in the detail heading without suggesting a model switch or a top-up', () => {
     const html = renderBot({
       ...tidySetupBot, state: 'stopped', stopReason: 'subscription-limit', statusLabel: '订阅额度暂不可用',
-      stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式', folder: { folderId: 'id', displayName: '资料', allowed: true },
+      stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费顺序', folder: { folderId: 'id', displayName: '资料', allowed: true },
     })
     expect(html).toContain('订阅额度暂不可用，已暂停')
-    expect(html).toContain('请检查订阅或调整扣费方式')
+    expect(html).toContain('请检查订阅或调整扣费顺序')
     expect(html).not.toMatch(/所选 AI 暂不可用|充值|更换 AI/)
     expect(readButton(html, '继续')).not.toBe('')
   })

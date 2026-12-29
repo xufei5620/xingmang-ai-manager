@@ -54,7 +54,7 @@ function titleFor(details: ChatApprovalDetails): string {
     case 'ambiguous-delete': return '运行包含删除操作的命令'
     case 'network': return details.networkHost?.trim() ? `连接网络：${flattenStatement(details.networkHost)}` : '连接网络'
     case 'external-folder': return '访问其他文件夹'
-    case 'connector': return details.connectorName?.trim() ? `使用 ${flattenStatement(details.connectorName)}` : '使用连接器'
+    case 'connector': return details.connectorName?.trim() ? `使用 ${flattenStatement(details.connectorName)}` : '使用外部服务（MCP）'
     case 'other': return '执行操作'
   }
 }
@@ -91,7 +91,7 @@ export function describeApproval(details: ChatApprovalDetails): ApprovalView {
   )
   const canAllow = !outside && isComplete(details)
   const command = details.command?.trim() ? details.command : undefined
-  const statement = outside ? { text: '在项目文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
+  const statement = outside ? { text: '在工作文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
   return {
     icon: icons[details.kind],
     // 越界时只能列出确认不能改的文件，不能把这份清单当成整次修改的总数。

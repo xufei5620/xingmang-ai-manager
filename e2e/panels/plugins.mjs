@@ -57,9 +57,9 @@ export default function register({ check, open }) {
     await openPlugins()
     await button(page.getByRole('group', { name: '分类' }), '电商').click()
     assert.deepEqual(await page.locator('.plugins-card b').allTextContents(), ['支付宝', 'Shopify', 'WordPress'])
-    await page.getByLabel('搜索插件和技能').fill('表格')
-    assert.deepEqual(await page.locator('.plugins-section > h2').allTextContents(), ['插件', '技能'])
-    await page.getByLabel('搜索插件和技能').fill('没有这个')
+    await page.getByLabel('搜索技能插件').fill('表格')
+    assert.deepEqual(await page.locator('.plugins-section > h2').allTextContents(), ['插件和外部服务（MCP）', '技能'])
+    await page.getByLabel('搜索技能插件').fill('没有这个')
     await page.getByText('未找到相关结果').waitFor()
   })
 
@@ -77,8 +77,8 @@ export default function register({ check, open }) {
   check('connecting a server refuses a bad address and keeps what was typed', async (page) => {
     await openPlugins()
     await button(page, '自定义').click()
-    await page.getByRole('menuitem', { name: '连接 MCP 服务' }).click()
-    const dialog = page.getByRole('dialog', { name: '连接 MCP 服务' })
+    await page.getByRole('menuitem', { name: '连接外部服务（MCP）' }).click()
+    const dialog = page.getByRole('dialog', { name: '连接外部服务（MCP）' })
     await dialog.getByLabel('名称').fill('my-docs')
     await dialog.getByLabel('服务地址').fill('http://docs.example.com')
     await dialog.getByLabel('服务地址').press('Enter')
@@ -113,7 +113,7 @@ export default function register({ check, open }) {
 
   check('a plugin no installed tool can use leads to where tools are installed', async (page) => {
     await openPlugins()
-    await page.getByLabel('搜索插件和技能').fill('WordPress')
+    await page.getByLabel('搜索技能插件').fill('WordPress')
     await page.locator('.plugins-card').getByRole('button', { name: 'WordPress', exact: true }).click()
     const detail = page.getByRole('dialog', { name: 'WordPress', exact: true })
     await detail.getByText('请先安装能使用它的工具').waitFor()
@@ -125,8 +125,8 @@ export default function register({ check, open }) {
     await openPlugins()
     await page.evaluate(() => { document.documentElement.dataset.noAnswer = '' })
     await button(page, '自定义').click()
-    await page.getByRole('menuitem', { name: '连接 MCP 服务' }).click()
-    const dialog = page.getByRole('dialog', { name: '连接 MCP 服务' })
+    await page.getByRole('menuitem', { name: '连接外部服务（MCP）' }).click()
+    const dialog = page.getByRole('dialog', { name: '连接外部服务（MCP）' })
     await dialog.getByLabel('名称').fill('my-docs')
     await dialog.getByLabel('服务地址').fill('https://docs.example.com')
     await button(dialog, '连接').click()

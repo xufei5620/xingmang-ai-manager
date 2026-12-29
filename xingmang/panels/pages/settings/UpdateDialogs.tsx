@@ -44,8 +44,8 @@ export function RestartDialog({ runningTaskCount, onLater, onRestart, onClose }:
 export function RestartNoteDialog({ version, note, onRestart, onClose }: { version: string; note: string; onRestart(): void; onClose(): void }) {
   const press = useDeliberateClick()
   return (
-    <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>稍后</Button><Button variant="primary" onClick={(event) => press(event, onRestart)}>立即重启</Button></>}>
-      <h2>重启并更新到 {version}？</h2>
+    <SettingsSubdialog label="重启更新" width={440} top={270} className="small centered" onClose={onClose} footer={<><Button onClick={onClose}>稍后</Button><Button variant="primary" onClick={(event) => press(event, onRestart)}>重启更新</Button></>}>
+      <h2>重启更新到 {version}？</h2>
       <p>{note}</p>
     </SettingsSubdialog>
   )

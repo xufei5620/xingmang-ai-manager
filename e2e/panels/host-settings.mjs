@@ -389,6 +389,18 @@ export default function register({ check, open, visit }) {
     assert.equal(await hit.count(), 0)
   })
 
+  check('a proxy search opens network settings without changing the connection', async (page) => {
+    await openHost(page)
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    const input = search.getByRole('combobox')
+    await input.fill('代理')
+    await search.getByRole('option', { name: /网络设置/ }).waitFor()
+    await input.press('Enter')
+    await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+  })
+
   check('settings search excludes unregistered domains and disabled notification details', async (page) => {
     await openHost(page, { domains: ['settings', 'deviceData'] })
     await page.keyboard.press('Control+k')
@@ -1121,7 +1133,8 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('请输入大于 0 的美元金额').waitFor()
     assert.deepEqual(await called(page, 'changeQuota'), [])
     await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('0.0000001')
-    await dialog.getByText(/金额过小/).waitFor()
+    await dialog.getByText('金额过小，请调高金额').waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /换算比例|四舍五入|整数额度/)
     await dialog.getByRole('button', { name: '保存' }).click()
     assert.deepEqual(await called(page, 'changeQuota'), [])
     await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('1000000001')
@@ -1230,9 +1243,9 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
   })
 
-  const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
-  const reportingBrief = '出错时自动上报原因，不含对话、文件、账号和 API Key'
-  const reportingExplanation = '出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。'
+  const problemNotice = (page) => page.getByRole('region', { name: '自动发送错误报告说明' })
+  const reportingBrief = '出错时自动发送错误报告，不含对话、文件、账号和 API Key'
+  const reportingExplanation = '两项都打开时，星芒才会在出错时自动发送问题编号和检查结果，方便我们尽快修好。报告还会说明哪一步没成、日期和次数、星芒版本和系统。此时每天的匿名使用统计也会带上问题编号和次数。不含对话、文件、账号和 API Key。'
 
   for (const signedOut of [true, false]) {
     check(`problem reporting is explained once ${signedOut ? 'on the sign-in screen' : 'after restoring a session'}`, async (page) => {
@@ -1353,26 +1366,28 @@ export default function register({ check, open, visit }) {
   check('problem reporting keeps old opt-outs and responds to either privacy switch', async (page) => {
     await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')
     const privacy = settings(page)
-    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByText('仅开启了匿名使用统计').waitFor()
     await privacy.getByText(reportingExplanation).waitFor()
     assert.equal(await problemNotice(page).count(), 0)
     const errors = privacy.getByRole('switch', { name: '自动发送错误报告' })
     const usage = privacy.getByRole('switch', { name: '匿名使用统计' })
     assert.equal(await errors.getAttribute('aria-checked'), 'false')
     await errors.click()
-    await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+    await privacy.getByText('两项均已开启', { exact: true }).waitFor()
     // 弹窗还在时说明隐藏着，不能把“看不见”当作已经移除。
     const reminder = page.locator('.xm-problem-notice')
     await reminder.waitFor({ state: 'attached' })
     assert.equal(await reminder.isVisible(), false)
     await usage.click()
-    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByText('仅开启了自动发送错误报告').waitFor()
     await privacy.getByRole('button', { name: '关闭', exact: true }).click()
     await page.waitForFunction(() => !window.fakeHost.settings().shareUsageStatistics)
     await reminder.waitFor({ state: 'detached' })
     assert.equal(await problemNotice(page).count(), 0)
     assert.deepEqual(await called(page, 'updateSettings'), [[{ sendErrorReports: true }], [{ shareUsageStatistics: false }]])
   })
+
+  const privacyState = /^(两项均已开启|两项均已关闭|仅开启了自动发送错误报告|仅开启了匿名使用统计)$/
 
   async function reopenPrivacy(page) {
     await openAccountMenu(page)
@@ -1388,7 +1403,7 @@ export default function register({ check, open, visit }) {
       await toggle.click()
       assert.equal(await toggle.getAttribute('aria-checked'), 'true')
       assert.equal(await toggle.isDisabled(), true)
-      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      assert.equal(await privacy.getByText(privacyState).count(), 0)
       await privacy.getByText('正在保存隐私设置').waitFor()
       await privacy.getByRole('button', { name: '关闭', exact: true }).click()
       await reopenPrivacy(page)
@@ -1397,7 +1412,7 @@ export default function register({ check, open, visit }) {
       await toggle.evaluate((button) => button.click())
       assert.deepEqual(await called(page, 'updateSettings'), [[{ [key]: false }]])
       await page.evaluate(() => window.fakeHost.release())
-      await privacy.getByText('问题自动上报已关闭').waitFor()
+      await privacy.getByText(key === 'sendErrorReports' ? '仅开启了匿名使用统计' : '仅开启了自动发送错误报告').waitFor()
       assert.equal(await toggle.getAttribute('aria-checked'), 'false')
       assert.equal(await toggle.isEnabled(), true)
     })
@@ -1412,10 +1427,10 @@ export default function register({ check, open, visit }) {
       await page.evaluate(() => window.fakeHost.release())
       await page.getByRole('status').getByText(`“${label}”未能保存`).waitFor()
       await reopenPrivacy(page)
-      await privacy.getByText('问题自动上报', { exact: true }).waitFor()
+      await privacy.getByText('两项均已开启', { exact: true }).waitFor()
       assert.equal(await toggle.getAttribute('aria-checked'), 'true')
       assert.equal(await toggle.isEnabled(), true)
-      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
+      assert.equal(await privacy.getByText(/^(仅开启了|两项均已关闭)/).count(), 0)
     })
 
     check(`privacy save hides unreadable ${key} and explains the pause`, async (page) => {
@@ -1423,8 +1438,8 @@ export default function register({ check, open, visit }) {
       const privacy = settings(page)
       await privacy.getByText('隐私', { exact: true }).waitFor()
       assert.equal(await privacy.getByRole('switch', { name: label }).count(), 0)
-      assert.equal(await privacy.getByText('问题自动上报已关闭').count(), 0)
-      await privacy.getByText('设置恢复前不会自动发送问题报告。').waitFor()
+      assert.equal(await privacy.getByText(privacyState).count(), 0)
+      await privacy.getByText('设置恢复前不会发送问题编号和检查结果。').waitFor()
     })
   }
 
@@ -1439,7 +1454,7 @@ export default function register({ check, open, visit }) {
     await page.waitForFunction(() => !window.fakeHost.settings().shareUsageStatistics)
     assert.equal(await privacy.getByText('正在保存隐私设置').count(), 1)
     await page.evaluate(() => window.fakeHost.release())
-    await privacy.getByText('问题自动上报已关闭').waitFor()
+    await privacy.getByText('两项均已关闭').waitFor()
     for (const toggle of [errors, usage]) {
       assert.equal(await toggle.getAttribute('aria-checked'), 'false')
       assert.equal(await toggle.isEnabled(), true)
@@ -1454,7 +1469,7 @@ export default function register({ check, open, visit }) {
     await errors.click()
     await page.locator('.xm-toast').waitFor()
     assert.equal(await page.locator('.xm-toast').innerText(), warning)
-    await settings(page).getByText('问题自动上报', { exact: true }).waitFor()
+    await settings(page).getByText('两项均已开启', { exact: true }).waitFor()
     assert.equal(await errors.getAttribute('aria-checked'), 'true')
   })
 
@@ -2467,7 +2482,7 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'install'), [])
     await restart.click()
     await readTheQuestion(page)
-    await question.getByRole('button', { name: '立即重启' }).click()
+    await question.getByRole('button', { name: '重启更新', exact: true }).click()
     await question.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
   })

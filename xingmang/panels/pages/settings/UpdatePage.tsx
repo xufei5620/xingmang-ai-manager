@@ -61,7 +61,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
     case 'downloading': return { title: `正在下载 ${state.version}`, detail: state.progressLabel }
     case 'ready': return pausedAfterRollback
       ? { title: '更新已下载', detail: `待安装版本 v${state.version}` }
-      : { title: `${state.version} 已下载`, detail: '重启后完成更新，任务与对话会保留' }
+      : { title: `${state.version} 已下载`, detail: '历史对话会保留。请先等任务完成再更新。' }
     case 'outdated': return { title: `${state.version} 暂不能安装`, detail: state.blockedMessage ?? '此版本低于最低版本要求，请重新检查更新。', failed: true }
     case 'failed': return { title: state.failedStep === 'install' ? '安装失败' : '下载失败', detail: state.message, failed: true }
   }

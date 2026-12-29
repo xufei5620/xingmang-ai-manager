@@ -108,7 +108,7 @@ describe('automations page', () => {
       const html = render({ overview })
       expect(html).toContain(`aria-label="停止本次 ${task.title}"`)
       expect(html).not.toContain(`aria-label="停止本次 ${other.title}"`)
-      expect(html).toContain(`aria-label="停止 ${task.title}"`)
+      expect(html.match(/>停止本次<\/button>/g)).toHaveLength(2)
     }
     expect(render()).not.toContain('停止本次')
   })

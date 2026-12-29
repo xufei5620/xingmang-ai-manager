@@ -37,13 +37,13 @@ const bothSources = ['account', 'official'] as const
 const withOwnKey = ['account', 'official', 'customer-own-credential'] as const
 
 export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
-  deepseek: { name: 'DeepSeek Harness', target: { kind: 'deepseek' }, sources: ['account'] },
+  deepseek: { name: 'DeepSeek', target: { kind: 'deepseek' }, sources: ['account'] },
   codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: withOwnKey },
   claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: withOwnKey },
   grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: withOwnKey },
   antigravity: { name: 'Antigravity', target: { kind: 'antigravity', target: 'cli' }, sources: bothSources },
   'codex-desktop': { name: 'Codex 桌面端', target: { kind: 'codex-desktop' }, sources: withOwnKey },
-  'claude-desktop': { name: 'Claude Desktop', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
+  'claude-desktop': { name: 'Claude 桌面端', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
   workbuddy: { name: 'WorkBuddy', target: { kind: 'external', tool: 'workbuddy' }, sources: ['account'] },
   'antigravity-desktop': { name: 'Antigravity 桌面端', target: { kind: 'antigravity', target: 'desktop' }, sources: bothSources },
 }

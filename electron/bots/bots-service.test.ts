@@ -12,6 +12,7 @@ import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { createServiceContext } from '../system-service-context'
 import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { parseStoredBot } from './bot-schema'
 import * as bots from './bots-service'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
@@ -1287,12 +1288,19 @@ describe('failures', () => {
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const bot = await until(read(companionId), ({ currentRun }) => currentRun?.outcome === 'failed')
-    expect(bot).toMatchObject({ stopReason: 'subscription-limit', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    const legacyDetail = '订阅额度暂不可用，请检查订阅或调整扣费方式'
+    const currentDetail = '订阅额度暂不可用，请检查订阅或调整扣费顺序'
+    expect(bot).toMatchObject({ stopReason: 'subscription-limit', stopDetail: currentDetail })
     expect(JSON.stringify(bot)).not.toMatch(/充值|private\/notes/)
     // v1 不认识新的停止原因，退回去也得读得出整个 Bot。
     const file = path.join(kit.userData, 'companions/v1/xm-account/user-7', companionId, 'bot.dat')
     const stored = JSON.parse(kit.storage.decryptString(Buffer.from(fs.readFileSync(file, 'utf8'), 'base64')))
     expect(stored).toMatchObject({ version: 1, stopReason: 'ai-unavailable', stopDetail: bot.stopDetail })
+    for (const stopDetail of [legacyDetail, currentDetail]) {
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail }))).toMatchObject({ stopReason: 'subscription-limit', stopDetail: currentDetail })
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail: stopDetail + '。' }))?.stopReason).toBe('ai-unavailable')
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopReason: 'customer', stopDetail }))?.stopReason).toBe('customer')
+    }
     await restart()
     await kit.clock.advance(8 * day)
     expect(kit.requests).toHaveLength(1)

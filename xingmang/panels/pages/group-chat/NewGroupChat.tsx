@@ -66,7 +66,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
         ))}
         <div className="composer-toolbar">
           <IconButton icon="plus" iconSize={20} label="添加附件" onClick={() => onUpload(null)} />
-          <button type="button" ref={folderButton} className="group-chat-folder-button" title="项目文件夹" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
+          <button type="button" ref={folderButton} className="group-chat-folder-button" title="工作文件夹" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
             {folder.kind === 'project' ? <FolderTile project={project ?? otherFolder} size={20} /> : <Icon name={folder.kind === 'none' ? 'message-circle' : 'folder-plus'} size={17} />}
             <span>{folderName}</span><Icon name="chevron-down" size={15} />
           </button>
@@ -83,7 +83,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
       )}
       <div className="group-chat-fan" aria-hidden="true">{samplePages.map((url) => <img key={url} src={url} alt="" />)}</div>
       {!starting && menuOpen && (
-        <Popover compact anchor={folderButton} boundary={box} width={316} label="项目文件夹" onClose={() => setMenuOpen(false)}>
+        <Popover compact anchor={folderButton} boundary={box} width={316} label="工作文件夹" onClose={() => setMenuOpen(false)}>
           <PopoverCard>
             <FolderMenu projects={projects} selected={folder} onBrowse={() => { setMenuOpen(false); onBrowseFolder() }} onSelect={(chosen) => { setMenuOpen(false); onDraftChange({ folder: chosen, includeSecretFiles: false, downloadCloudFiles: false }) }} />
           </PopoverCard>
