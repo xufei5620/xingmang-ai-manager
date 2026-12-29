@@ -4,45 +4,38 @@ import type { ChatUpdateProjectInput } from '../../../core/index'
 import type { ConversationHeader } from '../../pages/conversation/ConversationFrame'
 import type { ComposerProvider } from '../../pages/home/types'
 import { ToolLayout } from '../../pages/tool-column/ToolLayout'
-import type { ConversationOrder } from '../../pages/tool-column/types'
 import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
+import { defaultColumnView, type ToolColumnView } from './column-views'
 import { useNativeApp } from './native-app'
 import type { TalkStatuses } from './talk-status'
-import { searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
-import type { ToolLists } from './tool-lists'
-
-/** 离开那一页再回来还是这样。 */
-export interface ToolColumnView {
-  readonly order: ConversationOrder
-  readonly collapsed: boolean
-}
+import { findRealProject, searchConversations, toColumnTools, toToolConversations } from './to-tool-column'
+import { useProjectFolderStates, type ToolColumns } from './use-tool-columns'
 
 export interface ToolFrameProps {
   readonly chat: ChatSession
-  readonly lists: ToolLists
+  readonly columns: ToolColumns
   readonly statuses: TalkStatuses
   readonly provider: ComposerProvider
   readonly providers: ReadonlyArray<ComposerProvider>
   /** 正看着的那条。正在新建时没有。 */
   readonly activeId?: string
-  /** 发送时才知道文件夹不在了的那几条。 */
-  readonly strandedIds: ReadonlySet<string>
   readonly choosingFolder: boolean
   readonly starting: boolean
+  /** 正要在哪个项目里新建。 */
+  readonly startingIn?: string
   readonly back: BackTarget
-  readonly view: ToolColumnView
   /** 没接通时没有「打开原版」。 */
   readonly agents: UiDomainApi<AgentsDomainService> | undefined
-  onViewChange(change: Partial<ToolColumnView>): void
   onSwitchTool(providerId: string): void
   onStart(): void
+  onStartInProject(projectId: string): void
   onOpen(conversationId: string): void
   onRemove(conversationId: string): void
   /** 项目从这一栏移除了，跟着不再列出来的是这几条。 */
-  onRemovedProject(conversationIds: ReadonlyArray<string>): void
+  onRemovedProject(projectId: string, conversationIds: ReadonlyArray<string>): void
   onChooseFolder(projectId: string): void
   onShowAll(): void
   showToast(message: ToastMessage): void
@@ -53,20 +46,27 @@ export interface ToolFrameProps {
 const recentStep = 60
 
 /** 一个 AI 工具的对话：左边是它自己的一栏，在里面怎么切，这一栏都不重来。 */
-export function ToolFrame({ chat, lists, statuses, provider, providers, activeId, strandedIds, choosingFolder, starting, back, view, agents, showToast, onViewChange, children, ...actions }: ToolFrameProps) {
+export function ToolFrame({ chat, columns, statuses, provider, providers, activeId, choosingFolder, starting, startingIn, back, agents, showToast, children, ...actions }: ToolFrameProps) {
+  const { lists, folders, views } = columns
   const state = useSyncExternalStore(lists.subscribe, lists.getState, lists.getState)
+  const available = useProjectFolderStates(columns)
   const toolId = provider.id
+  const view = useSyncExternalStore(views.subscribe, views.getState, views.getState)[toolId] ?? defaultColumnView
   const list = state[toolId]
   // 平时只先读用得了的那几个；没装的点开旧对话才来到这里。
-  useEffect(() => lists.load(toolId), [lists, toolId])
+  useEffect(() => {
+    lists.load(toolId)
+    void views.load(toolId)
+  }, [lists, views, toolId])
   const [searchText, setSearchText] = useState('')
   const [recent, setRecent] = useState({ toolId, count: recentStep })
   const recentCount = recent.toolId === toolId ? recent.count : recentStep
-  const conversations = useMemo(() => list ? toToolConversations(list, recentCount, strandedIds, statuses) : { status: 'loading' as const }, [list, recentCount, strandedIds, statuses])
+  const conversations = useMemo(() => list ? toToolConversations(list, recentCount, available, statuses) : { status: 'loading' as const }, [list, recentCount, available, statuses])
   const found = useMemo(() => list && searchText.trim() !== '' ? searchConversations(list, searchText, statuses) : undefined, [list, searchText, statuses])
   const tools = useMemo(() => toColumnTools(providers, state, toolId, statuses), [providers, state, toolId, statuses])
   const openNativeApp = useNativeApp(agents, toolId, showToast)
 
+  const onViewChange = (change: Partial<ToolColumnView>) => views.change(toolId, change)
   const idsIn = (id: string) => list?.projects.find(({ projectId }) => projectId === id)?.conversationIds ?? []
 
   function removeProject(projectId: string) {
@@ -74,7 +74,7 @@ export function ToolFrame({ chat, lists, statuses, provider, providers, activeId
     const removed = idsIn(projectId).filter((id) => !kept.has(id))
     void updateProject({ projectId, action: 'remove', providerId: toolId }, () => {
       showToast({ text: '已从列表移除' })
-      actions.onRemovedProject(removed)
+      actions.onRemovedProject(projectId, removed)
     })
   }
 
@@ -96,6 +96,7 @@ export function ToolFrame({ chat, lists, statuses, provider, providers, activeId
       order={view.order}
       activeId={activeId}
       starting={starting}
+      startingIn={idsIn(startingIn ?? '').length > 0 ? startingIn : undefined}
       found={found}
       choosingFolder={choosingFolder}
       collapsed={view.collapsed}
@@ -114,6 +115,12 @@ export function ToolFrame({ chat, lists, statuses, provider, providers, activeId
         onPin: (id, pinned) => void chat.pin(id, pinned),
         onExport: (id) => void chat.exportConversation(id),
         onRemove: actions.onRemove,
+        onLookAtProject: (projectId) => {
+          if (findRealProject(state, projectId)) void folders.check(projectId)
+        },
+        onStartInProject: actions.onStartInProject,
+        // 没打开的原因主程序会说。顺便再看一眼，不在了的那一行要跟着写明。
+        onOpenFolder: (projectId) => void chat.openProject(projectId).then(() => folders.check(projectId)),
         onChooseFolder: actions.onChooseFolder,
         onRenameProject: (projectId, displayName) => void updateProject({ projectId, action: 'rename', displayName }),
         onPinProject: (projectId, pinned) => void updateProject({ projectId, action: 'pin', providerId: toolId, pinned }),
