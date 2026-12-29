@@ -9,9 +9,8 @@ param(
 # Reinstalling into another folder (2562-9, 2562-10). Before the app has been
 # opened even once:
 #
-#   - the start menu entry the app keeps for the current user, and the pair of
-#     shortcuts customInstall falls back to when the all-users folders refuse
-#     writes, have to open the new copy (build/installer-relocation.nsh);
+#   - the fallback shortcuts have to open the new copy when the all-users
+#     folders refuse writes. Once the public menu works, only it should remain;
 #   - a shortcut the customer changed stays exactly as it was;
 #   - the old folder is gone when nothing is left in it; what the customer put
 #     there stays, with the folders above it.
@@ -20,7 +19,8 @@ param(
 #      the all-users folders still refuse writes: that pair is all there is.
 #   2. moved back with the all-users folders writable again, the app's own
 #      start menu entry, a customized desktop one, and customer files around.
-#   3. reinstalled in place: nothing of the above may change.
+#   3. reinstalled in place with a plain duplicate, customized links and a
+#      per-user notification registration (which is not a plain duplicate).
 #
 # The unit tests replace the Win32 and COM calls with fakes; this is the only
 # place that runs them. CI only. It changes the ACLs of the two all-users
@@ -88,16 +88,30 @@ namespace XingmangMoveSmoke {
     }
 
     public static void Create(string link, string target, string args, string appId) {
+      Create(link, target, args, appId, "", false);
+    }
+
+    public static void Create(string link, string target, string args, string appId, string description, bool toast) {
       var shell = (IShellLinkW)new ShellLinkObject();
       shell.SetPath(target);
       if (args != "") shell.SetArguments(args);
+      if (description != "") shell.SetDescription(description);
+      if (toast) shell.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
       if (appId != "") {
         var key = AppIdKey();
         var value = new PropVariant { Type = 31, Value = Marshal.StringToCoTaskMemUni(appId) };
         var store = (IPropertyStore)shell;
-        store.SetValue(ref key, ref value);
+        try { store.SetValue(ref key, ref value); }
+        finally { Marshal.FreeCoTaskMem(value.Value); }
+        if (toast) {
+          key.Id = 26; // PKEY_AppUserModel_ToastActivatorCLSID, VT_CLSID
+          value = new PropVariant { Type = 72, Value = Marshal.AllocCoTaskMem(16) };
+          try {
+            Marshal.Copy(Guid.NewGuid().ToByteArray(), 0, value.Value, 16);
+            store.SetValue(ref key, ref value);
+          } finally { Marshal.FreeCoTaskMem(value.Value); }
+        }
         store.Commit();
-        Marshal.FreeCoTaskMem(value.Value);
       }
       ((IPersistFile)shell).Save(link, true);
     }
@@ -201,19 +215,21 @@ try {
   $name = [IO.Path]::GetFileNameWithoutExtension($firstExe) + '.lnk'
   $desktopLink = Join-Path $userDesktop $name
   $menuLink = Join-Path $userPrograms $name
+  $commonMenu = Join-Path $publicDirs[1] $name
   $leftovers = @($desktopLink, $menuLink)
   foreach ($link in $leftovers) { Assert-Opens 'the first install' $link $firstExe }
 
   Install-App 'moving to another folder' $Installer $secondDir
   $secondExe = (Get-AppExe $secondDir).FullName
   foreach ($link in $leftovers) { Assert-Opens 'moving' $link $secondExe }
+  Check (!(Test-Path -LiteralPath $commonMenu)) 'the fallback is the only menu entry while public writes are denied'
   Assert-Gone 'moving' $firstDir
 
   Write-Output '--- 2. moving back over customer files, a customized shortcut and the app''s own menu entry'
   foreach ($dir in $publicDirs) { Set-AddFileDenied $dir $false }
   $denied = @()
   Remove-Item -LiteralPath $desktopLink, $menuLink -Force
-  # Written by the app itself once it has run, so notifications can find it.
+  # App ID only, without a per-user toast activator.
   [XingmangMoveSmoke.Link]::Create($menuLink, $secondExe, '', $appId)
   [XingmangMoveSmoke.Link]::Create($desktopLink, $secondExe, '--customer', $appId)
   $customized = (Get-FileHash -LiteralPath $desktopLink).Hash
@@ -230,8 +246,8 @@ try {
 
   Install-App 'moving back' $Installer $firstDir
   $firstExe = (Get-AppExe $firstDir).FullName
-  Assert-Opens 'moving back' $menuLink $firstExe
-  Check ([XingmangMoveSmoke.Link]::Read($menuLink)[3] -eq $appId) 'moving back kept the notification identity of the menu entry'
+  Check (!(Test-Path -LiteralPath $menuLink)) 'moving back removed the redundant user menu link'
+  Check ([XingmangMoveSmoke.Link]::Read($commonMenu)[3] -eq $appId) 'moving back kept the notification identity on the public menu entry'
   foreach ($dir in $publicDirs) { Assert-Opens 'moving back' (Join-Path $dir $name) $firstExe }
   Check ((Get-FileHash -LiteralPath $desktopLink).Hash -eq $customized) 'moving back did not touch the shortcut the customer changed'
   $files = @(Get-ChildItem -LiteralPath $secondDir -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($secondDir.Length + 1) } | Sort-Object)
@@ -244,9 +260,41 @@ try {
   Check (($folders -join '|') -eq ($expected -join '|')) "only the folders that are not ours, and what holds them, are left (left: $($folders -join ', '))"
 
   Write-Output '--- 3. reinstalling in place'
+  # A plain duplicate can be removed. A toast shortcut must survive below.
+  [XingmangMoveSmoke.Link]::Create($menuLink, $firstExe, '', $appId)
+  $renamed = Join-Path $userPrograms ($suffix + '-' + $name)
+  $leftovers += $renamed
+  Copy-Item -LiteralPath $menuLink -Destination $renamed
+  $renamedBefore = (Get-FileHash -LiteralPath $renamed).Hash
+  Install-App 'upgrading in place' $Installer $firstDir
+  Assert-Opens 'upgrading in place' $commonMenu $firstExe
+  Check (!(Test-Path -LiteralPath $menuLink)) 'upgrading in place left just the public entry under the default name'
+  Check ((Get-FileHash -LiteralPath $renamed).Hash -eq $renamedBefore) 'the renamed copy was left alone'
+
+  $product = [IO.Path]::GetFileNameWithoutExtension($name)
+  foreach ($kind in 'case-only rename', 'case-only description', 'hidden user entry', 'toast registration') {
+    $leaf = if ($kind -eq 'case-only rename') { $name.ToLowerInvariant() } else { $name }
+    $description = if ($kind -eq 'case-only description') { $product.ToLowerInvariant() } else { $product }
+    $candidate = Join-Path $userPrograms $leaf
+    [XingmangMoveSmoke.Link]::Create($candidate, $firstExe, '', $appId, $description, ($kind -eq 'toast registration'))
+    if ($kind -eq 'hidden user entry') { [IO.File]::SetAttributes($candidate, [IO.FileAttributes]::Hidden) }
+    $before = (Get-FileHash -LiteralPath $candidate).Hash
+    Install-App $kind $Installer $firstDir
+    Assert-Opens $kind $commonMenu $firstExe
+    $actual = @(Get-ChildItem -LiteralPath $userPrograms -Force -File | Where-Object { $_.Name -ceq $leaf })
+    Check ($actual.Count -eq 1) "$kind kept the original spelling"
+    Check ((Get-FileHash -LiteralPath $candidate).Hash -eq $before) "$kind kept the original contents"
+    if ($kind -eq 'hidden user entry') {
+      Check (($actual[0].Attributes -band [IO.FileAttributes]::Hidden) -ne 0) "$kind stayed hidden"
+    }
+    Remove-Item -LiteralPath $candidate -Force
+  }
+
+  [XingmangMoveSmoke.Link]::Create($menuLink, $firstExe, '--customer', $appId)
   $menuBefore = (Get-FileHash -LiteralPath $menuLink).Hash
   Install-App 'reinstalling in place' $Installer $firstDir
-  Check ((Get-FileHash -LiteralPath $menuLink).Hash -eq $menuBefore) 'reinstalling in place did not rewrite the menu entry'
+  Assert-Opens 'reinstalling in place' $commonMenu $firstExe
+  Check ((Get-FileHash -LiteralPath $menuLink).Hash -eq $menuBefore) 'reinstalling in place did not rewrite the customized menu entry'
   Check ((Get-FileHash -LiteralPath $desktopLink).Hash -eq $customized) 'reinstalling in place did not touch the customized shortcut'
   Check (Test-Path -LiteralPath (Join-Path $firstDir 'resources\app.asar')) 'reinstalling in place kept the app complete'
 } catch {
