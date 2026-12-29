@@ -291,6 +291,16 @@ describe('bundle redactor', () => {
     }), { numRuns: 2_000 })
   })
 
+  it('looks for names again after the last pass has unwrapped the text', () => {
+    // 随机输入在 macOS 上找到的一条：开头的控制字符被还原以后，紧跟着的名字才露出来。
+    const redactor = createBundleRedactor(windowsContext)
+    for (const lead of ['\b', '\n', '\t', '\r', '\f', '\\b', '\\n']) {
+      const input = `${lead}Alice Zhang${windowsContext.userHome}`
+      expect(redactor.text(input), JSON.stringify(lead)).not.toContain('Alice')
+      expect(redactor.isClean(JSON.stringify(redactor.value({ input }))), JSON.stringify(lead)).toBe(true)
+    }
+  })
+
   it('never keeps a secret or the home folder, with random inputs', () => {
     const redactor = createBundleRedactor(windowsContext)
     const piece = fc.oneof(
