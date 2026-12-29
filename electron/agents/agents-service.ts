@@ -24,7 +24,7 @@ import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsRepor
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
-import { uiPageNames } from '../ui-page-names'
+import { uiPageNames, withLaunchButton } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
 import {
@@ -750,7 +750,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (macCodex) await inspectMacCodexSettings(result?.runningTools?.codexDesktopRunning === false ? 'stopped' : undefined, after)
     // 原样重存不提示，也不撤销上一次确实改过、还在等原版退出的记号。
     if (before && after && (before.fingerprint === after.fingerprint
-      || (provider === 'codex' && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint))) return
+      || (provider === 'codex' && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint
+        && before.loginFingerprint === after.loginFingerprint))) return
     if (!isCurrent()) return
     const report = result?.runningTools ?? await inspectRunning(provider)
     if (!isCurrent()) return
@@ -1415,7 +1416,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           const problem = !account.isCurrent()
             ? '账号已更换，请重新打开。'
             : customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`)
-          notify(toolId, 'problem', problem, origin)
+          notify(toolId, 'problem', withLaunchButton(problem, toolId), origin)
           // 客户可能刚在系统里卸掉了桌面端。马上重看，下一次点就能改开命令行版，不必等五分钟。
           if (toolId === 'deepseek-desktop' || toolId === 'deepseek') void refresh(['deepSeekDesktop'])
         } finally {

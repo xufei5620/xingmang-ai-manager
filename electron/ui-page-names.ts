@@ -44,7 +44,7 @@ export interface UiPageNames {
   readonly resume: string
   /** 命令窗口进不去项目文件夹时，换一个文件夹。 */
   readonly changeFolder: string
-  /** 工具没打开成，再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
+  /** 终端和系统提示不知道来自哪张卡片，写清每种工具的按钮。 */
   readonly openAgain: string
   /** 同上，Codex 桌面端那一颗。 */
   readonly openCodexDesktopAgain: string
@@ -219,7 +219,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     checkAgain: `到${newChecks}中检查网络和配置`,
     resume: '如需继续使用，请返回星芒重新打开',
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
-    openAgain: '点击「在终端中打开」或「打开」',
+    openAgain: '点击 Codex、Claude Code 的「打开原版」或 Grok 的「打开」',
     openCodexDesktopAgain: '点击「打开原版」',
     codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重试',
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
@@ -284,4 +284,11 @@ export function setPageNamesUi(ui: PackageUi): void {
 
 export function uiPageNames(): UiPageNames {
   return pageNames[activeUi]
+}
+
+/** 回到智能体页时知道是哪张卡，只留那一颗按钮。 */
+export function withLaunchButton(message: string, toolId: string): string {
+  if (activeUi !== '1.0') return message
+  const original = toolId === 'codex' || toolId === 'codex-desktop' || toolId === 'claude'
+  return message.replace(uiPageNames().openAgain, original ? '点击「打开原版」' : '点击「打开」')
 }
