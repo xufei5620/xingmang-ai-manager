@@ -1254,7 +1254,7 @@ export default function register({ check, open, visit }) {
     await page.getByText('本机付款记录有损坏，原件已保留。请先到「订单发票」核对是否有已付款但未到账的订单。').waitFor()
     await page.evaluate(() => { window.fakeHost.offline = true })
     await reviewOrders(page).click()
-    const retry = tier(page, '重试')
+    const retry = tier(page, '重新读取')
     await retry.waitFor()
     assert.equal(await confirmReview(page).count(), 0)
     await page.evaluate(() => { window.fakeHost.offline = false })
