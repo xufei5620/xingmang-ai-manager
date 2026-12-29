@@ -577,7 +577,22 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       place(result.data)
       set({ dialog: null })
       const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
-      notify({ text: `已将 ${name} 的版本保存到“${folderName}”`, actionLabel: '撤销', onAction: () => void api.undo(groupId) })
+      const text = `已将 ${name} 的版本保存到“${folderName}”`
+      const afterAdoption = result.data.adoption?.stopOthersId
+      const undo = () => void api.undo(groupId)
+      if (afterAdoption) {
+        notify({
+          text, actionLabel: '停下其他 AI', secondaryAction: { label: '撤销', onAction: undo },
+          onAction: () => void once(`stop-peers/${groupId}/${afterAdoption}`, async () => {
+            const stopped = await ask(() => domain.stop({ groupId, afterAdoption }), '停止失败，请重试')
+            if (!stopped) return
+            place(stopped.data.group)
+            if (stopped.data.unconfirmed.length) notify({ text: '还有 AI 未确认停止，请在对应卡片上再次停止' })
+          }, false),
+        })
+      } else {
+        notify({ text, actionLabel: '撤销', onAction: undo })
+      }
       void readProjects()
     }),
 

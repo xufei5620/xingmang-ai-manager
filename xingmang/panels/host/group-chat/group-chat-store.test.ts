@@ -333,6 +333,38 @@ describe('the group chat page on real data', () => {
     expect(events.listeners.size).toBe(0)
   })
 
+  it('offers a scoped stop on adoption without stopping anyone until asked', async () => {
+    const afterAdoption = 'deadbeef1234'
+    const adopted = later({ adoption: { ...ref, stopOthersId: afterAdoption }, members: [
+      createMockGroupChatMember('codex'), createMockGroupChatMember('claude', { state: 'awaiting' }),
+    ] })
+    const stop = vi.fn(async () => ok({ group: later({ adoption: ref }), stopped: ['claude'], unconfirmed: [] }))
+    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    expect(stop).not.toHaveBeenCalled()
+    const notice = toasts.at(-1)
+    expect(notice).toMatchObject({ text: '已将 Codex 的版本保存到“花店”', actionLabel: '停下其他 AI' })
+    expect(notice?.secondaryAction?.label).toBe('撤销')
+    notice?.onAction?.()
+    notice?.onAction?.()
+    await nextTask()
+    expect(stop).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, afterAdoption })
+  })
+
+  it('keeps direct undo independent from stopping the remaining AIs', async () => {
+    const stop = vi.fn()
+    const undoAdoption = vi.fn(async () => ok({ group, restored: 1, kept: [], blocked: [] }))
+    const adopted = later({ adoption: { ...ref, stopOthersId: 'abcdef123456' } })
+    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop, undoAdoption }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    toasts.at(-1)?.secondaryAction?.onAction()
+    await nextTask()
+    expect(undoAdoption).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId })
+    expect(stop).not.toHaveBeenCalled()
+  })
+
   it('asks again when the files changed after the customer agreed', async () => {
     const adopt = vi.fn(async (): Promise<unknown> => failed('PREVIEW_EXPIRED', '文件已变化，请重新确认'))
     let count = 0

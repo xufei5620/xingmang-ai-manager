@@ -169,6 +169,7 @@
 .group-chat-tuning button:is(:hover, [aria-expanded='true']) { background: var(--fill); }
 .group-chat-prompt { container: conversation / inline-size; }
 .group-chat-prompt-owner { display: flex; align-items: center; gap: 8px; padding: 0 8px 8px; font-size: 14px; }
+.group-chat-prompt-owner > .xm-spacer { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
 .group-chat-plan { max-height: min(300px, 32vh); overflow: hidden auto; overscroll-behavior: contain; margin-bottom: 8px; padding: 14px 18px; border-radius: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
 /* 计划可以很长：窗口矮时先缩计划那一块，它自己滚动，下面的按钮一直看得到。 */
 .group-chat-footer:has(.group-chat-plan) { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; }

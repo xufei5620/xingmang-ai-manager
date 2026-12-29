@@ -518,6 +518,14 @@ describe('what the interface may send', () => {
     }
   })
 
+  it('validates an adoption stop separately from a single member or a whole group', () => {
+    const read = groupChatDomain.methods.stop.input
+    const scoped = { groupId, afterAdoption: 'abcdef012345' }
+    expect(read(scoped)).toEqual(scoped)
+    expect(() => read({ ...scoped, afterAdoption: '' })).toThrow()
+    expect(() => read({ ...scoped, providerId: 'codex' })).toThrow()
+  })
+
   it('refuses a place outside the project and an answer for always', () => {
     const { showInFolder, respond } = groupChatDomain.methods
     expect(() => showInFolder.input({ groupId, relativePath: '../secret' })).toThrow()

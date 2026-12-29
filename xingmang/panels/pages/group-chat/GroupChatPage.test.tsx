@@ -75,6 +75,24 @@ describe('GroupChatPage', () => {
     expect(last).not.toContain('重新读取')
   })
 
+  it('names the requesting AI and its own task even when other members have moved on', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.awaiting
+    const [round] = group.rounds
+    const rounds = [{ ...round, text: '给花店改标题' }, { ...round, number: 2, text: '另一家在写页脚' }]
+    const html = draw({ ...rest, groups: [{ ...group, rounds }] })
+    const owner = html.split('class="group-chat-prompt-owner"')[1].split('</div>')[0]
+    expect(owner).toContain('DeepSeek')
+    expect(owner).toContain('给花店改标题')
+    expect(owner).not.toContain('另一家在写页脚')
+  })
+
+  it('shows the refusal while a member with an earlier version is still working', () => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const [first, ...others] = group.members
+    const members = [{ ...first, state: 'running' as const, activity: '已拒绝，等待 AI 回复' }, ...others]
+    expect(card(draw({ ...rest, groups: [{ ...group, members }] }), first.displayName)).toContain('已拒绝，等待 AI 回复')
+  })
+
   it('keeps partial answers visible and lets the customer stop or answer an individual member', () => {
     const { groups: [group], ...rest } = groupChatUndrawnFixtures.awaiting
     const members = group.members.map((member) => ({ ...member, answer: `${member.displayName} 已写下的文字` }))

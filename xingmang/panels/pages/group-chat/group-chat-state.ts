@@ -67,6 +67,7 @@ export function isPreparing(group: GroupChatView): boolean {
 
 export interface PendingPrompt {
   member: GroupChatMemberView
+  task: string
   position: number
   total: number
 }
@@ -79,7 +80,7 @@ export function pickPrompt(group: GroupChatView, preferredId: string | null): Pe
   const preferred = waiting.findIndex(({ providerId }) => providerId === preferredId)
   const index = Math.max(0, preferred)
   const member = waiting[index]
-  return member && { member, position: index + 1, total: waiting.length }
+  return member && { member, task: group.rounds[member.round - 1]?.text ?? group.title, position: index + 1, total: waiting.length }
 }
 
 export interface FolderGroups {

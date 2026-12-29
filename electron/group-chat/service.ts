@@ -171,7 +171,8 @@ const maximumPageFileBytes = 32 * 1024 * 1024
 
 interface LiveMember {
   preparePercent: number
-  activity: string | null
+  /** 进度文字可能连续相同。每次用新的对象，拒绝回话才认得出是不是原来那一步。 */
+  activity: { readonly label: string } | null
   answer: string | null
   /** answer 里有还没存进文件的。 */
   answerUnsaved: boolean
@@ -203,6 +204,8 @@ interface LiveMember {
 interface LiveGroup {
   readonly record: StoredGroup
   readonly live: Map<string, LiveMember>
+  /** 同一轮停止后再点「继续」也会换一次 controller。旧提示不能停掉新发的那次。 */
+  stopPeers?: { readonly adoptionId: string; readonly turns: WeakSet<AbortController> }
   base: { readonly index: Promise<FileIndex>; readonly controller: AbortController; waiting: number; fraction: number } | null
   folderMissing: boolean
   /** 写入没成、还欠着没退回去的文件。 */
@@ -263,6 +266,8 @@ interface TurnRequest {
 }
 
 const busyStates = new Set(['preparing', 'running', 'awaiting', 'stopping'])
+const waitingAfterDenial = { label: '已拒绝，等待 AI 回复' }
+const replying = { label: '正在回复' }
 const spaceMarginBytes = 200 * 1024 ** 2
 const maximumAnswerLength = 2_000_000
 const maximumPages = 50
@@ -876,7 +881,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       round: member.round ?? 1,
       state: pending ? 'failed' : member.state,
       preparePercent: live.preparePercent,
-      activity: live.activity,
+      activity: live.activity?.label ?? null,
       versions: member.versions.map(({ round, ...version }) => {
         // 第一版默认不带问题摘要。切回原来的成品时，卡片也需要当初那一问。
         if (round && (round > 1 || (rounds.length > 1 && version.number === member.currentVersion))) {
@@ -897,9 +902,16 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
   }
 
+  function canStopPeer(group: LiveGroup, member: StoredMember, adoptionId: string): boolean {
+    const { controller } = liveOf(group, member)
+    return group.stopPeers?.adoptionId === adoptionId && group.record.adoptions.at(-1)?.adoptionId === adoptionId
+      && controller !== null && !controller.signal.aborted && !member.resultUnsaved && group.stopPeers.turns.has(controller)
+  }
+
   function viewGroup(group: LiveGroup): GroupChatView {
     const { record } = group
     const adoption = record.adoptions.at(-1)
+    const canStopOthers = adoption && record.members.some((member) => canStopPeer(group, member, adoption.adoptionId))
     const notice = findNotice(group, false)
     const rounds = fillRounds(record)
     const working = record.members.some((member) => busyStates.has(member.state))
@@ -921,7 +933,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       secretFilesIncluded: record.includeSecretFiles,
       presentation: answersOnly ? 'answers' : 'versions',
       members: record.members.map((member) => viewMember(member, liveOf(group, member), rounds)),
-      adoption: adoption ? { providerId: adoption.providerId, version: adoption.version } : null,
+      adoption: adoption ? {
+        providerId: adoption.providerId, version: adoption.version,
+        ...(canStopOthers ? { stopOthersId: adoption.adoptionId } : {}),
+      } : null,
       unrestoredFiles: group.unrestored,
       unrestoredReason: notice?.reason ?? null,
       unrestoredNoticeId: notice?.noticeId ?? null,
@@ -1539,12 +1554,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (event.type !== 'stopped') live.answering = true
     switch (event.type) {
       case 'text':
+        if (live.activity === waitingAfterDenial && event.delta) live.activity = replying
         live.answer = `${live.answer ?? ''}${event.delta}`.slice(0, maximumAnswerLength)
         live.answerUnsaved = true
         emitSoon(scope, group)
         return
       case 'activity':
-        live.activity = event.label
+        live.activity = { label: event.label }
         emitSoon(scope, group)
         return
       case 'request-opened':
@@ -1942,6 +1958,14 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function writeVersion(scope: Scope, group: LiveGroup, preview: PendingAdoption, input: ReturnType<typeof parseAdoptInput>): Promise<void> {
     const { record } = group
     const { ref } = preview
+    // 取被采用的那一版对应的问题，别家可能已经在答下一句了。旧版存档里轮次不明的不代停。
+    const round = findVersion(group, ref).versions.find((item) => item.number === ref.version)?.round
+    const peers = new WeakSet<AbortController>()
+    for (const member of record.members) {
+      if (!round || member.providerId === ref.providerId || member.round !== round) continue
+      const { controller } = liveOf(group, member)
+      if (controller) peers.add(controller)
+    }
     // 要另存到新文件夹、原来的又确实不在了：那边欠着的退不了，先记到一旁，不能挡着客户把这一版拿出来。
     const moving = preview.destination.kind === 'create' && await isHomeGone(scope, group)
     if (!moving) await settlePending(scope, group)
@@ -1990,6 +2014,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           },
         })
         record.adoptions.push(adoption)
+        group.stopPeers = { adoptionId: adoption.adoptionId, turns: peers }
         record.ledger = journal.ledgerAfter
         Object.assign(record, { folderKind: 'project', folderId: target.folderId, folderName: target.name })
         group.folderMissing = false
@@ -2244,7 +2269,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const scope = await openScope()
       const group = findGroup(scope, input.groupId)
       const targets = (input.providerId === undefined ? group.record.members : [findMember(group, input.providerId)])
-        .filter((member) => busyStates.has(member.state))
+        .filter((member) => busyStates.has(member.state) && (input.afterAdoption === undefined || canStopPeer(group, member, input.afterAdoption)))
       const results = await Promise.all(targets.map((member) => stopMember(scope, group, member)))
       return {
         stopped: targets.filter((_member, index) => results[index]).map((member) => member.providerId),
@@ -2263,9 +2288,15 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       if (!pending || pending.kind !== response.kind || response.conversationId !== member.conversationId) throw new GroupChatError('REQUEST_EXPIRED')
       if (live.lease === null) throw new GroupChatError('REQUEST_EXPIRED')
       assertCurrent(scope)
+      const { controller, activity, answer } = live
       await port.respond({ ...conversationInput(scope, group, member, response.conversationId, controlLease(live.lease)), response })
       live.requests = live.requests.filter((request) => request !== pending)
       if (member.state === 'awaiting' && live.requests.length === 0) member.state = 'running'
+      // 回执可能晚于下一步，甚至晚于这一轮的结束。只有原地等答复时才替换上一条进度。
+      if (response.kind === 'permission' && response.decision === 'deny' && live.listening && live.controller === controller
+        && member.state === 'running' && live.activity === activity) {
+        live.activity = live.answer === answer ? waitingAfterDenial : replying
+      }
       emit(scope, group)
       return viewGroup(group)
     }),
