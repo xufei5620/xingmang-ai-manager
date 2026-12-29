@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { BillingCapabilities, TopupInfo } from '../../../../core/billing-contract'
+import { settingTarget } from '../../../app/settings-search-context'
 import { useLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { uiOk } from '../result'
@@ -7,6 +8,7 @@ import { RechargeCodeDialog } from '../../../pages/settings/recharge/RechargeCod
 import { RechargePage, type RechargeData } from '../../../pages/settings/recharge/RechargePage'
 import { resolveTopupAmount, type AmountChoice, type TopupQuote } from '../../../pages/settings/recharge/recharge-view'
 import { formatMoney } from '../../../pages/settings/records/money'
+import { readResult } from '../../../pages/shared/read-result'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { useKnownPrices } from './known-prices'
@@ -48,7 +50,7 @@ interface CodeState {
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
 /** 核价失败后只保留一个供对照的数，不能再把它当作已核实的应付。 */
-type Price = number | { status: 'failed' | 'loading'; previous?: number }
+type Price = number | { status: 'failed' | 'loading'; previous?: number; message?: string }
 
 /**
  * 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。
@@ -73,7 +75,7 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
     return result
   }
   async function fetchPrice(amount: number, current: () => boolean) {
-    const answer = await settle(() => billing.topup.quoteTopupAmount({ amount }))
+    const answer = await readResult(() => billing.topup.quoteTopupAmount({ amount }))
     if (!current()) return null
     const value = answer.ok && answer.data.amount === amount ? answer.data.payableAmount : null
     if (value !== null && Number.isFinite(value) && value >= 0.01) {
@@ -81,7 +83,11 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
       return value
     }
     const last = store.getState().prices.get(amount)
-    setPrice(amount, { status: 'failed', previous: typeof last === 'number' ? last : last?.previous })
+    setPrice(amount, {
+      status: 'failed',
+      previous: typeof last === 'number' ? last : last?.previous,
+      message: answer.ok ? undefined : answer.error.customerMessage,
+    })
     return null
   }
   function read(amount: number, current: () => boolean) {
@@ -178,6 +184,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const { data: loaded, retry } = useLoaded(load)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
+  const locatingOrders = useContext(settingTarget)?.label === '充值记录'
 
   const initial = loaded.status === 'ready' ? loaded.value.info : null
   const siteId = loaded.status === 'ready' ? loaded.value.capabilities.siteId : null
@@ -297,6 +304,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     <>
       <RechargePage
         data={data}
+        orderStatus={locatingOrders ? orders.status : undefined}
         today={today}
         amountCurrency={info ? resolveTopupCurrency(info) : accountCurrency}
         balance={balance}

@@ -38,11 +38,14 @@ interface DataPageProps {
   /** 还没算出来是 null。 */
   storage: StorageUsage | null
   storageFailure?: string
+  onRetryStorage?(): void
   /** 素材存在哪那一段，自带小标题。 */
   storageFolder?: ReactNode
   backups: ReadonlyArray<ToolBackup>
   /** 备份没读到时写在这一行，不能说成“尚未备份”。 */
   backupFailure?: string
+  readingBackups?: boolean
+  onRetryBackups?(): void
   lastBackupLabel?: string
   backupLimit: number
   /** 导出、导入没接通就不给，那一行也不显示。 */
@@ -62,7 +65,7 @@ interface DataPageProps {
   backupHandlers: BackupHandlers
 }
 
-function StorageCard({ storage, storageFailure, onCleanUp }: Pick<DataPageProps, 'storage' | 'storageFailure' | 'onCleanUp'>) {
+function StorageCard({ storage, storageFailure, onRetryStorage, onCleanUp }: Pick<DataPageProps, 'storage' | 'storageFailure' | 'onRetryStorage' | 'onCleanUp'>) {
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
 
@@ -72,7 +75,13 @@ function StorageCard({ storage, storageFailure, onCleanUp }: Pick<DataPageProps,
     if (result && !result.ok) setFailure(result.message)
   }
 
-  if (storageFailure) return <SettingsCard className="settings-storage"><FailureLine message={storageFailure} /></SettingsCard>
+  if (storageFailure) return (
+    <SettingsCard className="settings-storage">
+      <SettingsRow title={<span role="alert">{storageFailure}</span>} className="wraps">
+        {onRetryStorage && <Button onClick={onRetryStorage}>重试</Button>}
+      </SettingsRow>
+    </SettingsCard>
+  )
   if (!storage) return <SettingsCard className="settings-storage"><b className="settings-storage-reading">正在计算</b></SettingsCard>
   return (
     <SettingsCard className="settings-storage">
@@ -125,11 +134,15 @@ export function DataPage(props: DataPageProps) {
   return (
     <SettingsPage section="privacy">
       <SettingsHeading>占用空间</SettingsHeading>
-      <StorageCard storage={props.storage} storageFailure={props.storageFailure} onCleanUp={props.onCleanUp} />
+      <StorageCard storage={props.storage} storageFailure={props.storageFailure} onRetryStorage={props.onRetryStorage} onCleanUp={props.onCleanUp} />
       {props.storageFolder}
       <SettingsHeading>备份与迁移</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="工具配置备份" description={props.backupFailure ?? (props.lastBackupLabel ? `最近备份：${props.lastBackupLabel}` : '尚未备份')}><Button onClick={() => setDialog('backups')}>查看备份</Button></SettingsRow>
+        <SettingsRow title="工具配置备份" description={props.backupFailure ?? (props.readingBackups ? '正在读取' : props.lastBackupLabel ? `最近备份：${props.lastBackupLabel}` : '尚未备份')}>
+          {props.backupFailure && props.onRetryBackups
+            ? <Button onClick={props.onRetryBackups}>重试</Button>
+            : <Button disabled={props.readingBackups} onClick={() => setDialog('backups')}>查看备份</Button>}
+        </SettingsRow>
         {transfer && <SettingsRow title="导出设置和对话记录"><Button onClick={() => setDialog('export')}><Icon name="download" size={16} />导出</Button></SettingsRow>}
         {transfer && <SettingsRow title="从其他电脑导入"><Button onClick={() => setDialog('import')}><Icon name="upload" size={16} />导入</Button></SettingsRow>}
       </SettingsCard>

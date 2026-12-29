@@ -67,7 +67,7 @@ export interface SettingsMatches {
 }
 
 export function isSettingsSectionOpen(id: SettingsSectionId, openFeatures: OpenFeatures): boolean {
-  return openFeatures.has(settingsSections[id].feature)
+  return openFeatures.has(settingsSections[id].feature) && (openFeatures.settingsSections?.has(id) ?? true)
 }
 
 /** `only` 有时只列这几页：没登录、没有网络时，跟账号有关的打不开。 */

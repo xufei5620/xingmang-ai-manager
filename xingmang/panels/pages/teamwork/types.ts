@@ -57,12 +57,16 @@ export interface TeamworkTask {
   suggestedProviderId?: string
   reviewerId?: string
   status: TeamworkTaskStatus
+  /** 等客户决定是否采用时，检查中的原稿仍可看，重写中的旧稿不再展示。 */
+  phase?: 'work' | 'review'
   /** 写 false 就不给「更换 AI」，例如正在做的先不能换。 */
   canChangeProvider?: boolean
   steps: ReadonlyArray<TeamworkStep>
   artifact?: TeamworkArtifact
   /** 做完时说的一句。 */
   resultSummary?: string
+  /** 没有文件时交付的原文，保留换行和缩进。 */
+  resultText?: string
   executionNotice?: string
   /** 客户中途补充的要求。 */
   customerNote?: string

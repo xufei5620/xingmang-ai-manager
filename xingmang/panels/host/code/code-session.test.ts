@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../../core/agents-contract'
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
-import { createFakeConversation, createFakeMessage, settle } from '../fake-bridge'
+import { createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
+import { blankSnapshot } from '../pages/agents-view'
 import { createCodeSession, type CodingApi } from './code-session'
 
 const time = '2026-12-26T00:00:00.000Z'
@@ -52,11 +54,12 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
   const chat = {
     open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
     reload: vi.fn(async (): Promise<void> => undefined),
+    reloadCatalog: vi.fn(async (): Promise<void> => undefined),
     say: vi.fn(),
     retry: vi.fn(),
     resend: vi.fn(),
     setText: vi.fn(),
-    getState: () => ({ conversations }) as never,
+    getState: vi.fn(() => ({ conversations, options: ['dsh', 'codex', 'claude'].map((id) => createFakeProvider(id)) }) as never),
   }
   const timers = new Set<() => void>()
   const notify = vi.fn()
@@ -79,6 +82,181 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     layout: (projectId = 'shop') => session.layoutOf(session.getState().snapshot.projects.find((candidate) => candidate.projectId === projectId)!),
   }
 }
+
+const installing = { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true } as const
+const installed = { kind: 'installed', version: '1', updateVersion: null } as const
+
+function createInstallFixture(initial: AgentToolStatus = { kind: 'not-installed' }) {
+  const fixture = createFixture()
+  const stop = fixture.session.connect(fixture.api)
+  let emit: (event: AgentsDomainEvent) => void = () => undefined
+  const unsubscribe = vi.fn()
+  const blank = blankSnapshot('checking')
+  let snapshot = { ...blank, tools: blank.tools.map((tool) => ({ ...tool, status: initial })) }
+  const agents = {
+    getSnapshot: vi.fn(async () => ok(snapshot)),
+    install: vi.fn(async () => ok({ accepted: true as const })),
+    subscribe: vi.fn((listener: typeof emit) => { emit = listener; return unsubscribe }),
+  }
+  function change(status: AgentToolStatus, id: AgentToolId = 'deepseek') {
+    snapshot = { ...snapshot, tools: snapshot.tools.map((tool) => tool.id === id ? { ...tool, status } : tool) }
+    emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot })
+  }
+  return { ...fixture, agents, stop, unsubscribe, change, event: (event: AgentsDomainEvent) => emit(event) }
+}
+
+describe('install and open a coding tool', () => {
+  it('waits for the selected tool, verifies chat readiness and opens only one empty conversation', async () => {
+    const { session, agents, api, chat, change, unsubscribe, event } = createInstallFixture()
+    const first = session.installAndOpen('shop', 'dsh', agents)
+    const again = session.installAndOpen('shop', 'dsh', agents)
+    await settle()
+    expect(agents.install).toHaveBeenCalledExactlyOnceWith({ toolIds: ['deepseek'] })
+    expect(session.getState().installing).toBe('dsh')
+    change(installing)
+    change(installed, 'codex')
+    event({ type: 'notice', sessionRevision: 1, toolId: 'deepseek', tone: 'success', message: '已装好' })
+    await settle()
+    expect(api.createConversation).not.toHaveBeenCalled()
+    change(installed)
+    change(installed)
+    expect(await Promise.all([first, again])).toEqual(['shop', undefined])
+    expect(chat.reloadCatalog).toHaveBeenCalledTimes(1)
+    expect(api.createConversation).toHaveBeenCalledExactlyOnceWith({ projectId: 'shop', providerId: 'dsh' })
+    expect(api.addProject).not.toHaveBeenCalled()
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(session.getState().installing).toBeUndefined()
+    expect(unsubscribe).toHaveBeenCalledTimes(1)
+  })
+
+  it('follows an existing install and asks for a project only when the tool is ready', async () => {
+    const { session, agents, api, change } = createInstallFixture(installing)
+    const run = session.installAndOpen(undefined, 'claude', agents)
+    await settle()
+    expect(agents.install).not.toHaveBeenCalled()
+    expect(api.addProject).not.toHaveBeenCalled()
+    change(installed, 'claude')
+    expect(await run).toBe('new')
+    expect(api.createConversation).toHaveBeenCalledExactlyOnceWith({ projectId: 'new', providerId: 'claude' })
+  })
+
+  it('stops on a failed install, allows a retry and does not open after cancellation', async () => {
+    const { session, agents, api, notify, change } = createInstallFixture()
+    const first = session.installAndOpen(undefined, 'dsh', agents)
+    await settle()
+    change(installing)
+    change({ kind: 'failed', task: 'install', shortLabel: '安装失败', title: '安装失败', detail: '请检查网络' })
+    expect(await first).toBeUndefined()
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('请检查网络'))
+    const retry = session.installAndOpen(undefined, 'dsh', agents)
+    await settle()
+    expect(agents.install).toHaveBeenCalledTimes(2)
+    change(installing)
+    change({ kind: 'not-installed' })
+    expect(await retry).toBeUndefined()
+    expect(api.addProject).not.toHaveBeenCalled()
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(session.getState().installing).toBeUndefined()
+  })
+
+  it('does not retry an install that requires a computer restart', async () => {
+    const { session, agents, notify } = createInstallFixture({ kind: 'failed', reason: 'needs-restart', task: 'install', shortLabel: '未完成', title: '未完成', detail: '需要处理' })
+    const run = session.installAndOpen('shop', 'codex', agents)
+    await settle()
+    expect(agents.install).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('需要处理'))
+    expect(await run).toBeUndefined()
+  })
+
+  it('stops when administrator rights are missing and lets the customer explicitly retry', async () => {
+    const { session, agents, change, notify } = createInstallFixture()
+    const run = session.installAndOpen('shop', 'codex', agents)
+    await settle()
+    change(installing, 'codex')
+    change({ kind: 'failed', reason: 'administrator-required', task: 'install', shortLabel: '未完成', title: '未完成', detail: '需要管理员账号' }, 'codex')
+    expect(await run).toBeUndefined()
+    expect(agents.install).toHaveBeenCalledTimes(1)
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('需要管理员账号'))
+    const retry = session.installAndOpen('shop', 'codex', agents)
+    await settle()
+    expect(agents.install).toHaveBeenCalledTimes(2)
+    change(installing, 'codex')
+    change(installed, 'codex')
+    expect(await retry).toBe('shop')
+  })
+
+  it('ends a failed attempt even if no progress was received before the failure', async () => {
+    const { session, agents, notify, change } = createInstallFixture()
+    const run = session.installAndOpen('shop', 'dsh', agents)
+    await settle()
+    change({ kind: 'failed', task: 'install', shortLabel: '余额不足', title: '余额不足', detail: '请充值后重试' })
+    await settle()
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('请充值后重试'))
+    expect(await run).toBeUndefined()
+  })
+
+  it('keeps a refusal or a configuration problem from opening a project', async () => {
+    const { session, agents, api, notify, change, event } = createInstallFixture()
+    agents.install.mockResolvedValueOnce(refused('NOT_SUPPORTED', '暂时无法安装'))
+    expect(await session.installAndOpen('shop', 'codex', agents)).toBeUndefined()
+    expect(notify).toHaveBeenCalledWith('暂时无法安装')
+    const retry = session.installAndOpen('shop', 'codex', agents)
+    await settle()
+    change(installing, 'codex')
+    event({ type: 'notice', sessionRevision: 1, toolId: 'codex', tone: 'problem', message: '账号尚未配置' })
+    change(installed, 'codex')
+    expect(await retry).toBeUndefined()
+    expect(notify).toHaveBeenCalledWith('账号尚未配置')
+    expect(api.createConversation).not.toHaveBeenCalled()
+  })
+
+  it('requires the refreshed catalog to allow the target even if it is installed', async () => {
+    const { session, agents, api, chat, notify } = createInstallFixture(installed)
+    chat.getState.mockReturnValue({ options: [createFakeProvider('claude', { availability: 'not-configured' })] } as never)
+    expect(await session.installAndOpen('shop', 'claude', agents)).toBeUndefined()
+    expect(agents.install).not.toHaveBeenCalled()
+    expect(chat.reloadCatalog).toHaveBeenCalledTimes(1)
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops late events after leaving the tools page or changing accounts', async () => {
+    const { session, agents, api, change, stop, unsubscribe, notify } = createInstallFixture()
+    const first = session.installAndOpen('shop', 'dsh', agents)
+    await settle()
+    session.cancelInstallOpen()
+    change(installed)
+    expect(await first).toBeUndefined()
+    const second = session.installAndOpen('shop', 'claude', agents)
+    await settle()
+    stop()
+    session.connect(api)
+    change(installed, 'claude')
+    expect(await second).toBeUndefined()
+    expect(unsubscribe).toHaveBeenCalledTimes(2)
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('does not open a stale project if the user changes tools while the catalog is refreshing', async () => {
+    const { session, agents, api, chat, change } = createInstallFixture()
+    let ready = () => {}
+    chat.reloadCatalog.mockImplementationOnce(() => new Promise<void>((resolve) => { ready = resolve }))
+    const first = session.installAndOpen('shop', 'claude', agents)
+    await settle()
+    expect(agents.install).toHaveBeenCalledWith({ toolIds: ['claude'] })
+    change(installed, 'claude')
+    await settle()
+    const second = session.installAndOpen('shop', 'codex', agents)
+    ready()
+    await settle()
+    expect(await first).toBeUndefined()
+    expect(session.getState().installing).toBe('codex')
+    change(installed, 'codex')
+    expect(await second).toBe('shop')
+    expect(api.createConversation).toHaveBeenCalledExactlyOnceWith({ projectId: 'shop', providerId: 'codex' })
+  })
+})
 
 describe('coding page session', () => {
   it('opens a project folder once until completion and drops an error after reconnecting', async () => {
@@ -643,12 +821,12 @@ describe('coding page session', () => {
     const text = '无法使用该文件夹，可能已被移动或删除。'
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
     await session.loadChanges('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
     await session.loadChanges('shop')
     expect(session.getState().changes.shop).toMatchObject({ status: 'ready', files: [{ name: 'a.txt' }] })
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
     await session.loadChanges('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed' })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: '读取失败' })
     expect(notify).not.toHaveBeenCalled()
   })
 
@@ -675,11 +853,11 @@ describe('coding page session', () => {
     const text = '无法使用该文件夹，可能已被移动或删除。'
     vi.mocked(api.openFolder).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
     await session.openFolder('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
     expect(notify).toHaveBeenCalledExactlyOnceWith(text)
     finish()
     await pending
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
   })
 
   it('keeps a newer successful read if a previous attempt to open the folder fails late', async () => {
@@ -731,7 +909,31 @@ describe('coding page session', () => {
 
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
     await session.loadChanges('site')
-    expect(session.getState().changes.site).toEqual({ status: 'failed' })
+    expect(session.getState().changes.site).toEqual({ status: 'failed', message: '读取失败' })
+    await session.loadChanges('site')
+    expect(session.getState().changes.site.status).toBe('ready')
+    expect(session.getState().changes.site).not.toHaveProperty('message')
+  })
+
+  it('drops a late failure from the previous connection after the panel requests fresh changes', async () => {
+    const { session, api } = createFixture()
+    const disconnect = session.connect(api)
+    let finish!: () => void
+    vi.mocked(api.listChanges).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(refused('FOLDER_MISSING', '上次连接的错误'))
+    }))
+    const old = session.loadChanges('shop')
+    disconnect()
+    const stop = session.connect({ ...api })
+    expect(session.getState().changes).toEqual({})
+    expect(api.listChanges).toHaveBeenCalledTimes(1)
+    await session.loadChanges('shop')
+    finish()
+    await old
+    await settle()
+    expect(session.getState().changes.shop.status).toBe('ready')
+    expect(api.listChanges).toHaveBeenCalledTimes(2)
+    stop()
   })
 
   it('draws only the last reading of the changes, and reads again when a mark was made meanwhile', async () => {
@@ -783,11 +985,30 @@ describe('coding page session', () => {
 
   it('offers to read again when the projects could not be read', async () => {
     const { session, api } = createFixture()
-    vi.mocked(api.getWorkspace).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
+    const message = '读取失败，请重试。'
+    vi.mocked(api.getWorkspace).mockResolvedValueOnce(refused('READ_FAILED', message))
     session.connect(api)
     await settle()
     expect(session.getState().status).toBe('failed')
-    await session.reload()
+    expect(session.getState().workspaceError).toBe(message)
+    const pending = session.reload()
+    expect(session.getState().status).toBe('loading')
+    expect(session.getState().workspaceError).toBeUndefined()
+    await pending
     expect(session.getState().status).toBe('ready')
+    expect(session.getState().workspaceError).toBeUndefined()
+  })
+
+  it('clears the error on a workspace update and keeps that update after a background failure', async () => {
+    const { session, api, emit } = createFixture()
+    vi.mocked(api.getWorkspace).mockResolvedValue(refused('READ_FAILED', '无法读取此项目'))
+    session.connect(api)
+    await settle()
+    expect(session.getState().workspaceError).toBe('无法读取此项目')
+    const snapshot = { projects: [project('shop')], tasks: [] }
+    emit(snapshot)
+    await session.reload()
+    expect(session.getState()).toMatchObject({ status: 'ready', snapshot })
+    expect(session.getState().workspaceError).toBeUndefined()
   })
 })

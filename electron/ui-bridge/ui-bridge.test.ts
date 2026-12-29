@@ -664,6 +664,22 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('accepts only a conversation and an opaque replacement ID for a project fork', () => {
+    const status = uiBridgeValidators['xingmang-ui:chat.getProjectFolderStatus']
+    const fork = uiBridgeValidators['xingmang-ui:chat.forkConversationToCli']
+    const conversationId = 'conv-1'
+    const replacementId = 'a'.repeat(64)
+    expect(status([{ conversationId }])).toEqual({ conversationId })
+    expect(fork([{ conversationId, replacementId }])).toEqual({ conversationId, replacementId })
+    for (const bad of [null, undefined, 'folder', '/tmp', 'a'.repeat(65)]) {
+      expect(() => fork([{ conversationId, replacementId: bad }])).toThrow()
+    }
+    for (const bad of [{ projectId: replacementId }, { path: '/tmp' }, { userId: 7 }]) {
+      expect(() => status([{ conversationId, ...bad }])).toThrow()
+      expect(() => fork([{ conversationId, replacementId, ...bad }])).toThrow()
+    }
+  })
+
   it('accepts only supported tools and nonempty, typed tool column changes', async () => {
     const fixture = createBridgeFixture()
     const ev = fixture.trustedEvent()
@@ -863,6 +879,25 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1', path: '/etc/passwd' })).resolves.toMatchObject(invalid)
       await expect(run(channel, { conversationId: 'conv-1', changeId: 'change-1' })).resolves.toEqual(uiOk({ ok: true }))
     }
+    fixture.dispose()
+  })
+
+  it('only passes bounded folder handoffs between distinct conversations', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '第一句\n第二句' }
+    const leaving = { to: 'conv-2', text: '第二句', extras: [{ kind: 'skill', name: '制表' }] }
+    for (const folderMove of [leaving, { from: 'conv-2' }]) {
+      await expect(run({ ...draft, folderMove })).resolves.toMatchObject({ ok: true })
+      expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith({ ...draft, folderMove })
+    }
+    for (const change of [
+      { conversationId: null }, { unconfirmedText: '发送中' },
+      ...[null, {}, { from: 'conv-1' }, { from: 'conv-2', text: '' }, { from: '../bad' }, { ...leaving, to: 'conv-1' },
+        { ...leaving, text: '字'.repeat(200_001) }, { ...leaving, extras: [{}] }, { ...leaving, path: '/bad' },
+      ].map(folderMove => ({ folderMove })),
+    ]) await expect(run({ ...draft, folderMove: leaving, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(2)
     fixture.dispose()
   })
 

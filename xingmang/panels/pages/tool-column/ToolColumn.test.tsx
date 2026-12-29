@@ -53,8 +53,21 @@ describe('the column of one AI tool', () => {
 
   it('says so when a folder is gone and still lists its conversations', () => {
     const markup = render({ list: { status: 'ready', pinned: [], projects: [{ ...orders, missing: true }], recent: [conversation] } })
-    expect(markup).toContain('不存在')
+    expect(markup).toContain('不可用')
     expect(markup).toContain('整理报价单')
+  })
+
+  it('writes the folder above after projects of one name, for the eye and for a screen reader', () => {
+    const projects = [{ ...orders, parentName: '2026' }, { ...orders, id: 'old', parentName: '2025', conversations: [], total: 0 }]
+    const markup = render({ list: { status: 'ready', pinned: [], projects, recent: [] } })
+    expect(markup).toContain('<span>进货表整理</span><small>2025</small>')
+    expect(markup).toContain('aria-label="进货表整理（2025）"')
+    expect(markup).toContain('aria-label="进货表整理（2026），更多"')
+    expect(render()).not.toContain('<small>')
+  })
+
+  it('offers no menu for a group whose project is not known', () => {
+    expect(render({ list: { status: 'ready', pinned: [], projects: [{ ...orders, unsorted: true }], recent: [] } })).not.toContain('进货表整理，更多')
   })
 
   it('shows one mark per row, the most urgent first', () => {

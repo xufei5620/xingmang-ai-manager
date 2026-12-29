@@ -67,6 +67,10 @@ export function findPrimaryTask({ tasks, primaryTaskId }: Pick<Teamwork, 'tasks'
   return tasks.find(({ id, status }) => id === primaryTaskId && status !== 'skipped') ?? stages.at(-1)?.at(-1)
 }
 
+export function hasFileResult({ tasks, changes }: Pick<Teamwork, 'tasks' | 'changes'>): boolean {
+  return changes.length > 0 || tasks.some((task) => task.status === 'completed' && task.artifact)
+}
+
 export function findProvider(providers: ReadonlyArray<TeamworkProvider>, id: string | undefined): TeamworkProvider | undefined {
   return providers.find((provider) => provider.id === id)
 }

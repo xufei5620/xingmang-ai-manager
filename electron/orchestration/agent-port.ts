@@ -60,7 +60,15 @@ export type AgentRequestedAction =
   | { readonly kind: 'other'; readonly summary: string }
 
 export type AgentEvent =
-  | { readonly type: 'text'; readonly sessionId: string; readonly roundId: string; readonly delta: string }
+  | {
+      readonly type: 'text'
+      readonly sessionId: string
+      readonly roundId: string
+      readonly delta: string
+      /** 同一条助手消息可分多次到达。工具操作之前的进度不能接进随后的成稿。 */
+      readonly messageId?: string
+      readonly afterTool?: boolean
+    }
   | {
       readonly type: 'approval-requested'
       readonly sessionId: string

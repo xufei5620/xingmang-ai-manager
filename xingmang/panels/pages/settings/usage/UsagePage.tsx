@@ -1,7 +1,7 @@
 import type { UsageOverview as UsageOverviewData, UsageSourceId } from '../../../../core/usage-contract'
 import { Segmented } from '../../../ui/controls'
 import { addDays, resolveDayRange, type Day, type DayRange } from '../records/calendar'
-import { EmptyRecords, RecordsFailed, RecordsSkeleton } from '../records/RecordParts'
+import { EmptyRecords, RecordsFailed, RecordsSkeleton, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { clearUsageFilter, type UsageRecordsFilter } from './usage-view'
 import { UsageOverview, type RecentUsage } from './UsageOverview'
@@ -21,7 +21,7 @@ export interface UsagePageState {
 
 export type UsageOverviewState =
   | { status: 'loading' }
-  | { status: 'failed'; message?: string }
+  | RecordsFailure
   | { status: 'ready'; overview: UsageOverviewData; recent: RecentUsage }
 
 export interface UsagePageProps {

@@ -350,10 +350,11 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     savePrompt: {
       log: 'secret',
       input(value) {
-        const input = requirePlainObject(value, ['title', 'text', 'category'], '提示词')
+        const input = requirePlainObject(value, ['title', 'text', 'category', 'afterPromptId'], '提示词')
         return {
           title: requireDisplayLabel(input.title, '提示词名字', 60), text: requireNonEmptyString(input.text, '提示词', maximumPromptLength),
           category: requireDisplayLabel(input.category, '提示词分类', 20),
+          ...present('afterPromptId', optionalUuid(input.afterPromptId, '上一条提示词')),
         }
       },
     },

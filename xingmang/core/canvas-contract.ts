@@ -493,7 +493,8 @@ export interface CanvasDomainService {
   deleteTemplate(input: { readonly templateId: string }): Promise<UiResult<null, CanvasErrorCode>>
 
   listPrompts(): Promise<UiResult<CanvasPromptList, CanvasErrorCode>>
-  savePrompt(input: { readonly title: string; readonly text: string; readonly category: string }): Promise<UiResult<CanvasPromptSummary, CanvasErrorCode>>
+  /** 撤销删除时可以指定原来的上一条。没指定或上一条也删了，照新收藏排在最前。 */
+  savePrompt(input: { readonly title: string; readonly text: string; readonly category: string; readonly afterPromptId?: string }): Promise<UiResult<CanvasPromptSummary, CanvasErrorCode>>
   setPromptFavorite(input: { readonly promptId: string; readonly favorite: boolean }): Promise<UiResult<null, CanvasErrorCode>>
   deletePrompt(input: { readonly promptId: string }): Promise<UiResult<null, CanvasErrorCode>>
 

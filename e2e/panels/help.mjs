@@ -5,14 +5,15 @@ function focusIsInside(locator) {
 }
 
 // 正式入口配本地假主程序。只把文字交给页面外的临时存档，重开时没有原来的截图。
-function installSupportHost(restoring) {
+function installSupportHost({ restoring, accountKind, guides }) {
+  const siteId = accountKind === 'legacy' ? 'api' : 'xm'
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED' } })) })
   let session = {
-    authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 },
+    authenticated: true, sessionRevision: 1, lease: { siteId, userId: 7, sessionRevision: 1 },
     account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
-    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang', supportsSavedAccountSwitch: true },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind, supportsSavedAccountSwitch: accountKind === 'xingmang' },
   }
   const listeners = new Set()
   const windowListeners = new Set()
@@ -21,7 +22,7 @@ function installSupportHost(restoring) {
   }
   window.switchSupportAccount = (userId) => {
     const sessionRevision = session.sessionRevision + 1
-    session = { ...session, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { ...session.account, userId, displayName: '示例' + userId } }
+    session = { ...session, sessionRevision, lease: { siteId, userId, sessionRevision }, account: { ...session.account, userId, displayName: '示例' + userId } }
     for (const listener of listeners) listener({ type: 'session-changed', sessionRevision, session })
   }
   window.outgoing = []
@@ -72,6 +73,11 @@ function installSupportHost(restoring) {
     },
     openLink: async (link) => { window.outgoing.push(link); return ok({ opened: true }) },
   })
+  const extra = guides ? { settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }) } : {}
+  if (guides) {
+    diagnostics.getCheckState = async () => ok({ revision: 1, run: { status: 'done', total: 1, finishedAt: new Date().toISOString() }, issues: [], fixed: [{ id: 'node', label: '已安装', undoable: false }], optional: [], healthy: [] })
+    diagnostics.startCheck = async () => ok({})
+  }
   window.xingmangUi = {
     window: service({ subscribe: (listener) => { windowListeners.add(listener); return () => windowListeners.delete(listener) }, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({
@@ -85,8 +91,8 @@ function installSupportHost(restoring) {
       logout: async () => { window.accountCalls.push('logout'); return ok({ loggedOut: true }) },
     }),
     billing: service({ subscribe: quiet }), recovery: service({}),
-    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: session.lease.userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok({ ready: ['diagnostics', 'closeWindow'], failed: [] }), forSession: () => ({ diagnostics: service({ ...diagnostics }), closeWindow }) },
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId, userId: session.lease.userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
+    domains: { list: async () => ok({ ready: ['diagnostics', 'closeWindow', ...Object.keys(extra)], failed: [] }), forSession: () => ({ diagnostics: service({ ...diagnostics }), closeWindow, ...extra }) },
   }
 }
 
@@ -131,11 +137,12 @@ function installDiagnosisHost() {
 export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
-  function checkDraft(name, run, { restoring = false } = {}) {
+  function checkHost(name, run, { restoring = false, accountKind = 'xingmang', guides = false } = {}) {
     check(name, async (shared) => {
       await openPage('帮助与客服1_首页')
       const origin = new URL(shared.url()).origin
-      const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+      const viewport = guides ? { width: 1200, height: 760 } : { width: 960, height: 560 }
+      const page = await shared.context().browser().newPage({ viewport })
       const writes = []
       const byAccount = new Map()
       try {
@@ -145,7 +152,7 @@ export default function register({ check, open, visit }) {
           byAccount.set(owner, value.text ? value : null)
           writes.push(value)
         })
-        await page.addInitScript(installSupportHost, restoring)
+        await page.addInitScript(installSupportHost, { restoring, accountKind, guides })
         const start = async () => {
           await visit(page, '/xingmang/panels/host/index.html', '.composer')
           await page.keyboard.press('F1')
@@ -158,13 +165,136 @@ export default function register({ check, open, visit }) {
           await text.waitFor()
         }
         await start()
-        await reopen()
         await run({ page, dialog, text, shot, reopen, start, writes })
       } finally {
         await page.close()
       }
     })
   }
+
+  function checkDraft(name, run, options) {
+    checkHost(name, async (host) => {
+      await host.reopen()
+      await run(host)
+    }, options)
+  }
+
+  function checkHelp(name, run, accountKind = 'xingmang') {
+    checkHost('help host: ' + name, async ({ page }) => {
+      await page.locator('.help-page').waitFor()
+      await run(page)
+    }, { accountKind, guides: true })
+  }
+
+  const button = (page, name) => page.getByRole('button', { name, exact: true })
+  const description = (page) => page.getByRole('textbox', { name: '问题描述' })
+  const screenshot = (page) => page.getByRole('img', { name: '已附上的截图' })
+
+  checkHelp('opens network and update settings at their own sections', async (page) => {
+    for (const [title, target] of [
+      ['AI 工具安装失败', '网络设置'], ['AI 响应慢或长时间无响应', '网络设置'],
+      ['无法连接网络', '网络设置'], ['更新失败或无法重启更新', '版本更新'],
+    ]) {
+      await button(page, title).click()
+      await button(page.locator('article'), target).click()
+      const settings = page.getByRole('dialog', { name: '设置' })
+      await settings.waitFor()
+      assert.equal(await settings.locator('nav [aria-current=page]').innerText(), target)
+      await page.keyboard.press('Escape')
+      await settings.waitFor({ state: 'detached' })
+      await button(page, '返回帮助与客服').click()
+    }
+  })
+
+  for (const kind of ['xingmang', 'legacy']) {
+    checkHelp('finds and opens the short guides for ' + kind, async (page) => {
+      const search = page.getByRole('textbox', { name: '搜索问题' })
+      const guides = [
+        ['添加内容', '怎么发送图片和文件，怎么选工作文件夹？', '输入文字'],
+        ['查看命令', 'AI 询问是否允许操作，该怎么选？', '已展开'],
+        ['回答失败', '回答失败或中途断了怎么办？', '重新添加附件'],
+        ['移除', '怎么给对话改名、导出或移除？', '提问记录'],
+        ['继续支付', '怎么充值？付款没完成怎么办？', '不要重复付款'],
+        ['开票', '怎么开发票？', '修改并重新提交'],
+        ['登录已过期', '登录已过期或需要重新登录', '重新选择'],
+        ['官方账号', 'AI 工具用的是哪个账号？怎么更换？', '首页对话仍从当前登录账号的余额或订阅额度中扣费'],
+        ['命令行工具始终安装最新版本', '怎么更新或卸载 AI 工具？', '安装或更新'],
+        ['卸载星芒', '怎么卸载星芒？作品和对话还在吗？', '密钥'],
+        ['导出画布', '怎么修改、放大和导出图片？', '取消选择'],
+        ['移动硬盘', '画布没存上，或素材文件夹找不到', '重新检查'],
+        ['诊断包', '怎么把日志和诊断报告发给客服？', '打开客服对话'],
+      ]
+      for (const [query, title, advice] of guides) {
+        await search.fill(query)
+        await button(page, title).click()
+        const article = page.locator('article')
+        assert.equal(await article.locator('h1').innerText(), title)
+        const body = await article.innerText()
+        assert.ok(body.includes(advice), title)
+        if (query === '登录已过期') assert.equal(body.includes('使用备用码'), kind === 'xingmang')
+        await button(page, '返回帮助与客服').click()
+        assert.equal(await search.inputValue(), query)
+      }
+    }, kind)
+
+    checkHelp('shows only the current password recovery route for ' + kind, async (page) => {
+      await button(page, '忘记密码或无法登录').click()
+      const text = await page.locator('article').innerText()
+      if (kind === 'legacy') {
+        assert.match(text, /在官网重置密码/)
+        assert.doesNotMatch(text, /忘记密码？|粘贴|发送邮件/)
+      } else {
+        assert.match(text, /忘记密码？.*发送邮件/s)
+        assert.match(text, /不要直接打开.*粘贴.*保存并登录/s)
+        assert.doesNotMatch(text, /在官网重置密码|历史账号/)
+      }
+    }, kind)
+  }
+
+  checkHelp('keeps edits across article, search and diagnosis suggestions until explicitly cleared', async (page) => {
+    await button(page, '提交问题').click()
+    await description(page).fill('我的草稿')
+    await page.getByRole('switch', { name: '附带诊断报告' }).click()
+    await button(page, '截取当前页面').click()
+    await screenshot(page).waitFor()
+    await page.keyboard.press('Escape')
+    await button(page, '已付款但余额未到账').click()
+    await button(page, '未解决，联系客服').click()
+    assert.equal(await description(page).inputValue(), '我的草稿')
+    assert.equal(await screenshot(page).count(), 1)
+    await page.keyboard.press('Escape')
+    await button(page, '返回帮助与客服').click()
+    await page.getByRole('textbox', { name: '搜索问题' }).fill('zzzzzz')
+    await button(page, '联系客服').click()
+    assert.equal(await description(page).inputValue(), '我的草稿')
+    await page.keyboard.press('Escape')
+    await button(page, '清空').click()
+    await button(page, '重新检测').click()
+    await button(page, '联系客服').click()
+    assert.equal(await description(page).inputValue(), '我的草稿')
+    await button(page, '复制并联系客服').click()
+    await page.getByText('问题描述已复制').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.outgoing.at(-1)), { text: '我的草稿', topic: 'problem', reportId: null, screenshotId: 'shot' })
+    await button(page, '已发送，清空草稿').click()
+    await button(page, '联系客服').click()
+    assert.equal(await description(page).inputValue(), '检测修复后仍有问题')
+    assert.equal(await screenshot(page).count(), 0)
+  })
+
+  checkHelp('retains a screenshot alone until explicitly removed', async (page) => {
+    await button(page, '提交问题').click()
+    await button(page, '截取当前页面').click()
+    await screenshot(page).waitFor()
+    await page.keyboard.press('Escape')
+    await button(page, '提交问题').click()
+    assert.equal(await screenshot(page).count(), 1)
+    await button(page, '移除截图').click()
+    await page.keyboard.press('Escape')
+    await button(page, '已付款但余额未到账').click()
+    await button(page, '未解决，联系客服').click()
+    assert.equal(await description(page).inputValue(), '已付款但余额未到账')
+    assert.equal(await screenshot(page).count(), 0)
+  })
 
   checkDraft('signing out during recovery warns about the password and drops the question once signed in', async ({ page, dialog }) => {
     await page.keyboard.press('Escape')

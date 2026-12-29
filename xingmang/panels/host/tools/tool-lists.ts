@@ -163,9 +163,12 @@ export function createToolLists(chat: ToolListsChat) {
     // 正在整份读的，由那一次放进去。
     if (reading.turn !== turn) return
     const project = page.ok ? page.data.items.find(({ conversationIds }) => conversationIds.includes(conversationId)) : undefined
-    if (!project) return read(toolId)
+    if (!page.ok || !project) return read(toolId)
+    // 新来的项目跟原来的同名时，原来那个也要补上一层文件夹的名字，不能等重启才分得清。
+    const parentNames = new Map(page.data.items.map(({ projectId, parentName }) => [projectId, parentName]))
     setList(toolId, (current) => {
-      const projects = [project, ...current.projects.filter(({ projectId }) => projectId !== project.projectId)]
+      const others = current.projects.filter(({ projectId }) => projectId !== project.projectId)
+      const projects = [project, ...others.map((other) => parentNames.has(other.projectId) ? { ...other, parentName: parentNames.get(other.projectId) } : other)]
       // 移除过的项目里又新建了一条，整组重新列出来。
       const back = new Set(project.conversationIds)
       return { ...current, conversations: merge(current.conversations, reading.missed), projects, removedIds: new Set([...current.removedIds].filter((id) => !back.has(id))) }

@@ -59,6 +59,22 @@ function running(...works: ReadonlyArray<Partial<RunningWork>>): string {
 }
 
 describe('the coding pages', () => {
+  it('marks only the requested tool as busy while it is being installed', () => {
+    const html = renderToStaticMarkup(
+      <ToolsPage
+        {...frame({})}
+        installing="antigravity"
+        devices={[]} deviceId="" view="chat" moreToolIcons={[]} recents={[]}
+        onProjectChange={doNothing} onAddFolder={doNothing} onDeviceChange={doNothing} onViewChange={doNothing}
+        onOpenTool={doNothing} onOpenDesktopApp={doNothing} onOpenRecent={doNothing}
+      />,
+    )
+    const button = html.match(/<button[^>]*aria-label="正在安装 Antigravity"[^>]*>/)?.[0] ?? ''
+    expect(button).toContain('disabled')
+    expect(button).toContain('aria-busy="true"')
+    expect(html.match(/<button[^>]*aria-label="打开 Codex"[^>]*>/)?.[0]).not.toContain('disabled')
+  })
+
   it('shows pending task actions without disabling typing or assignment of another task', () => {
     const html = renderToStaticMarkup(
       <TasksPage
@@ -143,6 +159,12 @@ describe('the coding pages', () => {
     expect(changes({ status: 'unsupported', reason: 'no-history' })).toContain('未启用版本记录')
     expect(changes({ status: 'unsupported', reason: 'git-missing' })).toContain('未安装 Git')
     expect(changes({ status: 'failed' })).toContain('重新读取')
+    expect(changes({ status: 'failed' })).toContain('改动读取失败')
+    const message = '不能使用该文件夹，请选择其他文件夹。'
+    const failed = changes({ status: 'failed', message })
+    expect(failed).toContain(message)
+    expect(failed).not.toContain('改动读取失败')
+    expect(failed).toContain('重新读取')
     expect(changes({ status: 'ready', files: [] })).toContain('暂无改动')
     const files = [{ id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [], notice: '文件过大，无法显示改动' }]
     expect(changes({ status: 'ready', files })).toContain('文件过大')
@@ -165,7 +187,7 @@ describe('the coding pages', () => {
     expect(html).toContain('重新读取')
     expect(html.match(/>过大</g)).toHaveLength(1)
     expect(html).not.toContain('文件过大，无法显示改动')
-    const moved = changes({ status: 'failed', text: '无法使用该文件夹，可能已被移动或删除。' })
+    const moved = changes({ status: 'failed', message: '无法使用该文件夹，可能已被移动或删除。' })
     expect(moved).toContain('可能已被移动或删除')
     expect(moved).toContain('重新读取')
   })

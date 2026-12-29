@@ -31,10 +31,19 @@ interface PromptShelfOptions {
   notify(message: ToastMessage): void
 }
 
+interface PromptUndo {
+  readonly prompts: readonly CanvasPromptSummary[]
+  /** 同一次撤销里可能连相邻的几条都删了，只记第一回删除前自己的编号顺序。 */
+  readonly order: readonly string[]
+}
+
 interface PromptWork {
   queue: Promise<void>
-  undo?: readonly CanvasPromptSummary[]
-  showRestored?(saved: CanvasPromptSummary): void
+  undo?: PromptUndo
+  shelf?: {
+    findOwn(text: string): CanvasPromptSummary | undefined
+    putSaved(saved: CanvasPromptSummary, afterPromptId?: string): void
+  }
   expired?: boolean
 }
 
@@ -107,17 +116,28 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     })
   }
 
-  function putSaved(saved: CanvasPromptSummary): void {
-    set({ ...state, prompts: [saved, ...state.prompts.filter(({ promptId, origin, text }) => promptId !== saved.promptId && (origin !== 'mine' || text !== saved.text))] })
+  function findOwn(text: string): CanvasPromptSummary | undefined {
+    return state.prompts.find((item) => item.origin === 'mine' && item.text === text)
   }
+
+  function putSaved(saved: CanvasPromptSummary, afterPromptId?: string): void {
+    const prompts = state.prompts.filter((item) => item.promptId !== saved.promptId && (item.origin !== 'mine' || item.text !== saved.text))
+    const index = prompts.findIndex((item) => item.promptId === afterPromptId) + 1
+    prompts.splice(index, 0, saved)
+    set({ ...state, prompts })
+  }
+
+  const shelf = { findOwn, putSaved }
 
   // 重开助手会重新读列表，不能再靠列表里的旧编号找回原文。后一条提示会顶替前一条，
   // 所以在撤销按钮还在时接着删，给一次把这几条都存回去的机会。
-  function offerUndo(owner: CanvasApi, prompts: readonly CanvasPromptSummary[], problem?: string): void {
+  function offerUndo(owner: CanvasApi, undo: PromptUndo, problem?: string): void {
     const work = workFor(owner)
-    work.undo = prompts
+    const { prompts } = undo
+    work.undo = undo
+    let used = false
     function release() {
-      if (work.undo === prompts) work.undo = undefined
+      if (work.undo === undo) work.undo = undefined
     }
     notify({
       text: problem ?? (prompts.length === 1 ? '已删除提示词' : `已删除 ${prompts.length} 条提示词`),
@@ -130,16 +150,31 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
         }
       },
       onAction() {
+        if (used || api() !== owner || work.expired) return
+        used = true
         release()
-        if (api() !== owner || work.expired) return
         void enqueue(async (_, current) => {
-          for (const [index, { title, text, category }] of prompts.entries()) {
+          const order = [...undo.order]
+          const missing = new Set(prompts.map(({ promptId }) => promptId))
+          for (const [index, { promptId, title, text, category }] of prompts.entries()) {
             if (!current()) return
-            const result = await ask(() => owner.savePrompt({ title, text, category }))
+            // 连删时按原顺序找还在的上一条。存回去会换编号，后续恢复和重试都跟着换。
+            const position = order.indexOf(promptId)
+            const known = (work.shelf ?? shelf).findOwn(text)
+            if (known && known.promptId !== promptId) {
+              order[position] = known.promptId
+              continue
+            }
+            let previous = position - 1
+            while (previous >= 0 && missing.has(order[previous])) previous -= 1
+            const afterPromptId = order[previous]
+            const result = await ask(() => owner.savePrompt({ title, text, category, ...(afterPromptId ? { afterPromptId } : {}) }))
             if (!current()) return
-            if (!result.ok) return offerUndo(owner, prompts.slice(index), result.error.customerMessage)
-            const show = work.showRestored ?? putSaved
-            show(result.data)
+            if (!result.ok) return offerUndo(owner, { prompts: prompts.slice(index), order }, result.error.customerMessage)
+            missing.delete(promptId)
+            order[position] = result.data.promptId
+            const target = work.shelf ?? shelf
+            target.putSaved(result.data, afterPromptId)
           }
         })
       },
@@ -153,8 +188,11 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
       const result = await ask(() => owner.deletePrompt({ promptId }))
       if (!current()) return
       if (!result.ok) return notify({ text: result.error.customerMessage })
+      const pending = workFor(owner).undo
+      const earlier = pending?.order ?? []
+      const added = state.prompts.filter((item) => item.origin === 'mine' && !earlier.includes(item.promptId))
       set({ ...state, prompts: state.prompts.filter((item) => item.promptId !== promptId) })
-      offerUndo(owner, [...(workFor(owner).undo ?? []), prompt])
+      offerUndo(owner, { prompts: [...(pending?.prompts ?? []), prompt], order: [...added.map((item) => item.promptId), ...earlier] })
     })
   }
 
@@ -176,9 +214,9 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
   return {
     connect(owner: CanvasApi) {
       const work = workFor(owner)
-      work.showRestored = putSaved
+      work.shelf = shelf
       return () => {
-        if (work.showRestored === putSaved) work.showRestored = undefined
+        if (work.shelf === shelf) work.shelf = undefined
       }
     },
     load,

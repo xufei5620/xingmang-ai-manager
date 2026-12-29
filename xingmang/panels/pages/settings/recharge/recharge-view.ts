@@ -1,4 +1,5 @@
 import type { OrderPaymentMethod } from '../orders/orders-view'
+import type { RecordsFailure } from '../records/RecordParts'
 import { formatMoney, type Currency } from '../records/money'
 
 export type AmountChoice = number | 'custom'
@@ -15,7 +16,7 @@ export interface TopupMethod {
 /** 实付只能等报价。到账和其中的赠送按充值规则算，不用等实付，也不能从实付倒推。 */
 export type TopupQuote = { bonus?: number | null; payableUnknown?: boolean } & (
   | { status: 'loading'; credited?: number | null }
-  | { status: 'failed'; credited?: number | null; previous?: number }
+  | (RecordsFailure & { credited?: number | null; previous?: number })
   | { status: 'ready'; payable: number; credited: number | null; checking?: boolean }
 )
 

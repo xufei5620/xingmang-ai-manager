@@ -15,12 +15,14 @@ import { TaskDetail, type TaskActions } from './TaskDetail'
 import { describeProgress, findPrimaryTask, findProvider } from './task-state'
 import { TeamworkGraph } from './TeamworkGraph'
 import { ChangeActions, CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
+import { findTextResult, TextResult } from './TextResult'
 import type { Teamwork, TeamworkTab } from './types'
 import './teamwork.css'
 
 export interface TeamworkPageProps extends PlanActions, PlanRetryActions, TaskActions, Omit<LogActions, 'onOpenTask'> {
   teamwork: Teamwork
-  tab: TeamworkTab
+  /** 没有手动选过时，纯文字交付直接展示正文。 */
+  tab?: TeamworkTab
   selectedTaskId?: string
   /** 输入框的位置。要客户批准或回答时，由外面换成批准卡片、提问卡片。 */
   composer: ReactNode
@@ -104,9 +106,10 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const progress = describeProgress(teamwork)
   const selected = teamwork.tasks.find(({ id }) => id === props.selectedTaskId)
   const finished = teamwork.phase === 'completed'
-  const tab = props.tab === 'result' && !finished ? 'graph' : props.tab
   const count = teamwork.tasks.filter(({ status }) => status !== 'skipped').length
   const primary = findPrimaryTask(teamwork)
+  const delivery = findTextResult(teamwork, primary, Boolean(props.result))
+  const tab = props.tab === 'result' && !finished ? 'graph' : props.tab ?? (delivery && !selected ? 'result' : 'graph')
 
   // 点「开始」以后，清单里的每一行飞到分工图上自己的位置。清单还在时每次都记下各行在哪。
   useLayoutEffect(() => {
@@ -180,7 +183,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
               <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />
               {status && (
                 <CoordinatorRow provider={coordinator}>
-                  {finished && <CompletedSummary {...props} onOpenTask={openTask} />}
+                  {finished && <CompletedSummary {...props} onOpenTask={openTask} textResult={delivery && { text: delivery.task.resultText, missing: delivery.missing, onOpen: () => onTabChange('result') }} />}
                   {teamwork.requests.map((request) => <RequestCard key={request.id} request={request} provider={findProvider(teamwork.providers, request.providerId)} onRespond={props.onRespond} />)}
                   {progress !== null && <span className="teamwork-thinking" role="status">{progress}</span>}
                   {teamwork.phase === 'stopped' && (
@@ -209,10 +212,17 @@ export function TeamworkPage(props: TeamworkPageProps) {
         </header>
         <div className={classNames('teamwork-panel-body', tab)}>
           {tab === 'files' && <FileChangeList changes={teamwork.changes} providers={teamwork.providers} onOpen={props.onOpenChange} />}
-          {tab === 'result' && <ScrollArea>{primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" /> : props.result ?? <ResultInFolder onOpenFolder={props.onOpenFolder} />}</ScrollArea>}
+          {tab === 'result' && (
+            <ScrollArea>
+              {primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" />
+                : delivery?.missing ? <EmptyResult label={delivery.missing} />
+                  : delivery ? <TextResult key={delivery.task.id} task={delivery.task} title={delivery.task.title} onCopyResult={props.onCopyResult} />
+                    : props.result ?? <ResultInFolder onOpenFolder={props.onOpenFolder} />}
+            </ScrollArea>
+          )}
           {tab === 'graph' && (selected
             ? <TaskDetail key={selected.id} {...props} task={selected} onBack={() => props.onSelectTask(undefined)} />
-            : <TeamworkGraph {...teamwork} finished={finished} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}
+            : <TeamworkGraph {...teamwork} finished={finished} result={delivery && { title: delivery.task.title, icon: 'file-text', detail: delivery.missing ?? delivery.task.executionNotice ?? '查看原文' }} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}
         </div>
       </section>
     </div>

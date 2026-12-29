@@ -8,6 +8,7 @@ import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { ProviderMenu } from './ProviderMenu'
 import { StatusDot, type DotTone } from './StatusDot'
 import { findProvider, listReviewers } from './task-state'
+import { hasTextResult, TextResult } from './TextResult'
 import type { Teamwork, TeamworkProvider, TeamworkReview, TeamworkStep, TeamworkTask } from './types'
 
 export interface TaskActions {
@@ -17,6 +18,7 @@ export interface TaskActions {
   /** 没给的不显示，下面那个也是。 */
   onReviewAgain?(taskId: string, providerId: string): void
   onOpenArtifact(taskId: string): void
+  onCopyResult?(text: string): void
   onOpenConversation?(taskId: string): void
 }
 
@@ -61,7 +63,7 @@ function ChangeProvider({ task, providers, coordinatorId, onChangeProvider }: Pi
   )
 }
 
-export function TaskDetail({ teamwork, task, onBack, onChangeProvider, switchProviderIds, onReviewAgain, onOpenArtifact, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
+export function TaskDetail({ teamwork, task, onBack, onChangeProvider, switchProviderIds, onReviewAgain, onOpenArtifact, onCopyResult, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
   const { providers } = teamwork
   const provider = findProvider(providers, task.providerId)
   const choices = providers.filter(({ id }) => id === task.providerId || !switchProviderIds || switchProviderIds.includes(id))
@@ -87,6 +89,7 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, switchPro
             />
           )}
         </header>
+        {hasTextResult(task) && <TextResult task={task} title="AI 回复" onCopyResult={onCopyResult} />}
         <ol className="teamwork-card teamwork-steps">
           {task.steps.map((step, index) => (
             <li key={step.id} className={step.status}><StatusDot tone={findStepTone(step, task)} number={index + 1} size={24} /><span>{step.title}</span></li>

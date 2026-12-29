@@ -2803,6 +2803,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       if (!isPlainObjectMap(input) || Object.keys(input).length !== 1) return uiErr('INVALID_INPUT', '请选择有效的项目。')
+      if ('conversationId' in input) {
+        const owned = resolveOwnedConversation(input.conversationId, lease)
+        return owned.ok ? uiOk({ available: false }) : owned.error
+      }
       const folder = resolveProjectFolder(lease, input.projectId)
       return folder.ok ? uiOk({ available: folder.data !== null }) : folder
     },
@@ -4386,9 +4390,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
-    async forkConversationToCli(input: { readonly conversationId: string }) {
+    async forkConversationToCli(input: { readonly conversationId: string; readonly replacementId?: string }) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
+      if ('replacementId' in input) return uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到新的项目文件夹，请重新选择。')
       const lookup = resolveOwnedConversation(input.conversationId, lease)
       if (!lookup.ok) return lookup.error
       const entry = lookup.entry

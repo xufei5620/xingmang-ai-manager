@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { teamworkProviders, teamworkSamples, undoAll } from '../../fixtures/teamwork'
-import { countReturns, describeConsent, describeProgress, describeTask, describeUndone, findPrimaryTask, groupByStage, listReviewers, planUndo } from './task-state'
+import { countReturns, describeConsent, describeProgress, describeTask, describeUndone, findPrimaryTask, groupByStage, hasFileResult, listReviewers, planUndo } from './task-state'
 import type { TeamworkTask } from './types'
 
 function labels(tasks: ReadonlyArray<TeamworkTask>, reviewEnabled = true): ReadonlyArray<string> {
@@ -57,6 +57,16 @@ describe('teamwork task state', () => {
     const { webFinished } = teamworkSamples
     expect(findPrimaryTask(webFinished)?.id).toBe('page')
     expect(findPrimaryTask({ ...webFinished, tasks: webFinished.tasks.map((task) => task.id === 'page' ? { ...task, status: 'skipped' } : task) })?.id).toBe('test')
+  })
+
+  it('offers a file preview only for a completed file task or a recorded change', () => {
+    const { finished } = teamworkSamples
+    const [file] = finished.tasks
+    expect(hasFileResult({ tasks: [file], changes: [] })).toBe(true)
+    expect(hasFileResult({ tasks: [], changes: finished.changes })).toBe(true)
+    const summary = { ...file, artifact: undefined, resultSummary: '仅有摘要' }
+    expect(hasFileResult({ tasks: [summary, { ...file, status: 'skipped' }], changes: [] })).toBe(false)
+    expect(hasFileResult({ tasks: [{ ...summary, resultText: '原稿' }], changes: [] })).toBe(false)
   })
 
   it('never offers the worker or a tool that is not installed as the checker', () => {

@@ -5,6 +5,7 @@ import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
 import { countReturns, describeUndone, findProvider, hasPassedReview } from './task-state'
+import { hasTextResult } from './TextResult'
 import type { Teamwork, TeamworkEntry, TeamworkProvider, TeamworkRequest } from './types'
 
 export interface LogActions {
@@ -57,10 +58,13 @@ function CoordinatorEntryRow({ entry, teamwork, onOpenTask }: { entry: Coordinat
   if (!task) return null
   if (entry.kind === 'task-returned') return <TraceRow wrap icon="undo-2" text={`${task.title}已退回${provider ? ` ${provider.name}` : ''}：${entry.reason}`} />
   const undone = task.artifact?.undone
+  const textDelivery = hasTextResult(task) && Boolean(task.resultText?.trim())
+  const summary = textDelivery && task.resultSummary === task.resultText ? undefined : task.resultSummary
   return (
     <button type="button" className={classNames('teamwork-card', 'teamwork-delivery', undone && 'undone')} onClick={() => onOpenTask(task.id)}>
       {provider && <ProviderBadge name={provider.logo} />}
-      <span className="teamwork-fill"><b>{task.artifact?.name ?? task.title}</b><small>{undone ? '已撤销' : task.executionNotice ?? task.resultSummary}</small></span>
+      <span className="teamwork-fill"><b>{task.artifact?.name ?? task.title}</b><small>{undone ? '已撤销' : task.executionNotice ?? summary}</small></span>
+      {textDelivery && <small>查看原文</small>}
       <Icon name="chevron-right" size={16} />
     </button>
   )
@@ -113,17 +117,23 @@ export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick
   )
 }
 
-export function CompletedSummary({ teamwork, onOpenFolder, onSaveAsBot, onUndo, onRestore }: LogActions & { teamwork: Teamwork }) {
+export function CompletedSummary({ teamwork, onOpenFolder, textResult, onSaveAsBot, onUndo, onRestore }: LogActions & { teamwork: Teamwork; textResult?: { text?: string; missing?: string; onOpen(): void } }) {
   const tasks = teamwork.tasks.filter(({ status }) => status !== 'skipped')
   const passed = tasks.filter(hasPassedReview).length
   const hasDenial = tasks.some((task) => task.executionNotice)
   const checks = passed === tasks.length ? `${passed} 项检查全部通过`
     : hasDenial ? `${passed} 项检查通过，其他任务请查看记录` : `${passed} 项检查通过，${tasks.length - passed} 项未检查`
   const returns = countReturns(tasks)
+  const undoable = teamwork.changes.length > 0
+  const summary = teamwork.summary.filter((text) => text !== textResult?.text
+    && !(textResult?.missing && tasks.some((task) => task.resultText === text)))
   return (
     <>
-      {teamwork.summary.map((text) => <div key={text} className="teamwork-text loose">{text}</div>)}
-      <TraceRow icon="folder-check" text={`${hasDenial ? '查看文件夹' : '已保存到'} ${teamwork.folderLabel}`} onOpen={onOpenFolder} />
+      {summary.map((text) => <div key={text} className="teamwork-text loose">{text}</div>)}
+      {textResult && <TraceRow icon="file-text" text={textResult.missing ?? '查看结果'} onOpen={textResult.onOpen} />}
+      {(undoable || tasks.some((task) => task.artifact?.exists)) && (
+        <TraceRow icon="folder-check" text={`${hasDenial ? '查看文件夹' : '已保存到'} ${teamwork.folderLabel}`} onOpen={onOpenFolder} />
+      )}
       {teamwork.reviewEnabled && passed > 0 && <TraceRow icon="shield-check" text={checks} detail={returns > 0 ? `退回修改 ${returns} 次` : undefined} />}
       <ChangeActions teamwork={teamwork} onUndo={onUndo} onRestore={onRestore} onSaveAsBot={onSaveAsBot} />
     </>

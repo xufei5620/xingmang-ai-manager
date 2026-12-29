@@ -147,12 +147,13 @@ function CardForConversation({ conversation, toolName, now }: { conversation: To
   )
 }
 
-function CardForProject({ project: { name, path, loose, missing, total } }: { project: ToolProject }) {
+function CardForProject({ project: { name, parentName, path, loose, missing, total } }: { project: ToolProject }) {
   return (
     <>
       <b>{name}</b>
       {(loose || path !== undefined) && <span>{loose ? '没有指定文件夹的对话' : path}</span>}
-      {missing && <em className="gone"><Icon name="triangle-alert" size={14} />文件夹不存在</em>}
+      {path === undefined && parentName !== undefined && <span><Icon name="folder" size={14} />位于“{parentName}”</span>}
+      {missing && <em className="gone"><Icon name="triangle-alert" size={14} />文件夹不可用，可能已改名、移走或删除</em>}
       <span>{total} 条对话</span>
     </>
   )

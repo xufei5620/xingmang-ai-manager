@@ -547,6 +547,36 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
 
+  check('coding: install and open stays in the workbench and starts a single empty conversation after installation', async (page) => {
+    await enter(page)
+    const install = page.getByRole('button', { name: '安装并打开 DeepSeek' })
+    await install.evaluate((button) => { button.click(); button.click() })
+    assert.deepEqual(await page.evaluate(() => window.codeHost.installs), ['deepseek'])
+    assert.equal(await page.getByRole('button', { name: '正在安装 DeepSeek' }).isDisabled(), true)
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('code-host-preview')), null)
+    await page.evaluate(() => window.codeHost.finishInstall(true))
+    await cell(page, 'chat-1').waitFor()
+    assert.deepEqual(await cells(page), ['chat-1'])
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].conversations.map((item) => item.providerId)), ['dsh'])
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+  })
+
+  check('coding: install and open can be retried and a late install does not take over another section', async (page) => {
+    await enter(page)
+    const install = page.getByRole('button', { name: '安装并打开 DeepSeek' })
+    await install.click()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.installs), ['deepseek'])
+    await page.evaluate(() => window.codeHost.finishInstall(false))
+    await page.getByText(/请检查网络/).first().waitFor()
+    await install.click()
+    await page.getByRole('button', { name: '正在安装 DeepSeek' }).waitFor()
+    await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
+    await page.evaluate(() => window.codeHost.finishInstall(true))
+    await page.getByRole('textbox', { name: '输入任务' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.installs), ['deepseek', 'deepseek'])
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('code-host-preview')), null)
+  })
+
   check('coding: a tool that cannot be used right now says so everywhere and starts nothing', async (page) => {
     await enter(page)
     await enter(page, { fresh: false, query: '?claude-down' })

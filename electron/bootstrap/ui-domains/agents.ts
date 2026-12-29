@@ -49,6 +49,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     installs,
     readInstallDiskSpace: () => readInstallDiskSpace(environment.userDataDirectory),
     captureAccount: environment.captureAccount,
+    resolveConversationWorkspace: environment.resolveConversationWorkspace,
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
     ...(confirmElevatedInstall ? { confirmElevatedInstall } : {}),

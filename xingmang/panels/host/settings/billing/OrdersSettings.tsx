@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { settingTarget } from '../../../app/settings-search-context'
 import { uiOk } from '../result'
 import type { TopupOrder } from '../../../../core/billing-contract'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
@@ -9,6 +10,7 @@ import type { UiDomainApis } from '../../bridge'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { useLatestRequest } from '../../latest-request'
 import { countPages } from '../../../pages/settings/records/pagination'
+import { readResult } from '../../../pages/shared/read-result'
 import { settle, useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
@@ -58,13 +60,14 @@ function OrdersSettings(props: HostSettingsProps) {
   const today = useToday()
   const invoice: UiDomainApis['invoice'] | null = readyDomains.includes('invoice') ? domains.invoice : null
   const payments: UiDomainApis['payments'] | null = readyDomains.includes('payments') ? domains.payments : null
-  const load = useCallback(async () => {
-    const [orders, capabilities] = await Promise.all([readAllOrders(billing), billing.getCapabilities()])
-    if (!orders.ok) return orders
+  const load = useCallback(async (current: () => boolean) => {
+    const capabilities = await readResult(() => billing.getCapabilities())
     if (!capabilities.ok) return capabilities
+    const orders = await readAllOrders(billing, current)
+    if (!orders.ok) return orders
     return uiOk({ ...orders.data, siteId: capabilities.data.siteId })
   }, [billing])
-  const { data: loaded, refresh: refreshOrders, retry } = useLoaded(load)
+  const { data: loaded, refresh: refreshOrders, refreshFailure, retry } = useLoaded(load, { timeout: 'per-page' })
 
   const value = loaded.status === 'ready' ? loaded.value : null
   const knownOrders = useRef<readonly TopupOrder[]>([])
@@ -102,7 +105,9 @@ function OrdersSettings(props: HostSettingsProps) {
   const reported = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
   const overview = useMemo(() => reported && withholdRefundedOrders(reported, value?.orders ?? []), [reported, value])
 
-  const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')
+  const searchTarget = useContext(settingTarget)
+  const showInvoiceTab = intent ? intent.kind === 'invoice-order' || intent.kind === 'show-invoices' : searchTarget?.tab === 'invoices'
+  const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && showInvoiceTab ? 'invoices' : 'orders')
   const [target, setTarget] = useState(noTarget)
   const [filter, setFilter] = useState(intent?.kind === 'show-order' ? { ...defaultOrdersFilter, search: intent.tradeNo } : defaultOrdersFilter)
   const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)
@@ -111,13 +116,16 @@ function OrdersSettings(props: HostSettingsProps) {
   const nearby = filterOrders(orders, filter, today)
   const search = filter.search.trim()
   // 手上只有最近的那些，搜的单号又不在里面，才去站点找。历史账号的站点不认单号搜索，问了也没用。
-  const wanted = value?.partial && value.siteId === 'xm' && search !== '' && !orders.some(({ number }) => number.toUpperCase().includes(search.toUpperCase())) ? search : null
+  const wanted = !refreshFailure && value?.partial && value.siteId === 'xm' && search !== '' && !orders.some(({ number }) => number.toUpperCase().includes(search.toUpperCase())) ? search : null
   const { data: older, retry: retrySearch } = useOlderOrders(billing, wanted)
   const olderOrders = older.status === 'ready' ? older.value : []
   const filtered = wanted !== null && value ? filterOrders(toOrderRecords(olderOrders, value.siteId, resumable, overview?.orders), filter, today) : nearby
   // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
-  const data: OrdersData = loaded.status !== 'ready' ? loaded : older.status !== 'ready' ? older
+  // 到账后没能核实整份名单，就不能再按旧的待支付状态操作，也不能用旧的空列表说没有订单。
+  const data: OrdersData = loaded.status !== 'ready' ? loaded
+    : refreshFailure ? { status: 'failed', message: `之前的订单状态和合计尚未核实。${refreshFailure}` }
+    : older.status !== 'ready' ? older
     : { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: loaded.value.partial ? loaded.value.orders.length : undefined }
 
   // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。
@@ -187,7 +195,7 @@ function OrdersSettings(props: HostSettingsProps) {
       onContinuePayment={(order) => void continuePayment(order)}
       onOpenInvoice={openOrderInvoice}
       onCopy={(text) => copyText(text, showToast)}
-      onRetry={older.status === 'failed' ? retrySearch : retry}
+      onRetry={loaded.status === 'ready' && !refreshFailure && older.status === 'failed' ? retrySearch : retry}
     />
   )
 }

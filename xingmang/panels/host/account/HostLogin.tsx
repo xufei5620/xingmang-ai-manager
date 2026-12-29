@@ -4,6 +4,7 @@ import { LoginPage } from '../../pages/login/LoginPage'
 import type { LoginInitialState, LoginSavedAccount } from '../../pages/login/types'
 import type { UiWindowLinkTarget, XingmangUiBridgeApi } from '../bridge'
 import type { HostUiState } from '../host-state'
+import { useLoginNetworkDialog } from './LoginNetworkDialog'
 import { createLoginActions, describeFailure } from './login-actions'
 
 export interface HostLoginProps {
@@ -61,6 +62,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
 
 export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink, onRestartApp }: HostLoginProps) {
   const [start, setStart] = useState<LoginStart>()
+  const network = useLoginNetworkDialog(bridge.domains)
   const { capabilities } = host
   const site = capabilities?.accountKind ?? 'xingmang'
   const codeLoginEnabled = capabilities?.supportsVerificationCodeLogin ?? false
@@ -89,7 +91,7 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
   // 与兜底页一样，地址只决定入口显隐。已登录时添加账号也会用到这个页面。
   const canReturnToClassic = !returnTo && !host.authenticated && typeof window !== 'undefined'
     && new URLSearchParams(window.location.search).get('classic') === '1'
-  return (
+  const login = (
     <LoginPage
       {...actions}
       site={site}
@@ -114,10 +116,18 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
         if (result?.ok && !result.data.restarting) return 'cancelled'
         return { toast: result?.ok ? '正在切回经典界面' : '未切回经典界面，请重试' }
       } : undefined}
+      onOpenNetworkSettings={network.show}
+      networkNotice={network.notice}
       onContactSupport={() => onOpenLink('support')}
       onOpenWebsite={(purpose) => {
         if (purpose !== 'mailbox') onOpenLink(purpose === 'terms' || purpose === 'privacy' ? purpose : 'account-website')
       }}
     />
+  )
+  return (
+    <>
+      {login}
+      {network.dialog}
+    </>
   )
 }

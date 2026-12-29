@@ -21,6 +21,7 @@ export interface CodeDevice {
 
 export interface ToolsPageProps extends CodeFrameProps {
   projectId?: string
+  installing?: CodeToolId
   devices: ReadonlyArray<CodeDevice>
   deviceId: string
   view: CodeWindowView
@@ -94,9 +95,11 @@ export function ToolsPage(props: ToolsPageProps) {
               <div className="logo"><ProviderLogo name={logo} size={54} /></div>
               <b>{fullName}</b>
               <div className="actions">
-                {unavailable
-                  ? <Button disabled aria-label={`${name} 暂不可用`}>暂不可用</Button>
-                  : <Button aria-label={`${installed ? '打开' : '安装并打开'} ${name}`} onClick={() => props.onOpenTool(id)}>{installed ? '打开' : '安装并打开'}</Button>}
+                {props.installing === id
+                  ? <Button disabled aria-busy="true" aria-label={`正在安装 ${name}`}>安装中</Button>
+                  : unavailable
+                    ? <Button disabled aria-label={`${name} 暂不可用`}>暂不可用</Button>
+                    : <Button aria-label={`${installed ? '打开' : '安装并打开'} ${name}`} onClick={() => props.onOpenTool(id)}>{installed ? '打开' : '安装并打开'}</Button>}
                 {installed && desktopAppName && capabilities.desktopApps && !remote && <Button title={desktopAppName} aria-label={`打开 ${desktopAppName}`} onClick={() => props.onOpenDesktopApp(id)}>桌面端</Button>}
               </div>
             </article>

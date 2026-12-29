@@ -90,7 +90,7 @@ function installFakeBridge() {
       }),
       subscribe: listen('account'),
     },
-    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), listDrafts: record('listDrafts', readDrafts), saveDraft: async () => ok({ kept: true }), listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }), getConversationStatus: async () => ok({ items: [], tools: [] }), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
+    chat: { listProviders: async () => fail('UNSUPPORTED', '没有'), getToolColumnPreferences: async () => fail('UNSUPPORTED', '没有'), listDrafts: record('listDrafts', readDrafts), saveDraft: async () => ok({ kept: true }), listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }), getConversationStatus: async () => ok({ items: [], tools: [] }), listConversations: async () => ok({ items: [], nextCursor: null }), subscribe: quiet },
     window: {
       getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light' }),
       reportReady: async () => ok({ recorded: true }),
@@ -116,9 +116,13 @@ function installFakeBridge() {
             change({ prompts: disk.prompts.filter((item) => item.promptId !== promptId) })
             return ok(null)
           })),
-          savePrompt: record('savePrompt', writing(async (input) => {
+          savePrompt: record('savePrompt', writing(async ({ afterPromptId, ...input }) => {
+            const known = disk.prompts.find((item) => item.origin === 'mine' && item.text === input.text)
+            if (known) return ok(known)
             const saved = { ...input, origin: 'mine', favorite: true, promptId: crypto.randomUUID() }
-            change({ prompts: [saved, ...disk.prompts] })
+            const prompts = [...disk.prompts]
+            prompts.splice(prompts.findIndex((item) => item.promptId === afterPromptId) + 1, 0, saved)
+            change({ prompts })
             return ok(saved)
           })),
           getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
@@ -172,7 +176,7 @@ function installFakeBridge() {
           subscribe: listen('closeWindow'),
         },
         storage: {
-          getState: async () => ok(folderSnapshot()),
+          getState: async () => disk.folderReadFails ? fail('UNAVAILABLE', '暂时读不到素材目录') : ok(folderSnapshot()),
           recheck: record('recheck', async () => { setFolder(disk.gone === 'lost' ? { folder: 'unavailable' } : {}); return ok(folderSnapshot()) }),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
           browseForPlace: async () => ok(null),
@@ -479,6 +483,21 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.locator('[data-node]').count(), 1)
   })
 
+  check('a failed canvas folder read shows its cause and retries without reopening the page', async (page) => {
+    await openHost(page, { folder: 'missing', folderReadFails: true })
+    await openCanvas(page)
+    const view = folderPage(page)
+    await view.getByText('暂时读不到素材目录').waitFor()
+    await view.getByRole('heading', { name: '未能读取素材文件夹' }).waitFor()
+    assert.equal(await view.getByText('正在检查素材文件夹').count(), 0)
+    assert.equal(await view.getByText('正在读取').count(), 0)
+    await page.evaluate(() => window.fakeHost.change({ folderReadFails: false }))
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByRole('heading', { name: '先选好素材文件夹' }).waitFor()
+    await view.getByRole('button', { name: '选择位置' }).waitFor()
+    assert.equal(await view.getByText('暂时读不到素材目录').count(), 0)
+  })
+
   check('the canvas asks for a folder before anything can be drawn, and opens once there is one', async (page) => {
     await openHost(page, { folder: 'missing' })
     await openCanvas(page)
@@ -496,6 +515,88 @@ export default function register({ check, open, visit }) {
     await cards(page).nth(1).click()
     await words(page).getByText('第一块').waitFor()
   })
+
+  check('a copied canvas selection survives a standard clipboard round trip and reopening a crowded board', async (page) => {
+    const place = 'C 盘 · 星芒AI素材'
+    const project = (projectId, nodes, edges = []) => ({
+      projectId, place, name: projectId, updatedAt: '2026-12-26T02:00:00.000Z', document: { nodes, edges },
+    })
+    const note = { id: 'note', kind: 'text', title: '文字', text: '蓝色 & <海报>\n一张', x: 0, y: 0, width: 264, height: 120 }
+    const photo = { id: 'photo', kind: 'image', title: '图片', assetId: 'product', x: 350, y: 10, width: 240, height: 180 }
+    const crowded = Array.from({ length: 84 }, (_, i) => ({ ...note, id: `old-${i}`, x: i * 28, y: i * 28 }))
+    await openHost(page, { place, projects: [
+      project('画布 1', crowded), project('画布 2', [note, photo], [{ id: 'link', from: note.id, to: photo.id }]),
+    ] })
+    await openCanvas(page)
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 2' }).click()
+    await page.locator('[data-node="note"]').click()
+    await page.keyboard.press('ControlOrMeta+a')
+    // 经系统剪贴板中转，丢掉应用自己的格式，保留标准格式。
+    await page.evaluate(() => document.addEventListener('copy', (event) => event.clipboardData.clearData('application/x-xingmang-board'), { once: true }))
+    await page.keyboard.press('ControlOrMeta+c')
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 1' }).click()
+    await page.locator('[data-node="old-83"]').waitFor({ state: 'attached' })
+    await page.locator('.canvas-board').focus()
+    await page.keyboard.press('ControlOrMeta+v')
+    assert.equal(await page.locator('[data-node].selected').count(), 2)
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 86)
+    const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document)
+    const [left, right] = saved.nodes.slice(-2)
+    assert.deepEqual([left.text, left.width, left.height, right.assetId], [note.text, note.width, note.height, photo.assetId])
+    assert.deepEqual([right.x - left.x, right.y - left.y], [350, 10])
+    assert.deepEqual(saved.edges.map(({ from, to }) => [from, to]), [[left.id, right.id]])
+    await reopen(page)
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 1' }).click()
+    await page.locator('[data-edge]').waitFor({ state: 'attached' })
+    assert.equal(await page.locator('[data-node]').count(), 86)
+  })
+
+  for (const viaLibrary of [true, false]) {
+    check(`canvas drops the old deletion notice when switching via ${viaLibrary ? 'all boards' : 'a recent board'} and undoing`, async (page) => {
+      const place = 'C 盘 · 星芒AI素材'
+      const project = (projectId) => ({
+        projectId, place, name: projectId, updatedAt: '2026-12-26T02:00:00.000Z',
+        document: {
+          nodes: ['left', 'right'].map((id, index) => ({
+            id, kind: 'text', title: '文字', text: id, x: index * 340, y: 0, width: 200, height: 120,
+          })),
+          edges: [{ id: 'link', from: 'left', to: 'right' }],
+        },
+      })
+      await openHost(page, { place, projects: [project('画布甲'), project('画布乙')] })
+      await openCanvas(page)
+      await allBoards(page).click()
+      await cards(page).filter({ hasText: '画布甲' }).click()
+      const left = page.locator('[data-node="left"]')
+      const right = page.locator('[data-node="right"]')
+      const notice = page.locator('.xm-toast', { hasText: '已删除' })
+      await left.click()
+      const x = () => left.evaluate((item) => item.offsetLeft)
+      const start = await x()
+      await page.keyboard.press('ArrowRight')
+      await page.keyboard.press('Delete')
+      await notice.getByRole('button', { name: '撤销' }).waitFor()
+      assert.equal(await left.count(), 0)
+      if (viaLibrary) {
+        await allBoards(page).click()
+        await cards(page).filter({ hasText: '画布甲' }).click()
+      } else {
+        await page.locator('.canvas-recent', { hasText: '画布乙' }).click()
+        await left.waitFor()
+        await page.locator('.canvas-recent', { hasText: '画布甲' }).click()
+        await left.waitFor({ state: 'detached' })
+      }
+      await right.click()
+      if (viaLibrary) await page.keyboard.press('Control+z')
+      else await page.locator('.canvas-board-header').getByRole('button', { name: '撤销' }).click()
+      assert.equal(await x(), start + 4)
+      assert.equal(await page.locator('[data-edge="link"]').count(), 1)
+      assert.equal(await notice.count(), 0)
+    })
+  }
 
   check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
     await openHost(page, { full: true })
@@ -1475,11 +1576,15 @@ export default function register({ check, open, visit }) {
       await undo.click()
       await card('雨巷').waitFor()
       await card('山水').waitFor()
-      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }) => [{ title, text, category }]))
+      const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).prompts)
+      assert.deepEqual(saved.map(({ title }) => title), ['雨巷', '山水'])
+      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }, index) =>
+        [{ title, text, category, ...(index ? { afterPromptId: saved[0].promptId } : {}) }]))
       await reopen(page)
       await library.click()
       for (const { title } of prompts) await card(title).waitFor()
       assert.equal(await page.locator('.canvas-prompts .canvas-card').count(), 2)
+      assert.deepEqual(await page.locator('.canvas-prompts .canvas-card b').allTextContents(), ['雨巷', '山水'])
     })
   }
 
@@ -1531,6 +1636,55 @@ export default function register({ check, open, visit }) {
     await first.waitFor()
     assert.equal(await assistant.locator('.canvas-assistant-prompt').count(), 2)
     assert.equal(await page.locator('[data-node]').count(), 0)
+  })
+
+  const library = (page) => page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+  const undoPrompt = (page) => page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+  const promptTitles = ['雪山', '野花', '晴空']
+  async function removeMiddlePrompt(page) {
+    const prompts = promptTitles.map((title) => ({ promptId: crypto.randomUUID(), title, text: title + '水彩', category: '我的', origin: 'mine', favorite: true }))
+    prompts.push({ promptId: 'orange', title: '暖橙水果', text: '暖橙背景，橙子切片', category: '商品图', origin: 'official', favorite: false })
+    await openHost(page, { prompts })
+    await openCanvas(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).getByRole('button', { name: '删除提示词' }).click()
+    await undoPrompt(page).waitFor()
+  }
+
+  check('undo restores an own prompt in place after reloading the library and keeps it on reopening', async (page) => {
+    await removeMiddlePrompt(page)
+    await allBoards(page).click()
+    await library(page).click()
+    const titles = page.locator('.canvas-prompts .canvas-card b')
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).waitFor({ state: 'detached' })
+    assert.deepEqual(await titles.allTextContents(), ['雪山', '晴空', '暖橙水果'])
+    await undoPrompt(page).click()
+    const restored = page.locator('.canvas-prompts .canvas-card', { hasText: '野花水彩' }).getByRole('button', { name: '删除提示词' })
+    await restored.waitFor({ timeout: 5_000 })
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+    assert.equal((await called(page, 'savePrompt')).length, 1)
+    await reopen(page)
+    await library(page).click()
+    await restored.waitFor()
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+  })
+
+  check('undo for an own prompt cannot save it after an account switch or a window restart', async (page) => {
+    await removeMiddlePrompt(page)
+    await page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.locator('.composer').waitFor()
+    assert.equal(await undoPrompt(page).count(), 0)
+    assert.deepEqual(await called(page, 'savePrompt'), [])
+
+    await removeMiddlePrompt(page)
+    await reopen(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    assert.equal(await undoPrompt(page).count(), 0)
+    assert.deepEqual(await page.locator('.canvas-prompts b').allTextContents(), ['雪山', '晴空', '暖橙水果'])
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {

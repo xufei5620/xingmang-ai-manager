@@ -99,6 +99,14 @@ export const missingTalks: SampleTalks = lay([
   project('pottery', '陶艺课网站', [], 8),
 ], pinnedInCodex)
 
+export const twinTalks: SampleTalks = lay([
+  project('orders', '进货表整理', ['合并订单与退货记录', '按供应商拆分明细'], 12, { parentName: '2026 年', path: undefined }),
+  project('orders-old', '进货表整理', [['核对去年的进货单', { unread: true }]], 5, { parentName: '2025 年归档', path: undefined }),
+  project('rebate', '2026 年第四季度经销商返利核算', [], 3, { parentName: '华东区', path: undefined }),
+  project('rebate-south', '2026 年第四季度经销商返利核算', [], 4, { parentName: '华南区与西南区合并后的资料', path: undefined }),
+  project(looseId, '未选择文件夹', [], 6),
+])
+
 /** 照主程序那样，从同一份对话排出“按时间”的一列。 */
 export function toToolConversations({ pinned, projects }: SampleTalks): ToolConversations {
   const recent = [...pinned, ...projects.flatMap(({ conversations }) => conversations)].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))

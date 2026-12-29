@@ -21,6 +21,15 @@ function installFakeBridge() {
   ]
   /** `setup.held` 里写的那个调用先不回话，等用例说放行。 */
   let release = () => undefined
+  // 只快进这一页的读取期限。等重试成功后再放行旧请求，确认它不能盖掉新的内容。
+  if (setup.stalledRead) {
+    const schedule = window.setTimeout.bind(window)
+    window.setTimeout = (callback, ms, ...args) => schedule(callback, ms === 15_000 ? 100 : ms, ...args)
+  }
+  const read = (name, result) => {
+    if (setup.stalledRead !== name) return result
+    return new Promise((resolve) => { release = () => resolve(fail('UNAVAILABLE', '旧的读取失败')) })
+  }
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
     if (setup.held === name) await new Promise((resolve) => { release = resolve })
@@ -91,7 +100,7 @@ function installFakeBridge() {
     },
     account: {
       getSession: async () => ok(session()),
-      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : ok(profile()),
+      getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : read('profile', ok(profile())),
       getRememberedLogin: async () => {
         if (setup.rememberedReadFails) return fail('SERVER_ERROR', '暂时读不到')
         if (!remembered) return record('readAfterClear', () => ok({ identifier: null, hasStoredCredential: false }))()
@@ -119,7 +128,10 @@ function installFakeBridge() {
       }),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
-      listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
+      listSavedAccounts: async () => {
+        if (setup.accountsFail) return fail('UNAVAILABLE', '已保存的账号暂时打不开')
+        return setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts)
+      },
       removeSavedAccount: record('removeAccount', async ({ savedAccountId }) => {
         savedAccounts = savedAccounts.filter((entry) => entry.savedAccountId !== savedAccountId)
         return ok({ removed: true })
@@ -144,6 +156,7 @@ function installFakeBridge() {
     },
     chat: {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
+      getToolColumnPreferences: async () => fail('UNSUPPORTED', '没有'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: setup.drafts ?? [] }),
       saveDraft: async () => ok({ kept: true }),
       listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }),
@@ -177,8 +190,17 @@ function installFakeBridge() {
       list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         deviceData: {
-          getStorageUsage: async () => ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
-          cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
+          getStorageUsage: record('getStorageUsage', async () => {
+            if (setup.usageFails) return fail('UNAVAILABLE', '暂时无法计算占用空间')
+            if (reclaimable === 0 && setup.stalledRead === 'usageAfterClean') await new Promise((resolve) => { release = resolve })
+            return ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] })
+          }),
+          cleanUp: record('cleanUp', async () => {
+            const freedBytes = reclaimable
+            reclaimable = 0
+            if (setup.usageFailsAfterClean) setup.usageFails = true
+            return ok({ freedBytes })
+          }),
           listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
@@ -251,7 +273,7 @@ function installFakeBridge() {
           subscribe: listen('closeWindow'),
         },
         settings: {
-          getSettings: async () => ok(snapshot),
+          getSettings: async () => read('settings', ok(snapshot)),
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
             if (setup.saveFails) return fail('SAVE_FAILED', setup.saveFailureMessage ?? '设置未能保存，请稍后重试。')
@@ -267,12 +289,20 @@ function installFakeBridge() {
             }
             return ok(snapshot)
           }),
-          saveInstructions: record('saveInstructions', async ({ text }) => { setSnapshot({ ...snapshot, instructions: text }); return ok(snapshot) }),
+          saveInstructions: record('saveInstructions', async ({ text }) => {
+            setSnapshot({ ...snapshot, instructions: text })
+            if (!setup.partialInstructions) return ok(snapshot)
+            setup.partialInstructions = false
+            return fail('PARTLY_APPLIED', '已保存，但未能写入 Codex，请检查后重试')
+          }),
           chooseWorkFolder: record('chooseFolder', async () => { setSnapshot({ ...snapshot, workFolderName: '示例项目' }); return ok({ status: 'chosen', snapshot }) }),
           subscribe: listen('settings'),
         },
         storage: {
-          getState: async () => ok(folder),
+          getState: async () => {
+            if (!setup.folderReadFails || setup.networkBack) return ok(folder)
+            return fail('UNAVAILABLE', '暂时读不到素材目录')
+          },
           listPlaces: async () => ok([
             { placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null },
             { placeId: 'place-c', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', availableBytes: 38 * 1024 ** 3, onSystemDisk: true, syncedBy: null, current: folder.state === 'ready' },
@@ -298,8 +328,15 @@ function installFakeBridge() {
       }),
     },
   }
+  function reconnect() {
+    setup.stalledRead = undefined
+    setup.profileFails = false
+    setup.usageFails = false
+    setup.backupsFail = false
+    setup.accountsFail = false
+  }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
-  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, setEntries, holdAccessRefresh, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, requestConversation, setFolder, setUpdate, setEntries, holdAccessRefresh, networkBack: () => { setup.networkBack = true }, reconnect }
 }
 
 export default function register({ check, open, visit }) {
@@ -326,6 +363,49 @@ export default function register({ check, open, visit }) {
   /** 确认按钮画出来半秒以后才收。在页面里数，机器慢、画得晚也一样准。 */
   const readTheQuestion = (page) => page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))) }))
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+
+  check('global search opens a loaded setting without changing it and excludes unavailable settings', async (page) => {
+    await openHost(page, { unavailable: ['launchAtLogin'], capabilities: { supportsLoginDevices: false } })
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    const input = search.getByRole('combobox')
+    await input.fill('记住密码')
+    assert.equal(await search.getByRole('option', { name: /记住密码/ }).count(), 1)
+    for (const query of ['电脑操控', '开机启动', '登录设备', '企业网络证书']) {
+      await input.fill(query)
+      assert.equal(await search.getByRole('option').count(), 0, query)
+    }
+    await input.fill('记住密码')
+    await input.press('Enter')
+    const hit = settings(page).locator('.xm-setting-hit')
+    await hit.waitFor()
+    assert.match(await hit.innerText(), /这台电脑已记住密码/)
+    assert.equal(await hit.getByRole('switch').count(), 0)
+    await hit.getByRole('button', { name: '清除已记住的密码' }).waitFor()
+    assert.deepEqual(await called(page, 'clearRemembered'), [])
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('Control+,')
+    await settings(page).getByRole('heading', { name: '账号资料' }).waitFor()
+    assert.equal(await hit.count(), 0)
+  })
+
+  check('settings search excludes unregistered domains and disabled notification details', async (page) => {
+    await openHost(page, { domains: ['settings', 'deviceData'] })
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('dialog', { name: '搜索' })
+    const input = search.getByRole('combobox')
+    for (const query of ['账号资料', '记住密码', 'API Key', '发票抬头', '素材文件夹', '版本更新', '余额充值']) {
+      await input.fill(query)
+      assert.equal(await search.getByRole('option').count(), 0, query)
+    }
+    await input.fill('桌面通知')
+    await input.press('Enter')
+    const dialog = settings(page)
+    await dialog.getByRole('switch', { name: '桌面通知' }).click()
+    await dialog.getByRole('switch', { name: '任务中断' }).waitFor({ state: 'detached' })
+    await dialog.getByPlaceholder('搜索设置').fill('任务中断')
+    await dialog.getByText('没有相关设置').waitFor()
+  })
 
   check('the profile shows the account and renames it', async (page) => {
     await openSettings(page)
@@ -383,6 +463,23 @@ export default function register({ check, open, visit }) {
     assert.equal(await clear.isEnabled(), true)
     assert.equal(await settings(page).getByText(/下次登录时勾选/).count(), 0)
   })
+
+  for (const stalledRead of ['profile', 'settings']) {
+    check(`a stalled ${stalledRead} read can be retried without a late failure taking over`, async (page) => {
+      await openSettings(page, { stalledRead }, stalledRead === 'profile' ? undefined : '通用设置')
+      await settings(page).getByRole('alert').filter({ hasText: '读取超时' }).waitFor()
+      await page.evaluate(() => window.fakeHost.reconnect())
+      await settings(page).getByRole('button', { name: '重试' }).click()
+      const ready = settings(page).getByText(stalledRead === 'profile' ? 'demo@example.com' : '关闭窗口时').first()
+      await ready.waitFor()
+      await page.evaluate(() => {
+        window.fakeHost.release()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await ready.isVisible(), true)
+      assert.equal(await settings(page).getByText('旧的读取失败').count(), 0)
+    })
+  }
 
   check('a profile that could not be read can be read again', async (page) => {
     await openSettings(page, { profileFails: true })
@@ -960,6 +1057,25 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: limit }]])
   })
 
+  check('partly applied instructions can be written again without editing or automatic resubmission', async (page) => {
+    await openSettings(page, { partialInstructions: true }, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const dialog = page.getByRole('dialog', { name: '自定义指令' })
+    const text = dialog.getByRole('textbox', { name: '自定义指令' })
+    const draft = '保留我的写作习惯'
+    await text.fill(draft)
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByText('已保存，但未能写入 Codex', { exact: false }).waitFor()
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: draft }]])
+    assert.equal(await dialog.getByRole('button', { name: '重试写入' }).count(), 1)
+    assert.equal(await text.inputValue(), draft)
+    await dialog.getByRole('button', { name: '重试写入' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'saveInstructions'), [[{ text: draft }], [{ text: draft }]])
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    assert.equal(await dialog.getByRole('button', { name: '保存' }).isDisabled(), true)
+  })
+
   check('instructions half written are asked about before the settings close', async (page) => {
     await openSettings(page, {}, '对话偏好')
     const editor = page.getByRole('dialog', { name: '自定义指令' })
@@ -1535,6 +1651,26 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'removeAccess'), [])
   })
 
+  check('a failed folder read stops loading and retries just the folder', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'], folderReadFails: true }, '数据隐私')
+    const view = settings(page)
+    await view.getByText('暂时读不到素材目录').waitFor()
+    assert.equal(await view.getByText('正在读取', { exact: true }).count(), 0)
+    await page.evaluate(() => window.fakeHost.networkBack())
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByRole('button', { name: '打开素材文件夹' }).waitFor()
+    assert.equal(await view.getByText('暂时读不到素材目录').count(), 0)
+    assert.equal((await called(page, 'chooseStorage')).length, 0)
+  })
+
+  check('a newer folder event clears an earlier read failure without a retry', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'], folderReadFails: true }, '数据隐私')
+    await settings(page).getByText('暂时读不到素材目录').waitFor()
+    await page.evaluate(() => window.fakeHost.setFolder({ state: 'ready' }))
+    await settings(page).getByRole('button', { name: '打开素材文件夹' }).waitFor()
+    assert.equal(await settings(page).getByText('暂时读不到素材目录').count(), 0)
+  })
+
   check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {
     await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
     const clean = settings(page).getByRole('button', { name: '清理重复的旧副本' })
@@ -1568,6 +1704,37 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
   })
 
+  for (const [problem, setup, message] of [
+    ['times out', { stalledRead: 'usageAfterClean' }, '读取超时'],
+    ['fails', { usageFailsAfterClean: true }, '暂时无法计算占用空间'],
+  ]) {
+    check(`storage cleanup hides the old amount when the next read ${problem} and retry only reads`, async (page) => {
+      await openSettings(page, setup, '数据隐私')
+      const storage = settings(page).locator('.settings-storage')
+      const clean = storage.getByRole('button', { name: /^清理 / })
+      await clean.click()
+      await page.getByText('已清理 1.1 GB').waitFor()
+      assert.equal(await clean.count(), 0)
+      assert.doesNotMatch(await storage.innerText(), /1\.1 GB|可清理\s*0 MB/)
+      const failure = storage.getByRole('alert').filter({ hasText: message })
+      await failure.waitFor()
+      // 清理后那次计算超时才返回 0，不能再拿它替换重试入口。
+      await page.evaluate(() => {
+        window.fakeHost.reconnect()
+        window.fakeHost.release()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await failure.isVisible(), true)
+      assert.equal(await clean.count(), 0)
+      const reads = (await called(page, 'getStorageUsage')).length
+      await storage.getByRole('button', { name: '重试' }).click()
+      await storage.getByText(/^可清理\s*0 MB$/).waitFor()
+      assert.equal((await called(page, 'getStorageUsage')).length, reads + 1)
+      assert.equal(await clean.count(), 0)
+      assert.deepEqual(await called(page, 'cleanUp'), [[]])
+    })
+  }
+
   check('a slow second click on restore still stops at the question', async (page) => {
     await openSettings(page, {}, '数据隐私')
     await settings(page).getByRole('button', { name: '查看备份' }).click()
@@ -1597,6 +1764,37 @@ export default function register({ check, open, visit }) {
     await readTheQuestion(page)
     assert.equal(await dialog.getByText('此备份使用账号 lin 的 API Key').count(), 1)
     assert.equal((await called(page, 'restoreBackup')).length, 0)
+  })
+
+  check('storage usage and backups can be retried independently without cleaning or restoring', async (page) => {
+    await openSettings(page, { usageFails: true, backupsFail: true }, '数据隐私')
+    const view = settings(page)
+    await view.getByText('暂时无法计算占用空间').waitFor()
+    await view.getByText('暂时无法读取备份').waitFor()
+    assert.equal(await view.getByRole('button', { name: '重试', exact: true }).count(), 2)
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await view.locator('.settings-storage').getByRole('button', { name: '重试' }).click()
+    await view.getByRole('button', { name: '清理 1.1 GB', exact: true }).waitFor()
+    assert.equal(await view.locator('.settings-storage-legend').getByText(/^可清理\s*1\.1 GB$/).count(), 1)
+    assert.equal(await view.getByText('暂时无法读取备份').count(), 1)
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByText('最近备份', { exact: false }).waitFor()
+    assert.equal(await view.getByRole('button', { name: '重试', exact: true }).count(), 0)
+    for (const action of ['cleanUp', 'createBackup', 'restoreBackup']) assert.deepEqual(await called(page, action), [])
+  })
+
+  check('a failed saved account list can be retried without switching accounts', async (page) => {
+    await openHost(page, { accountsFail: true })
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const failure = page.getByRole('alert').filter({ hasText: '已保存的账号暂时打不开' })
+    await failure.waitFor()
+    assert.equal(await failure.getByRole('button', { name: '重试' }).count(), 1)
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await failure.getByRole('button', { name: '重试' }).click()
+    await page.getByRole('button', { name: '移除账号 小林' }).waitFor()
+    assert.equal(await failure.count(), 0)
+    assert.deepEqual(await called(page, 'switchAccount'), [])
   })
 
   check('removing a saved account asks which one first, and a double click removes nothing', async (page) => {
@@ -1712,6 +1910,9 @@ export default function register({ check, open, visit }) {
     await panel.getByText('没有相关设置').waitFor()
     await search.fill('日志')
     await panel.getByRole('button', { name: '数据隐私', exact: true }).waitFor()
+    await panel.getByRole('button', { name: '运行日志', exact: true }).click()
+    await panel.locator('.xm-setting-hit').getByRole('button', { name: '查看运行日志' }).waitFor()
+    assert.deepEqual(await called(page, 'openLogs'), [])
     assert.equal((await called(page, 'readLicenses')).length, 0)
   })
 

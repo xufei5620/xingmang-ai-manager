@@ -21,13 +21,15 @@ import {
   createStarterWorkspaceWithFallback,
   inspectWorkspaceWritable,
   shouldCheckWorkspaceWritable,
+  shouldNoteReadOnlyWorkspace,
 } from '../../documents-fallback'
 import { cliCatalog, isActiveProviderId, type ProviderId } from '../../catalog'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolLaunchOffMessage } from '../../remote-features'
-import type { CliLaunchMode, CliLaunchResult } from '../../system-service'
+import type { CliLaunchMode, CliLaunchResult, CodexDesktopLaunchMode, VerifiedLaunchProject } from '../../system-service'
 import { staleAccountMessage, type AccountWorkGate } from '../../account-work-gate'
 import type { ProviderSessionResumeTarget } from '../../provider-sessions'
+import { requiredWorkspacePath } from '../parsers/common'
 import {
   parseChooseWorkspaceOptions,
   parseCliLaunchMode,
@@ -65,7 +67,7 @@ export interface LaunchWorkspaceGuard {
   confirmNewLaunchWorkspace(event: IpcMainInvokeEvent, workspace: string): Promise<string | null>
 }
 
-export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceGuard {
+export function registerLaunchHandlers(ctx: IpcHandlerContext) {
   const { options, registerTrustedHandler, service, externalShell } = ctx
   function documentsDirectory(): string | null {
     if (!options.documentsDirectory) return path.join(os.homedir(), 'Documents')
@@ -366,18 +368,19 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
     if (!shouldCheckWorkspaceWritable(sensitivity, writeCheckPlatform)) {
       return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
     }
-    return launchIfWritable(event, provider, target, launchMode, resumeSessionId, accountWork)
+    return launchIfWritable(event, provider, target, launchMode === 'new', accountWork,
+      workspace => launchProviderWith(provider, workspace, launchMode, resumeSessionId, accountWork))
   }
   // 受控文件夹访问、安全软件的文档保护开着时，工具照样起得来，但 AI 一改文件就是一串
   // 英文 EPERM，客户只看到「说改了但文件没变」。以前写信任、生成 AGENTS.md 失败只记一条
   // warn（system-service.ts），这里在打开前先试写一次，写不进就先说一句。
   async function launchIfWritable(
     event: IpcMainInvokeEvent,
-    provider: ProviderId,
+    provider: ProviderId | 'codex-desktop',
     target: string,
-    launchMode: CliLaunchMode,
-    resumeSessionId: string | null,
+    allowCreate: boolean,
     accountWork: LaunchAccountWork | undefined,
+    open: (workspace: string) => Promise<CliLaunchResult>,
   ) {
     const startedAt = Date.now()
     const writability = await inspectWorkspaceWritable(target, options.workspaceWriteCheck ? { probe: options.workspaceWriteCheck.probe } : {})
@@ -389,13 +392,14 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
         : '打开前试写了选中的文件夹', { provider, result: writability, durationMs: Date.now() - startedAt })
     assertLaunchAccountCurrent(accountWork)
     // 盘本身只读（光盘、写保护的 U 盘）不是受控文件夹访问，下面那一问的原因对不上：不拦，打开后首页说一句（D17）。
-    if (writability === 'read-only') {
-      const result = await launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+    if (writability === 'read-only' || (writability === 'denied' && provider === 'codex-desktop'
+      && (options.workspaceWriteCheck?.platform ?? process.platform) !== 'win32')) {
+      const result = await open(target)
       return { ...result, workspaceReadOnly: true }
     }
-    if (writability !== 'denied') return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+    if (writability !== 'denied') return open(target)
     const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const prompt = buildWorkspaceNotWritablePrompt({ allowCreate: launchMode === 'new' })
+    const prompt = buildWorkspaceNotWritablePrompt({ allowCreate })
     const messageBoxOptions = {
       type: 'warning' as const,
       title: prompt.title,
@@ -411,10 +415,10 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
       : await dialog.showMessageBox(messageBoxOptions)
     if (answer.response === prompt.continueIndex) {
       options.runtimeLog.log('info', 'config', 'workspace.write-check.continued', '文件夹不让写入，用户仍然照常打开', { provider })
-      return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+      return open(target)
     }
     let replacement: string | null = null
-    if (answer.response === prompt.createIndex) {
+    if (allowCreate && answer.response === prompt.createIndex) {
       replacement = await createStarterWorkspaceOrExplain(parentWindow, '接下来会重新打开文件夹选择窗口，可以自己选一个能写的文件夹。')
       if (replacement === null) replacement = await pickWorkspace(parentWindow)
     }
@@ -425,7 +429,47 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
     }
     consumeConfirmedSensitiveWorkspace(replacement)
     await rememberWorkspace(replacement)
-    return launchProviderWith(provider, replacement, launchMode, null, accountWork)
+    return open(replacement)
+  }
+  // 旧对话的「打开原版」只在主进程里调用，旧 IPC 仍只接收它原来的参数。这里是新开工具，
+  // 不按目录续接最近的一条。文件夹绑定在这条记录上，提醒里也不能改选或另建。
+  async function launchProject(
+    event: IpcMainInvokeEvent,
+    toolId: 'codex' | 'claude' | 'codex-desktop',
+    mode: CodexDesktopLaunchMode,
+    project: VerifiedLaunchProject,
+  ): Promise<CliLaunchResult> {
+    const workspace = requiredWorkspacePath(project.workspace, process.platform)
+    if (workspace !== project.workspace) throw new Error('项目文件夹路径格式错误')
+    const feature = toolId === 'codex-desktop' ? 'launch:codexDesktop' : `launch:${toolId}` as const
+    const message = toolLaunchOffMessage(toolId === 'codex-desktop' ? 'Codex 桌面端' : cliCatalog[toolId].name)
+    return launchForClickedAccount(async accountWork => {
+      async function verify(): Promise<void> {
+        assertLaunchAccountCurrent(accountWork)
+        await options.remoteFeatures?.assertOn(feature, message)
+        await project.verify()
+        assertLaunchAccountCurrent(accountWork)
+      }
+      await verify()
+      const sensitivity = classifyLocalWorkspace(workspace)
+      if (sensitivity) {
+        const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
+        if (await askAboutSensitiveWorkspace(parent, sensitivity, false) !== 'continue') return { declined: true }
+        await verify()
+      }
+      async function open(): Promise<CliLaunchResult> {
+        await verify()
+        if (toolId !== 'codex-desktop') return service.launchProvider(toolId, workspace, 'new', null, accountWork, verify)
+        await service.launchCodexDesktop(mode, event.sender, { accountWork, project: { workspace, verify } })
+        return {}
+      }
+      const platform = options.workspaceWriteCheck?.platform ?? process.platform
+      if (shouldCheckWorkspaceWritable(sensitivity, platform)
+        || (toolId === 'codex-desktop' && shouldNoteReadOnlyWorkspace(sensitivity, platform))) {
+        return launchIfWritable(event, toolId, workspace, false, accountWork, open)
+      }
+      return open()
+    })
   }
   registerTrustedHandler('desktop:launch-codex', (event, mode: unknown) => {
     const launchMode = parseDesktopLaunchMode(mode)
@@ -459,5 +503,5 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceG
     await rememberWorkspace(replacement)
     return replacement
   }
-  return { confirmNewLaunchWorkspace }
+  return { confirmNewLaunchWorkspace, launchProject }
 }

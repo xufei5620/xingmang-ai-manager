@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 /** 点了按钮以后的结果。`field` 是要标红的那一格。 */
-export type SettingsActionResult = { ok: true } | { ok: false; message: string; field?: string }
+export type SettingsActionResult = { ok: true } | { ok: false; message: string; field?: string; partlyApplied?: boolean }
 
 const unknownFailure: SettingsActionResult = { ok: false, message: '操作未完成，请稍后重试' }
 

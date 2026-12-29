@@ -3,6 +3,7 @@ import type { OpenFeatures } from '../app/features'
 import { settleSelection } from '../pages/home/composer-state'
 import type { ComposerSelection } from '../pages/home/types'
 import { ToolLayout } from '../pages/tool-column/ToolLayout'
+import { nameProject } from '../pages/tool-column/tool-column-view'
 import { ToolStart } from '../pages/tool-column/ToolStart'
 import type { ConversationOrder, ToolConversation, ToolConversations, ToolProject } from '../pages/tool-column/types'
 import type { BackTarget } from '../ui/BackButton'
@@ -99,7 +100,8 @@ export function ToolPreview({ scene, openFeatures, back, onShowAll, onNotify }: 
     onNotify({ text: '已从列表移除' })
   }
 
-  const folders = mine.projects.filter(({ loose, missing }) => !loose && !missing).map(({ id, name }) => ({ id, name }))
+  const startProject = mine.projects.find(({ id }) => id === startingIn)
+  const folders = mine.projects.filter(({ id, loose, missing }) => !loose && !missing && id !== startingIn).map((project) => ({ id: project.id, name: nameProject(project) }))
   return (
     <ToolLayout
       tool={tool}
@@ -149,13 +151,14 @@ export function ToolPreview({ scene, openFeatures, back, onShowAll, onNotify }: 
         ? <ConversationPreview key={`${toolId}:${active.id}`} scenario={{ ...openedConversation, provider: toolId, title: active.title }} openFeatures={openFeatures} header={{ ...header, folder: active.projectName === undefined ? undefined : { name: active.projectName, onOpen: notYet } }} onNotify={onNotify} />
         : <ToolStart
             header={header}
+            project={startProject && { name: nameProject(startProject), missing: startProject.missing, onChooseFolder: () => changeProject(startProject.id, { missing: false }) }}
             composer={{
               text,
               provider,
               selection,
               attachments: [],
               folders,
-              folderId: startingIn,
+              folderId: null,
               skills: composerSkills,
               chosenSkillIds: [],
               desktopControl: 'off',

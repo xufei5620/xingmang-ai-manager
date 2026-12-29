@@ -17,8 +17,18 @@ export function findArticles({ categories, articles }: HelpContent, view: HelpVi
   const words = view.query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   if (words.length === 0) return view.categoryId === null ? articles : articles.filter(({ categoryId }) => categoryId === view.categoryId)
   const entries = articles.map((article) => ({ article, text: searchText(article, categories) }))
-  const exact = entries.filter(({ text }) => words.every((word) => text.includes(word)))
-  if (exact.length > 0) return exact.map(({ article }) => article)
+  // 客户常照着屏幕上的提示搜。正文也收进来，但别让顺带提到某按钮的文章排在专门的指南前面。
+  const direct: HelpArticle[] = []
+  const related: HelpArticle[] = []
+  for (const { article, text } of entries) {
+    const rest = words.filter((word) => !text.includes(word))
+    if (rest.length === 0) direct.push(article)
+    else {
+      const body = article.steps.map(({ text, action }) => `${text} ${action?.label ?? ''}`).join(' ').toLowerCase()
+      if (rest.every((word) => body.includes(word))) related.push(article)
+    }
+  }
+  if (direct.length || related.length) return [...direct, ...related]
   const wanted = words.flatMap(pieces)
   const scored = entries.map(({ article, text }) => ({ article, score: wanted.filter((piece) => text.includes(piece)).length }))
   const best = Math.max(0, ...scored.map(({ score }) => score))

@@ -3,6 +3,7 @@ import type { ChatSessionState, OpenConversation } from './chat-session'
 import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
 type Words = Omit<ChatDraft, 'conversationId'>
+type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
 
 interface Handed {
   readonly words: Words
@@ -77,8 +78,9 @@ function toWords(text: string, extras: DraftExtras): Words {
   return extras.length === 0 ? { text } : { text, extras }
 }
 
-function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId }: ChatSessionState): Words {
-  const folderName = folders.find(({ id }) => id === folderId)?.name
+function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState): Words {
+  // 新建时项目是替客户放好的，一个字没写就不用记，下次打开也不用说少了它。
+  const folderName = startProject ? homeText.trim() === '' ? undefined : startProject.name : folders.find(({ id }) => id === folderId)?.name
   return toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
 }
 
@@ -151,17 +153,19 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   let unread: ReadonlySet<string | null> = new Set()
   /** 已经交给主程序的，null 是首页。 */
   const handed = new Map<string | null, Handed>()
+  /** 交接的两份由 move 写，别让普通保存抢在交接回执之前清掉其中一份。 */
+  let moving: { from: string; to: string } | undefined
   /** 读回来了、那条对话还没打开。 */
   const waiting = new Map<string, ChatDraft>()
   // 再贴的截图也可能叫“截图”。每次补选都确认一次保存结果，之后的界面刷新不重复写。
   const handedSelections = new WeakSet<NonNullable<OpenConversation['outgoing']>>()
 
   function reportRisk() {
-    onRiskChange([...handed.values()].some(({ pending, lost }) => pending || lost))
+    onRiskChange(!!moving || [...handed.values()].some(({ pending, lost }) => pending || lost))
   }
 
-  async function hand(id: string | null, words: Words): Promise<void> {
-    if (!kept) return
+  async function hand(id: string | null, words: Words, transfer?: typeof moving): Promise<void> {
+    if (!kept || (moving && moving !== transfer && (id === moving.from || id === moving.to))) return
     if (unread.has(id)) {
       handed.set(id, { words, tooLong: false, pending: false, lost: !isEmpty(words) })
       return reportRisk()
@@ -241,6 +245,62 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     reportRisk()
   }
 
+  /** 旧稿先记下要送去的对话和交接后留下的内容。新稿回执之前，任一处失败都能从旧稿找回。 */
+  async function move(from: string, to: string, split: SplitDrafts): Promise<boolean> {
+    const source = getState().conversations[from]
+    const target = getState().conversations[to]
+    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return false
+    const { owner, maxTextLength } = kept
+    const { left, next } = split(source, target)
+    // 只有明确没发出的原句才可以搬。交接记录只带正文和名称，不携带旧对话的重试指令。
+    const original = wordsOf(source.retryChoice && source.outgoing?.status.kind === 'blocked' ? { ...source, retryChoice: undefined } : source)
+    const remainder = wordsOf(left)
+    const destination = wordsOf(next)
+    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return false
+    const transfer = { from, to }
+    moving = transfer
+    reportRisk()
+    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words) {
+      const prepared = await chat.saveDraft({
+        owner, conversationId: sender, ...before,
+        folderMove: { to: receiver, text: stay.text, ...(stay.extras && { extras: stay.extras }) },
+      })
+      if (moving !== transfer || !prepared.ok || !prepared.data.kept) return false
+      // 记录实际写下的版本。接收失败时，follow 会恢复原来单独保存的重试选项。
+      handed.set(sender, { words: before, tooLong: false, pending: false, lost: false })
+      if (!getState().conversations[from] || !getState().conversations[to]) return false
+      const saved = await chat.saveDraft({ owner, conversationId: receiver, ...arrive, folderMove: { from: sender } })
+      if (moving !== transfer || !saved.ok || !saved.data.kept) return false
+      handed.set(receiver, { words: arrive, tooLong: false, pending: false, lost: false })
+      return true
+    }
+    try {
+      if (!await transferWords(from, to, original, remainder, destination) || moving !== transfer) return false
+      const current = getState().conversations[from]
+      const received = getState().conversations[to]
+      if (!current || !received || current.outgoing !== source.outgoing) return false
+      const latest = split(current, received)
+      const keptHere = wordsOf(latest.left)
+      const moved = wordsOf(latest.next)
+      const changedHere = !sameWords(remainder, keptHere)
+      const changedThere = !sameWords(destination, moved)
+      // 等回执时才改了下一句，它已经跟原话到了新处。用同样的两笔交接把它送回去，
+      // 否则写完原处、还没从新处撤下就退出，重开时同一份字和附件会出现两次。
+      if (changedHere && changedThere && keptHere.text.trim() && keptHere.text.length <= maxTextLength) {
+        if (await transferWords(to, from, destination, moved, keptHere)) return moving === transfer
+        if (moving !== transfer) return false
+      }
+      if (changedHere) await hand(from, keptHere, transfer)
+      if (moving !== transfer) return false
+      if (changedThere) await hand(to, moved, transfer)
+      return moving === transfer
+    } catch {
+      return false
+    } finally {
+      if (moving === transfer) moving = undefined
+    }
+  }
+
   function loadLater(owner: string, message: string) {
     clearTimeout(readAgain)
     readAgain = setTimeout(() => void load(owner), readAgainDelays[reads] ?? readAgainDelays.at(-1))
@@ -290,6 +350,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 输入框变了就叫一次；没变的不会再交。 */
     follow,
     load,
+    move,
 
     /** 打开一条对话时取走它的那一份，只取一次。 */
     take(id: string): ChatDraft | undefined {
@@ -308,6 +369,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 换人、退出。要在清画面之前叫，清掉的那一下不能当成客户自己删空。 */
     stop() {
       round += 1
+      moving = undefined
       kept = null
       unread = new Set()
       toldNotWritten = false

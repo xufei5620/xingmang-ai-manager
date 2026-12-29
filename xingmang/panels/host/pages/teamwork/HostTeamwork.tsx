@@ -4,10 +4,12 @@ import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
 import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork/FileChanges'
+import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
+import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
 import { teamworkDraftsOf } from './drafts'
@@ -37,7 +39,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     [domains, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
-  const [tab, setTab] = useState<TeamworkTab>('graph')
+  const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
   const [, redraw] = useReducer((count: number) => count + 1, 0)
 
@@ -50,7 +52,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     return (
       <div className="teamwork planning">
         <PageHeader title="多 AI 分工" back={back} />
-        {failed && <><EmptyResult label="未能读取此任务" /><div className="teamwork-reload"><Button onClick={session?.reload}>重新读取</Button></div></>}
+        {failed && <><EmptyResult label={state.readError?.trim() || '未能读取此任务'} /><div className="teamwork-reload"><Button onClick={session?.reload}>重新读取</Button></div></>}
         {(!session || state?.status === 'missing') && <EmptyResult label="没有找到此任务" />}
       </div>
     )
@@ -108,13 +110,15 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
 
   const stop = () => void session.act('stop', (_, api) => api.stop({ teamworkId }))
   const { preview, rollback } = state
+  const teamwork = toTeamwork(snapshot, rollback)
   return (
     <>
       <TeamworkPage
         key={teamworkId}
-        teamwork={toTeamwork(snapshot, rollback)}
+        teamwork={teamwork}
         tab={tab}
-        result={<ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} />}
+        onCopyResult={(text) => copyText(text, showToast)}
+        result={hasFileResult(teamwork) ? <ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} /> : undefined}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
