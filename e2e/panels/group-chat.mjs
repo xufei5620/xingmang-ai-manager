@@ -409,6 +409,47 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  for (const platform of ['windows', 'macos']) {
+    check(`the new group chat scrolls to the bottom of all three samples at 125% with large text on ${platform}`, async (page) => {
+      // 960×560 的最小窗口，自动缩放 0.9 再乘界面大小 125%。
+      await page.setViewportSize({ width: 853, height: 498 })
+      await visit(page, `/xingmang/panels/preview/index.html?platform=${platform}&scenario=${encodeURIComponent('应用3_AI群聊_1新建')}`, '.group-chat-new')
+      await page.evaluate(async () => {
+        // 预览服务器没走打包时的大字处理，按相同的规则放大输入区和示例按钮的小字。
+        document.documentElement.dataset.largeText = 'true'
+        const controls = document.querySelectorAll('.group-chat-new :is(button, textarea, small, .group-chat-billing)')
+        const sizes = [...controls].map((node) => [node, parseFloat(getComputedStyle(node).fontSize)])
+        for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
+        await document.fonts.ready
+        await Promise.all([...document.querySelectorAll('.group-chat-fan img')].map((image) => image.decode()))
+      })
+      // 字体加载完时按钮可能还在从原字号过渡到大字，等排版稳定再量。
+      await page.waitForFunction(() => [...document.querySelectorAll('.group-chat-new button')].every((button) =>
+        !button.style.fontSize || getComputedStyle(button).fontSize === button.style.fontSize))
+      const main = page.locator('.group-chat-main')
+      const area = await main.boundingBox()
+      const middle = await main.locator('.group-chat-fan img').nth(1).boundingBox()
+      assert.ok(middle.y < area.y + area.height, '第一屏要能看出下面还有示例')
+      // 直接写 scrollTop 连 overflow:hidden 都能滚，必须用滚轮。
+      await page.mouse.move(area.x + area.width / 2, area.y + area.height - 20)
+      await page.mouse.wheel(0, 1200)
+      await page.waitForFunction((bottom) => {
+        return document.querySelector('.group-chat-fan img:last-child').getBoundingClientRect().bottom <= bottom + 1
+      }, area.y + area.height, { timeout: 5000 })
+      const cards = await main.locator('.group-chat-fan img').evaluateAll((images) => images.map((image) => image.getBoundingClientRect().toJSON()))
+      assert.equal(cards.length, 3)
+      for (const card of cards) {
+        const fits = card.left >= area.x - 1 && card.right <= area.x + area.width + 1
+          && card.top >= area.y - 1 && card.bottom <= area.y + area.height + 1
+        assert.ok(card.width > 0 && card.height > 0 && fits, JSON.stringify({ area, card }))
+      }
+      await page.mouse.wheel(0, -1200)
+      await page.waitForFunction((top) => document.querySelector('.group-chat-new h1').getBoundingClientRect().top >= top, area.y)
+      await page.getByRole('button', { name: '为花店制作官网' }).click()
+      assert.equal(await page.getByPlaceholder('输入你的需求').inputValue(), '为花店制作官网')
+    })
+  }
+
   check('every question asked so far can be scrolled back to, in a plain chat and beside the versions', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     async function show(name) {

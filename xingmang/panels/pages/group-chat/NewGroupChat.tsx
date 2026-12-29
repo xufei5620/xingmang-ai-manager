@@ -9,6 +9,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { isImeComposing } from '../../ui/ime'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { pasteFiles } from '../home/Composer'
 import { AttachmentChips } from './AttachmentChips'
 import { FolderMenu, FolderTile } from './FolderMenu'
@@ -47,7 +48,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
     if (ready) onStart()
   }
 
-  return (
+  const form = (
     <div className="group-chat-new">
       <h1>{starting ? <span role="status">正在发送</span> : '一次提问，多个 AI 同时作答'}</h1>
       <fieldset className="composer" ref={box} disabled={starting} style={{ border: 0, minWidth: 0 }}>
@@ -82,7 +83,6 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
           {examples.map((example) => <button key={example} type="button" onClick={() => onDraftChange({ text: example })}>{example}</button>)}
         </div>
       )}
-      <div className="group-chat-fan" aria-hidden="true">{samplePages.map((url) => <img key={url} src={url} alt="" />)}</div>
       {!starting && menuOpen && (
         <Popover compact anchor={folderButton} boundary={box} width={316} label="工作文件夹" onClose={() => setMenuOpen(false)}>
           <PopoverCard>
@@ -91,5 +91,12 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
         </Popover>
       )}
     </div>
+  )
+
+  return (
+    <ScrollArea flashOnOverflow>
+      {form}
+      <div className="group-chat-fan" aria-hidden="true">{samplePages.map((url) => <img key={url} src={url} alt="" />)}</div>
+    </ScrollArea>
   )
 }
