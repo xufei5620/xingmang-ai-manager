@@ -150,7 +150,7 @@ function chooseVersion(plain: MailText, page: MailText): MailText {
 async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteStructure }: MailHeader): Promise<MailText | null> {
   const alternatives = parts[0]?.alternative !== undefined && parts[0].alternative === parts[1]?.alternative
   const texts = new Set<string>()
-  let held: { readonly kind: MailTextPart['kind']; readonly version: MailText } | undefined
+  let held: { readonly kind: MailHeader['parts'][number]['kind']; readonly version: MailText } | undefined
   let remaining = MAX_TEXT_BYTES
   let linkCount = 0
   let truncated = false

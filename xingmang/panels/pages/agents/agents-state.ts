@@ -46,7 +46,7 @@ function withPercent(text: string, percent: number | null): string {
 
 /** 进度条旁边那几个字。报不出百分比的那几步只写正在做什么。 */
 export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' | 'running' }>): string {
-  if (status.uninstalling) return '正在卸载'
+  if (status.uninstalling) return status.kind === 'waiting' ? '等待卸载' : '正在卸载'
   if (status.kind === 'waiting') return status.updating ? '等待更新' : '等待安装'
   if (status.step === 'cancelling') return '已取消，正在等待系统安装结束'
   if (status.step === 'install' && status.uncancellable && !status.updating) return '正在安装，请稍等'
@@ -68,7 +68,7 @@ export function describeStatus(status: AgentStatus): string {
     case 'not-installed': return status.needsAuthorization ? '需要 Windows 授权' : status.interrupted ? '上次没装完' : '未安装'
     case 'failed': return status.installed ? '已安装' : '未安装'
     case 'waiting':
-    case 'running': return status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
+    case 'running': return status.uninstalling ? describeProgress(status) : status.updating ? '正在更新' : '正在安装'
     case 'installed': {
       const version = status.version ? `版本 ${status.version}` : '已安装'
       return status.updateVersion ? `${version}，${status.updateVersion} 可更新` : version

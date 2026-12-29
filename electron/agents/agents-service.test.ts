@@ -23,7 +23,7 @@ import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-co
 import { createInstallFailureObserver } from '../usage-stats'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
-import type { DeepSeekDesktopChange, DeepSeekDesktopStatus } from './deepseek-desktop'
+import type { DeepSeekDesktopChange, DeepSeekDesktopStatus, DeepSeekDesktopUninstall } from './deepseek-desktop'
 import type { HostOperations } from './host-operations'
 
 vi.mock('electron', () => ({ clipboard: {}, shell: {} }))
@@ -153,14 +153,14 @@ afterEach(() => {
 describe('DeepSeek desktop changes', () => {
   const toolId = 'deepseek-desktop'
   const request = { toolIds: [toolId] } as const
-  const installed = { supported: true, installed: true, version: '0.4.0-rc.2' } as const
+  const installed = { supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } as const
   const missing = { supported: true, installed: false } as const
 
   async function fixture(status: DeepSeekDesktopStatus = missing) {
     const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
     const inspect = vi.fn(async () => status)
     const install = vi.fn<(change: DeepSeekDesktopChange) => Promise<void>>()
-    const uninstall = vi.fn<(change: DeepSeekDesktopChange) => Promise<void>>()
+    const uninstall = vi.fn<(change: DeepSeekDesktopUninstall) => Promise<void>>()
     const finished = vi.fn()
     const app = createFixture({}, undefined, {
       deepSeekDesktop: { inspect, install, uninstall, launch: vi.fn() },
@@ -316,6 +316,31 @@ describe('DeepSeek desktop changes', () => {
     expect(f.notices()).toEqual([])
   })
 
+  it('asks to remove the copy the customer was looking at, even if another one turns up while waiting', async () => {
+    const f = await fixture(installed)
+    const moved = '安装已变动，请重新检测。'
+    const wait = deferred<void>()
+    f.uninstall.mockImplementationOnce(async change => {
+      change.report('queued')
+      await wait.promise
+      change.report('checking')
+      throw new Error(moved)
+    })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    expect(await f.statusOf(toolId)).toMatchObject({ kind: 'waiting', task: 'uninstall' })
+    const other = { ...installed, version: '0.5.0', path: 'E:\\Tools\\DeepSeek Harness.exe' }
+    f.inspect.mockResolvedValue(other)
+    wait.resolve()
+    await vi.waitFor(() => expect(f.notices()).toContain(moved))
+    expect(f.uninstall.mock.calls[0][0].confirmed).toEqual({ path: installed.path, version: installed.version })
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toEqual({ kind: 'installed', version: other.version, updateVersion: null }))
+    // 重新看过、再点一次，才轮到现在这一份。
+    f.uninstall.mockResolvedValueOnce()
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    expect(f.uninstall.mock.calls[1][0].confirmed).toEqual({ path: other.path, version: other.version })
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+  })
+
   it('uninstalls only the program, keeping the running-app hint and never checking balance', async () => {
     const f = await fixture(installed)
     const exit = '请先退出 DeepSeek 桌面版，再试一次。'
@@ -344,14 +369,14 @@ describe('DeepSeek desktop changes', () => {
 
 describe('agents service', () => {
   it('waits for a slower DeepSeek desktop check before committing to the CLI fallback', async () => {
-    const result = deferred<{ supported: true; installed: true; version: string }>()
+    const result = deferred<{ supported: true; installed: true; version: string; path: string }>()
     const desktop = { inspect: vi.fn(() => result.promise), launch: vi.fn(async () => {}) }
     const openDeepSeekTerminal = vi.fn()
     const f = createFixture({}, undefined, { deepSeekDesktop: desktop, openDeepSeekTerminal })
     await f.ready()
     expect(desktop.inspect).toHaveBeenCalledOnce()
     await f.service.launch({ toolId: 'deepseek' })
-    result.resolve({ supported: true, installed: true, version: '0.4.0-rc.2' })
+    result.resolve({ supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' })
     await vi.waitFor(() => expect(f.notices()).toEqual(['已打开 DeepSeek 桌面版']))
     expect(desktop.launch).toHaveBeenCalledOnce()
     expect(openDeepSeekTerminal).not.toHaveBeenCalled()
@@ -364,7 +389,7 @@ describe('agents service', () => {
   it('opens the verified DeepSeek desktop once without choosing a folder or preparing account settings', async () => {
     const opened = deferred<void>()
     const desktop = {
-      inspect: vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' } as const)),
+      inspect: vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } as const)),
       launch: vi.fn(() => opened.promise),
     }
     const f = createFixture({}, undefined, { deepSeekDesktop: desktop })
@@ -381,7 +406,7 @@ describe('agents service', () => {
   })
 
   it('looks again right after a failed open, so a desktop app removed in the system gives way to the CLI', async () => {
-    const inspect = vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' as string | null }))
+    const inspect = vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' as string | null, path: 'D:\\Apps\\DeepSeek Harness.exe' }))
     const desktop = { inspect, launch: vi.fn(async () => { throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。') }) }
     const f = createFixture({}, undefined, { deepSeekDesktop: desktop as never })
     await f.ready()

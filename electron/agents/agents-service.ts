@@ -39,7 +39,7 @@ import {
   type AgentToolProgress,
 } from '../ui-bridge/core/agents-contract'
 import type { ToolSettingsReading } from './codex-settings'
-import type { DeepSeekDesktop } from './deepseek-desktop'
+import type { DeepSeekDesktop, DeepSeekDesktopChange } from './deepseek-desktop'
 import { createDelegatedUninstallChecks } from './delegated-uninstall'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
@@ -514,12 +514,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const id = 'deepseek-desktop'
     const status = facts.deepSeekDesktop
     const desktop = deps.deepSeekDesktop
-    const perform = desktop?.[task]
     if (!status) return refused('NOT_SUPPORTED', '请先重新检测 DeepSeek 桌面版。', true)
     if (!status.supported) return refused('NOT_SUPPORTED', '此电脑暂不支持 DeepSeek 桌面版，请使用命令行版。')
-    if (!perform) return refused('NOT_SUPPORTED', '此版本的星芒暂不支持这项操作。')
+    if (!desktop?.[task]) return refused('NOT_SUPPORTED', '此版本的星芒暂不支持这项操作。')
     if (task === 'install' && status.installed) return refused('NOT_SUPPORTED', 'DeepSeek 桌面版已安装。')
     if (task === 'uninstall' && !status.installed) return refused('NOT_SUPPORTED', '未检测到已安装的 DeepSeek 桌面版。')
+    // 排队时会重新检测，所以现在就记下客户看着点的是哪一份。
+    const confirmed = status.installed ? { path: status.path, version: status.version } : null
     const account = deps.captureAccount()
     if (!account) return refused('READ_FAILED', '请先登录账号。')
     const isCurrent = () => !disposed && account.isCurrent()
@@ -533,7 +534,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       try {
         assertCurrent()
-        await perform.call(desktop, {
+        const request: DeepSeekDesktopChange = {
           signal,
           assertCurrent,
           async assertAllowed() {
@@ -555,7 +556,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
             const change = phaseChange(phase, percent)
             if (change) updateTask(id, change)
           },
-        })
+        }
+        await (confirmed ? desktop.uninstall?.({ ...request, confirmed }) : desktop.install?.(request))
         assertCurrent()
         if (isCurrent()) notify(id, 'success', task === 'install'
           ? 'DeepSeek 桌面版已安装，使用原版的账号设置。'

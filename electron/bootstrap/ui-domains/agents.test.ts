@@ -29,7 +29,7 @@ vi.mock('../../agents/host-operations', () => ({
 vi.mock('../../agents/deepseek-terminal', () => ({ launchDeepSeekTerminal: state.terminal }))
 vi.mock('../../windows-processor', () => ({ inspectWindowsProcessorArchitecture: async () => 'x64' }))
 vi.mock('../../external-client-runtime', () => ({
-  createDeepSeekDesktopClient: () => ({ inspect: async () => ({ installed: true, version: '0.4.0-rc.2' }), launch: state.desktop }),
+  createDeepSeekDesktopClient: () => ({ locate: async () => ({ path: 'D:\\Apps\\DeepSeek Harness.exe', version: '0.4.0-rc.2' }), launch: state.desktop }),
 }))
 
 async function flush(): Promise<void> {

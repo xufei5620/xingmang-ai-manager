@@ -1581,12 +1581,8 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
   }
 
   const deepSeekDesktop = {
-    // 仅给主进程装卸前后重新核对，不把安装位置交给界面。
+    // 只给主进程检测和装卸前后核对，不把安装位置交给界面。
     locate: locateDeepSeekDesktop,
-    async inspect() {
-      const client = await locateDeepSeekDesktop()
-      return client ? { installed: true as const, version: client.version } : { installed: false as const }
-    },
     async launch(isCurrent: () => boolean) {
       // Never hand a path from a previous display scan to Explorer or LaunchServices.
       const client = await locateDeepSeekDesktop()

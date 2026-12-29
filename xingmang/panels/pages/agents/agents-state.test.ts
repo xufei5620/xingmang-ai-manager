@@ -16,6 +16,15 @@ describe('agents state', () => {
     expect(describeProgress({ kind: 'running', percent: null, step: 'configure' })).toBe('正在配置 API Key')
   })
 
+  it('says an uninstall is waiting its turn until it really starts', () => {
+    const queued = { kind: 'waiting', percent: null, step: 'install', uninstalling: true, uncancellable: true } as const
+    const started = { ...queued, kind: 'running' } as const
+    expect([describeProgress(queued), describeStatus(queued)]).toEqual(['等待卸载', '等待卸载'])
+    expect([describeProgress(started), describeStatus(started)]).toEqual(['正在卸载', '正在卸载'])
+    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: queued }])).toBe('DeepSeek 桌面版等待卸载')
+    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: started }])).toBe('DeepSeek 桌面版正在卸载')
+  })
+
   it('has something to read out only when the step changes, not for every percent', () => {
     const codex = { name: 'Codex', status: { kind: 'running', percent: 12, step: 'download' } } as const
     expect(announceProgress([codex])).toBe('Codex 正在下载')

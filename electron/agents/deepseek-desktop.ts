@@ -10,7 +10,8 @@ import { installDeepSeekWindows, uninstallDeepSeekWindows } from './deepseek-des
 export type DeepSeekDesktopStatus =
   | { supported: false }
   | { supported: true; installed: false }
-  | { supported: true; installed: true; version: string | null }
+  // path 只留在主进程：卸载时拿它认出客户确认的那一份，不交给界面，也不写进日志。
+  | { supported: true; installed: true; version: string | null; path: string }
 
 export interface DeepSeekDesktopChange {
   readonly signal: AbortSignal
@@ -19,11 +20,21 @@ export interface DeepSeekDesktopChange {
   report(phase: 'queued' | 'checking' | 'downloading' | 'verifying' | 'installing', percent?: number): void
 }
 
+export interface DeepSeekDesktopUninstall extends DeepSeekDesktopChange {
+  /** 客户点「卸载」时页面上那一份。 */
+  readonly confirmed: DeepSeekDesktopCopy
+}
+
+export interface DeepSeekDesktopCopy {
+  readonly path: string
+  readonly version: string | null
+}
+
 export interface DeepSeekDesktop {
   inspect(): Promise<DeepSeekDesktopStatus>
   launch(isCurrent: () => boolean): Promise<void>
   install?(request: DeepSeekDesktopChange): Promise<void>
-  uninstall?(request: DeepSeekDesktopChange): Promise<void>
+  uninstall?(request: DeepSeekDesktopUninstall): Promise<void>
 }
 
 interface DesktopOptions extends ExternalClientRuntimeOptions {
@@ -39,6 +50,11 @@ interface DesktopOptions extends ExternalClientRuntimeOptions {
   uninstallMac?: typeof uninstallDeepSeekMac
 }
 
+function assertSameCopy(found: DeepSeekDesktopCopy | null, expected: DeepSeekDesktopCopy | null): void {
+  if (found?.path === expected?.path && found?.version === expected?.version) return
+  throw new Error('DeepSeek 桌面版的安装已变动，请重新检测。')
+}
+
 export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSeekDesktop> {
   const client = createDeepSeekDesktopClient(options)
   const arch = options.architecture ?? process.arch
@@ -51,7 +67,9 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
     return chip === 'x64'
   }
 
-  function change(action: 'install' | 'uninstall', request: DeepSeekDesktopChange): Promise<void> {
+  // Without `confirmed` this is an install and nothing may be there yet.
+  function change(request: DeepSeekDesktopChange, confirmed: DeepSeekDesktopCopy | null): Promise<void> {
+    const action = confirmed ? 'uninstall' : 'install'
     const { signal } = request
     const assertCurrent = () => {
       signal.throwIfAborted()
@@ -69,9 +87,11 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
       }
       const installed = await client.locate()
       assertCurrent()
+      if (!confirmed && installed) throw new Error('DeepSeek 桌面版已安装，请在原版内更新。')
+      if (confirmed && !installed) throw new Error('未找到 DeepSeek 桌面版，请重新检测。')
+      // 另一份也过得了签名核对，但客户点头的不是它。
+      if (confirmed) assertSameCopy(installed, confirmed)
       if (installed?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
-      if (action === 'install' && installed) throw new Error('DeepSeek 桌面版已安装，请在原版内更新。')
-      if (action === 'uninstall' && !installed) throw new Error('未找到 DeepSeek 桌面版，请重新检测。')
 
       // The queue cannot prevent a customer from installing or opening the
       // original app outside Xingmang during the download or signature check.
@@ -81,10 +101,8 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
         assertCurrent()
         const current = await client.locate()
         assertCurrent()
+        assertSameCopy(current, confirmed)
         if (current?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
-        if (current?.path !== installed?.path || current?.version !== installed?.version) {
-          throw new Error('DeepSeek 桌面版的安装已变动，请重新检测。')
-        }
         request.report('installing')
       }
       const guard = { signal, assertCurrent, beforeChange }
@@ -120,11 +138,12 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
   }
 
   return {
-    install: request => change('install', request),
-    uninstall: request => change('uninstall', request),
+    install: request => change(request, null),
+    uninstall: request => change(request, request.confirmed),
     async inspect() {
       if (!await supported()) return { supported: false }
-      return { supported: true, ...await client.inspect() }
+      const found = await client.locate()
+      return found ? { supported: true, installed: true, version: found.version, path: found.path } : { supported: true, installed: false }
     },
     launch(isCurrent) {
       return options.enqueue(async () => {

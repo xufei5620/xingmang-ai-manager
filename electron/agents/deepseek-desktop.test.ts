@@ -50,6 +50,10 @@ function changeRequest() {
   return { stop, signal: stop.signal, assertCurrent: vi.fn(), assertAllowed: vi.fn(async () => {}), report: vi.fn() }
 }
 
+function uninstallRequest(confirmed: { path: string; version: string | null } = { path: signed.path, version: signed.version }) {
+  return { ...changeRequest(), confirmed }
+}
+
 function verifiedDownload() {
   return vi.fn<typeof withDeepSeekDesktopDownload>(async (options, use) => {
     options.onProgress(60)
@@ -103,7 +107,7 @@ describe('DeepSeek desktop', () => {
     const download = verifiedDownload()
     const elevated = fixture({ download, windowsExecutionMode: 'trusted-only' })
     await expect(elevated.service.install(changeRequest())).rejects.toThrow('普通方式')
-    await expect(elevated.service.uninstall(changeRequest())).rejects.toThrow('普通方式')
+    await expect(elevated.service.uninstall(uninstallRequest())).rejects.toThrow('普通方式')
     const arm = fixture({ download, windowsProcessor: async () => 'arm64' })
     await expect(arm.service.install(changeRequest())).rejects.toThrow('不支持')
     expect(download).not.toHaveBeenCalled()
@@ -138,7 +142,7 @@ describe('DeepSeek desktop', () => {
   it('does not report installation or removal until confirmed by a new inventory', async () => {
     const noop = vi.fn(async () => {})
     const f = fixture({ download: verifiedDownload(), installWindows: noop, uninstallWindows: noop })
-    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('仍检测到')
+    await expect(f.service.uninstall(uninstallRequest())).rejects.toThrow('仍检测到')
     f.inventory([])
     await expect(f.service.install(changeRequest())).rejects.toThrow('未检测到')
     expect(noop).toHaveBeenCalledTimes(2)
@@ -154,10 +158,10 @@ describe('DeepSeek desktop', () => {
     })
     const f = fixture({ uninstallWindows })
     f.inventory([running])
-    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('请先退出')
+    await expect(f.service.uninstall(uninstallRequest())).rejects.toThrow('请先退出')
     expect(uninstallWindows).not.toHaveBeenCalled()
     f.inventory([signed])
-    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('请先退出')
+    await expect(f.service.uninstall(uninstallRequest())).rejects.toThrow('请先退出')
     expect(uninstallWindows).toHaveBeenCalledOnce()
     expect(run).not.toHaveBeenCalled()
   })
@@ -171,12 +175,46 @@ describe('DeepSeek desktop', () => {
         f.inventory([])
       },
     })
-    const request = changeRequest()
+    const request = uninstallRequest()
     await f.service.uninstall(request)
     expect(request.assertAllowed).not.toHaveBeenCalled()
     expect(request.report.mock.calls).toEqual([['checking'], ['installing']])
     await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: false })
     expect(f.launch).not.toHaveBeenCalled()
+  })
+
+  const other = { ...signed, path: 'E:\\Tools\\DeepSeek Harness.exe' }
+  it.each([
+    ['another signed copy', [other], '安装已变动'],
+    ['another version', [{ ...signed, version: '0.5.0' }], '安装已变动'],
+    ['nothing', [], '未找到'],
+  ])('leaves the computer alone when %s is there instead of the confirmed copy after queueing', async (_name, found, message) => {
+    const uninstallWindows = vi.fn(async () => {})
+    const f = fixture({ uninstallWindows })
+    let release!: () => void
+    const blocking = f.queue.enqueue('desktop:codex:install', () => new Promise<void>(resolve => { release = resolve }))
+    const request = uninstallRequest()
+    const waiting = f.service.uninstall(request)
+    expect(request.report.mock.calls).toEqual([['queued']])
+    f.inventory(found)
+    release()
+    await expect(waiting).rejects.toThrow(message)
+    await blocking
+    expect(uninstallWindows).not.toHaveBeenCalled()
+    expect(request.report).not.toHaveBeenCalledWith('installing')
+  })
+
+  it('stops when the confirmed copy is swapped during the last check', async () => {
+    const run = vi.fn()
+    const f = fixture({
+      async uninstallWindows(_file, options) {
+        f.inventory([other])
+        await options.beforeChange()
+        run()
+      },
+    })
+    await expect(f.service.uninstall(uninstallRequest())).rejects.toThrow('安装已变动')
+    expect(run).not.toHaveBeenCalled()
   })
 
   it('uses the Apple Silicon archive even under Rosetta and only removes the verified bundle', async () => {
@@ -202,13 +240,13 @@ describe('DeepSeek desktop', () => {
     await f.service.install(changeRequest())
     expect(download.mock.calls[0][0].platform).toBe('darwin')
     expect(installed).toBe(true)
-    await f.service.uninstall(changeRequest())
+    await f.service.uninstall(uninstallRequest({ path: '/Applications/DeepSeek Harness.app', version: signed.version }))
     expect(installed).toBe(false)
   })
 
   it('reports only the signed version and delegates one absolute program path to Explorer', async () => {
     const f = fixture()
-    await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: true, version: signed.version })
+    await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: true, version: signed.version, path: signed.path })
     expect(f.execute).toHaveBeenCalledWith(expect.objectContaining({ executable: powershell }), expect.objectContaining({ trustedOnly: true, windowsHide: true }))
     expect(f.launch).not.toHaveBeenCalled()
     await f.service.launch(() => true)
@@ -279,7 +317,7 @@ describe('DeepSeek desktop', () => {
   it.each(['arm64', 'x64'] as const)('checks both the Apple team and bundle identifier before each launch on Apple Silicon (%s)', async architecture => {
     const f = fixture({ platform: 'darwin', architecture, macTranslated: architecture === 'x64' })
     const bundle = '/Applications/DeepSeek Harness.app'
-    await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: true, version: signed.version })
+    await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: true, version: signed.version, path: bundle })
     await f.service.launch(() => true)
     const specs = f.execute.mock.calls.map(([spec]) => spec)
     expect(specs.filter(s => s.executable === '/usr/sbin/spctl')).toHaveLength(2)

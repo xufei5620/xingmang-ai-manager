@@ -164,7 +164,7 @@ describe('chat tool installations', () => {
 
 describe('agent tool facts', () => {
   it('reports the signed DeepSeek desktop separately from the command line and its account', () => {
-    const both = facts({ rest: { deepSeekDesktop: { supported: true, installed: true, version: '0.4.0-rc.2' } } })
+    const both = facts({ rest: { deepSeekDesktop: { supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } } })
     expect(tool('deepseek-desktop', both)).toMatchObject({
       status: { kind: 'installed', version: '0.4.0-rc.2', updateVersion: null },
       source: null, sources: [], canReinstall: false, canUninstall: false,
