@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MailDomainService } from '../../../core/mail-contract'
 import { MailApp } from '../../pages/mail/MailApp'
 import { describeDisclosure } from '../../pages/mail/mail-view'
@@ -35,9 +35,10 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
     writeClipboard: (text) => navigator.clipboard.writeText(text),
     notify: showToast,
     openRecharge: () => { go.current('recharge') },
-  }), [domains, memory, platform, showToast])
+  }), [memory, platform, showToast])
 
-  useEffect(() => controller.start(), [controller])
+  // 同一个人续期只换接口。下一次点击之前先收起旧会话的操作，读到新状态再开放。
+  useLayoutEffect(() => controller.start(signedIn ? domains.mail : null), [controller, domains, signedIn])
   useEffect(() => {
     const timer = window.setInterval(() => { setNow(new Date()) }, clockMs)
     return () => { window.clearInterval(timer) }
@@ -45,7 +46,7 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
 
   const { state: confirmed, stateFailure, unconfirmedSetup, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   // 只有还在填的这一页需要保留。换人或离页照常卸载，两格内容始终只在表单自己手里。
-  const state = confirmed ?? (signedIn && view.screen === 'setup' && view.step === 'credential' ? unconfirmedSetup : null)
+  const state = confirmed ?? (view.screen === 'setup' && view.step === 'credential' ? unconfirmedSetup : null)
   if (!state) {
     // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
     if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>

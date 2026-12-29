@@ -16,12 +16,14 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   })
   const mailCalls = []
   window.mailCalls = mailCalls
+  window.mailSessions = []
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
   let connected
   let loseNextState = false
-  const mail = new Proxy(service({
+  window.loseNextMailRead = () => { loseNextState = true }
+  const mail = service({
     subscribe: quiet,
     getState: async () => {
       if (loseNextState) {
@@ -61,9 +63,11 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
       if (error) throw new Error('Lost translation reply')
       return ok((await fixtures()).miaTranslation)
     },
-  }), {
+  })
+  const mailForSession = (revision) => new Proxy(mail, {
     get: (target, name) => (...values) => {
       mailCalls.push(name)
+      window.mailSessions.push({ name, revision })
       return target[name](...values)
     },
   })
@@ -87,13 +91,16 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.signInAs = (userId, sessionRevision) => {
     for (const listener of [...accountListeners]) listener({ type: 'session-changed', session: sessionOf(userId, sessionRevision) })
   }
+  window.expireLogin = () => {
+    for (const listener of [...accountListeners]) listener({ type: 'session-expired', sessionRevision: 2, notice: null })
+  }
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) } }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
+    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: (revision) => ({ mail: mailForSession(revision), appCenter }) },
   }
 }
 
@@ -656,6 +663,66 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByRole('button', { name: '连接', exact: true }).isEnabled(), true)
     assert.equal(await page.getByText('授权码不正确').count(), 0)
     assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+  })
+
+  checkGmail('first mailbox setup keeps both unsent fields through renewal and connects only on request with the latest session', async (page, address, credential) => {
+    await address.fill('lin@gmail.com')
+    await credential.fill('abcdefghijklmnop')
+    for (const revision of [2, 3]) {
+      await page.evaluate((next) => window.signInAs(7, next), revision)
+      await page.waitForFunction((next) => window.mailSessions.some((call) => call.name === 'getState' && call.revision === next), revision)
+      await credential.waitFor()
+      assert.equal(await address.inputValue(), 'lin@gmail.com')
+      assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
+      assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+    }
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+    assert.deepEqual(await page.evaluate(() => window.mailSessions.filter(({ name }) => name === 'connectMailbox')), [{ name: 'connectMailbox', revision: 3 }])
+    await page.evaluate(() => window.finishConnection(true))
+    await expectPrivacy(page)
+  })
+
+  checkGmail('first mailbox setup hides unsent input until the same customer signs back in', async (page, address, credential) => {
+    await address.fill('lin@gmail.com')
+    await credential.fill('abcdef')
+    await page.evaluate(() => window.expireLogin())
+    await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+    assert.equal(await page.locator('.mail-connect').count(), 0)
+    await page.evaluate(() => window.signInAs(7, 3))
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    assert.equal(await credential.inputValue(), 'abcdef')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+  })
+
+  checkGmail('first mailbox setup restores unsent input after a failed renewal read but discards it on leave or account change', async (page, address, credential) => {
+    await address.fill('lin@gmail.com')
+    await credential.fill('abcdef')
+    await page.evaluate(() => {
+      window.loseNextMailRead()
+      window.signInAs(7, 2)
+    })
+    const retry = page.getByRole('button', { name: '重新读取', exact: true })
+    await retry.waitFor()
+    assert.equal(await page.locator('.mail-connect').count(), 0)
+    await retry.click()
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    assert.equal(await credential.inputValue(), 'abcdef')
+    const sidebar = page.locator('.xm-sidebar')
+    await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+    await address.waitFor({ state: 'detached' })
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    assert.equal(await address.inputValue(), '')
+    assert.equal(await credential.inputValue(), '')
+    await address.fill('lin@gmail.com')
+    await credential.fill('abcdef')
+    await page.evaluate(() => window.signInAs(8, 3))
+    await address.waitFor({ state: 'detached' })
+    await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+    await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
+    assert.equal(await address.inputValue(), '')
+    assert.equal(await credential.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
   })
 
   for (const path of ['switching providers twice', 'renewing the session', 'returning from home']) {

@@ -58,8 +58,8 @@ export interface MailController {
   subscribe(listener: () => void): () => void
   show(view: MailView): void
   reloadState(): void
-  /** 开始听变化、读一次现状；返回停下来的办法。 */
-  start(): () => void
+  /** 每次登录都用当次的接口重新订阅、读取，停下后旧接口的通知不再生效。 */
+  start(session?: MailApi | null): () => void
 }
 
 /** `isLost`：没收到主进程的回音，做没做成不知道。主进程自己说没做的不带它。 */
@@ -88,7 +88,8 @@ function toAction<T>(result: Reply<T>): ActionResult<T> {
 }
 
 export function createMailController(options: MailControllerOptions): MailController {
-  const { api, memory, notify } = options
+  const { memory, notify } = options
+  let api = options.api
   const listeners = new Set<() => void>()
   const reports = new Map<string, MailReport>()
   const bodies = new Map<string, MailBody>()
@@ -330,10 +331,13 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function saveSettings(change: Omit<MailSettingsChange, 'expectedRevision'>): Promise<void> {
+    const session = api
     return enqueue(async () => {
       for (let attempt = 0; ; attempt += 1) {
-        if (!state) return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: lostReply } }
+        if (!state || api !== session) return { ok: false, error: { code: 'UNAVAILABLE', customerMessage: lostReply } }
         const result = await settle(api.updateSettings({ ...change, expectedRevision: state.settings.revision }))
+        // 旧登录的回执仍要交给保存队列，不能用它覆盖续期后重新读到的设置。
+        if (api !== session) return result
         if (result.ok) {
           if (!state) return result
           state = { ...state, settings: result.data }
@@ -349,6 +353,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   /** 点的时候还在存的设置，存好了才发；没存成的（比如刚打开的过滤）不能当没事接着发。 */
   async function afterSaving<T>(work: () => Promise<Reply<T>>, lost: string, mailId?: string): Promise<Reply<T>> {
     const before = saveFailures
+    const session = api
     const batch = reading
     const mailboxId = mailId === undefined ? undefined : mailboxOf(mailId)
     const owner = mailboxId === undefined ? undefined : memory.connections.get(mailboxId)
@@ -360,7 +365,7 @@ export function createMailController(options: MailControllerOptions): MailContro
       await waited
     }
     if (saveFailures !== before) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '设置未保存，本次未发送，请重试' } }
-    if (!current()) return { ok: false, error: { code: 'MAILBOX_NOT_FOUND', customerMessage: '邮箱连接已变化，本次未发送' } }
+    if (api !== session || !current()) return { ok: false, error: { code: 'MAILBOX_NOT_FOUND', customerMessage: '邮箱连接已变化，本次未发送' } }
     const result = await settle(work(), lost)
     if (mailId !== undefined && !current()) return { ok: false, error: { code: 'MAILBOX_NOT_FOUND', customerMessage: '邮箱已断开，未保留本次结果，可能已扣费' } }
     return result
@@ -419,12 +424,13 @@ export function createMailController(options: MailControllerOptions): MailContro
         memory.connecting = input.providerId
         publish()
       }
-      const result = await settle(api.connectMailbox(input))
+      const session = api
+      const result = await settle(session.connectMailbox(input))
       if (first) {
         // 旧表单已经离开时，交给同一账号当前打开的页面重读。失败也不要标红后来填的内容。
         if (result.ok || result.isLost || result.error.code === 'MAILBOX_ALREADY_CONNECTED') await memory.connectionPage?.recheck()
         memory.connecting = null
-        const failure = !result.ok && (!isRunning || memory.view !== form) ? result.error.customerMessage : undefined
+        const failure = !result.ok && (!isRunning || api !== session || memory.view !== form) ? result.error.customerMessage : undefined
         memory.connectionPage?.finish(failure)
       }
       if (!result.ok) {
@@ -436,9 +442,11 @@ export function createMailController(options: MailControllerOptions): MailContro
     },
     async disconnect(mailboxId) {
       const connection = memory.connections.get(mailboxId)
-      const result = await settle(api.disconnectMailbox({ mailboxId }))
+      const session = api
+      const result = await settle(session.disconnectMailbox({ mailboxId }))
       if (connection && memory.connections.get(mailboxId) === connection) {
-        if (result.ok && isRunning) takeState(result.data)
+        if (isRunning && session !== api) await readState('disconnect')
+        else if (result.ok && isRunning) takeState(result.data)
         else if (result.ok) forgetDisconnected(new Set([mailboxId]))
         else if (isRunning) await readState('disconnect')
       }
@@ -468,10 +476,11 @@ export function createMailController(options: MailControllerOptions): MailContro
     // 改成会发给 AI 的，页面已经让客户确认过。
     setFiltered(category, filtered) { void saveSettings({ filtered: { [category]: filtered }, ...(filtered ? {} : { allowConfirmed: [category] }) }) },
     setSenderBlocked(senderId, blocked) {
+      const session = api
       void enqueue(async () => {
         const batch = reading
-        const result = await settle(api.setSenderBlocked({ senderId, blocked }))
-        if (result.ok && state && batch === reading) {
+        const result = await settle(session.setSenderBlocked({ senderId, blocked }))
+        if (result.ok && state && session === api && batch === reading) {
           state = { ...state, frequentSenders: result.data }
           publish()
         }
@@ -535,11 +544,23 @@ export function createMailController(options: MailControllerOptions): MailContro
       publish()
       void readState()
     },
-    start() {
+    start(session = api) {
+      // 续期重读时只保留首次设置里还没提交的表单。两格输入仍由组件自己保管，
+      // 不进跨页记忆。已提交的表单照旧卸载，连接进度由同一账号的 memory 接着管。
+      const { view, connecting } = memory
+      const setup = state ?? unconfirmedSetup
+      unconfirmedSetup = view.screen === 'setup' && view.from === 'setup' && view.step === 'credential'
+        && !connecting && setup && !setup.enabled && !setup.mailboxes.length ? setup : null
+      state = null
+      stateFailure = null
+      connectionFailure = null
+      publish()
+      if (!session) return () => undefined
+      api = session
       isRunning = true
       memory.connectionPage = connectionPage
       const unsubscribe = api.subscribe((event) => {
-        if (!isRunning) return
+        if (!isRunning || api !== session) return
         if (event.type === 'state') takeState(event.state)
         else if (event.type === 'report') takeReport(event.report)
         else remind(event.reminder)
