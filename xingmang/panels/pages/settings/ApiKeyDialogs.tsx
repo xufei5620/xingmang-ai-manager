@@ -192,6 +192,8 @@ interface NewKeyDialogProps extends AccessKeyHandlers {
   takenNames: ReadonlyArray<string>
   /** 还在读是 null。 */
   modelScopes: ReadonlyArray<KeyModelScope> | null
+  scopeFailure?: string
+  onReloadScopes?(): void
   /** 建好了但还没读到新的那一个时不给 `key`，弹窗直接关上。 */
   onCreate(request: NewKeyRequest): Promise<{ ok: true; key?: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
   onClose(): void
@@ -203,14 +205,14 @@ export function findKeyNameProblem(name: string, takenNames: ReadonlyArray<strin
   return takenNames.includes(wanted) ? '名称已存在' : undefined
 }
 
-export function NewKeyDialog({ takenNames, modelScopes, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
+export function NewKeyDialog({ takenNames, modelScopes, scopeFailure, onReloadScopes, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
   const [name, setName] = useState('')
   const [chosenModels, setModels] = useState<string>()
   const [lifetime, setLifetime] = useState<KeyLifetime>('forever')
   const [error, setError] = useState<string>()
   const [created, setCreated] = useState<AccessKeySummary>()
   const { pending, run } = useSettingsAction()
-  const models = chosenModels ?? modelScopes?.[0]?.value
+  const models = scopeFailure || !modelScopes?.length ? undefined : chosenModels ?? modelScopes[0].value
 
   async function create() {
     const problem = findKeyNameProblem(name, takenNames)
@@ -252,7 +254,12 @@ export function NewKeyDialog({ takenNames, modelScopes, onCreate, onClose, ...ha
           setError(undefined)
         }}
       />
-      <div className="settings-key-choice"><b>可用模型</b><ModelScopes scopes={modelScopes} value={models} onChange={setModels} /></div>
+      <div className="settings-key-choice">
+        <b>可用模型</b>
+        {scopeFailure
+          ? <div><span role="alert">{scopeFailure}</span>{onReloadScopes && <Button type="button" variant="quiet" small onClick={onReloadScopes}>重新读取</Button>}</div>
+          : <ModelScopes scopes={modelScopes} value={models} onChange={setModels} />}
+      </div>
       <div className="settings-key-choice"><b>有效期</b><Segmented<KeyLifetime> label="有效期" options={[{ value: 'forever', label: '永久有效' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' }, { value: '365', label: '1 年' }]} value={lifetime} onChange={setLifetime} /></div>
     </SettingsSubdialog>
   )

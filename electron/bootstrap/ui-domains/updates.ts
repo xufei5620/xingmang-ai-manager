@@ -32,7 +32,7 @@ function readState(snapshot: UpdateSnapshot): UiUpdateState {
         : { status: 'ready', version: version ?? '' }
     case 'available':
     case 'cancelled':
-      if (!version) return { status: 'current' }
+      if (!version) return { status: 'idle' }
       return snapshot.diskShortfall ? { status: 'failed', version, message: '磁盘空间不足，请清理后重新下载' } : { status: 'available', version }
     case 'error':
       return version && snapshot.failedStep !== 'check'
@@ -40,7 +40,7 @@ function readState(snapshot: UpdateSnapshot): UiUpdateState {
         : { status: 'check-failed', message: message ?? '检查更新失败，请重试' }
     case 'disabled':
       return { status: 'check-failed', message: message ?? '当前安装方式不支持自动更新' }
-    case 'idle':
+    case 'idle': return { status: 'idle' }
     case 'not-available':
       return { status: 'current' }
   }

@@ -52,7 +52,7 @@ describe('sending before the tool is ready', () => {
   it('queues only for the default tool that is still being prepared', () => {
     for (const phase of ['checking', 'queued', 'installing-tool', 'waiting-elevation', 'verifying'] as const) expect(sendsWhenReady(snapshotOf(phase), 'codex')).toBe(true)
     for (const phase of ['ready', 'failed', 'needs-restart', 'idle'] as const) expect(sendsWhenReady(snapshotOf(phase), 'codex')).toBe(false)
-    expect(sendsWhenReady(snapshotOf('idle', undefined, { retryable: true }), 'codex')).toBe(true)
+    expect(sendsWhenReady(snapshotOf('idle', undefined, { retryable: true }), 'codex')).toBe(false)
     expect(sendsWhenReady(snapshotOf('checking'), 'claude')).toBe(false)
     expect(sendsWhenReady(null, 'codex')).toBe(false)
   })

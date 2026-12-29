@@ -33,8 +33,8 @@ export function Working({ label }: { label: string }) {
   return <><Icon name="loader-circle" size={16} className="rec-working" />{label}</>
 }
 
-export function RecordsFailed({ onRetry }: { onRetry(): void }) {
-  return <EmptyRecords title="加载失败"><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
+export function RecordsFailed({ message, onRetry }: { message?: string; onRetry(): void }) {
+  return <EmptyRecords title={message?.trim() || '暂时读不到，请稍后重试。'}><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
 }
 
 const skeletonWidths = [150, 110, 180, 130]

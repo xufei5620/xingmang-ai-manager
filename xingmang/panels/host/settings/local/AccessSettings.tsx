@@ -6,7 +6,7 @@ import { ApiKeysPage, type AccessKeySummary } from '../../../pages/settings/ApiK
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
-import { settle, useLoaded } from '../use-loaded'
+import { settle, useLoaded, type Loaded } from '../use-loaded'
 
 const stoppedLabels: Readonly<Record<Exclude<UiAccessEntry['status'], 'enabled'>, string>> = { disabled: '已停用', expired: '已到期', exhausted: '额度已用完' }
 const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
@@ -40,8 +40,8 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
   const { access } = domains
   const load = useCallback(() => access.list(), [access])
   const { data, refresh, retry } = useLoaded<UiAccessList, string>(load)
-  const [scopes, setScopes] = useState<ReadonlyArray<KeyModelScope> | null>(null)
-  /** 每开一次新建就重新读一遍可选的模型，0 是还没开过。 */
+  const [scopes, setScopes] = useState<Loaded<readonly KeyModelScope[]>>({ status: 'loading' })
+  /** 打开新建或点「重新读取」才读模型，0 是还没开过。 */
   const [opened, setOpened] = useState(0)
   const list = data.status === 'ready' ? data.value : null
   const sessionRevision = list?.sessionRevision
@@ -64,7 +64,15 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
     if (opened === 0) return
     let current = true
     void settle<ReadonlyArray<UiAccessModelScope>, string>(() => access.listModelScopes()).then((result) => {
-      if (current) setScopes(result.ok ? result.data.map(({ scopeId, label }) => ({ value: scopeId, label })) : [])
+      if (!current) return
+      if (result.ok) {
+        setScopes({ status: 'ready', value: result.data.map(({ scopeId, label }) => ({ value: scopeId, label })) })
+      } else {
+        const message = result.error.code === 'UNAVAILABLE' && navigator.onLine === false
+          ? '网络已断开，请连接网络后重试。'
+          : result.error.customerMessage || '模型读取失败，请检查网络后重试。'
+        setScopes({ status: 'failed', message })
+      }
     })
     return () => { current = false }
   }, [access, opened])
@@ -114,9 +122,10 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
       keys={list ? list.entries.map(toAccessSummary) : null}
       loadFailure={data.status === 'failed' ? data.message : undefined}
       note={list?.incomplete ? `仅显示前 ${list.entries.length} 个` : undefined}
-      modelScopes={scopes}
+      modelScopes={scopes.status === 'ready' ? scopes.value : null}
+      scopeFailure={scopes.status === 'failed' ? scopes.message : undefined}
       onOpenNew={() => {
-        setScopes(null)
+        setScopes({ status: 'loading' })
         setOpened((count) => count + 1)
       }}
       onReload={retry}

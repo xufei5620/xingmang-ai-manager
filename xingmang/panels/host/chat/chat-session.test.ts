@@ -1257,7 +1257,7 @@ describe('chat session on the home page', () => {
     session.changeHomeSelection({ modelId: 'codex-small', permissionId: 'auto' })
     expect(blockedBy()).toBeUndefined()
     list({ availability: 'unavailable', models: [], permissionSupport: { supported: false } })
-    expect(blockedBy()).toBe('Codex 暂无可用模型')
+    expect(blockedBy()).toBe('Codex 模型读取失败，请检查网络后重试。')
     list({})
     await settle()
     expect(blockedBy()).toBeUndefined()

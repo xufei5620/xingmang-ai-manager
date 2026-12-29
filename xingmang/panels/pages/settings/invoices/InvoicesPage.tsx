@@ -16,7 +16,7 @@ import './invoices.css'
 
 export type InvoicesData =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; message?: string }
   | { status: 'ready'; overview: InvoiceOverview; requests: ReadonlyArray<InvoiceRequest>; hasMore: boolean }
 
 export interface InvoicesPageProps {
@@ -121,7 +121,7 @@ function InvoiceRow({ request, overview, showsType, today, expanded, busy, onTog
 export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMore, onExpand, onShowOrders, onCreate, onManageProfiles, onChangeType, onChangeEmail, onLoadMore, onRetry, ...rowActions }: InvoicesPageProps) {
   const trailing = <BillingTabs current="invoices" onChange={onShowOrders} />
   if (data.status === 'loading') return <SettingsPage section="orders" actions={trailing}><RecordsSkeleton rows={8} /></SettingsPage>
-  if (data.status === 'failed') return <SettingsPage section="orders" actions={trailing}><RecordsFailed onRetry={onRetry} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="orders" actions={trailing}><RecordsFailed message={data.message} onRetry={onRetry} /></SettingsPage>
 
   const { overview, requests, hasMore } = data
   const { capabilities, defaults, minimumMinor, profiles } = overview

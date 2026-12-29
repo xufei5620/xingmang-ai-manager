@@ -45,4 +45,13 @@ describe('provider options', () => {
     expect(findSendBlock(missing, toSelection(missing, emptyChoice, null), [])).toMatch(/ 未安装$/)
     expect(findSendBlock({ ...missing, stateLabel: '暂不可用' }, toSelection(missing, emptyChoice, null), [])).toMatch(/ 暂无可用模型$/)
   })
+
+  it('keeps a failed model lookup distinct from an empty account and a missing tool', () => {
+    const reason = '设备当前未连接网络，请先连接网络后重试。'
+    const offline = toComposerProvider(createFakeProvider('codex', { availability: 'unavailable', models: [], unavailableReason: reason }))
+    expect(findSendBlock(offline, toSelection(offline, full, null), [])).toContain(reason)
+    expect(findSendBlock(offline, toSelection(offline, full, null), [])).not.toContain('暂无可用模型')
+    const empty = toComposerProvider(createFakeProvider('codex', { availability: 'not-configured', models: [] }))
+    expect(findSendBlock(empty, toSelection(empty, full, null), [])).toBe('Codex 暂无可用模型')
+  })
 })

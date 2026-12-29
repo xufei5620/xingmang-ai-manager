@@ -15,7 +15,7 @@ import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
-import { unfinishedComposerProps } from './composer-props'
+import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
@@ -46,12 +46,6 @@ export interface HostHomeProps {
   onNotify(text: string): void
 }
 
-const blockedLabels: Readonly<Record<ChatSessionState['catalog'] | 'creating', string | undefined>> = {
-  creating: '正在新建对话',
-  loading: '正在读取可用的 AI',
-  failed: 'AI 列表读取失败',
-  ready: undefined,
-}
 const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
@@ -63,10 +57,13 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
+  const models = modelReadStatus(catalog, provider, chat)
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
   const defaultTool = firstRun?.snapshot.defaultTool
   const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
-  const install = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  const picked = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  // 主程序的安装状态可能还停在断网那一刻，清单有自己的重读按钮，读回来也不再显示旧的断网提示。
+  const install = picked?.view.status === 'unreachable' && (models.block || !provider.unavailable) ? undefined : picked
   // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
   const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
@@ -90,7 +87,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
     // 菜单不关，换好以后直接就能选。
     switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
   })
-  const blockedBy = offline?.title ?? blockedLabels[creating || queueing || startingTeamwork ? 'creating' : catalog] ?? (missing ? missingChoiceHint : undefined)
+  const busy = creating || queueing || startingTeamwork
+  const blockedBy = offline?.title ?? (busy ? '正在新建对话' : models.block) ?? (missing ? missingChoiceHint : undefined)
     ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
     ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
 
@@ -135,13 +133,13 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         folderId,
         // 正在「AI 智能体」那边装：底边写着装到哪了，这一句留给发送按钮的提示。
         sendBlockedBy: blockedBy ?? (installingElsewhere ? `${provider.name} 装好后可以发送` : undefined),
+        onReloadModels: offline || busy ? undefined : models.reload,
         installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
-            {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
             {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId) }} />}
           </>

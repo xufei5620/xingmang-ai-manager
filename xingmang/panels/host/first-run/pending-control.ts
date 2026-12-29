@@ -8,11 +8,10 @@ import { describeMissingProvider, emptyChoice, toExplicitOptions, toSelection, t
 const waitingPhases: ReadonlySet<FirstRunInstallPhase> = new Set(['waiting-elevation', 'checking', 'queued', 'installing-runtime', 'installing-tool', 'verifying'])
 const failedText = '操作未完成，请重试'
 
-/** 首页选着的这一家还在装，或者一时没连上：点发送先交给主程序收着。没接通时一律照平常那样发。 */
+/** 只在默认工具还在准备时收下消息。断网的 idle 要先重读模型，不能当成正在安装。 */
 export function sendsWhenReady(snapshot: FirstRunSnapshot | null, providerId: string): boolean {
   if (!snapshot || providerId === '' || snapshot.defaultTool.effectiveProviderId !== providerId) return false
-  const { phase, retryable } = snapshot.installState
-  return waitingPhases.has(phase) || (phase === 'idle' && retryable && !snapshot.defaultTool.showInstallAction)
+  return waitingPhases.has(snapshot.installState.phase)
 }
 
 /** 还没发出去、客户还能看见的那一条。 */

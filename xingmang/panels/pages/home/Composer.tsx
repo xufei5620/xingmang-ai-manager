@@ -2,7 +2,7 @@ import { useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNo
 import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { ContextRing } from '../../ui/ContextRing'
-import { IconButton } from '../../ui/controls'
+import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
@@ -16,6 +16,7 @@ export interface ComposerActions extends AddMenuActions {
   onProviderChange(id: string): void
   onSelectionChange(change: Partial<ComposerSelection>): void
   onSend(): void
+  onReloadModels?(): Promise<void>
   onRemoveAttachment(id: string): void
   /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
   onPasteFiles?(): void
@@ -79,6 +80,25 @@ function Listening({ elapsedSeconds, onFinish }: { elapsedSeconds: number; onFin
       <button type="button" title="取消，Esc" aria-label="取消听写" onClick={() => onFinish(false)}><Icon name="x" size={16} /></button>
       <button type="button" className="done" title="完成" aria-label="完成听写" onClick={() => onFinish(true)}><Icon name="check" size={16} /></button>
     </span>
+  )
+}
+
+export function ComposerNotice({ notice, blocked, onReloadModels }: Pick<ComposerActions, 'onReloadModels'> & { notice: string; blocked: boolean }) {
+  const [reading, setReading] = useState(false)
+  async function reload() {
+    if (!onReloadModels || reading) return
+    setReading(true)
+    try {
+      await onReloadModels()
+    } finally {
+      setReading(false)
+    }
+  }
+  return (
+    <div className={classNames('composer-notice', blocked && 'blocked')} role="status">
+      <Icon name="info" size={15} /><span>{notice}</span>
+      {onReloadModels && <Button variant="quiet" small disabled={reading} onClick={() => void reload()}>{reading ? '正在读取' : '重新读取'}</Button>}
+    </div>
   )
 }
 
@@ -169,7 +189,7 @@ export function Composer(props: ComposerProps) {
         />
       </div>
       <MissingNotice missing={props.missing} />
-      {notice && <div className={classNames('composer-notice', shownBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
+      {notice && <ComposerNotice notice={notice} blocked={shownBlock !== undefined} onReloadModels={props.onReloadModels} />}
       <div className="composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider && provider.permissions.length > 0 && (

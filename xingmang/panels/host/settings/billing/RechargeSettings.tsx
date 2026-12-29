@@ -184,7 +184,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     [orders, siteId, flow.openTradeNos],
   )
   const data: RechargeData = !info || !siteId
-    ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+    ? loaded.status === 'failed' ? loaded : { status: 'loading' }
     : { status: 'ready', amounts, tiers, minimum: info.minTopup, methods, supportsCodes: info.redemptionEnabled, recentOrders }
 
   function pay(value: number, paymentMethod: string) {

@@ -6,7 +6,7 @@ import type { BackTarget } from '../../ui/BackButton'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
 import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
-import { unfinishedComposerProps, usedPercentOf } from './composer-props'
+import { modelReadStatus, unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
 import { buildSkillProps } from './skill-props'
@@ -52,6 +52,7 @@ function ConversationVisit(props: HostConversationProps) {
 
   const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
+  const models = modelReadStatus(state.catalog, provider, chat)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
@@ -117,7 +118,8 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint || (missing ? missingChoiceHint : skillBlock),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : models.block || retryHint || (missing ? missingChoiceHint : skillBlock),
+        onReloadModels: view?.forking ? undefined : models.reload,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',

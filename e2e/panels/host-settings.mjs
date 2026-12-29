@@ -162,7 +162,13 @@ function installFakeBridge() {
             setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited } : item))
             return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
           }),
-          listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          listModelScopes: record('listModelScopes', async () => {
+            if (setup.scopesOffline) {
+              setup.scopesOffline = false
+              return fail('UNAVAILABLE', '网络已断开，请检查网络连接。')
+            }
+            return ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }])
+          }),
           create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
           remove: record('removeAccess', async ({ entryId }) => {
@@ -749,6 +755,35 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '启用 Codex（自动创建）' }).waitFor()
     assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 2.25 }]])
     assert.deepEqual(await called(page, 'enableAccess'), [])
+  })
+
+  check('a failed model scope lookup can be retried without submitting or clearing the form', async (page) => {
+    await openSettings(page, { scopesOffline: true }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    const name = dialog.getByRole('textbox', { name: '名称' })
+    await name.fill('翻译软件')
+    const period = dialog.getByRole('radio', { name: '90 天' })
+    await period.click()
+    const create = dialog.getByRole('button', { name: '创建' })
+    assert.equal(await create.isDisabled(), true)
+    assert.equal(await dialog.locator('.settings-key-choice').getByRole('alert').innerText(), '网络已断开，请检查网络连接。')
+    await dialog.getByRole('button', { name: '重新读取' }).click()
+    await dialog.getByRole('radio', { name: '全部模型' }).waitFor()
+    assert.equal(await name.inputValue(), '翻译软件')
+    assert.equal(await period.isChecked(), true)
+    assert.equal(await create.isEnabled(), true)
+    assert.equal((await called(page, 'listModelScopes')).length, 2)
+    assert.deepEqual(await called(page, 'createAccess'), [])
+  })
+
+  check('an empty scope list is a successful read and cannot be submitted', async (page) => {
+    await openSettings(page, { scopes: [] }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByText('暂无可用模型').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '重新读取' }).count(), 0)
+    assert.equal(await dialog.getByRole('button', { name: '创建' }).isDisabled(), true)
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {

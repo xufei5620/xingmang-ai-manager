@@ -22,6 +22,22 @@ describe('update actions', () => {
       onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
   }
 
+  it('keeps the manual check available before the updater has a result', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'idle' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('待检查更新')
+    expect(html).toContain('当前版本 1.0.0')
+    expect(html).toMatch(/<button\b(?![^>]*disabled)[^>]*>检查更新<\/button>/)
+    expect(html).not.toMatch(/最新版本|正在检查|检查更新失败/)
+  })
+
+  it('keeps the rollback pause visible even before the first check', () => {
+    const html = drawPaused({ status: 'idle' })
+    expect(html).toContain('已暂停自动更新')
+    expect(html).toContain('检查更新</button>')
+    expect(html).not.toMatch(/最新版本|待检查更新|自动下载更新/)
+  })
+
   it('explains why automatic updates are paused, without hiding the manual check', () => {
     const html = drawPaused({ status: 'current' })
     expect(html).toContain('已暂停自动更新')
@@ -194,7 +210,9 @@ describe('settings pages', () => {
     expect(drawKeys({ keys: null })).toContain('正在读取')
     expect(drawKeys({ keys: [] })).toContain('暂无 API Key')
     const failed = drawKeys({ keys: null, loadFailure: '网络中断' })
-    expect(failed).toContain('加载失败')
+    expect(failed).toContain('网络中断')
+    expect(failed).toContain('重试')
+    expect(failed).not.toContain('加载失败')
     expect(failed).not.toContain('暂无 API Key')
   })
 

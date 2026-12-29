@@ -8,6 +8,7 @@ import { ReleaseNotesDialog, RestartDialog, UninstallDialog, type ReleaseNote, t
 import type { SettingsActionResult } from './use-settings-action'
 
 export type UpdateState =
+  | { status: 'idle' }
   | { status: 'current' }
   | { status: 'checking' }
   | { status: 'check-failed'; message: string }
@@ -51,6 +52,7 @@ interface UpdateSummary {
 export function describeUpdate(state: UpdateState, currentVersion: string, pausedAfterRollback = false): UpdateSummary {
   const current = pausedAfterRollback ? `当前版本 v${currentVersion}` : `当前版本 ${currentVersion}`
   switch (state.status) {
+    case 'idle': return { title: pausedAfterRollback ? '已暂停自动更新' : '待检查更新', detail: current }
     case 'current': return { title: pausedAfterRollback ? '已暂停自动更新' : '已是最新版本', detail: current }
     case 'checking': return { title: '正在检查更新', detail: current }
     case 'check-failed': return { title: '检查更新失败', detail: state.message, failed: true }
@@ -65,6 +67,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
 
 function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload'>) {
   switch (state.status) {
+    case 'idle':
     case 'current':
     case 'check-failed': return <Button onClick={handlers.onCheck}>检查更新</Button>
     case 'checking': return <Button disabled>正在检查</Button>

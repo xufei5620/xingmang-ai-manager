@@ -21,7 +21,7 @@ export interface UsagePageState {
 
 export type UsageOverviewState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; message?: string }
   | { status: 'ready'; overview: UsageOverviewData; recent: RecentUsage }
 
 export interface UsagePageProps {
@@ -55,7 +55,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
     <SettingsPage section="usage" actions={<Segmented label="用量明细" options={tabs} value={tab} onChange={(next) => change({ tab: next })} />}>
       {neverUsed && <EmptyRecords title="暂无使用记录" />}
       {!neverUsed && tab === 'overview' && overview.status === 'loading' && <RecordsSkeleton rows={9} />}
-      {!neverUsed && tab === 'overview' && overview.status === 'failed' && <RecordsFailed onRetry={onRetry} />}
+      {!neverUsed && tab === 'overview' && overview.status === 'failed' && <RecordsFailed message={overview.message} onRetry={onRetry} />}
       {!neverUsed && tab === 'overview' && overview.status === 'ready' && (
         <UsageOverview
           overview={overview.overview}
@@ -76,7 +76,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
       )}
       {!neverUsed && tab === 'records' && (
         <UsageRecords
-          data={overview.status === 'ready' ? records : { status: overview.status, known: null }}
+          data={overview.status === 'ready' ? records : { ...overview, known: null }}
           filter={filter}
           sources={sources}
           supportsConversations={ready?.capabilities.supportsConversations ?? false}
