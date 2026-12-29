@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { AgentToolId } from '../../../core/agents-contract'
 import type { TeamworkListItem } from '../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../app/features'
@@ -21,6 +21,7 @@ import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
+import { buildQuickStart, type QuickStartChange } from './quick-start-undo'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
 import type { UnfinishedConversation } from './unfinished-conversation'
@@ -63,6 +64,13 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   useFreshSkills(chat, null)
   useLayoutEffect(() => chat.leaveProject(), [chat])
   const { catalog, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
+  const [quickStart, setQuickStart] = useState<QuickStartChange>()
+  const undoText = quickStart?.prompt === homeText ? quickStart.draft : undefined
+  const undoNotice = useRef<HTMLDivElement>(null)
+  // 小窗口里要向下滚才能选卡片，换好后让客户看得到填入的字和撤销按钮。
+  useLayoutEffect(() => {
+    undoNotice.current?.closest('.composer')?.scrollIntoView({ block: 'nearest' })
+  }, [quickStart])
   const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
   const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
   const { providerId, choose } = useTeamworkCoordinator(chat, { providerId: state.providerId, providers, catalog }, teamworks, teamworkEnabled)
@@ -97,6 +105,16 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const blockedBy = startingTeamwork ? '正在创建分工' : offline?.title ?? (busy ? '正在新建对话' : models.block) ?? (missing ? missingChoiceHint : undefined)
     ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
     ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
+
+  function changeText(text: string) {
+    setQuickStart(undefined)
+    chat.setHomeText(text)
+  }
+
+  function undoQuickStart() {
+    // 草稿也可能由主程序读回。只改仍是这次填入的那句话，附件和文件夹继续用原来的选择。
+    if (undoText !== undefined && chat.getState().homeText === homeText) changeText(undoText)
+  }
 
   async function send() {
     if (missing || startingTeamwork) return
@@ -154,6 +172,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
+            {undoText !== undefined && (
+              <div className="composer-notice" role="status" ref={undoNotice}>
+                已替换输入框里的文字
+                <Button variant="quiet" small disabled={busy} onClick={undoQuickStart}>撤销</Button>
+              </div>
+            )}
             {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
@@ -164,7 +188,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
             }} />}
           </>
         ),
-        onTextChange: chat.setHomeText,
+        onTextChange: changeText,
         // 没装成的只是先看一眼，不记成默认。
         onProviderChange: (id) => teamworkEnabled ? choose(id) : chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
         onSelectionChange: (change) => {
@@ -180,7 +204,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
       onHeroUpload={(file) => {
         void readHeroPicture(file, maximumHeroBytes).then((picture) => 'problem' in picture ? onNotify(picture.problem) : onHeroChange({ choice: 'custom', customUrl: picture.url }))
       }}
-      onQuickStart={(item) => chat.setHomeText(item.prompt)}
+      onQuickStart={({ prompt }) => {
+        const text = chat.getState().homeText
+        if (text === prompt) return
+        setQuickStart(buildQuickStart(text, prompt, quickStart))
+        chat.setHomeText(prompt)
+      }}
       onOpenWork={doNothing}
       onMoreIdeas={doNothing}
       onAllWorks={doNothing}

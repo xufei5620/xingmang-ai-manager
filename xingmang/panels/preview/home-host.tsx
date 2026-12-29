@@ -315,6 +315,10 @@ const fake = createFakeBridge({
       calls.push(['select-folder', {}])
       return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
     },
+    async selectAttachments() {
+      calls.push(['select-attachments'])
+      return ok({ canceled: false, added: [{ attachmentId: 'picture-1', name: '订单.png', kind: 'image', sizeBytes: 42 }], limits: catalog.attachmentLimits })
+    },
     async getProjectFolderStatus(input: Parameters<ChatBridgeService['getProjectFolderStatus']>[0]) {
       if ('conversationId' in input) {
         const folder = movedFolder(input.conversationId)

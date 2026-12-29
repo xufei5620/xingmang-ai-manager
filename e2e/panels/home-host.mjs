@@ -187,6 +187,82 @@ export default function register({ check, open, visit }) {
   })
 
   const box = (page) => composer(page).locator('textarea')
+  const undo = (page) => composer(page).getByRole('button', { name: '撤销', exact: true })
+
+  check('home: undoing a quick start restores the exact draft with its attachment and folder', async (page) => {
+    await enter(page)
+    const draft = '  整理本月的订单\n按地区分别列出  '
+    await box(page).fill(draft)
+    await page.getByRole('button', { name: '添加内容' }).click()
+    await page.getByRole('menuitem', { name: '工作文件夹' }).click()
+    await page.getByRole('menuitem', { name: '选择其他文件夹' }).click()
+    await chip(page, '网店').waitFor()
+    await page.getByRole('button', { name: '添加内容' }).click()
+    await page.getByRole('menuitem', { name: '上传图片和文件' }).click()
+    await chip(page, '订单.png').waitFor()
+
+    await page.getByRole('button', { name: '经营周报' }).click()
+    assert.match(await box(page).inputValue(), /生成经营周报/)
+    await undo(page).click()
+    assert.equal(await box(page).inputValue(), draft)
+    assert.equal(await undo(page).count(), 0)
+    assert.equal(await chip(page, '网店').count(), 1)
+    assert.equal(await chip(page, '订单.png').count(), 1)
+    assert.deepEqual(await calls(page, 'send'), [])
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    assert.deepEqual((await calls(page, 'create')).map(input => input.projectFolderId), ['folder-1'])
+    assert.deepEqual((await calls(page, 'send')).map(input => input.attachments.map(file => file.attachmentId)), [['picture-1']])
+    assert.equal((await calls(page, 'select-attachments')).length, 1)
+  })
+
+  check('home: quick start skips empty and untouched suggestions, and never undoes later typing', async (page) => {
+    await enter(page)
+    const report = page.getByRole('button', { name: '经营周报' })
+    const website = page.getByRole('button', { name: '制作网页' })
+    await box(page).fill('')
+    await report.click()
+    const suggestion = await box(page).inputValue()
+    assert.match(suggestion, /生成经营周报/)
+    assert.equal(await undo(page).count(), 0)
+    await website.click()
+    assert.match(await box(page).inputValue(), /陶艺课/)
+    assert.equal(await undo(page).count(), 0)
+    const edited = (await box(page).inputValue()) + '，只约下午'
+    await box(page).fill(edited)
+    await report.click()
+    await undo(page).click()
+    assert.equal(await box(page).inputValue(), edited)
+    await report.click()
+    await undo(page).waitFor()
+    await box(page).fill('又写了些字')
+    assert.equal(await undo(page).count(), 0)
+    await box(page).fill(suggestion)
+    assert.equal(await undo(page).count(), 0)
+    await website.click()
+    await undo(page).click()
+    assert.equal(await box(page).inputValue(), suggestion)
+    assert.deepEqual(await calls(page, 'send'), [])
+    await box(page).fill('')
+  })
+
+  check('home: quick start keeps the original draft and undo in view when cycling cards in a short window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await enter(page)
+    const draft = '按地区整理这周的订单'
+    await box(page).fill(draft)
+    await page.getByRole('button', { name: '经营周报' }).click()
+    await page.getByRole('button', { name: '制作网页' }).click()
+    assert.match(await box(page).inputValue(), /陶艺课/)
+    // 直接点按钮会让浏览器先自动滚动，测不到客户根本看不见它的情况。
+    assert.equal(await undo(page).evaluate(button => {
+      const { left, top, width, height } = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+    }), true)
+    await undo(page).click()
+    assert.equal(await box(page).inputValue(), draft)
+    await box(page).fill('')
+  })
 
   async function signOut(page) {
     await page.locator('.xm-account-row .account').click()
@@ -199,6 +275,22 @@ export default function register({ check, open, visit }) {
     await page.locator('.composer-model-bar .model').waitFor()
     await page.waitForTimeout(200)
   }
+
+  check('home: switching accounts cannot bring back another person’s quick start undo', async (page) => {
+    await enter(page)
+    await box(page).fill('只有我写的草稿')
+    await page.getByRole('button', { name: '经营周报' }).click()
+    await undo(page).waitFor()
+    await signOut(page)
+    await signIn(page, 9)
+    await page.getByRole('button', { name: '经营周报' }).click()
+    assert.match(await box(page).inputValue(), /生成经营周报/)
+    assert.equal(await undo(page).count(), 0)
+    await signOut(page)
+    await signIn(page, 7)
+    assert.equal(await undo(page).count(), 0)
+    await box(page).fill('')
+  })
 
   async function openConversation(page) {
     await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
