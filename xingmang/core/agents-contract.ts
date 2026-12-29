@@ -141,6 +141,8 @@ export interface AgentSetModelInput extends AgentToolInput {
 
 export interface AgentsAccepted {
   readonly accepted: true
+  /** 当前设置已生效，不会再发变更结果。 */
+  readonly noChange?: true
   /** 保存后旧窗口可能仍在使用之前的设置，仅含固定的退出指引。 */
   readonly restartHint?: string
 }
@@ -165,6 +167,8 @@ export type AgentsDomainEvent =
       readonly toolId: AgentToolId
       /** 打开结果要能跟着切页；设置变更的自检结果和退出指引要完整显示。 */
       readonly action?: 'launch' | 'change'
+      /** 打开成功但有账号、工作目录或退出提醒，需要保留这条消息。 */
+      readonly warning?: true
       /** 只在从已有对话打开原版时带上，跟发起的那次匹配。 */
       readonly conversationId?: string
       readonly tone: 'success' | 'problem'

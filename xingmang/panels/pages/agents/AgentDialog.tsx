@@ -86,8 +86,12 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
     else if (source !== tool.sourceId) props.onSourceChange(tool.id, source)
   }
 
+  function chooseModel(id: string) {
+    if (id !== tool.modelId) props.onModelChange(tool.id, id)
+  }
+
   const rows = [
-    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={(id) => props.onModelChange(tool.id, id)} />}</Row>,
+    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={chooseModel} />}</Row>,
     props.modelListError && (
       <div className="agents-row" key="model-list-error">
         <span role="alert">{props.modelListError.message}</span>

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, receiveToast, shortenQuotedNames, Toast } from './Toast'
@@ -120,6 +122,58 @@ describe('Toast', () => {
     expect(shown.at(-1)).toBe('没有存上')
     expect(shown.filter((text) => text === '没有存上')).toHaveLength(1)
     queue.dispose()
+  })
+
+  it('keeps the original line spacing at 13px and scales it with the 15px large text', () => {
+    const dialogCss = readFileSync(resolve(import.meta.dirname, '../styles/dialog.css'), 'utf8')
+    const body = dialogCss.match(/\.xm-toast\s*>\s*span\s*\{([^}]*)\}/)?.[1]
+    const value = body?.match(/\bline-height\s*:\s*([^;]+)/)?.[1].trim()
+    expect(value).toMatch(/^\d+(?:\.\d+)?$/)
+    const lineHeight = Number(value)
+    expect(Math.round(13 * lineHeight)).toBe(20)
+    expect(15 * lineHeight).toBeGreaterThanOrEqual(22)
+  })
+
+  it('never replaces an action or queues a notice if its login ends during subscription', () => {
+    const seen: Array<string | undefined> = []
+    const queue = createToastQueue((toast) => seen.push(toast?.text))
+    let stopped = 0
+    function until(remove: () => void) {
+      remove()
+      return () => { stopped++ }
+    }
+    queue.show({ text: '已删除', actionLabel: '撤销' })
+    queue.show({ text: '已复制' })
+    queue.show({ text: '旧操作', actionLabel: '打开', until })
+    queue.show({ text: '旧提示', important: true, until })
+    expect(seen).not.toContain('旧操作')
+    expect(seen.at(-1)).toBe('已删除')
+    expect(stopped).toBe(2)
+    queue.dismiss(1)
+    expect(seen.at(-1)).toBe('已复制')
+    queue.dispose()
+    expect(stopped).toBe(2)
+  })
+
+  it('withdraws the same login’s earlier notices if a new subscription reports expiry immediately', () => {
+    const seen: Array<string | undefined> = []
+    const queue = createToastQueue((toast) => seen.push(toast?.text))
+    const watchers = new Set<() => void>()
+    let ended = false
+    function until(remove: () => void) {
+      watchers.add(remove)
+      if (ended) remove()
+      return () => watchers.delete(remove)
+    }
+    queue.show({ text: '已保存', important: true, until })
+    queue.show({ text: '未能切换', important: true, until })
+    queue.show({ text: '已复制' })
+    ended = true
+    queue.show({ text: '请重试', important: true, until })
+    expect(seen.at(-1)).toBe('已复制')
+    expect(seen).not.toContain('未能切换')
+    expect(seen).not.toContain('请重试')
+    expect(watchers.size).toBe(0)
   })
 
   it('withdraws a login’s entire queue without promoting its pending failure even once', () => {

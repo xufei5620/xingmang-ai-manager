@@ -156,6 +156,7 @@ function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: Act
 }
 
 const accepted: UiResult<AgentsAccepted, never> = { ok: true, data: { accepted: true } }
+const unchanged: UiResult<AgentsAccepted, never> = { ok: true, data: { accepted: true, noChange: true } }
 
 function refused(code: AgentsErrorCode, customerMessage: string, retryable = false): UiResult<never, AgentsErrorCode> {
   return { ok: false, error: { code, customerMessage, retryable } }
@@ -234,7 +235,12 @@ export function describeOwnKeyFailure(error: unknown, apiKey: string): string {
 }
 
 const quitMacCodex = '请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
-const macRestartHint = `如果 Codex 正开着，${quitMacCodex}`
+const macRestartHint = `如果 Codex 桌面端还开着，${quitMacCodex}`
+
+interface LaunchSuccess {
+  message: string
+  warning?: true
+}
 
 type ChangeResult = Pick<AccountSourceSwitchResult, 'message' | 'runningTools'> & { target?: AccountSourceTarget }
 
@@ -330,7 +336,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (account && JSON.stringify([account.lease.sessionRevision, snapshot()]) !== lastPublished) publish()
   }
 
-  function notify(toolId: AgentToolId, tone: 'success' | 'problem', message: string, origin?: { action: 'launch' | 'change'; sessionRevision: number; conversationId?: string; restartHint?: string }): void {
+  function notify(toolId: AgentToolId, tone: 'success' | 'problem', message: string, origin?: { action: 'launch' | 'change'; sessionRevision: number; conversationId?: string; restartHint?: string; warning?: true }): void {
     // 旧启动的失败也属于发起人。按原来的代次交给桥，换人后由桥丢弃。
     emit((sessionRevision) => ({ type: 'notice', sessionRevision, toolId, tone, message, ...origin }))
   }
@@ -373,7 +379,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       // 配置、来源跟着账号走，看的时候换了人就不要了。装没装跟账号没关系。
       if (disposed || (accountParts.includes(part) && !account?.isCurrent())) return
-      if (part === 'config' && loaded.config && deps.platform === 'darwin') void inspectMacCodexSettings()
+      // 自检没结束前仍可能回滚。只在事务外观察，不能把临时配置当成已经生效的设置。
+      if (part === 'config' && loaded.config && deps.platform === 'darwin' && !changing.has('codex')) void inspectMacCodexSettings()
       if (part === 'system' && loaded.system) {
         let system = loaded.system
         for (const provider of removedDuringScan) system = withoutCli(system, provider)
@@ -636,6 +643,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
+    const account = deps.captureAccount()
     begin(id, task, async (changed, signal) => {
       const { target } = agentTools[id]
       const progress = progressTarget(id)
@@ -669,7 +677,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         updateTask(id, { kind: 'running', step: 'configure', percent: null, cancellable: false })
         const readiness = await deps.system.toolSetup.whenReady(provider)
         if (readiness.status === 'needs-attention') {
-          notify(id, 'problem', `${spaced(id)}已安装，账号尚未配置：${customerSentence(readiness.reason, '请稍后重试。')}`)
+          if (account?.isCurrent()) notify(id, 'problem', `${spaced(id)}已安装，账号尚未配置：${customerSentence(readiness.reason, '请稍后重试。')}`)
           return
         }
       }
@@ -735,12 +743,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (macCodex) await inspectMacCodexSettings(result?.runningTools?.codexDesktopRunning === false ? 'stopped' : undefined, after)
     // 原样重存不提示，也不撤销上一次确实改过、还在等原版退出的记号。
     if (before && after && (before.fingerprint === after.fingerprint
-      || (macCodex && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint))) return
+      || (provider === 'codex' && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint))) return
     if (!isCurrent()) return
     const report = result?.runningTools ?? await inspectRunning(provider)
     if (!isCurrent()) return
     if (macCodex && !result?.runningTools && report?.codexDesktopRunning === false) {
-      await inspectMacCodexSettings('stopped')
+      // 这份进程检查早于下一次保存，不能顺带清掉另一份设置的变化记录。
+      const current = deps.readSettings(provider)
+      if (after && current?.fingerprint === after.fingerprint) await inspectMacCodexSettings('stopped', current)
       if (!isCurrent()) return
     }
     if (report?.running.includes(provider)) needsRestart.add(provider)
@@ -1076,9 +1086,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function openTool(
     id: AgentToolId, window: RendererMessageTarget, account: ActiveAccount,
     conversationId?: string,
-  ): Promise<string | { problem: string } | null> {
+  ): Promise<LaunchSuccess | { problem: string } | null> {
     const { target } = agentTools[id]
-    const done = `已打开 ${agentTools[id].name}`
+    const done = { message: `已打开 ${agentTools[id].name}` }
     const provider = configProvider(id)
     // 等密钥写好、选文件夹都可能等很久，中间换了账号就不能再用新账号的配置打开。
     function assertSameAccount(): void {
@@ -1091,10 +1101,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const choice = provider ? await prepareAccount(provider, agentTools[id].name, assertSameAccount) : 'ready'
     if (choice === 'cancel') return null
     if (provider) assertSameAccount()
-    function launched(result: CliLaunchResult | undefined, hint: string): string | null {
+    function launched(result: CliLaunchResult | undefined, hint: string): LaunchSuccess | null {
       if (result?.declined) return null
       if (provider && choice === 'keep' && account.isCurrent()) keptExpiredKeys.add(provider)
-      return (result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done) + hint
+      const extra = (result?.workspaceReadOnly ? '，所选文件夹为只读，AI 无法修改其中的文件' : '') + hint
+      return extra ? { message: done.message + extra, warning: true } : done
     }
     switch (target.kind) {
       case 'cli': {
@@ -1122,13 +1133,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           if (settings === 'unknown') hint += `。${macRestartHint}`
         }
         const mode = needsRestart.has(id) ? 'restart' : 'open'
-        if (project?.launch) return launched(await project.launch(mode), hint)
-        if (project) {
-          await project.verify()
-          assertSameAccount()
+        let result: CliLaunchResult | undefined
+        if (project?.launch) result = await project.launch(mode)
+        else {
+          if (project) {
+            await project.verify()
+            assertSameAccount()
+          }
+          await deps.operations.run('desktop:launch-codex', [mode], window)
         }
-        await deps.operations.run('desktop:launch-codex', [mode], window)
-        return launched(undefined, hint)
+        // 打开前的观察早于新进程。交给系统以后再看一眼，让后续后台换线能认出这个旧窗口。
+        if (started === 'stopped' && !result?.declined && account.isCurrent() && !changing.has('codex')) await inspectMacCodexSettings()
+        return launched(result, hint)
       }
       case 'external': {
         const hint = await launchAccountHint(id, account, assertSameAccount)
@@ -1372,10 +1388,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           const message = await openTool(toolId, window, account, conversationId)
           if (!account.isCurrent()) return
           if (message === null) return emit(() => ({ type: 'launch-cancelled', toolId, sessionRevision: revision, ...conversation }))
-          if (typeof message !== 'string') return notify(toolId, 'problem', message.problem, origin)
+          if ('problem' in message) return notify(toolId, 'problem', message.problem, origin)
           needsRestart.delete(toolId)
           publishChange()
-          notify(toolId, 'success', message, origin)
+          notify(toolId, 'success', message.message, message.warning ? { ...origin, warning: true } : origin)
         } catch (error) {
           deps.runtimeLog.exception('maintenance', 'agents.launch-failed', error, { tool: toolId })
           const problem = !account.isCurrent()
@@ -1394,7 +1410,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       const provider = configProvider(toolId)
       return withReadableConfig(provider, () => {
-        if (!onlyIfAnotherAccount && currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return accepted
+        if (!onlyIfAnotherAccount && currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return unchanged
         return change(toolId, '账号未能切换，请重新检查账号来源。',
           account => changeSource(toolId, source, onlyIfAnotherAccount ? account : undefined), onlyIfAnotherAccount)
       })
@@ -1424,6 +1440,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async setModel({ toolId, modelId }) {
       const provider = configProvider(toolId)
       if (!provider || currentSource(toolId, facts) !== 'account') return refused('NOT_SUPPORTED', '使用官方账号或其他密钥时，请在工具中选择模型。')
+      const config = facts.config?.providers[provider]
+      if (config?.model === modelId && !configRepairIssue(config) && !isBusy(toolId) && !changing.has(provider)) return unchanged
       return change(toolId, '默认模型未能更改，请重新检查模型设置。', async () => {
         // 只换型号：密钥沿用配置里那把，只认当前账号写的、之后没人动过的配置。
         const outcome = await deps.operations.run('account:configure-managed-clis', [{

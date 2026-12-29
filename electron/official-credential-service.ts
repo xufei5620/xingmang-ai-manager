@@ -333,7 +333,10 @@ export function createOfficialCredentialService(context: ServiceContext) {
     input: RestoreConfigBackupInput<T>,
   ): Promise<T> {
     return serializeConfigWrite(async () => {
+      // 自动回滚时不能把切换中途的值记成基线。手动还原要等前一个排队的写入完成再看。
+      const recordChange = input.fromBackupsPage ? context.captureMacCodexSettings() : undefined
       const result = await input.restore()
+      if (result.provider === 'codex') recordChange?.()
       if (input.restorePreviousOwnership) {
         await input.restorePreviousOwnership()
         await notifyRemoteCodexConfigChanged(result.provider)

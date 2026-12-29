@@ -77,7 +77,7 @@
 .xm-toast[data-leaving] { opacity: 0; }
 .xm-overlay-root[data-collapsed='true'] > .xm-toast { left: calc(50% + 30px); max-width: calc(100% - 296px); }
 .xm-overlay-root[data-signed-out='true'] > .xm-toast { bottom: 14px; left: 50%; max-width: calc(100% - 40px); }
-.xm-toast > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 20px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.xm-toast > span { min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 1.54; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .xm-toast > button { position: relative; height: 20px; padding: 0 10px; border-radius: 10px; background: #ffffff29; font-weight: 600; flex: none; }
 .xm-toast > button:hover { background: #ffffff3d; }
 /* 按钮画得矮，点得到的地方要够大 */
