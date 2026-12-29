@@ -18,6 +18,8 @@ export type TeamworkStarter = ReturnType<typeof createTeamworkStarter>
 /** 首页和分工页共用输入框。等待创建和还没打开的结果也要跟着账号，不能跟着页面卸载。 */
 export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
   const creation = createObservable<Creation | null>(null)
+  // 开关和重试编号分开记。关掉分工后，即使原稿一字没变，也不能用它推翻客户的选择。
+  let homeChoice: boolean | undefined
   /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话、换了账号才算新的。 */
   let attempt: { readonly owner: string | null; readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
 
@@ -37,6 +39,8 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       ...(choice.modelId ? { modelId: choice.modelId } : {}), ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
     }
     const pending = { phase: 'creating', from } as const
+    // 这次选择已经用于提交。之后没有再动开关，才按原稿恢复，避免把另写的问题也拿去分工。
+    homeChoice = undefined
     creation.setState(() => pending)
     let result: Awaited<ReturnType<typeof teamwork.create>> | undefined
     try {
@@ -66,8 +70,11 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
     start,
     getState: creation.getState,
     subscribe: creation.subscribe,
-    isHomeDraft() {
-      return creation.getState()?.from === 'home' && attempt?.text === chat.getState().homeText
+    setHomeTeamwork(enabled: boolean) {
+      homeChoice = enabled
+    },
+    isHomeTeamworkEnabled() {
+      return homeChoice ?? (creation.getState()?.from === 'home' && attempt?.text === chat.getState().homeText)
     },
     swapDraft() {
       const current = creation.getState()
@@ -77,6 +84,7 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       creation.setState(() => ({ ...current, alternate, restored: !current.restored }))
     },
     reset() {
+      homeChoice = undefined
       attempt = null
       creation.setState(() => null)
     },

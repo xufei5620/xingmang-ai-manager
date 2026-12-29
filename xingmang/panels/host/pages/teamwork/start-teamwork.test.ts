@@ -11,10 +11,44 @@ function fixture(create: (input: Parameters<Create>[0]) => Promise<unknown>, per
   const notify = vi.fn()
   const calls = vi.fn(create)
   const starter = createTeamworkStarter({ chat: { getState: () => state, setHomeText: type }, notify })
-  return { calls, notify, type, text: () => state.homeText, start: (owner = 'xm:7', from: 'home' | 'teamwork' = 'home') => starter.start({ create: calls } as unknown as UiDomainApis['teamwork'], owner, from) }
+  return { starter, calls, notify, type, text: () => state.homeText, start: (owner = 'xm:7', from: 'home' | 'teamwork' = 'home') => starter.start({ create: calls } as unknown as UiDomainApis['teamwork'], owner, from) }
 }
 
 describe('starting a teamwork from the home page', () => {
+  it('honors a manual opt-out even after restoring the original words and lets the customer retry with the same ids', async () => {
+    const f = fixture(async () => { throw new Error('gone') })
+    const pending = f.start()
+    f.type('另一个问题')
+    f.starter.setHomeTeamwork(false)
+    await pending
+    f.starter.swapDraft()
+    expect(f.text()).toBe('写周报')
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
+    f.starter.swapDraft()
+    expect(f.text()).toBe('另一个问题')
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
+    f.starter.swapDraft()
+    f.starter.setHomeTeamwork(true)
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
+    await f.start()
+    expect(f.calls.mock.calls[1][0]).toEqual(f.calls.mock.calls[0][0])
+  })
+
+  it('defaults only the refused home draft to teamwork and forgets explicit choices on reset', async () => {
+    const f = fixture(async () => ({ ok: false, error: { customerMessage: '未能创建分工' } }))
+    f.starter.setHomeTeamwork(true)
+    await f.start()
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
+    f.type('别的问题')
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
+    f.starter.setHomeTeamwork(true)
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
+    f.starter.reset()
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
+    await f.start('xm:8', 'teamwork')
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
+  })
+
   it('allows just one submission across both entrances even after the draft changes', async () => {
     const f = fixture(async () => ({ ok: true }))
     const first = f.start()

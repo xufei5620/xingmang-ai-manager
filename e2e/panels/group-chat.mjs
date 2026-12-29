@@ -15,15 +15,19 @@ function installGroupChatHost() {
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
     inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
     readAnswers: async ({ groupId }) => ok(groups.find((group) => group.groupId === groupId)),
-    start: (input) => new Promise((resolve) => {
+    start: async (input) => {
       window.groupStarts.push(input)
-      window.finishGroupStart = async (accepted) => {
-        if (!accepted) return resolve({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '发送失败，请重试' } })
-        const [group] = (await sample()).groupChatFixtures.preparing.groups
-        groups.push(group)
-        resolve(ok(group))
-      }
-    }),
+      // 先在页面里备好回话，测试只同步放行这一笔，避免跨页面求值等待临时的导入 Promise。
+      const [group] = (await sample()).groupChatFixtures.preparing.groups
+      return new Promise((resolve) => {
+        window.finishGroupStart = (accepted) => {
+          delete window.finishGroupStart
+          if (!accepted) return resolve({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '发送失败，请重试' } })
+          groups.push(group)
+          resolve(ok(group))
+        }
+      })
+    },
   })
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
@@ -75,6 +79,7 @@ export default function register({ check, open, visit }) {
         // 失败后能用原先的内容和编号再发。客户离开时，不让回话把人拉回群聊。
         for (const accepted of [false, true]) {
           if (away) await leave()
+          await page.waitForFunction(() => typeof window.finishGroupStart === 'function')
           await page.evaluate((success) => window.finishGroupStart(success), accepted)
           if (away) {
             assert.equal(await page.locator('.group-chat-main').count(), 0)

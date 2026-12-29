@@ -76,7 +76,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const [queueing, setQueueing] = useState(false)
 
   const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
-  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeDraft() ?? false)
+  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
   const visit = useLatestRequest()
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
@@ -119,7 +119,10 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         ...unfinishedComposerProps,
         ...skillProps,
         teamworkEnabled,
-        onTeamworkChange: setTeamworkEnabled,
+        onTeamworkChange: (enabled) => {
+          teamworkStarter?.setHomeTeamwork(enabled)
+          setTeamworkEnabled(enabled)
+        },
         text: homeText,
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
@@ -138,7 +141,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
-            {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeDraft() ?? false) }}>{recovery.label}</Button></div>}
+            {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
