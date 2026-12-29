@@ -44,6 +44,8 @@ export interface AgentToolFailure {
   readonly installed?: true
   /** 认不出是哪一类时不给，用下面三句。 */
   readonly reason?: AgentInstallFailureReason
+  /** 安装被账号条件拦下时，两页都先去解决同一件事。 */
+  readonly actionHint?: 'sign-in' | 'topup'
   /** 首页重试已判明是网络超时。不能只凭 network 把它写成连接中断。 */
   readonly networkTimeout?: true
   /** 只在空间不足、现在也确实不够时给。 */

@@ -370,9 +370,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const { target } = agentTools[id]
         if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.stop(target.provider)
         if (kind !== 'installed') continue
+        const failedAtHome = deps.installs?.failure(id, 'home')
         deps.installs?.forget(id)
         // 这一页以前没装成、后来在首页装好了：那句失败已经不对，「重试」还会再装一遍。重新安装没做完的不算，原来那份本来就在。
-        if (installingAtHome.has(id) && tasks.get(id)?.kind === 'failed') tasks.delete(id)
+        if ((installingAtHome.has(id) || failedAtHome) && tasks.get(id)?.kind === 'failed') tasks.delete(id)
       }
       publishChange()
     }))
@@ -1141,6 +1142,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async recheck() {
       for (const [id, task] of tasks) {
         if (task.kind !== 'failed') continue
+        // 首页那一次由安装结果决定。重新检测仍没装上时，切回该工具还要看到原来的原因。
+        if (deps.installs?.failure(id, 'home')) continue
         tasks.delete(id)
         deps.installs?.clearFailure(id)
       }
@@ -1340,6 +1343,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     accountChanged(userChanged) {
       delegated.stopAll()
+      for (const [id, task] of tasks) {
+        if (task.kind !== 'failed' || !task.actionHint || (!userChanged && task.actionHint !== 'sign-in')) continue
+        tasks.delete(id)
+        deps.installs?.clearFailure(id)
+      }
       if (!userChanged) return
       // 上次安装可能因余额不足停下，这条提示只属于原账号。
       aborts.get('deepseek-desktop')?.abort(new InstallCancelledError())

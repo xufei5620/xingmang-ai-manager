@@ -4,7 +4,13 @@ import type { IconName } from '../../ui/Icon'
 import { describeProgress, installSpaceHint } from '../agents/agents-state'
 import type { InstallDiskSpace, InstallFailure, InstallStage, InstallView, SendFailure } from './types'
 
-export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps'
+export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps' | 'topup' | 'sign-in'
+
+export function installAccountAction(hint: 'sign-in' | 'topup') {
+  return hint === 'sign-in'
+    ? { title: '请先登录', label: '去登录' }
+    : { title: '余额不足', label: '去充值' }
+}
 
 export interface InstallCopy {
   tone: 'plain' | 'waiting' | 'failed' | 'ready'
@@ -129,6 +135,10 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
           actions: [{ id: 'install', label: view.configuration === 'retry' ? '重试配置' : '重新检测' }],
         }
       }
+      if (view.actionHint) {
+        const { title, label } = installAccountAction(view.actionHint)
+        return { tone: 'failed', icon: 'triangle-alert', title, detail: view.detail, actions: [{ id: view.actionHint, label }] }
+      }
       return {
         tone: 'failed', icon: 'triangle-alert',
         ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail, networkTimeout: view.networkTimeout }),
@@ -242,6 +252,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
       }
       return {
         status: 'failed',
+        ...(state.actionHint === 'sign-in' || state.actionHint === 'topup' ? { actionHint: state.actionHint } : {}),
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
         failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
         ...(state.failureKind === 'network' && state.networkTimeout ? { networkTimeout: true } : {}),

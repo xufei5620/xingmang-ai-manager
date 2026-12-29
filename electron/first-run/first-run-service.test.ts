@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallCancelledError } from '../install-cancellation'
+import { InstallAccountGateError } from '../install-account-gate'
 import { npmDownloadTimedOutReason } from '../npm-failure-reasons'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome, type FirstRunToolReadiness } from './dispatch'
@@ -454,6 +455,28 @@ describe('first run journey', () => {
     expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
     expect(world.attempts).toEqual([])
     expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' })
+  })
+
+  it('keeps the queued first message and checks permission again before continuing after credit', async () => {
+    const checking = deferred<void>()
+    const assertInstallAllowed = vi.fn(async () => {}).mockReturnValueOnce(checking.promise)
+    const { world, service, state, enqueue, finishInstall } = createWorld({ assertInstallAllowed })
+    await state()
+    const id = await enqueue()
+    checking.reject(new InstallAccountGateError('recharge'))
+    await settle()
+    const blocked = await state()
+    expect(blocked.installState).toMatchObject({ phase: 'failed', actionHint: 'topup' })
+    expect(blocked.pendingSend).toMatchObject({ pendingSendId: id, phase: 'paused-on-install-failed', draft: message })
+    expect(world.installs).toHaveLength(0)
+    expect(world.attempts).toHaveLength(0)
+    await service.retryDefaultToolInstall({ providerId: 'dsh' })
+    await settle()
+    expect(assertInstallAllowed).toHaveBeenCalledTimes(2)
+    expect(world.installs).toHaveLength(1)
+    expect((await state()).pendingSend).toMatchObject({ pendingSendId: id, phase: 'queued-for-install', draft: message })
+    await finishInstall()
+    expect(world.paid).toMatchObject([{ text: message.text, attachments: message.attachmentIds }])
   })
 
   it('walks a zero-balance customer from sign-in through a top-up to exactly one paid message', async () => {

@@ -2,7 +2,7 @@
 import { isChineseSentence } from '../chinese-sentence'
 import { InstallAccountGateError } from '../install-account-gate'
 import { isRecord } from '../input-guards'
-import { administratorRequiredMessage, classifyInstallFailure, installFailureMessages, restartMessage } from '../first-run/install-failure'
+import { administratorRequiredMessage, classifyInstallFailure, describeInstallAccountFailure, installFailureMessages, restartMessage } from '../first-run/install-failure'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
 import type { AgentInstallFailureReason, AgentInstallStep, AgentToolFailure, AgentToolProgress } from '../ui-bridge/core/agents-contract'
 import type { AgentToolTarget } from './tool-facts'
@@ -93,10 +93,7 @@ export function customerSentence(error: unknown, fallback: string): string {
 export function describeInstallFailure(error: unknown, task: 'install' | 'update', target: AgentToolTarget): AgentToolFailure {
   const verb = task === 'update' ? '更新' : '安装'
   const failed = { kind: 'failed', task } as const
-  if (error instanceof InstallAccountGateError) {
-    const title = error.gate === 'login' ? '请先登录' : '余额不足'
-    return { ...failed, shortLabel: title, title, detail: error.message }
-  }
+  if (error instanceof InstallAccountGateError) return describeInstallAccountFailure(error, task)
   const unfinished = { ...failed, shortLabel: `${verb}未完成`, title: `${verb}未完成` }
   const failure = classifyInstallFailure(error)
   if (failure.restart) return { ...unfinished, reason: 'needs-restart', detail: restartMessage }

@@ -21,7 +21,7 @@ import {
 } from './default-tool'
 import { canRetryToolSetup, dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest, type FirstRunToolReadiness } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
-import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallDiskShortage, resolveInstallFailureReason, restartMessage, type FirstRunInstallFailure } from './install-failure'
+import { classifyInstallFailure, describeInstallAccountFailure, installFailureMessages, measureDiskShortage, resolveInstallDiskShortage, resolveInstallFailureReason, restartMessage, type FirstRunInstallFailure } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { FirstRunMetrics } from './metrics'
 import type { FirstRunUnsentStore, UnsentMessage } from './unsent-store'
@@ -53,7 +53,7 @@ export interface FirstRunSharedInstalls {
   current(providerId: string): ToolInstallEntry | null
   /** 上次退出软件时还没装完，这次还没再装过。 */
   interrupted(providerId: string): boolean
-  /** 「AI 智能体」那一页上一次没装成的原因，还没再装过。 */
+  /** 换工具再选回时，仍按发起那一页决定在哪儿重试。 */
   failure(providerId: string): ToolInstallFailure | null
   deepSeekCancelled(): boolean
   /** 已经装着了，或者又开始装了：不用再提上次。 */
@@ -171,8 +171,8 @@ function waitsForInstall(phase: FirstRunInstallPhase): boolean {
 function buildInstallFailureCard(
   failure: FirstRunInstallFailure, error: unknown, diskSpace: FirstRunDiskSpace | null, networkTimeout: boolean,
 ): AgentToolFailure {
-  const title = error instanceof InstallAccountGateError ? (error.gate === 'login' ? '请先登录' : '余额不足') : '安装未完成'
-  const card = { kind: 'failed', task: 'install', title, shortLabel: title } as const
+  if (error instanceof InstallAccountGateError) return describeInstallAccountFailure(error, 'install')
+  const card = { kind: 'failed', task: 'install', title: '安装未完成', shortLabel: '安装未完成' } as const
   if (failure.restart) return { ...card, reason: 'needs-restart', detail: restartMessage }
   const detail = networkTimeout ? '网络连接超时，请检查网络后重试。' : failure.message ?? installFailureMessages[failure.kind]
   if (failure.kind === 'unknown') return { ...card, detail }
@@ -393,11 +393,13 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return buildInstallState(providerId, phase, phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { step, progressPercent: percent })
   }
 
-  function sharedFailureState(providerId: string, { reason, detail, diskSpace }: ToolInstallFailure): FirstRunInstallState {
-    if (reason === 'needs-restart') return buildInstallState(providerId, 'needs-restart', restartMessage, { retryPage: 'agents' })
+  function sharedFailureState(providerId: string, { reason, detail, diskSpace, networkTimeout, actionHint, fromHome }: ToolInstallFailure): FirstRunInstallState {
+    const retryPage = fromHome ? undefined : 'agents'
+    if (reason === 'needs-restart') return buildInstallState(providerId, 'needs-restart', restartMessage, { retryPage })
     const administrator = reason === 'administrator-required'
     return buildInstallState(providerId, 'failed', detail, {
-      failureKind: administrator ? 'elevation-declined' : reason ?? 'unknown', retryable: !administrator, retryPage: 'agents', ...(diskSpace ? { diskSpace } : {}),
+      failureKind: administrator ? 'elevation-declined' : reason ?? 'unknown', retryable: !administrator, retryPage,
+      diskSpace, networkTimeout, actionHint,
     })
   }
 
@@ -441,7 +443,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   function emitOthers(target: Session): void {
     const installs = otherInstalls(target)
-    const key = JSON.stringify(installs.map(({ providerId, phase, step, progressPercent, customerMessage }) => [providerId, phase, step, progressPercent, customerMessage]))
+    const key = JSON.stringify(installs.map(({ updatedAt, ...state }) => state))
     if (key === target.others) return
     target.others = key
     emit({ type: 'other-installs-changed', sessionRevision: target.lease.sessionRevision, otherInstalls: installs })
@@ -588,7 +590,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   function failInstall(
     target: Session, providerId: string, error: unknown,
-    failure: FirstRunInstallFailure, message: string, details: Pick<FirstRunInstallState, 'diskSpace' | 'problemCode' | 'networkTimeout'>,
+    failure: FirstRunInstallFailure, card: AgentToolFailure, details: Pick<FirstRunInstallState, 'diskSpace' | 'problemCode' | 'networkTimeout'>,
   ): void {
     options.log?.('warn', 'first_run.install_failed', '默认工具未能装好', {
       providerId, kind: failure.restart ? 'needs-restart' : failure.kind, error,
@@ -597,8 +599,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       restartRequired = true
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
-      setInstall(target, buildInstallState(providerId, 'failed', message, {
-        failureKind: failure.kind, retryable: failure.retryable ?? true, ...details,
+      setInstall(target, buildInstallState(providerId, 'failed', card.detail, {
+        failureKind: failure.kind, retryable: failure.retryable ?? true, actionHint: card.actionHint, ...details,
       }))
     }
     pausePending(target)
@@ -875,7 +877,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       else if (owns() && target.install.phase === 'checking') options.installs?.failPreparation?.(providerId, card)
       if (!owns()) return
       target.run = null
-      failInstall(target, providerId, error, failure, card.detail, {
+      failInstall(target, providerId, error, failure, card, {
         problemCode, ...(networkTimeout ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}),
       })
     }
@@ -1389,6 +1391,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       if (!userChanged && current && adoptLease(current)) {
         const target = session
         if (target) {
+          if (target.install.phase === 'failed' && target.install.actionHint === 'sign-in') declineInstall(target)
           announce(target)
           void dispatchIfReady(target)
         }

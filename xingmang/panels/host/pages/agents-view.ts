@@ -2,7 +2,7 @@ import type { AgentsSnapshot, AgentToolFailure, AgentToolId, AgentToolSnapshot, 
 import type { DesktopPlatform } from '../../app/types'
 import { agentChatProvider } from '../../pages/agents/agents-state'
 import type { AgentCover, AgentFailure, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
-import { describeFailure, describeInstall, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
+import { describeFailure, describeInstall, installAccountAction, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 interface AgentLook {
@@ -38,8 +38,12 @@ export function findAgentToolId(chatProviderId: string): AgentToolId | undefined
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
-function toFailure({ reason, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
+function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
   const kept = installed ? { installed } : {}
+  if (actionHint) {
+    const copy = installAccountAction(actionHint)
+    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail, retryLabel: copy.label, ...kept }
+  }
   if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
   const copy = reason === 'needs-restart'
     ? describeInstall({ status: 'restart' }, '', platform)

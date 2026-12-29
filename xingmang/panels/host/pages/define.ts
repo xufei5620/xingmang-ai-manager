@@ -5,6 +5,7 @@ import type { DesktopPlatform, SidebarEntry } from '../../app/types'
 import type { BackTarget } from '../../ui/BackButton'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis } from '../bridge'
+import type { InstallAccountActions } from '../first-run/use-install-account'
 import type { WorksView } from '../works/use-works'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import type { TeamworkEntrance } from './teamwork/TeamworkStart'
@@ -37,6 +38,7 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   fillComposer(text: string): void
   /** 装完要重启电脑才能用的那颗按钮。有事没做完时由主进程先问。没接通时没有，按钮就不显示。 */
   restartComputer?(): void
+  installAccount?: InstallAccountActions
   /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
   openConversation?(conversationId: string): void
   /** 直接用这个 AI 新建对话。还没装好的由首页接着装。 */

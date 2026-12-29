@@ -56,6 +56,13 @@ function preparing(patch: Partial<FirstRunInstallState>): FirstRunHome {
 }
 
 describe('the home page during the first run', () => {
+  it('keeps the account reason on the tool selector when the catalog goes offline', () => {
+    const home = homeOf({ status: 'failed', failure: 'unknown', actionHint: 'topup', percent: null })
+    const installState = { ...home.snapshot.installState, phase: 'failed', providerId: 'codex', actionHint: 'topup' } as const
+    const shown = markUnfinishedInstall({ snapshot: { ...home.snapshot, installState } }, { ...missing, unavailable: true })
+    expect(shown.stateLabel).toBe('余额不足')
+  })
+
   it('stays as it was while the guide is not connected', () => {
     const html = drawHome(null)
     expect(sendButton(html)).toContain('disabled')
