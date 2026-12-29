@@ -228,6 +228,17 @@ function readCustomerText(value: unknown): string | null {
   return text && text.length <= maximumMessageLength ? text : null
 }
 
+/** 一次确认管整批文件，不能把其中的删除说成修改，也不能把每一项都说成删除。 */
+function groupFileOperations(files: ReadonlyArray<ResolvedFileAction>) {
+  const deletions: string[] = []
+  const edits: string[] = []
+  for (const { file, operation } of files) {
+    if (operation === 'delete') deletions.push(file.relative)
+    else edits.push(file.relative)
+  }
+  return { deletions, edits, mixed: deletions.length > 0 && edits.length > 0 }
+}
+
 /** 「订单.xlsx」复制成「订单_副本.xlsx」；已经有了就往后数。 */
 export function buildCopyName(relative: string, attempt: number): string {
   const { dir, name, ext } = path.posix.parse(relative)
@@ -1326,10 +1337,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       for (const { changeId } of changes) await recorder.settleWrite(team.teamworkId, changeId).catch((error) => report('teamwork-settle-failed', error))
       if (prepared.reason === 'too-large') {
         const single = files.length === 1 && operation === 'write'
-        addApproval(team, live, portApprovalId, { verdict: 'ask', kind: operation === 'delete' ? 'delete' : 'write', files }, {
-          kind: 'oversized-file',
-          title: operation === 'delete' ? '删除大文件' : '修改大文件',
-          detail: prepared.customerMessage,
+        const { deletions, mixed } = groupFileOperations(files)
+        const deleting = deletions.length > 0
+        addApproval(team, live, portApprovalId, { verdict: 'ask', kind: deleting ? 'delete' : 'write', files }, {
+          kind: deleting ? 'delete' : 'oversized-file',
+          title: mixed ? '删除和修改文件' : deleting ? '删除大文件' : '修改大文件',
+          detail: mixed ? '有文件太大，无法备份，对大文件的操作无法撤销。' : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage,
           fileNames: files.map((item) => item.file.relative),
           command: null,
           canUndo: false,
@@ -1341,7 +1354,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         addApproval(team, live, portApprovalId, { verdict: 'ask', kind: operation === 'delete' ? 'delete' : 'write', files }, {
           kind: operation === 'delete' ? 'delete' : 'write',
           title: operation === 'delete' ? '删除有新改动的文件' : '修改有新改动的文件',
-          detail: operation === 'delete' ? 'AI 改过之后，此文件又有新的改动。删除后撤销，只能找回最初的原文件。' : prepared.customerMessage,
+          detail: operation === 'delete'
+            ? 'AI 改过之后，此文件又有新的改动。删除会丢失这些改动，无法撤销。' + (prepared.hasOriginalCopy ? '只能找回最初的原文件。' : '')
+            : 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，无法撤销。',
           fileNames: [file.relative],
           command: null,
           canUndo: false,
@@ -1411,9 +1426,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       addApproval(team, live, event.approvalId, decision, { kind: 'other', title: '其他操作', detail: cleanLine(decision.summary, 300) || null, fileNames: [], command: null, canUndo: false, choices: ['allow-once', 'deny'] })
     } else {
       const names = decision.files.map(({ file }) => file.relative)
+      const { mixed } = groupFileOperations(decision.files)
       addApproval(team, live, event.approvalId, decision, {
         kind: decision.kind,
-        title: decision.kind === 'delete' ? `删除 ${names.length} 个文件` : `修改 ${names.length} 个文件`,
+        title: mixed ? '删除和修改文件' : decision.kind === 'delete' ? `删除 ${names.length} 个文件` : `修改 ${names.length} 个文件`,
         detail: null,
         fileNames: names,
         command: null,
@@ -1456,11 +1472,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const names = files.map(({ file }) => file.relative)
     if (choice === 'deny') {
       const replied = await answerPort(live, portApprovalId, false, '客户没有同意这次操作。')
-      // 第二次确认显示的是文件大小，实际请求仍可能是删除。
-      const deleting = decision.verdict === 'ask' && decision.kind === 'delete'
-      recordDenial(task, describeDenial(deleting ? { ...pending.view, kind: 'delete' } : pending.view), replied)
+      const { deletions, edits, mixed } = groupFileOperations(files)
+      const notice = mixed
+        ? describeDenial({ ...pending.view, kind: 'delete', fileNames: deletions }) + describeDenial({ ...pending.view, kind: 'write', fileNames: edits })
+        : describeDenial(pending.view)
+      recordDenial(task, notice, replied)
       if (live.round.purpose === 'review') live.deniedCheck = '有检查命令未获同意，未能完整检查。'
-      if (deleting) addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
+      if (deletions.length > 0) addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
       if (pending.view.kind === 'oversized-file') addEntry(team, { kind: 'notice', icon: 'skipped', text: `已跳过「${names.join('、')}」` })
       return
     }

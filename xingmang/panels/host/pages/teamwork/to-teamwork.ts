@@ -27,17 +27,22 @@ function iconOf(name: string): IconName {
 const allowLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '删除', 'oversized-file': '直接修改', write: '允许一次', command: '允许一次', other: '允许一次' }
 const denyLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '保留', 'oversized-file': '跳过此文件', write: '拒绝', command: '拒绝', other: '拒绝' }
 
-function toChoiceAction({ kind, choices }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
+function toChoiceAction({ kind, choices, canUndo }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
   // 有「复制后修改」时，那一个才是不会丢东西的主按钮。
   const copies = choices.includes('edit-copy')
   if (choice === 'edit-copy') return { id: choice, label: '复制后修改', variant: 'primary' }
   if (choice === 'deny') return { id: choice, label: denyLabels[kind], variant: kind === 'oversized-file' ? 'quiet' : 'plain' }
-  return { id: choice, label: copies ? '直接修改' : allowLabels[kind], variant: copies || kind === 'oversized-file' ? 'plain' : 'primary' }
+  const direct = copies || kind === 'oversized-file' || (kind === 'delete' && !canUndo)
+  return { id: choice, label: copies ? '直接修改' : allowLabels[kind], variant: direct ? 'plain' : 'primary' }
 }
 
 function describeApproval({ kind, detail, canUndo }: TeamworkApproval): string {
-  if (kind === 'other' && detail) return `${spokenByProvider}${detail}`
-  return detail ?? (canUndo ? '已备份，可撤销。' : '修改后无法撤销。')
+  // AI 的说明即使提到「无法撤销」，也不能代替星芒自己的提醒。
+  if (kind === 'other' && detail) return `${canUndo ? '' : '此操作无法撤销。'}${spokenByProvider}${detail}`
+  if (canUndo) return detail ?? (kind === 'delete' ? '删除前会先尝试备份。无法备份时不会直接删除。' : '已备份，可撤销。')
+  if (kind === 'oversized-file') return '文件太大，无法备份，直接修改后无法撤销。'
+  if (detail?.includes('无法撤销')) return detail
+  return `此操作无法撤销。${detail ?? ''}`
 }
 
 function toApprovalRequest(approval: TeamworkApproval): TeamworkRequest {
@@ -156,9 +161,9 @@ export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
   }
 }
 
-function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TeamworkTask {
+function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRollbackFileItem>): TeamworkTask {
   const { artifact } = task
-  const written = artifact && files.find(({ relativeLocation }) => relativeLocation === artifact.location)
+  const written = artifact && latestByLocation.get(artifact.location)
   const summary = [task.executionNotice ?? task.resultSummary, task.uncheckedNotice].filter(Boolean).join('。')
   return {
     id: task.taskId,
@@ -179,7 +184,7 @@ function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): T
 }
 
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
-export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSnapshot | null): Teamwork {
+export function toTeamwork(snapshot: TeamworkSnapshot, rollback: Pick<TaskRollbackSnapshot, 'files'> | null): Teamwork {
   const files = rollback?.files ?? []
   const failed = snapshot.status === 'plan-failed'
   // 仅能当主 AI 的也能列清单，领子任务时才不能选。
@@ -191,6 +196,8 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     const { id, name, logo } = describeMissingProvider(snapshot.coordinatorProviderId)
     providers.push({ id, name, logo, unavailableLabel: '暂不可用' })
   }
+  // 撤销后继续写同一位置，主进程会追加一条记录。成果看最后一条，撤销清单仍保留每次改动。
+  const latestByLocation = new Map(files.map((file) => [file.relativeLocation, file]))
   return {
     title: snapshot.title,
     request: snapshot.request,
@@ -205,7 +212,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     startBlockedReason: snapshot.startBlockedReason ?? undefined,
     planMayHaveCharged: failed && snapshot.planMayHaveCharged === true,
     providers,
-    tasks: snapshot.tasks.map((task) => toTask(task, files)),
+    tasks: snapshot.tasks.map((task) => toTask(task, latestByLocation)),
     entries: snapshot.entries.map(toEntry),
     requests: listRequests(snapshot).map(({ request }) => request),
     summary: snapshot.summary,

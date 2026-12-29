@@ -14,7 +14,7 @@ import { PlanFailureCard, type PlanRetryActions } from './PlanFailureCard'
 import { TaskDetail, type TaskActions } from './TaskDetail'
 import { describeProgress, findPrimaryTask, findProvider } from './task-state'
 import { TeamworkGraph } from './TeamworkGraph'
-import { CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
+import { ChangeActions, CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
 import type { Teamwork, TeamworkTab } from './types'
 import './teamwork.css'
 
@@ -183,7 +183,12 @@ export function TeamworkPage(props: TeamworkPageProps) {
                   {finished && <CompletedSummary {...props} onOpenTask={openTask} />}
                   {teamwork.requests.map((request) => <RequestCard key={request.id} request={request} provider={findProvider(teamwork.providers, request.providerId)} onRespond={props.onRespond} />)}
                   {progress !== null && <span className="teamwork-thinking" role="status">{progress}</span>}
-                  {teamwork.phase === 'stopped' && <span className="teamwork-stopped">已停止</span>}
+                  {teamwork.phase === 'stopped' && (
+                    <>
+                      <span className="teamwork-stopped">已停止</span>
+                      <ChangeActions teamwork={teamwork} onUndo={props.onUndo} onRestore={props.onRestore} />
+                    </>
+                  )}
                 </CoordinatorRow>
               )}
             </div>
