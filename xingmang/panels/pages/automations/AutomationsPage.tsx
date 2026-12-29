@@ -4,6 +4,7 @@ import { PageHeader } from '../../app/PageHeader'
 import emptyImage from '../../assets/automations/empty.webp'
 import { classNames } from '../../ui/class-names'
 import { Button, Segmented, Switch } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import {
@@ -27,6 +28,7 @@ import {
   type RunAction,
 } from './automation-state'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import './automations.css'
 import { TaskEditor } from './TaskEditor'
 import { automationTemplates, findTemplate, templateGroups, type AutomationTemplate, type TemplateGroup } from './templates'
@@ -95,7 +97,9 @@ function TaskCard({ task, now, attention, busy, onEdit, onToggle, onStop, onResu
         )}
       </div>
       <span className="automations-card-title" title={task.title}>{task.title}</span>
-      {(!task.enabled || !pause) && <span className="automations-card-next">{describeNextRun(task, now)}</span>}
+      {task.folderUnavailable
+        ? <span className="automations-card-next">请重新选择文件夹</span>
+        : (!task.enabled || !pause) && <span className="automations-card-next">{describeNextRun(task, now)}</span>}
     </article>
   )
 }
@@ -150,6 +154,29 @@ function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
         </Button>
       ))}
     </li>
+  )
+}
+
+function DamagedTasks({ busy, onStartOver }: { busy: boolean; onStartOver(): void }) {
+  const [asking, setAsking] = useState(false)
+  return (
+    <>
+      <span>无法读取自动任务，可能是换了系统账号、重装了系统或文件损坏。<small>重新开始后，之前的自动任务和执行记录会看不到。</small></span>
+      <Button disabled={busy} onClick={() => setAsking(true)}>重新开始</Button>
+      {asking && (
+        <SettingsSubdialog label="重新开始自动任务" width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" disabled={busy} onClick={event => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            onStartOver()
+          }}>确认重新开始</Button>
+        </>}>
+          <h2>从空白任务列表重新开始？</h2>
+          <p>之前的自动任务和执行记录将不再显示。星芒会保留原文件，但不保证能恢复。如果刚换过系统账号，建议先取消，换回原账号再试。</p>
+        </SettingsSubdialog>
+      )}
+    </>
   )
 }
 
@@ -209,12 +236,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           {loadError === undefined && <><span className="xm-running-mark"><Icon name="loader-circle" size={18} /></span>正在读取</>}
           {loadError?.newer && <><span>{loadError.text}</span>{props.onOpenUpdates && <Button onClick={props.onOpenUpdates}>前往更新</Button>}</>}
           {loadError?.damaged === false && !loadError.newer && <><span>{loadError.text}</span><Button onClick={props.onReload}>重新读取</Button></>}
-          {loadError?.damaged && (
-            <>
-              <span>任务文件已损坏，无法读取<small>重新开始后，之前的自动任务和执行记录会看不到。</small></span>
-              <Button disabled={busy} onClick={() => void perform(() => actions.startOver(), props.onReload)}>重新开始</Button>
-            </>
-          )}
+          {loadError?.damaged && <DamagedTasks busy={busy} onStartOver={() => void perform(() => actions.startOver(), props.onReload)} />}
         </div>
       </div>
     )
@@ -299,6 +321,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
     const before = draftFromTask(task)
     void perform(() => actions.updateTask({ taskId: task.taskId, revision: task.revision, draft }), (saved) => {
       setEditor(null)
+      // 原编号已失效，不能承诺把它重新绑回去。
+      if (task.folderUnavailable) return onNotify({ text: '已保存' })
       onNotify({
         text: '已保存',
         actionLabel: '撤销',
@@ -361,6 +385,9 @@ export function AutomationsPage(props: AutomationsPageProps) {
       <div className="automations-view">
         <ScrollArea>
           <div className="automations-body">
+            {tasks.some(task => task.folderUnavailable) && (
+              <p role="status">部分任务的文件夹记录已失效。请打开这些任务，逐个重新选择文件夹并保存。</p>
+            )}
             {tasks.length > 0
               ? <div className="automations-cards">{tasks.map((task) => {
                 const current = runs.find((run) => run.taskId === task.taskId && run.status !== 'queued' && isUnderway(run))
@@ -419,6 +446,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           savedTitle={editor.task?.title ?? null}
           draft={editor.draft}
           folder={editor.folder}
+          folderUnavailable={editor.task?.folderUnavailable && editor.task.folder?.folderId === editor.draft.folderId}
           restored={editor.restored}
           changed={changed}
           busy={busy}

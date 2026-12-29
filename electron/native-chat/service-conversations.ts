@@ -170,6 +170,7 @@ type Conversations = Pick<ChatDomainService, 'createConversation' | 'listConvers
   | 'updateConversation' | 'removeConversation' | 'resetConversationRecords' | 'forkConversationToCli'>
 
 interface HostedConversations {
+  createAutomationConversation: Conversations['createConversation']
   createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): ReturnType<Conversations['createConversation']>
   forkProjectConversation(target: NativeChatProjectTarget, conversationId: string): ReturnType<Conversations['forkConversationToCli']>
   /** Brings a conversation back after a restart, with the folder it was opened with. */
@@ -327,7 +328,10 @@ export function createConversations({
     }
   }
 
-  async function create(lease: UiAccountLease, input: ChatCreateConversationInput, prepared?: PreparedProject) {
+  async function create(
+    lease: UiAccountLease, input: ChatCreateConversationInput, source?: PreparedProject | 'automation',
+  ) {
+    const prepared = source === 'automation' ? undefined : source
     checkFields(input, ['providerId', 'billingSourceKind', 'title', 'projectLabel', ...optionFields, ...(prepared ? [] : ['projectFolderId'])])
     const id = provider(input.providerId)
     if (input.billingSourceKind !== undefined && input.billingSourceKind !== 'xingmang-account') reject('UNSUPPORTED')
@@ -344,7 +348,8 @@ export function createConversations({
       const defaults = (await store.read(lease)).defaults[id] ?? null
       scope.check(lease)
       prepared?.check()
-      const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath))
+      const origin = source === 'automation' ? source : undefined
+      const options = take(await catalog.resolve(lease, id, defaults, selected, project.projectPath, origin))
       const createdAt = scope.now()
       record = {
         ...preferences(options, createdAt), ...project, createdAt, conversationId, providerId: id,
@@ -372,6 +377,9 @@ export function createConversations({
   }
 
   return {
+    createAutomationConversation(input) {
+      return scope.scoped(lease => create(lease, input, 'automation'))
+    },
     createProjectConversation(target, input) {
       return scope.scoped(lease => create(lease, input, folders.prepareProject(lease, target)))
     },

@@ -157,9 +157,20 @@ describe('automations page', () => {
 
   it('says what is lost before it offers to start over with a damaged file', () => {
     const html = render({ overview: null, loadError: { text: '自动任务读取失败，原有内容未修改。', damaged: true } })
+    expect(html).toContain('系统账号')
+    expect(html).toContain('文件损坏')
     expect(html).toContain('之前的自动任务和执行记录会看不到')
     expect(html).toContain('重新开始')
     expect(html).not.toContain('重新读取')
+  })
+
+  it('points out each folder that needs a new choice without hiding the other tasks', () => {
+    const [first, second] = sampleOverview.tasks
+    const folder = { folderId: 'lost', displayName: '订单' }
+    const html = render({ overview: { ...sampleOverview, tasks: [{ ...first, folder, folderUnavailable: true }, second] } })
+    expect(html.match(/请重新选择文件夹/g)).toHaveLength(1)
+    expect(html).toContain(second.title)
+    expect(html).not.toContain('重新开始')
   })
 
   it('offers neither to start over nor to read again what a newer version wrote, only the update', () => {
