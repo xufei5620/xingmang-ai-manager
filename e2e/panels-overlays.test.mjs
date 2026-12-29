@@ -20,9 +20,8 @@ let page
 before(async () => {
   await fixture.start()
   page = await fixture.newPage()
-  // 几份用例从已载入的文件里找页面自己那份 React。浏览器默认只记前 250 个文件，预览页早就超过了：
-  // 检查机器忙、react-dom 回来得晚，就记不进去，用例跟着红。
-  await page.addInitScript(() => performance.setResourceTimingBufferSize(5000))
+  // 虚拟时钟属于整个浏览器上下文，装上就卸不掉：后面的用例连浏览器记下的已载入文件都读不到。当场报错，好过红在别的用例上。
+  Object.defineProperty(page, 'clock', { get() { throw new Error('大家共用的这一页不能装虚拟时钟，请用 context().browser().newPage() 另开一页') } })
 })
 after(async () => { await fixture.stop(); fixture.assertNoPageErrors() })
 
