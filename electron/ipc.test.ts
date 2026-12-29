@@ -155,6 +155,7 @@ function serviceStub(): SystemService {
     onInstallationQueueChange: vi.fn(() => () => undefined),
     enqueueCodexRemoteLaunch: vi.fn() as never,
     enqueueDeepSeekDesktopLaunch: vi.fn(async launch => launch()),
+    enqueueDeepSeekDesktopChange: vi.fn(async (_action, change) => change(vi.fn())),
     enqueueExtensionCommand: vi.fn() as never,
     cleanupInstallLeftovers: vi.fn(async () => ({ removed: 0, freedBytes: 0, failed: 0 })),
     measureInstallLeftoversNow: vi.fn(async () => 0),

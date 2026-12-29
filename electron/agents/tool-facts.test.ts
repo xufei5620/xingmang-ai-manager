@@ -169,6 +169,12 @@ describe('agent tool facts', () => {
       status: { kind: 'installed', version: '0.4.0-rc.2', updateVersion: null },
       source: null, sources: [], canReinstall: false, canUninstall: false,
     })
+    expect(tool('deepseek-desktop', { ...both, deepSeekDesktopUninstallSupported: true })).toMatchObject({
+      canUninstall: true, canReinstall: false, source: null, sources: [],
+    })
+    expect(tool('deepseek-desktop', {
+      ...both, deepSeekDesktopUninstallSupported: true, deepSeekDesktop: { supported: true, installed: false },
+    })?.canUninstall).toBe(false)
     expect(tool('deepseek', both)?.status).toMatchObject({ kind: 'installed', version: '0.8.2' })
     expect(tool('deepseek-desktop', facts())?.status.kind).toBe('checking')
     expect(tool('deepseek-desktop', facts({ rest: { deepSeekDesktop: null } }))?.status.kind).toBe('unknown')

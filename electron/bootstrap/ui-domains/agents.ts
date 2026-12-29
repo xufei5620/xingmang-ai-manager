@@ -39,7 +39,9 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       platform: environment.platform,
       userHome: hostOptions.providerRoots?.userHome,
       macTranslated: environment.platform === 'darwin' && app.runningUnderARM64Translation,
+      windowsExecutionMode: systemService.windowsExecutionMode,
       enqueue: launch => systemService.enqueueDeepSeekDesktopLaunch(launch),
+      enqueueChange: systemService.enqueueDeepSeekDesktopChange,
     }),
     async openDeepSeekTerminal(workspace, isCurrent) {
       const work = environment.accountWork.queue()

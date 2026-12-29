@@ -58,6 +58,7 @@ export interface AgentToolFacts {
   readonly antigravity?: AntigravityStatus | null
   readonly harness?: HarnessRuntimeStatus | null
   readonly deepSeekDesktop?: DeepSeekDesktopStatus | null
+  readonly deepSeekDesktopUninstallSupported?: boolean
   readonly config?: AppConfigSummary | null
   readonly officialProviders: readonly string[]
 }
@@ -270,6 +271,7 @@ function canUninstall(id: AgentToolId, facts: AgentToolFacts): boolean {
   const { target } = agentTools[id]
   if (target.kind === 'cli') return facts.system?.clis[target.provider]?.uninstall.available === true
   if (target.kind === 'codex-desktop') return facts.system?.desktopApps.codex.uninstall?.available === true
+  if (target.kind === 'deepseek-desktop') return facts.deepSeekDesktopUninstallSupported === true
   return false
 }
 

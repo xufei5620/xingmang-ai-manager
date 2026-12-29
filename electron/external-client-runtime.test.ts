@@ -94,6 +94,7 @@ describe('DeepSeek desktop inventory', () => {
     const script = windowsExternalClientInventoryScript([], 'deepseekDesktop')
     expect(script).toContain('1bf39983-50d0-5fe0-9ef4-cece76f67c5e')
     expect(script).toContain('DeepSeek Harness.exe')
+    expect(script).toContain("Get-Process -Name 'DeepSeek Harness'")
     expect(script).toContain('Get-AuthenticodeSignature -LiteralPath $exe')
     expect(script).toContain('FileVersion')
     expect(script).not.toMatch(/Get-AppxPackage|UninstallString|Start-Process/)

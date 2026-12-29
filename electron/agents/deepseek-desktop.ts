@@ -1,15 +1,29 @@
+import os from 'node:os'
 import { staleAccountMessage } from '../account-work-gate'
 import { createDeepSeekDesktopClient, type ExternalClientRuntimeOptions } from '../external-client-runtime'
+import type { SystemService } from '../system-service'
 import { inspectWindowsProcessorArchitecture } from '../windows-processor'
+import { withDeepSeekDesktopDownload } from './deepseek-desktop-download'
+import { installDeepSeekMac, uninstallDeepSeekMac } from './deepseek-desktop-mac'
+import { installDeepSeekWindows, uninstallDeepSeekWindows } from './deepseek-desktop-windows'
 
 export type DeepSeekDesktopStatus =
   | { supported: false }
   | { supported: true; installed: false }
   | { supported: true; installed: true; version: string | null }
 
+export interface DeepSeekDesktopChange {
+  readonly signal: AbortSignal
+  assertCurrent(): void
+  assertAllowed(): Promise<void>
+  report(phase: 'queued' | 'checking' | 'downloading' | 'verifying' | 'installing', percent?: number): void
+}
+
 export interface DeepSeekDesktop {
   inspect(): Promise<DeepSeekDesktopStatus>
   launch(isCurrent: () => boolean): Promise<void>
+  install?(request: DeepSeekDesktopChange): Promise<void>
+  uninstall?(request: DeepSeekDesktopChange): Promise<void>
 }
 
 interface DesktopOptions extends ExternalClientRuntimeOptions {
@@ -17,9 +31,15 @@ interface DesktopOptions extends ExternalClientRuntimeOptions {
   macTranslated?: boolean
   windowsProcessor?: typeof inspectWindowsProcessorArchitecture
   enqueue(launch: () => Promise<void>): Promise<void>
+  enqueueChange: SystemService['enqueueDeepSeekDesktopChange']
+  download?: typeof withDeepSeekDesktopDownload
+  installWindows?: typeof installDeepSeekWindows
+  uninstallWindows?: typeof uninstallDeepSeekWindows
+  installMac?: typeof installDeepSeekMac
+  uninstallMac?: typeof uninstallDeepSeekMac
 }
 
-export function createDeepSeekDesktop(options: DesktopOptions): DeepSeekDesktop {
+export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSeekDesktop> {
   const client = createDeepSeekDesktopClient(options)
   const arch = options.architecture ?? process.arch
   // Windows ARM 模拟 x64 时进程架构不作数。反过来，经 Rosetta 运行的星芒可以打开原生 ARM 应用。
@@ -31,7 +51,77 @@ export function createDeepSeekDesktop(options: DesktopOptions): DeepSeekDesktop 
     return chip === 'x64'
   }
 
+  function change(action: 'install' | 'uninstall', request: DeepSeekDesktopChange): Promise<void> {
+    const { signal } = request
+    const assertCurrent = () => {
+      signal.throwIfAborted()
+      request.assertCurrent()
+    }
+    return options.enqueueChange(action, async fetchImpl => {
+      assertCurrent()
+      request.report('checking')
+      const { platform, windowsExecutionMode = 'trusted-only' } = options
+      if ((platform !== 'win32' && platform !== 'darwin') || !await supported()) {
+        throw new Error('此电脑暂不支持安装 DeepSeek 桌面版，请使用命令行版。')
+      }
+      if (platform === 'win32' && windowsExecutionMode !== 'same-user') {
+        throw new Error('请以普通方式重新打开星芒，再安装或卸载 DeepSeek 桌面版。')
+      }
+      const installed = await client.locate()
+      assertCurrent()
+      if (installed?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
+      if (action === 'install' && installed) throw new Error('DeepSeek 桌面版已安装，请在原版内更新。')
+      if (action === 'uninstall' && !installed) throw new Error('未找到 DeepSeek 桌面版，请重新检测。')
+
+      // The queue cannot prevent a customer from installing or opening the
+      // original app outside Xingmang during the download or signature check.
+      async function beforeChange(): Promise<void> {
+        assertCurrent()
+        if (action === 'install') await request.assertAllowed()
+        assertCurrent()
+        const current = await client.locate()
+        assertCurrent()
+        if (current?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
+        if (current?.path !== installed?.path || current?.version !== installed?.version) {
+          throw new Error('DeepSeek 桌面版的安装已变动，请重新检测。')
+        }
+        request.report('installing')
+      }
+      const guard = { signal, assertCurrent, beforeChange }
+      const userHome = options.userHome ?? os.homedir()
+      if (installed) {
+        if (platform === 'win32') {
+          await (options.uninstallWindows ?? uninstallDeepSeekWindows)(installed.path, {
+            ...guard, windowsExecutionMode, version: installed.version ?? undefined,
+          })
+        } else {
+          await (options.uninstallMac ?? uninstallDeepSeekMac)(installed.path, { ...guard, userHome })
+        }
+        if (await client.locate()) throw new Error('仍检测到 DeepSeek 桌面版，请检查安装位置后重试。')
+        return
+      }
+
+      await request.assertAllowed()
+      assertCurrent()
+      await (options.download ?? withDeepSeekDesktopDownload)({
+        platform, windowsExecutionMode, fetchImpl, signal, assertCurrent,
+        onProgress: percent => request.report('downloading', percent),
+      }, async (file, version) => {
+        assertCurrent()
+        request.report('verifying')
+        if (platform === 'win32') {
+          await (options.installWindows ?? installDeepSeekWindows)(file, { ...guard, windowsExecutionMode, version })
+        } else {
+          await (options.installMac ?? installDeepSeekMac)(file, { ...guard, userHome, version })
+        }
+      })
+      if (!await client.locate()) throw new Error('未检测到安装好的 DeepSeek 桌面版，请重新检测。')
+    }, { signal, waitNotice: { waiting: () => request.report('queued') } })
+  }
+
   return {
+    install: request => change('install', request),
+    uninstall: request => change('uninstall', request),
     async inspect() {
       if (!await supported()) return { supported: false }
       return { supported: true, ...await client.inspect() }

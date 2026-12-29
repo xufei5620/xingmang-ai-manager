@@ -77,6 +77,30 @@ export default function register({ check, open }) {
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
   })
 
+  check('DeepSeek desktop keeps the uninstall warning and candidate notice readable in a small window', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openAgents('AI智能体')
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
+    await card.getByRole('button', { name: '管理 DeepSeek 桌面版' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
+    await dialog.getByRole('button', { name: '卸载', exact: true }).click()
+    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面版' })
+    await confirm.getByText('只卸载程序，保留设置和历史对话。', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+    await confirm.getByRole('button', { name: '卸载', exact: true }).click()
+    const notice = card.getByText('DeepSeek 目前提供的是候选版', { exact: true })
+    await notice.waitFor()
+    await notice.evaluate(async (node) => {
+      node.style.fontSize = `${parseFloat(getComputedStyle(node).fontSize) + 2}px`
+      await document.fonts.ready
+    })
+    assert.ok(await notice.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight))
+    assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth))
+    await card.getByRole('button', { name: '安装', exact: true }).click()
+    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面版' }).click()
+    await notice.waitFor()
+  })
+
   check('changing the account source asks for a restart, but an own API key changes nothing until it is saved', async (page) => {
     await openAgents('AI智能体_工具详情')
     const dialog = page.getByRole('dialog', { name: 'Codex', exact: true })

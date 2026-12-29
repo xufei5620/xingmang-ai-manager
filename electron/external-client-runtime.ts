@@ -45,8 +45,9 @@ import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench
 
 // 每一轮检测只看还在管的那几家：已下架的 OpenCode（yoyo 2026-12-06）不再核签名、不再比新版（external-client-contract.ts）。
 const tools: readonly ExternalToolId[] = externalToolIds
-// DeepSeek 只复用安装登记、签名和系统打开。它不在经典界面的安装、账号配置和线路跟随名单里。
+// DeepSeek 桌面版仅由智能体页管理，不在经典界面的安装、账号配置和线路跟随名单里。
 type InventoryTool = ExternalToolId | 'deepseekDesktop'
+export const deepSeekDesktopWindowsProductCode = '1bf39983-50d0-5fe0-9ef4-cece76f67c5e'
 const definitions = {
   deepseekDesktop: { name: 'DeepSeek 桌面版', executable: 'DeepSeek Harness.exe', bundle: 'DeepSeek Harness.app', bundleId: 'com.deepseek.dsh' },
   workbuddy: { name: 'WorkBuddy', winget: 'Tencent.WorkBuddy', executable: 'WorkBuddy.exe', bundle: 'WorkBuddy.app', bundleId: 'com.tencent.workbuddy.mac' },
@@ -91,6 +92,10 @@ const publisherPatterns: Record<InventoryTool, RegExp> = {
   workbuddy: /(?:^|,\s*)(?:CN|O)="?Tencent Technology \(Shenzhen\) Company Limited"?(?:,|$)/i,
   claudeDesktop: /(?:^|,\s*)(?:CN|O)="Anthropic, PBC"(?:,|$)/i,
   opencode: /(?:^|,\s*)(?:CN|O)="Anomaly Innovations, Inc https:\/\/anoma\.ly\/"(?:,|$)/i,
+}
+
+export function isDeepSeekDesktopPublisher(subject: string): boolean {
+  return publisherPatterns.deepseekDesktop.test(subject)
 }
 
 interface LocatedClient {
@@ -691,13 +696,13 @@ foreach ($root in $roots) {
   }
 }
 $timings['registryMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
-$processes = @(Get-Process -Name WorkBuddy,WorkBuddyAI,Claude -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch {} })
+$processes = @(Get-Process -Name ${deepSeek ? "'DeepSeek Harness'" : 'WorkBuddy,WorkBuddyAI,Claude'} -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch {} })
 $timings['processMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
 $products = @(
   @{ tool='workbuddy'; edition='domestic'; code='BFD312E9-1019-4F57-9F44-F86246833B50'; name='^WorkBuddy(?!\s?AI(?:\s|$))(?:\s|$)'; exe='WorkBuddy.exe' },
   @{ tool='workbuddy'; edition='overseas'; code='C02C88CB-5DAE-4330-AEC1-572CFD048A59'; name='^WorkBuddy\s?AI(?:\s|$)'; exe='WorkBuddyAI.exe' },
   @{ tool='claudeDesktop'; code='AnthropicClaude'; name='^Claude$'; exe='Claude.exe' }${deepSeek ? `
-  @{ tool='deepseekDesktop'; code='1bf39983-50d0-5fe0-9ef4-cece76f67c5e'; name='^DeepSeek Harness$'; exe='DeepSeek Harness.exe' }` : ''}
+  @{ tool='deepseekDesktop'; code='${deepSeekDesktopWindowsProductCode}'; name='^DeepSeek Harness$'; exe='DeepSeek Harness.exe' }` : ''}
 )${only === undefined ? '' : `
 $products = @($products | Where-Object { $_.tool -ceq '${only}' })`}
 ${only === undefined || only === 'claudeDesktop' ? windowsClaudeAppxInventory : ''}
@@ -1576,6 +1581,8 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
   }
 
   const deepSeekDesktop = {
+    // 仅给主进程装卸前后重新核对，不把安装位置交给界面。
+    locate: locateDeepSeekDesktop,
     async inspect() {
       const client = await locateDeepSeekDesktop()
       return client ? { installed: true as const, version: client.version } : { installed: false as const }
