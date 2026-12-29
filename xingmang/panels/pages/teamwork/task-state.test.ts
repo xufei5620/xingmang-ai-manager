@@ -38,6 +38,12 @@ describe('teamwork task state', () => {
     expect(labels(teamworkSamples.finished.tasks, false)).toEqual(['已完成', '已完成', '已完成', '已完成'])
   })
 
+  it('requires an actual check before marking a completed node as passed', () => {
+    const [task] = teamworkSamples.finished.tasks
+    expect(labels([{ ...task, reviews: [] }])).not.toContain('检查通过')
+    expect(labels([{ ...task, executionNotice: '未同意运行命令' }])).not.toContain('检查通过')
+  })
+
   it('does not claim that work is going on while everything left waits for the customer', () => {
     expect(describeProgress(teamworkSamples.running)).toBe('3 项任务进行中')
     expect(describeProgress(teamworkSamples.assigning)).toBe('正在分配任务')

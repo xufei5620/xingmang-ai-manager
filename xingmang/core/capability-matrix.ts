@@ -928,7 +928,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   teamwork: {
     methods: [
       'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
-      'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume', 'subscribe',
+      'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume', 'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },

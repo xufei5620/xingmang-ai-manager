@@ -100,6 +100,7 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
       return uiOk([...teams.values()].map(({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt }) => ({ teamworkId, conversationId, title, status, coordinatorProviderId, folderName, updatedAt })))
     },
     showInFolder: async () => uiOk(null),
+    getResultPicture: async () => uiOk(null),
     regeneratePlan: async ({ teamworkId }) => change(teamworkId, { status: 'awaiting-start' }),
     async getByConversation({ conversationId }) {
       const lease = options.getLease()

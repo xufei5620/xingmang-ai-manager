@@ -8,8 +8,18 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { fileChangeLabels, findProvider, planUndo } from './task-state'
 import type { TeamworkFileChange, TeamworkProvider } from './types'
 
-export function EmptyResult({ label }: { label: string }) {
-  return <div className="teamwork-empty"><img src={emptyBird} height="130" alt="" /><b>{label}</b></div>
+export function EmptyResult({ label, onOpenFolder }: { label: string; onOpenFolder?(): void }) {
+  return (
+    <div className="teamwork-empty">
+      <img src={emptyBird} height="130" alt="" />
+      <b>{label}</b>
+      {onOpenFolder && <Button onClick={onOpenFolder}>打开文件夹</Button>}
+    </div>
+  )
+}
+
+export function ResultInFolder({ onOpenFolder }: { onOpenFolder(): void }) {
+  return <EmptyResult label="请在文件夹中打开" onOpenFolder={onOpenFolder} />
 }
 
 export function FileChangeList({ changes, providers, onOpen }: { changes: ReadonlyArray<TeamworkFileChange>; providers: ReadonlyArray<TeamworkProvider>; onOpen(changeId: string): void }) {

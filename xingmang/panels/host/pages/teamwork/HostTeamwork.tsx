@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
+import type { TeamworkResultPicture } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
-import { EmptyResult, UndoDialog } from '../../../pages/teamwork/FileChanges'
+import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork/FileChanges'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
@@ -11,8 +12,24 @@ import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
 import { teamworkDraftsOf } from './drafts'
 import { TeamworkComposer } from './TeamworkComposer'
-import { createTeamworkSession } from './teamwork-session'
+import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
+
+/** 只在查看已完成、未撤销的结果时挂载。换版或撤销文件时换掉整张图，旧图不留在画面上。 */
+function ResultPicture({ session }: { session: TeamworkSession }) {
+  const [picture, setPicture] = useState<TeamworkResultPicture | null>()
+  useEffect(() => {
+    let current = true
+    void session.readResultPicture().then((next) => {
+      if (current && next !== undefined) setPicture(next)
+    })
+    return () => { current = false }
+  }, [session])
+
+  if (picture === undefined) return <div className="teamwork-empty" role="status">正在加载预览</div>
+  if (!picture) return <ResultInFolder onOpenFolder={() => void session.showInFolder(null)} />
+  return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
+}
 
 export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   const session = useMemo(
@@ -92,6 +109,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
       <TeamworkPage
         teamwork={toTeamwork(snapshot, rollback)}
         tab={tab}
+        result={<ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} />}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />

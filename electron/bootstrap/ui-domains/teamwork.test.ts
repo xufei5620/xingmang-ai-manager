@@ -76,6 +76,11 @@ describe('teamwork domain', () => {
     expect(create.input({ ...request, projectId: null, modelId: 'gpt-5.5', reasoningEffort: 'high' })).toMatchObject({ projectId: null, modelId: 'gpt-5.5', reasoningEffort: 'high' })
     for (const value of [undefined, {}, { ...request, projectId: '../x' }, { ...request, permissionMode: 'root' }, { ...request, text: '' }, { ...request, projectId: undefined }, { ...request, modelId: null }, { ...request, folder: '/x' }]) expect(() => create.input(value)).toThrow()
     const target = { teamworkId: 't', revision: 3 }
+    const picture = teamworkDomain.methods.getResultPicture
+    expect(picture.input(target)).toEqual(target)
+    for (const value of [{}, { teamworkId: 't' }, { ...target, revision: -1 }, { ...target, path: 'index.html' }]) {
+      expect(() => picture.input(value)).toThrow()
+    }
     expect(changePlan.input({ ...target, providerByTaskId: { a: 'codex' }, reviewEnabled: false })).toMatchObject({ ...target, providerByTaskId: { a: 'codex' }, reviewEnabled: false })
     for (const value of [target.teamworkId, { ...target, revision: -1 }, { ...target, providerByTaskId: ['codex'] }, { ...target, removeTaskIds: 'a' }, { ...target, writes: ['x'] }]) expect(() => changePlan.input(value)).toThrow()
     expect(actOnTask.input({ ...target, taskId: 'a', action: { kind: 'return', reason: '缺一页' } })).toMatchObject({ action: { kind: 'return', reason: '缺一页' } })

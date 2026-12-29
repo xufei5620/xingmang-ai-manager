@@ -138,7 +138,7 @@ const uiDomainMethods = {
   // 多 AI 分工（teamwork）
   teamwork: [
     'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
-    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'resume',
+    'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume',
   ],
 
   // AI 群聊（groupChat）
