@@ -95,11 +95,11 @@ export interface WorkPrompt {
 }
 
 /** fresh：新开的对话，前面聊过什么都不知道，要把来龙去脉带全。 */
-export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean): WorkPrompt {
+export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean, includeAssignment: boolean): WorkPrompt {
   const started = purpose !== 'work'
   const carried = fresh && started ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
-  if (fresh || purpose === 'work') parts.push(describeTask(team, task), workRules)
+  if (fresh || includeAssignment || purpose === 'work') parts.push(describeTask(team, task), workRules)
   if (fresh && started) {
     parts.push(task.changed.length > 0
       ? `这一项之前已经做过一部分，改过这些文件：${task.changed.join('、')}。先看它们现在什么样，接着做，不要从头再来。`
@@ -107,7 +107,7 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   }
   if (carried?.text) parts.push(material('之前做到哪里', carried.text))
   if (purpose === 'continue' && !fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
-  if (purpose === 'continue' && fresh && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
+  if (purpose === 'continue' && (fresh || includeAssignment) && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
   if (purpose === 'note') parts.push(material('客户后来补充的', task.notes.join('\n')), '请按客户补充的调整，其余的不要动。')
   parts.push(describeResultFormat(task, blockId))

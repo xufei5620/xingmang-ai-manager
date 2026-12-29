@@ -197,7 +197,7 @@ export function buildDraft(bot: StoredBot, activity: BotActivity | null, context
     files: buildFiles(bot, context.files), webAllowed: bot.webAllowed, sites: bot.sites.map(toSite),
     progress: activity?.progress ?? null,
     result: activity || draft.phase !== 'reviewing' ? null : buildResult(bot) as CompanionCustomResult | null,
-    failureMessage: draft.failureMessage,
+    failureMessage: draft.failureMessage, stopReason: bot.stopReason,
   }
 }
 

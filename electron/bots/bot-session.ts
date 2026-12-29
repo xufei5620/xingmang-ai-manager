@@ -28,8 +28,6 @@ export interface BotSessionOptions {
   readonly isEnabled: () => boolean
   readonly now: () => Date
   readonly timers?: Pick<TaskSchedulerOptions, 'setTimer' | 'startDelay'>
-  /** 软件没有真的退出、只是停了一会儿：那时还没启用的草稿接着留。 */
-  readonly keptDrafts?: ReadonlySet<string>
   readonly onChange: (botId: string) => void
   readonly onError: (error: unknown) => void
 }
@@ -177,7 +175,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   function arm(entry: Entry): void {
     const { bot } = entry
-    const wanted = bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
+    const wanted = !bot.draft && bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
     const next = wanted ? JSON.stringify([bot.schedule, bot.after, bot.before]) : null
     if (next === entry.armed) return
     entry.armed = next
@@ -391,7 +389,10 @@ export function createBotSession(options: BotSessionOptions) {
       const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
       const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
       const run = bot.run!
-      if (bot.draft) return failDraft(bot, bot.draft, stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary)
+      if (bot.draft) {
+        const message = stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary
+        return failDraft({ ...bot, stopReason, stopDetail: detail ?? null }, bot.draft, message)
+      }
       const rewound = stopReason === null ? rewindAnswer(bot) : null
       if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
       // 额度恢复后点继续，仍用上次确认过的材料。
@@ -561,11 +562,13 @@ export function createBotSession(options: BotSessionOptions) {
     if (!run && draft?.phase === 'writing') await update(entry, (bot) => failDraft(bot, draft, '运行中断'))
     if (!run || stopReason !== null || question) return
     const engine = engineOf(entry.bot)
-    if (run.phase === 'answered' && engine) {
+    // execute 在没有回复正文时会重新请求。恢复草稿只能处理已经存下来的回复。
+    if (draft && (run.phase !== 'answered' || run.answer === null || !engine)) {
+      const message = run.phase === 'claimed' ? '运行中断' : '没有收到 AI 的回复，本次可能已经扣费'
+      await update(entry, (bot) => failDraft(bot, draft, message))
+    } else if (run.phase === 'answered' && engine) {
       const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
       active.done = execute(entry, active, engine)
-    } else if (draft) {
-      await update(entry, (bot) => failDraft(bot, draft, run.phase === 'handed-over' ? '没有收到 AI 的回复，本次可能已经扣费' : '运行中断'))
     } else {
       await update(entry, (bot) => run.phase === 'handed-over'
         ? { ...bot, stopReason: 'result-unknown', last: describeRun(bot, run, 'failed', '没有收到 AI 的回复') }
@@ -579,8 +582,8 @@ export function createBotSession(options: BotSessionOptions) {
       if (unreadable > 0) onError(new Error(`${unreadable} 个 Bot 的数据无法读取`))
       if (!isCurrent()) return
       for (const bot of bots) {
-        // 没启用的草稿不跨着软件重开留着。
-        if (bot.removedAt !== null || (bot.draft && !options.keptDrafts?.has(bot.botId))) {
+        // 草稿里的配置和试运行结果可能已付费。和已启用的 Bot 一样，按所属账号恢复。
+        if (bot.removedAt !== null) {
           await store.remove(owner, bot.botId).catch(onError)
           continue
         }
