@@ -16,6 +16,7 @@ import type {
   UiToolBackup,
 } from '../../ui-bridge/core/device-data-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import { createDeviceTransfer } from './device-transfer'
 
 /** 清单如今几百 KB，留足以后加组件的余地。 */
 const maximumLicensesBytes = 8 * 1024 * 1024
@@ -51,6 +52,7 @@ export function createDeviceDataRuntime(
   const client = accountService
   const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
   const listeners = new Set<(event: UiBackupsChangedEvent) => void>()
+  const transfer = createDeviceTransfer(environment)
 
   /** 原话常带本机路径，只进日志。 */
   async function settle<T>(operation: string, fallback: DeviceDataError, run: () => Promise<T>): Promise<UiResult<T, UiDeviceDataErrorCode>> {
@@ -76,6 +78,7 @@ export function createDeviceDataRuntime(
 
   return {
     service: {
+      ...transfer.methods,
       getStorageUsage: () => settle('usage', new DeviceDataError('UNAVAILABLE', '暂时无法计算占用空间，请稍后重试'), async () => ({
         parts: await Promise.all((Object.keys(storageParts) as UiStoragePartId[]).map(measure)),
       })),
@@ -136,6 +139,12 @@ export function createDeviceDataRuntime(
         return () => listeners.delete(listener)
       },
     },
-    dispose: () => listeners.clear(),
+    accountChanged: () => transfer.reset(),
+    quiesce: () => transfer.reset(),
+    rendererReleased: () => transfer.reset(),
+    dispose() {
+      transfer.dispose()
+      listeners.clear()
+    },
   }
 }

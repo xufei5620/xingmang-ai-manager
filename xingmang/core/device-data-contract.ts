@@ -30,8 +30,23 @@ export interface UiToolBackupList {
   readonly limit: number
 }
 
+/** 文件内容和位置只留在主进程。确认时只能使用刚刚预览的那一份。 */
+export interface UiTransferPreview {
+  readonly token: string
+  readonly settings: readonly string[]
+  readonly conversations: number
+  readonly excluded: readonly string[]
+}
+
+export interface UiTransferredConversation {
+  readonly title: string
+  readonly messages: readonly { readonly role: 'user' | 'assistant'; readonly content: string }[]
+}
+
 export type UiDeviceDataErrorCode =
   | 'UNAVAILABLE'
+  | 'TRANSFER_FAILED'
+  | 'ACCOUNT_SWITCHED'
   /** 有工具正在安装，或者文件正被占用。 */
   | 'BUSY'
   | 'NOTHING_TO_BACK_UP'
@@ -44,8 +59,14 @@ export interface UiBackupsChangedEvent {
   readonly type: 'backups-changed'
 }
 
-/** 本机的占用空间、工具配置备份和运行日志。跟哪个账号登录没有关系，不返回任何本机路径。 */
+/** 迁移的对话只属于当前登录账号。任何方法都不收、不返回本机路径。 */
 export interface DeviceDataDomainService {
+  exportTransfer(input: { readonly settings: boolean; readonly conversations: boolean }): Promise<UiResult<{ readonly conversations: number; readonly settings: boolean } | null, UiDeviceDataErrorCode>>
+  chooseTransfer(): Promise<UiResult<UiTransferPreview | null, UiDeviceDataErrorCode>>
+  importTransfer(input: { readonly token: string; readonly replaceSettings: boolean }): Promise<UiResult<{ readonly added: number; readonly existing: number; readonly settings: number }, UiDeviceDataErrorCode>>
+  cancelTransfer(input: { readonly token: string }): Promise<UiResult<{ readonly canceled: boolean }, UiDeviceDataErrorCode>>
+  listTransferred(): Promise<UiResult<{ readonly items: readonly { readonly id: string; readonly title: string }[] }, UiDeviceDataErrorCode>>
+  readTransferred(input: { readonly id: string }): Promise<UiResult<UiTransferredConversation, UiDeviceDataErrorCode>>
   getStorageUsage(): Promise<UiResult<UiStorageUsage, UiDeviceDataErrorCode>>
   /** 只清能重新生成、重新下载的，不碰对话、作品和备份。 */
   cleanUp(): Promise<UiResult<{ readonly freedBytes: number }, UiDeviceDataErrorCode>>

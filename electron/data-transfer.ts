@@ -117,6 +117,39 @@ export function buildPortableSettings(settings: AppSettings): PortableSettings {
   }
 }
 
+// The new client owns a different set of preferences. Never export a prompt,
+// transfer consent to reporting, or apply a field that the preview didn't list.
+const deviceKeys = [
+  'uiScale', 'largeText', 'reducedMotion', 'closeBehavior', 'checkUpdatesOnStartup', 'autoUpdate',
+  'runDiagnosticsOnStartup', 'alwaysInstallLatestCli', 'mirrorPolicy', 'desktopNotifications',
+] as const satisfies readonly PortableKey[]
+
+export function buildDeviceTransferSettings(stored: AppSettings, theme: AppSettings['theme'] | 'system') {
+  const values = buildPortableSettings(stored)
+  const result: Partial<PortableSettings> = {}
+  for (const key of deviceKeys) Object.assign(result, { [key]: values[key] })
+  return { ...result, ...(theme === 'system' ? { followSystemTheme: true } : { theme }) }
+}
+
+export function planDeviceTransferSettings(
+  current: AppSettings, theme: AppSettings['theme'] | 'system', incoming: Partial<PortableSettings>, followSystemTheme = false,
+) {
+  const here = buildPortableSettings(current)
+  const update: AppSettingsUpdate = { version: 2 }
+  const labels: string[] = []
+  const nextTheme: AppSettings['theme'] | 'system' | undefined = followSystemTheme ? 'system' : incoming.theme
+  if (nextTheme && nextTheme !== theme) {
+    labels.push('主题')
+    if (nextTheme !== 'system') update.theme = nextTheme
+  }
+  for (const key of deviceKeys) {
+    if (incoming[key] === undefined || here[key] === incoming[key]) continue
+    labels.push(portableLabels[key]!)
+    Object.assign(update, { [key]: incoming[key] })
+  }
+  return { update, labels, theme: nextTheme !== theme ? nextTheme : undefined } as const
+}
+
 function parseConversations(value: unknown, message: string): Record<string, unknown>[] {
   if (!Array.isArray(value) || value.length > MAX_CHAT_HISTORY_CONVERSATIONS) throw new Error(message)
   return value.map((entry) => {
@@ -250,6 +283,7 @@ export function dataTransferReadFailureMessage(error: unknown): string {
 // Unknown keys are ignored so a newer same-version file still imports.
 export function parseDataTransferFile(raw: string): {
   settings: Partial<PortableSettings>
+  followSystemTheme?: boolean
   /** 旧版本导出的文件没有这一项。 */
   anonymousUsage?: boolean
   /** 旧版本导出的、导出那台没写过的都没有这一项。 */
@@ -277,11 +311,14 @@ export function parseDataTransferFile(raw: string): {
     Object.assign(settings, { [key]: value })
   }
   const anonymousUsage = parsed.settings.anonymousUsage
+  const followSystemTheme = parsed.settings.followSystemTheme
+  if (followSystemTheme !== undefined && (typeof followSystemTheme !== 'boolean' || (followSystemTheme && settings.theme !== undefined))) throw new Error(dataTransferInvalidMessage)
   if (anonymousUsage !== undefined && typeof anonymousUsage !== 'boolean') throw new Error(dataTransferInvalidMessage)
   const standingInstructions = parseFileStandingInstructions(parsed.settings.standingInstructions)
   const works = parseWorksSummary(parsed.works)
   return {
     settings,
+    ...(followSystemTheme ? { followSystemTheme } : {}),
     ...(anonymousUsage === undefined ? {} : { anonymousUsage }),
     ...(standingInstructions ? { standingInstructions } : {}),
     conversations: parseConversations(parsed.conversations, dataTransferInvalidMessage),

@@ -306,6 +306,14 @@ export class PlatformSystemService {
     return task
   }
 
+  /** 导入已经整份提交。照最后存下的主题刷新，不再把刚才的选择写第二遍。 */
+  refreshAfterTransfer() {
+    return this.serial(async () => {
+      this.dependencies.nativeTheme.themeSource = this.dependencies.store.read().themePreference
+      this.emit()
+    })
+  }
+
   setThemePreference(themePreference: PlatformThemePreference) {
     return this.serial(async () => {
       const before = this.dependencies.store.read()

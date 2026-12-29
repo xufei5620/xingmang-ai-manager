@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as localData from '../safe-local-data'
+import { commitDataTransfer } from '../app-settings'
 import { PlatformSettingsStore } from './settings-store'
 
 const roots: string[] = []
@@ -17,6 +18,26 @@ const target = () => {
 }
 
 describe('isolated platform-settings.json', () => {
+  it('keeps the old theme until the transfer commits and carries the new one through unrelated saves', async () => {
+    const file = target()
+    const store = new PlatformSettingsStore(file)
+    const other = new PlatformSettingsStore(file)
+    await store.update({ themePreference: 'light', privacy: { anonymousUsage: false } })
+    const abort = async () => { throw new Error('interrupted') }
+    await expect(store.commitTransferTheme('light', 'dark', abort)).rejects.toThrow('interrupted')
+    expect(other.read().themePreference).toBe('light')
+    await store.commitTransferTheme('light', 'dark', async (themeBatch) => {
+      expect(other.read().themePreference).toBe('light')
+      await commitDataTransfer(path.join(path.dirname(file), 'settings.json'), {
+        themeBatch, owner: 'c'.repeat(64), previous: undefined, archive: undefined, update: { version: 2, theme: 'dark' }, check() {},
+      })
+    })
+    expect(other.read().themePreference).toBe('dark')
+    await other.update({ highContrast: true })
+    expect(store.read()).toMatchObject({ themePreference: 'dark', highContrast: true, privacy: { anonymousUsage: false } })
+    await expect(store.commitTransferTheme('light', 'dark', vi.fn())).rejects.toThrow()
+  })
+
   it('commits the usage batch with the switch without exposing it in public preferences', async () => {
     const file = target()
     const store = new PlatformSettingsStore(file)

@@ -5,10 +5,13 @@ import type { ToolBackup } from '../../../pages/settings/BackupDialog'
 import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
 import { settingsSections } from '../../../app/settings'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
+import { readResult } from '../../../pages/shared/read-result'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { resolveProviderLogo } from '../../chat/provider-options'
+import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
+import { useDeviceTransfer } from './DeviceTransferPanel'
 import { SettingsState } from './SettingsState'
 import { useSettings } from './use-settings'
 
@@ -64,14 +67,32 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
 
 function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<'deviceData' | 'settings' | 'storage'>) {
   const { deviceData } = domains
-  const { data: settings, retry: retrySettings, change, savingPrivacy } = useSettings(domains.settings, showToast)
+  const { data: settings, retry: retrySettings, change, savingPrivacy, adopt } = useSettings(domains.settings, showToast)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
   const backups = useLoaded<UiToolBackupList, string>(loadBackups)
   const { refresh: refreshBackups } = backups
+  const refreshSettings = useLatestRequest()
+  const transfer = useDeviceTransfer(deviceData, () => {
+    usage.refresh()
+    // 重读不卸载完成弹窗。平台有更新的快照时，沿用 useSettings 接到的那份。
+    const current = refreshSettings.begin()
+    void readResult(() => domains.settings.getSettings()).then((result) => {
+      if (!current()) return
+      if (result.ok) adopt(result.data)
+      else showToast({ text: '导入已完成，请重新打开设置核对结果。' })
+    })
+  })
 
   useEffect(() => deviceData.subscribe(() => refreshBackups()), [deviceData, refreshBackups])
+  useEffect(() => {
+    const unsubscribe = domains.settings.subscribe(refreshSettings.invalidate)
+    return () => {
+      refreshSettings.invalidate()
+      unsubscribe()
+    }
+  }, [domains.settings, refreshSettings])
 
   if (settings.status !== 'ready') return <SettingsState section="privacy" failure={settings.status === 'failed' ? settings.message : undefined} onRetry={retrySettings} />
   const { sendErrorReports, shareUsageStatistics } = settings.value.settings
@@ -104,6 +125,7 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
 
   return (
     <DataPage
+      transfer={transfer}
       storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
       storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
       onRetryStorage={usage.retry}
