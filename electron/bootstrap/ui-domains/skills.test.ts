@@ -392,6 +392,89 @@ describe('skills domain', () => {
     await vi.waitFor(() => expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'uninstall', id: 'mine@market', scope: 'local', expectedRepositoryRoot: project }))
   })
 
+  it('shares one import across both pickers, the queue, extraction and the final reread', async () => {
+    const adding = deferred<void>()
+    const picking = deferred<string>()
+    const extracting = deferred<string>()
+    const rereading = deferred<ProviderExtensionsSnapshot>()
+    const chooseArchive = vi.fn(() => picking.promise)
+    const chooseFolder = vi.fn(async () => null)
+    const extractArchive = vi.fn(() => extracting.promise)
+    const fixture = createFixture({
+      dependencies: { chooseArchive, chooseFolder, extractArchive },
+      mutate: async ({ kind }) => { if (kind === 'plugin') await adding.promise },
+    })
+    await fixture.open()
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    const first = fixture.call('importSkill', { from: 'archive' })
+    await vi.waitFor(() => expect(chooseArchive).toHaveBeenCalledOnce())
+    expect(await fixture.call('getOverview')).toMatchObject({ data: { importing: true } })
+    const busy = { ok: false, error: { code: 'BUSY' } }
+    expect(await fixture.call('importSkill', { from: 'folder' })).toMatchObject(busy)
+    picking.resolve('skill.zip')
+    expect(await first).toEqual({ ok: true, data: { started: true } })
+    expect(await fixture.call('importSkill', { from: 'archive' })).toMatchObject(busy)
+    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 2, mayCost: false }])
+    expect(extractArchive).not.toHaveBeenCalled()
+
+    adding.resolve()
+    await vi.waitFor(() => expect(extractArchive).toHaveBeenCalledOnce())
+    expect(fixture.finished()).toHaveLength(1)
+    expect(fixture.latest().importing).toBe(true)
+    expect(await fixture.call('importSkill', { from: 'folder' })).toMatchObject(busy)
+    fixture.lists.codex = () => rereading.promise
+    extracting.resolve('skill')
+    await vi.waitFor(() => expect(fixture.discardArchives).toHaveBeenCalledOnce())
+    expect(await fixture.call('importSkill', { from: 'folder' })).toMatchObject(busy)
+    expect(chooseFolder).not.toHaveBeenCalled()
+    expect(chooseArchive).toHaveBeenCalledOnce()
+    rereading.resolve(snapshot('codex', []))
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(2))
+    expect(fixture.latest().importing).toBeFalsy()
+    expect(fixture.codex.importSkill).toHaveBeenCalledOnce()
+    expect(fixture.mutate.mock.calls.filter(([input]) => input.kind === 'skill')).toHaveLength(2)
+    expect(fixture.host.activeWork()).toEqual([])
+    expect(await fixture.call('importSkill', { from: 'folder' })).toEqual({ ok: true, data: { started: false } })
+  })
+
+  it('can import again after a cancellation, picker error or failed import', async () => {
+    const chooseFolder = vi.fn<SkillsDependencies['chooseFolder']>().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('EPERM')).mockResolvedValue('skill')
+    const importing = deferred<void>()
+    const fixture = createFixture({
+      dependencies: { chooseFolder, extractArchive: async () => { throw new Error('损坏、设有密码') } },
+      mutate: () => importing.promise,
+    })
+    await fixture.open()
+    expect(await fixture.call('importSkill', { from: 'folder' })).toEqual({ ok: true, data: { started: false } })
+    expect(fixture.latest().importing).toBeFalsy()
+    expect(await fixture.call('importSkill', { from: 'folder' })).toMatchObject({ ok: false })
+    expect(fixture.latest().importing).toBeFalsy()
+    expect(fixture.finished()).toEqual([])
+    expect(await fixture.call('importSkill', { from: 'archive' })).toEqual({ ok: true, data: { started: true } })
+    await vi.waitFor(() => expect(fixture.finished()).toMatchObject([{ ok: false }]))
+    expect(fixture.latest().importing).toBeFalsy()
+    expect(await fixture.call('importSkill', { from: 'folder' })).toEqual({ ok: true, data: { started: true } })
+    expect(await fixture.call('importSkill', { from: 'archive' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    importing.resolve()
+    await vi.waitFor(() => expect(fixture.finished()).toMatchObject([{ ok: false }, { ok: true }]))
+    expect(chooseFolder).toHaveBeenCalledTimes(3)
+    expect(fixture.codex.importSkill).toHaveBeenCalledOnce()
+  })
+
+  it('does not start an import if the runtime closes with a picker open', async () => {
+    const picking = deferred<string>()
+    const chooseFolder = vi.fn(() => picking.promise)
+    const fixture = createFixture({ dependencies: { chooseFolder } })
+    await fixture.open()
+    const first = fixture.call('importSkill', { from: 'folder' })
+    await vi.waitFor(() => expect(chooseFolder).toHaveBeenCalledOnce())
+    fixture.host.dispose()
+    picking.resolve('skill')
+    await first
+    expect(fixture.mutate).not.toHaveBeenCalled()
+    expect(fixture.codex.importSkill).not.toHaveBeenCalled()
+  })
+
   it('imports a zip into every tool and always throws away the unpacked copy', async () => {
     const fixture = createFixture()
     await fixture.open()

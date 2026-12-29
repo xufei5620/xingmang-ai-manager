@@ -63,6 +63,8 @@ export interface CanvasBoardProps {
   onPromptChange(text: string): void
   options: GenerationOptions
   submitting?: boolean
+  duplicating?: boolean
+  savingTemplate?: boolean
   initialView?: BoardView
   initialSelection?: ReadonlyArray<string>
   /** 没存进去时告诉客户，不能让人以为已经存好了。 */
@@ -611,6 +613,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
         empty={empty}
         canUndo={history.past.length > 0}
         saveProblem={props.saveProblem}
+        duplicating={props.duplicating}
+        savingTemplate={props.savingTemplate}
         assistantOpen={assistantOpen}
         onRename={props.onRename}
         onDuplicate={props.onDuplicate}

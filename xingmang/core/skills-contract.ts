@@ -43,6 +43,8 @@ export interface SkillsOverview {
   readonly problems: readonly string[]
   /** 这台电脑上有没有能用它们的工具；没有时导入和连接都做不了。 */
   readonly hasTools: boolean
+  /** 从打开选择框到导入后重读完列表，文件夹和压缩包共用。 */
+  readonly importing?: boolean
 }
 
 /** 对话里能选的一个技能。名字和说明是写技能的人写的，当普通文字显示。 */

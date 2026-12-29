@@ -21,6 +21,7 @@ export type OpenedConversation =
 export interface CodeSessionState {
   readonly status: 'loading' | 'failed' | 'ready'
   readonly snapshot: CodeWorkbenchSnapshot
+  readonly addingTask: boolean
   /** 这次打开以后摆过的。没有的照存着的那一份。 */
   readonly layouts: Readonly<Record<string, CodeWorkspaceState>>
   readonly changes: Readonly<Record<string, ChangesState>>
@@ -38,6 +39,7 @@ export interface CodeSessionOptions {
 
 export const emptyCodeState: CodeSessionState = {
   status: 'loading', snapshot: { projects: [], tasks: [] }, layouts: {}, changes: {}, opened: {}, assigning: new Set(),
+  addingTask: false,
 }
 
 const unfinishedMessage = '操作未完成，请重试'
@@ -58,6 +60,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   const drafts = new Map<string, string>()
   /** 每个项目正在等的那一次读改动，只认最后一次，晚到的旧结果不要。 */
   const changeReads = new Map<string, symbol>()
+  const additions = createHostActionRunner((busy) => update({ addingTask: busy.size > 0 }))
   let api: CodingApi | null = null
   const folders = createOpenActions()
   const assignments = createHostActionRunner((assigning) => update({ assigning }))
@@ -134,7 +137,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     const known = opening.get(conversationId)
     if (known) return known
     noteOpened(conversationId, { status: 'opening' })
-    const run = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
+    const run: Promise<boolean> = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
+      // 换登录时已撤下的指派，不能把原来的草稿写进新登录的输入框。
+      if (opening.get(conversationId) !== run) return false
       noteOpened(conversationId, result.ok ? { status: 'ready', resumed: result.data.resumed } : { status: 'failed', text: result.error.customerMessage })
       if (!result.ok) {
         // 对话已经删掉的，这一格跟着没了，得说一声。
@@ -146,7 +151,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       drafts.delete(conversationId)
       if (draft !== undefined) chat.setText(conversationId, draft)
       return true
-    }).finally(() => opening.delete(conversationId))
+    }).finally(() => {
+      if (opening.get(conversationId) === run) opening.delete(conversationId)
+    })
     opening.set(conversationId, run)
     return run
   }
@@ -190,6 +197,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
         if (api === next) {
+          for (const id of drafts.keys()) opening.delete(id)
+          drafts.clear()
+          additions.reset()
           api = null
           folders.reset()
           assignments.reset()
@@ -267,7 +277,16 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     },
 
     async addTask(projectId: string, title: string): Promise<boolean> {
-      return take(await ask((coding) => coding.addTask({ projectId, title }))) !== undefined
+      const coding = api
+      if (!coding) return false
+      const result = await additions.run('add', async () => {
+        const reply = await coding.addTask({ projectId, title })
+        if (reply.ok) return { ok: true }
+        if (reply.error.code === 'ACCOUNT_SWITCHED') return { ok: false, canceled: true }
+        return { ok: false, message: reply.error.customerMessage }
+      }, unfinishedMessage)
+      if (result && !result.ok) notify(result.message)
+      return result?.ok === true
     },
 
     async setTaskDone(taskId: string, done: boolean): Promise<void> {

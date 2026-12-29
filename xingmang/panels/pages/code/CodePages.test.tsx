@@ -1,12 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { codeProjects, codeScenarios, codeTools } from '../../fixtures/code'
+import { codeProjects, codeScenarios, codeTasks, codeTools } from '../../fixtures/code'
 import { CodePreview } from '../../fixtures/CodePreview'
 import { allFeatures } from '../../fixtures/open-features'
 import { ChangesPanel, type ChangesState } from './ChangesPanel'
 import type { CodeFrameProps } from './CodeColumn'
 import { describeProjectActivity } from './code-view'
 import { RunningPage } from './RunningPage'
+import { TasksPage } from './TasksPage'
 import { ToolsPage } from './ToolsPage'
 import type { CodeCapabilities, CodeConversationState, RunningWork } from './types'
 import { WorkspacePage } from './WorkspacePage'
@@ -58,6 +59,31 @@ function running(...works: ReadonlyArray<Partial<RunningWork>>): string {
 }
 
 describe('the coding pages', () => {
+  it('shows pending task actions without disabling typing or assignment of another task', () => {
+    const html = renderToStaticMarkup(
+      <TasksPage
+        {...frame({})}
+        tasks={codeTasks}
+        addingTask
+        assigning={new Set(['reschedule'])}
+        onAddTask={async () => false}
+        onProjectChange={doNothing}
+        onAddFolder={doNothing}
+        onDoneChange={doNothing}
+        onAssign={doNothing}
+        onOpenTask={doNothing}
+      />,
+    )
+    for (const label of ['添加中', '指派中']) {
+      const button = html.match(new RegExp(`<button[^>]*>${label}</button>`))?.[0]
+      expect(button).toContain('disabled')
+      expect(button).toContain('aria-busy="true"')
+    }
+    expect(html).toContain('aria-label="指派中：支持修改预约时间"')
+    expect(html).toContain('aria-label="指派：修正周末价格计算"')
+    expect(html.match(/<input[^>]*aria-label="输入任务"[^>]*>/)?.[0]).not.toContain('disabled')
+  })
+
   it('only lets a customer refuse from the running page, or look at what is asked', () => {
     const html = running({ approval: { requestId: 'r1', runsCommand: true } })
     expect(html).toContain('Codex 请求运行命令')

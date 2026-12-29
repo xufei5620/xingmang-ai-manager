@@ -435,6 +435,101 @@ describe('code workbench changes', () => {
 })
 
 describe('code workbench tasks', () => {
+  it('saves a repeated submission once and allows deliberate additions after it finishes', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const other = await fixture.addProject(site)
+    const input = { projectId, title: '改首页' }
+    const add = () => fixture.service.addTask(input)
+    const [first, repeated, otherTitle, otherProject] = await Promise.all([
+      add(), add(), fixture.service.addTask({ projectId, title: '改导航' }), fixture.service.addTask({ ...input, projectId: other.projectId }),
+    ])
+    expect(repeated).toEqual(first)
+    expect(new Set([take(first).taskId, take(otherTitle).taskId, take(otherProject).taskId]).size).toBe(3)
+    expect((await fixture.workspace()).tasks).toHaveLength(3)
+    expect(take(await add()).taskId).not.toEqual(take(first).taskId)
+    expect((await createFixture({ disk: fixture.disk }).workspace()).tasks).toHaveLength(4)
+  })
+
+  it('rolls a failed submission back once and accepts a retry with the same title', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const write = vi.spyOn(fixture.disk.store, 'write')
+    const add = () => fixture.service.addTask({ projectId, title: '改首页' })
+    fixture.disk.state.failing = true
+    const [first, repeated] = await Promise.all([add(), add()])
+    expect(first).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    expect(repeated).toEqual(first)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect((await fixture.workspace()).tasks).toEqual([])
+    fixture.disk.state.failing = false
+    const task = take(await add())
+    expect((await fixture.workspace()).tasks).toEqual([task])
+  })
+
+  it('keeps overlapping submissions with the same project and title separate across accounts', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    fixture.disk.files.set('api:7', fixture.disk.files.get('xm:7')!)
+    const write = fixture.disk.store.write
+    let release!: () => void
+    vi.spyOn(fixture.disk.store, 'write').mockImplementationOnce(async (owner, data) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      await write(owner, data)
+    })
+    const add = () => fixture.service.addTask({ projectId, title: '改首页' })
+    const first = add()
+    await vi.waitFor(() => expect(release).toBeDefined())
+    fixture.beginSwitch()
+    await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    const current = add()
+    release()
+    const task = take(await current)
+    expect(task.taskId).not.toBe(take(await first).taskId)
+    expect((await fixture.workspace()).tasks).toEqual([task])
+  })
+
+  it('does not use a late folder grant to assign a task after changing accounts', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const { hosted } = fixture.fake.chat
+    const grant = hosted.grantFolder
+    let release!: () => void
+    vi.spyOn(hosted, 'grantFolder').mockImplementationOnce(async (folder) => {
+      const granted = await grant(folder)
+      await new Promise<void>((resolve) => { release = resolve })
+      return granted
+    })
+    const first = fixture.service.assignTask({ taskId, providerId: 'codex' })
+    await vi.waitFor(() => expect(release).toBeDefined())
+    fixture.beginSwitch()
+    await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    release()
+    expect(await first).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED' } })
+    expect(fixture.fake.created).toHaveLength(0)
+    expect((await fixture.workspace()).tasks).toEqual([])
+  })
+
+  it('opens one draft per task even when retried after a rejected assignment', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const open = vi.spyOn(fixture.fake.chat, 'createConversation')
+    const assign = () => fixture.service.assignTask({ taskId, providerId: 'codex' })
+    fixture.fake.controls.refuseCreate = { ok: false, error: { code: 'TOOL_NOT_INSTALLED', customerMessage: '尚未安装 Codex', retryable: false } }
+    const [failure, repeated] = await Promise.all([assign(), assign()])
+    expect(failure).toMatchObject({ ok: false, error: { code: 'TOOL_UNAVAILABLE' } })
+    expect(repeated).toEqual(failure)
+    expect(open).toHaveBeenCalledTimes(1)
+    fixture.fake.controls.refuseCreate = null
+    const [first, second] = await Promise.all([assign(), fixture.service.assignTask({ taskId, providerId: 'claude' })])
+    expect(second).toEqual(first)
+    expect(await assign()).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED' } })
+    expect(fixture.fake.created).toHaveLength(1)
+    expect((await fixture.workspace()).tasks).toMatchObject([{ taskId, providerId: 'codex', conversationId: take(first).conversationId }])
+  })
+
   it('opens a conversation for a task without sending anything, and keeps it until it is ticked off', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()
