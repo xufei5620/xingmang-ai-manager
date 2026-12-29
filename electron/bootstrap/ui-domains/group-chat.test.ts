@@ -16,7 +16,10 @@ import { createGroupChatRuntime } from './group-chat'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const { showOpenDialog } = vi.hoisted(() => ({ showOpenDialog: vi.fn(async () => ({ canceled: false, filePaths: ['a.png'] })) }))
-vi.mock('electron', () => ({ dialog: { showOpenDialog }, shell: {} }))
+vi.mock('electron', () => ({
+  dialog: { showOpenDialog }, shell: {},
+  safeStorage: { isEncryptionAvailable: () => true, encryptString: (value: string) => Buffer.from(value), decryptString: (value: Buffer) => value.toString() },
+}))
 
 let root: string
 let lease: UiAccountLease | null
@@ -134,6 +137,52 @@ async function state(): Promise<GroupChatView> {
 }
 
 describe('the group chat domain', () => {
+  it('restores an image-only follow-up on restart without sending it', async () => {
+    const attachments = data(await runtime.service.chooseImages({ attached: 0 })).images
+    const draft = { groupId: '0123456789ab', text: '', clientRequestId: 'request-1', attachments }
+    const saving = runtime.service.saveFollowUpDraft(draft)
+    await runtime.prepareToQuit?.()
+    expect(data(await saving)).toBeNull()
+    runtime.dispose?.()
+    runtime = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats), { pictures, home: root })!
+    expect(data(await runtime.service.listFollowUpDrafts())).toEqual([draft])
+    expect(chats.turns).toHaveLength(0)
+  })
+
+  it('clears only the confirmed group draft and keeps the next draft on a duplicate receipt', async () => {
+    const { groupId } = await start()
+    const service = runtime.service
+    const target = { providerIds: ['codex'], references: [] }
+    const draft = { groupId, clientRequestId: 'request-2', text: '改成中文', attachments: [], target }
+    const input = { groupId, clientRequestId: draft.clientRequestId, text: draft.text, ...target }
+    data(await service.saveFollowUpDraft(draft))
+    expect(await service.followUp({ ...input, groupId: '000000000000' })).toMatchObject({ ok: false })
+    expect(data(await service.listFollowUpDrafts())).toEqual([draft])
+    for (const turn of chats.turns) turn.complete('好了')
+    await until(async () => expect((await state()).members.every((member) => member.state === 'ready')).toBe(true))
+    data(await service.followUp(input))
+    expect(data(await service.listFollowUpDrafts())).toEqual([])
+    const next = { ...draft, text: '后面加一张图', clientRequestId: 'request-3' }
+    data(await service.saveFollowUpDraft(next))
+    data(await service.followUp(input))
+    expect(data(await service.listFollowUpDrafts())).toEqual([next])
+  })
+
+  it('accepts only bounded follow-up drafts and keeps their contents private', () => {
+    const { saveFollowUpDraft, listFollowUpDrafts } = groupChatDomain.methods
+    expect([saveFollowUpDraft.log, listFollowUpDrafts.log]).toEqual(['secret', 'secret'])
+    const image = { attachmentId: 'asset-1', name: '图片 1', kind: 'image', sizeBytes: 10 }
+    const target = { providerIds: ['codex'], references: [{ providerId: 'codex', version: 1 }] }
+    const draft = { groupId: '0123456789ab', text: '  图\n', clientRequestId: 'request-1', attachments: [image], target }
+    expect(saveFollowUpDraft.input(draft)).toEqual(draft)
+    for (const invalid of [
+      { userId: 8 }, { groupId: '' }, { clientRequestId: 'x' }, { text: '字'.repeat(100_001) },
+      { attachments: [{ ...image, path: 'x' }] }, { attachments: [{ ...image, kind: 'file' }] },
+      { attachments: [{ ...image, sizeBytes: 6 * 1024 ** 2 + 1 }] }, { attachments: [image, image] },
+      { target: { ...target, force: true } }, { target: { ...target, references: [{ ...target.references[0], extra: 1 }] } },
+    ]) expect(() => saveFollowUpDraft.input({ ...draft, ...invalid })).toThrow()
+  })
+
   it('runs three AIs at once, survives one failing, and adopts one without the interface ever seeing a full path', async () => {
     const { groupId } = await start()
     expect(runtime.activeWork?.()).toEqual([{ label: 'AI 群聊', count: 3, mayCost: true }])
@@ -486,6 +535,7 @@ describe('what the interface may send', () => {
   const groupId = '0123456789ab'
   const version = { groupId, providerId: 'codex', version: 1 }
   const inputs: Record<string, Record<string, unknown>> = {
+    saveFollowUpDraft: { groupId, clientRequestId: 'request-1', text: '调整', attachments: [] },
     chooseImages: { attached: 0, source: 'paste' },
     showInFolder: { groupId },
     inspectFolder: { folderId: 'folder-1' },

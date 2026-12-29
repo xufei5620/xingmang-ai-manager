@@ -1,7 +1,8 @@
 // 本假后端只给界面看样子用：清单、进度和批准都是写好的，真实的派活规矩以 electron/orchestration 为准。
 import { uiErr, uiOk, type UiAccountLease, type UiResult } from '../common'
 import type {
-  TeamworkDomainService,
+  TeamworkFollowUpDraft,
+  TeamworkUiService,
   TeamworkErrorCode,
   TeamworkEvent,
   TeamworkProviderChoice,
@@ -42,10 +43,11 @@ function createTask(taskId: string, title: string, stage: number, providerId: st
   }
 }
 
-export function createMockTeamworkService(options: MockTeamworkOptions): TeamworkDomainService {
+export function createMockTeamworkService(options: MockTeamworkOptions): TeamworkUiService {
   const now = options.now ?? (() => new Date())
   const listeners = new Set<(event: TeamworkEvent) => void>()
   const teams = new Map<string, TeamworkSnapshot>()
+  const drafts = new Map<string, Map<string, TeamworkFollowUpDraft>>()
 
   function change(teamworkId: string, next: Partial<TeamworkSnapshot>): UiResult<TeamworkSnapshot, TeamworkErrorCode> {
     const lease = options.getLease()
@@ -63,6 +65,21 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
   }
 
   return {
+    async listFollowUpDrafts() {
+      const lease = options.getLease()
+      if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')
+      return uiOk([...(drafts.get(`${lease.siteId}-${lease.userId}`)?.values() ?? [])])
+    },
+    async saveFollowUpDraft(input) {
+      const lease = options.getLease()
+      if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')
+      const key = `${lease.siteId}-${lease.userId}`
+      const own = drafts.get(key) ?? new Map<string, TeamworkFollowUpDraft>()
+      if (input.text) own.set(input.conversationId, input)
+      else own.delete(input.conversationId)
+      drafts.set(key, own)
+      return uiOk(null)
+    },
     async create(input) {
       const lease = options.getLease()
       if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。', { actionHint: 'sign-in' })
@@ -115,7 +132,16 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
       if (teams.get(input.teamworkId)?.revision !== input.revision) return uiErr('STALE_REVISION', '任务清单已更新，请查看后重试。', { retryable: true })
       return changeTasks(input.teamworkId, (task) => task.stage === 1 ? { ...task, status: 'running', statusLabel: '进行中' } : task, { status: 'running' })
     },
-    sendMessage: async (input) => change(input.teamworkId, { entries: [...teams.get(input.teamworkId)?.entries ?? [], { entryId: input.clientRequestId, kind: 'customer-message', text: input.text }] }),
+    async sendMessage(input) {
+      const entries = teams.get(input.teamworkId)?.entries ?? []
+      const result = change(input.teamworkId, { entries: [...entries, { entryId: input.clientRequestId, kind: 'customer-message', text: input.text }] })
+      if (result.ok) {
+        const { owner, conversationId } = result.data
+        const own = drafts.get(`${owner.siteId}-${owner.userId}`)
+        if (own?.get(conversationId)?.clientRequestId === input.clientRequestId) own.delete(conversationId)
+      }
+      return result
+    },
     respondApproval: async (input) => change(input.teamworkId, { approvals: teams.get(input.teamworkId)?.approvals.filter(({ approvalId }) => approvalId !== input.approvalId) ?? [] }),
     respondQuestion: async (input) => change(input.teamworkId, { questions: teams.get(input.teamworkId)?.questions.filter(({ questionId }) => questionId !== input.questionId) ?? [] }),
     actOnTask: async (input) => changeTasks(input.teamworkId, (task) => task.taskId === input.taskId && input.action.kind === 'skip' ? { ...task, status: 'skipped', statusLabel: '已跳过' } : task),

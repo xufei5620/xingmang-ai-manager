@@ -1,16 +1,35 @@
 import assert from 'node:assert/strict'
 
-/** 正式窗口接假主程序。把选好文件夹后的第一次回话留到切完页再给。 */
-function installGroupChatHost() {
+/** 正式窗口接假主程序。新建和追问的回话都可以留到切完页再给。 */
+function installGroupChatHost(withGroup = false) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
   const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
   const groups = []
+  const ready = withGroup && sample().then(({ groupChatFixtures }) => groups.push(groupChatFixtures.done.groups[0]))
+  const drafts = new Map()
   window.groupStarts = []
+  window.groupFollowUps = []
   const groupChat = service({
     subscribe: quiet,
-    getSnapshot: async () => ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 }),
+    async getSnapshot() {
+      await ready
+      return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
+    },
+    listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
+    async saveFollowUpDraft(input) {
+      if (input.text || input.attachments.length) drafts.set(input.groupId, structuredClone(input))
+      else drafts.delete(input.groupId)
+      return ok(null)
+    },
+    chooseImages: async () => ok({ images: [{ attachmentId: 'picture2', name: '门头.png', kind: 'image', sizeBytes: 3 }] }),
+    async followUp(input) {
+      window.groupFollowUps.push(input)
+      await new Promise((resolve) => { window.finishGroupFollowUp = resolve })
+      if (drafts.get(input.groupId)?.clientRequestId === input.clientRequestId) drafts.delete(input.groupId)
+      return ok(groups.find((group) => group.groupId === input.groupId))
+    },
     listMembers: async () => ok((await sample()).groupChatMembers),
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
     inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
@@ -105,6 +124,49 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  check('a group follow-up accepted after returning keeps the new words and picture', async (shared) => {
+    await openGroupChat('5已完成')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost, true)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      const sidebar = page.locator('.xm-sidebar')
+      const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
+      const composer = page.locator('.group-chat-composer')
+      const input = composer.locator('textarea')
+      const reopen = async () => {
+        await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+        await composer.waitFor({ state: 'detached' })
+        await entry.click()
+        await input.waitFor()
+      }
+      await entry.click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      await input.fill('标题放大')
+      await input.press('Enter')
+      await page.waitForFunction(() => typeof window.finishGroupFollowUp === 'function')
+      await reopen()
+      assert.equal(await input.inputValue(), '')
+      await input.fill('换用这张图')
+      await composer.getByRole('button', { name: '添加附件' }).click()
+      const picture = composer.getByRole('button', { name: '移除 门头.png' })
+      await picture.waitFor()
+      assert.equal(await composer.locator('.composer-send:disabled').count(), 1)
+      await page.evaluate(() => window.finishGroupFollowUp())
+      await composer.locator('.composer-send:enabled').waitFor()
+      await reopen()
+      assert.equal(await input.inputValue(), '换用这张图')
+      assert.equal(await picture.count(), 1)
+      const saved = await page.evaluate(async () => (await window.xingmangUi.domains.forSession().groupChat.listFollowUpDrafts()).data)
+      assert.deepEqual(saved.map(({ text, attachments }) => [text, attachments.map(({ name }) => name)]), [['换用这张图', ['门头.png']]])
+      assert.deepEqual(await page.evaluate(() => window.groupFollowUps.map(({ text }) => text)), ['标题放大'])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('every group chat state fits a 960x560 window with its buttons in reach', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })

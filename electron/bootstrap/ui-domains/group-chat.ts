@@ -7,8 +7,10 @@ import { createPagePictureMaker, type PagePictureMaker } from '../../group-chat/
 import { createGroupChatService } from '../../group-chat/service'
 import { GroupChatError, groupChatFailure, groupChatLimits, toGroupChatError, type GroupChatResult } from '../../group-chat/types'
 import type { GroupChatDomainService } from '../../ui-bridge/core/group-chat-contract'
+import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
 import { buildGroupChatMessages, unwrapMessages } from '../../message-center/source-messages'
 import { describeRefusedFiles, PickedPictureError, type RefusedFile } from '../../picked-file'
+import { createFollowUpDraftStore } from './follow-up-draft-store'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 用例里换成假的：不开窗口，不碰系统的选择框。 */
@@ -28,6 +30,7 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
   if (!chats || !chatAttachments || !documentsDirectory) return null
 
   const currentLease = () => environment.captureAccount()?.lease ?? null
+  const drafts = createFollowUpDraftStore(environment, 'group-chat', groupChatDomain.methods.saveFollowUpDraft.input)
   const pictures = parts.pictures ?? createPagePictureMaker()
 
   async function pickFolder(): Promise<string | null> {
@@ -112,6 +115,20 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
     // 批准和提问在主进程里只认编号，内容是对话服务原样给的，跟契约是同一份。
     service: {
       ...service,
+      listFollowUpDrafts: drafts.listFollowUpDrafts,
+      saveFollowUpDraft: drafts.saveFollowUpDraft,
+      async followUp(input) {
+        const ticket = environment.captureAccount()
+        const result = await service.followUp(input)
+        if (result.ok) await drafts.forget(ticket, result.data.groupId, input.clientRequestId)
+        return result
+      },
+      async deleteGroup(input) {
+        const ticket = environment.captureAccount()
+        const result = await service.deleteGroup(input)
+        if (result.ok) await drafts.forget(ticket, result.data.groupId)
+        return result
+      },
       listFolders: () => answer('list-folders', () => folders.list()),
       chooseFolder: () => answer('choose-folder', () => folders.choose()),
       chooseImages: ({ attached, source }) => answer('choose-images', async () => {
@@ -168,7 +185,10 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       const count = service.runningCount()
       return count > 0 ? [{ label: 'AI 群聊', count, mayCost: true }] : []
     },
-    prepareToQuit: () => service.prepareToQuit(),
+    async prepareToQuit() {
+      await service.prepareToQuit()
+      await drafts.flush()
+    },
     quitAborted() {
       service.quitAborted()
       catchUp()

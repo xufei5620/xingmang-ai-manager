@@ -18,8 +18,15 @@ function installFailedPlanHost(refuseFirst = false) {
   }
   window.planCalls = []
   window.readsAfterRefusal = 0
+  const drafts = new Map()
   const teamwork = {
     subscribe: quiet,
+    listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
+    async saveFollowUpDraft(input) {
+      if (input.text) drafts.set(input.conversationId, structuredClone(input))
+      else drafts.delete(input.conversationId)
+      return ok(null)
+    },
     // 真桥返回的是副本。不能让服务端改名单时，页面没重读也能看见新选项。
     list: async () => ok([structuredClone(failed)]),
     getByConversation: async () => {
@@ -28,6 +35,8 @@ function installFailedPlanHost(refuseFirst = false) {
     },
     async sendMessage(input) {
       window.planCalls.push(input)
+      await new Promise((resolve) => { window.finishMessage = resolve })
+      if (drafts.get(failed.conversationId)?.clientRequestId === input.clientRequestId) drafts.delete(failed.conversationId)
       return ok(structuredClone(failed))
     },
     async regeneratePlan(input) {
@@ -227,6 +236,35 @@ export default function register({ check, open, visit }) {
     await page.addInitScript(installFailedPlanHost, refuseFirst)
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
+
+  check('a teamwork follow-up accepted while away stays cleared on return', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared)
+      const sidebar = page.locator('.xm-sidebar')
+      const draft = page.locator('.teamwork textarea')
+      const reopen = async () => {
+        await sidebar.getByRole('button', { name: '历史对话' }).click()
+        await page.locator('li.history-row').getByText('整理旅行照片').click()
+        await draft.waitFor()
+      }
+      await reopen()
+      await draft.fill('先把合影挑出来')
+      await draft.press('Enter')
+      await page.waitForFunction(() => typeof window.finishMessage === 'function')
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await draft.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.finishMessage())
+      await reopen()
+      assert.equal(await draft.inputValue(), '')
+      await draft.fill('再把风景照单独归档')
+      assert.equal(await page.locator('.teamwork .composer-send').isEnabled(), true)
+      assert.deepEqual(await page.evaluate(() => window.planCalls.map(({ text }) => text)), ['先把合影挑出来'])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('changing a failed plan coordinator sends nothing until an explicit retry and keeps the draft', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')

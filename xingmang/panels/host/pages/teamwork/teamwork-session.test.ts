@@ -14,21 +14,127 @@ function failedPlan(): TeamworkSnapshot {
   })
 }
 
-async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}) {
+async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}, accountScope = {}) {
   const listeners = new Set<(event: TeamworkEvent) => void>()
   const undoListeners = new Set<(event: TaskRollbackDomainEvent) => void>()
   const notify = vi.fn()
   const domains = {
-    teamwork: { getByConversation: async () => ({ ok: true, data: snapshot(2) }), subscribe: (listener: (event: TeamworkEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) }, ...teamwork },
+    teamwork: {
+      getByConversation: async () => ({ ok: true, data: snapshot(2) }),
+      listFollowUpDrafts: async () => ({ ok: true, data: [] }),
+      saveFollowUpDraft: async () => ({ ok: true, data: null }),
+      subscribe: (listener: (event: TeamworkEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) },
+      ...teamwork,
+    },
     taskRollback: { getTaskSnapshot: async () => ({ ok: false, error: { code: 'TASK_NOT_FOUND', customerMessage: '没有' } }), subscribe: (listener: (event: TaskRollbackDomainEvent) => void) => { undoListeners.add(listener); return () => undoListeners.delete(listener) }, ...taskRollback },
   } as unknown as TeamworkDomains
-  const session = createTeamworkSession({ domains, conversationId: 'c', notify })
+  const session = createTeamworkSession({ accountScope, domains, conversationId: 'c', notify })
   const stop = session.start()
   await vi.waitFor(() => expect(session.getState().status).not.toBe('loading'))
   return { session, stop, notify, listeners, undoListeners, emit: (next: TeamworkSnapshot) => { for (const listener of listeners) listener({ type: 'teamwork-updated', sessionRevision: 1, snapshot: next }) } }
 }
 
 describe('teamwork page session', () => {
+  it('delivers a message receipt to the reopened conversation even after the login API changed', async () => {
+    const scope = {}
+    const first = await fixture({}, {}, scope)
+    first.session.changeDraft('只统计已发货')
+    let finish!: () => void
+    const pending = first.session.act('message', async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true, data: snapshot(3) }
+    })
+    first.stop()
+    const reopened = await fixture({}, {}, scope)
+    const otherAccount = await fixture()
+    expect(reopened.session.getState().draft).toMatchObject({ sending: true, text: '' })
+    reopened.session.changeDraft('追加地区筛选')
+    const duplicate = vi.fn(async () => ({ ok: true as const, data: snapshot(4) }))
+    expect(await reopened.session.act('message', duplicate)).toBe(false)
+    expect(duplicate).not.toHaveBeenCalled()
+    otherAccount.session.changeDraft('只统计已发货')
+    finish()
+    expect(await pending).toBe(true)
+    expect(reopened.session.getState().snapshot?.revision).toBe(3)
+    expect(reopened.session.getState().draft).toMatchObject({ sending: false, text: '追加地区筛选' })
+    expect(otherAccount.session.getState().snapshot?.revision).toBe(2)
+    expect(otherAccount.session.getState().draft.text).toBe('只统计已发货')
+    expect(first.notify).not.toHaveBeenCalled()
+    reopened.stop()
+    otherAccount.stop()
+  })
+
+  it('uses the saved request id after a restart, consumes a late receipt once and ignores a stale click', async () => {
+    const scope = {}
+    const listFollowUpDrafts = vi.fn<TeamworkDomains['teamwork']['listFollowUpDrafts']>().mockResolvedValue({
+      ok: true, data: [{ conversationId: 'c', clientRequestId: 'from-disk', text: '  昨天没发的  ' }],
+    })
+    const sendMessage = vi.fn<TeamworkDomains['teamwork']['sendMessage']>().mockResolvedValue({ ok: true, data: snapshot(3) })
+    const first = await fixture({ listFollowUpDrafts, sendMessage }, {}, scope)
+    const draft = first.session.getState().draft
+    expect(draft.text).toBe('  昨天没发的  ')
+    const sending = first.session.sendFollowUp('t', draft.requestId)
+    first.stop()
+    expect(await sending).toBe(true)
+    const next = await fixture({ listFollowUpDrafts, sendMessage }, {}, scope)
+    expect(next.session.getState().draft.text).toBe('')
+    next.session.changeDraft('下一句')
+    expect(await next.session.sendFollowUp('t', draft.requestId)).toBe(false)
+    expect(await next.session.sendFollowUp('another', next.session.getState().draft.requestId)).toBe(false)
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', clientRequestId: 'from-disk', text: '昨天没发的' })
+    next.stop()
+  })
+
+  it('keeps a lost follow-up with the same request id and refreshes the current page without resending', async () => {
+    const scope = {}
+    let reject!: (error: Error) => void
+    const sendMessage = vi.fn<TeamworkDomains['teamwork']['sendMessage']>()
+      .mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+      .mockResolvedValueOnce({ ok: true, data: snapshot(6) })
+    const first = await fixture({ sendMessage }, {}, scope)
+    first.session.changeDraft('核对税率')
+    const { requestId } = first.session.getState().draft
+    const pending = first.session.sendFollowUp('t', requestId)
+    first.stop()
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: snapshot(2) })
+      .mockResolvedValue({ ok: true, data: snapshot(5) })
+    const next = await fixture({ sendMessage, getByConversation }, {}, scope)
+    reject(new Error('gone'))
+    expect(await pending).toBe(false)
+    await vi.waitFor(() => expect(next.session.getState().snapshot?.revision).toBe(5))
+    expect(next.session.getState().draft).toMatchObject({ text: '核对税率', requestId, sending: false })
+    expect(next.session.getState().draft.notice).toContain('未能确认')
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(await next.session.sendFollowUp('t', requestId)).toBe(true)
+    expect(sendMessage.mock.calls[1]).toEqual(sendMessage.mock.calls[0])
+    expect(next.session.getState().draft.text).toBe('')
+    next.stop()
+  })
+
+  it('keeps both pieces on refusal and saves the restored draft using the renewed API', async () => {
+    const scope = {}
+    const first = await fixture({}, {}, scope)
+    first.session.changeDraft('上一句')
+    let finish!: () => void
+    const pending = first.session.act('message', async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: false, error: { customerMessage: '任务暂时不能继续' } }
+    })
+    first.stop()
+    const saveFollowUpDraft = vi.fn<TeamworkDomains['teamwork']['saveFollowUpDraft']>().mockResolvedValue({ ok: true, data: null })
+    const next = await fixture({ saveFollowUpDraft }, {}, scope)
+    next.session.changeDraft('后来写的')
+    finish()
+    expect(await pending).toBe(false)
+    const draft = next.session.getState().draft
+    expect(draft.text).toBe('上一句\n后来写的')
+    expect(draft.notice).toContain('任务暂时不能继续')
+    expect(saveFollowUpDraft).toHaveBeenLastCalledWith({ conversationId: 'c', clientRequestId: draft.requestId, text: draft.text })
+    expect(first.notify).not.toHaveBeenCalled()
+    next.stop()
+  })
+
   it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
     const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
     const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
@@ -203,6 +309,7 @@ describe('teamwork page session', () => {
 
   it('does one thing once, but does not make an approval wait for a message', async () => {
     const f = await fixture()
+    f.session.changeDraft('改个字')
     let finish!: () => void
     const send = vi.fn(async () => { await new Promise<void>((resolve) => { finish = resolve }); return { ok: true as const, data: snapshot(3) } })
     const approve = vi.fn(async () => ({ ok: true as const, data: snapshot(3) }))

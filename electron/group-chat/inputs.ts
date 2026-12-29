@@ -190,6 +190,27 @@ export function parseFollowUpInput(value: unknown): Required<GroupChatFollowUpIn
   }
 }
 
+/** 草稿可以只有图片、空行或完全清空。图片只记主程序给过的编号和显示信息。 */
+export function parseFollowUpDraft(value: unknown) {
+  const input = record(value)
+  if (typeof input.text !== 'string' || input.text.length > groupChatLimits.textLength || input.text.includes('\0')) return fail()
+  if (!Array.isArray(input.attachments)) return fail()
+  const images = attachments(input.attachments)
+  if (new Set(images.map((image) => image.attachmentId)).size !== images.length) return fail()
+  for (const [index, image] of images.entries()) {
+    if (Object.keys(record(input.attachments[index])).some((key) => !['attachmentId', 'name', 'kind', 'mimeType', 'sizeBytes'].includes(key))) return fail()
+    if (image.kind !== 'image' || /[\\/\u0000-\u001f]/.test(image.name)) return fail()
+    if (image.mimeType !== undefined && !/^image\/[a-zA-Z0-9.+-]+$/.test(image.mimeType)) return fail()
+  }
+  const draft = { groupId: parseGroupId(input.groupId), clientRequestId: requestId(input.clientRequestId), text: input.text, attachments: images }
+  if (input.target === undefined) return draft
+  const target = record(input.target)
+  if (Object.keys(target).some((key) => key !== 'providerIds' && key !== 'references') || !Array.isArray(target.references)) return fail()
+  const refs = references(target.references)
+  if (target.references.some((item) => Object.keys(record(item)).some((key) => key !== 'providerId' && key !== 'version'))) return fail()
+  return { ...draft, target: { providerIds: providerIds(target.providerIds), references: refs } }
+}
+
 export function parseResumeInput(value: unknown): GroupChatResumeInput {
   const input = record(value)
   return { groupId: parseGroupId(input.groupId), providerId: providerId(input.providerId), clientRequestId: requestId(input.clientRequestId) }

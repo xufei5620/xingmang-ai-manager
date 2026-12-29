@@ -3,6 +3,7 @@ import type { TeamworkResultPicture, TeamworkSnapshot } from '../../../../core/t
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
+import { teamworkDraftsOf, type TeamworkDraft } from './drafts'
 import { findRestorable } from './to-teamwork'
 
 export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
@@ -10,6 +11,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
   readonly planPending: boolean
+  readonly draft: TeamworkDraft
   readonly snapshot: TeamworkSnapshot | null
   readonly rollback: TaskRollbackSnapshot | null
   /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
@@ -24,9 +26,10 @@ const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 
 /** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
-export function createTeamworkSession({ domains, conversationId, notify }: { readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
+export function createTeamworkSession({ accountScope, domains, conversationId, notify }: { readonly accountScope: object; readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
   const { teamwork, taskRollback } = domains
-  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, snapshot: null, rollback: null, preview: null })
+  const drafts = teamworkDraftsOf(accountScope)
+  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, draft: drafts.read(conversationId), snapshot: null, rollback: null, preview: null })
   let open = false
   const busy = new Set<string>()
   const latestRead = createLatestRequest()
@@ -105,13 +108,40 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
     }
   }
 
+  /** 照最新的那一份去做；做成了回 true。 */
+  function act(key: string, send: (snapshot: TeamworkSnapshot, api: TeamworkDomains['teamwork']) => Reply<TeamworkSnapshot>): Promise<boolean> {
+    if (!open) return Promise.resolve(false)
+    const { snapshot } = store.getState()
+    if (!snapshot) return Promise.resolve(false)
+    if (key === 'message') {
+      if (busy.has('plan')) return Promise.resolve(false)
+      // 追问的防连点和回执跟着这次登录的这条对话，原来的页面关掉也要处理。
+      return drafts.send(conversationId, snapshot.teamworkId, () => send(snapshot, teamwork))
+    }
+    return once(key, async () => {
+      const next = await ask(() => send(snapshot, teamwork))
+      if (next) showSnapshot(next)
+      return Boolean(next)
+    }).then((done) => done === true)
+  }
+
   return {
     getState: store.getState,
     subscribe: store.subscribe,
+    act,
 
     start(): () => void {
       open = true
       const stops = [
+        drafts.connect(conversationId, teamwork, (draft, receipt) => {
+          store.setState((current) => ({ ...current, draft }))
+          if (receipt === null) void read()
+          if (!receipt) return
+          const shown = store.getState().snapshot
+          if (shown && shown.teamworkId !== receipt.teamworkId) return
+          showSnapshot(receipt)
+          if (!shown) void readRollback()
+        }),
         teamwork.subscribe((event) => {
           if (event.type !== 'teamwork-updated' || event.snapshot.conversationId !== conversationId) return
           showSnapshot(event.snapshot)
@@ -133,21 +163,21 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
       void read()
     },
 
-    /** 照最新的那一份去做；做成了回 true。 */
-    act(key: string, send: (snapshot: TeamworkSnapshot, api: TeamworkDomains['teamwork']) => Reply<TeamworkSnapshot>): Promise<boolean> {
-      if (!open || (key === 'message' && busy.has('plan'))) return Promise.resolve(false)
-      return once(key, async () => {
-        const { snapshot } = store.getState()
-        const next = snapshot && await ask(() => send(snapshot, teamwork))
-        if (next) showSnapshot(next)
-        return Boolean(next)
-      }).then((done) => done === true)
+    changeDraft(text: string): void {
+      if (open) drafts.change(conversationId, text)
+    },
+
+    sendFollowUp(teamworkId: string, requestId: string): Promise<boolean> {
+      const { snapshot, draft } = store.getState()
+      if (snapshot?.teamworkId !== teamworkId || draft.requestId !== requestId) return Promise.resolve(false)
+      if (snapshot.coordinatorBusy || snapshot.status === 'stopped' || snapshot.status === 'planning' || snapshot.status === 'summarizing') return Promise.resolve(false)
+      return act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: draft.text.trim() }))
     },
 
     /** 换主 AI 只对眼前这次失败生效。补发消息也会重新列清单，不能同时发两次。 */
     async regeneratePlan(shown: TeamworkSnapshot, coordinatorProviderId = shown.coordinatorProviderId): Promise<void> {
       const { snapshot } = store.getState()
-      if (!open || busy.has('message') || snapshot?.status !== 'plan-failed' || snapshot.coordinatorBusy) return
+      if (!open || store.getState().draft.sending || snapshot?.status !== 'plan-failed' || snapshot.coordinatorBusy) return
       const { teamworkId, revision } = shown
       if (shown.status !== 'plan-failed' || shown.conversationId !== conversationId || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
       if (!snapshot.providers.some((provider) => provider.providerId === coordinatorProviderId && provider.available)) return

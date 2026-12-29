@@ -286,6 +286,20 @@ export interface TeamworkListItem {
   readonly stopId?: string
 }
 
+export interface TeamworkFollowUpDraft {
+  readonly conversationId: string
+  readonly clientRequestId: string
+  readonly text: string
+  /** 上次没收到回执，恢复时仍要先提醒核对。 */
+  readonly unconfirmed?: true
+}
+
+/** 草稿留在本机，不交给派活服务。 */
+export interface TeamworkUiService extends TeamworkDomainService {
+  listFollowUpDrafts(): Promise<UiResult<readonly TeamworkFollowUpDraft[], TeamworkErrorCode>>
+  saveFollowUpDraft(input: TeamworkFollowUpDraft): Promise<UiResult<null, TeamworkErrorCode>>
+}
+
 export interface TeamworkDomainService {
   /** 在首页打开「多 AI 分工」以后发的第一句：主 AI 只列清单，不改文件。同一个 clientRequestId 只发一次。 */
   create(input: {

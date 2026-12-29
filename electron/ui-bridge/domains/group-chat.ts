@@ -1,5 +1,5 @@
 import {
-  parseAdoptInput, parseChooseImagesInput, parseFollowUpInput, parseGroupInput, parseInspectFolderInput, parsePagePictureInput,
+  parseAdoptInput, parseChooseImagesInput, parseFollowUpDraft, parseFollowUpInput, parseGroupInput, parseInspectFolderInput, parsePagePictureInput,
   parsePreviewAdoptionInput, parseRespondInput, parseRoundInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
 } from '../../group-chat/inputs'
 import type { GroupChatDomainService, GroupChatRespondInput } from '../core/group-chat-contract'
@@ -25,6 +25,8 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
   id: 'groupChat',
   events: 'account',
   methods: {
+    listFollowUpDrafts: { log: 'secret', input: 'none' },
+    saveFollowUpDraft: { log: 'secret', input: checked(['groupId', 'text', 'clientRequestId', 'attachments', 'target'], parseFollowUpDraft) },
     listFolders: { log: 'quiet-success', input: 'none' },
     chooseFolder: { log: 'normal', input: 'none' },
     chooseImages: { log: 'normal', input: checked(['attached', 'source'], parseChooseImagesInput) },

@@ -39,6 +39,8 @@ export interface GroupChatDraft {
 export interface GroupChatFollowUpDraft {
   text: string
   attachments: ReadonlyArray<ComposerAttachment>
+  /** 没收到上次的回话，改字后仍要提醒客户先核对记录。 */
+  unconfirmed?: boolean
 }
 
 export type GroupChatDevice = 'desktop' | 'phone'

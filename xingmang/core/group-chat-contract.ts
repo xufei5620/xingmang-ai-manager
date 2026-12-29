@@ -421,7 +421,18 @@ export interface GroupChatChosenImages {
   readonly skippedReason?: string
 }
 
+export interface GroupChatFollowUpDraft {
+  readonly groupId: string
+  readonly clientRequestId: string
+  readonly text: string
+  readonly attachments: readonly ChatMessageAttachmentInput[]
+  /** 尝试发送过的才记。换了收件人或引用，不能复用上次的请求编号。 */
+  readonly target?: { readonly providerIds: readonly string[]; readonly references: readonly GroupChatVersionRef[] }
+}
+
 export interface GroupChatDomainService {
+  listFollowUpDrafts(): Promise<UiResult<readonly GroupChatFollowUpDraft[], GroupChatErrorCode>>
+  saveFollowUpDraft(input: GroupChatFollowUpDraft): Promise<UiResult<null, GroupChatErrorCode>>
   /** 用过的在前。 */
   listFolders(): Promise<UiResult<readonly GroupChatFolder[], GroupChatErrorCode>>
   /** 打开系统的文件夹选择窗口。取消是 null。 */
