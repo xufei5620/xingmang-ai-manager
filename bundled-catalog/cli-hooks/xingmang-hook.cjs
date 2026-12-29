@@ -2,7 +2,7 @@
 //
 // Claude Code / Gemini CLI / Grok 在一轮开始、结束、出错、停下来等人或退出时起一次这个
 // 脚本，把一段 JSON 从 stdin 递进来；Codex 的 notify 只在一轮做完时起它，JSON 放在最后
-// 一个参数里。脚本只做一件事：挑出「哪个工具、发生了哪一类事」写成一个几十字节的小文件，
+// 一个参数里。脚本只做一件事：挑出「哪个工具、发生了哪一类事」写成一个小文件，
 // 放进星芒自己的数据目录，由星芒主进程读出来再决定弹不弹系统通知、要不要挡住电脑睡眠。
 //
 // 刻意的边界：
@@ -186,7 +186,7 @@ function codexEvent(payload, now) {
   return startedAt === null ? { event: 'finished' } : { event: 'finished', startedAt }
 }
 
-function buildRecord(tool, input, now) {
+function buildRecord(tool, input, now, notificationScope) {
   if (!TOOLS.has(tool)) return null
   if (typeof input !== 'string' || Buffer.byteLength(input, 'utf8') > MAX_INPUT_BYTES) return null
   let payload = null
@@ -202,7 +202,12 @@ function buildRecord(tool, input, now) {
         : codexEvent(payload, now)
   if (!found) return null
   const session = sessionId(tool === 'codex' ? { session_id: payload['thread-id'] } : payload)
-  return { version: 1, tool, ...found, session, at: now }
+  const entry = { version: 1, tool, ...found, session, at: now }
+  // 只认打开终端时传下来的随机标记，不从对话载荷里取。旧终端没带的记录仍可用于防睡。
+  if (typeof notificationScope === 'string' && /^[0-9a-f]{32}$/.test(notificationScope)) {
+    entry.notificationScope = notificationScope
+  }
+  return entry
 }
 
 function writeRecord(directory, entry) {
@@ -220,7 +225,7 @@ async function main() {
   const directory = process.argv[3]
   // Codex 起 notify 时不给 stdin，等它只会白等到超时。
   const input = tool === 'codex' ? process.argv[4] : await readInput()
-  const entry = buildRecord(tool, input, Date.now())
+  const entry = buildRecord(tool, input, Date.now(), process.env.XINGMANG_CLI_NOTIFICATION_SCOPE)
   if (entry) writeRecord(directory, entry)
 }
 

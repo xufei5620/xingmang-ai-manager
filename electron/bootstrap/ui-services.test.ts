@@ -788,6 +788,36 @@ describe('ui-services bootstrap host', () => {
     expect(win.listenerCount('leave-full-screen')).toBe(0)
   })
 
+  it('forwards confirmed 1.0 plan reads to the tray and ignores late reads after switching accounts', async () => {
+    let userId = 7
+    const onAccountSubscription = vi.fn()
+    const self = { billingPreference: 'wallet_only' as const, activeSubscriptions: [], allSubscriptions: [] }
+    const getSubscriptionSelf = vi.fn(async () => self)
+    const options = {
+      billingAdapterFactory: undefined,
+      onAccountSubscription,
+      accountClient: {
+        ...createFakeAccountClient(), getSubscriptionSelf, listSubscriptionPlans: async () => [],
+        getSessionRevision: () => userId,
+        getSessionState: () => ({
+          authenticated: true, account: { userId, username: 'u', group: null, role: 1, quota: 0, usedQuota: 0 },
+        }),
+      },
+    }
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, options)
+    try {
+      expect((await host.billingService!.subscription.getSelf()).ok).toBe(true)
+      expect(onAccountSubscription).toHaveBeenCalledExactlyOnceWith(self)
+      const pending = host.billingService!.subscription.getSelf()
+      userId = 8
+      host.onAccountChanged()
+      expect((await pending).ok).toBe(false)
+      expect(onAccountSubscription).toHaveBeenCalledOnce()
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('forwards all 9 billing lifecycle hooks, manages windowService, and disposes cleanly in 1.0 mode', async () => {
     const dir = await makeTempUserDataDir()
     const harness = createHostHarness(dir, '1.0', true)

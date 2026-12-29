@@ -806,6 +806,8 @@ export interface SystemServiceOptions {
   /** Stable realm + user identity; null while logged out. Never inferred from the relay URL. */
   getExternalClientAccountId?: () => string | null
   getExternalClientSessionRevision?: () => number
+  /** 本次登录的临时提醒标记，不含账号或凭据。只交给这次打开的命令行工具。 */
+  readCliNotificationScope?: () => string | null
   /**
    * 当前账号的托管 Key 缓存（managed-cli-key-store.ts），读出来带着每家被换掉的那几把的指纹。Claude Desktop
    * 跟着 Claude Code 换 Key 要用（#1113）；明文只在主进程里用，永不跨 IPC（I3）。缺省 = 不跟着换。

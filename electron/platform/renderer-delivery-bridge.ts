@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { UiRequestedPage } from '../ui-bridge/contract'
 
 // 主窗口缩在托盘里久了，界面进程会被关掉省内存（renderer-release.ts）；点系统通知叫回窗口时
@@ -19,7 +20,7 @@ export interface NotificationAccount {
 }
 
 let generation = 0
-let account: (NotificationAccount & { owner: string; closeAll(): void }) | null = null
+let account: (NotificationAccount & { owner: string; cliScope: string; closeAll(): void }) | null = null
 
 export function setNotificationAccount(owner: string | null, isCurrent: () => boolean = () => false): void {
   if ((account?.owner ?? null) === owner) return
@@ -29,6 +30,8 @@ export function setNotificationAccount(owner: string | null, isCurrent: () => bo
   account = owner === null ? null : {
     owner,
     generation: next,
+    // 终端可能活得比星芒久。启动代次重开会从头计数，传给工具的标记必须每次另取，不能带账号内容。
+    cliScope: randomUUID().replaceAll('-', ''),
     isCurrent: () => generation === next && isCurrent(),
     onLeave(close) {
       closeNotices.add(close)
@@ -44,6 +47,10 @@ export function setNotificationAccount(owner: string | null, isCurrent: () => bo
 
 export function captureNotificationAccount(): NotificationAccount | null {
   return account?.isCurrent() ? account : null
+}
+
+export function currentCliNotificationScope(): string | null {
+  return account?.isCurrent() ? account.cliScope : null
 }
 
 export function deliverToMainRenderer(key: string, send: () => void): void {

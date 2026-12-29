@@ -134,6 +134,7 @@ export interface UiServicesHostOptions {
   readonly invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
   readonly hiddenPaymentMethods?: () => Promise<readonly string[]>
   readonly onAccountBalance: (balance: UiAccountBalanceSnapshot) => void
+  readonly onAccountSubscription?: BillingAdapterOptions['onSubscriptionRead']
   readonly onRendererActivity: (activity: UiWindowActivity) => void
   readonly relaunchApp: () => Promise<boolean>
   /** 上次的登录在等网络时马上再试一次；没有在等的不做。 */
@@ -481,6 +482,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       chat?.onSiteAnswered()
       options.onAccountBalance(balance)
     },
+    onSubscriptionRead: options.onAccountSubscription,
     payments: {
       store: createBillingPaymentStore(path.join(options.userDataDirectory, 'billing-payments')),
       readStatus: async (tradeNo) => {
