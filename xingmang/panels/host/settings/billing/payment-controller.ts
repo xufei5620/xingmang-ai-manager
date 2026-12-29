@@ -361,7 +361,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     }
   }
 
-  async function place(order: PlaceOrder) {
+  async function place(order: PlaceOrder, onPlaced?: (tradeNo: string) => void) {
     await clearPrevious(async () => {
       const previousTradeNo = store.getState().payment?.tradeNo
       const result = await settle(order)
@@ -372,11 +372,13 @@ export function createPaymentController(options: PaymentControllerOptions) {
         // 实付变动时没有成功回话，只有新单的核价提示。另一档核价失败不能接管旧单的重试。
         if (open && payment?.confirmation && payment.tradeNo !== previousTradeNo && result.error.code === 'BACKEND_GUARD_BLOCKED') {
           placedTradeNo = payment.tradeNo
+          onPlaced?.(placedTradeNo)
         }
         if (!open || payment?.tradeNo === previousTradeNo) options.notify(result.error.customerMessage)
         return
       }
       placedTradeNo = result.data.tradeNo
+      if (placedTradeNo) onPlaced?.(placedTradeNo)
       if (result.data.tradeNo === null) options.notify('付款页面已打开，完成付款后将自动到账')
     })
   }

@@ -1882,6 +1882,12 @@ export interface StripeTopupCandidate extends NewApiTopupOrder {
   userId: number | null
 }
 
+/** 空白和 unknown 都等于没写渠道。 */
+function normalizeTopupChannel(value: string): string {
+  const name = value.trim().toLowerCase()
+  return name === 'unknown' ? '' : name
+}
+
 /** 最近一页订单。不是要的那一页、条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
 export function parseRecentTopups(payload: unknown): StripeTopupCandidate[] | null {
   if (!isRecord(payload) || !Array.isArray(payload.items)) return null
@@ -1914,10 +1920,11 @@ export function findNewStripeTopup(
   const ids = new Map(before.map(({ id, tradeNo }) => [tradeNo, id]))
   if (after.some(({ id, tradeNo }) => (tradeNos.get(id) ?? tradeNo) !== tradeNo || (ids.get(tradeNo) ?? id) !== id)) return null
   const latestId = Math.max(0, ...before.map(({ id }) => id))
-  const newer = after.filter((order) => order.id > latestId)
-  // 分不清渠道的那一行可能正是自己这笔，不能当别的渠道跳过去。
-  if (newer.some((order) => !order.paymentProvider && !order.paymentMethod)) return null
-  const added = newer.filter((order) => order.paymentProvider === 'stripe' || order.paymentMethod === 'stripe')
+  // 只有写明是别的渠道的才跳过；分不清渠道的那一行可能正是自己这笔。
+  const added = after.filter(({ id, paymentProvider, paymentMethod }) => {
+    const channels = [normalizeTopupChannel(paymentProvider), normalizeTopupChannel(paymentMethod)]
+    return id > latestId && (channels.includes('stripe') || channels.every((name) => name === ''))
+  })
   if (added.length !== 1) return null
   const [order] = added
   if (order.paymentProvider !== 'stripe' || order.paymentMethod !== 'stripe') return null

@@ -753,14 +753,13 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const xmQuote = await xmBackend.billing.topup.quoteTopupAmount({ amount: 100 })
     expect(xmQuote.ok && xmQuote.data.payableAmount).toBe(95)
 
-    // 低于 minTopup 及按量充值选 stripe 均需拒绝
+    // 低于 minTopup 要拒绝；星芒账号的余额充值也收 stripe
     const xmBelowMin = await xmBackend.billing.topup.createTopupPayment({ amount: 2, paymentMethod: 'alipay' })
     expect(xmBelowMin.ok).toBe(false)
     if (!xmBelowMin.ok) expect(xmBelowMin.error.code).toBe('INVALID_INPUT')
 
     const xmStripeTopup = await xmBackend.billing.topup.createTopupPayment({ amount: 100, paymentMethod: 'stripe' })
-    expect(xmStripeTopup.ok).toBe(false)
-    if (!xmStripeTopup.ok) expect(xmStripeTopup.error.code).toBe('PAYMENT_METHOD_UNAVAILABLE')
+    expect(xmStripeTopup.ok && xmStripeTopup.data.opened).toBe(true)
 
     const xmTopup = await xmBackend.billing.topup.createTopupPayment({ amount: 100, paymentMethod: 'wxpay' })
     expect(xmTopup.ok && xmTopup.data.opened).toBe(true)

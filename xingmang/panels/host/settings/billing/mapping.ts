@@ -15,6 +15,8 @@ const quotaPerUsd = 500_000
 
 const methodMarks: Readonly<Record<string, OrderPaymentMethod>> = { alipay: 'alipay', wxpay: 'wechat', wechat: 'wechat', wechatpay: 'wechat', balance: 'balance' }
 const methodLabels: Readonly<Record<string, string>> = { alipay: '支付宝', wxpay: '微信支付', wechat: '微信支付', wechatpay: '微信支付', qqpay: 'QQ 钱包' }
+const stripeLabel = '国际支付'
+const otherLabel = '其他付款方式'
 /** 仅星芒账号的这几种渠道确定收人民币。历史账号要看每一单。 */
 const yuanChannels: ReadonlySet<string> = new Set(['epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'qqpay'])
 
@@ -26,10 +28,58 @@ export function resolveMethodMark(type: string): OrderPaymentMethod {
   return methodMarks[normalizeMethod(type)] ?? 'other'
 }
 
-/** 后台没填名字时回来的是渠道代码，认得的换成中文名；自己填了名字的照用。 */
-export function resolveMethodLabel(type: string, displayName: string): string {
+type AccountSite = BillingCapabilities['siteId'] | null
+
+/** 两个名字在客户眼里是不是同一个：空格、不可见字符、全角半角都不算差别。 */
+function foldVisibleName(name: string): string {
+  return name.normalize('NFKC').replace(/[\s\p{Cc}\p{Default_Ignorable_Code_Point}\u2800]/gu, '')
+}
+
+/**
+ * 后台没填名字时回来的是渠道代码，认得的换成中文名；自己填了名字的照用。
+ * 星芒账号下单只认代码正好是 stripe 的才走 Stripe，「国际支付」也就只给它：名字填成什么都叫这个，别的渠道不许占用。
+ */
+export function resolveMethodLabel(type: string, displayName: string, siteId: AccountSite): string {
+  if (siteId !== 'api' && type === 'stripe') return stripeLabel
   const name = displayName.trim() || type.trim()
-  return methodLabels[normalizeMethod(name)] ?? name
+  const label = methodLabels[normalizeMethod(name)] ?? name
+  if (siteId === 'api') return label
+  const visible = foldVisibleName(label)
+  return visible === '' || visible === stripeLabel ? otherLabel : methodLabels[normalizeMethod(visible)] ?? label
+}
+
+interface NamedMethod {
+  readonly method: TopupPaymentMethod
+  /** 没加序号的名字。 */
+  readonly name: string
+  readonly label: string
+}
+
+/**
+ * 星芒账号里名字看起来一样的，按站点给的先后加序号，一条都不藏，也不替客户挑。
+ * 代码也一样的是同一条渠道，下单只会找到前面那个，所以只列一次。
+ */
+function nameMethods(methods: readonly TopupPaymentMethod[], siteId: AccountSite): NamedMethod[] {
+  const named = methods.map((method) => ({ method, name: resolveMethodLabel(method.type, method.displayName, siteId) }))
+  if (siteId === 'api') return named.map((item) => ({ ...item, label: item.name }))
+  const unique = named.filter(({ method }, index) => named.findIndex((other) => planMethodId(other.method) === planMethodId(method)) === index)
+  const names = unique.map(({ name }) => foldVisibleName(name))
+  // 加完序号不能又撞上别人本来的名字，例如后台自己填的「支付宝 2」。
+  const taken = new Set(names)
+  return unique.map((item, index) => {
+    const same = names.filter((name) => name === names[index]).length
+    if (same === 1) return { ...item, label: item.name }
+    let number = 1
+    while (taken.has(`${names[index]}${number}`)) number += 1
+    taken.add(`${names[index]}${number}`)
+    return { ...item, label: `${item.name} ${number}` }
+  })
+}
+
+/** 只能从下单时的名单认序号。原名对不上、认不准是哪一条时，只写回执上的名字。 */
+function resolvePaymentLabel({ methodType, methodName }: Pick<PaymentSnapshot, 'methodType' | 'methodName'>, methods: readonly TopupPaymentMethod[], siteId: AccountSite): string {
+  const matches = nameMethods(methods, siteId).filter(({ method }) => method.type === methodType && method.displayName === methodName)
+  return matches.length === 1 ? matches[0].label : resolveMethodLabel(methodType, methodName, siteId)
 }
 
 export function toCurrency(code: string): Currency | null {
@@ -37,12 +87,19 @@ export function toCurrency(code: string): Currency | null {
   return currency === 'CNY' || currency === 'USD' ? currency : null
 }
 
-/** 余额充值只走能先算出实付的那一类渠道，别的渠道只给支持它们的套餐用。 */
-export function toTopupMethods(info: TopupInfo): TopupMethod[] {
-  return info.paymentMethods
-    .filter(({ provider }) => provider === 'epay')
-    .map(({ type, displayName, minTopup }) => ({ id: type, label: resolveMethodLabel(type, displayName), mark: resolveMethodMark(type), minimum: minTopup }))
+/** 余额充值走能先算出实付的那一类渠道，星芒账号另有一种到付款页才定价的，排在最后。别的渠道只给支持它们的套餐用。 */
+export function toTopupMethods(info: TopupInfo, siteId: AccountSite): TopupMethod[] {
+  const named = nameMethods(info.paymentMethods, siteId)
+  const quoted = named.filter(({ method }) => method.provider === 'epay')
+  const onPage = siteId === 'xm' ? named.filter(({ method: { provider, type } }) => provider === 'stripe' && type === 'stripe') : []
+  return [...quoted, ...onPage].map(({ method: { type, minTopup, provider }, label }) => ({
+    id: type, label, mark: resolveMethodMark(type), minimum: minTopup,
+    ...(provider === 'stripe' && { pricedOnPage: true }),
+  }))
 }
+
+/** 到付款页才定价的方式，档位和右边的小票都不写实付、到账。 */
+export const pagePricedQuote: TopupQuote = { status: 'ready', payable: 0, credited: null, payableUnknown: true }
 
 /** 带倍数的账号，档位是实付的人民币；其余账号，档位就是到账的美元。 */
 export function resolveTopupCurrency(info: Pick<TopupInfo, 'creditMultiplier'>): Currency {
@@ -89,6 +146,10 @@ function describePurchasedQuota(plan: PlanOption | null): { quotaLabel: string; 
 }
 
 export interface PaymentContext {
+  /** 付款方式的名字跟着账号走，还没读到是 null。 */
+  readonly siteId: AccountSite
+  /** 客户提交这笔订单时看到的名单，没有记录就传空数组，不能拿今天的顺序补号。 */
+  readonly methods: readonly TopupPaymentMethod[]
   /** 到账以后重新读到的余额，没读到是 null。 */
   readonly newBalance: number | null
   readonly plan: PlanOption | null
@@ -99,13 +160,13 @@ function resolvePaidCurrency(amount: number, currency: string | null | undefined
   return Number.isFinite(amount) && amount > 0 ? toCurrency(currency ?? '') : null
 }
 
-export function toPaymentRecord(payment: PaymentSnapshot, { newBalance, plan, today }: PaymentContext): PaymentRecord {
+export function toPaymentRecord(payment: PaymentSnapshot, { siteId, methods, newBalance, plan, today }: PaymentContext): PaymentRecord {
   const currency = payment.payable && resolvePaidCurrency(payment.payable.amount, payment.payable.currency)
   const quoted = payment.confirmation?.quoted
   return {
     stage: payment.stage,
     method: resolveMethodMark(payment.methodType),
-    methodLabel: resolveMethodLabel(payment.methodType, payment.methodName),
+    methodLabel: resolvePaymentLabel(payment, methods, siteId),
     // 不认得的货币不写数，写成 ¥ 会看错。
     payable: payment.payable && currency ? payment.payable.amount : null,
     payableCurrency: currency,
@@ -234,9 +295,9 @@ export function planMethodId({ provider, type }: Pick<TopupPaymentMethod, 'provi
 export function toPlanOption({ plan, methods, siteId, subscribed, now }: PlanOptionInput): PlanOption | null {
   const priceCurrency = toCurrency(plan.currency || accountCurrency)
   if (!priceCurrency) return null
-  const online: PlanPaymentMethod[] = methods
-    .filter(({ provider }) => provider !== 'waffo' && plan.supportedProviders.includes(provider))
-    .map((method) => ({ id: planMethodId(method), label: resolveMethodLabel(method.type, method.displayName), mark: resolveMethodMark(method.type) }))
+  const online: PlanPaymentMethod[] = nameMethods(methods, siteId)
+    .filter(({ method: { provider } }) => provider !== 'waffo' && plan.supportedProviders.includes(provider))
+    .map(({ method, label }) => ({ id: planMethodId(method), label, mark: resolveMethodMark(method.type) }))
   return {
     id: String(plan.id),
     title: plan.title,

@@ -136,6 +136,14 @@ describe('recharge page', () => {
     expect(html).not.toMatch(/¥|103|到账|赠送/)
   })
 
+  it('says where the amount is shown only for a method priced on its own page', () => {
+    const note = '金额在付款页显示，确认后才扣款'
+    const stripe: TopupMethod = { id: 'stripe', label: '国际支付', mark: 'other', minimum: 5, pricedOnPage: true }
+    const data = { ...ready, methods: [alipay, stripe] }
+    expect(draw({ data })).not.toContain(note)
+    expect(draw({ data, methodId: 'stripe' })).toContain(note)
+  })
+
   it('does not invent numbers when the balance or the price is unknown', () => {
     expect(draw({ balance: null })).not.toContain('¥128.50')
     expect(draw({ quote: { status: 'loading' } })).not.toContain('¥228.50')

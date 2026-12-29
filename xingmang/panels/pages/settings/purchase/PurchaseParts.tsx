@@ -17,16 +17,27 @@ export interface MethodOption<Id extends string = string> {
   blockedReason?: string
 }
 
+/** 站点自带的尾号和界面补的序号都要留全，只截短前面的名字。 */
+function MethodLabel({ label }: { label: string }) {
+  const suffix = label.match(/ [0-9]+$/)?.[0] ?? ''
+  const name = label.slice(0, label.length - suffix.length)
+  return (
+    <span className="purchase-method-label">
+      <span style={{ maxWidth: `calc(100% - ${suffix.length}ch)` }}>{name}</span>{suffix}
+    </span>
+  )
+}
+
 export function MethodPicker<Id extends string>({ options, value, disabled, onChange }: { options: ReadonlyArray<MethodOption<Id>>; value: Id | null; disabled?: boolean; onChange(id: Id): void }) {
   return (
     <>
       <b id="purchase-method">支付方式</b>
       <div className="purchase-methods" role="radiogroup" aria-labelledby="purchase-method">
         {options.map(({ id, label, mark, note, blockedReason }) => (
-          <button key={id} type="button" role="radio" aria-checked={id === value} className={mark} disabled={disabled || blockedReason !== undefined} title={blockedReason} onClick={() => onChange(id)}>
+          <button key={id} type="button" role="radio" aria-checked={id === value} className={mark} disabled={disabled || blockedReason !== undefined} title={blockedReason ?? label} onClick={() => onChange(id)}>
             <PaymentMark method={mark} size={mark === 'balance' ? 20 : 21} />
-            <span>{label}</span>
-            <small>{note}</small>
+            <MethodLabel label={label} />
+            {note && <small>{note}</small>}
             {id === value && <Icon name="circle-check" size={18} className="chosen" />}
           </button>
         ))}

@@ -2225,6 +2225,16 @@ describe('billing and subscription requests', () => {
       expect(JSON.parse(String(fetchImpl.mock.calls[1][1]?.body))).toEqual({ amount: 20, payment_method: 'stripe' })
     })
 
+    it('orders through the ordinary channel for a code that only looks like Stripe', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(jsonResponse({
+        message: 'success', data: { out_trade_no: 'trade-9' }, url: 'https://pay.example.com/submit',
+      }))
+      expect(await client.createTopupPayment({ amount: 20, paymentMethod: 'Stripe' })).toMatchObject({ tradeNo: 'trade-9' })
+      expect(orderPosts(fetchImpl)).toEqual(['/api/user/pay'])
+    })
+
     it('checks a derived order number against the session in the link', async () => {
       expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: derived })]))).result.tradeNo).toBe(derived)
       expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: `stripe_${'0'.repeat(32)}` })]))).result.tradeNo).toBeNull()
@@ -2275,7 +2285,12 @@ describe('billing and subscription requests', () => {
       ['a number seen before', () => ordersPage([wireOrder(8, { trade_no: refNo(7) })])],
       ['an old order under a new record', () => ordersPage([wireOrder(9), wireOrder(8, { trade_no: refNo(7) })])],
       ['an old record under a new number', () => ordersPage([wireOrder(9), wireOrder(7, { trade_no: refNo(8) })])],
-      ['a new row that names no channel', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: '' }), wireOrder(7)])],
+      // 另一笔处处对得上，单看它会认出来；拦下来的只能是分不清渠道的那一行。
+      ...['', ' ', '\t', '\u3000', 'unknown', ' Unknown ', undefined].map((name): [string, () => Response] => [
+        `a new row whose channel is ${JSON.stringify(name)}`,
+        () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: name, payment_provider: name }), wireOrder(7)]),
+      ]),
+      ['a new row whose channel is padded', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: ' ', payment_provider: ' Stripe ' }), wireOrder(7)])],
       ['another page', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page: 2 })],
       ['another page size', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page_size: 10 })],
       ['a number too long to look up', () => ordersPage([wireOrder(8, { trade_no: `ref_${'8'.repeat(125)}` }), wireOrder(7)])],

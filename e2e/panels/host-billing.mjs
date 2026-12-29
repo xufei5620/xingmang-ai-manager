@@ -85,7 +85,7 @@ function installFakeBridge() {
           })
           return ok({ amount, payableAmount: setup.prices?.[amount] ?? window.fakeHost.price ?? amount * 0.9 })
         }),
-        createTopupPayment: record('createTopup', async ({ amount }) => {
+        createTopupPayment: record('createTopup', async ({ amount, paymentMethod }) => {
           await new Promise((resolve) => setTimeout(resolve, 80))
           if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
           orderNumber += 1
@@ -103,7 +103,13 @@ function installFakeBridge() {
             return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           }
           const held = setup.confirmation ? { stage: 'unconfirmed', confirmation: setup.confirmation } : {}
-          setPayment(newPayment({ kind: 'topup', payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...(setup.gifts?.[amount] && { bonusUsd: setup.gifts[amount] }), ...held }))
+          const method = window.fakeHost.offer?.paymentMethods?.find(({ type }) => type === paymentMethod)
+          const chosen = method && { methodType: method.type, methodName: method.displayName }
+          if (method?.provider === 'stripe') {
+            setPayment(newPayment({ kind: 'topup', topupAmount: amount, ...chosen }))
+            return ok({ opened: true, tradeNo: payment.tradeNo })
+          }
+          setPayment(newPayment({ kind: 'topup', ...chosen, payable: setup.orderPrice ?? { amount: window.fakeHost.price ?? amount * 0.9, currency: 'CNY' }, topupAmount: amount, creditedUsd: amount, ...(setup.gifts?.[amount] && { bonusUsd: setup.gifts[amount] }), ...held }))
           if (setup.confirmation) return fail('BACKEND_GUARD_BLOCKED', '请先核对这笔订单')
           return ok({ opened: true, tradeNo: payment.tradeNo })
         }),
@@ -464,6 +470,89 @@ export default function register({ check, open, visit }) {
     await payDialog(page).waitFor()
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
     assert.equal((await called(page, 'quote')).filter(([{ amount }]) => amount === 20).length, 3)
+  })
+
+  check('recharge offers the method priced on its own page without borrowing the listed price', async (page) => {
+    const paymentMethods = [
+      { type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 },
+      { type: 'stripe', displayName: 'Stripe', provider: 'stripe', minTopup: 30 },
+    ]
+    await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods, discounts: { 60: 0.8 } } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    assert.equal(await settings(page).getByText('金额在付款页显示').count(), 0)
+    await settings(page).getByRole('radio', { name: '国际支付' }).click()
+    const panel = settings(page).locator('.purchase-pay')
+    await panel.getByText('以付款页为准').first().waitFor()
+    await settings(page).getByText('金额在付款页显示，确认后才扣款').waitFor()
+    assert.doesNotMatch(await settings(page).locator('.recharge-amounts').innerText(), /¥|到账|送/)
+    assert.doesNotMatch(await panel.innerText(), /¥|赠送/)
+    const quoted = (await called(page, 'quote')).length
+    await page.evaluate(() => { window.fakeHost.failQuote = 60 })
+    await tier(page, '去付款页确认').dblclick()
+    await payDialog(page).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'stripe' }]])
+    assert.equal((await called(page, 'quote')).length, quoted)
+    await payDialog(page).getByRole('heading', { name: '等待国际支付付款' }).waitFor()
+    assert.match(await payDialog(page).innerText(), /以付款页为准/)
+    assert.doesNotMatch(await payDialog(page).innerText(), /¥|\$|支付宝/)
+  })
+
+  // 两种方式的名字撞在一起时，按钮、付款弹窗和交出去的渠道都得是同一种。
+  for (const [title, methods, wanted] of [
+    ['a code that only looks like Stripe', [['alipay', '支付宝', 'epay'], ['Stripe', 'Stripe', 'epay'], ['stripe', 'Stripe', 'stripe']], [['alipay', '支付宝'], ['Stripe', 'Stripe'], ['stripe', '国际支付']]],
+    ['two methods of one name', [['alipay_direct', '支付宝', 'epay'], ['alipay', 'alipay', 'epay']], [['alipay_direct', '支付宝 1'], ['alipay', '支付宝 2']]],
+    ['two methods of one name the other way round', [['alipay', 'alipay', 'epay'], ['alipay_direct', '支付宝', 'epay']], [['alipay', '支付宝 1'], ['alipay_direct', '支付宝 2']]],
+    ['an ordinary method named like Stripe', [['card', '国际\u200b支付', 'epay'], ['stripe', 'Stripe', 'stripe']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
+    ['an ordinary method named like Stripe after it', [['stripe', 'Stripe', 'stripe'], ['card', '国际支付', 'epay']], [['card', '其他付款方式'], ['stripe', '国际支付']]],
+    ['Stripe named like another method', [['alipay', '支付宝', 'epay'], ['stripe', '支付宝', 'stripe']], [['alipay', '支付宝'], ['stripe', '国际支付']]],
+  ]) {
+    check(`recharge orders through the method on the button with ${title}`, async (page) => {
+      const paymentMethods = methods.map(([type, displayName, provider]) => ({ type, displayName, provider, minTopup: 1 }))
+      for (const [type, label] of wanted) {
+        await openRecharge(page, { offer: { stripeTopupEnabled: true, paymentMethods } })
+        await option(page, '$60').click()
+        await tier(page, '立即支付 ¥54').waitFor()
+        const radios = settings(page).getByRole('radio')
+        assert.deepEqual(await radios.allInnerTexts().then((texts) => texts.map((text) => text.trim())), wanted.map(([, name]) => name))
+        await settings(page).getByRole('radio', { name: label, exact: true }).click()
+        await tier(page, type === 'stripe' ? '去付款页确认' : '立即支付 ¥54').click()
+        await payDialog(page).getByRole('heading', { name: `等待${label}付款`, exact: true }).waitFor()
+        assert.equal((await payDialog(page).innerText()).includes('¥54'), type !== 'stripe')
+        assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: type }]])
+      }
+    })
+  }
+
+  for (const reversed of [false, true]) {
+    check(`recharge can still pay through the one of two methods with a low enough minimum, ${reversed ? 'last' : 'first'}`, async (page) => {
+      const paymentMethods = [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 100 }, { type: 'alipay_direct', displayName: '支付宝', provider: 'epay', minTopup: 1 }]
+      if (!reversed) paymentMethods.reverse()
+      await openRecharge(page, { offer: { paymentMethods } })
+      await option(page, '$60').click()
+      const label = `支付宝 ${reversed ? 2 : 1}`
+      await settings(page).getByRole('radio', { name: `支付宝 ${reversed ? 1 : 2}`, exact: true }).click()
+      await tier(page, '最低充值 $100').waitFor()
+      await settings(page).getByRole('radio', { name: label, exact: true }).click()
+      await tier(page, '立即支付 ¥54').click()
+      await payDialog(page).getByRole('heading', { name: `等待${label}付款`, exact: true }).waitFor()
+      assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay_direct' }]])
+    })
+  }
+
+  check('recharge asks again when the chosen method was renamed before paying', async (page) => {
+    const methods = (name) => [{ type: 'alipay', displayName: name, provider: 'epay', minTopup: 1 }]
+    await openRecharge(page, { offer: { paymentMethods: methods('支付宝') } })
+    await option(page, '$60').click()
+    await tier(page, '立即支付 ¥54').waitFor()
+    await page.evaluate((paymentMethods) => { window.fakeHost.offer = { paymentMethods } }, methods('微信支付'))
+    await tier(page, '立即支付 ¥54').click()
+    await page.getByText('充值信息已变化，请核对后重新付款。').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await settings(page).getByRole('radio', { name: '微信支付', exact: true }).waitFor()
+    await tier(page, '立即支付 ¥54').click()
+    await payDialog(page).getByRole('heading', { name: '等待微信支付付款', exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 60, paymentMethod: 'alipay' }]])
   })
 
   check('recharge rechecks the gift even when the payable amount has not changed', async (page) => {
