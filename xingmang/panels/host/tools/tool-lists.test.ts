@@ -29,9 +29,10 @@ function open(talks: ReadonlyArray<ChatConversationDetail>, chat: Partial<ChatBr
     return uiOk({ items, hasMore, nextCursor: hasMore ? items.at(-1)?.conversationId ?? null : null })
   })
   const settings: Record<string, ChatProjectPreference> = {}
-  const projectIdOf = ({ projectFolder }: Pick<ChatConversationDetail, 'projectFolder'>) => projectFolder.isDefaultWorkspace ? 'loose' : `p-${projectFolder.displayName}`
+  const projectIdOf = ({ projectFolder: { isDefaultWorkspace, folderId, displayName } }: Pick<ChatConversationDetail, 'projectFolder'>) => isDefaultWorkspace ? 'loose' : `p-${folderId.includes('/') ? folderId : displayName}`
+  const parentNameOf = (_id: string, { projectFolder }: Pick<ChatConversationDetail, 'projectFolder'>) => projectFolder.folderId.split('/').at(-2)
   const listProjects = vi.fn<ChatBridgeService['listProjects']>(async (input = {}) => {
-    const page = buildChatProjectPage([...stored.values()], input, projectIdOf, settings)
+    const page = buildChatProjectPage([...stored.values()], input, projectIdOf, settings, parentNameOf)
     return page ? uiOk(page) : uiErr('INVALID_INPUT', '')
   })
   const updateProject = vi.fn<ChatBridgeService['updateProject']>(async (input) => {
@@ -176,6 +177,19 @@ describe('the conversations of each AI tool', () => {
     put(talk('new', 6, '账本', { title: '改名' }))
     expect(lists.getState().codex?.conversations[0]?.title).toBe('改名')
     expect(listProjects).toHaveBeenCalledTimes(calls)
+  })
+
+  it('names the folder above in both projects as soon as a second one of the same name appears', async () => {
+    const inFolder = (id: string, minute: number, parent: string) => talk(id, minute, '进货表整理', { projectFolder: { folderId: `${parent}/进货表整理`, displayName: '进货表整理', isDefaultWorkspace: false } })
+    const { lists, create, listConversations } = open([inFolder('a', 1, '网店')])
+    const parents = () => lists.getState().codex?.projects.map(({ displayName, parentName }) => [displayName, parentName])
+    lists.load('codex')
+    await settle()
+    expect(parents()).toEqual([['进货表整理', undefined]])
+    create(inFolder('b', 2, '归档'))
+    await settle()
+    expect(parents()).toEqual([['进货表整理', '归档'], ['进货表整理', '网店']])
+    expect(listConversations).toHaveBeenCalledTimes(1)
   })
 
   it('still lists a new conversation when the projects cannot be read again', async () => {

@@ -31,11 +31,15 @@ export interface ToolConversation extends TalkMarks {
 export interface ToolProject {
   id: string
   name: string
+  /** 上一层文件夹。有同名的项目才给，写在名称后面。 */
+  parentName?: string
   /** 完整位置，停在这一行上时写出来。 */
   path?: string
   /** 没选文件夹的那些对话，不是真的文件夹，没有菜单。 */
   loose?: boolean
-  /** 文件夹已经不在了。 */
+  /** 归组没读到，不知道是哪个项目，什么都改不了，也没有菜单。 */
+  unsorted?: boolean
+  /** 文件夹现在用不了：移走了、改名了，或者认不出还是不是原来那个。 */
   missing?: boolean
   pinned?: boolean
   /** 最近用过的在前，可能还没读全。 */
@@ -84,6 +88,8 @@ export interface ToolColumnActions {
   onRemove?(id: string): void
   /** 文件夹里还有没读下来的，点开“其余”时叫。 */
   onLoadProject?(projectId: string): void
+  /** 展开了、点开菜单了，客户正要用到它。 */
+  onLookAtProject?(projectId: string): void
   onStartInProject?(projectId: string): void
   onOpenFolder?(projectId: string): void
   /** 文件夹不在了，重新指一个。 */
