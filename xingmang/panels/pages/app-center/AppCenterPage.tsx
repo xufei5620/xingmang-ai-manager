@@ -12,6 +12,7 @@ import { PageStatus, WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { buildAppCards, describeAttention, teamworkCard, type AppCard, type AppPresentation } from './app-presentation'
 import type { AppAttention, AppCenterPageProps, AppCenterWork, AppCenterWorkOption } from './types'
+import { WorkHistory } from './WorkHistory'
 import './app-center.css'
 
 interface PinButtonProps {
@@ -156,23 +157,17 @@ export function AppCenterPage(props: AppCenterPageProps) {
     void act(`work:${work.id}`, () => props.onRemoveWork(work.id), `${work.title}没能移除，请重试`, () => onNotify({ text: `${work.title}已从应用中心移除` }))
   }
 
-  function renderWorks() {
+  function renderCurrentWorks() {
     if (!works) return null
     if (works.status !== 'ready') {
-      return (
-        <section aria-label="我的作品">
-          <h2 className="app-center-heading">我的作品</h2>
-          <PageStatus loading="正在读取作品" failure={works.status === 'failed' ? works.message ?? '作品读取失败' : undefined} onRetry={props.onReloadWorks} />
-        </section>
-      )
+      return <PageStatus loading="正在读取作品" failure={works.status === 'failed' ? works.message ?? '作品读取失败' : undefined} onRetry={props.onReloadWorks} />
     }
     const { added, recent, recentUnavailable } = works.data
     const canImport = props.onImportPage !== undefined
     if (added.length === 0 && recent.length === 0 && !canImport) return null
     const adding = actions.isBusy('add-work')
     return (
-      <section aria-label="我的作品">
-        <h2 className="app-center-heading">我的作品</h2>
+      <>
         <ul className="app-center-grid">
           {added.map((work) => {
             const busy = actions.isBusy(`work:${work.id}`)
@@ -214,10 +209,13 @@ export function AppCenterPage(props: AppCenterPageProps) {
             </PopoverCard>
           </Popover>
         )}
-      </section>
+      </>
     )
   }
 
+  const currentWorks = renderCurrentWorks()
+  // 搜索或当前分类可以没有结果，只有四类全空时才收起入口。
+  const history = props.history && Object.values(props.history.page.counts).some((count) => count > 0) ? props.history : null
   return (
     <div className="page-surface app-center">
       <PageHeader title="应用中心" />
@@ -243,7 +241,13 @@ export function AppCenterPage(props: AppCenterPageProps) {
                 {props.onOpenTeamwork && <ApplicationCard name={teamworkCard.name} card={teamworkCard} onOpen={props.onOpenTeamwork} />}
               </ul>
             ) : <PageStatus loading="正在读取应用" failure={apps.status === 'failed' ? apps.message ?? '应用读取失败' : undefined} onRetry={props.onReloadApps} />}
-            {renderWorks()}
+            {(currentWorks || history) && (
+              <section aria-label="我的作品">
+                <h2 className="app-center-heading">我的作品</h2>
+                {currentWorks}
+                {history && <WorkHistory {...history} />}
+              </section>
+            )}
           </div>
         </ScrollArea>
       </div>

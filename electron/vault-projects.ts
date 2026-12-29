@@ -81,7 +81,7 @@ export async function inspectVaultProjects(context: VaultContext): Promise<reado
     context.assertCurrent()
     let title = '历史画布'
     try {
-      const { workflow, archived, folder } = await library.project(id)
+      const { workflow, archived, folder, recordedAt } = await library.project(id)
       context.assertCurrent()
       title = vaultLabel(workflow.name, title)
       const refs = references(workflow)
@@ -93,7 +93,7 @@ export async function inspectVaultProjects(context: VaultContext): Promise<reado
       }
       const nodes = Array.isArray(workflow.nodes) ? workflow.nodes.length : 0
       const preview = (archived ? '已归档 · ' : '') + nodes + ' 个节点 · ' + refs.length + ' 件素材'
-      results.push({ kind: 'canvas', id, title, state: 'ready', preview })
+      results.push({ kind: 'canvas', id, title, state: 'ready', preview, recordedAt })
     } catch (error) {
       context.assertCurrent()
       const state = vaultFailureState(error)

@@ -4,7 +4,7 @@ import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
 import type { AnnouncementsDomainEvent, AnnouncementsSnapshot } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
-import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
+import type { AddedWork, RecentWork, WorkHistoryItem, WorkHistoryQuery, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
 import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -15,6 +15,9 @@ declare global {
   interface Window {
     appsHost: {
       calls: Array<readonly [name: string, input?: unknown]>
+      history?: boolean
+      holdHistory?(): void
+      releaseHistory?(): void
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
@@ -71,7 +74,40 @@ function setAdded(next: readonly AddedWork[]) {
   emit({ type: 'changed' })
 }
 
+let historyWait = Promise.resolve()
+const oldConversations: WorkHistoryItem[] = Array.from({ length: 31 }, (_, index) => ({
+  kind: 'conversation', id: 'old-' + index, title: '旅行计划' + (31 - index), preview: '日出', state: 'ready',
+}))
+
 const works = {
+  async listHistory({ section = 'conversation', offset, query }: WorkHistoryQuery) {
+    const present = window.appsHost.history && revision === 1
+    const examples: Record<typeof section, WorkHistoryItem[]> = {
+      conversation: oldConversations,
+      media: ['image', 'video'].map((kind) => ({
+        id: 'old-' + kind, kind: kind === 'image' ? 'image' : 'video', state: 'ready',
+        title: kind === 'image' ? '春日海报' : '去看海', preview: '上次留下的作品',
+      })),
+      canvas: [{ kind: 'canvas', id: 'board', title: '旧草图', preview: '已归档 · 1 个节点', state: 'ready' }],
+      studio: [
+        { kind: 'studio', id: 'clip', title: '落日', preview: '1 个镜头', state: 'ready' },
+        { kind: 'studio', id: 'bad', title: '旧剪辑', preview: '', state: 'damaged' },
+      ],
+    }
+    const counts = { conversation: 31, media: 2, canvas: 1, studio: 2 }
+    const found = present ? examples[section].filter(({ title }) => title.includes(query)) : []
+    await historyWait
+    return ok({ section, offset, limit: 24, items: found.slice(offset, offset + 24), total: found.length,
+      counts: present ? counts : { conversation: 0, media: 0, canvas: 0, studio: 0 } })
+  },
+  async readHistory({ id }: { id: string }) {
+    await historyWait
+    return ok({ text: id === 'board' ? '已归档 · 白云' : id === 'clip' ? '镜头 1，夕阳' : '我\n想去看海\n\nAI\n早上出发' })
+  },
+  async saveHistory({ id }: { id: string }) {
+    calls.push(['saveHistory', id])
+    return ok({ saved: true })
+  },
   getWorks: async () => ok({ added, recent: recent.filter(({ id }) => !added.some((work) => work.id === id)), recentUnavailable: false }),
   async addWork({ workId }: { workId: string }) {
     const work = recent.find(({ id }) => id === workId)
@@ -227,6 +263,14 @@ function sessionOf(userId: number) {
 
 const fake = createFakeBridge({
   chat: {
+    async createConversation() {
+      calls.push(['createConversation'])
+      return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '预览不能发送', retryable: false } }
+    },
+    async sendMessage() {
+      calls.push(['sendMessage'])
+      return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '预览不能发送', retryable: false } }
+    },
     listProviders: async () => ok(createFakeCatalog([
       createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' } }),
       createFakeProvider('dsh', { displayName: 'DeepSeek', permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'full-access'], defaultMode: 'ask' } }),
@@ -261,6 +305,9 @@ function worksForSession(session: number | null) {
 }
 window.appsHost = {
   calls,
+  holdHistory() {
+    historyWait = new Promise((resolve) => { window.appsHost.releaseHistory = resolve })
+  },
   chosen: '记账小工具',
   switchFails: true,
   wantsInternet: false,

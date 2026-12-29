@@ -2,6 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { chatHistoryDirectoryName } from '../../ai-chat-history-store'
+import type { WorkHistoryPage } from '../../ui-bridge/core/works-contract'
+import { videoStudioProjectsDirectoryName } from '../../video-studio-project-store'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
 import type { RealmAccountOwner } from '../../realm-account'
 import type { RealmAccountService } from '../../realm-account-service'
@@ -13,7 +16,8 @@ import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createWorksRuntime, titleOfAsset, type WorksDependencies } from './works'
 import { createWorksStore, listWorksAccounts, parseWorksList } from './works-store'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: {}, session: {}, WebContentsView: class {} }))
+const saveDialog = vi.hoisted(() => vi.fn())
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: { showSaveDialog: saveDialog }, session: {}, WebContentsView: class {} }))
 
 const imageId = `image-${'A'.repeat(43)}`
 const videoId = `video-${'B'.repeat(43)}`
@@ -28,7 +32,7 @@ describe('works domain', () => {
   beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-works-')) })
   afterEach(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
 
-  function createFixture(overrides: Partial<WorksDependencies> = {}) {
+  function createFixture(overrides: Partial<WorksDependencies> = {}, onView?: () => void) {
     const views: Array<{ options: WorkViewOptions; place: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn<WorkView['capture']>> }> = []
     const data = path.join(root, 'data')
     fs.mkdirSync(data, { recursive: true })
@@ -39,6 +43,7 @@ describe('works domain', () => {
     const clearStorage = vi.fn(async (_storageKey: string) => undefined)
     const deleteStorage = vi.fn(async (_storageKey: string) => undefined)
     const dependencies: WorksDependencies = {
+      legacyOutputRoot: () => path.join(root, 'output'),
       listLibrary: async () => library,
       readMedia,
       store: (account) => createWorksStore(data, account),
@@ -49,6 +54,7 @@ describe('works domain', () => {
       openView(options) {
         const view = { options, place: vi.fn(), close: vi.fn(), capture: vi.fn<WorkView['capture']>(async () => 'data:image/jpeg;base64,AA==') }
         views.push(view)
+        onView?.()
         return view
       },
       ...overrides,
@@ -61,6 +67,7 @@ describe('works domain', () => {
       },
     } as RealmAccountService
     const fixture = createDomainFixture({
+      parts: { userDataDirectory: data },
       definition: worksDomain,
       create: (environment) => createWorksRuntime({ ...environment, hostOptions: { ...environment.hostOptions, realmAccounts } }, dependencies),
     })
@@ -81,6 +88,178 @@ describe('works domain', () => {
     fs.writeFileSync(path.join(folder, 'index.html'), html)
     return folder
   }
+
+  it('opens an indexed classic conversation without touching the original or exposing the legacy key', async () => {
+    const fixture = createFixture()
+    const owner = 'xm-account:7'
+    const directory = path.join(fixture.data, 'chat-history', chatHistoryDirectoryName(owner))
+    fs.mkdirSync(directory, { recursive: true })
+    const record = JSON.stringify({
+      version: 3, owner,
+      conversation: { id: 'private-id', title: '旧游记', messages: [{ id: '1', role: 'user', content: '一起去看海' }] },
+    })
+    fs.writeFileSync(path.join(directory, 'index.json'), JSON.stringify({ version: 3, owner, conversations: [{ key: 'private-key', id: 'private-id' }] }))
+    const file = path.join(directory, 'c-private-key.json')
+    fs.writeFileSync(file, record)
+    const before = fs.statSync(file).mtimeMs
+    const page = await fixture.call('listHistory', { section: 'conversation', query: '', offset: 0 })
+    expect(page).toMatchObject({ ok: true, data: { total: 1, items: [{ title: '旧游记', kind: 'conversation' }] } })
+    const { id } = (page as { data: { items: { id: string }[] } }).data.items[0]
+    const detail = await fixture.call('readHistory', { id })
+    expect(detail).toMatchObject({ ok: true, data: { text: expect.stringContaining('一起去看海') } })
+    expect(JSON.stringify([page, detail])).not.toMatch(/private-|chat-history|xm-account/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(record)
+    expect(fs.statSync(file).mtimeMs).toBe(before)
+  })
+
+  async function historyPage(fixture: ReturnType<typeof createFixture>, input: object = {}) {
+    const result = await fixture.call('listHistory', { offset: 0, query: '', ...input })
+    expect(result).toMatchObject({ ok: true })
+    return (result as { data: WorkHistoryPage }).data
+  }
+
+  it('searches the entire classic index and never revives a selection after switching sites and back', async () => {
+    let output = path.join(root, 'output')
+    const fixture = createFixture({ legacyOutputRoot: () => output })
+    const first = await historyPage(fixture)
+    expect(first.counts).toEqual({ conversation: 0, media: 0, canvas: 0, studio: 0 })
+    expect(fs.readdirSync(fixture.data)).toEqual([])
+    for (const [owner, count] of [['xm-account:7', 32], ['api-account:7', 1]] as const) {
+      const directory = path.join(fixture.data, 'chat-history', chatHistoryDirectoryName(owner))
+      fs.mkdirSync(directory, { recursive: true })
+      const conversations = Array.from({ length: count }, (_, i) => ({ key: 'k' + i, id: 'c' + i }))
+      fs.writeFileSync(path.join(directory, 'index.json'), JSON.stringify({ version: 3, owner, conversations }))
+      for (const { key, id } of conversations) {
+        const title = count === 1 ? '另一站' : '旅行' + key
+        fs.writeFileSync(path.join(directory, 'c-' + key + '.json'), key === 'k30' ? '{' : JSON.stringify({
+          version: 3, owner, conversation: { id, title, messages: [{ id: '1', role: 'user', content: title }] },
+        }))
+      }
+    }
+    const page = await historyPage(fixture)
+    expect(page.total).toBe(32)
+    expect(page.items).toHaveLength(page.limit)
+    const last = await historyPage(fixture, { section: page.section, offset: page.limit })
+    expect([...page.items, ...last.items]).toHaveLength(32)
+    const broken = last.items.find((item) => item.state === 'damaged')!
+    expect(await fixture.call('readHistory', { id: broken.id })).toMatchObject({ ok: false })
+    const match = await historyPage(fixture, { section: page.section, query: ' K31 ' })
+    expect(match.items).toEqual([last.items.at(-1)])
+    const { id } = match.items[0]
+    expect(await fixture.call('readHistory', { id })).toMatchObject({ ok: true, data: { text: '我\n旅行k31' } })
+    fixture.beginSwitch()
+    output = path.join(root, 'output', 'realms', 'api-account')
+    fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 3 })
+    const other = await historyPage(fixture)
+    expect(other.items.map((item) => item.title)).toEqual(['另一站'])
+    expect(await fixture.call('readHistory', { id })).toMatchObject({ ok: false })
+    fixture.beginSwitch()
+    output = path.join(root, 'output')
+    fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 5 })
+    expect((await historyPage(fixture)).total).toBe(32)
+    for (const stale of [id, other.items[0].id]) expect(await fixture.call('readHistory', { id: stale })).toMatchObject({ ok: false })
+  })
+
+  it('keeps archived boards and studio drafts readable without creating or touching linked records', async () => {
+    const fixture = createFixture()
+    const folder = path.join(fixture.data, 'canvas-projects', 'user-7')
+    const studio = path.join(fixture.data, 'video-projects', videoStudioProjectsDirectoryName('xm-account:7'))
+    fs.mkdirSync(folder, { recursive: true })
+    fs.mkdirSync(studio, { recursive: true })
+    const id = '12345678-1234-4321-9999-123456789012'
+    const board = path.join(folder, id + '.json')
+    const clip = path.join(studio, 'p-first.json')
+    fs.writeFileSync(board, JSON.stringify({ id, version: 3, archivedAt: '2026-01-01T00:00:00Z', workflow: { schemaVersion: 2, name: '第一幅', nodes: [], edges: [] } }))
+    fs.writeFileSync(clip, JSON.stringify({ version: 1, name: '剪辑一', canvasProjectId: 'missing', project: { version: 1, settings: { idea: '夏天' }, shots: [{ caption: '去海边' }] } }))
+    const read = () => [board, clip].map(file => [fs.readFileSync(file, 'utf8'), fs.statSync(file).mtimeMs])
+    const before = read()
+    const page = await historyPage(fixture)
+    expect(page.section).toBe('canvas')
+    expect(page.items[0].preview).toContain('已归档')
+    const next = await historyPage(fixture, { section: 'studio' })
+    for (const [item, text] of [[page.items[0], '已归档'], [next.items[0], '去海边']] as const) {
+      expect(await fixture.call('readHistory', { id: item.id })).toMatchObject({ ok: true, data: { text: expect.stringContaining(text) } })
+    }
+    expect(read()).toEqual(before)
+    expect(fs.readdirSync(folder)).toEqual([id + '.json'])
+  })
+
+  it('orders old boards, project media and conversations by date rather than by file name or directory', async () => {
+    const fixture = createFixture()
+    const projects = path.join(fixture.data, 'canvas-projects', 'user-7')
+    const owner = 'xm-account:7'
+    const chats = path.join(fixture.data, 'chat-history', chatHistoryDirectoryName(owner))
+    const workspace = path.join(root, 'project')
+    fs.mkdirSync(chats, { recursive: true })
+    fs.mkdirSync(projects, { recursive: true })
+    const keys = ['b', 'a']
+    fs.writeFileSync(path.join(chats, 'index.json'), JSON.stringify({ version: 3, owner, conversations: keys.map(key => ({ id: key, key })) }))
+    for (const [index, key] of keys.entries()) {
+      const id = key.repeat(8) + '-1234-4321-9999-123456789012'
+      const title = index ? '新记录' : '最早的'
+      const day = index ? '2026-02-01' : '2026-01-01'
+      const directory = path.join(index ? path.join(workspace, 'assets') : path.join(root, 'output'), 'user-7', day)
+      fs.mkdirSync(directory, { recursive: true })
+      fs.writeFileSync(path.join(directory, 'xingmang-' + key.repeat(43) + '.png'), Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))
+      fs.writeFileSync(path.join(projects, id + '.json'), JSON.stringify({
+        id, version: 3, updatedAt: day + 'T12:00:00Z', workspaceDirectory: index ? workspace : undefined,
+        workflow: { schemaVersion: 2, name: title, nodes: [], edges: [] },
+      }))
+      fs.writeFileSync(path.join(chats, 'c-' + key + '.json'), JSON.stringify({
+        version: 3, owner, conversation: { id: key, title, messages: [], updatedAt: Date.parse(day) },
+      }))
+    }
+    for (const section of ['conversation', 'canvas', 'media']) {
+      const { items } = await historyPage(fixture, { section })
+      expect.soft(items.map(item => item.title), section).toEqual(section === 'media'
+        ? ['图片 · 2026-02-01', '图片 · 2026-01-01'] : ['新记录', '最早的'])
+    }
+  })
+
+  it('only offers an original media copy from the visible selection and revokes the preview on switch', async () => {
+    let ready = deferred<void>()
+    const fixture = createFixture({}, () => ready.resolve())
+    const folder = path.join(root, 'output', 'user-7', '2026-01-01')
+    fs.mkdirSync(folder, { recursive: true })
+    const media = [
+      ['png', 'image/png', '89504e470d0a1a0a0000000d494844520000000100000001'],
+      ['mp4', 'video/mp4', '000000186674797069736f6d00000000'],
+    ] as const
+    for (const [ext, , contents] of media) fs.writeFileSync(path.join(folder, 'xingmang-' + ext[0].repeat(43) + '.' + ext), Buffer.from(contents, 'hex'))
+    const page = await historyPage(fixture)
+    expect(page.section).toBe('media')
+    expect(page.total).toBe(2)
+    expect(JSON.stringify(page)).not.toContain('xingmang-')
+    saveDialog.mockReset().mockResolvedValue({ canceled: true })
+    for (const [index, [, mimeType, contents]] of media.entries()) {
+      ready = deferred<void>()
+      const { id } = page.items.find((item) => mimeType.startsWith(item.kind))!
+      expect(await fixture.call('saveHistory', { id })).toMatchObject({ ok: false })
+      expect(await fixture.call('readHistory', { id })).toMatchObject({ ok: false })
+      expect(await fixture.call('openWork', { workId: id, ...place })).toMatchObject({ ok: true })
+      await ready.promise
+      expect(fixture.views).toHaveLength(index + 1)
+      const { content, onOpen } = fixture.views[index].options
+      if (content.kind === 'web') throw new Error('unexpected web view')
+      expect(await fixture.call('saveHistory', { id })).toMatchObject({ ok: false })
+      onOpen()
+      const bytes = Buffer.from(contents, 'hex')
+      expect(await content.read(() => ({ start: 2, end: 5 }))).toEqual({ mimeType, bytes: bytes.subarray(2, 6), totalBytes: bytes.length })
+      expect(await fixture.call('captureWork')).toEqual({ ok: true, data: { picture: null } })
+      expect(await fixture.call('saveHistory', { id })).toEqual({ ok: true, data: { saved: false } })
+      expect(await fixture.call('saveHistory', { id: page.items.find(item => item.id !== id)!.id })).toMatchObject({ ok: false })
+      if (index === 0) await fixture.call('closeWork')
+      else {
+        fixture.beginSwitch()
+        fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 3 })
+      }
+      await expect(content.read(() => null)).rejects.toThrow()
+      expect(await fixture.call('saveHistory', { id })).toMatchObject({ ok: false })
+    }
+    expect(saveDialog).toHaveBeenCalledTimes(2)
+    expect(fixture.readMedia).not.toHaveBeenCalled()
+    expect((await historyPage(fixture)).total).toBe(0)
+  })
 
   it('lists what was made lately and moves a chosen one into the app center', async () => {
     const fixture = createFixture()
@@ -522,6 +701,11 @@ describe('works domain', () => {
     const fixture = createFixture()
     for (const [name, input] of [
       ['getWorks', {}], ['closeWork', { workId: imageId }],
+      ['listHistory', { query: '', offset: 0, siteId: 'api' }], ['listHistory', { query: '', offset: 0, section: 'task' }],
+      ['listHistory', { query: '', offset: -1 }], ['listHistory', { query: 'x'.repeat(129), offset: 0 }],
+      ['readHistory', { id: 'history-../' }], ['readHistory', { id: 'history-' + '0'.repeat(32), userId: 8 }],
+      ['saveHistory', { id: 'history-' + '1'.repeat(32), path: '/tmp/x' }], ['saveHistory', { id: videoId }],
+      ['openWork', { workId: 'history-123', ...place }], ['addWork', { workId: 'history-' + '0'.repeat(32) }],
       ['addWork', undefined], ['addWork', {}], ['addWork', { workId: 'page-../../x' }], ['addWork', { workId: imageId, title: 'x' }],
       ['importPage', {}], ['importPage', { from: 'url' }], ['importPage', { from: 'folder', path: 'C:/x' }],
       ['removeWork', {}], ['removeWork', { workId: 'image-short' }], ['removeWork', { workId: imageId, purge: true }],

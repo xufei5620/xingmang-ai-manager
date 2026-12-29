@@ -16,4 +16,6 @@ export interface VaultEntry {
   readonly title: string
   readonly state: 'ready' | 'missing' | 'damaged'
   readonly preview: string
+  /** 仅主进程排列表用。没有日期的旧记录保持原索引顺序。 */
+  readonly recordedAt?: number
 }

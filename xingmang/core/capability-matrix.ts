@@ -1026,7 +1026,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   works: {
     methods: [
-      'getWorks', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork',
+      'getWorks', 'listHistory', 'readHistory', 'saveHistory', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork',
       'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },

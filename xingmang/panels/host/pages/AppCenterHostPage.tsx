@@ -9,7 +9,8 @@ import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import type { UiResult } from '../../../core/common'
 import type { UiDomainApi } from '../bridge'
-import { workLooks } from '../works/HostWork'
+import { HostWork, workLooks } from '../works/HostWork'
+import { useWorkHistory } from '../works/use-work-history'
 import { workPageId, type WorksView } from '../works/use-works'
 import { unavailableAdvice } from '../../pages/error/FeatureUnavailable'
 import { attentionOf, createMyAppsSaver, failedApps, keepFailedOpen, openApps } from './app-center-model'
@@ -46,8 +47,9 @@ async function importPage(api: WorksView['api'], from: 'file' | 'folder') {
   return workId === null ? { ok: false, canceled: true } as const : { ok: true, workId } as const
 }
 
-function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, navigate, works, worksFailed }: HostPageProps<'appCenter'>) {
+function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, navigate, works, worksFailed, chat, fillComposer }: HostPageProps<'appCenter'>) {
   const { appCenter } = domains
+  const { history, media, close, save } = useWorkHistory(works?.api, showToast, chat ? fillComposer : undefined)
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [snapshots, setSnapshots] = useState<Readonly<Partial<Record<AppCenterAppId, AppCenterAppResumeSnapshot>>>>({})
@@ -118,9 +120,24 @@ function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, n
     navigate(id)
   }
 
+  if (works && media && (media.kind === 'image' || media.kind === 'video')) {
+    return (
+      <HostWork
+        api={works.api} workId={media.id} title={media.title} kind={media.kind}
+        back={{ label: '以前的内容', onBack: close }} showToast={showToast} leavingAccount={false}
+        onSaveAs={save}
+        onShortcut={(shortcut) => {
+          if (shortcut === 'back') close()
+          else if (shortcut === 'settings' || shortcut === 'help') navigate(shortcut)
+        }}
+      />
+    )
+  }
+
   return (
     <AppCenterPage
       sessionRevision={0}
+      history={history}
       apps={shownApps}
       attention={attention}
       works={works ? toPageWorks(works.overview) : worksFailed ? { status: 'failed', message: `我的作品暂时打不开，${unavailableAdvice}` } : undefined}

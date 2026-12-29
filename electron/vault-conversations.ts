@@ -214,7 +214,9 @@ function parseConversation(value: unknown, scope: string, member: Member): Parse
   }
   return {
     title: displayText(chat.title, 80) || '历史对话',
-    preview: preview || chat.messages.length + ' 条消息', updatedAt: 0, assets,
+    preview: preview || chat.messages.length + ' 条消息',
+    updatedAt: typeof chat.updatedAt === 'number' && Number.isFinite(chat.updatedAt) && chat.updatedAt > 0 ? chat.updatedAt : 0,
+    assets,
   }
 }
 
@@ -290,7 +292,7 @@ async function inspect(context: VaultContext, kind: Kind, selection?: string): P
       context.assertCurrent()
       return { entries: [], source: { content: text, assetIds: [...item.assets.keys()], assets } }
     } else {
-      const entry: VaultEntry = { kind, id, title: item.title, preview: item.preview, state: 'ready' }
+      const entry: VaultEntry = { kind, id, title: item.title, preview: item.preview, state: 'ready', recordedAt: item.updatedAt }
       rows.push({ entry, updatedAt: item.updatedAt })
     }
   }
