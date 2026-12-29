@@ -28,6 +28,7 @@ export interface StopCause {
   movingFolder?: boolean
   /** 只有对话里的卡片能让客户先换模型，其他入口不能直接替客户重试。 */
   inConversation?: boolean
+  historyMissing?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -110,8 +111,9 @@ function describeCause(cause: StopCause): StopNotice {
       if (cause.customerMessage === '对话用的 API Key 被你停用了') {
         return { tone: 'warning', icon: 'settings', title: cause.customerMessage, detail: '在设置中启用原来的 API Key 后，回到这里重试', actions: actions('enable-key', resume) }
       }
-      if (cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
-        return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送后将自动更换新密钥', actions: actions(resume) }
+      if (cause.customerMessage === '当前账号的密钥已失效，重新发送时会重新核对密钥'
+        || cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
+        return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送时会重新核对密钥', actions: actions(resume) }
       }
       return { tone: 'warning', icon: 'settings', title: `${providerName} 未完成配置`, detail: '配置后可继续此对话', actions: actions('configure') }
     case 'UNAUTHENTICATED':
@@ -152,7 +154,11 @@ function quotaPeriod(message: string): string | undefined {
 
 /** 什么都没做、请求却已经发出去的，重试之前要说清可能再扣一次。 */
 export function describeStop(cause: StopCause): StopNotice {
-  const notice = describeCause(cause)
+  const notice = describeCause(cause.historyMissing ? { ...cause, hasProgress: true } : cause)
+  if (cause.historyMissing) {
+    const reason = cause.reason === 'tool-exited' ? `${cause.providerName} 已退出，` : cause.reason === 'app-restarted' ? '星芒 AI 已退出，' : ''
+    return { ...notice, detail: reason + '未读到本轮记录，继续前请先核对对话内容' }
+  }
   if (!cause.requestSent || !notice.actions.some(({ id }) => id === 'retry')) return notice
   return { ...notice, detail: notice.detail === undefined ? '重试可能再次扣费' : `${notice.detail}，重试可能再次扣费` }
 }

@@ -3,8 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { StringDecoder } from 'node:string_decoder'
 import {
   discardResponseBody,
+  readBoundedResponseBytes,
   readBoundedResponseChunks,
-  readBoundedResponseText,
 } from '../../bounded-response'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
@@ -604,12 +604,19 @@ export async function startDeepSeekLoopbackGateway(
         }
 
         if (!upstreamResponse.ok) {
-          const errText = await readBoundedResponseText(
+          const errBytes = await readBoundedResponseBytes(
             upstreamResponse,
             maxErrorBodyBytes,
             'DeepSeek 回环网关上游错误',
             { guard: { signal: timeout.signal } },
-          ).catch(() => '')
+          ).catch(() => null)
+          // 只有读完的空白 401 才能按密钥失效处理。fetch 解压后的长度不能和压缩长度比较。
+          const encoding = upstreamResponse.headers.get('content-encoding')?.toLowerCase()
+          const declared = Number(upstreamResponse.headers.get('content-length'))
+          if (!errBytes || ((!encoding || encoding === 'identity') && errBytes.length < declared)) {
+            throw new Error('未能完整读取上游错误响应')
+          }
+          const errText = errBytes.toString('utf8')
           const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
           setErrorForRequest(recorded)
           const safeOutText = redactSecret(errText, targetApiKey)

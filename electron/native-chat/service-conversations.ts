@@ -80,6 +80,16 @@ export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
 function lastTurnAnswered(room: ChatRoom): boolean {
   const last = room.messages.at(-1)
   if (!last || last.failure || last.stopReason) return false
+  const { record } = room
+  // Claude persists text before the next tool call. After an unclean exit
+  // that text alone does not prove the turn finished. A later turn can.
+  if (record.providerId === 'claude' && record.lastStopReason === 'app-restarted' && record.receipts.length) {
+    const prompts = room.messages.filter(message => message.role === 'user')
+    const later = room.earlier === 'none' && !record.retiredRequests
+      ? prompts.length > record.receipts.length
+      : prompts.some(message => message.turnId === last.turnId && message.createdAt > record.updatedAt)
+    if (!later) return false
+  }
   if (last.role === 'assistant') return last.status === 'completed' && !!last.content.trim()
   // A trailing step or compaction notice can be on a page of its own.
   // Neither its status nor the mere existence of earlier pages proves a reply.
@@ -104,7 +114,7 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // interrupted outside billing can still have made progress before disconnect.
   const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
     && ((!last.activity && (last.status === 'failed' || last.status === 'stopped'))
-      || r.lastStopReason === 'network-disconnected' || r.lastStopReason === 'app-restarted'))
+      || r.lastStopReason === 'network-disconnected' || r.lastStopReason === 'app-restarted' || r.lastStopReason === 'tool-exited'))
   const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
     ? 'MODEL_TEMPORARILY_UNAVAILABLE' : quota?.failure.code
   // Only the live stream and a matched receipt supply requestSent. A tool's
