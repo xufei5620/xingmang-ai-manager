@@ -1965,6 +1965,28 @@ describe('chat session in a conversation', () => {
     expect(sent).toEqual([sent[0], sent[0], sent[0]])
   })
 
+  it.each(['MODEL_UNAVAILABLE', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps the original approval on a first-send %s even if the next draft changes while waiting', async code => {
+    const { session, sendMessage, sent, view } = await openTalk()
+    const id = 'talk-1'
+    sendMessage.mockResolvedValueOnce(uiErr(code, '模型暂不可用'))
+    session.changeSelection(id, { modelId: 'codex-small', permissionId: 'ask' })
+    session.setText(id, '只检查')
+    session.send(id)
+    session.setText(id, '下一句')
+    session.changeSelection(id, { permissionId: 'full-access', planMode: true })
+    await settle()
+    expect(view(id)?.outgoing?.status).toMatchObject({ kind: 'blocked', code })
+    session.selectRetryModel(id)
+    session.changeSelection(id, { modelId: 'codex-large' })
+    session.resend(id)
+    session.resend(id)
+    await settle()
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ text: '只检查', modelId: 'codex-large', permissionMode: 'ask', interactionMode: 'default' })
+    expect(view(id)?.text).toBe('下一句')
+    expect(session.choiceFor(id)).toMatchObject({ modelId: 'codex-small', permissionMode: 'full-access', interactionMode: 'plan' })
+  })
+
   it.each([false, true])('uses the replacement model for the original retry without borrowing the next permission (card: %s)', async card => {
     const { session, sendMessage, sent, view } = await occupied()
     const id = 'talk-1'

@@ -35,7 +35,7 @@ export interface OutgoingMessage {
     | { kind: 'sending' }
     | { kind: 'unsent' }
     /** 星芒没让它发出去，例如还没安装、余额不足。 */
-    | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string }
+    | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string; modelId?: string }
 }
 
 interface RetryControls {
@@ -232,6 +232,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
   const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
+  const refusedModelId = outgoing?.status.kind === 'blocked' ? outgoing.status.modelId : undefined
+  const refusedModelName = refusedModelId && provider.models.find(({ id }) => id === refusedModelId)?.name
   const request = detail?.pendingRequest ?? undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
@@ -356,7 +358,7 @@ export function ConversationPage(props: ConversationPageProps) {
                 </div>} />
           </div>
         ))}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && { ...props.retry, onChangeModel: openModelMenu }} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} modelName={refusedModelName} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && { ...props.retry, onChangeModel: openModelMenu }} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
     </ClockContext>
   )

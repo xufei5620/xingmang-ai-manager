@@ -190,6 +190,10 @@ function choiceOf({ modelId, reasoningEffort, permissionMode, interactionMode, f
   return { modelId, reasoningEffort, permissionMode, interactionMode, fastMode }
 }
 
+function isModelRejection(code: ChatErrorCode | 'NO_ANSWER'): boolean {
+  return code === 'MODEL_UNAVAILABLE' || code === 'MODEL_TEMPORARILY_UNAVAILABLE'
+}
+
 function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSummary): number {
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
 }
@@ -1122,10 +1126,10 @@ export function createChatSession(options: ChatSessionOptions) {
       void loadCatalog()
       return
     }
-    settleFailure(id, text, failure)
+    settleFailure(id, text, choice, failure)
   }
 
-  function settleFailure(id: string, text: string, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
+  function settleFailure(id: string, text: string, choice: ChatChoice, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
     const giveBack = (current: OpenConversation): OpenConversation => {
       // 原句有自己的附件、技能和权限，退回它自己的气泡，不能跟后来写的字合成一条。
       if (current.retryChoice && current.outgoing) return { ...current, outgoing: { ...current.outgoing, status: { kind: 'unsent' } } }
@@ -1169,8 +1173,12 @@ export function createChatSession(options: ChatSessionOptions) {
     patch(id, (current) => ({
       ...current,
       rechargedBalanceLabel: code === 'INSUFFICIENT_BALANCE' ? undefined : current.rechargedBalanceLabel,
-      retryChoice: code === 'CONVERSATION_IN_USE' ? ledgers.get(id)?.choice : current.retryChoice,
-      outgoing: { text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []), status: known ? { kind: 'blocked', code, customerMessage } : { kind: 'unsent' } },
+      // 退回时输入框可能已经在写下一句。换模型只改原句的重试选择，提示仍指向被拒的那一次。
+      retryChoice: code === 'CONVERSATION_IN_USE' || isModelRejection(code) ? choice : current.retryChoice,
+      outgoing: {
+        text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []),
+        status: known ? { kind: 'blocked', code, customerMessage, ...(code === 'MODEL_UNAVAILABLE' && choice.modelId && { modelId: choice.modelId }) } : { kind: 'unsent' },
+      },
     }))
     if (!known && customerMessage) notify(customerMessage)
   }
@@ -1694,7 +1702,7 @@ export function createChatSession(options: ChatSessionOptions) {
         const retry = current.outgoing && current.selectingRetry
         if (!current.forkDraft && !retry) {
           const status = current.outgoing?.status
-          const modelError = status?.kind === 'blocked' && (status.code === 'MODEL_TEMPORARILY_UNAVAILABLE' || status.code === 'MODEL_UNAVAILABLE')
+          const modelError = status?.kind === 'blocked' && isModelRejection(status.code)
           const hasNextDraft = current.text.trim() || current.attachments.length || current.skills.length || current.missing?.length
           // 原句需要换模型，或者还没开始写下一句时，可以直接从底部换。绝不带上下一句的权限或计划。
           if (current.retryChoice && change.modelId && canHoldQuestion(current) && (!hasNextDraft || modelError || retryImageConflict(current, provider))) {

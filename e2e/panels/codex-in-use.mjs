@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { openFixturePage } from '../fixture-readiness.mjs'
+import { actionTimeoutMs, withBrowserFixture } from '../harness.mjs'
 
 /** Use the production entry point with a local, account-scoped history and no real tool. */
 function installChat(mode) {
@@ -7,7 +9,7 @@ function installChat(mode) {
   const quiet = () => () => undefined
   const partial = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '尚未接入')) })
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
-  const original = setup.then(({ createFakeConversation, createFakeMessage }) => createFakeConversation('original', {
+  const original = mode === 'model-retry' ? window.readRetryConversation() : setup.then(({ createFakeConversation, createFakeMessage }) => createFakeConversation('original', {
     title: '当前记录', reasoningEffort: 'high', permissionMode: 'auto',
     ...(mode === 'question' ? {
       runState: 'awaiting-answer', activeTurnId: 'previous', hasPendingRequest: true,
@@ -57,6 +59,7 @@ function installChat(mode) {
     },
     listConversations: async () => ok({ items: [await original, state.next].filter(Boolean), nextCursor: null }),
     async getConversation({ conversationId }) {
+      if (mode === 'model-retry') return ok(await window.readRetryConversation())
       if (conversationId === 'original') return ok(await original)
       if (mode === 'model' || mode === 'reopen') {
         const snapshot = await replacement()
@@ -96,6 +99,7 @@ function installChat(mode) {
     },
     async sendMessage(input) {
       state.sends.push(input)
+      if (mode === 'model-retry') return window.sendRetryMessage(input)
       if (mode === 'screenshot' && savedOriginal) return fail('SEND_UNCONFIRMED', '请先核对对话内容')
       if (mode === 'retry-switch' && state.sends.length === 2) return fail('MODEL_TEMPORARILY_UNAVAILABLE', '模型暂不可用')
       if ((mode === 'retry-model' || mode === 'retry-image') && state.sends.length === 1) {
@@ -140,6 +144,42 @@ function installChat(mode) {
       ? { list: async () => ok({ ready: ['coding'], failed: [] }), forSession: () => ({ coding }) }
       : { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
   }
+}
+
+// The native chat test owns the service and checks what reached the simulated tool.
+export async function retryFromConversation(read, send) {
+  return withBrowserFixture({ sameOriginOnly: true, actionTimeoutMs }, async fixture => {
+    const page = await fixture.newPage()
+    await page.exposeFunction('readRetryConversation', read)
+    await page.exposeFunction('sendRetryMessage', send)
+    await page.addInitScript(installChat, 'model-retry')
+    await openFixturePage(page, fixture.baseUrl + '/xingmang/panels/host/index.html',
+      timeout => page.locator('.composer-model-bar .model').waitFor({ timeout }), { label: 'model retry' })
+    const button = name => page.getByRole('button', { name, exact: true })
+    await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+    await button('当前记录').click()
+    const editor = page.getByRole('textbox', { name: '向 Codex 发送消息' })
+    await button('Large').click()
+    await page.getByRole('menuitemradio', { name: /Small/ }).click()
+    await editor.fill('先看报告')
+    await editor.press('Enter')
+    const retry = button('重试')
+    await retry.waitFor()
+    const refused = await page.getByText(/暂不可用$/).textContent()
+    await editor.fill('下一句')
+    await button('请求审批').click()
+    await page.getByRole('menuitemradio', { name: /替我审批/ }).click()
+    await button('更换模型').click()
+    await page.getByRole('menuitemradio', { name: /Large/ }).click()
+    await retry.evaluate(target => { target.click(); target.click() })
+    await retry.waitFor({ state: 'detached' })
+    await page.getByText('模拟回复', { exact: true }).waitFor()
+    return {
+      refused, draft: await editor.inputValue(),
+      permission: await page.locator('.conversation-composer-toolbar .composer-permission').textContent(),
+      model: await page.locator('.conversation-composer-toolbar .model').textContent(),
+    }
+  })
 }
 
 export default function register({ check, visit }) {
