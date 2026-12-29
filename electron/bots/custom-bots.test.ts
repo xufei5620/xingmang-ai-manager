@@ -585,21 +585,21 @@ describe('building a bot', () => {
       await described()
     })
 
-    it('is not there for somebody else, nor after the app was really closed', async () => {
-      await described()
+    it('only restores a configured draft for its owner, including after a full restart', async () => {
+      const { draftId, name, request } = await described()
       await service.suspend()
       kit.signIn('8')
       await service.reopen()
       expect(unwrap(await service.getOverview()).draft).toBeNull()
       kit.signIn('7')
-      expect(unwrap(await service.getOverview()).draft).toBeNull()
+      expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, name, request, phase: 'configuring' })
 
-      await described()
       await service.suspend()
       await service.dispose()
       service = start()
       await service.start()
-      expect(unwrap(await service.getOverview()).draft).toBeNull()
+      expect(unwrap(await service.getOverview())).toMatchObject({ companions: [], draft: { draftId, name, request, phase: 'configuring' } })
+      expect(kit.requests).toHaveLength(1)
     })
   })
 
@@ -698,13 +698,101 @@ describe('building a bot', () => {
     expect(unwrap(await service.getOverview()).draft).toBeNull()
   })
 
-  it('forgets an unfinished draft after a restart', async () => {
-    const { draftId } = await described()
+  it('recovers a paid trial without running it again and honors an explicit discard across restarts', async () => {
+    const { draftId, revision, files, result: saved } = await tried(result('对账单'))
+    expect(saved?.outputFiles).toHaveLength(1)
     await service.dispose()
     service = start()
     await service.start()
+    await kit.clock.advance(day)
+    expect(unwrap(await service.getOverview())).toMatchObject({ companions: [], draft: { draftId, revision, files, phase: 'reviewing', result: saved } })
+    unwrap(await service.discardDraft({ draftId }))
+    await service.dispose()
+    service = start()
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
     expect(await service.discardDraft({ draftId })).toMatchObject({ ok: false })
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it.each(['pending', 'saved', 'missing'] as const)('recovers a %s trial reply without a second request on startup', async (reply) => {
+    const draft = await tried()
+    let sent!: () => void
+    const handedOver = new Promise<void>((resolve) => { sent = resolve })
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      sent()
+      return new Promise(() => undefined)
+    }
+    const { draftId, revision } = draft
+    unwrap(await service.tryDraft({ draftId, revision, clientRequestId: requestId(), feedback: '生成文件' }))
+    await handedOver
+    await service.dispose()
+    if (reply !== 'pending') {
+      const store = createBotStore({ userDataPath: kit.userData, storage: kit.storage })
+      const owner = { realmId: 'xm-account', userId: '7' } as const
+      const [bot] = (await store.load(owner)).bots
+      if (!bot?.run) throw new Error('missing trial')
+      const answer = reply === 'saved' ? result('本次结果') : null
+      await store.save(owner, { ...bot, run: { ...bot.run, phase: 'answered', answer } }, () => true)
+    }
+    drafts.clear()
+    answers(result('不应重发'))
+    service = start()
+    await service.start()
+    const recovered = await untilDraft(draftId, (item) => item.phase === 'reviewing' && item.result !== null)
+    expect(kit.requests).toHaveLength(3)
+    if (reply === 'saved') {
+      expect(recovered.result?.outputFiles).toMatchObject([{ name: '本次结果.xlsx' }])
+      expect(recovered.failureMessage).toBeNull()
+    } else {
+      expect(recovered.result).toEqual(draft.result)
+      expect(recovered.failureMessage).toContain('可能已经扣费')
+    }
+  })
+
+  it('keeps a balance rejection with the original description across a cold start', async () => {
+    answers(new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'))
+    const request = '每天看一次销售表'
+    const { draftId } = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    const failed = await untilDraft(draftId, ({ phase }) => phase === 'failed')
+    expect(failed).toMatchObject({ failedAt: 'writing', stopReason: 'insufficient-balance' })
+    await service.dispose()
+    service = start()
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, request, failedAt: 'writing', stopReason: 'insufficient-balance' })
     expect(kit.requests).toHaveLength(1)
+  })
+
+  it('clears the trial balance warning on a successful manual retry', async () => {
+    answers(JSON.stringify({ name: '周报', description: '写周报' }), new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'))
+    const { draftId } = unwrap(await service.describeDraft({ request: '写周报', clientRequestId: requestId() }))
+    const configured = await untilDraft(draftId, ({ phase }) => phase === 'configuring')
+    unwrap(await service.tryDraft({ draftId, revision: configured.revision, clientRequestId: requestId() }))
+    const failed = await untilDraft(draftId, ({ phase }) => phase === 'failed')
+    expect(failed).toMatchObject({ failedAt: 'trying', stopReason: 'insufficient-balance' })
+    await service.dispose()
+    service = start()
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, stopReason: 'insufficient-balance' })
+    expect(kit.requests).toHaveLength(2)
+    answers(JSON.stringify({ type: 'done', blocks: [{ type: 'text', text: '本周总结' }], file: null }))
+    unwrap(await service.tryDraft({ draftId, revision: failed.revision, clientRequestId: requestId() }))
+    const reviewed = await untilDraft(draftId, ({ phase }) => phase === 'reviewing')
+    expect(reviewed).toMatchObject({ stopReason: null, failureMessage: null, result: { kind: 'custom' } })
+    expect(kit.requests).toHaveLength(3)
+  })
+
+  it('keeps the previous result through a rejected regeneration and enables it without a stale pause', async () => {
+    const draft = await tried()
+    answers(new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'))
+    unwrap(await service.tryDraft({ draftId: draft.draftId, revision: draft.revision, clientRequestId: requestId(), feedback: '按商品分组' }))
+    const failed = await untilDraft(draft.draftId, ({ failedAt }) => failedAt === 'trying')
+    await service.dispose()
+    service = start()
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({
+      phase: 'reviewing', result: draft.result, stopReason: 'insufficient-balance', failureMessage: '余额不足',
+    })
+    const enabled = unwrap(await service.enableDraft({ draftId: draft.draftId, revision: failed.revision }))
+    expect(enabled).toMatchObject({ state: 'idle', stopReason: null })
+    expect(kit.requests).toHaveLength(3)
   })
 })
 

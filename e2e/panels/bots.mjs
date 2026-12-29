@@ -51,6 +51,7 @@ function installSetupHost() {
   const listeners = new Set()
   let bot = null
   let removed = null
+  const review = location.search === '?bots-host=review'
   const overview = () => ({
     sessionRevision: 1, companions: bot && bot.state !== 'setup-required' ? [bot] : [],
     needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
@@ -67,6 +68,10 @@ function installSetupHost() {
   const bots = service({
     subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
     getOverview: async () => {
+      if (review) {
+        const { reviewDraft } = await import('/xingmang/panels/fixtures/bots.ts')
+        return ok({ ...overview(), draft: { ...reviewDraft, failedAt: 'trying', stopReason: 'insufficient-balance', failureMessage: '余额不足' } })
+      }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
         const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
@@ -75,6 +80,8 @@ function installSetupHost() {
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
+    tryDraft: record('tryDraft', () => ok(null)),
+    enableDraft: record('enableDraft', () => ok(null)),
     addPreset: record('addPreset', async ({ kind }) => {
       const { newsSetupBot, tidySetupBot } = await import('/xingmang/panels/fixtures/bots.ts')
       const news = { topics: [], sites: [], recommendedSources: { available: false, enabled: false } }
@@ -96,9 +103,12 @@ function installSetupHost() {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(session), subscribe: quiet }),
-    billing: service({ subscribe: quiet }), recovery: service({}),
+    billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
-    domains: { list: async () => ok({ ready: ['bots'], failed: [] }), forSession: () => ({ bots }) },
+    domains: {
+      list: async () => ok({ ready: review ? ['bots', 'payments'] : ['bots'], failed: [] }),
+      forSession: () => ({ bots, payments: service({ subscribe: quiet, getCurrent: async () => ok(null) }) }),
+    },
   }
 }
 
@@ -223,6 +233,18 @@ export default function register({ check, open, visit }) {
     assert.equal(runs[0][1].companionId, companionId)
     assert.ok(runs[0][1].clientRequestId)
   }
+
+  check('bot draft recharge opens billing and leaves the previous result for manual confirmation', async (page) => {
+    await enter(page, 'review')
+    const notice = page.locator('.bots-notice').filter({ hasText: '余额不足' })
+    await clickInSmallWindow(notice.getByRole('button', { name: '充值' }))
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('heading', { name: '余额充值' }).waitFor()
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await button(page, '确认并启用').waitFor()
+    assert.match(await notice.innerText(), /上一次的结果/)
+    assert.deepEqual(await calls(page), [])
+  })
 
   check('bot host picks and changes a folder without starting a run until asked', async (page) => {
     await enter(page)
