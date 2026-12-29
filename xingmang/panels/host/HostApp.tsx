@@ -84,6 +84,7 @@ import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
 import { WaitingForSignIn } from './WaitingForSignIn'
 import { HostWork } from './works/HostWork'
+import { recoveredWorksRequest } from './works/use-work-history'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
 
 export interface HostAppProps {
@@ -1163,14 +1164,19 @@ export function HostApp(props: HostAppProps) {
               onNotify={notify}
             />
           )}
-          {hostState.authenticated && domains && readyDomains.includes('storage') && findSettingsPage(settingsPages, 'privacy') && (
+          {hostState.authenticated && domains && readyDomains.includes('storage') && (
             // 每个账号的素材文件夹是分开的，换了人重新提一次。
             <StorageNotice
               key={`storage:${owner ?? 'signed-out'}`}
               storage={domains.storage}
-              quiet={openSettings !== null}
+              sessionRevision={hostState.sessionRevision}
+              quiet={openSettings !== null || !findSettingsPage(settingsPages, 'privacy')}
               showToast={showToast}
               onOpen={() => openSection('privacy')}
+              onRecovered={works && workingFeatures.has('apps') ? () => followNotice('page', () => {
+                recoveredWorksRequest.ask(place.scope)
+                openPage('apps', 'sidebar')
+              }) : undefined}
             />
           )}
           {windowPrompts(<>{pageText.question}{installLogin.question}{settingsText.question}</>)}

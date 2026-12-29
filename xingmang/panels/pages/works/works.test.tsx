@@ -29,6 +29,13 @@ describe('work page', () => {
     expect(drawWork()).not.toContain('继续编辑')
   })
 
+  it('offers save as only for an opened historical image or video', () => {
+    expect(drawWork({ onSaveAs: doNothing })).toContain('另存为')
+    expect(drawWork()).not.toContain('另存为')
+    expect(drawWork({ onSaveAs: doNothing, state: { status: 'opening' } })).not.toContain('另存为')
+    expect(drawWork({ onSaveAs: doNothing, state: { status: 'failed', message: '读取失败' } })).not.toContain('另存为')
+  })
+
   it('takes the view away when the work could not be opened and offers another try', () => {
     const markup = drawWork({ state: { status: 'failed', message: '作品文件已移动或删除' } })
     expect(markup).not.toContain('data-testid="view"')

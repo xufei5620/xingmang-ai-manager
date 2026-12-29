@@ -18,6 +18,7 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
   const business = {
     recoveryMedia: {},
     recovery: {
+      onDelivered: vi.fn((_userId: number, _listener: (id: string) => void) => vi.fn()),
       takeOver: vi.fn(options.takeOver ?? (async () => report)),
       chooseFirstRoot: vi.fn(),
       mediaRoots: {
@@ -49,6 +50,33 @@ afterEach(() => {
 })
 
 describe('storage domain', () => {
+  it('continues fetching if the recovery notice subscription is unavailable', async () => {
+    const f = fixture()
+    f.business.recovery.onDelivered.mockImplementationOnce(() => { throw new Error('unavailable') })
+    await vi.waitFor(() => expect(f.business.unsavedImages.flush).toHaveBeenCalledExactlyOnceWith(7))
+    expect(f.business.videoService.resumeUser).toHaveBeenCalledExactlyOnceWith(7)
+    f.runtime.dispose?.()
+  })
+
+  it('counts only distinct delivered items and ignores late receipts after logout', async () => {
+    const f = fixture()
+    await vi.waitFor(() => expect(f.business.unsavedImages.flush).toHaveBeenCalledOnce())
+    const watch = f.business.recovery.onDelivered
+    expect(watch).toHaveBeenCalledExactlyOnceWith(7, expect.any(Function))
+    const notify = watch.mock.calls[0][1]
+    expect(JSON.stringify(f.events)).not.toContain('recoveredWorks')
+    notify('delivered-1')
+    notify('delivered-1')
+    expect(f.events.at(-1)).toMatchObject({ snapshot: { recoveredWorks: 1, waitingWorks: 0 } })
+    expect(JSON.stringify(f.events)).not.toContain('delivered-1')
+    f.setLease(null)
+    f.runtime.accountChanged?.({ previous: { siteId: 'xm', userId: 7, sessionRevision: 1 }, lease: null, userChanged: true })
+    expect(watch.mock.results[0].value).toHaveBeenCalledOnce()
+    notify('delivered-2')
+    expect(f.events.at(-1)).toMatchObject({ type: 'account-scope-reset', lease: null })
+    f.runtime.dispose?.()
+  })
+
   it('refuses missing, extra and malformed fields', () => {
     const { chooseFolder, useExistingFolder } = storageDomain.methods
     const placeId = '00000000-0000-4000-8000-000000000000'

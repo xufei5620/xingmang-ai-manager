@@ -276,6 +276,7 @@ function mediaFolder(context: VaultContext, directories: readonly string[], want
         context.assertCurrent()
         results.set(row.id, {
           kind: row.kind, id: row.id, state: 'ready', title: vaultLabel(row.name, title),
+          recordedAt: Date.parse(row.date) || 0,
           preview: row.extension.toUpperCase() + ' · ' + Math.ceil(size / 1024) + ' KB',
         })
       } catch (error) {
@@ -346,7 +347,9 @@ export function createVaultLibrary(context: VaultContext, wanted?: string) {
       folder = mediaFolder(context, [path.join(output, owner)], wanted)
     }
     context.assertCurrent()
-    return { workflow, folder, archived: typeof raw.archivedAt === 'string' }
+    const date = typeof raw.updatedAt === 'string' ? raw.updatedAt : raw.createdAt
+    const recordedAt = typeof date === 'string' && date.length <= 40 ? Date.parse(date) || 0 : 0
+    return { workflow, folder, archived: typeof raw.archivedAt === 'string', recordedAt }
   }
 
   // A damaged project gets a placeholder in the project list. It must not
