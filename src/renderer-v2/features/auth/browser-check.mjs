@@ -874,6 +874,26 @@ for (const mode of ['login', 'register']) {
   })
 }
 
+test('a guest guide copy cannot overwrite the identity copied in Help after a late approval', async () => {
+  const page = await open('guest=1&existing=1&codexLaunchFailure=generic', true)
+  try {
+    await pendingGuestGuideCopy(page)
+    await page.getByTestId('guide-help').click()
+    const help = page.getByTestId('support-dialog')
+    const identity = await help.getByTestId('support-identity-line').innerText()
+    const failure = await help.getByTestId('support-last-failure').innerText()
+    await help.getByTestId('support-identity').getByRole('button', { name: '复制' }).click()
+    await page.evaluate(() => window.guideChecks[1](true))
+    await page.locator('.xm-toasts .xm-toast').filter({ hasText: '已复制，请发送给客服' }).waitFor()
+    await page.keyboard.press('Escape')
+    await help.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.guideChecks[0](true))
+    assert.deepEqual(await page.evaluate(() => window.guideWrites), [identity + '\n' + failure])
+    assert.equal(await page.getByTestId('guide-copy-support-status').count(), 0)
+    assert.equal(await page.getByTestId('guide-copy-support').isEnabled(), true)
+  } finally { await page.close() }
+})
+
 test('copying the first task supersedes a guest guide copy before a late approval', async () => {
   const page = await open('guest=1&existing=1&codexLaunchFailure=generic', true)
   try {
@@ -907,13 +927,14 @@ test('a guest guide copy omits the Codex sending advice while checking and after
   } finally { await page.close() }
 })
 
-for (const action of ['retry', 'back']) {
+for (const action of ['retry', 'back', 'exit-support']) {
   test('a pending guide copy cannot write after ' + action, async () => {
     const page = await open('scenario=guide&auto=1&switchable=1&oddFail=1')
     try {
       await pendingGuideCopy(page)
       await page.getByTestId('guide-' + action).click()
-      await page.locator(action === 'retry' ? '[data-guide-step="connect"]' : '[data-guide-step="choose"]').waitFor()
+      if (action === 'exit-support') assert.equal((await calls(page)).at(-1).method, 'exit')
+      else await page.locator(action === 'retry' ? '[data-guide-step="connect"]' : '[data-guide-step="choose"]').waitFor()
       await page.evaluate(() => window.guideChecks[0](true))
       assert.deepEqual(await page.evaluate(() => window.guideWrites), [])
       assert.equal(await page.getByTestId('guide-copy-support-status').count(), 0)

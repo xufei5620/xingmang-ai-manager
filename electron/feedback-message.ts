@@ -28,10 +28,14 @@ export function isFeedbackMessageType(value: unknown): value is FeedbackMessageT
 
 export const missingFeedbackDescription = '隐私检查后未能保留问题内容，请去掉敏感信息后重新描述'
 
-const feedbackMask = /\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|IP|ABSOLUTE_PATH|CODEX_HOME|已隐去)\]|\[文件\](?:\.[a-z0-9]{1,8})?|%USERPROFILE%|[\p{L}\p{N}._%+-]\*{3}@[\p{L}\p{N}.-]+|\*{3,}|~(?=[\\/])/iu
-const feedbackHeading = /^(?:(?:问题|留言|反馈)(?:描述|内容|标题|反馈)?|描述|联系方式|(?:电子)?邮箱|账号|标题|遇到问题|充值与账单|功能建议|其他)$/
+// 主目录本身也会被换成 ~。「忘记密码~」仍能留下前面的求助；
+// 「忘记密码：账号 …」里的冒号随邮箱字段一起去掉，避免把求助当作密码赋值。
+const feedbackMask = /\[(?:REDACTED(?:_URL|_EMAIL)?|USER|MEDIA|TRUNCATED|IP|ABSOLUTE_PATH|CODEX_HOME|已隐去)\]|\[文件\](?:\.[a-z0-9]{1,8})?|%USERPROFILE%|(?:：[ \t]*账号[ \t]+)?[\p{L}\p{N}._%+-]\*{3}@[\p{L}\p{N}.-]+|\*{3,}|~/iu
+const feedbackHeading = /^(?:(?:问题|留言|反馈)(?:描述|内容|标题|反馈)?|描述|联系方式|标题|遇到问题|充值与账单|功能建议|其他)$/
+const contactHeading = /^(?:(?:用户|客户|登录|注册|绑定|联系)?(?:电子)?(?:邮箱(?:地址)?|账号|账户|手机(?:号(?:码)?)?|电话(?:号码)?)|e[-_ ]?mail(?:[ _-]?address)?|(?:phone|mobile)(?:[ _-]?number)?|account)$/i
 const credentialHeading = /^(?:(?:用户|客户|账号|账户|设备|手机|短信|邮件|邮箱|登录|注册|安全|身份|动态|图形|(?:忘记|找回|重置|修改)(?:密码)?|确认|重复|当前|原|新|旧|API ?)(?:的)?)*(?:验证码|密码|授权码|令牌|密钥|API Key|Access Token|Refresh Token|Basic)$/i
-const passwordRequest = /^(?:忘记|找回|重置|修改)密码$/
+const englishCredentialHeading = /^(?:(?:verification|auth(?:orization)?|login|recovery) code|(?:user|current|new|old|login) password|(?:api|auth|bearer|id) token)$/i
+const credentialRequest = /^(?:忘记|找回|重置|修改)(?:(?:登录)?密码|密钥)$/
 
 /** 标题、附件和联系方式都不能替代客户写的问题。只剩字段名和遮盖记号时提醒客户换句话写。 */
 export function hasFeedbackDescription(description: string): boolean {
@@ -41,9 +45,9 @@ export function hasFeedbackDescription(description: string): boolean {
     // 保留紧跟本句的赋值符。「忘记密码，邮箱：…」里只有邮箱是字段名。
     for (const clause of part.match(/[^\r\n，。！？；、,;!?：:=&·]+[：:=]?/g) ?? []) {
       const label = clause.match(/[\p{L}\p{N}]+(?:[_.-][\p{L}\p{N}]+)*/gu)?.join(' ').replace(/^(?:关于|有关|我的)\s*/, '')
-      if (!label || feedbackHeading.test(label)) continue
-      if (passwordRequest.test(label) && !/[：:=]$/.test(clause)) return true
-      if (credentialHeading.test(label)) continue
+      if (!label || feedbackHeading.test(label) || contactHeading.test(label)) continue
+      if (credentialRequest.test(label) && !/[：:=]$/.test(clause)) return true
+      if (credentialHeading.test(label) || englishCredentialHeading.test(label)) continue
       // 字段名规则按后缀匹配。只用它识别单个标识符，不能把「收不到验证码」或英文句子也当成字段名。
       if (/^[\w.-]+$/.test(label) && isSensitiveFieldName(label)) continue
       return true

@@ -158,6 +158,11 @@ describe('redactCrashText', () => {
     expect(redactCrashText('/app/node_modules/@iarna/toml/index.js', ''))
       .toBe('/app/node_modules/@iarna/toml/index.js')
   })
+
+  it('keeps a prerelease pin alongside an actual address in the same crash message', () => {
+    const pin = '@openai/codex@1.0.0-beta.rc'
+    expect(redactCrashText(pin + ' customer@1.0.0-beta.rc', '')).toBe(pin + ' [REDACTED_EMAIL]')
+  })
 })
 
 describe('parseCrashReportDsn', () => {
@@ -186,6 +191,28 @@ describe('parseCrashReportDsn', () => {
 })
 
 describe('parseCrashStackFrames', () => {
+  it('preserves short public labels in diagnostic logs and stack frames but still checks their decoded values', () => {
+    const labels = [
+      'fileSystems', 'diskSystems', 'SiteSystems', 'SystemItems', 'fileListType', 'InstallCalls',
+      'all-file', 'big-file', 'end-file', 'all-disk', 'big-disk', 'allCalls', 'allCells', 'allTells', 'allSells',
+      '5050505050', '3132333435', '2031323334', '202630405060',
+    ]
+    const context = { userHome: runtime.homeDirectory, codexHome: '', identityNames: [], secrets: [] }
+    const guard = privacy.createBundleRedactor(context)
+    const stack = labels.map((label) => '    at ' + label + ' (xingmang://app/assets/view.js:7:12)').join('\n')
+    const frames = parseCrashStackFrames(stack, runtime.homeDirectory)
+    expect.soft(frames.map((frame) => frame.function).reverse()).toEqual(labels)
+    for (const label of labels) {
+      expect.soft(guard.text(label), label).toBe(label)
+      expect.soft(guard.isClean(label), label).toBe(true)
+      const decoded = Buffer.from(label, /^\d+$/.test(label) ? 'hex' : 'base64url').toString()
+      const protectedGuard = privacy.createBundleRedactor({ ...context, secrets: [decoded] })
+      expect(protectedGuard.text(label), label).toBe('[REDACTED]')
+      expect(protectedGuard.isClean(label), label).toBe(false)
+      expect(guard.text('token=' + label)).toBe('token=[REDACTED]')
+    }
+  })
+
   it('masks a wrapped multiline value before extracting any apparent frame from it', () => {
     const stack = [
       '{\\"password\\":\\"test',
@@ -390,6 +417,30 @@ describe('buildCrashReportEvent', () => {
       }, { ...runtime, homeDirectory: 'C:\\Users\\' + account }, fixedNow)
       expect(event.release).toBe(runtime.release)
       expect(event.dist).toBe(runtime.dist)
+    }
+  })
+
+  it.each(['1.0.0-beta.rc', '1.0.0-rc.final'])('keeps the exact source map release for prerelease %s', (appVersion) => {
+    const release = crashReportRelease(appVersion)
+    const event = buildCrashReportEvent({ mechanism: 'main-error', source: 'main', error: '读取失败' },
+      { ...runtime, appVersion, release }, fixedNow, 'abcdef')
+    expect(event.release).toBe(release)
+    expect(buildCrashReportEnvelope(event, fixedNow)).toContain(release)
+  })
+
+  it('keeps development frames usable when the machine is named app', () => {
+    const names = vi.spyOn(identity, 'readReportIdentityNames').mockReturnValue(['app'])
+    try {
+      const error = { message: 'app 读取失败', stack: '    at save (C:\\Users\\yoyo\\app\\dist-electron\\config-files.js:5:6)' }
+      const event = buildCrashReportEvent({ mechanism: 'main-error', source: 'main', error },
+        { ...runtime, environment: 'development' }, fixedNow, 'abcdef')
+      expect(event.exception.values[0].value).toBe('[USER] 读取失败')
+      expect(event.exception.values[0].stacktrace?.frames[0]).toMatchObject({
+        filename: '%USERPROFILE%\\[USER]\\dist-electron\\config-files.js', function: 'save', lineno: 5, colno: 6,
+      })
+      expect(buildCrashReportEnvelope(event, fixedNow)).not.toContain('yoyo')
+    } finally {
+      names.mockRestore()
     }
   })
 

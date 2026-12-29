@@ -474,6 +474,24 @@ describe('maskEmailAddresses', () => {
     }
   })
 
+  it('keeps only complete faults for the matching control, with no assigned or quoted values', () => {
+    fc.assert(fc.property(fc.constantFrom(
+      ['API Key: ', '无法新建'], ['API Key：', '无法新建'], ['验证码：', '提示已过期'], ['密钥：', '额度用完了'],
+    ), fc.nat(), ([label, problem], n) => {
+      expect(redactSecretPatterns(label + problem)).toBe(label + problem)
+      expect(isSecretFree(label + problem)).toBe(true)
+      for (const value of [problem + n, '"' + problem + '"', '示例内容', problem + '=fixtureValue']) {
+        expect(redactSecretPatterns(label + value)).toBe(label + '[REDACTED]')
+        expect(isSecretFree(label + value)).toBe(false)
+      }
+      const assignment = label.replace(/[：:] ?$/, '=') + problem
+      expect(isSecretFree(assignment)).toBe(false)
+    }))
+    for (const text of ['密钥：登录失败', '密码：无法新建', '忘记密码：账号', '忘记密码：账号123 abc@qq.com', '忘记密码=账号 abc@qq.com']) {
+      expect(redactSecretPatterns(text)).toContain('[REDACTED]')
+    }
+  })
+
   it('keeps multi-sentence control failures but never accepts an arbitrary continuation as safe', () => {
     fc.assert(fc.property(fc.constantFrom('重置密码', '验证码', 'API Key'), fc.nat(), (label, n) => {
       const problem = label + '：点击发送后没有反应。等了几分钟还是没收到。'
@@ -514,6 +532,19 @@ describe('maskEmailAddresses', () => {
       '[REDACTED]@git.example.invalid',
     ]) {
       expect(maskEmailAddresses(text)).toBe(text)
+    }
+  })
+
+  it('distinguishes product and scoped prerelease pins from addresses with version-like domains', () => {
+    for (const version of ['1.0.0-beta.rc', '1.0.0-rc.final']) {
+      for (const pin of ['xingmang-ai-manager@' + version, 'npm install @openai/codex@' + version]) {
+        expect.soft(maskEmailAddresses(pin)).toBe(pin)
+        expect.soft(isSecretFree(pin)).toBe(true)
+      }
+      for (const address of ['customer@' + version, 'xingmang-ai-manager@' + version + '.example', 'codex@' + version]) {
+        expect(maskEmailAddresses(address, '[REDACTED_EMAIL]')).toBe('[REDACTED_EMAIL]')
+        expect(isSecretFree(address)).toBe(false)
+      }
     }
   })
 

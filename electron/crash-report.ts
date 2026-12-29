@@ -10,6 +10,7 @@ import {
   SECRET_FIELD_NAME,
   escapedQuoteMark,
   hideRestOfEscapedQuotedValues,
+  isPublicPrereleasePin,
   maskEmailAddresses,
   redactSecretPatterns,
 } from './redaction-patterns'
@@ -155,7 +156,8 @@ function redactCrashEmailAddresses(value: string): string {
   let cursor = 0
   let match = findCrashEmailAddress(value, cursor)
   while (match) {
-    output += `${value.slice(cursor, match.index)}[REDACTED_EMAIL]`
+    const shown = isPublicPrereleasePin(value, match.index, match[0]) ? match[0] : '[REDACTED_EMAIL]'
+    output += value.slice(cursor, match.index) + shown
     cursor = match.index + match[0].length
     match = findCrashEmailAddress(value, cursor)
   }
@@ -199,7 +201,7 @@ function createCrashFieldRedactor(homeDirectory: string, personal = crashReportG
     const text = redactWrappedSecrets(value, { redactPlain, hideAllPacked: true })
     // Keep the project's source paths useful without exempting the whole
     // frame from identity, path and credential checks.
-    const localApp = sourceFrame && /^((?:~|%USERPROFILE%)[\\/]app[\\/])((?:(?:dist(?:-electron)?|node_modules)[\\/](?:[\w@.$-]+[\\/])*)?[\w$.-]+\.[cm]?js)$/i.exec(text)
+    const localApp = sourceFrame && /^((?:~|%USERPROFILE%)[\\/])(app[\\/](?:(?:dist(?:-electron)?|node_modules)[\\/](?:[\w@.$-]+[\\/])*)?[\w$.-]+\.[cm]?js)$/i.exec(text)
     const shown = localApp
       ? localApp[1] + personal.text(localApp[2], Number.POSITIVE_INFINITY)
       : personal.text(text, Number.POSITIVE_INFINITY)

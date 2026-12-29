@@ -248,6 +248,16 @@ function isSafeReportField(text: string): boolean {
   return !remainingDrivePath.test(restoreSeparators(text)) && redactParameters(text) === text
 }
 
+// Keep dynamic property names as well as string values. A typed counter or
+// boolean is not a login name, even inside a nested log detail. The complete
+// serialized output is still checked separately for credentials and paths.
+function identityFields(field: unknown): unknown {
+  if (typeof field === 'string') return field
+  if (Array.isArray(field)) return field.map(identityFields)
+  if (!field || typeof field !== 'object') return ''
+  return Object.entries(field).map(([key, value]) => [key, identityFields(value)])
+}
+
 export function createBundleRedactor(context: BundleRedactionContext): BundleRedactor {
   const secrets = [...new Set(context.secrets.map((entry) => entry.trim()).filter((entry) => entry.length >= 3))]
   const homeName = context.userHome.split(/[\\/]+/).filter(Boolean).at(-1) ?? ''
@@ -351,7 +361,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     // A local name like "status" must not invalidate the schema. Only the
     // identity check is scoped to data supplied by the formatter. Credentials,
     // paths, network data and encoded content still cover the whole output.
-    if (fields && !isClean(JSON.stringify(fields.filter((field) => typeof field !== 'number')))) return false
+    if (fields && !isClean(JSON.stringify(identityFields(fields)))) return false
     if (!isSecretFree(value, isSafeReportField) || gluedLabelLeft.test(value) || redactReportNetwork(value) !== value) return false
     // JSON 会再包一层转义。逐层检查而不把解开的内容写回成品。
     const unescaped = value.replaceAll('\\\\', '\\')

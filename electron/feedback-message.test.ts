@@ -1,8 +1,37 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { createBundleRedactor } from './diagnostic-bundle/redactor'
 import { buildFeedbackMessage, feedbackMessageTypes, hasFeedbackDescription, isFeedbackMessageType } from './feedback-message'
 
 describe('hasFeedbackDescription', () => {
+  const redactor = createBundleRedactor({
+    userHome: '/home/fixture', codexHome: '/home/fixture/.codex', identityNames: [], secrets: ['fixtureValue'],
+  })
+
+  it.each([
+    'API Key: 无法新建', 'API Key：无法新建', '验证码：提示已过期', '密钥：额度用完了',
+    '忘记登录密码 abc@qq.com', '忘记密码：账号 abc@qq.com', '重置密钥 abc@qq.com',
+    '忘记密码！abc@qq.com', '忘记密码~ abc@qq.com', '忘记密码~',
+  ])('retains the support request after filtering %s', (text) => {
+    const shown = redactor.text(text)
+    expect(shown).toBe(text.replace('abc@qq.com', 'a***@qq.com'))
+    expect(redactor.isClean(shown)).toBe(true)
+    expect(hasFeedbackDescription(shown)).toBe(true)
+  })
+
+  it.each([
+    '/home/fixture', '问题描述：/home/fixture', '/home/fixture/.codex', '/home/fixture/private.txt',
+    '账号：abc@qq.com', '邮箱地址：abc@qq.com', 'Email: abc@qq.com', '手机号码：fixtureValue',
+    '手机号：fixtureValue', 'Phone number: fixtureValue', 'Verification code: fixtureValue',
+    '登录密码：fixtureValue', '授权码：fixtureValue', '令牌：fixtureValue', 'API Key: fixtureValue',
+    '忘记登录密码：fixtureValue', '忘记密码：fixtureValue abc@qq.com', '重置密钥=fixtureValue',
+  ])('rejects a field or path alone after filtering %s', (text) => {
+    const shown = redactor.text(text)
+    expect(shown).not.toMatch(/fixture|abc@/)
+    expect(hasFeedbackDescription(shown)).toBe(false)
+    expect(hasFeedbackDescription('一直无法登录，' + shown)).toBe(true)
+  })
+
   it.each(['忘记密码', '找回密码', '重置密码', '修改密码'])('distinguishes a request for %s from a masked assignment', (request) => {
     for (const suffix of ['', '~', ' a***@example.invalid', '，邮箱：[REDACTED_EMAIL]', '，账号：[USER]']) {
       expect(hasFeedbackDescription(request + suffix), suffix).toBe(true)
@@ -40,7 +69,8 @@ describe('hasFeedbackDescription', () => {
 
   it('recognizes a surviving problem on either side of masked fields with random inputs', () => {
     const field = fc.constantFrom('关于验证码：', '登录验证码：', '问题描述：', '令牌：', 'API Key: ', 'password=', '')
-    const mask = fc.constantFrom('[REDACTED]', '[REDACTED_URL]', '[REDACTED_EMAIL]', '[已隐去]', '[CODEX_HOME]', '[IP]', '[USER]', '[MEDIA]', '[TRUNCATED]')
+    const mask = fc.constantFrom('[REDACTED]', '[REDACTED_URL]', '[REDACTED_EMAIL]', '[已隐去]', '[CODEX_HOME]', '[IP]', '[USER]', '[MEDIA]', '[TRUNCATED]',
+      '[ABSOLUTE_PATH]', '[文件].txt', '%USERPROFILE%', '~', 'a***@qq.com')
     fc.assert(fc.property(fc.array(fc.tuple(field, mask, fc.constantFrom('\n', '，', '；', ' ')), { minLength: 1 }), (entries) => {
       const text = entries.flat().join('')
       expect(hasFeedbackDescription(text)).toBe(false)

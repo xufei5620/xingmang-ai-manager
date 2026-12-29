@@ -406,11 +406,23 @@ describe('RuntimeLogStore', () => {
     expect(fs.readFileSync(store.filePath + '.1', 'utf8') === archive).toBe(true)
   })
 
-  it.each([8192, 8193])('retains the specific code and cause from a %i-character installer response', async (length) => {
-    const store = createStore()
-    const response = { message: '安装失败', error: { code: 'ENOSPC', message: '磁盘空间不足' }, padding: '' }
+  const dependencies = '依赖清单' + '字'.repeat(8_240)
+  function paddedResponse(length: number, first: boolean): string {
+    const failure = { message: '安装失败', error: { code: 'ENOSPC', message: '磁盘空间不足' } }
+    const response = first ? { padding: '', ...failure } : { ...failure, padding: '' }
     response.padding = '字'.repeat(length - JSON.stringify(response).length)
-    const message = JSON.stringify(response)
+    return JSON.stringify(response)
+  }
+
+  it.each([
+    ['trailing padding at 8192', paddedResponse(8192, false)],
+    ['trailing padding at 8193', paddedResponse(8193, false)],
+    ['leading padding at 8192', paddedResponse(8192, true)],
+    ['leading padding at 8193', paddedResponse(8193, true)],
+    ['a long inner message', JSON.stringify({ message: '安装失败，磁盘空间不足', error: { code: 'ENOSPC', message: dependencies } })],
+    ['a long outer message', JSON.stringify({ message: dependencies, error: { code: 'ENOSPC', message: '磁盘空间不足' } })],
+  ])('retains the specific code and cause from an installer response with %s', async (_, message) => {
+    const store = createStore()
     const archive = JSON.stringify({
       id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'error', source: 'install', event: 'failed', message, detail: null,
     })
@@ -421,15 +433,20 @@ describe('RuntimeLogStore', () => {
     expect(entries).toHaveLength(2)
     for (const row of entries) {
       expect(row.message.length).toBeLessThanOrEqual(8192)
+      if (message.length === 8192) expect(row.message === message).toBe(true)
       expect(row.message).toContain('ENOSPC')
       expect(row.message).toContain('磁盘空间不足')
     }
     const { redactor } = request
+    const listed = presentLogEntries(entries, redactor)
+    expect(listed.every((row) => row.message.length <= 301)).toBe(true)
+    const exported = buildLogExport(entries, redactor)
+    expect(exported.split('\n').every((line) => line.length <= 601)).toBe(true)
     for (const text of [
       (await request.capture(600, 2_000_000)).text,
       await store.feedbackReport(),
-      JSON.stringify(presentLogEntries(entries, redactor)),
-      buildLogExport(entries, redactor),
+      JSON.stringify(listed),
+      exported,
       (await store.captureFeedbackReport(600, 200_000, (row) => describeBundleLogEntry(row, redactor))).text,
     ]) {
       expect(text.match(/ENOSPC/g)).toHaveLength(2)
@@ -437,6 +454,21 @@ describe('RuntimeLogStore', () => {
     }
     expect(fs.readFileSync(store.filePath, 'utf8')).toMatch(/ENOSPC.*磁盘空间不足/)
     expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(archive)
+  })
+
+  it('rechecks text assembled from separate installer fields before the list or export can clip it', () => {
+    const redactor = redaction.createBundleRedactor({
+      userHome: '/Users/tester', codexHome: '/Users/tester/.codex', identityNames: [], secrets: ['LMARK assembledFixture'],
+    })
+    const message = JSON.stringify({ padding: '字'.repeat(780), error: { code: 'LMARK', message: 'assembledFixture 磁盘空间不足' } })
+    const entries: RuntimeLogEntry[] = [{
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'error', source: 'install', event: 'failed', message, detail: null,
+    }]
+    for (const text of [presentLogEntries(entries, redactor)[0].message, buildLogExport(entries, redactor)]) {
+      expect(text).toContain('磁盘空间不足')
+      expect(text).not.toMatch(/LMARK|assembledFixture/)
+      expect(redactor.isClean(text)).toBe(true)
+    }
   })
 
   it('does not replace the rest of a diagnostic with a code when there is no message field', () => {
