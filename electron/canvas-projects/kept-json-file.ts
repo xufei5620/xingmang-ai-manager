@@ -137,6 +137,7 @@ function backupRenameProblem(error: unknown): string {
  */
 export async function writeKeptJson<T>(
   file: string, value: T, format: KeptJsonFormat<T>, assertCurrent: () => void,
+  backupVersion: 'previous' | 'current' = 'previous',
 ): Promise<void> {
   const text = JSON.stringify(value)
   if (Buffer.byteLength(text) > format.maximumBytes) throw new Error(`${format.label}超过了能存的大小`)
@@ -144,7 +145,7 @@ export async function writeKeptJson<T>(
   ensureRecoveryDirectory(path.dirname(file))
   const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
   const present = await readSource(file, format)
-  if (present === text) return
+  if (present === text && backupVersion === 'previous') return
   const reading = typeof present === 'string' ? format.read(present) : present
   if (reading.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
 
@@ -177,7 +178,7 @@ export async function writeKeptJson<T>(
     })
   }
 
-  if (reading.state === 'ready' && typeof present === 'string') {
+  if (backupVersion === 'previous' && reading.state === 'ready' && typeof present === 'string') {
     await replace(backup, present, previous.state === 'ready', backupBefore)
   }
   if (typeof present !== 'string' && present.state === 'damaged' && present.recoverable) {
@@ -191,8 +192,11 @@ export async function writeKeptJson<T>(
         if (localPathPresentSync(target)) throw new Error(`${format.label}没有存上`)
       },
     })
-    return replace(file, text, true, before)
+    await replace(file, text, true, before)
+  } else {
+    if (reading.state === 'damaged') setAside(file, format.label, before, assertCurrent, 'damaged')
+    await replace(file, text, reading.state === 'ready', before)
   }
-  if (reading.state === 'damaged') setAside(file, format.label, before, assertCurrent, 'damaged')
-  await replace(file, text, reading.state === 'ready', before)
+  // 付费重试在下一次写盘前就会发出去。两份都记下这次的编号以后，调用方才能发。
+  if (backupVersion === 'current') await replace(backup, text, previous.state === 'ready', backupBefore)
 }
