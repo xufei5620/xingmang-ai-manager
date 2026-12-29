@@ -1500,6 +1500,43 @@ describe('teamwork checks', () => {
     const done = await until(world, ({ status }) => status === 'completed')
     expect(done.tasks[0].hasPendingNote).toBeFalsy()
     expect(rounds(world, 'work')).toHaveLength(1)
+
+    // 已经忽略的要求留在记录里，以后追问时不再交给做的人和检查的人。
+    const before = world.turns.length
+    world.control.behave = behaveWell(null, { message: (turn) => turn.finish({ reply: '已转告', tasks: [1] }) })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'later-note', text: '只修改主标题' }))
+    const handed = () => world.turns.slice(before).map(({ prompt }) => prompt).filter((prompt) => !prompt.includes('只选序号'))
+    const again = await until(world, ({ status }) => status === 'completed' && handed().length >= 3)
+    const later = handed()
+    expect(later.some((prompt) => prompt.includes('只修改主标题'))).toBe(true)
+    for (const prompt of later) expect(prompt).not.toMatch(/补上日期|补上地点/)
+    expect(JSON.stringify(again)).toContain('补上地点')
+  })
+
+  it('still carries a request that was already done, and only leaves out the ignored one', async () => {
+    const review = gate()
+    const world = create(behaveWell(plan({}), {
+      review: async (turn) => { await review.pass(); turn.finishRaw('无法核对') },
+      message: (turn) => turn.finish({ reply: '已转告', tasks: [1] }),
+    }))
+    const { teamworkId } = await start(world)
+    await review.reached
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'ignored', text: '补上日期' }))
+    await until(world, ({ tasks }) => tasks[0].customerNote === '补上日期')
+    review.open()
+    const paused = await until(world, ({ tasks }) => tasks[0].status === 'needs-decision')
+    unwrap(await world.domain.actOnTask({ teamworkId, taskId: 't1', revision: paused.revision, action: { kind: 'accept-without-note' } }))
+    await until(world, ({ status }) => status === 'completed')
+    world.control.behave = behaveWell(null, { message: (turn) => turn.finish({ reply: '已转告', tasks: [1] }) })
+    const carrying = (text: string) => world.turns.filter(({ prompt }) => prompt.includes(text) && !prompt.includes('只选序号'))
+    for (const [clientRequestId, text] of [['blue', '标题用蓝色'], ['title-only', '只修改主标题']] as const) {
+      unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId, text }))
+      await until(world, ({ status }) => status === 'completed' && carrying(text).length >= 2)
+    }
+    for (const { prompt } of carrying('只修改主标题')) {
+      expect(prompt).toContain('标题用蓝色')
+      expect(prompt).not.toContain('补上日期')
+    }
   })
 
   it('returns the work to the same provider twice and then asks the customer', async () => {

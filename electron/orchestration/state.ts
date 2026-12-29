@@ -66,6 +66,10 @@ export interface StoredTask {
   partialText?: string
   notes: string[]
   noteWaiting: boolean
+  /** 前几条补充已经带给做的人、而且那一轮做完了。 */
+  notesDone?: number
+  /** 客户点了「忽略补充并采用」的是第几条。原话留在记录里，以后不再当成要求交出去。 */
+  ignoredNotes?: number[]
   /** 主进程自己看到它改过的，不靠 AI 说。 */
   changed: string[]
   /** 从本次要求开始计，继续、退回和检查沿用。changed 是整组历史，不能拿来回答这次改了什么。 */

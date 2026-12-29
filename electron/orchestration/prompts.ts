@@ -66,15 +66,21 @@ function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[
   return [material('前面几项的结果', lines.join('\n')), ...answerMaterials(earlier)]
 }
 
+/** 还算数的补充。客户点过忽略的只留在记录里。 */
+function standingNotes(task: StoredTask): ReadonlyArray<string> {
+  return task.notes.filter((_note, index) => !task.ignoredNotes?.includes(index))
+}
+
 function describeTask(team: StoredTeamwork, task: StoredTask, includeEarlier = true): string {
   const { plan } = task
+  const notes = standingNotes(task)
   return [
     `任务：${plan.title}`,
     `目标：${plan.goal}`,
     `要求：\n${plan.requirements.map((item) => `- ${item}`).join('\n')}`,
     ...plan.reads.length > 0 ? [`会用到的文件：${plan.reads.join('、')}`] : [],
     plan.writes.length > 0 ? `要新建或修改的文件：${plan.writes.map(({ relative }) => relative).join('、')}` : '',
-    ...task.notes.length > 0 ? [material('客户后来补充的', task.notes.join('\n'))] : [],
+    ...notes.length > 0 ? [material('客户后来补充的', notes.join('\n'))] : [],
     ...includeEarlier ? describeEarlierResults(team, task) : [],
     material('整件事的由来', team.request),
   ].filter(Boolean).join('\n\n')
@@ -139,7 +145,7 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
   if (purpose === 'note' || task.noteWaiting) {
     // 新对话和从头重试时，describeTask 已把补充原文带上。
-    if (!fresh && purpose !== 'work') parts.push(material('客户后来补充的', task.notes.join('\n')))
+    if (!fresh && purpose !== 'work') parts.push(material('客户后来补充的', standingNotes(task).join('\n')))
     parts.push('请一并落实客户的补充要求，其余的不要动。')
   }
   parts.push(describeResultFormat(task, blockId))
