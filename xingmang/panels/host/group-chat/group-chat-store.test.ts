@@ -372,6 +372,18 @@ describe('the group chat page on real data', () => {
     expect(stop).not.toHaveBeenCalled()
   })
 
+  it.each([true, false])('takes the adoption notice back when the customer leaves the page, with others still working: %s', async (others) => {
+    const adopted = later({ adoption: { ...ref, ...(others ? { stopOthersId: 'abcdef123456' } : {}) } })
+    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted) }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    const notice = toasts.at(-1)
+    expect(notice?.actionLabel).toBe(others ? '停下其他 AI' : '撤销')
+    expect(notice?.signal?.aborted).toBe(false)
+    live.dispose()
+    expect(notice?.signal?.aborted).toBe(true)
+  })
+
   it('asks again when the files changed after the customer agreed', async () => {
     const adopt = vi.fn(async (): Promise<unknown> => failed('PREVIEW_EXPIRED', '文件已变化，请重新确认'))
     let count = 0

@@ -109,6 +109,42 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  check('leaving the group chat takes the adoption notice away and the card can still stop the other AI', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html?adopt-others', '.xm-sidebar')
+      const sidebar = page.locator('.xm-sidebar')
+      const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
+      await entry.click()
+      await page.locator('.group-chat-entry').click()
+      const prompt = page.getByRole('region', { name: 'Codex 待确认' })
+      await prompt.getByText('查看页面文件', { exact: false }).first().waitFor()
+      await page.waitForTimeout(550)
+      await prompt.getByRole('button', { name: '拒绝' }).click()
+      await page.getByRole('button', { name: '采用此版本', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: '写入', exact: true }).click()
+      const stop = page.locator('.xm-toast').getByRole('button', { name: '停下其他 AI' })
+      await stop.waitFor()
+      // 离开后这一页的操作都不算数了，按钮不能还留着让人以为停下了。
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await page.locator('.group-chat-main').waitFor({ state: 'detached' })
+      await stop.waitFor({ state: 'detached' })
+      await entry.click()
+      await page.locator('.group-chat-entry').click()
+      const codex = page.locator('.group-chat-card[data-provider="codex"]')
+      await codex.getByRole('button', { name: /停止/ }).click()
+      await codex.getByText('已停止', { exact: true }).waitFor()
+      const calls = await page.evaluate(() => window.groupActions)
+      assert.deepEqual(calls.slice(1), [{ groupId: 'a1b2c3d4e5f6', providerId: 'codex' }])
+    } finally {
+      await page.close()
+    }
+  })
+
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
       await openGroupChat('1新建')
