@@ -165,6 +165,15 @@ function changeMails(report: StoredReport, mailIds: ReadonlySet<string>, change:
   return { ...report, mails: report.mails.map((mail) => mailIds.has(mail.mailId) ? change(mail) : mail) }
 }
 
+/**
+ * 有一批在等客户点“重新分析”时，后来补到的信另放着（未分析），点重试只交原来那一批。混在一起会多花钱，
+ * 补到的多了还会把原来那几封挤出一天的字数。`analyzing` 是这次马上要发的，不放到一边。
+ */
+export function setAsideNew(report: StoredReport, previous: StoredReport, analyzing?: ReadonlySet<string>): StoredReport {
+  const kept = new Set([...previous.mails, ...previous.rechecks ?? []].map(({ mailId }) => mailId))
+  return { ...report, mails: report.mails.map((mail) => mail.state === 'waiting' && !kept.has(mail.mailId) && !analyzing?.has(mail.mailId) ? { ...mail, state: 'unsent' } : mail) }
+}
+
 function idsOf(mails: readonly StoredMail[]): ReadonlySet<string> {
   return new Set(mails.map(({ mailId }) => mailId))
 }
