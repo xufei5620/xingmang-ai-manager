@@ -13,8 +13,8 @@ export interface TopupMethod {
 /** 实付只能等报价。到账和其中的赠送按充值规则算，不用等实付，也不能从实付倒推。 */
 export type TopupQuote = { bonus?: number | null; payableUnknown?: boolean } & (
   | { status: 'loading'; credited?: number | null }
-  | { status: 'failed'; credited?: number | null }
-  | { status: 'ready'; payable: number; credited: number | null }
+  | { status: 'failed'; credited?: number | null; previous?: number }
+  | { status: 'ready'; payable: number; credited: number | null; checking?: boolean }
 )
 
 const mostCustomDigits = 5
@@ -42,10 +42,16 @@ export function formatTidyMoney(value: number, currency: Currency): string {
   return formatMoney(value, currency, Number.isInteger(value) ? 0 : 2)
 }
 
+function describePrice(quote: TopupQuote): string | null {
+  if (quote.status === 'ready') return `${quote.checking ? '上次报价' : '支付'} ${formatTidyMoney(quote.payable, 'CNY')}`
+  if (quote.status === 'failed' && quote.previous !== undefined) return `上次报价 ${formatTidyMoney(quote.previous, 'CNY')}`
+  return null
+}
+
 /** 付多少、到账多少。到账算不准就不写，不拿估的数给客户看。 */
 export function describeTopupResult(quote: TopupQuote, creditedCurrency: Currency): string | null {
   if (quote.status !== 'ready' || quote.payableUnknown || quote.credited === null) return null
-  return `支付 ${formatTidyMoney(quote.payable, 'CNY')}，到账 ${formatTidyMoney(quote.credited, creditedCurrency)}`
+  return `${describePrice(quote)}，到账 ${formatTidyMoney(quote.credited, creditedCurrency)}`
 }
 
 /** 一个档位读出来的话：付多少、到账多少、送多少。应付还没读到时先不说，说不准的照实说。 */
@@ -54,7 +60,7 @@ export function describeTier(label: string, quote: TopupQuote | undefined, credi
   if (quote.payableUnknown) return `${label}，以付款页为准`
   const { credited, bonus } = quote
   return [
-    quote.status === 'ready' ? `支付 ${formatTidyMoney(quote.payable, 'CNY')}` : credited == null ? label : null,
+    describePrice(quote) ?? (credited == null ? label : null),
     credited == null ? null : `到账 ${formatTidyMoney(credited, creditedCurrency)}`,
     bonus == null ? null : `送 ${formatTidyMoney(bonus, creditedCurrency)}`,
   ].filter((part) => part !== null).join('，')

@@ -79,7 +79,7 @@ function installFakeBridge() {
         getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
         quoteTopupAmount: record('quote', async ({ amount }) => {
           if (window.fakeHost.failQuote === amount) return fail('NETWORK_ERROR', '报价失败')
-          if (setup.holdQuotes) return new Promise((resolve) => {
+          if (setup.holdQuotes || window.fakeHost.holdQuotes) return new Promise((resolve) => {
             window.fakeHost.quotedAt = performance.now()
             window.fakeHost.quotes.push((payableAmount) => resolve(payableAmount === null ? fail('NETWORK_ERROR', '报价失败') : ok({ amount, payableAmount })))
           })
@@ -337,6 +337,121 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).locator('.recharge-price-loading').count(), 2)
   })
 
+  async function reopenRecharge(page) {
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await settings(page).waitFor()
+  }
+
+  for (const siteId of ['xm', 'api']) {
+    for (const key of ['Space', 'mouse']) {
+      check(`recharge rejects a price change during a held ${key} press on ${siteId}`, async (page) => {
+        await openRecharge(page, { siteId, offer: { amountOptions: [20], creditMultiplier: 1 } })
+        await option(page, '$20').getByText('¥18').waitFor()
+        await page.evaluate(() => { window.fakeHost.holdQuotes = true })
+        await reopenRecharge(page)
+        await option(page, '$20').click()
+        const button = tier(page, '立即支付 ¥18')
+        assert.match(await settings(page).locator('.purchase-pay').innerText(), /上次报价/)
+        if (key === 'mouse') {
+          await button.hover()
+          await page.mouse.down()
+        } else {
+          await button.focus()
+          await page.keyboard.down(key)
+        }
+        await page.evaluate(() => {
+          window.fakeHost.price = 19
+          window.fakeHost.holdQuotes = false
+        })
+        await answerQuote(page, 19)
+        await tier(page, '立即支付 ¥19').waitFor()
+        assert.doesNotMatch(await settings(page).locator('.purchase-pay').innerText(), /上次报价/)
+        if (key === 'mouse') await page.mouse.up()
+        else await page.keyboard.up(key)
+        await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'createTopup') || document.body.innerText.includes('应付金额已变'))
+        assert.deepEqual(await called(page, 'createTopup'), [])
+        await page.getByText(/应付金额已变.*核对/).waitFor()
+        await tier(page, '立即支付 ¥19').click()
+        await payDialog(page).waitFor()
+        assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+      })
+    }
+
+    check(`recharge only quotes a retyped custom amount on Enter on ${siteId}`, async (page) => {
+      await openRecharge(page, { siteId, offer: { amountOptions: [], creditMultiplier: 1 } })
+      const input = settings(page).getByRole('textbox', { name: '自定义金额' })
+      await tier(page, '自定义金额').click()
+      await input.fill('40')
+      await tier(page, '立即支付 ¥36').waitFor()
+      await reopenRecharge(page)
+      await tier(page, '自定义金额').click()
+      await page.evaluate(() => { window.fakeHost.holdQuotes = true })
+      await input.fill('40')
+      await input.press('Enter')
+      await answerQuote(page, 36)
+      await tier(page, '立即支付 ¥36').waitFor()
+      assert.deepEqual(await called(page, 'createTopup'), [])
+      assert.deepEqual(await called(page, 'quote'), [[{ amount: 40 }], [{ amount: 40 }]])
+      await tier(page, '立即支付 ¥36').click()
+      await answerQuote(page, 36)
+      await payDialog(page).waitFor()
+      assert.equal((await called(page, 'createTopup')).length, 1)
+    })
+  }
+
+  check('recharge marks a failed cached quote as old and allows a price-only retry', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] } })
+    await option(page, '$20').getByText('¥18').waitFor()
+    await page.evaluate(() => { window.fakeHost.failQuote = 20 })
+    await reopenRecharge(page)
+    await option(page, '$20').click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'quote').length === 3)
+    const panel = settings(page).locator('.purchase-pay')
+    assert.match(await panel.innerText(), /上次报价[\s\S]*¥18/)
+    assert.doesNotMatch(await panel.innerText(), /立即支付/)
+    assert.match(await option(page, '$20').getAttribute('aria-label'), /上次报价 ¥18/)
+    await tier(page, '重新获取金额').click()
+    await tier(page, '重新获取金额').waitFor()
+    assert.match(await panel.innerText(), /上次报价[\s\S]*¥18/)
+    await page.evaluate(() => {
+      window.fakeHost.failQuote = null
+      window.fakeHost.price = 19
+    })
+    await tier(page, '重新获取金额').click()
+    await tier(page, '立即支付 ¥19').waitFor()
+    assert.doesNotMatch(await panel.innerText(), /上次报价/)
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('recharge ignores a mouse press that started before the first quote was available', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] }, holdQuotes: true })
+    await option(page, '$20').click()
+    await tier(page, '正在获取金额').hover()
+    await page.mouse.down()
+    await answerQuote(page, 18)
+    await tier(page, '立即支付 ¥18').waitFor()
+    await page.mouse.up()
+    await page.waitForFunction(() => window.fakeHost.quotes.length || document.body.innerText.includes('应付金额已变'))
+    assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('recharge discards a changed price even if reloading the offer fails', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [20] } })
+    await option(page, '$20').click()
+    await page.evaluate(() => {
+      window.fakeHost.price = 19
+      window.xingmangUi.billing.topup.getTopupInfo = async () => ({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '读取失败', retryable: true } })
+    })
+    await tier(page, '立即支付 ¥18').click()
+    await page.getByText(/暂时无法核对充值金额/).waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.doesNotMatch(await settings(page).locator('.topup').innerText(), /¥18/)
+    assert.equal(await tier(page, '重新获取金额').isEnabled(), true)
+  })
+
   check('the smallest window shows the whole title, every tier and where the recharge records start', async (page) => {
     await openRecharge(page, { offer: { amountOptions: [10, 20, 30, 40, 60, 70, 80], discounts: { 30: 0.8, 80: 0.8 } } })
     await option(page, '$80').getByText('¥72').waitFor()
@@ -361,6 +476,35 @@ export default function register({ check, open, visit }) {
       }
     })
     assert.deepEqual(seen, { titleOnTop: true, records: true, scrolled: 0, sideways: 0, clipped: 0 })
+  })
+
+  check('recharge keeps the entire records heading visible with large text and window scaling', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [10, 20, 30, 40, 60, 70, 80], discounts: { 30: 0.8, 80: 0.8 } } })
+    await option(page, '$80').getByText('¥72').waitFor()
+    await option(page, '$80').click()
+    // 960×560 的内容区，自动缩放为 0.9，应用内选 125% 时是 1.125。
+    for (const [width, height] of [[1067, 622], [960, 560], [853, 498]]) {
+      await page.setViewportSize({ width, height })
+      const seen = await settings(page).evaluate(async (dialog) => {
+        document.documentElement.dataset.largeText = 'true'
+        await document.fonts.ready
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const heading = [...dialog.querySelectorAll('.rec-section > b')].find((item) => item.textContent === '充值记录')
+        const view = heading.closest('.xm-scroll-view')
+        const frame = view.getBoundingClientRect()
+        const words = document.createRange()
+        words.selectNodeContents(heading)
+        const box = words.getBoundingClientRect()
+        const pay = dialog.querySelector('.purchase-bill button').getBoundingClientRect()
+        return {
+          records: box.top >= frame.top && box.bottom <= frame.bottom && box.width > 0 && heading.getBoundingClientRect().bottom <= frame.bottom,
+          pay: pay.top >= frame.top && pay.bottom <= frame.bottom,
+          scrolled: view.scrollTop,
+          sideways: view.scrollWidth - view.clientWidth,
+        }
+      })
+      assert.deepEqual(seen, { records: true, pay: true, scrolled: 0, sideways: 0 }, `${width}×${height}`)
+    }
   })
 
   check('recharge keeps the payment details visible while scrolling through many tiers', async (page) => {

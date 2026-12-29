@@ -47,26 +47,25 @@ interface CodeState {
 
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
+/** 核价失败后只保留一个供对照的数，不能再把它当作已核实的应付。 */
+type Price = number | { status: 'failed' | 'loading'; previous?: number }
+
 /**
  * 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。
  * `known` 是上次来这一页读到的，先照着显示，再逐个核对；付款前本来就会再核一次，不会照旧数下单。
  */
 function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupInfo | null, known: ReadonlyMap<number, number>) {
-  const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, number | 'failed'> }>({ info: initial, prices: known })
+  const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, Price> }>({ info: initial, prices: known })
   const unchecked = new Set(known.keys())
   let tail = Promise.resolve()
 
-  function setPrice(amount: number, price: number | 'failed' | undefined) {
-    store.setState(({ info, prices }) => {
-      const next = new Map(prices)
-      if (price === undefined) next.delete(amount)
-      else next.set(amount, price)
-      return { info, prices: next }
-    })
+  function setPrice(amount: number, price: Price) {
+    store.setState(({ info, prices }) => ({ info, prices: new Map(prices).set(amount, price) }))
   }
 
   function isChecked(amount: number) {
-    return store.getState().prices.has(amount) && !unchecked.has(amount)
+    const price = store.getState().prices.get(amount)
+    return (typeof price === 'number' || price?.status === 'failed') && !unchecked.has(amount)
   }
   function enqueue<T>(request: () => Promise<T>) {
     const result = tail.then(request)
@@ -81,13 +80,16 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
       unchecked.delete(amount)
       return value
     }
-    // 没核对成就接着显示上次的，跟第一次就没读到不一样。
-    if (!unchecked.has(amount) || !store.getState().prices.has(amount)) setPrice(amount, 'failed')
+    const last = store.getState().prices.get(amount)
+    setPrice(amount, { status: 'failed', previous: typeof last === 'number' ? last : last?.previous })
     return null
   }
   function read(amount: number, current: () => boolean) {
     return enqueue(async () => {
       if (!current() || isChecked(amount)) return
+      // 预取失败的旧档位，客户选中时再核一次。等待期间仍能看到上次的价格。
+      const last = store.getState().prices.get(amount)
+      if (typeof last === 'object' && last.status === 'failed' && last.previous !== undefined) setPrice(amount, last.previous)
       const price = await fetchPrice(amount, current)
       if (current() && price !== null) setPrice(amount, price)
     })
@@ -104,7 +106,7 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
   }, [billing, initial, knownPrices])
   const { info, prices } = useSyncExternalStore(queue.store.subscribe, queue.store.getState, queue.store.getState)
   useEffect(() => {
-    if (info) knownPrices.current = { offer: JSON.stringify(info), prices: new Map([...prices].flatMap(([value, price]) => price === 'failed' ? [] : [[value, price]])) }
+    if (info) knownPrices.current = { offer: JSON.stringify(info), prices: new Map([...prices].flatMap(([value, price]) => typeof price === 'number' ? [[value, price]] : [])) }
   }, [info, prices, knownPrices])
   const methods = useMemo(() => info ? toTopupMethods(info) : [], [info])
   // 报价不分渠道，但所有渠道都不收的金额（包括没有渠道时）不用问。
@@ -133,16 +135,23 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
     return () => clearTimeout(timer)
   }, [amount, minimum, custom, queue, latest, info])
 
+  function quoteFor(value: number, offer: TopupInfo): TopupQuote {
+    const price = prices.get(value)
+    const result = toTopupQuote(value, offer, typeof price === 'number' ? price : undefined, siteId)
+    if (typeof price === 'object') return { ...result, ...price }
+    return result.status === 'ready' && !queue.isChecked(value) ? { ...result, checking: true } : result
+  }
   const tiers = new Map<number, TopupQuote>()
   if (info) {
-    for (const value of amounts) tiers.set(value, toTopupQuote(value, info, prices.get(value), siteId))
+    for (const value of amounts) tiers.set(value, quoteFor(value, info))
   }
   const quote: TopupQuote = info && amount !== null
-    ? toTopupQuote(amount, info, prices.get(amount), siteId)
+    ? quoteFor(amount, info)
     : { status: 'loading', payableUnknown: siteId === 'api' && (info?.creditMultiplier === undefined || info.creditUnknownFrom === 0) }
   function retryQuote() {
-    if (amount === null || queue.store.getState().prices.get(amount) !== 'failed') return
-    queue.setPrice(amount, undefined)
+    if (amount === null || amount < minimum) return
+    const price = queue.store.getState().prices.get(amount)
+    if (typeof price === 'object' && price.status === 'failed') queue.setPrice(amount, { ...price, status: 'loading' })
     void queue.read(amount, latest.capture())
   }
   function updateOffer(next: TopupInfo, value: number, price: number) {
@@ -215,14 +224,22 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       const previous = flow.controller.getState().payment
       return queue.enqueue(async () => {
         if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
+        // 从点击到真正轮到这一笔，后台重读也可能已改价或失败。
+        const shown = queue.store.getState().prices.get(value)
+        if (shown !== quote.payable) return stopPayment(typeof shown === 'number' ? '应付金额已变，请核对后重新付款。' : '暂时无法核对充值金额，请稍后重试。')
         // 报价可能排在其他档位后面，等这一档回来了再取规则。
         const price = await queue.fetchPrice(value, current)
         if (!current() || typeof price !== 'number') return stopPayment('暂时无法核对充值金额，请稍后重试。')
+        // 确认变价后立即撤掉旧价，读活动失败、切页或旧单状态变化都不能让旧价回来。
+        if (price !== quote.payable) queue.setPrice(value, price)
         const fresh = await settle(() => billing.topup.getTopupInfo())
         if (!current()) return stopPayment('充值信息已更新，请重新选择金额。')
+        if (!fresh.ok) {
+          queue.setPrice(value, { status: 'failed', previous: price === quote.payable ? price : undefined })
+          return stopPayment('暂时无法核对充值金额，请稍后重试。')
+        }
         const state = flow.controller.getState()
         if (state.open || state.payment !== previous) return stopPayment('订单状态已变化，请先核对上一笔付款。')
-        if (!fresh.ok) return stopPayment('暂时无法核对充值金额，请稍后重试。')
         const method = toTopupMethods(fresh.data).find((item) => item.id === paymentMethod)
         const currency = (offer: TopupInfo) => offer.paymentMethods.find((item) => item.provider === 'epay' && item.type === paymentMethod)?.currency
         const next = toTopupQuote(value, fresh.data, price, siteId)
@@ -234,10 +251,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
           updateOffer(fresh.data, value, price)
           return stopPayment('充值信息已变化，请核对后重新付款。')
         }
-        if (price !== quote.payable) {
-          queue.setPrice(value, price)
-          return stopPayment('应付金额已变，请核对后重新付款。')
-        }
+        if (price !== quote.payable) return stopPayment('应付金额已变，请核对后重新付款。')
         const result = await billing.topup.createTopupPayment({ amount: value, paymentMethod })
         if (current() && !result.ok && (result.error.code === 'BACKEND_GUARD_BLOCKED' || result.error.code === 'PAYMENT_METHOD_UNAVAILABLE')) retry()
         return result
@@ -284,6 +298,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onCustomAmountChange={(text) => setPicked({ choice: 'custom', customAmount: text })}
         onSelectMethod={setPickedMethodId}
         onRetryQuote={retryQuote}
+        onQuoteChanged={() => props.showToast({ text: '应付金额已变，请核对后重新付款。' })}
         onPay={pay}
         onUseCode={() => setCode(emptyCode)}
         onShowOrders={() => openSection('orders')}
