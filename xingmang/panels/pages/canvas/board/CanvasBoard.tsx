@@ -149,6 +149,18 @@ function recoverBoardFocus(surface: HTMLElement | null): void {
   surface.focus({ preventScroll: true })
 }
 
+function clipText(content: BoardDocument): string {
+  return content.nodes.map(({ text, title }) => text ?? title).join('\n')
+}
+
+function matchesClip(data: DataTransfer, copied: BoardClip): boolean {
+  const token = data.getData(clipType)
+  if (token) return token === copied.token
+  // 有的剪贴板只带回标准格式。只认本次复制的标记和原文，不解析外来的 HTML，也不靠文字猜。
+  return data.files.length === 0 && data.getData('text/html').includes(`data-xingmang-board="${copied.token}"`)
+    && data.getData('text/plain').replace(/\r\n/g, '\n') === clipText(copied.content).replace(/\r\n/g, '\n')
+}
+
 function sameIds(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
   return first.size === second.size && [...first].every((id) => second.has(id))
 }
@@ -190,6 +202,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const spacePanned = useRef(false)
   const hadFocus = useRef(false)
   const ownChange = useRef(false)
+  const deletionNotice = useRef<{ ids: ReadonlySet<string>; controller: AbortController } | null>(null)
   const [boardToken] = useState(newId)
   const [justOpened, setJustOpened] = useState(true)
   useEffect(() => {
@@ -234,6 +247,19 @@ export function CanvasBoard(props: CanvasBoardProps) {
     return () => window.removeEventListener('blur', release)
   }, [])
 
+  // 只撤销了后来的编辑时，仍可单独找回格子。等它们全部回来再收掉这一条。
+  useLayoutEffect(() => {
+    const deletion = deletionNotice.current
+    if (!deletion) return
+    const present = new Set(nodes.map(({ id }) => id))
+    if (![...deletion.ids].every((id) => present.has(id))) return
+    deletionNotice.current = null
+    deletion.controller.abort()
+  }, [nodes])
+
+  // 历史记录跟着画布保留，窗口底部的撤销按钮却只属于当前画板。
+  useLayoutEffect(() => () => deletionNotice.current?.controller.abort(), [])
+
   // 外面放上来的（生成的、拖进来的）落在看不见的地方时，缩到都看得见，不让人以为没做成。
   const seenIds = useRef(new Set(nodes.map(({ id }) => id)))
   useEffect(() => {
@@ -249,6 +275,14 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (added.some((node) => !overlaps(nodeRect(node), visible))) settle(fitView(nodes, size, area))
     // 只在内容变了的那一次看；视角、大小用当时的就行。
   }, [nodes])
+
+  function replay(step: typeof undo) {
+    const target = step === undo ? history.past.at(-1) : history.future[0]
+    if (!target) return
+    // 历史里找回来的格子不算新导入。只记这些编号，同一帧真的来了新图仍要让人看见。
+    for (const { id } of target.nodes) seenIds.current.add(id)
+    onHistoryChange(step)
+  }
 
   /** 菜单画在别处，但事件会顺着组件传回来；那些不是点在画板上的。 */
   function onBoard(event: SyntheticEvent): boolean {
@@ -339,10 +373,20 @@ export function CanvasBoard(props: CanvasBoardProps) {
     edit((current) => removeNodes(current, selected))
     select(nothing)
     if (removed.size === 0) return
+    const controller = new AbortController()
+    deletionNotice.current = { ids: removed, controller }
     const text = action === 'cut' && queued.length > 0
       ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片做好后会在“我的素材”里。' : '')
       : paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
-    onNotify({ text, actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
+    onNotify({
+      text,
+      actionLabel: '撤销',
+      signal: controller.signal,
+      onAction: () => {
+        for (const id of removed) seenIds.current.add(id)
+        onHistoryChange((current) => restoreRemoved(current, removed))
+      },
+    })
   }
 
   function paste(content: BoardDocument, offset: number) {
@@ -455,8 +499,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (gesture) {
       if (key === 'escape') cancelGesture()
       else if (key !== ' ') return
-    } else if (command && key === 'z') onHistoryChange(event.shiftKey ? redo : undo)
-    else if (command && key === 'y') onHistoryChange(redo)
+    } else if (command && key === 'z') replay(event.shiftKey ? redo : undo)
+    else if (command && key === 'y') replay(redo)
     else if (command && key === 'a') select(new Set(nodes.map(({ id }) => id)))
     else if (command && key === 'd') paste(pickNodes(board, selected), 28)
     else if (command && key === 'g') addNode('group')
@@ -502,7 +546,13 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const content = pickNodes(board, selected)
     const token = newId()
     clipboard.current = { token, content, from: boardToken, pasted: 0 }
-    event.clipboardData.setData('text/plain', content.nodes.map(({ text, title }) => text ?? title).join('\n'))
+    const text = clipText(content)
+    const span = document.createElement('span')
+    span.dataset.xingmangBoard = token
+    span.style.whiteSpace = 'pre-wrap'
+    span.textContent = text
+    event.clipboardData.setData('text/plain', text)
+    event.clipboardData.setData('text/html', span.outerHTML)
     event.clipboardData.setData(clipType, token)
     if (cut) removeSelected('cut')
   }
@@ -514,7 +564,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (!surface || !clipboardData || event.defaultPrevented || coveredByOverlay(surface)) return
     if (!(target instanceof Element) || isTyping(target) || (target instanceof HTMLElement && target.isContentEditable)) return
     const clip = clipboard.current
-    const copied = clip && clipboardData.getData(clipType) === clip.token ? clip : null
+    const copied = clip && matchesClip(clipboardData, clip) ? clip : null
     const outside = !surface.contains(target)
     if (outside && !copied && clipboardData.files.length === 0) return
     event.preventDefault()
@@ -663,7 +713,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         onSaveTemplate={features.templates ? props.onSaveTemplate : undefined}
         onDelete={props.onDelete}
         onRetrySave={props.onRetrySave}
-        onUndo={() => onHistoryChange(undo)}
+        onUndo={() => replay(undo)}
         onAssistantToggle={features.assistant ? toggleAssistant : undefined}
         onExport={() => props.onExport(existing.map(({ id }) => id))}
       />
