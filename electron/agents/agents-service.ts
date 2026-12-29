@@ -43,7 +43,7 @@ import type { DeepSeekDesktop } from './deepseek-desktop'
 import { createDelegatedUninstallChecks } from './delegated-uninstall'
 import { connectExternalClient, connectsAutomatically, type ExternalConnectCredential } from './external-connect'
 import type { HostOperations } from './host-operations'
-import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
+import { customerSentence, describeInstallFailure, keepForward, phaseChange, progressChange } from './install-progress'
 import {
   agentTools,
   buildAgentsSnapshot,
@@ -332,7 +332,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       case 'deepSeekDesktop': {
         desktopScan = deps.deepSeekDesktop?.inspect()
         try {
-          return { deepSeekDesktop: await desktopScan ?? null }
+          return {
+            deepSeekDesktop: await desktopScan ?? null,
+            deepSeekDesktopUninstallSupported: !!deps.deepSeekDesktop?.uninstall,
+          }
         } finally {
           desktopScan = undefined
         }
@@ -437,17 +440,23 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** `work` 在换好文件以后还有别的事要做的，换好时叫一声 `changed`：等看清楚只等那以后的一遍。 */
-  function begin(id: AgentToolId, task: AgentToolProgress['task'], work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated'>): void {
+  function begin(
+    id: AgentToolId,
+    task: AgentToolProgress['task'],
+    work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated'>,
+    isCurrent: () => boolean = () => true,
+  ): void {
     const { target } = agentTools[id]
     if (target.kind === 'cli') delegated.stop(target.provider)
     const cancellable = task !== 'uninstall'
-    tasks.set(id, { kind: 'waiting', task, step: 'runtime', percent: null, cancellable })
+    const step = target.kind === 'deepseek-desktop' ? (task === 'uninstall' ? 'install' : 'download') : 'runtime'
+    tasks.set(id, { kind: 'waiting', task, step, percent: null, cancellable })
     const controller = new AbortController()
     aborts.set(id, controller)
     // 更新、重新安装时原来那份还能用，退出软件也不算「没装完」。
     if (deps.installs && task === 'install' && detectedStatus(id, facts).kind !== 'installed') {
       const run = deps.installs.start(id, 'agents', () => cancelOwnInstall(id))
-      run.report({ cancellable })
+      run.report({ step, cancellable })
       sharedRuns.set(id, run)
     }
     publishChange()
@@ -459,9 +468,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       try {
         handedOff = await work(() => { look = lookAfterChange(id) }, controller.signal) === 'delegated'
         done = true
-        if (task !== 'uninstall') deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
+        if (task !== 'uninstall' && isCurrent()) deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
-        const cancelled = isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
+        const cancelled = !isCurrent() || isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
         // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
         deps.runtimeLog.log(cancelled ? 'info' : 'warn', 'maintenance', 'agents.task.stopped', '智能体页的这次操作没有做完', {
           tool: id, task, ...(cancelled ? {} : { error }),
@@ -473,10 +482,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         } else {
           const progress = tasks.get(id)
           const failed = await describeFailure(error, task, id)
-          if (failed.reason !== 'needs-restart') deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined, task)
-          tasks.set(id, failed)
-          failure = failed
-          deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
+          if (!isCurrent()) tasks.delete(id)
+          else {
+            if (failed.reason !== 'needs-restart') deps.onInstallFailure?.(id, error, progress?.kind !== 'failed' ? progress?.step : undefined, task)
+            tasks.set(id, failed)
+            failure = failed
+            deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: false })
+          }
         }
       } finally {
         aborts.delete(id)
@@ -494,6 +506,66 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         publishChange()
       }
     })()
+  }
+
+  function changeDeepSeekDesktop(task: 'install' | 'uninstall'): AgentActionResult {
+    const id = 'deepseek-desktop'
+    const status = facts.deepSeekDesktop
+    const desktop = deps.deepSeekDesktop
+    const perform = desktop?.[task]
+    if (!status) return refused('NOT_SUPPORTED', '请先重新检测 DeepSeek 桌面版。', true)
+    if (!status.supported) return refused('NOT_SUPPORTED', '此电脑暂不支持 DeepSeek 桌面版，请使用命令行版。')
+    if (!perform) return refused('NOT_SUPPORTED', '此版本的星芒暂不支持这项操作。')
+    if (task === 'install' && status.installed) return refused('NOT_SUPPORTED', 'DeepSeek 桌面版已安装。')
+    if (task === 'uninstall' && !status.installed) return refused('NOT_SUPPORTED', '未检测到已安装的 DeepSeek 桌面版。')
+    const account = deps.captureAccount()
+    if (!account) return refused('READ_FAILED', '请先登录账号。')
+    const isCurrent = () => !disposed && account.isCurrent()
+    begin(id, task, async (_changed, stop) => {
+      const work = deps.beginAccountWork()
+      const signal = AbortSignal.any([work.signal, stop])
+      let writing = false
+      function assertCurrent(): void {
+        if (writing) return
+        if (signal.aborted || !isCurrent() || !work.isCurrent() || aborts.get(id)?.signal !== stop) throw new InstallCancelledError()
+      }
+      try {
+        assertCurrent()
+        await perform.call(desktop, {
+          signal,
+          assertCurrent,
+          async assertAllowed() {
+            assertCurrent()
+            if (task === 'uninstall' || writing) return
+            // 只取消这次等待账号答复。下载和解包要等底层清完临时文件才交给下一次。
+            await raceAbort(deps.operations.assertInstallAccount(id, signal), signal)
+            assertCurrent()
+          },
+          report(phase, percent) {
+            if (aborts.get(id)?.signal !== stop) return
+            if (phase === 'installing') {
+              // 系统程序接手后，取消和换账号都不能打断这次写入。结束时仍只通知发起人。
+              assertCurrent()
+              writing = true
+              work.release()
+              aborts.delete(id)
+            }
+            const change = phaseChange(phase, percent)
+            if (change) updateTask(id, change)
+          },
+        })
+        assertCurrent()
+        if (isCurrent()) notify(id, 'success', task === 'install'
+          ? 'DeepSeek 桌面版已安装，使用原版的账号设置。'
+          : 'DeepSeek 桌面版已卸载，设置和历史对话已保留。')
+      } catch (error) {
+        if (signal.aborted) throw new InstallCancelledError()
+        throw error
+      } finally {
+        if (!writing) work.release()
+      }
+    }, isCurrent)
+    return accepted
   }
 
   async function installHarness(id: AgentToolId, target: RendererMessageTarget, stop: AbortSignal): Promise<void> {
@@ -971,8 +1043,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const stopped = { cancelled: true, reason: null }
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]
-    // Antigravity 写程序要一阵子，不能说「即将完成」；别的工具到这一步只差核对装没装上。
-    if (!task.cancellable) return { cancelled: false, reason: target.kind === 'antigravity' && task.step === 'install' ? '正在安装，请稍等。' : null }
+    if (!task.cancellable) {
+      if (target.kind === 'deepseek-desktop' && task.task === 'uninstall') return { cancelled: false, reason: '正在卸载，请稍等。' }
+      const writing = (target.kind === 'antigravity' || target.kind === 'deepseek-desktop') && task.step === 'install'
+      return { cancelled: false, reason: writing ? '正在安装，请稍等。' : null }
+    }
     const owner = aborts.get(toolId)
     let outcome: InstallCancellationOutcome
     if (target.kind === 'antigravity' || target.kind === 'deepseek' || (task.task === 'install' && aborts.has(toolId))) {
@@ -984,8 +1059,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           : deps.operations.run('desktop:cancel-install-codex', [], silent)) as InstallCancellationOutcome
     }
     // 等系统程序自己返回。只改本轮的显示，不让晚到的取消回执盖住新一轮。
-    if (outcome.cancelled && owner && owner === aborts.get(toolId) && task.kind === 'running' && task.step === 'runtime') {
-      updateTask(toolId, { step: 'cancelling', percent: null, cancellable: false })
+    if (outcome.cancelled && owner && owner === aborts.get(toolId)
+      && (target.kind === 'deepseek-desktop' || (task.kind === 'running' && task.step === 'runtime'))) {
+      updateTask(toolId, { kind: 'running', step: 'cancelling', percent: null, cancellable: false })
     }
     return outcome
   }
@@ -1032,6 +1108,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async install({ toolIds }) {
       const idle = toolIds.filter((id) => !isBusy(id))
+      // 候选版只能从单独的安装按钮进入。即使批量请求里其他工具都在忙，也不能顺带安装。
+      if (toolIds.length === 1 && idle[0] === 'deepseek-desktop') return changeDeepSeekDesktop('install')
       // WorkBuddy 只认客户自己装好的程序。即使旧页面或批量请求带上它，也不能进队再报失败。
       const manual = facts.externals?.some((tool) => tool.tool === 'workbuddy' && !tool.installed && tool.installSupported === false)
       // 装着的不重装；没检测出来的也不装，免得在客户那份旁边又放一份。
@@ -1043,7 +1121,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return kind === 'not-installed' || (kind === 'installed' && task?.kind === 'failed' && task.task === 'install')
       })
       if (missing.length === 0) {
-        if (idle.includes('deepseek-desktop')) return refused('NOT_SUPPORTED', 'DeepSeek 桌面版仅支持检测和打开。')
+        if (idle.includes('deepseek-desktop')) return refused('NOT_SUPPORTED', '请单独安装 DeepSeek 桌面版。')
         if (manual && idle.includes('workbuddy')) return refused('NOT_SUPPORTED', '请自行安装 WorkBuddy，装好后点「重新检测」。')
         return idle.length === 0
           ? accepted
@@ -1090,6 +1168,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     async uninstall({ toolId }) {
       if (isBusy(toolId)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
       const { target } = agentTools[toolId]
+      if (target.kind === 'deepseek-desktop') return changeDeepSeekDesktop('uninstall')
       if (!snapshot().tools.find(({ id }) => id === toolId)?.canUninstall || (target.kind !== 'cli' && target.kind !== 'codex-desktop')) {
         return refused('NOT_SUPPORTED', '该工具不支持在此卸载，请使用系统的卸载功能。')
       }
@@ -1207,6 +1286,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     accountChanged(userChanged) {
       delegated.stopAll()
       if (!userChanged) return
+      // 上次安装可能因余额不足停下，这条提示只属于原账号。
+      aborts.get('deepseek-desktop')?.abort(new InstallCancelledError())
+      if (tasks.get('deepseek-desktop')?.kind === 'failed') tasks.delete('deepseek-desktop')
+      deps.installs?.clearFailure('deepseek-desktop')
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
       needsRestart.clear()
       keptExpiredKeys.clear()

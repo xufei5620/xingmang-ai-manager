@@ -876,6 +876,38 @@ function Get-CimAssociatedInstance {
   }
 }])
 
+checks.push(['DeepSeek desktop installer and removal probes still answer in ConstrainedLanguage', async () => {
+  const { buildDeepSeekDesktopSignatureScript, buildDeepSeekDesktopRemovalProbe } = compiled('agents/deepseek-desktop-windows')
+  // Read a signed executable, but never query or modify the user's actual registration.
+  const signed = path.join(fs.realpathSync.native(scratch), '原版核对.exe')
+  fs.copyFileSync(process.execPath, signed)
+  const mocks = `
+    function Test-Path { param($LiteralPath) return $false }
+    function Get-ItemProperty {
+      param($LiteralPath, $Name)
+      return @{ InstallLocation=$env:XINGMANG_TEST_LOCATION; DisplayName='DeepSeek Harness' }
+    }
+  `
+  async function probe(script, location = path.dirname(signed)) {
+    const output = await runPowerShell(['-InputFormat', 'None', '-Command', constrainedWrapper], trustedEnv({
+      XINGMANG_CONSTRAINED_SCRIPT: mocks + script,
+      XINGMANG_DEEPSEEK_TARGET: signed, XINGMANG_DEEPSEEK_APP: signed, XINGMANG_TEST_LOCATION: location,
+    }))
+    assert.match(output, /^[\x00-\x7F]+$/)
+    return output.trim()
+  }
+  for (const uninstall of [false, true]) {
+    const result = JSON.parse(await probe(buildDeepSeekDesktopSignatureScript(uninstall)))
+    assert.equal(result.status, 'Valid')
+    assert.equal(result.samePath, true)
+    assert.equal(result.registration, true)
+    assert.ok(result.subject && result.version && result.product)
+  }
+  const other = JSON.parse(await probe(buildDeepSeekDesktopSignatureScript(true), path.join(scratch, 'other')))
+  assert.equal(other.registration, false)
+  assert.equal(await probe(buildDeepSeekDesktopRemovalProbe()), 'removed')
+}])
+
 // Where an application-control policy is enforced, the update, install and
 // signature scripts were refused as a whole too (on this runner under
 // __PSLockdownPolicy=4, 2026-11-10): such a machine could not install any

@@ -39,7 +39,8 @@ async function installFakeHost(platform) {
       sources: id === 'deepseek-desktop' ? [] : id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
       source: id === 'deepseek-desktop' ? null : ownKeySources.has(id) ? 'customer-own-credential' : 'account',
       ...(id === 'deepseek-desktop' && world.desktopUnsupported ? { desktopUnsupported: true } : {}),
-      needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
+      needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false,
+      canUninstall: id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
     })),
   })
   let reachable = true
@@ -153,6 +154,7 @@ async function installFakeHost(platform) {
         }
       }),
       recheck: record('agents.recheck'),
+      uninstall: record('agents.uninstall'),
       cancelInstall: record('agents.cancelInstall', async ({ toolId }) => {
         await world.showAgent(toolId, { kind: 'not-installed' })
         return ok({ accepted: true })
@@ -508,30 +510,83 @@ export default function register({ check, open, visit }) {
     assert.equal((await calls(page)).filter(([name]) => name === 'launch').length, 2)
   }))
 
-  check('DeepSeek desktop offers instructions and recheck only, then opens its own app without changing account settings', (shared) => withHost(shared, async (page) => {
+  check('DeepSeek desktop installs only on request, cancels and retries without configuring an account', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => {
       window.world.missing('dsh')
       window.world.addDesktop('deepseek-desktop')
+      return window.world.showAgent('deepseek-desktop', { kind: 'unknown' })
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
     const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
     const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
-    await card.getByRole('button', { name: '安装说明', exact: true }).click()
-    await dialog.getByText('请自行安装 DeepSeek 桌面版', { exact: true }).waitFor()
-    assert.equal(await dialog.getByRole('link').count(), 0)
-    await dialog.getByRole('button', { name: '重新检测', exact: true }).click()
-    await page.keyboard.press('Escape')
+    const install = card.getByRole('button', { name: '安装', exact: true })
+    const individual = ['agents.install', { toolIds: ['deepseek-desktop'] }]
+    await card.getByRole('button', { name: '重新检测', exact: true }).click()
+    assert.equal(await install.count(), 0)
+    await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'not-installed' }))
+    await card.getByText('DeepSeek 目前提供的是候选版', { exact: true }).waitFor()
+    assert.equal(await card.getByRole('link').count(), 0)
+    assert.deepEqual(await findCut(card), [])
     await page.getByRole('button', { name: '全部安装', exact: true }).click()
     const sent = await calls(page)
     assert.deepEqual(sent.map(([name]) => name), ['agents.recheck', 'agents.install'])
     assert.deepEqual(sent[1][1].toolIds, ['deepseek', 'codex', 'claude'])
+    await install.click()
+    assert.deepEqual((await calls(page)).slice(2), [individual])
+    await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'running', task: 'install', step: 'download', percent: 37, cancellable: true }))
+    await card.getByText('正在下载 37%', { exact: true }).waitFor()
+    assert.equal(await card.getByRole('progressbar').getAttribute('aria-valuenow'), '37')
+    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面版', exact: true }).click()
+    await install.click()
+    await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'failed', task: 'install', reason: 'network', shortLabel: '安装未完成', title: '安装未完成', detail: '' }))
+    await card.getByRole('button', { name: '重试', exact: true }).waitFor()
+    await card.getByRole('button', { name: '网络连接中断', exact: true }).click()
+    await dialog.getByText('DeepSeek 目前提供的是候选版', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('link').count(), 0)
+    await dialog.getByRole('button', { name: '重试', exact: true }).click()
+    assert.deepEqual((await calls(page)).slice(2), [individual, ['agents.cancelInstall', { toolId: 'deepseek-desktop' }], individual, individual])
+    await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: false }))
+    await dialog.getByRole('progressbar').waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /取消安装|API Key|账号来源/)
     await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'installed', version: '2.7.1', updateVersion: null }))
+    await dialog.getByText('版本 2.7.1', { exact: true }).waitFor()
+    // 老快照可打开，但没有声明允许卸载。
+    assert.doesNotMatch(await dialog.innerText(), /API Key|账号来源|重新安装|更新|卸载|在星芒里用/)
+    await page.keyboard.press('Escape')
+    await card.getByText('版本 2.7.1', { exact: true }).waitFor()
+    assert.doesNotMatch(await card.innerText(), /候选版/)
+  }))
+
+  check('DeepSeek desktop opens the original app and asks before uninstalling only the program', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.addDesktop('deepseek-desktop')
+      window.world.canUninstallDesktop = true
+      return window.world.showAgent('deepseek-desktop', { kind: 'installed', version: '2.7.1', updateVersion: null })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
+    const launch = ['launch', { toolId: 'deepseek-desktop' }]
+    await card.getByRole('button', { name: '打开原版', exact: true }).click()
+    assert.deepEqual(await calls(page), [launch])
+    await page.evaluate(() => window.world.cancelOpen('deepseek-desktop'))
     await card.getByRole('button', { name: '管理 DeepSeek 桌面版', exact: true }).click()
     await dialog.getByText(/原版使用自己的账号设置.*不会代填/).waitFor()
-    assert.doesNotMatch(await dialog.innerText(), /API Key|账号来源|重新安装|卸载|在星芒里用/)
-    await page.keyboard.press('Escape')
-    await card.getByRole('button', { name: '打开原版', exact: true }).click()
-    assert.deepEqual((await calls(page)).slice(2), [['launch', { toolId: 'deepseek-desktop' }]])
+    assert.doesNotMatch(await dialog.innerText(), /API Key|账号来源|重新安装|更新|在星芒里用/)
+    const uninstall = dialog.getByRole('button', { name: '卸载', exact: true })
+    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面版' })
+    await uninstall.click()
+    await confirm.getByText('只卸载程序，保留设置和历史对话。', { exact: true }).waitFor()
+    await confirm.getByRole('button', { name: '取消' }).click()
+    await confirm.waitFor({ state: 'detached' })
+    assert.deepEqual(await calls(page), [launch])
+    await uninstall.click()
+    await confirm.getByRole('button', { name: '卸载', exact: true }).click()
+    assert.deepEqual(await calls(page), [launch, ['agents.uninstall', { toolId: 'deepseek-desktop' }]])
+    await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'not-installed' }))
+    await dialog.getByText('DeepSeek 目前提供的是候选版', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '安装', exact: true }).waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /API Key|账号来源|安装位置|重新安装|更新|卸载/)
   }))
 
   check('unsupported DeepSeek desktop points to the CLI even when search hides its card', (shared) => withHost(shared, async (page) => {

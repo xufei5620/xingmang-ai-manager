@@ -3,11 +3,19 @@ import { InstallAccountGateError } from '../install-account-gate'
 import { installationQueueWaitingMessage } from '../installation-queue-copy'
 import { classifyInstallFailure } from '../first-run/install-failure'
 import type { AgentInstallStep } from '../ui-bridge/core/agents-contract'
-import { customerSentence, describeInstallFailure, keepForward, progressChange } from './install-progress'
+import { customerSentence, describeInstallFailure, keepForward, phaseChange, progressChange } from './install-progress'
 
 const codex = { kind: 'cli', provider: 'codex' } as const
 
 describe('install progress', () => {
+  it('keeps desktop verification cancellable until the installer takes over', () => {
+    expect(phaseChange('queued')).toEqual({ kind: 'waiting', step: 'download', percent: null })
+    expect(phaseChange('checking')).toEqual({ kind: 'running', step: 'download', percent: null })
+    expect(phaseChange('downloading', 38.6)).toEqual({ kind: 'running', step: 'download', percent: 39 })
+    expect(phaseChange('verifying')).toEqual({ kind: 'running', step: 'install', percent: null })
+    expect(phaseChange('installing')).toEqual({ kind: 'running', step: 'install', percent: null, cancellable: false })
+  })
+
   it('hides cancellation through the system download and restores it for the official fallback', () => {
     const target = { kind: 'external', tool: 'claudeDesktop' } as const
     const change = (cancellable: boolean, percent: number | null) => progressChange(target, 'external-clients:install-progress', {

@@ -473,6 +473,9 @@ describe('resolveInstallationQueueClaims', () => {
     }
     expect(shape(resolveInstallationQueueClaims('desktop:codex:launch:restart:default'))).toEqual(['X:tool:codexDesktop'])
     expect(shape(resolveInstallationQueueClaims('desktop:deepseek:launch'))).toEqual(['X:tool:deepseekDesktop'])
+    for (const action of ['install', 'uninstall']) {
+      expect(shape(resolveInstallationQueueClaims(`desktop:deepseek:${action}`))).toEqual(['S:downloads', 'X:setup', 'X:tool:deepseekDesktop'])
+    }
     expect(shape(resolveInstallationQueueClaims('external-client:install:opencode'))).toEqual(['S:downloads', 'X:setup', 'X:tool:opencode'])
     expect(shape(resolveInstallationQueueClaims('antigravity:install:cli'))).toEqual(['S:downloads', 'X:tool:antigravity'])
     expect(shape(resolveInstallationQueueClaims('antigravity:install:desktop'))).toEqual(['S:downloads', 'X:setup', 'X:tool:antigravityDesktop'])

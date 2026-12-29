@@ -16,7 +16,7 @@ function percentOf(value: unknown): number | null {
 const runtimeChannels = new Set(['runtime:node-install-progress', 'runtime:git-install-progress', 'runtime:python-install-progress'])
 
 /** 桌面应用、Antigravity 都报 phase，名字也差不多。 */
-function phaseChange(phase: unknown, percent: unknown): ProgressChange | null {
+export function phaseChange(phase: unknown, percent?: unknown): ProgressChange | null {
   switch (phase) {
     case 'queued': return { kind: 'waiting', step: 'download', percent: null }
     case 'checking':

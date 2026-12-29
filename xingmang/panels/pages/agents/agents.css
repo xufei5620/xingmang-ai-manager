@@ -75,7 +75,8 @@
 .agents-desktop { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 6px 6px 6px 12px; }
 .agents-desktop-name { flex: 1; }
 .agents-desktop-name > b { display: block; font-size: 15px; white-space: nowrap; }
-.agents-version, .agents-desktop-alternative { font-size: 13px; color: var(--ink-2); }
+.agents-version, .agents-desktop-alternative, .agents-desktop-notice { font-size: 13px; color: var(--ink-2); }
+.agents-desktop-notice { line-height: 1.4; text-wrap: balance; }
 .agents-version { display: block; overflow-wrap: anywhere; }
 .agents-desktop-alternative { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .agents-desktop-alternative p { flex: 1 1 150px; }

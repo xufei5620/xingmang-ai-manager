@@ -12,6 +12,7 @@ export function agentChatProvider(id: string): string | undefined {
 }
 
 export const deepSeekInstalled = '已装好，可以在星芒里用，也可以打开原版'
+export const deepSeekDesktopNotice = 'DeepSeek 目前提供的是候选版'
 
 /** 首页用提供商编号，智能体页用工具编号。安装前的可用空间门槛与装好后的大小不同。 */
 export function installSpaceHint(id?: string): string | undefined {
@@ -25,7 +26,7 @@ export const installSteps: ReadonlyArray<{ id: InstallStep; label: string }> = [
   { id: 'configure', label: '配置 API Key' },
 ]
 
-/** 更多工具用各家自己的账号，没有“配置 API Key”这一步。 */
+/** DeepSeek 桌面版和更多工具用各家自己的账号，没有“配置 API Key”这一步。 */
 export function installStepsFor(ownAccount: boolean): typeof installSteps {
   return ownAccount ? installSteps.filter(({ id }) => id !== 'configure') : installSteps
 }
@@ -98,11 +99,11 @@ export function installLabel(status: AgentStatus): string {
 
 /** 只检测客户装好的程序，不提供下载。 */
 export function requiresManualInstall(id: string): boolean {
-  return id === 'workbuddy' || id === 'deepseek-desktop'
+  return id === 'workbuddy'
 }
 
-/** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */
+/** DeepSeek 桌面版是候选版，只有客户单独点它才装。未检测出来、更新失败但原版还在的也不批量装。 */
 export function missingToolIds(tools: ReadonlyArray<AgentTool>): ReadonlyArray<string> {
-  return tools.filter(({ id, status }) => !requiresManualInstall(id)
+  return tools.filter(({ id, status }) => id !== 'deepseek-desktop' && !requiresManualInstall(id)
     && (status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed))).map(({ id }) => id)
 }

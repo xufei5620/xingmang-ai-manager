@@ -86,7 +86,7 @@ import {
   installGitRuntime as installGitForWindows,
   type GitRuntimeInstallResult,
 } from './git-runtime-install'
-import { extensionCommandQueueKey, type InstallationQueueSnapshot } from './installation-queue'
+import { extensionCommandQueueKey, type InstallationQueueEntryOptions, type InstallationQueueSnapshot } from './installation-queue'
 import type { QueuedAccountWork } from './account-work-gate'
 import type { DownloadAccelerationLease } from './download-acceleration'
 import {
@@ -714,6 +714,9 @@ export interface SystemService {
   /** 手机遥控起 Codex 排进安装队列（I11），排到了才起；起好就让出队列，Codex 进程本身不占着它。 */
   enqueueCodexRemoteLaunch<T>(launch: () => Promise<T>): Promise<T>
   enqueueDeepSeekDesktopLaunch(launch: () => Promise<void>): Promise<void>
+  enqueueDeepSeekDesktopChange(
+    action: 'install' | 'uninstall', change: (downloadFetch: typeof fetch) => Promise<void>, options: InstallationQueueEntryOptions,
+  ): Promise<void>
   /**
    * 插件页替某个命令行工具跑一条命令，排进安装队列（I11，C4-41）：这个工具正在装、卸、清理，或者 Node.js、
    * Git、Python 正在装时等它做完；别的照常同时跑。每次调用是单独一项，不跟前一条合并。signal 在排队时
@@ -1704,6 +1707,9 @@ export function createSystemService(
     onInstallationQueueChange: (listener) => installationQueue.onChange(listener),
     enqueueCodexRemoteLaunch: (launch) => installationQueue.enqueue(codexRemoteLaunchQueueKey, launch),
     enqueueDeepSeekDesktopLaunch: (launch) => installationQueue.enqueue('desktop:deepseek:launch', launch),
+    enqueueDeepSeekDesktopChange: (action, change, options) => installationQueue.enqueue(
+      `desktop:deepseek:${action}`, () => change(downloadFetch), options,
+    ),
     enqueueExtensionCommand: (provider, run, options) => installationQueue.enqueue(
       extensionCommandQueueKey(provider, ++extensionCommands),
       run,

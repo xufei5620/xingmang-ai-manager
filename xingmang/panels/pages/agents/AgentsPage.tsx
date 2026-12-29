@@ -11,7 +11,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { AgentDialog, LaunchButtons } from './AgentDialog'
 import { AgentTile, DeepSeekAlternative, MoreToolTile, ProgressBar } from './AgentParts'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
+import { announceProgress, deepSeekDesktopNotice, describeProgress, describeStatus, filterMoreTools, filterTools, installLabel, installSpaceHint, isBusy, isPaused, missingToolIds, requiresManualInstall } from './agents-state'
 import { moreToolCatalog } from './more-tools'
 import type { AgentCover, AgentsPageProps, AgentStatus, AgentTool, MoreTool } from './types'
 import './agents.css'
@@ -98,6 +98,7 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
 
 function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
+  const noticeId = tool.id === 'deepseek-desktop' ? 'agents-deepseek-candidate' : undefined
   const installed = <><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
   switch (status.kind) {
     case 'checking': return null
@@ -107,11 +108,11 @@ function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions)
     case 'failed': return status.installed
       ? installed
       : status.retryLabel
-        ? <Button variant="primary" onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
+        ? <Button variant="primary" aria-describedby={noticeId} onClick={() => actions.onRetry(tool.id)}>{status.retryLabel}</Button>
         : status.restartLabel && actions.onRestartComputer && <Button variant="primary" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>
     case 'not-installed': return requiresManualInstall(tool.id)
-      ? <Button variant="primary" onClick={() => actions.onOpenTool(tool.id)}>{tool.id === 'deepseek-desktop' ? '安装说明' : '安装'}</Button>
-      : <Button variant="primary" onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
+      ? <Button variant="primary" onClick={() => actions.onOpenTool(tool.id)}>安装</Button>
+      : <Button variant="primary" aria-describedby={noticeId} onClick={() => actions.onInstall(tool.id)}>{installLabel(status)}</Button>
     case 'installed': return installed
   }
 }
@@ -130,6 +131,9 @@ function DesktopCard({ tool, ...actions }: { tool: AgentTool } & CardActions & P
       <div className="agents-desktop-name">
         <b>{tool.shortName ?? tool.name}</b>
         {tool.id === 'deepseek-desktop' && status.kind === 'installed' && status.version && <span className="agents-version">版本 {status.version}</span>}
+        {tool.id === 'deepseek-desktop' && (status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed && status.retryLabel)) && (
+          <p className="agents-desktop-notice" id="agents-deepseek-candidate">{deepSeekDesktopNotice}</p>
+        )}
         {isBusy(status) && <div className="agents-desktop-progress"><ProgressBar label={`${tool.name} 安装进度`} percent={status.percent} /><span className="agents-percent">{describeProgress(status)}</span></div>}
         {status.kind === 'not-installed' && requiresManualInstall(tool.id)
           ? <span className="agents-note">需自行安装</span>

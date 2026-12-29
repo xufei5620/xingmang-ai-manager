@@ -2,6 +2,8 @@ import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import type { runCommand } from '../command-runner'
 import { createDeepSeekDesktop } from './deepseek-desktop'
+import type { withDeepSeekDesktopDownload } from './deepseek-desktop-download'
+import { InstallationQueue, resolveInstallationQueueClaims } from '../installation-queue'
 
 const powershell = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const explorer = 'C:\\Windows\\explorer.exe'
@@ -22,6 +24,7 @@ function fixture(overrides: Partial<Parameters<typeof createDeepSeekDesktop>[0]>
   const enqueue = vi.fn(async (run: () => Promise<void>) => run())
   const launch = vi.fn(async () => {})
   const verifyPath = vi.fn(async (candidate: string) => candidate)
+  const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
   const service = createDeepSeekDesktop({
     platform: 'win32', architecture: 'x64', windowsProcessor: async () => 'x64', userHome: '/Users/test', getuid: () => 501,
     runCommand: execute, resolvePowerShellExecutable: () => powershell, resolveExplorerExecutable: () => explorer,
@@ -30,17 +33,179 @@ function fixture(overrides: Partial<Parameters<typeof createDeepSeekDesktop>[0]>
       programFilesX86: 'C:\\Program Files (x86)', programData: 'C:\\ProgramData',
     }),
     env: { NODE_OPTIONS: 'untrusted' }, verifyPath, launchProcess: launch, enqueue,
+    windowsExecutionMode: 'same-user',
+    enqueueChange: (action, run, entry) => queue.enqueue(`desktop:deepseek:${action}`, () => run(vi.fn()), entry),
     lstatPath: async () => ({ dev: 1, ino: 2, mtimeMs: 0, size: 140, isFile: () => true }),
     ...overrides,
   })
   return {
-    service, execute, launch, enqueue, verifyPath,
+    service, execute, launch, enqueue, verifyPath, queue,
     inventory(values: object[]) { records = values },
     updatePlist(values: Partial<typeof plist>) { plist = { ...plist, ...values } },
   }
 }
 
+function changeRequest() {
+  const stop = new AbortController()
+  return { stop, signal: stop.signal, assertCurrent: vi.fn(), assertAllowed: vi.fn(async () => {}), report: vi.fn() }
+}
+
+function verifiedDownload() {
+  return vi.fn<typeof withDeepSeekDesktopDownload>(async (options, use) => {
+    options.onProgress(60)
+    await use('verified.exe', signed.version)
+  })
+}
+
 describe('DeepSeek desktop', () => {
+  it('checks the current installation again before a one-click install and reads its actual version afterwards', async () => {
+    const download = verifiedDownload()
+    const f = fixture({
+      download,
+      installWindows: async (file, options) => {
+        expect(file).toBe('verified.exe')
+        await options.beforeChange()
+        f.inventory([signed])
+      },
+    })
+    f.inventory([])
+    const request = changeRequest()
+    await f.service.install(request)
+    expect(request.report.mock.calls).toEqual([['checking'], ['downloading', 60], ['verifying'], ['installing']])
+    expect(request.assertAllowed).toHaveBeenCalledTimes(2)
+    await expect(f.service.inspect()).resolves.toMatchObject({ installed: true, version: signed.version })
+    await expect(f.service.install(request)).rejects.toThrow('已安装')
+    expect(download).toHaveBeenCalledOnce()
+    expect(f.launch).not.toHaveBeenCalled()
+  })
+
+  it('leaves the shared installer queue on cancellation without checking the account or downloading', async () => {
+    const download = verifiedDownload()
+    const f = fixture({ download })
+    f.inventory([])
+    const request = changeRequest()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const blocking = f.queue.enqueue('desktop:codex:install', () => gate)
+    const waiting = f.service.install(request)
+    expect(request.report.mock.calls).toEqual([['queued']])
+    expect(f.queue.snapshot().pendingKeys).toEqual(['desktop:deepseek:install'])
+    request.stop.abort(new Error('cancelled'))
+    await expect(waiting).rejects.toThrow('cancelled')
+    release()
+    await blocking
+    expect(f.queue.busy).toBe(false)
+    expect(request.assertAllowed).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+  })
+
+  it('does not fetch an installer in an elevated process or on unsupported hardware', async () => {
+    const download = verifiedDownload()
+    const elevated = fixture({ download, windowsExecutionMode: 'trusted-only' })
+    await expect(elevated.service.install(changeRequest())).rejects.toThrow('普通方式')
+    await expect(elevated.service.uninstall(changeRequest())).rejects.toThrow('普通方式')
+    const arm = fixture({ download, windowsProcessor: async () => 'arm64' })
+    await expect(arm.service.install(changeRequest())).rejects.toThrow('不支持')
+    expect(download).not.toHaveBeenCalled()
+  })
+
+  it('never overwrites a copy installed while the package was downloading', async () => {
+    const run = vi.fn()
+    const f = fixture({
+      download: verifiedDownload(),
+      async installWindows(_file, options) {
+        f.inventory([signed])
+        await options.beforeChange()
+        run()
+      },
+    })
+    f.inventory([])
+    const request = changeRequest()
+    await expect(f.service.install(request)).rejects.toThrow('变动')
+    expect(request.report).not.toHaveBeenCalledWith('installing')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the account after signature verification and rejects a stale handoff', async () => {
+    const request = changeRequest()
+    request.assertAllowed.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('account changed'))
+    const f = fixture({ download: verifiedDownload(), installWindows: async (_file, options) => options.beforeChange() })
+    f.inventory([])
+    await expect(f.service.install(request)).rejects.toThrow('account changed')
+    expect(request.report).not.toHaveBeenCalledWith('installing')
+  })
+
+  it('does not report installation or removal until confirmed by a new inventory', async () => {
+    const noop = vi.fn(async () => {})
+    const f = fixture({ download: verifiedDownload(), installWindows: noop, uninstallWindows: noop })
+    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('仍检测到')
+    f.inventory([])
+    await expect(f.service.install(changeRequest())).rejects.toThrow('未检测到')
+    expect(noop).toHaveBeenCalledTimes(2)
+  })
+
+  it('will not remove a running app, including one opened during verification', async () => {
+    const running = { ...signed, running: true }
+    const run = vi.fn()
+    const uninstallWindows = vi.fn(async (_file: string, options: { beforeChange(): Promise<void> }) => {
+      f.inventory([running])
+      await options.beforeChange()
+      run()
+    })
+    const f = fixture({ uninstallWindows })
+    f.inventory([running])
+    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('请先退出')
+    expect(uninstallWindows).not.toHaveBeenCalled()
+    f.inventory([signed])
+    await expect(f.service.uninstall(changeRequest())).rejects.toThrow('请先退出')
+    expect(uninstallWindows).toHaveBeenCalledOnce()
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('only removes the same verified program and works without a paid balance', async () => {
+    const f = fixture({
+      async uninstallWindows(executable, options) {
+        expect(executable).toBe(signed.path)
+        expect(options.version).toBe(signed.version)
+        await options.beforeChange()
+        f.inventory([])
+      },
+    })
+    const request = changeRequest()
+    await f.service.uninstall(request)
+    expect(request.assertAllowed).not.toHaveBeenCalled()
+    expect(request.report.mock.calls).toEqual([['checking'], ['installing']])
+    await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: false })
+    expect(f.launch).not.toHaveBeenCalled()
+  })
+
+  it('uses the Apple Silicon archive even under Rosetta and only removes the verified bundle', async () => {
+    let installed = false
+    const download = verifiedDownload()
+    const f = fixture({
+      platform: 'darwin', architecture: 'x64', macTranslated: true, download,
+      async installMac(_file, options) {
+        expect(options.version).toBe(signed.version)
+        await options.beforeChange()
+        installed = true
+      },
+      async uninstallMac(file, options) {
+        expect(file).toBe('/Applications/DeepSeek Harness.app')
+        await options.beforeChange()
+        installed = false
+      },
+    })
+    f.verifyPath.mockImplementation(async file => {
+      if (!installed) throw Object.assign(new Error('absent'), { code: 'ENOENT' })
+      return file
+    })
+    await f.service.install(changeRequest())
+    expect(download.mock.calls[0][0].platform).toBe('darwin')
+    expect(installed).toBe(true)
+    await f.service.uninstall(changeRequest())
+    expect(installed).toBe(false)
+  })
+
   it('reports only the signed version and delegates one absolute program path to Explorer', async () => {
     const f = fixture()
     await expect(f.service.inspect()).resolves.toEqual({ supported: true, installed: true, version: signed.version })
