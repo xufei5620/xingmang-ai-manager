@@ -1,4 +1,13 @@
 import type { SettingsSectionId } from '../app/settings'
+import type { UiRequestedPage } from './bridge'
+
+/** 托盘和系统菜单可以在设置上请求换页，不能越过设置上面的确认框。 */
+export function resolveMenuRequest(page: UiRequestedPage, editingSettings: boolean, hasDialog: (except?: 'settings') => boolean): 'open' | 'guard' | 'ignore' {
+  if (editingSettings && page !== 'settings' && page !== 'updates') return 'ignore'
+  // 没在编辑时，只有「检查更新」需要切换已经打开的设置窗口。
+  if (hasDialog(editingSettings || page === 'updates' ? 'settings' : undefined)) return 'ignore'
+  return editingSettings ? 'guard' : 'open'
+}
 
 export interface PageRequest<T> {
   ask(value: T): void

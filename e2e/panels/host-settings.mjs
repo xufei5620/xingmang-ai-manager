@@ -2239,19 +2239,87 @@ export default function register({ check, open, visit }) {
   })
 
   const requestPage = (page, target) => page.evaluate((wanted) => window.fakeHost.emit('window', { type: 'page-requested', page: wanted, source: 'notification' }), target)
+  const requestFromMenu = (page, target) => page.evaluate((wanted) => window.fakeHost.emit('window', { type: 'page-requested', page: wanted }), target)
 
-  check('a tray update leaves an unfinished nickname alone but an update notification waits for confirmation', async (page) => {
+  for (const platform of ['windows', 'macos']) {
+    check(`the ${platform} menu asks before leaving a nickname for settings or updates`, async (page) => {
+      await openSettings(page, { ...notificationSetup, platform })
+      const name = settings(page).getByRole('textbox', { name: '昵称' })
+      const question = page.getByRole('dialog', { name: '有没保存的内容' })
+      for (const target of ['updates', 'settings']) {
+        await settings(page).getByRole('button', { name: /账号资料/ }).click()
+        await settings(page).getByRole('button', { name: '修改昵称' }).click()
+        await name.fill('先编辑')
+        await requestFromMenu(page, target)
+        await question.getByText('昵称还没保存，现在离开就没了。').waitFor({ timeout: 5000 })
+        await question.getByRole('button', { name: '继续编辑' }).click()
+        await question.waitFor({ state: 'detached' })
+        assert.equal(await name.inputValue(), '先编辑')
+
+        await requestFromMenu(page, target)
+        await question.waitFor()
+        // 后点的菜单不能换掉这次确认的去处。
+        await requestFromMenu(page, target === 'updates' ? 'settings' : 'updates')
+        await readTheQuestion(page)
+        await question.getByRole('button', { name: '不保存' }).click()
+        await question.waitFor({ state: 'detached' })
+        await settings(page).getByRole('heading', { name: target === 'updates' ? '版本更新' : '账号资料' }).waitFor()
+        assert.equal(await name.count(), 0)
+        assert.deepEqual(await called(page, 'rename'), [])
+      }
+    })
+  }
+
+  check('a menu update keeps unsent home text without asking to discard it', async (page) => {
+    await openHost(page)
+    const input = page.locator('.composer textarea, .composer [contenteditable]').first()
+    await input.fill('等我回来接着写')
+    await requestFromMenu(page, 'updates')
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).count(), 0)
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await input.evaluate((element) => element.value ?? element.textContent), '等我回来接着写')
+  })
+
+  check('an expired login cancels the menu question and blocks further settings requests', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    await settings(page).getByRole('textbox', { name: '昵称' }).fill('尚未保存')
+    await requestFromMenu(page, 'updates')
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    await question.waitFor({ timeout: 5000 })
+    await page.evaluate(() => window.fakeHost.emit('account', {
+      type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' },
+    }))
+    const login = page.getByRole('dialog', { name: '重新登录' })
+    await login.waitFor()
+    await question.waitFor({ state: 'detached' })
+    await requestFromMenu(page, 'settings')
+    await settle(page)
+    assert.equal(await settings(page).count(), 0)
+    assert.equal(await login.count(), 1)
+    assert.deepEqual(await called(page, 'rename'), [])
+  })
+
+  check('a tray update is ignored during close confirmation but an update notification waits', async (page) => {
     await openSettings(page, notificationSetup)
     await settings(page).getByRole('button', { name: '修改昵称' }).click()
     const name = settings(page).getByRole('textbox', { name: '昵称' })
     await name.fill('先编辑')
-    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    await askToClose(page, 'before-menu-update')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await requestFromMenu(page, 'updates')
+    await settle(page)
+    assert.equal(await closing.count(), 1)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
     await settle(page)
     assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).count(), 0)
     assert.equal(await name.inputValue(), '先编辑')
     await settings(page).getByRole('button', { name: '取消', exact: true }).click()
     await askToClose(page, 'before-system-update')
-    const closing = page.getByRole('dialog', { name: '关闭窗口' })
     await closing.waitFor()
     await requestPage(page, 'updates')
     await settle(page)
@@ -2346,13 +2414,14 @@ export default function register({ check, open, visit }) {
     assert.equal(await question.count(), 0)
   })
 
-  check('a system notification does not change the page behind the account login', async (page) => {
+  check('neither a menu request nor a system notification changes the page behind the account login', async (page) => {
     await openHost(page)
     await openAccountMenu(page)
     await page.getByTitle('切换账号').click()
     await page.getByRole('menuitemradio', { name: /old/ }).click()
     const back = page.getByRole('button', { name: '返回 示例' })
     await back.waitFor()
+    await requestFromMenu(page, 'settings')
     await requestPage(page, 'updates')
     await back.click()
     await page.locator('.composer').waitFor()

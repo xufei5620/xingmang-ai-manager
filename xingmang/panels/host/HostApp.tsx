@@ -47,7 +47,7 @@ import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
-import { diagnosisRequest, settingsRequest } from './page-request'
+import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -473,11 +473,14 @@ export function HostApp(props: HostAppProps) {
       if (!hostState.authenticated && page !== 'settings' && page !== 'updates') return notify('请先登录')
       if (pageText.question || settingsText.question || leaving) return notify('请先处理当前提示')
       if (source !== 'notification') {
-        // 菜单可以再点，切到版本更新时复用当前窗口，不打断编辑或二级弹窗。
-        if (navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
-        notification.invalidate()
-        return openPage(page, 'page')
+        const action = resolveMenuRequest(page, editingSettings, hasOpenDialog)
+        if (action === 'ignore') return
+        if (action === 'open') {
+          notification.invalidate()
+          return openPage(page, 'page')
+        }
       }
+      // 编辑中的设置跟通知共用离开确认，换人或登录过期时同样作废。
       setPendingPage({ page, onOpened, current: notification.begin() })
     }
   })
