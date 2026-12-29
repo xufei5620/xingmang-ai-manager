@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, ProgressBar } from './AgentParts'
-import { agentChatProvider, deepSeekInstalled, describeProgress, describeStatus, installLabel, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
+import { agentChatProvider, deepSeekInstalled, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -147,8 +147,10 @@ export function AgentDialog(props: AgentDialogProps) {
         )
         if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
         const source = managed.sources.find(({ id }) => id === 'account')
+        const spaceHint = installSpaceHint(managed.id)
         return (
           <div className="agents-card">
+            {spaceHint && <Row title="磁盘空间"><Plain>{spaceHint}</Plain></Row>}
             {source && <Row title="账号来源" note="安装后自动配置，无需填写 API Key"><Plain>{source.label}</Plain></Row>}
             {props.drives && props.drives.length > 0 && <Row title="安装位置"><ChoiceButton label="安装位置" width={236} icon="hard-drive" filled choices={props.drives} value={props.driveId} onChange={props.onDriveChange} /></Row>}
           </div>

@@ -33,6 +33,32 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
 }
 
 describe('install bar', () => {
+  it('explains the free space needed before a DeepSeek install on the home bar and pending card', () => {
+    for (const [view, title, label] of [
+      [{ status: 'missing' }, '本机尚未安装 DeepSeek', '安装'],
+      [{ status: 'missing', interrupted: true }, 'DeepSeek 上次没装完', '继续安装'],
+      [{ status: 'needs-authorization' }, '安装 DeepSeek 需要 Windows 授权', '继续安装'],
+    ] as const) {
+      const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={actions} />)
+      for (const html of [bar, renderConversation({ install: view })]) {
+        expect(html).toContain('至少 1 GB 可用空间')
+        expect(html).toContain(title)
+        expect(html).toContain(`>${label}</button>`)
+        if (view.status === 'needs-authorization') expect(html).toContain('要先装好运行环境。不安装时，仍可使用其他已安装的 AI')
+      }
+    }
+  })
+
+  it('uses the target id for free space and removes the hint after installation starts', () => {
+    const missing = { status: 'missing' } as const
+    const other = { ...target, id: 'codex' }
+    expect(renderConversation({ target: other, install: missing })).not.toContain('1 GB')
+    expect(renderToStaticMarkup(<InstallBar target={other} view={missing} platform="windows" actions={actions} />)).not.toContain('1 GB')
+    expect(renderConversation({ target: { ...target, name: 'DeepSeek Harness' }, install: missing })).toContain('至少 1 GB 可用空间')
+    expect(renderConversation({})).not.toContain('1 GB')
+    expect(renderConversation({ install: { status: 'ready' } })).not.toContain('1 GB')
+  })
+
   it('shows the problem code with the original explanation and actions on both installation surfaces', () => {
     const view = { status: 'failed', failure: 'network', percent: null, problemCode: 'P01-ds-dl-cut' } as const
     const installActions = { ...actions, onCheckNetwork: nothing }

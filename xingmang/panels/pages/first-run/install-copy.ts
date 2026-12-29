@@ -1,7 +1,7 @@
 import type { FirstRunDiskSpace, FirstRunInstallState } from '../../../core/first-run-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
-import { describeProgress } from '../agents/agents-state'
+import { describeProgress, installSpaceHint } from '../agents/agents-state'
 import type { InstallDiskSpace, InstallFailure, InstallStage, InstallView, SendFailure } from './types'
 
 export type InstallAction = 'install' | 'restart' | 'check-network' | 'show-steps'
@@ -11,6 +11,7 @@ export interface InstallCopy {
   icon: IconName | 'provider'
   title: string
   detail?: string
+  spaceHint?: string
   actions: ReadonlyArray<{ id: InstallAction; label: string }>
 }
 
@@ -90,13 +91,16 @@ export function describeFailure(failure: InstallFailure, { platform, disk, netwo
 export const restartWithMessageDetail = '重启后即可使用。待发送的内容会放回首页输入框，需要再次点击发送。'
 
 /** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
-export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform): InstallCopy {
+export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform, targetId?: string): InstallCopy {
   const authorization = authorizationName(platform)
   switch (view.status) {
     case 'missing':
-      return view.interrupted
-        ? { tone: 'plain', icon: 'provider', title: appendToName(name, '上次没装完'), actions: [{ id: 'install', label: '继续安装' }] }
-        : { tone: 'plain', icon: 'provider', title: joinName('本机尚未安装', name), actions: [{ id: 'install', label: '安装' }] }
+      return {
+        tone: 'plain', icon: 'provider',
+        title: view.interrupted ? appendToName(name, '上次没装完') : joinName('本机尚未安装', name),
+        spaceHint: installSpaceHint(targetId),
+        actions: [{ id: 'install', label: view.interrupted ? '继续安装' : '安装' }],
+      }
     case 'queued':
       return { tone: 'plain', icon: 'provider', title: joinName('等待安装', name), detail: '前一项安装完成后自动开始。', actions: [] }
     case 'checking':
@@ -105,7 +109,12 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
       if (view.stage === 'cancelling') return { tone: 'plain', icon: 'provider', title: name, actions: [] }
       return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
     case 'needs-authorization':
-      return { tone: 'waiting', icon: 'shield-check', title: appendToName(joinName('安装', name), `需要${authorization}`), detail: '要先装好运行环境。不安装时，仍可使用其他已安装的 AI。', actions: [{ id: 'install', label: '继续安装' }] }
+      return {
+        tone: 'waiting', icon: 'shield-check', title: appendToName(joinName('安装', name), `需要${authorization}`),
+        detail: '要先装好运行环境。不安装时，仍可使用其他已安装的 AI。',
+        spaceHint: installSpaceHint(targetId),
+        actions: [{ id: 'install', label: '继续安装' }],
+      }
     case 'authorizing':
       return { tone: 'waiting', icon: 'shield-check', title: `等待${authorization}`, detail: platform === 'windows' ? '请在弹出的窗口中选择“是”' : '请在弹出的窗口中确认', actions: [] }
     case 'restart':

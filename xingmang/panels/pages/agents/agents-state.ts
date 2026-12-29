@@ -13,6 +13,11 @@ export function agentChatProvider(id: string): string | undefined {
 
 export const deepSeekInstalled = '已装好，没有单独的应用图标，在星芒里用'
 
+/** 首页用提供商编号，智能体页用工具编号。安装前的可用空间门槛与装好后的大小不同。 */
+export function installSpaceHint(id?: string): string | undefined {
+  if (id === 'deepseek' || id === 'dsh') return '安装需要至少 1 GB 可用空间'
+}
+
 export const installSteps: ReadonlyArray<{ id: InstallStep; label: string }> = [
   { id: 'runtime', label: '准备运行环境' },
   { id: 'download', label: '下载' },

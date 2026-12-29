@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate, staleAccountMessage } from './account-work-gate'
-import { ensureHarnessInstallation, inspectHarnessInstallation, resolveHarnessNodeBinary, resolveHarnessNpmCli } from './harness-install'
+import { assertHarnessDiskSpace, ensureHarnessInstallation, inspectHarnessInstallation, resolveHarnessNodeBinary, resolveHarnessNpmCli } from './harness-install'
 import { createHarnessRuntimeService } from './harness-runtime-service'
 import { InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import { managedNodeRuntimeBinDirectory } from './managed-cli-paths'
@@ -9,6 +9,7 @@ import type { NodeRuntimeInstallResult } from './node-runtime'
 import type { NetworkRegion, RendererMessageTarget } from './system-service'
 
 vi.mock('./harness-install', () => ({
+  assertHarnessDiskSpace: vi.fn(),
   ensureHarnessInstallation: vi.fn(),
   inspectHarnessInstallation: vi.fn(),
   resolveHarnessNodeBinary: vi.fn(),
@@ -24,6 +25,7 @@ const upgraded: NodeRuntimeInstallResult = {
 }
 
 beforeEach(() => {
+  vi.mocked(assertHarnessDiskSpace).mockReset().mockResolvedValue()
   vi.mocked(resolveHarnessNodeBinary).mockReset().mockImplementation(async (candidate) => candidate)
   vi.mocked(resolveHarnessNpmCli).mockReset().mockResolvedValue('/fixture/npm/bin/npm-cli.js')
   vi.mocked(inspectHarnessInstallation).mockReset().mockResolvedValue(null)
@@ -44,7 +46,9 @@ function fixture(platform: NodeJS.Platform = 'win32') {
   const installNodeInQueue = vi.fn(async () => upgraded)
   const inspectNetworkRegion = vi.fn(async (): Promise<NetworkRegion> => 'unknown')
   const download = vi.fn()
+  const log = vi.fn()
   const service = createHarnessRuntimeService({
+    runtimeLog: { log },
     platform, windowsExecutionMode: 'same-user', installationQueue: queue, findInstalledExecutable, executeVersion,
     executeCommand: vi.fn(), registryMetadataFetch: vi.fn(),
     withDownloadAcceleration: (_note, operation) => {
@@ -53,7 +57,7 @@ function fixture(platform: NodeJS.Platform = 'win32') {
     },
   }, { userDataPath, installNodeInQueue, inspectNetworkRegion })
   return {
-    service, gate, queue, node, findInstalledExecutable, executeVersion, installNodeInQueue, inspectNetworkRegion, download,
+    service, gate, queue, node, findInstalledExecutable, executeVersion, installNodeInQueue, inspectNetworkRegion, download, log,
     changeAccount: () => { revision++ },
   }
 }
@@ -70,6 +74,7 @@ describe('Harness runtime service', () => {
     expect(installNodeInQueue).not.toHaveBeenCalled()
     expect(resolveHarnessNpmCli).not.toHaveBeenCalled()
     expect(inspectNetworkRegion).not.toHaveBeenCalled()
+    expect(assertHarnessDiskSpace).not.toHaveBeenCalled()
     expect(download).not.toHaveBeenCalled()
     expect(ensureHarnessInstallation).not.toHaveBeenCalled()
   })
@@ -135,6 +140,68 @@ describe('Harness runtime service', () => {
 })
 
 describe('npm for a fresh Harness install', () => {
+  it.each([false, true])('checks free space before any download, including a Node upgrade (%s)', async (upgrade) => {
+    const { service, gate, executeVersion, installNodeInQueue, download, log } = fixture()
+    if (upgrade) executeVersion.mockResolvedValueOnce('v22.0.0')
+    vi.mocked(assertHarnessDiskSpace).mockRejectedValueOnce(new Error('磁盘空间不足'))
+    await expect(service.install(gate.queue(), target)).rejects.toThrow('磁盘空间不足')
+    expect(installNodeInQueue).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+    expect(ensureHarnessInstallation).not.toHaveBeenCalled()
+    expect(log).toHaveBeenCalledWith('warn', 'install', 'harness.install.failed', expect.stringContaining('DeepSeek'),
+      expect.objectContaining({ reason: 'disk-space', elapsedMs: expect.any(Number) }))
+  })
+
+  it('checks the install volume again after installing Node and stops on an account change', async () => {
+    const { service, gate, executeVersion, installNodeInQueue, changeAccount, download } = fixture()
+    executeVersion.mockResolvedValueOnce('v22.0.0')
+    vi.mocked(assertHarnessDiskSpace).mockResolvedValueOnce().mockImplementationOnce(async () => changeAccount())
+    await expect(service.install(gate.queue(), target)).rejects.toThrow(staleAccountMessage)
+    expect(installNodeInQueue).toHaveBeenCalledTimes(1)
+    expect(assertHarnessDiskSpace).toHaveBeenCalledTimes(2)
+    expect(download).not.toHaveBeenCalled()
+  })
+
+  it('logs one timed sequence for a shared install and never logs raw failures or paths', async () => {
+    const { service, gate, log } = fixture()
+    vi.mocked(ensureHarnessInstallation).mockImplementationOnce(async ({ onStep }) => {
+      onStep?.('download', { source: 'npm 官方源' })
+      onStep?.('retry', { stage: 'read-lock', attempt: 2, code: 'EBUSY' })
+      onStep?.('verify')
+      onStep?.('replace')
+      return installed
+    })
+    await Promise.all([service.install(gate.queue(), target), service.install(gate.queue(), target)])
+    expect(log.mock.calls.map(([, , event]) => event)).toEqual(
+      ['start', 'download', 'retry', 'verify', 'replace', 'ready'].map((step) => 'harness.install.' + step),
+    )
+    expect(log.mock.calls[1][4]).toMatchObject({ source: 'npm 官方源' })
+    expect(log.mock.calls[1][3]).toContain('npm 官方源')
+    expect(log.mock.calls[2][4]).toMatchObject({ stage: 'read-lock', attempt: 2, code: 'EBUSY' })
+    const failure = Object.assign(new Error('EBUSY ' + installed.entrypoint), { code: 'EBUSY' })
+    vi.mocked(ensureHarnessInstallation).mockRejectedValueOnce(failure)
+    await expect(service.install(gate.queue(), target)).rejects.toBe(failure)
+    expect(log.mock.calls.at(-1)?.[4]).toMatchObject({ reason: 'file-busy' })
+    for (const [, source, , message, detail] of log.mock.calls) {
+      expect(source).toBe('install')
+      expect(message).toContain('DeepSeek')
+      expect(detail.elapsedMs).toBeGreaterThanOrEqual(0)
+    }
+    expect(JSON.stringify(log.mock.calls)).not.toContain('user-data')
+  })
+
+  it('does not interrupt a retry or hide the installation failure when logging is unavailable', async () => {
+    const { service, gate, log } = fixture()
+    log.mockImplementation(() => { throw new Error('log unavailable') })
+    const failure = new Error('installation failed')
+    vi.mocked(ensureHarnessInstallation).mockImplementationOnce(async ({ onStep }) => {
+      onStep?.('retry', { stage: 'rollback', attempt: 2, code: 'EBUSY' })
+      throw failure
+    })
+    await expect(service.install(gate.queue(), target)).rejects.toBe(failure)
+    expect(ensureHarnessInstallation).toHaveBeenCalledOnce()
+  })
+
   it('checks the registry policy inside the download route and passes it to the installer', async () => {
     const { service, gate, download, inspectNetworkRegion } = fixture()
     inspectNetworkRegion.mockResolvedValue('mainland-china')

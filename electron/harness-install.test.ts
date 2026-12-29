@@ -7,12 +7,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
 import * as cliInstall from './cli-install-service'
 import * as commands from './command-runner'
+import { installMinimumFreeBytes } from './disk-space'
 import { classifyInstallFailure } from './first-run/install-failure'
 import * as managedPaths from './managed-cli-paths'
 import * as managedTrust from './managed-path-trust'
+import * as localData from './safe-local-data'
 import * as trustedTemp from './trusted-temp'
 import * as elevation from './windows-elevation'
 import {
+  assertHarnessDiskSpace,
   assertOfficialHarnessLock,
   countHarnessDownloads,
   createHarnessDownloadMeter,
@@ -144,6 +147,19 @@ const mirror = 'https://registry.npmmirror.com'
 const official = 'https://registry.npmjs.org'
 
 describe('official DeepSeek Harness installation', () => {
+  it('checks the private install volume, allowing exactly the minimum and an unknown reading', async () => {
+    const { options } = await fixture()
+    const root = path.join(options.userDataDirectory, 'harness', 'dsh')
+    const reading = { measuredPath: root, availableBytes: installMinimumFreeBytes, totalBytes: 8 * installMinimumFreeBytes, deviceId: 1 }
+    const probe = vi.fn(async () => reading)
+    await expect(assertHarnessDiskSpace(options, probe)).resolves.toBeUndefined()
+    expect(probe).toHaveBeenCalledWith(root)
+    await expect(assertHarnessDiskSpace(options, async () => null)).resolves.toBeUndefined()
+    await expect(assertHarnessDiskSpace(options, async () => ({ ...reading, availableBytes: installMinimumFreeBytes - 1 })))
+      .rejects.toThrow(/空间不足.*至少需要 1\.0 GB/)
+    expect(fs.existsSync(root)).toBe(false)
+  })
+
   it('installs only the pinned chat package with the selected Node and isolated npm settings, then reuses it offline', async () => {
     vi.stubEnv('NODE_OPTIONS', '--require=untrusted')
     vi.stubEnv('NPM_CONFIG_USERCONFIG', 'customer-npmrc')
@@ -195,13 +211,21 @@ describe('official DeepSeek Harness installation', () => {
       }
       return original(spec, run)
     })
-    await ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china' })
+    const onStep = vi.fn()
+    await ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china', onStep })
     const downloads = execute.mock.calls.map(([spec]) => spec.argv).filter((argv) => argv[1] === 'ci')
     expect(downloads.map((argv) => argv.find((arg) => arg.startsWith('--registry=')))).toEqual([
       '--registry=https://registry.npmmirror.com', '--registry=https://registry.npmjs.org',
     ])
     expect(downloads.every((argv) => argv.includes('--replace-registry-host=always'))).toBe(true)
     expect(locks[0]).toBe(locks[1])
+    expect(onStep.mock.calls).toEqual([
+      ['manifest', { source: 'npm 官方源' }],
+      ['download', { source: '国内 npm 镜像' }],
+      ['download', { source: 'npm 官方源' }],
+      ['verify'],
+      ['replace'],
+    ])
   })
 
   it('reports how many of the listed packages npm really finished downloading', async () => {
@@ -534,6 +558,66 @@ describe('official DeepSeek Harness installation', () => {
     expect(fetchMetadata).not.toHaveBeenCalled()
   })
 
+  it.each([1, 2])('retries a busy staged lock read #%i without repeating either npm command', async (blocked) => {
+    const { options, execute } = await fixture()
+    const read = localData.readSafeUtf8File
+    let reads = 0
+    vi.spyOn(localData, 'readSafeUtf8File').mockImplementation(async (file, ...rest) => {
+      if (file.endsWith(path.join('package', 'package-lock.json')) && ++reads === blocked) {
+        throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      }
+      return read(file, ...rest)
+    })
+    await expect(ensureHarnessInstallation(options)).resolves.toMatchObject({ version })
+    expect(reads).toBe(4) // official, post-download and staged verification, plus the retry
+    expect(execute.mock.calls.map(([spec]) => spec.argv[1])).toEqual([undefined, 'install', 'ci'])
+  })
+
+  it.each([1, 2])('retries busy ownership check #%i after downloading a repair', async (blocked) => {
+    const { options, execute } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(installed.entrypoint, 'needs repair')
+    execute.mockClear()
+    const manifest = path.join(options.userDataDirectory, 'harness', 'dsh', version, 'package.json')
+    const read = localData.readSafeUtf8File
+    let checks = 0
+    vi.spyOn(localData, 'readSafeUtf8File').mockImplementation(async (file, ...rest) => {
+      if (file === manifest && execute.mock.calls.some(([spec]) => spec.argv[1] === 'ci') && ++checks === blocked) {
+        throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      }
+      return read(file, ...rest)
+    })
+    await expect(ensureHarnessInstallation(options)).resolves.toEqual(installed)
+    expect(checks).toBe(4) // before swap, immediately before rename, and after promotion, plus the retry
+    expect(execute.mock.calls.map(([spec]) => spec.argv[1])).toEqual([undefined, 'install', 'ci'])
+    expect(await inspectHarnessInstallation(options)).toEqual(installed)
+  })
+
+  it('stops after five locally blocked checks before moving the original directory', async () => {
+    const { options, execute } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(installed.entrypoint, 'old version')
+    execute.mockClear()
+    const manifest = path.join(options.userDataDirectory, 'harness', 'dsh', version, 'package.json')
+    const read = localData.readSafeUtf8File
+    let checks = 0
+    vi.spyOn(localData, 'readSafeUtf8File').mockImplementation(async (file, ...rest) => {
+      if (file === manifest && execute.mock.calls.some(([spec]) => spec.argv[1] === 'ci') && ++checks > 1) {
+        throw Object.assign(new Error('locked'), { code: 'EPERM' })
+      }
+      return read(file, ...rest)
+    })
+    const onStep = vi.fn()
+    await expect(ensureHarnessInstallation({ ...options, onStep })).rejects.toMatchObject({ code: 'EPERM' })
+    expect(onStep.mock.calls.filter(([step]) => step === 'retry')).toEqual(
+      [2, 3, 4, 5].map((attempt) => ['retry', { stage: 'backup', attempt, code: 'EPERM' }]),
+    )
+    expect(JSON.stringify(onStep.mock.calls)).not.toContain('app data')
+    expect(checks).toBe(1 + 5)
+    expect(execute.mock.calls.filter(([spec]) => spec.argv[1] === 'ci')).toHaveLength(1)
+    expect(await fs.promises.readFile(installed.entrypoint, 'utf8')).toBe('old version')
+  })
+
   it('retries both busy directory moves without another download and still verifies the result', async () => {
     const { options, execute } = await fixture()
     const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
@@ -545,8 +629,11 @@ describe('official DeepSeek Harness installation', () => {
       if (to === active && ++promote === 1) throw Object.assign(new Error('denied'), { code: 'EPERM' })
       await rename(from, to)
     })
-    const installed = await ensureHarnessInstallation(options)
+    const onStep = vi.fn()
+    const installed = await ensureHarnessInstallation({ ...options, onStep })
     expect([backup, promote]).toEqual([2, 2])
+    expect(onStep).toHaveBeenCalledWith('retry', { stage: 'backup', attempt: 2, code: 'EBUSY' })
+    expect(onStep).toHaveBeenCalledWith('retry', { stage: 'promote', attempt: 2, code: 'EPERM' })
     expect(execute.mock.calls.filter(([spec]) => spec.argv.includes('ci'))).toHaveLength(1)
     expect(await inspectHarnessInstallation(options)).toEqual(installed)
   })
@@ -665,6 +752,41 @@ describe('official DeepSeek Harness installation', () => {
     })
     await expect(ensureHarnessInstallation(options)).rejects.toThrow('目录已变化')
     expect(await fs.promises.readFile(replacement, 'utf8')).toBe('unrelated')
+  })
+
+  it.each([false, true])('keeps the backup but only discards its own download cache (replaced: %s)', async (replaced) => {
+    const { options, execute } = await fixture()
+    const previous = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(previous.entrypoint, 'original')
+    const run = execute.getMockImplementation()!
+    let cache = ''
+    execute.mockImplementation(async (spec, args) => {
+      if (spec.argv[1] === 'ci') {
+        cache = path.join(path.dirname(args!.cwd!), 'cache')
+        await fs.promises.writeFile(path.join(cache, 'download'), Buffer.alloc(1024 * 1024))
+      }
+      return run(spec, args)
+    })
+    const rename = fs.promises.rename
+    let moved = false
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) !== 'superseded-prefix') return rename(from, to)
+      if (replaced && !moved) {
+        moved = true
+        await rename(cache, cache + '-old')
+        await fs.promises.mkdir(cache)
+        await fs.promises.writeFile(path.join(cache, 'other'), 'unrelated')
+      }
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    const onStep = vi.fn()
+    await expect(ensureHarnessInstallation({ ...options, onStep })).resolves.toEqual(previous)
+    const backup = path.join(path.dirname(cache), 'previous-prefix', 'node_modules', name, 'lib', 'bin.js')
+    expect(await fs.promises.readFile(backup, 'utf8')).toBe('original')
+    expect(await inspectHarnessInstallation(options)).toEqual(previous)
+    expect(onStep).toHaveBeenCalledWith('retry', { stage: 'retire', code: 'EBUSY', attempt: 5 })
+    if (replaced) expect(await fs.promises.readFile(path.join(cache, 'other'), 'utf8')).toBe('unrelated')
+    else expect(fs.existsSync(cache)).toBe(false)
   })
 
   it('does not multiply the shared retry budget when retiring a verified backup', async () => {

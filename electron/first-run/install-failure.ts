@@ -141,6 +141,22 @@ export function resolveInstallFailureReason(kind: FirstRunInstallFailureKind, er
   return 'unknown'
 }
 
+/** 预检拦下时只保留那次的数字和盘符，不能把本机目录带到日志或界面。 */
+export class InstallDiskSpaceError extends Error {
+  readonly diskSpace: FirstRunDiskSpace
+
+  constructor(message: string, reading: DiskSpaceReading) {
+    super(message)
+    this.diskSpace = describeDiskSpace(reading, installMinimumFreeBytes)
+  }
+}
+
+/** DeepSeek 的私有安装盘与通用临时盘可能不同。只有用通用目录的安装器才传复测函数。 */
+export async function resolveInstallDiskShortage(error: unknown, recheck?: () => Promise<DiskSpaceReading | null>): Promise<FirstRunDiskSpace | null> {
+  if (error instanceof InstallDiskSpaceError) return error.diskSpace
+  return recheck ? measureDiskShortage(recheck) : null
+}
+
 /** 现在确实不够才给数字：装到一半没了空间、清掉临时文件又有了的，写「剩余」反而对不上。 */
 export async function measureDiskShortage(read: () => Promise<DiskSpaceReading | null>): Promise<FirstRunDiskSpace | null> {
   const reading = await read().catch(() => null)
