@@ -56,11 +56,50 @@ describe('taking up a conversation that was cut off', () => {
     expect(decideTakeUp({ detail, outgoing: outgoing({ kind: 'sending' }) })).toEqual({ kind: 'look' })
   })
 
+  it('only opens an empty history even when a restart or the work list reports progress', () => {
+    const detail = createFakeConversation('a', { messages: [], lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true })
+    expect(decideTakeUp({ detail })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: { ...detail, lastStopReason: null } }, true)).toEqual({ kind: 'look' })
+  })
+
+  it('requires work in the transcript when a restored ending inherits the anti-replay flag', () => {
+    const afterRestart = { lastStopReason: 'network-disconnected' as const, lastStopHasProgress: true, lastStopRequestSent: true }
+    const end = { status: 'stopped' as const, stopReason: 'app-restarted' as const, hasProgress: true, requestSent: true }
+    expect(decideTakeUp({ detail: stopped(end, afterRestart) }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ ...end, content: '  ' }, afterRestart) }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ ...end, content: '先写提纲' }, afterRestart) }, true)).toEqual({ kind: 'continue' })
+    expect(decideTakeUp({ detail: stopped({ ...end, role: 'reasoning', content: '先看需求' }, afterRestart) }, true)).toEqual({ kind: 'continue' })
+  })
+
+  it('does not mistake a lost reason or an unconfirmed dispatch for work that can be continued', () => {
+    const unclear = stopped({ hasProgress: true, requestSent: true })
+    expect(decideTakeUp({ detail: unclear }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ status: 'stopped', hasProgress: true }) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: failed('SEND_UNCONFIRMED', true) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: failed('BACKEND_GUARD_BLOCKED', true) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: unclear, outgoing: outgoing({ kind: 'blocked', code: 'ACCOUNT_SWITCHED' }) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: failed('NETWORK_ERROR', true), outgoing: outgoing({ kind: 'blocked', code: 'SEND_UNCONFIRMED' }) })).toEqual({ kind: 'look' })
+  })
+
+  it('does not use a previous answer as the missing turn or a local failure notice as an answer', () => {
+    const answer = createFakeMessage('m2', 't1', 'assistant', '做好了')
+    const end = { ...createFakeMessage('m3', 't2', 'system', ''), status: 'stopped' as const, stopReason: 'app-restarted' as const, hasProgress: true, requestSent: true }
+    expect(decideTakeUp({ detail: createFakeConversation('a', { messages: [asked, answer, end] }) })).toEqual({ kind: 'look' })
+    const failure = { code: 'NETWORK_ERROR' as const, customerMessage: '网络中断', retryable: true }
+    const notice = { ...end, status: 'failed' as const, stopReason: 'network-disconnected' as const, failure }
+    const question = { ...asked, turnId: 't2' }
+    expect(decideTakeUp({ detail: createFakeConversation('a', { messages: [question, notice] }) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: createFakeConversation('a', { messages: [question, { ...answer, turnId: 't2' }, notice] }) })).toEqual({ kind: 'continue' })
+  })
+
   it('asks for the words again after a restart when nothing had been done and they are gone', () => {
     const detail = createFakeConversation('a', { messages: [] })
     expect(decideTakeUp({ detail }, false)).toEqual({ kind: 'retype' })
     expect(decideTakeUp({ detail: { ...detail, lastStopReason: 'network-disconnected', lastStopHasProgress: false } })).toEqual({ kind: 'retype' })
-    expect(decideTakeUp({ detail }, true)).toEqual({ kind: 'continue' })
-    expect(decideTakeUp({ detail })).toEqual({ kind: 'continue' })
+    expect(decideTakeUp({ detail: { ...detail, lastStopReason: 'context-full', lastStopHasProgress: false } })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: { ...detail, lastStopRequestSent: true } }, false)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail })).toEqual({ kind: 'look' })
   })
 })

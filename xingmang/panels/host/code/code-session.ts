@@ -238,17 +238,27 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       return conversationId
     },
 
-    /** 让断在半路的接着做：做过事的说「继续」，没做过事的把原话再发一次。点一次只发一句，正在接的时候再点不算。 */
+    /** 先打开再核对，读不到本轮的结果就让客户自己看。正在接的时候再点不算。 */
     async resume(projectId: string, conversationId: string): Promise<void> {
       if (resuming.has(conversationId)) return
       resuming.add(conversationId)
       try {
+        const previous = chat.getState().conversations[conversationId]?.detail
+        const connection = api
         show(projectId, conversationId)
         if (!await prepare(projectId, conversationId)) return
+        const pending = chat.getState().conversations[conversationId]?.outgoing?.status
         await chat.reload(conversationId)
+        if (api !== connection) return
         const view = chat.getState().conversations[conversationId]
         if (view?.status !== 'ready') return notify(unfinishedMessage)
+        // 对话服务读失败会保留正在显示的旧内容，它不能证明这次仍可继续。
+        if (previous && view.detail === previous) return
+        // 重新读取时可能刚好核对上那一句，清掉了待确认的提示。这次点击仍然只打开给客户看。
+        if (pending?.kind === 'sending' || (pending?.kind === 'blocked' && pending.code === 'SEND_UNCONFIRMED')) return
         const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
+        // 点下去时还是“继续”，读完时可能已经变成“查看对话”。旧按钮不能替客户确认再发。
+        if ((known?.state === 'failed' || known?.state === 'stopped') && known.hasProgress === undefined) return
         const next = decideTakeUp(view, known?.hasProgress)
         if (next.kind === 'continue') chat.say(conversationId, '继续')
         else if (next.kind === 'retry') chat.retry(conversationId, next.turnId)

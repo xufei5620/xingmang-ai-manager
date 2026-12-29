@@ -150,6 +150,23 @@ export default function register({ check, open }) {
     assert.equal(await page.evaluate(() => window.codeHost.sent[2].text), '写一份说明')
   })
 
+  check('coding: an interruption before the first reply opens the conversation without sending anything after a restart', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await say(page, 'chat-1', '写一份说明')
+    await enter(page, { fresh: false })
+    await page.locator('.code-app').getByRole('button', { name: '正在运行' }).click()
+    const card = page.locator('.code-running-card')
+    await card.getByText('已中断').waitFor()
+    const action = card.getByRole('button')
+    assert.equal(await action.innerText(), '查看对话')
+    await action.click()
+    await cell(page, 'chat-1').getByText('之前的内容暂时无法显示，可以继续对话').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+    await say(page, 'chat-1', '只列一个提纲')
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent.map(({ text }) => text)), ['只列一个提纲'])
+  })
+
   check('coding: the running page only refuses what it shows or opens it, and takes up a stopped conversation once', async (page) => {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()

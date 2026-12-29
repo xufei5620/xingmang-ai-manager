@@ -1330,6 +1330,8 @@ export type ChatDomainEvent =
       readonly fileChanges?: ChatTurnFileChanges
       readonly hasProgress: boolean
       readonly requestSent?: boolean
+      /** 没收到发送回执。hasProgress 可能只用于防止重发，不能据此续跑。 */
+      readonly sendUnconfirmed?: true
     }
   | {
       readonly type: 'turn-failed'
@@ -1341,6 +1343,8 @@ export type ChatDomainEvent =
       readonly fileChanges?: ChatTurnFileChanges
       readonly hasProgress: boolean
       readonly requestSent?: boolean
+      /** 保留原来的失败原因，同时说明这次发送没有得到确认。 */
+      readonly sendUnconfirmed?: true
     }
   | {
       readonly type: 'voice-input-state-changed'

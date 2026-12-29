@@ -2,11 +2,18 @@ import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from '../native-chat/fake-adapter.test-support'
+import { createClaudeTranscriptParser } from '../native-chat/history/claude'
+import { readCodexTurn } from '../native-chat/history/codex'
+import { createDeepSeekTranscriptParser } from '../native-chat/history/deepseek'
+import { buildHistoryPathScope } from '../native-chat/history/transcript'
 import { createChatDomain } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
-import type { NativeChatAdapterOpenOrResumeSessionInput } from '../native-chat/types'
+import type { NativeChatHistory } from '../native-chat/service-rooms'
+import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatAdapterOpenOrResumeSessionInput } from '../native-chat/types'
+import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCodeWorkbench } from './service'
 import { createCodeWorkbenchStore } from './store'
@@ -31,8 +38,9 @@ function createFixture(config: FakeNativeChatAdapterConfig) {
   let requests = 0
 
   /** 一次打开软件。 */
-  function start() {
+  function start(history?: NativeChatHistory) {
     const chat = createChatDomain({
+      history,
       currentLease: () => account,
       createRuntime({ providerId, conversationId }) {
         const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
@@ -76,6 +84,74 @@ function createFixture(config: FakeNativeChatAdapterConfig) {
 }
 
 describe('coding workspace on the real chat service', () => {
+  it.each(['claude', 'codex', 'dsh'] as const)('only opens an unconfirmed %s turn even when the failure event says network error', async providerId => {
+    const text = '写一份说明'
+    const { start, project } = createFixture({ defaultScript: { rejectWith: new NativeChatAdapterError('NETWORK_ERROR', 'offline') } })
+    const first = start()
+    const { projectId } = take(await first.service.addProject()).project!
+    const { conversationId } = take(await first.service.createConversation({ projectId, providerId }))
+    const events: ChatDomainEvent[] = []
+    first.chat.subscribe(event => events.push(event))
+    const result = await first.chat.sendMessage({ conversationId, clientRequestId: 'first', text, permissionMode: 'ask' })
+    expect(result).toMatchObject({ ok: false, error: { code: 'SEND_UNCONFIRMED' } })
+    expect(events.find(event => event.type === 'turn-failed')).toMatchObject({
+      error: { code: 'NETWORK_ERROR' }, requestSent: true, hasProgress: true, sendUnconfirmed: true,
+    })
+
+    // 走列表的继续入口，连点也不能把旧卡片上的“继续”送进这段对话。
+    const host = path.join(__dirname, '../../xingmang/panels/host')
+    const { createCodeSession } = await import(/* @vite-ignore */ pathToFileURL(path.join(host, 'code/code-session.ts')).href)
+    const { createChatSession } = await import(/* @vite-ignore */ pathToFileURL(path.join(host, 'chat/chat-session.ts')).href)
+    async function openOnly(app: typeof first) {
+      const [entry] = await app.conversations()
+      expect(entry.state).toBe('failed')
+      expect.soft(entry).not.toHaveProperty('hasProgress')
+      const send = vi.spyOn(app.chat, 'sendMessage')
+      const options = { now: () => new Date(), notify: vi.fn() }
+      const chat = createChatSession({ ...options, chat: app.chat, createId: () => 'next' })
+      const code = createCodeSession({ ...options, chat, setTimer: () => () => undefined })
+      const disconnect = code.connect(app.service)
+      await code.reload()
+      await Promise.all([code.resume(projectId, conversationId), code.resume(projectId, conversationId)])
+      expect(chat.getState().conversations[conversationId]).toMatchObject({ status: 'ready', detail: { conversationId } })
+      expect.soft(send).not.toHaveBeenCalled()
+      disconnect()
+    }
+    await openOnly(first)
+    await first.close()
+
+    // 工具只存下了客户的问题。历史解析会补一条空的结束记录，对话服务仍须防止重发原话。
+    const scope = buildHistoryPathScope([project], project)
+    const claude = createClaudeTranscriptParser(() => scope)
+    claude.row({ type: 'user', uuid: 'question', message: { content: text } })
+    const deepseek = createDeepSeekTranscriptParser(scope)
+    deepseek.row({ type: 'turn/start', data: { turn: 1 } })
+    deepseek.row({ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    const messages = providerId === 'codex' ? readCodexTurn({
+      id: 'native', status: 'interrupted', items: [{ type: 'userMessage', id: 'question', content: [{ type: 'text', text }] }],
+    }, scope).messages : (providerId === 'claude' ? claude : deepseek).finish().messages
+    const second = start(async () => ({ ok: true, data: {
+      messages, incomplete: false, hasEarlier: false, nextBeforeMessageId: null, title: null, modelId: null, updatedAt: null,
+    } }))
+    await openOnly(second)
+    expect(take(await second.chat.getConversation({ conversationId })).messages).toMatchObject([
+      { role: 'user', content: text }, { role: 'assistant', content: '', hasProgress: true, requestSent: true },
+    ])
+  })
+
+  it('retains real progress after an acknowledged turn fails with the same network error', async () => {
+    const { start } = createFixture({ defaultScript: {
+      deltas: ['先写提纲'], emitTurnFailed: mapErrorToNativeChatError({ code: 'NETWORK_ERROR' }),
+    } })
+    const first = start()
+    const { projectId } = take(await first.service.addProject()).project!
+    const { conversationId } = take(await first.service.createConversation({ projectId, providerId: 'claude' }))
+    await first.say(conversationId, '写一份说明')
+    expect((await first.conversations())[0]).toMatchObject({ state: 'failed', hasProgress: true })
+    await first.close()
+    expect((await start().conversations())[0]).toMatchObject({ state: 'failed', hasProgress: true })
+  })
+
   it('runs every window in the folder the customer chose, and goes on with the same tool session after a restart', async () => {
     const { project, sessions, start } = createFixture({ defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
     const first = start()

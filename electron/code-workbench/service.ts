@@ -404,13 +404,19 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       case 'turn-completed':
         settle(conversation, 'done')
         break
-      case 'turn-stopped':
-        if (event.reason === undefined || event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, event.hasProgress)
-        else settle(conversation, 'failed', stopTexts[event.reason], event.hasProgress)
+      case 'turn-stopped': {
+        const progress = event.sendUnconfirmed ? undefined : event.hasProgress
+        if (event.reason === undefined) settle(conversation, 'stopped')
+        else if (event.reason === 'user-stopped') settle(conversation, 'stopped', undefined, progress)
+        else settle(conversation, 'failed', stopTexts[event.reason], progress)
         break
-      case 'turn-failed':
-        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), event.hasProgress)
+      }
+      case 'turn-failed': {
+        // 失败事件仍会报网络中断。未确认时不存进度，重开后也只允许从列表查看。
+        const unconfirmed = event.sendUnconfirmed || event.error.code === 'SEND_UNCONFIRMED'
+        settle(conversation, 'failed', clean(event.error.customerMessage, maxDetailLength), unconfirmed ? undefined : event.hasProgress)
         break
+      }
       default:
         return
     }
