@@ -16,9 +16,17 @@ const {
 const { PRESERVE_SYMLINKS, createPinnedWorkspace, createTestSigner } = require('./service-status-signature.test-support.cjs')
 
 const root = path.resolve(__dirname, '..')
-const signer = createTestSigner()
-const pinned = [signer.publicKey]
 const guard = { badVersions: ['0.2.21'], rollout: { version: '0.2.25', percent: 20 }, minimumVersion: '0.2.22', updatedAt: '2026-11-20T00:00:00.000Z' }
+
+// 只跑工作流检查时不需要生成任何签名材料。
+let fixture
+function signingFixture() {
+  if (!fixture) {
+    const signer = createTestSigner()
+    fixture = { signer, pinned: [signer.publicKey] }
+  }
+  return fixture
+}
 
 test('builds exactly the text electron/service-status.ts verifies', () => {
   // 与 electron/service-status.test.ts 的同名断言逐字一致；改一边必须改另一边。
@@ -38,6 +46,7 @@ test('the canonical text sorts keys at every depth and keeps a "__proto__" key a
 })
 
 test('signs with a pinned key, puts the signature last and replaces an old one', () => {
+  const { signer, pinned } = signingFixture()
   const signed = signStatus({ ...guard, [SIGNATURE_FIELD]: 'stale', maintenance: { active: true } }, signer.privateKey, pinned)
   assert.equal(Object.keys(signed).at(-1), SIGNATURE_FIELD)
   assert.notEqual(signed[SIGNATURE_FIELD], 'stale')
@@ -47,6 +56,7 @@ test('signs with a pinned key, puts the signature last and replaces an old one',
 })
 
 test('refuses to sign with a key the client does not pin, or with no key pinned at all', () => {
+  const { signer, pinned } = signingFixture()
   const other = createTestSigner()
   assert.throws(() => signStatus(guard, other.privateKey, pinned), (error) => error instanceof StatusSignatureError && error.message.includes(other.publicKey))
   assert.throws(() => signStatus(guard, signer.privateKey, []), /还没有内置任何发布者签名公钥/)
@@ -54,6 +64,7 @@ test('refuses to sign with a key the client does not pin, or with no key pinned 
 })
 
 test('tells a missing signature from one that no longer matches the signed fields', () => {
+  const { signer, pinned } = signingFixture()
   const signed = signStatus(guard, signer.privateKey, pinned)
   assert.equal(inspectStatusSignature(guard, pinned), 'unsigned')
   assert.equal(inspectStatusSignature({ ...guard, [SIGNATURE_FIELD]: '' }, pinned), 'unsigned')
@@ -65,6 +76,7 @@ test('tells a missing signature from one that no longer matches the signed field
 })
 
 test('warns the approver only when a live file exists and its guard is not properly signed', () => {
+  const { signer, pinned } = signingFixture()
   assert.equal(describeLiveSignatureWarning(null, pinned), null)
   assert.equal(describeLiveSignatureWarning(signStatus(guard, signer.privateKey, pinned), pinned), null)
   assert.match(describeLiveSignatureWarning(guard, pinned), /还没有发布者签名.*照上面写的签上/)
@@ -72,6 +84,7 @@ test('warns the approver only when a live file exists and its guard is not prope
 })
 
 function runCommand(args, env = {}) {
+  const { pinned } = signingFixture()
   const workspace = createPinnedWorkspace('xingmang-status-signature-', pinned)
   try {
     const file = path.join(workspace, 'service-status.json')
@@ -88,6 +101,7 @@ function runCommand(args, env = {}) {
 }
 
 test('the command line signs the file in place and verifies it', () => {
+  const { signer, pinned } = signingFixture()
   const signed = runCommand({ argv: ['sign'], content: `${JSON.stringify(guard)}\n` }, { XINGMANG_UPDATE_SIGNING_KEY: signer.privateKeyText })
   assert.equal(signed.status, 0, signed.output)
   assert.match(signed.written, /\n {2}"releaseGuardSignature": "[A-Za-z0-9+/]{86}=="\n\}\n$/)
@@ -101,6 +115,7 @@ test('the command line signs the file in place and verifies it', () => {
 })
 
 test('the command line refuses to sign without the key, with the wrong key, or a file it cannot read', () => {
+  const { signer } = signingFixture()
   const missing = runCommand({ argv: ['sign'], content: JSON.stringify(guard) })
   assert.equal(missing.status, 1)
   assert.match(missing.output, /::error::release 环境缺少 secret：XINGMANG_UPDATE_SIGNING_KEY/)
@@ -151,6 +166,15 @@ function signedStatusFiles(run) {
       files.push(...expandStatusPaths(match[1], run))
       continue
     }
+    if (run.includes('for site in $SITES; do')) {
+      const assignments = [...run.matchAll(/^\s*(xm|api)\) file="([^"]+)" ;;\s*$/gm)]
+      assert.deepEqual(assignments.map(([, site, file]) => [site, file]), [
+        ['xm', '$RUNNER_TEMP/rollout-status.json'],
+        ['api', '$RUNNER_TEMP/rollout-status-api.json'],
+      ])
+      files.push(...assignments.map(([, , file]) => file))
+      continue
+    }
     const loop = /for file in ((?:"[^"]+"\s*)+); do/.exec(run)
     assert.ok(loop, 'a sign --file "$file" must sit in a for-file loop over literal paths')
     files.push(...[...loop[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]))
@@ -173,13 +197,26 @@ test('every job that uploads the status file signs exactly that file first', () 
         if (!upload) return
         uploaders.push(`${file}#${id}`)
         for (const source of expandStatusPaths(upload[1], run)) {
-          const signing = steps.slice(0, index + 1).filter((candidate) => signedStatusFiles(String(candidate.run || '')).includes(source))
+          // 同一步里签两次也得报错，不能只数有签名命令的步骤。
+          const signing = steps.slice(0, index + 1).flatMap((candidate) =>
+            signedStatusFiles(String(candidate.run || '')).filter((name) => name === source).map(() => candidate))
           assert.equal(signing.length, 1, `${file}#${id} must sign ${source} once before uploading it`)
           const [signStep] = signing
           assert.equal(signStep.env?.XINGMANG_UPDATE_SIGNING_KEY, '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}')
           if (signStep !== step) {
-            // 单独一步签名：只拿私钥，别的什么都不拿；跟上传那步同一个条件，上传了就一定签过。
-            assert.deepEqual(Object.keys(signStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+            // 单独一步签名只拿签名凭据。按站发布的循环与上传必须使用同一份站点表。
+            if (file === 'publish-release.yml' && id === 'publish') {
+              assert.deepEqual(Object.keys(signStep.env), ['SITES', 'XINGMANG_UPDATE_SIGNING_KEY'])
+              assert.equal(signStep.env.SITES, '${{ steps.feed.outputs.sites }}')
+              assert.equal(step.env.SITES, signStep.env.SITES)
+              assert.equal(steps[index - 1], signStep, 'nothing can rewrite a signed rollout before upload')
+              assert.match(signStep.run, /for site in \$SITES; do/)
+              assert.match(run, /for site in \$SITES; do/)
+              assert.match(run, /xm\) prefix=\$OBJECT_PREFIX; .*suffix='' ;;/)
+              assert.match(run, /api\) prefix=\$API_OBJECT_PREFIX; .*suffix=-api ;;/)
+            } else {
+              assert.deepEqual(Object.keys(signStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+            }
             assert.equal(signStep.if, step.if)
           } else {
             const lines = run.split('\n')

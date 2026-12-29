@@ -10,6 +10,7 @@ const vm = require('node:vm')
 const ts = require('typescript')
 const YAML = require('yaml')
 const {
+  STATUS_FIELDS,
   StatusInputError,
   applyAccountGroups,
   applyBadVersions,
@@ -1214,4 +1215,13 @@ test('the site choice defaults to both and is the only new input', () => {
   const sign = workflow.jobs.publish.steps.find((entry) => entry.name === 'Sign the release guard in the new status file')
   assert.deepEqual(Object.keys(sign.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
   assert.match(sign.run, /^\s*for file in "\$RUNNER_TEMP\/xm\/service-status\.json" "\$RUNNER_TEMP\/api\/service-status\.json"; do$/m)
+})
+
+// 客户端新认一个字段时，发布流程也要认得，否则只写了那一项的状态文件会被当成报错，发版卡住。
+test('knows every status field the client reads', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'electron', 'service-status.ts'), 'utf8')
+  const declared = source.match(/export interface ServiceStatus \{\n([\s\S]*?)\n\}/)[1]
+  const fields = [...declared.matchAll(/^  (\w+)\??:/gm)].map(([, name]) => name).filter((name) => name !== 'releaseGuardRejected')
+  assert.ok(fields.length >= 10, fields.join(' '))
+  assert.deepEqual(fields.filter((name) => !STATUS_FIELDS.has(name)), [])
 })

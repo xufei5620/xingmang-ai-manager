@@ -1,7 +1,7 @@
 import { Menu, Tray, nativeImage, type MenuItemConstructorOptions, type NativeImage } from 'electron'
 import type { TrayAccelerationEntry } from './tray-acceleration'
 import type { NewApiSubscriptionSelf } from './new-api-client'
-import type { UpdateSnapshot } from './updater'
+import { isOutdatedUpdate, type UpdateSnapshot } from './updater'
 import { resolveUsableSubscription, subscriptionSummaryText } from './subscription-summary'
 
 export interface ApplicationTraySnapshot {
@@ -67,6 +67,7 @@ export function trayKeepAwakeLabel(state: TrayKeepAwakeState): string | null {
  * rollback）。那一项不再说「新版本」，换成设置页「建议退回」的说法（D11）。缺省 = 平时的说法。
  */
 export type TrayUpdateEntry =
+  | { kind: 'outdated'; version: string | null; locked: boolean }
   | { kind: 'available'; version: string | null; waitingForDisk: boolean; rollback?: true }
   | { kind: 'downloading'; version: string | null; rollback?: true }
   /** systemInstaller：装这一步交给系统安装程序（Linux），软件只关掉、不会自己重开。 */
@@ -74,9 +75,14 @@ export type TrayUpdateEntry =
   | { kind: 'failed'; version: string | null; rollback?: true }
 
 export function resolveTrayUpdateEntry(
-  snapshot: Pick<UpdateSnapshot, 'phase' | 'availableVersion' | 'error' | 'failedStep' | 'diskShortfall' | 'installMethod' | 'rollback'>,
+  snapshot: Pick<UpdateSnapshot,
+    'phase' | 'availableVersion' | 'error' | 'failedStep' | 'diskShortfall' | 'installMethod' | 'rollback'
+    | 'requiredVersion' | 'downloadedBelowMinimum' | 'availableBelowMinimum' | 'installHandoffLocked'>,
 ): TrayUpdateEntry | null {
   const version = snapshot.availableVersion
+  if (isOutdatedUpdate(snapshot)) {
+    return { kind: 'outdated', version, locked: snapshot.phase === 'downloaded' && snapshot.installHandoffLocked === true }
+  }
   const rollback: { rollback?: true } = snapshot.rollback === true ? { rollback: true } : {}
   switch (snapshot.phase) {
     case 'available':
@@ -104,6 +110,9 @@ function updateItem(
 ): MenuItemConstructorOptions {
   const openPage = () => navigate('updates')
   if (!entry) return { label: '版本更新', click: openPage }
+  if (entry.kind === 'outdated') {
+    return { label: entry.locked ? '版本更新：版本过低，点击查看' : '版本更新：版本过低，去检查更新', click: openPage }
+  }
   const version = menuLabel(entry.version, '')
   const named = version ? `新版本 ${version} ` : '新版本'
   // 退回旧版时说「建议退回的 X 版」（D11）；读不到版本号说不出「X 版」，照旧用平时那几句。

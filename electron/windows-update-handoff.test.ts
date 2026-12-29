@@ -186,6 +186,17 @@ describe('windows update handoff', () => {
     expect(dependencies.readStatus).not.toHaveBeenCalled()
   })
 
+  it('rechecks permission after recording the attempt, before asking Windows to launch', async () => {
+    let allowed = true
+    const { handoff, dependencies } = harness([status('verified')], {
+      rememberAttempt: async () => { allowed = false },
+    })
+
+    await expect(handoff.start({ ...updatePackage, canLaunch: () => allowed })).resolves.toEqual({ kind: 'cancelled' })
+    expect(dependencies.launch).not.toHaveBeenCalled()
+    expect(dependencies.readStatus).not.toHaveBeenCalled()
+  })
+
   it('stops waiting between status reads immediately when the request ends', async () => {
     vi.useFakeTimers()
     try {

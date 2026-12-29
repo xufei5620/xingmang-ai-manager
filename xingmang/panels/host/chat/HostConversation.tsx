@@ -1,8 +1,8 @@
 import { useEffect } from 'react'
-import type { ChatHeldQuestion } from '../../../core/chat-contract'
+import type { ChatConversationSummary, ChatHeldQuestion } from '../../../core/chat-contract'
 import type { OpenFeatures } from '../../app/features'
+import type { ConversationHeader } from '../../pages/conversation/ConversationFrame'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
-import type { BackTarget } from '../../ui/BackButton'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
 import { canHoldQuestion, isMissingImage, retryImageConflict, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
@@ -18,7 +18,13 @@ export interface HostConversationProps {
   readonly conversationId: string
   readonly openFeatures: OpenFeatures
   /** 不给就没有标题栏，放进别的页面的一格里用。 */
-  readonly back?: BackTarget
+  readonly header?: Pick<ConversationHeader, 'back' | 'media'>
+  /** 左边那一栏里已经知道的。内容读回来以前先写上名称，不会先是“对话”再跳成别的。 */
+  readonly summary?: ChatConversationSummary
+  /** 客户给这个项目改过名的，标题旁边写改过的那个。 */
+  readonly projectName?: string
+  /** 文件夹不在了，重新指一个，在新对话里接着用。 */
+  onChooseFolder?(): Promise<void>
   onNewConversation(): void
   onRecharge(): void
   onSignIn(): void
@@ -44,13 +50,15 @@ function ConversationVisit(props: HostConversationProps) {
   const submitOnce = useSubmitOnce()
   const view = state.conversations[id]
   const detail = view?.detail
+  const movingFolder = state.folderMove?.from === id
 
   useEffect(() => {
     chat.open(id)
   }, [chat, id])
   useFreshSkills(chat, id)
 
-  const providerId = detail?.providerId ?? state.list.items.find(({ conversationId }) => conversationId === id)?.providerId ?? state.providerId
+  const known = detail ?? state.list.items.find(({ conversationId }) => conversationId === id) ?? props.summary
+  const providerId = known?.providerId ?? state.providerId
   const provider = state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId)
 
   const missing = describeMissing(view?.missing ?? [])
@@ -80,7 +88,7 @@ function ConversationVisit(props: HostConversationProps) {
   })
 
   function fork() {
-    if (!props.back) return
+    if (!props.header) return
     void chat.forkAndResend(id, visit.capture())
   }
 
@@ -97,7 +105,7 @@ function ConversationVisit(props: HostConversationProps) {
     <ConversationPage
       key={id}
       state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
-      header={props.back && { title: detail?.title ?? '对话', back: props.back }}
+      header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: props.projectName ?? known.projectFolder.displayName } : undefined }}
       outgoing={view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
       heldQuestions={view?.heldQuestions?.map(item => ({
@@ -108,6 +116,7 @@ function ConversationVisit(props: HostConversationProps) {
         onResend: () => submitOnce(() => chat.retryHeld(id, item)),
       }))}
       forking={view?.forking}
+      movingFolder={movingFolder}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
@@ -117,7 +126,7 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : retryHint || (missing ? missingChoiceHint : skillBlock),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : retryHint || (missing ? missingChoiceHint : skillBlock),
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
@@ -149,6 +158,7 @@ function ConversationVisit(props: HostConversationProps) {
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()
             case 'new-conversation': return props.onNewConversation()
+            case 'choose-folder': return submitOnce(async () => props.onChooseFolder?.())
             case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },

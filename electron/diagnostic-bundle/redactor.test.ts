@@ -1,5 +1,8 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { appReleaseDownloadUrlFor } from '../app-download-page'
+import { claudeDesktopOfflinePackagesUrlFor } from '../claude-desktop-install-failure'
+import { createRelayEndpointRoutingSnapshot } from '../relay-sites'
 import { createBundleRedactor, redactReportText } from './redactor'
 
 const context = {
@@ -72,6 +75,55 @@ describe('outgoing diagnostic text', () => {
     expect(shown).toContain('连接')
     expect(shown).toContain('https://example.org/api/x')
     expect(redactor.text('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')).toBe('10.0.26100 10.2.17 v1.2.3 127.0.0.1 502')
+  })
+
+  it('removes only the other package references, including nested fields and escaped log values', () => {
+    const scrub = createBundleRedactor({ ...context, packageSite: 'xm' })
+    const own = '星芒账号 https://xm.solov.cc https://xm-direct.solov.cc https://invoice-xm.solov.cc/orders'
+    const otherHosts = 'https://my-api.solov.cc https://api.solov.cc.example.org https://third.example/v1'
+    expect(scrub.text(own + ' ' + otherHosts)).toBe(own + ' ' + otherHosts)
+    for (const raw of ['历史账号', '历史站', '老站', 'https://api.solov.cc/', 'API-DIRECT.solov.cc:443', 'https://invoice-api.solov.cc/orders', encodeURIComponent('历史账号')]) {
+      expect(scrub.isClean(raw)).toBe(false)
+      const text = JSON.stringify(scrub.value({ [raw]: { endpoint: raw } }))
+      expect(text).not.toContain(raw)
+      expect(scrub.isClean(text)).toBe(true)
+    }
+  })
+
+  it.each([
+    ['xm', 'api', 'solov', 'solov-api', 'sub2api', '历史账户'],
+    ['api', 'xm', 'solov-api', 'solov', 'new-api', '星芒账户'],
+  ] as const)('keeps only the %s routes and sites in a copy of the startup record', (site, other, ownId, otherId, backend, label) => {
+    const scrub = createBundleRedactor({ ...context, packageSite: site })
+    const routes = createRelayEndpointRoutingSnapshot()
+    const record = { preferences: routes.preferences, lines: routes.lines(), reason: 'ENOTFOUND' }
+    expect(scrub.value(record)).toEqual({
+      preferences: { [ownId]: 'auto' }, lines: { [ownId]: record.lines[ownId] }, reason: 'ENOTFOUND',
+    })
+    expect(redactor.value(record)).toEqual(record)
+    expect(record.lines[otherId]).toBeDefined()
+
+    const kept = [ownId, appReleaseDownloadUrlFor(site), claudeDesktopOfflinePackagesUrlFor(site),
+      'https://my-docs-sub.solov.cc', 'https://docs-sub.solov.cc.example.org', 'https://third.example/v1'].join(' ')
+    // 原有规则会统一遮住网址片段，本站仍应保留完整的主机和路径。
+    expect(scrub.text(kept)).toBe(redactor.text(kept))
+    expect(scrub.text(kept)).toContain(appReleaseDownloadUrlFor(site).split('#')[0])
+    for (const raw of [otherId, label, backend, appReleaseDownloadUrlFor(other), claudeDesktopOfflinePackagesUrlFor(other),
+      'https://' + other + '-direct.solov.cc', 'https://' + other + '.solov.cc', 'https://invoice-' + other + '.solov.cc']) {
+      expect(scrub.isClean(raw), raw).toBe(false)
+      const shown = scrub.text('下载失败 ' + raw + ' ENOTFOUND')
+      expect(shown).not.toMatch(/\/guide\/manager/)
+      expect(shown).not.toContain(raw)
+      expect(shown).toContain('ENOTFOUND')
+      expect(scrub.isClean(shown)).toBe(true)
+    }
+  })
+
+  it('masks addresses and paths before replacing a domain or label inside them', () => {
+    const scrub = createBundleRedactor({ ...context, packageSite: 'xm' })
+    const shown = scrub.text('联系 fixtureName@api.solov.cc 目录 C:\\Users\\历史账号\\Documents\\fixtureFile.txt')
+    expect(shown).not.toMatch(/fixtureName|fixtureFile|历史账号|api\.solov\.cc/)
+    expect(scrub.isClean(shown)).toBe(true)
   })
 
   it('keeps adjacent labelled paths and repeated formatting stable', () => {

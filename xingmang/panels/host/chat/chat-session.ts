@@ -2,9 +2,10 @@ import type {
   ChatConversationDetail,
   ChatConversationSummary,
   ChatDomainEvent,
-  ChatDomainService,
+  ChatBridgeService,
   ChatDraft,
   ChatErrorCode,
+  ChatProjectFolderRef,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
   ChatPlanDecision,
@@ -100,6 +101,8 @@ export interface ChatSessionState {
   creating: boolean
   folders: ReadonlyArray<ComposerFolder>
   folderId: string | null
+  /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
+  folderMove: { readonly from?: string } | null
   list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
@@ -107,7 +110,7 @@ export interface ChatSessionState {
 }
 
 export interface ChatSessionOptions {
-  readonly chat: ChatDomainService
+  readonly chat: ChatBridgeService
   createId(): string
   now(): Date
   notify(text: string): void
@@ -129,6 +132,7 @@ export const emptyChatState: ChatSessionState = {
   creating: false,
   folders: [],
   folderId: null,
+  folderMove: null,
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
   wordsAtRisk: false,
@@ -146,8 +150,10 @@ const noticeCodes: ReadonlySet<ChatErrorCode> = new Set<ChatErrorCode>([
   'CONVERSATION_IN_USE',
   'PROVIDER_RESPONSE_FAILED', 'PROVIDER_UNAVAILABLE', 'NETWORK_ERROR', 'TOOL_EXITED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_INSTALLED',
   'TOOL_NOT_CONFIGURED', 'UNAUTHENTICATED', 'CONTEXT_FULL', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_UNAVAILABLE',
-  'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE',
+  'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE', 'PROJECT_FOLDER_NOT_FOUND',
 ])
+/** 这个对话再也发不出去的原因。 */
+const deadEndCodes: ReadonlySet<string> = new Set<ChatErrorCode>(['ATTACHMENT_LIMIT_EXCEEDED', 'PROJECT_FOLDER_NOT_FOUND'])
 
 /** 跟着每条事件记提问的下场。`detail` 是改之前的那一份。 */
 function followQuestion(view: OpenConversation, detail: ChatConversationDetail, event: ChatDomainEvent): Pick<OpenConversation, 'questionLog' | 'closedQuestion'> {
@@ -993,6 +999,97 @@ export function createChatSession(options: ChatSessionOptions) {
     if (!known && customerMessage) notify(customerMessage)
   }
 
+  /** 这个对话再也发不出去时没发成的那一句，连同附件、技能和后来接着写的。还发得出去的没有。 */
+  function readUnsent(id: string) {
+    const view = conversation(id)
+    const status = view?.outgoing?.status
+    if (!view?.outgoing || status?.kind !== 'blocked' || !deadEndCodes.has(status.code)) return undefined
+    const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
+    return { text, attachments, skills, detail, missing }
+  }
+
+  /** 已经放到别处了，这里不再留一份。`keepsWriting`：输入框里是后来写的，没有一起带走。 */
+  function clearUnsent(id: string, keepsWriting = false) {
+    patch(id, (current) => ({
+      ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined,
+      ...(keepsWriting ? {} : { text: '', attachments: [], skills: [], missing: undefined }),
+    }))
+  }
+
+  /** 没发成的那一句带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
+  function carryUnsentHome(id: string) {
+    const unsent = readUnsent(id)
+    // 正往新文件夹里搬的，由那一次搬走。
+    if (!unsent || inFlight.has(id)) return
+    const { text, attachments, skills, detail, missing } = unsent
+    const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
+    store.setState((current) => ({
+      ...current,
+      homeText: joinWords(text, current.homeText),
+      homeAttachments: [...attachments, ...current.homeAttachments],
+      homeSkills: joinSkills(skills, current.homeSkills),
+      homeMissing: joinExtras(joinExtras(missing, folder), current.homeMissing),
+    }))
+    forgetChosen(null)
+    clearUnsent(id)
+  }
+
+  /** 用要发的那句起名字。主程序对名字查得更细，名字不合适不该让整句话发不出去；建对话不花钱，可以再建一次。 */
+  async function createNamed(input: Parameters<typeof chat.createConversation>[0], text: string) {
+    const started = generation
+    const title = deriveTitle(text)
+    const result = await ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
+    return !result.ok && result.error.code === 'INVALID_INPUT' && title !== undefined && started === generation ? ask(() => chat.createConversation(input)) : result
+  }
+
+  /**
+   * 在刚选好的文件夹里新建一条，`from` 没发成的那一句放进它的输入框，等客户自己发。
+   * 不经过首页：首页写着的是另一件事，混在一起会一次发出去。没建成就都不动，返回 undefined。
+   * 建的时候又往输入框里写了、加了东西的，那是下一句，整个留在原处。
+   */
+  async function continueInFolder(from: string, folderId: string): Promise<string | undefined> {
+    const before = conversation(from)
+    const unsent = readUnsent(from)
+    if (!unsent || !before?.detail) return undefined
+    const { providerId } = before.detail
+    const started = generation
+    const choice = choiceFor(from)
+    const result = await createNamed({ providerId, ...toExplicitOptions(choice), projectFolderId: folderId }, unsent.text)
+    if (started !== generation) return undefined
+    if (!result.ok) {
+      notify(result.error.customerMessage)
+      return undefined
+    }
+    const { conversationId } = result.data
+    show(conversationId, result.data)
+    noteSummary(result.data)
+    const after = conversation(from)
+    // 原来那一句已经不是这一笔了，搬过去就成了两份。
+    if (!after || after.outgoing !== before.outgoing) return undefined
+    const wrote = after.text !== before.text || after.attachments !== before.attachments || after.skills !== before.skills || after.missing !== before.missing
+    const { text, attachments, skills, missing } = wrote
+      ? { text: before.outgoing?.text ?? '', attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
+      : unsent
+    // 建好的那条先出现在左栏，回话到以前可能已经点开写了字。
+    patch(conversationId, (current) => ({ ...current, choice, text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments], skills: joinSkills(skills, current.skills), missing: missing.length > 0 ? missing : undefined }))
+    clearUnsent(from, wrote)
+    return conversationId
+  }
+
+  async function pickFolder(open: () => ReturnType<typeof chat.selectProjectFolder>): Promise<ChatProjectFolderRef | null> {
+    const started = generation
+    const result = await ask(open)
+    if (started !== generation) return null
+    if (result.ok) return result.data.folder
+    notify(result.error.customerMessage)
+    return null
+  }
+
+  function useFolder({ folderId, displayName }: ChatProjectFolderRef) {
+    store.setState((current) => ({ ...current, folderId, folders: [...current.folders.filter(({ id }) => id !== folderId), { id: folderId, name: displayName }] }))
+    forgetChosen(null)
+  }
+
   function leaveStopping(current: OpenConversation): OpenConversation {
     return current.detail?.runState === 'stopping' && current.detail.activeTurnId == null ? { ...current, detail: { ...current.detail, runState: 'idle' } } : current
   }
@@ -1142,10 +1239,11 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     loadSkills,
+    loadDefaults,
 
     /** 带着技能的输入框又露面了：技能停用以后再打开的，不重读就一直被“没有找到技能”挡着。null 是首页。 */
-    refreshSkills(id: string | null) {
-      const { homeSkills, providerId: homeProvider, conversations } = store.getState()
+    refreshSkills(id: string | null, homeProvider = store.getState().providerId) {
+      const { homeSkills, conversations } = store.getState()
       const view = id === null ? undefined : conversations[id]
       const providerId = id === null ? homeProvider : view?.detail?.providerId
       const chosen = id === null ? homeSkills : view?.skills ?? []
@@ -1155,8 +1253,8 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** `id` 是 null 时是首页的输入框。 */
-    toggleSkill(id: string | null, skillId: string) {
-      const { homeSkills, providerId: homeProvider, skillLists } = store.getState()
+    toggleSkill(id: string | null, skillId: string, homeProvider = store.getState().providerId) {
+      const { homeSkills, skillLists } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const chosen = id === null ? homeSkills : view?.skills ?? []
       if (chosen.some((skill) => skill.id === skillId)) return changeSkills(id, (current) => current.filter((skill) => skill.id !== skillId))
@@ -1195,8 +1293,8 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** `id` 是 null 时加到首页的输入框。文件只由主程序去选、去读，这里只知道名字和大小。 */
-    async addAttachments(id: string | null, source: 'dialog' | 'paste'): Promise<void> {
-      const { homeAttachments, providerId: homeProvider, choices } = store.getState()
+    async addAttachments(id: string | null, source: 'dialog' | 'paste', homeProvider = store.getState().providerId): Promise<void> {
+      const { homeAttachments, choices } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const providerId = view?.detail?.providerId ?? homeProvider
       if ((id !== null && !view?.detail) || picking.has(id)) return
@@ -1236,13 +1334,18 @@ export function createChatSession(options: ChatSessionOptions) {
       else if (!result.data.canceled) notify('对话已导出')
     },
 
-    async remove(id: string): Promise<void> {
+    /** 移走了才是 true。 */
+    async remove(id: string): Promise<boolean> {
       const started = generation
       const result = await ask(() => chat.removeConversation({ conversationId: id }))
-      if (started !== generation) return
-      if (!result.ok) return notify(result.error.customerMessage)
+      if (started !== generation) return false
+      if (!result.ok) {
+        notify(result.error.customerMessage)
+        return false
+      }
       forgetConversation(id)
       notify('已从列表移除')
+      return true
     },
 
     /** 对话列表坏了、读不出来时，留着旧文件重新开始。 */
@@ -1261,43 +1364,52 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     async browseFolder() {
+      const folder = await pickFolder(() => chat.selectProjectFolder())
+      if (folder) useFolder(folder)
+    },
+
+    /**
+     * 项目原来的文件夹不在了，重新指一个；不知道是哪个项目时只是另选一个文件夹。取消了、没选成返回 undefined。
+     * `from` 里没发出去的那一句放进新建好的对话，编号一起返回；没有要带的，选好的文件夹留给新建对话页。
+     * 从点下去到搬完，这一句跟重试、发送共用同一把锁：两条路都走就会搬两份，或者把后来写的清掉。
+     */
+    async chooseProjectFolder(projectId: string | undefined, from: string | undefined): Promise<{ readonly conversationId?: string } | undefined> {
+      if (store.getState().folderMove) {
+        notify('正在换到新文件夹，请稍候')
+        return undefined
+      }
+      // 正在重试，结果还没回来。
+      if (from !== undefined && inFlight.has(from)) return undefined
       const started = generation
-      const result = await ask(() => chat.selectProjectFolder())
-      if (started !== generation) return
-      if (!result.ok) return notify(result.error.customerMessage)
-      const { folder } = result.data
-      if (!folder) return
-      store.setState((current) => ({
-        ...current,
-        folderId: folder.folderId,
-        folders: [...current.folders.filter(({ id }) => id !== folder.folderId), { id: folder.folderId, name: folder.displayName }],
-      }))
-      forgetChosen(null)
+      update({ folderMove: { from } })
+      if (from !== undefined) inFlight.add(from)
+      try {
+        const folder = await pickFolder(() => projectId === undefined ? chat.selectProjectFolder() : chat.reselectProjectFolder({ projectId }))
+        if (!folder) return undefined
+        if (from !== undefined && readUnsent(from)) {
+          const conversationId = await continueInFolder(from, folder.folderId)
+          return conversationId === undefined ? undefined : { conversationId }
+        }
+        useFolder(folder)
+        return {}
+      } finally {
+        if (started === generation) {
+          if (from !== undefined) inFlight.delete(from)
+          update({ folderMove: null })
+        }
+      }
     },
 
     hasUnsentWords: () => hasUnsentWords(store.getState()),
 
-    /** 这个对话再也发不出去时，没发成的那一句连附件和技能带到首页，新对话里不用重打、重新加。工作文件夹带不过去，写明少了它。 */
-    carryUnsentHome(id: string) {
-      const view = conversation(id)
-      const status = view?.outgoing?.status
-      if (!view?.outgoing || status?.kind !== 'blocked' || status.code !== 'ATTACHMENT_LIMIT_EXCEEDED') return
-      const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
-      const folder = detail && !detail.projectFolder.isDefaultWorkspace ? toExtras([], [], detail.projectFolder.displayName) : noExtras
-      store.setState((current) => ({
-        ...current,
-        homeText: joinWords(text, current.homeText),
-        homeAttachments: [...attachments, ...current.homeAttachments],
-        homeSkills: joinSkills(skills, current.homeSkills),
-        homeMissing: joinExtras(joinExtras(missing, folder), current.homeMissing),
-      }))
-      forgetChosen(null)
-      patch(id, (current) => ({ ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, text: '', attachments: [], skills: [], missing: undefined }))
-    },
+    carryUnsentHome,
 
-    /** 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。 */
-    async sendFromHome(): Promise<string | undefined> {
-      const { homeText, homeAttachments, homeSkills, homeMissing, creating, providerId, choices, folderId } = store.getState()
+    /**
+     * 建好对话、那一句交出去就返回对话编号，不等它答完。没建成返回 undefined，首页的字还在。
+     * 在某个工具里新建的写明是哪一家，首页选着的那一家不跟着变。
+     */
+    async sendFromHome(providerId = store.getState().providerId): Promise<string | undefined> {
+      const { homeText, homeAttachments, homeSkills, homeMissing, creating, choices, folderId } = store.getState()
       const choice = choices[providerId]
       if (creating || homeMissing.length > 0 || homeText.trim() === '' || !choice) return undefined
       const started = generation
@@ -1313,10 +1425,7 @@ export function createChatSession(options: ChatSessionOptions) {
         }
       }
       const input = { providerId, ...toExplicitOptions(choice), ...(folderId === null ? {} : { projectFolderId: folderId }) }
-      const title = deriveTitle(homeText)
-      let result = await ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
-      // 主程序对名字查得更细，名字不合适不该让整句话发不出去。建对话不花钱，可以再建一次。
-      if (!result.ok && result.error.code === 'INVALID_INPUT' && title !== undefined && started === generation) result = await ask(() => chat.createConversation(input))
+      const result = await createNamed(input, homeText)
       if (started !== generation) return undefined
       update({ creating: false })
       if (!result.ok) {

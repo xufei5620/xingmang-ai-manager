@@ -98,7 +98,7 @@ export function buildSkillProps(options: SkillPropsOptions): Pick<ComposerProps,
     skills: toComposerSkills(source),
     chosenSkillIds: chosen.map(({ id }) => id),
     skillMenu: { status, message, action, onOpen: load, onReload: load, onOpenPage: options.onOpenSkills },
-    onSkillToggle: (id) => chat.toggleSkill(conversationId, id),
+    onSkillToggle: (id) => chat.toggleSkill(conversationId, id, provider.id),
     block: findSkillBlock(source),
   }
 }

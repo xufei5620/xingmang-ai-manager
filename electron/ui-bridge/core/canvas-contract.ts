@@ -388,6 +388,12 @@ export interface CanvasPromptSummary {
   readonly favorite: boolean
 }
 
+export interface CanvasPromptList {
+  readonly prompts: readonly CanvasPromptSummary[]
+  /** 只有本机收藏没能正常读出时才有。新建或从未收藏不算损坏。 */
+  readonly recovery?: 'backup' | 'damaged'
+}
+
 export interface CanvasPlanItem {
   readonly itemId: string
   readonly title: string
@@ -482,7 +488,7 @@ export interface CanvasDomainService {
   saveTemplate(input: { readonly projectId: string; readonly name: string }): Promise<UiResult<CanvasTemplateSummary, CanvasErrorCode>>
   deleteTemplate(input: { readonly templateId: string }): Promise<UiResult<null, CanvasErrorCode>>
 
-  listPrompts(): Promise<UiResult<readonly CanvasPromptSummary[], CanvasErrorCode>>
+  listPrompts(): Promise<UiResult<CanvasPromptList, CanvasErrorCode>>
   savePrompt(input: { readonly title: string; readonly text: string; readonly category: string }): Promise<UiResult<CanvasPromptSummary, CanvasErrorCode>>
   setPromptFavorite(input: { readonly promptId: string; readonly favorite: boolean }): Promise<UiResult<null, CanvasErrorCode>>
   deletePrompt(input: { readonly promptId: string }): Promise<UiResult<null, CanvasErrorCode>>

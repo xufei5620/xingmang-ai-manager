@@ -39,6 +39,8 @@ export interface HostPageProps<TDomain extends UiDomainId = UiDomainId> {
   restartComputer?(): void
   /** 打开某一条对话。对话页接上以前没有，页面先带客户去历史对话。 */
   openConversation?(conversationId: string): void
+  /** 直接用这个 AI 新建对话。还没装好的由首页接着装。 */
+  startConversation?(providerId: string): void
   /** 首页和对话页用的那一份对话。要在自己页面里摆对话的（智能编程）用它，不另建一份。 */
   readonly chat?: ChatSession | null
   readonly chatState?: ChatSessionState

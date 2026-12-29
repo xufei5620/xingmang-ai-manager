@@ -273,7 +273,8 @@ export default function register({ check, open, visit }) {
     await openBoard()
     async function switchTo(name) {
       await page.locator('.canvas-recent', { hasText: name }).click()
-      await page.locator('.canvas-board').focus()
+      // 客户点完左栏就按粘贴，不会再点一下画板。
+      await page.getByRole('region', { name: `画布，${name}` }).waitFor()
     }
     const pictures = (locator) => locator.locator('img').count()
     await node(page, 'product').click()

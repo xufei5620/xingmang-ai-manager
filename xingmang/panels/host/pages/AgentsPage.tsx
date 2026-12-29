@@ -4,10 +4,11 @@ import type { UiResult } from '../../../core/common'
 import { AgentsPage } from '../../pages/agents/AgentsPage'
 import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-state'
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
-import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
+import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
+import { launchTool, untilLoginEnds } from './launch-tool'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly agents: UiDomainApi<AgentsDomainService> }
@@ -15,50 +16,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-type AgentsApi = UiDomainApi<AgentsDomainService>
-
-function untilLoginEnds(remove: () => void): () => void {
-  return readXingmangUiBridge()?.account.subscribe((event) => {
-    if (event.type === 'account-scope-reset' || event.type === 'session-expired') remove()
-  }) ?? doNothing
-}
-
-// 打开先回「已受理」，真正的结果可能在切页以后才到。同一次登录、同一工具只等一份。
-const opening = new WeakMap<AgentsApi, Set<AgentToolId>>()
-
-async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: HostPageProps['showToast']): Promise<void> {
-  const pending = opening.get(agents) ?? new Set<AgentToolId>()
-  if (pending.has(toolId)) return
-  opening.set(agents, pending)
-  pending.add(toolId)
-
-  const unsubscribe = agents.subscribe((event) => {
-    if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
-    if (event.type === 'launch-cancelled') finish()
-    // 打开成功也可能附带账号来源或只读文件夹提醒。按启动结果排队，不靠提示文字猜有没有提醒。
-    else if (event.action === 'launch') finish(event.message)
-  })
-  // 旧登录收不到新登录的事件，不能一直等下去。
-  const unsubscribeAccount = untilLoginEnds(() => finish())
-  let done = false
-  function finish(message?: string): void {
-    if (done) return
-    done = true
-    unsubscribe()
-    unsubscribeAccount()
-    pending.delete(toolId)
-    if (message) showToast({ text: message, important: true, until: untilLoginEnds })
-  }
-
-  try {
-    const result = await agents.launch({ toolId })
-    if (!result.ok) finish(result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage)
-  } catch {
-    finish('操作未完成，请重试')
-  }
-}
-
-function AgentsHostPage({ domains, signedIn, platform, openedId, chat, chatState, showToast, navigate, restartComputer }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -133,11 +91,8 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, chat, chatState
   const openOwnWindow = forTool((toolId) => void launchTool(agents, toolId, showToast))
   const openInChat = forTool((toolId) => {
     const providerId = agentChatProvider(toolId)
-    if (!providerId || !chat) return toast.current({ text: '暂时无法打开对话，请稍后重试' })
-    // 名单还没到或工具暂时不可用时，只选中，不改默认，也不改成启动外部程序。
-    const provider = chatState?.providers.find(({ id }) => id === providerId)
-    chat.selectProvider(providerId, !provider || provider.unavailable)
-    navigate('home')
+    if (!providerId || !startConversation) return toast.current({ text: '暂时无法打开对话，请稍后重试' })
+    startConversation(providerId)
   })
 
   // 请求发出去前就认准这次登录。受理前的拒绝直接返回，受理后的结果走上面的 notice。

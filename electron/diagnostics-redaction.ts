@@ -10,6 +10,7 @@ import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { defaultProviderConfigRoots, type ProviderConfigRoots } from './codex-home'
 import { createBundleRedactor, redactReportFields, ReportPrivacyError, type BundleRedactor } from './diagnostic-bundle/redactor'
 import type { DiagnosticRedactionOptions, DiagnosticsReport } from './diagnostics'
+import { installedPackageSite } from './installed-package-site'
 import { redactSecretPatterns } from './redaction-patterns'
 import { pathRootSpellings } from './startup-log'
 
@@ -187,6 +188,7 @@ export function createDiagnosticsExport(
     userHome,
     codexHome,
     identityNames: readReportIdentityNames(),
+    packageSite: installedPackageSite,
     secrets: options.sensitiveValues ?? [],
     classic: true,
   })

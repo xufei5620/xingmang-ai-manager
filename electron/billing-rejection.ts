@@ -6,3 +6,8 @@ export class BillingRejection extends Error {
     super(message)
   }
 }
+
+/** 单已经下了，但认不出是哪一单。站点那边怎样了说不准，所以不说没扣款，先请客户核对再决定付不付。 */
+export function buildUnidentifiedOrderMessage(ordersPage: '订单发票' | '我的订单'): string {
+  return `付款页没有打开，请先到「${ordersPage}」核对这笔充值。没核对就换别的方式再付，可能会重复付款。`
+}

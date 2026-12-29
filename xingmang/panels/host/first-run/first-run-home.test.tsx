@@ -85,7 +85,7 @@ describe('the home page during the first run', () => {
 
   it('draws the waiting message as a conversation and nothing once it is gone', () => {
     const draw = (home: FirstRunHome) => renderToStaticMarkup(
-      <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} back={{ label: '首页', shortcut: 'Alt ←', onBack: () => undefined }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
+      <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} header={{ back: { label: '首页', shortcut: 'Alt ←', onBack: () => undefined } }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
     )
     const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, { ...waiting, draft: { ...waiting.draft, skillIds: ['PDF 处理'] } }))
     expect(html).toContain('做周报')
