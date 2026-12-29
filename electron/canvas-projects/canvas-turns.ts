@@ -96,6 +96,16 @@ export function conflictingClicks(current: StoredTurns, previous: StoredTurns): 
   return false
 }
 
+/** 只供核账。新版备份中仍能逐项识别的轮次，也要核清请求以后才能用。 */
+export function inspectBackupTurns(text: string): StoredTurns | null {
+  let value: unknown
+  try { value = JSON.parse(text) } catch { return null }
+  if (!hasExactKeys(value, ['version'], ['turns']) || !isIntegerBetween(value.version, 2, Number.MAX_SAFE_INTEGER)) return null
+  const turns = value.turns === undefined ? [] : value.turns
+  if (!isArrayOf(turns, 0, maximumTurns, isTurn) || !isUnique(turns.map(({ turnId }) => turnId))) return null
+  return { version: 1, turns }
+}
+
 export const turnsFormat: KeptJsonFormat<StoredTurns> = {
   label: '生成记录',
   maximumBytes: 16 * 1024 * 1024,

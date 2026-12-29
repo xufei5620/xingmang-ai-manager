@@ -202,6 +202,73 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('checks the ledger before using the only newer history backup on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const input = draw({ projectId })
+    const { outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.idle(first.host)
+    const { assetId } = lastTurn(first.events).outputs[0]
+    const newer = fs.readFileSync(file + '.bak', 'utf8').replace('"version":1', '"version":2')
+    if (place === 'board') fs.writeFileSync(file, '{')
+    else fs.unlinkSync(file)
+    const again = f.open()
+    // 旧单在账本里，但备份没有这一笔、操作编号不符或归属不符时，即使点重做也不重发。
+    for (const uncertain of ['{"version":2,"turns":[]}', newer.replace(`"operationId":"${outputId}"`, `"operationId":"${randomUUID()}"`),
+      newer.replace(`"place":"${place}"`, '"place":"edit"')]) {
+      fs.writeFileSync(file + '.bak', uncertain)
+      expect(await again.service.generateImages({ ...input, startNew: true })).toMatchObject({ ok: false })
+      expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(uncertain)
+    }
+    expect(f.relay).toHaveBeenCalledOnce()
+    fs.writeFileSync(file + '.bak', newer)
+    const restored = dataOf(await again.service.generateImages(input))
+    expect(restored.outputs).toMatchObject([{ outputId, assetId, status: 'done' }])
+    expect(f.relay).toHaveBeenCalledOnce()
+    const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.basename(file) + '.newer-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), kept[0]), 'utf8')).toBe(newer)
+    dataOf(await again.service.generateImages(draw({ projectId })))
+    await f.idle(again.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(dataOf(await again.service.listTurns({ place, projectId }))).toHaveLength(2)
+  })
+
+  it.each(['solov', 'solov-api'] as const)('only starts with an empty newer backup after ruling out old charges on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const page = f.open()
+    const { projectId } = dataOf(await page.service.createProject({}))
+    const file = path.join(f.account(), 'projects', 'v1', projectId, 'turns.json')
+    const newer = '{"version":10,"turns":[]}'
+    const input = draw({ projectId })
+    fs.writeFileSync(file + '.bak', newer)
+    const list = vi.spyOn(page.desk, 'list').mockResolvedValueOnce({ requests: [], damaged: 1 })
+    expect(await page.service.generateImages(input)).toMatchObject({ ok: false })
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+    expect(f.relay).not.toHaveBeenCalled()
+    const changed = '{"version":11,"turns":[]}'
+    list.mockImplementationOnce(async () => {
+      fs.writeFileSync(file + '.bak', changed)
+      return { requests: [], damaged: 0 }
+    })
+    expect(await page.service.generateImages(input)).toMatchObject({ ok: false, error: { code: 'DAMAGED' } })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(changed)
+    expect(f.relay).not.toHaveBeenCalled()
+    list.mockRestore()
+    dataOf(await page.service.generateImages(input))
+    await f.idle(page.host)
+    expect(f.relay).toHaveBeenCalledOnce()
+    fs.writeFileSync(file, newer)
+    expect(await page.service.generateImages(draw({ projectId }))).toMatchObject({ ok: false, error: { code: 'NEWER_VERSION' } })
+    expect(fs.readFileSync(file, 'utf8')).toBe(newer)
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
   it.each(['solov', 'solov-api'] as const)('recovers the exact paid retry after losing the main board history on %s', async (siteId) => {
     const { fixture, projectId, retry, file } = await boardWithRefusedPicture(siteId)
     const { service, host } = fixture.open()
