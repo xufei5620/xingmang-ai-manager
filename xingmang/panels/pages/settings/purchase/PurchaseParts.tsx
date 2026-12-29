@@ -64,6 +64,7 @@ interface PayPanelProps {
   /** 按钮上面的一句说明，没有就不画。 */
   note?: string | null
   disabled: boolean
+  onPressStart?(): void
   onPay(): void
   /** 按钮上的字。 */
   children: ReactNode
@@ -76,7 +77,7 @@ export function estimateTextWidth(text: string): number {
 }
 
 /** 右边那块：上面是现在的，下面一张小票，一行一行加到结果，最后一个按钮。 */
-export function PayPanel({ title, value, rows, result, summary, note, disabled, onPay, children }: PayPanelProps) {
+export function PayPanel({ title, value, rows, result, summary, note, disabled, onPressStart, onPay, children }: PayPanelProps) {
   return (
     <div className="purchase-pay" style={{ backgroundImage: `url("${wave}")` }}>
       <span>{title}</span>
@@ -89,7 +90,16 @@ export function PayPanel({ title, value, rows, result, summary, note, disabled, 
           </dl>
         </div>
         {note && <p>{note}</p>}
-        <button type="button" className="xm-button primary" disabled={disabled} onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}>{children}</button>
+        <button
+          type="button" className="xm-button primary" disabled={disabled}
+          onPointerDown={(event) => { if (event.button === 0) onPressStart?.() }}
+          onKeyDown={(event) => {
+            if (!onPressStart || (event.key !== ' ' && event.key !== 'Enter')) return
+            if (event.repeat) event.preventDefault()
+            else onPressStart()
+          }}
+          onClick={(event) => { if (!isRepeatedClick(event)) onPay() }}
+        >{children}</button>
       </div>
       {/* 数字会滚动，读屏只在换好以后念这一句。 */}
       <p className="xm-visually-hidden" role="status">{summary}</p>
