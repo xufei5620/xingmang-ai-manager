@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 // The PowerShell probes the main process runs, executed for real, once per CI
@@ -205,7 +207,118 @@ const externalClientSubjects = {
   opencode: 'CN="Anomaly Innovations, Inc https://anoma.ly/", O="Anomaly Innovations, Inc https://anoma.ly/", C=US',
 }
 
+// The script is private to the host. Let the compiled host build it for
+// these two processes and capture the exact invocation, without running the
+// short production timeout or dispatching taskkill on the smoke runner.
+async function captureCodexhostProbe(records) {
+  const { createCodexhostHost } = compiled('codexhost-host')
+  const worker = new EventEmitter()
+  worker.postMessage = ({ type, id }) => {
+    if (type === 'ping') worker.emit('message', { type: 'pong', id })
+    if (type === 'shutdown') worker.emit('exit', 0)
+  }
+  const appRoot = path.join(scratch, 'codexhost')
+  fs.mkdirSync(path.join(appRoot, 'dist-codexhost'), { recursive: true })
+  fs.writeFileSync(path.join(appRoot, 'dist-codexhost', 'worker.cjs'), '// fixture')
+  const host = createCodexhostHost({
+    appRoot,
+    stateDir: path.join(appRoot, 'state'),
+    windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+    forkWorker() {
+      queueMicrotask(() => worker.emit('message', { type: 'ready' }))
+      return worker
+    },
+  })
+
+  const childProcess = require('node:child_process')
+  const original = childProcess.execFile
+  const calls = []
+  try {
+    await host.ping()
+    for (const record of records) worker.emit('message', record)
+    childProcess.execFile = (file, args, options, callback) => {
+      calls.push({ file, args, options })
+      callback(null, JSON.stringify(records.map(({ pid }) => ({ pid, exists: false }))), '')
+      return {}
+    }
+    await host.forceTerminateSession('probe')
+  } finally {
+    try { await host.dispose() } finally { childProcess.execFile = original }
+  }
+  assert.equal(calls.length, 1)
+  const [{ file, args, options }] = calls
+  assert.equal(file.toLowerCase(), powershell.toLowerCase())
+  assert.equal(args.at(-2), '-Command')
+  return { file, args, options }
+}
+
+async function checkCodexhostProbe() {
+  const { matchesTrackedChildIdentity } = compiled('codexhost-host')
+  const children = []
+  try {
+    const records = []
+    for (let index = 0; index < 2; index++) {
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], {
+        stdio: 'ignore', windowsHide: true, env: trustedCommandEnvironment(),
+      })
+      children.push(child)
+      records.push({
+        type: 'childProcess', phase: 'spawned', sessionId: 'probe', engine: 'claude',
+        pid: child.pid, command: process.execPath, startedAtMs: Date.now(),
+      })
+      await once(child, 'spawn')
+    }
+    const [other, target] = children
+    const { file, args, options } = await captureCodexhostProbe(records)
+    const blocked = "$PSModuleAutoLoadingPreference = 'None'\nfunction Import-Module { throw 'modules unavailable' }\n"
+    const deadline = AbortSignal.timeout(probeBudgetMs)
+    await new Promise((resolve, reject) => {
+      let approved = false
+      const probe = execFile(file, [...args.slice(0, -1), blocked + args.at(-1)], {
+        ...options, timeout: probeBudgetMs,
+      }, (error, _stdout, stderr) => {
+        if (error || stderr.trim()) reject(error ?? new Error(stderr))
+        else if (!approved) reject(new Error('CodexHost returned no complete process snapshot'))
+        else resolve()
+      })
+      probe.stdin.on('error', reject)
+      // The host waits for a complete snapshot before sending any PID.
+      createInterface({ input: probe.stdout }).once('line', line => {
+        try {
+          const snapshot = JSON.parse(line)
+          assert.equal(snapshot.length, records.length)
+          for (const record of records) {
+            const identity = snapshot.find(item => item.pid === record.pid)
+            assert.equal(identity?.exists, true)
+            assert.equal(matchesTrackedChildIdentity(record, identity), true, line)
+            assert.equal(process.kill(record.pid, 0), true)
+          }
+          approved = true
+          probe.stdin.end(target.pid + '\n')
+        } catch (error) {
+          probe.stdin.end()
+          reject(error)
+        }
+      })
+    })
+    if (target.exitCode === null && target.signalCode === null) {
+      await once(target, 'exit', { signal: deadline })
+    }
+    assert.notEqual(target.exitCode ?? target.signalCode, null)
+    assert.equal(process.kill(other.pid, 0), true)
+    assert.equal(other.exitCode ?? other.signalCode, null)
+  } finally {
+    await Promise.all(children.map(async child => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(probeBudgetMs) })
+      child.kill()
+      await exited
+    }))
+  }
+}
+
 const checks = [
+  ['CodexHost inspects two Windows children without modules and stops only the approved one', checkCodexhostProbe],
   ['workbench installation distinguishes empty, running and failed process listings in both language modes', checkWorkbenchInstallProcessProbes],
   ['Codex process probe reads this session and emits bounded JSON', async () => {
     const output = await runScript(buildCodexDesktopProcessProbeScript())
