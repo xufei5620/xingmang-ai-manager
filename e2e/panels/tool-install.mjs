@@ -902,7 +902,16 @@ export default function register({ check, open, visit }) {
     const message = '已改用当前账号，但账号余额不足。请先检查账号和用量，确认可用后再试。Codex 还在运行。已经打开的窗口仍会使用先前的设置，请退出后重新打开。如果桌面端还在运行，也请退出再重新打开，以便让刚设置的账号生效。没有保存的内容请先保存。' + restartHint
     await page.evaluate((text) => window.world.sourceChanged('codex', text), message)
     const notice = page.getByText(message, { exact: true })
-    await notice.waitFor({ timeout: 3000 })
+    // 12-29 在 Windows 上等不到过一次，慢放三十倍也没重现。再红时带上当时的画面，才知道是没弹、排在后面还是页面卡住了。
+    await notice.waitFor({ timeout: 3000 }).catch(async (error) => {
+      const seen = page.evaluate(() => JSON.stringify({
+        toasts: [...document.querySelectorAll('.xm-toast')].map((node) => node.innerText),
+        listeners: window.world.agentListeners(),
+        articles: document.querySelectorAll('article').length,
+      })).catch(String)
+      error.message += `\n当时的画面：${await Promise.race([seen, new Promise((resolve) => setTimeout(resolve, 3000, '页面没有回应'))])}`
+      throw error
+    })
     const size = await notice.evaluate((node) => ({ shown: node.clientHeight, full: node.scrollHeight, bottom: node.getBoundingClientRect().bottom }))
     assert.ok(size.full <= size.shown + 1 && size.bottom < 560, JSON.stringify(size))
   }, 'macos'))

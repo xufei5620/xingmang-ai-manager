@@ -34,6 +34,8 @@ function installFakeBridge() {
     { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
   ]
   let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
+  // 跟主程序一样：等着验证码的时候退出才有话说，平常从登录页回来不弹这一句。
+  let waitingForCode = false
   let offline = setup.offline ?? false
   const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { userId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
   let signedOut = setup.signedOut ?? false
@@ -102,14 +104,19 @@ function installFakeBridge() {
       }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
       sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
-      resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
+      resetPassword: record('resetPassword', async () => { waitingForCode = true; return ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' }) }),
       submitTwoFactorCode: record('submitCode', async ({ twoFactorCode }) => {
         if (twoFactorCode !== '123456') return fail('TWO_FACTOR_INVALID_CODE', '验证码不正确')
+        waitingForCode = false
         if (!setup.newPasswordRefused) return ok(session())
         pendingNewPasswordSetup = true
         return fail('SERVER_ERROR', '已登录，但新密码没有设置成功。')
       }),
-      cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
+      cancelTwoFactorLogin: record('cancelCode', async () => {
+        const left = waitingForCode
+        waitingForCode = false
+        return ok({ cancelled: true, ...(left && { customerMessage: '原密码已失效，新密码还没有设置成功。' }) })
+      }),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
@@ -122,7 +129,7 @@ function installFakeBridge() {
         if (setup.loginProblem) return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '登录失败', problemCode: 'P05-app-net', retryable: true } }
         if (setup.keychainRefused) return keychainRefused
         if (setup.requireTwoFactor) return ok({ status: 'two-factor-required', expiresAt: '', customerMessage: '' })
-        if (!signedOut) return ok({ status: 'needs-two-factor' })
+        if (!signedOut) { waitingForCode = true; return ok({ status: 'needs-two-factor' }) }
         signedOut = false
         emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
         return ok({ status: 'authenticated', session: session() })
