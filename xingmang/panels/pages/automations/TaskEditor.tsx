@@ -35,6 +35,7 @@ export interface TaskEditorProps {
   onChooseFolder(): void
   onRemoveFolder(): void
   onAddPlugin?(): void
+  onOpenAgents?(): void
   onLaunchAtLogin(enabled: boolean): void
   onClear(): void
   onRemove(): void
@@ -73,14 +74,15 @@ function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const current = findAi(options, providerId)
+  const placeholder = options.some(({ available }) => available) ? '选择 AI' : '暂无可用 AI'
   const logo = resolveAiLogo(providerId)
   return (
     <>
       <button ref={anchor} type="button" className="automations-chip" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(true)}>
-        {current && logo && <ProviderLogo name={logo} size={17} />}{current?.displayName ?? '选择 AI'}<Icon name="chevron-down" size={15} />
+        {current && logo && <ProviderLogo name={logo} size={17} />}{current?.displayName ?? placeholder}<Icon name="chevron-down" size={15} />
       </button>
       {open && (
-        <Popover anchor={anchor} width={260} label="选择 AI" compact onClose={() => setOpen(false)}>
+        <Popover anchor={anchor} width={260} label={placeholder} compact onClose={() => setOpen(false)}>
           <PopoverCard>
             {options.length === 0 && <p className="automations-menu-empty">暂无可用的 AI</p>}
             {options.map((option) => {
@@ -113,20 +115,26 @@ export function TaskEditor(props: TaskEditorProps) {
   const [asking, setAsking] = useState(false)
   const mode = savedTitle === null ? 'create' : 'edit'
   const content = useRef<HTMLTextAreaElement>(null)
+  const [submitted, setSubmitted] = useState(false)
+  const problem = findDraftProblem(draft, aiOptions)
+  const toolProblem = problem?.field === 'install' || problem?.field === 'tools' ? problem : null
   const { schedule } = draft
   const template = findTemplate(draft.templateId)
   const waiting = describeWaiting(props.platform, draft.providerId)
   const name = mode === 'create' ? '新建任务' : '编辑任务'
 
   useEffect(() => {
-    // 刚打开或刚清空才聚焦空白任务。模板有标题，不抢读屏焦点。
-    if (mode === 'create' && !draft.templateId) content.current?.focus({ preventScroll: true })
+    // 恢复草稿时不把新输入接到旧稿上，确认清空后再聚焦空白正文。
+    if (mode === 'create' && !draft.templateId && !restored) content.current?.focus({ preventScroll: true })
   }, [restored])
 
   function submit(run: () => void) {
-    const problem = findDraftProblem(draft, aiOptions)
     if (!problem) {
       run()
+      return
+    }
+    if (toolProblem) {
+      setSubmitted(true)
       return
     }
     if (problem.field === 'content') content.current?.focus()
@@ -196,6 +204,16 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
+        {submitted && toolProblem && (
+          <div className="automations-install" role="status">
+            <span>{toolProblem.text}</span>
+            {props.onOpenAgents && (
+              <button type="button" className="xm-link" disabled={busy} onClick={props.onOpenAgents}>
+                {toolProblem.field === 'install' ? '去安装' : '查看工具'}
+              </button>
+            )}
+          </div>
+        )}
         {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={() => setAsking(true)}>删除</Button>}
         <span className="xm-spacer" />
         <Button className="automations-try" disabled={busy} onClick={() => submit(props.onTry)}><Icon name="play" size={16} />试运行</Button>
