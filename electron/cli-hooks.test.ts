@@ -22,6 +22,7 @@ import {
   removeCodexCliNotify,
   removeGeminiCliHooks,
   removeGrokCliHooks,
+  removeMacCliHooks,
   resolveCliHookScriptPath,
   resolveGrokWindowsShell,
   splitManagedCommand,
@@ -50,6 +51,35 @@ const posixInvocation: CliHookInvocation = {
   eventsDirectory: '/home/me/.config/xingmang-ai-manager/cli-events',
   platform: 'linux',
 }
+
+describe('Mac removal of bundled CLI notifications', () => {
+  it('preserves user edits to a command or a group even if the script is still the same (with random inputs)', () => {
+    fc.assert(fc.property(fc.string(), (value) => {
+      const invocation = { ...posixInvocation, platform: 'darwin' as const }
+      const generated: Record<string, unknown> = {}
+      applyClaudeCliHooks(generated, invocation)
+      const original = (generated.hooks as Record<string, { hooks: Record<string, unknown>[] }[]>).Stop[0]
+      const custom = { hooks: [{ ...original.hooks[0], note: value }] }
+      const matched = { ...original, matcher: value }
+      const config = { hooks: { Stop: [original, custom, matched] } }
+      expect(removeMacCliHooks('claude', config, invocation.eventsDirectory)).toBe(true)
+      expect(config.hooks.Stop).toEqual([custom, matched])
+      expect(removeMacCliHooks('claude', config, invocation.eventsDirectory)).toBe(false)
+    }))
+  })
+
+  it('recognizes Grok in a moved Mac app with spaces and apostrophes in its path', () => {
+    const config: Record<string, unknown> = {}
+    const invocation = {
+      ...posixInvocation,
+      scriptPath: "/Applications/Sam's 星芒.app/Contents/Resources/bundled-catalog/cli-hooks/xingmang-hook.cjs",
+      platform: 'darwin' as const,
+    }
+    applyGrokCliHooks(config, invocation)
+    expect(removeMacCliHooks('grok', config, invocation.eventsDirectory)).toBe(true)
+    expect(config).toEqual({ compat: { claude: { hooks: false } } })
+  })
+})
 
 describe('resolveCliHookScriptPath', () => {
   it('prefers the packaged resources copy and falls back to the checkout', () => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiUpdateSnapshot, UiUpdateState } from '../../../../core/updates-contract'
 import { UpdatePage, type UpdateState } from '../../../pages/settings/UpdatePage'
+import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import { describeChangedUpdate } from '../../updates/use-app-update'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
@@ -23,7 +24,7 @@ export function toUpdateState(state: UiUpdateState): UpdateState {
   return state.status === 'downloading' ? { status: 'downloading', version: state.version, percent: Math.round(state.percent), progressLabel: describeDownload(state) } : state
 }
 
-function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSettingsProps<'updates' | 'settings'>) {
+function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast }: HostSettingsProps<'updates' | 'settings'>) {
   const { updates } = domains
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -64,6 +65,12 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
     void start(() => updates.install({ version: asked.version }))
   }
 
+  async function removeCliHooks(): Promise<SettingsActionResult> {
+    const result = await updates.removeCliHooks()
+    if (!result.ok) return { ok: false, message: result.error.customerMessage }
+    return result.data?.removed === true ? { ok: true } : { ok: false, message: '无法确认移除结果，请重试。' }
+  }
+
   if (update.status !== 'ready' || settings.status !== 'ready') {
     const failed = update.status === 'failed' ? update : settings.status === 'failed' ? settings : null
     return <SettingsState section="updates" failure={failed?.message} onRetry={() => {
@@ -88,6 +95,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onRestart={() => leave(() => restart(update.value.state))}
+      onRemoveCliHooks={platform === 'macos' && update.value.canRemoveCliHooks === true && typeof updates.removeCliHooks === 'function' ? removeCliHooks : undefined}
       onPreferencesChange={({ downloadAutomatically }) => change({ downloadUpdatesAutomatically: downloadAutomatically })}
     />
   )

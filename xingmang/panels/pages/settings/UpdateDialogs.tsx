@@ -98,6 +98,48 @@ export function UpdatingScreen({ version }: { version: string }) {
   return createPortal(<div className="settings-updating" role="status"><img src={symbolDark} height={104} alt="" /><b>正在更新到 {version}</b><i /></div>, overlayRoot)
 }
 
+interface RemoveCliHooksDialogProps {
+  pending: boolean
+  result?: SettingsActionResult
+  onConfirm(): void
+  onClose(): void
+}
+
+export function RemoveCliHooksDialog({ pending, result, onConfirm, onClose }: RemoveCliHooksDialogProps) {
+  const accept = useDeliberateClick()
+  const done = result?.ok
+  return (
+    <SettingsSubdialog
+      label="移除星芒写入的设置"
+      width={460}
+      top={240}
+      className="small"
+      onClose={pending ? undefined : onClose}
+      footer={done ? <Button variant="primary" onClick={onClose}>知道了</Button> : <>
+        <Button data-autofocus disabled={pending} onClick={onClose}>取消</Button>
+        <Button variant="danger" disabled={pending} onClick={(event) => accept(event, onConfirm)}>{pending ? '正在移除' : result ? '重试' : '确认移除'}</Button>
+      </>}
+    >
+      <div role="status">
+        {done ? (
+          <>
+            <h2>已移除星芒写入的设置</h2>
+            <p className="settings-uninstall-note">请先完全退出星芒，然后打开访达，在「应用程序」中把星芒拖到废纸篓。</p>
+            <p className="settings-uninstall-note">如果重新打开星芒或重新配置命令行工具，卸载前可能需要再次移除这些设置。</p>
+          </>
+        ) : (
+          <>
+            <h2>{pending ? '正在移除设置' : '移除星芒写入的设置？'}</h2>
+            <p className="settings-uninstall-note">只移除星芒写入的命令行提醒和状态行。API Key、线路、已安装的工具和您的其他配置都会保留。</p>
+            <p className="settings-uninstall-note">您改过的命令也会保留。卸载前请自行检查这些命令是否仍引用星芒。</p>
+          </>
+        )}
+      </div>
+      {result && !result.ok && <FailureLine message={`移除未完成，请先保留星芒。${result.message}`} />}
+    </SettingsSubdialog>
+  )
+}
+
 export interface UninstallChoice {
   removeData: boolean
   removeTools: boolean

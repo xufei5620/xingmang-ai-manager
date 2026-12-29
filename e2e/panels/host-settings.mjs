@@ -319,6 +319,11 @@ function installFakeBridge() {
         },
         updates: {
           getState: async () => ok(update),
+          removeCliHooks: record('removeCliHooks', async () => {
+            if (!setup.cleanupFailsOnce) return ok({ removed: true })
+            setup.cleanupFailsOnce = false
+            return fail('FAILED', 'Claude Code 的设置未能处理。')
+          }),
           check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
           download: record('download', async () => { setUpdate({ status: 'downloading', version: '1.0.1', percent: 25, transferredBytes: 26214400, totalBytes: 104857600, bytesPerSecond: 2097152 }); return ok({ started: true }) }),
           install: record('install', async () => ok({ started: true })),
@@ -1922,6 +1927,47 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('尚未备份').count(), 0)
     await settings(page).getByRole('button', { name: '查看运行日志' }).click()
     assert.equal((await called(page, 'openLogs')).length, 1)
+  })
+
+  check('Mac cleanup waits for confirmation and only explains manual removal after a successful retry', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openSettings(page, { platform: 'macos', held: 'removeCliHooks', cleanupFailsOnce: true }, '版本更新')
+    const action = settings(page).getByRole('button', { name: '移除星芒写入的设置' })
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    assert.equal(await action.count(), 0)
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { canRemoveCliHooks: true }))
+    await action.click()
+    const dialog = page.getByRole('dialog', { name: '移除星芒写入的设置' })
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'removeCliHooks'), [])
+    await action.click()
+    await dialog.waitFor()
+    await readTheQuestion(page)
+    await dialog.getByRole('button', { name: '确认移除' }).click()
+    await dialog.getByRole('button', { name: '正在移除' }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.getByRole('button', { name: '取消' }).isDisabled(), true)
+    assert.deepEqual(await called(page, 'removeCliHooks'), [[]])
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByRole('alert').waitFor()
+    assert.match(await dialog.innerText(), /请先保留星芒.*Claude Code/)
+    assert.doesNotMatch(await dialog.innerText(), /废纸篓/)
+    await dialog.getByRole('button', { name: '重试' }).click()
+    await dialog.getByRole('button', { name: '正在移除' }).waitFor()
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText(/完全退出星芒.*废纸篓/).waitFor()
+    assert.deepEqual(await called(page, 'removeCliHooks'), [[], []])
+    assert.deepEqual(await called(page, 'install'), [])
+    await dialog.getByRole('button', { name: '知道了' }).click()
+    await dialog.waitFor({ state: 'detached' })
+  })
+
+  check('the Mac cleanup action stays hidden on Windows even with an inconsistent host flag', async (page) => {
+    await openSettings(page, { platform: 'windows' }, '版本更新')
+    await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { canRemoveCliHooks: true, pausedAfterRollback: true }))
+    await settings(page).getByText('已暂停自动更新', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '移除星芒写入的设置' }).count(), 0)
   })
 
   check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {

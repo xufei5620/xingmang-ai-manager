@@ -1097,10 +1097,10 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '许可清单随安装包带着，不联网。',
   },
   updates: {
-    methods: ['getState', 'check', 'download', 'install', 'subscribe'],
+    methods: ['getState', 'check', 'download', 'install', 'removeCliHooks', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '跟账号没关系；Mac 更新前多一句钥匙串提示。',
+    note: '与账号无关。Mac 更新前提示钥匙串，手动卸载前可移除命令行提醒和状态行。',
   },
   diagnostics: {
     methods: [

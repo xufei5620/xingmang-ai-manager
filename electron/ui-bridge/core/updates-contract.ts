@@ -43,6 +43,8 @@ export interface UiUpdateSnapshot {
   readonly needsSystemInstaller: boolean
   /** 装之前要先告诉客户的一句，例如 Mac 重开时会弹系统密码框。没有就是 null。 */
   readonly installNote: string | null
+  /** Mac 手动卸载前，主进程能否单独收回命令行提醒和状态行。 */
+  readonly canRemoveCliHooks?: boolean
 }
 
 export type UiUpdateErrorCode = 'NOT_READY' | 'FAILED'
@@ -61,5 +63,7 @@ export interface UpdatesDomainService {
   download(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
   /** 只安装客户点击的那一版。有没做完的活，主进程会先问客户一句。 */
   install(input: { readonly version: string }): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  /** 不收路径、不移走程序。成功表示要收回的设置都已处理完。 */
+  removeCliHooks(): Promise<UiResult<{ readonly removed: true }, UiUpdateErrorCode>>
   subscribe(listener: (event: UiUpdateChangedEvent) => void): UiUnsubscribe
 }

@@ -247,7 +247,7 @@ const uiDomainMethods = {
   ],
 
   // 软件更新（updates）
-  updates: ['getState', 'check', 'download', 'install'],
+  updates: ['getState', 'check', 'download', 'install', 'removeCliHooks'],
 
   // 帮助和诊断（diagnostics）
   diagnostics: [

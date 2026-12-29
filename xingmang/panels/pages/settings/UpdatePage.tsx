@@ -4,8 +4,8 @@ import symbolStandard from '../../assets/brand/symbol-standard.svg'
 import { Button, Switch } from '../../ui/controls'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 import { ProgressBar } from './SettingsParts'
-import { ReleaseNotesDialog, RestartDialog, UninstallDialog, type ReleaseNote, type UninstallChoice } from './UpdateDialogs'
-import type { SettingsActionResult } from './use-settings-action'
+import { ReleaseNotesDialog, RemoveCliHooksDialog, RestartDialog, UninstallDialog, type ReleaseNote, type UninstallChoice } from './UpdateDialogs'
+import { useSettingsAction, type SettingsActionResult } from './use-settings-action'
 
 export type UpdateState =
   | { status: 'idle' }
@@ -41,6 +41,8 @@ interface UpdatePageProps extends UpdateHandlers {
   installNote?: string | null
   /** 各系统卸载时能选什么不一样，不给就不显示卸载。 */
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
+  /** Mac 客户自己卸载应用前，只撤下星芒给命令行加的提醒和状态行。 */
+  onRemoveCliHooks?(): Promise<SettingsActionResult>
   onPreferencesChange(change: { downloadAutomatically: boolean }): void
 }
 
@@ -85,9 +87,22 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
   }
 }
 
+function RemoveCliHooks({ onRemove, onClose }: { onRemove(): Promise<SettingsActionResult>; onClose(): void }) {
+  const { pending, run } = useSettingsAction()
+  const [result, setResult] = useState<SettingsActionResult>()
+
+  async function confirm() {
+    setResult(undefined)
+    const reply = await run(onRemove)
+    if (reply) setResult(reply)
+  }
+
+  return <RemoveCliHooksDialog pending={pending} result={result} onConfirm={() => void confirm()} onClose={onClose} />
+}
+
 export function UpdatePage(props: UpdatePageProps) {
-  const [dialog, setDialog] = useState<'notes' | 'restart' | 'uninstall'>()
-  const { state, uninstall, pausedAfterRollback } = props
+  const [dialog, setDialog] = useState<'notes' | 'restart' | 'uninstall' | 'remove-cli-hooks'>()
+  const { state, uninstall, onRemoveCliHooks, pausedAfterRollback } = props
   const summary = describeUpdate(state, props.currentVersion, pausedAfterRollback)
   const closeDialog = () => setDialog(undefined)
   return (
@@ -113,10 +128,18 @@ export function UpdatePage(props: UpdatePageProps) {
           </SettingsCard>
         </>
       )}
-      {uninstall && (
+      {(onRemoveCliHooks || uninstall) && (
         <>
           <SettingsHeading>其他</SettingsHeading>
-          <SettingsCard><SettingsRow title="卸载星芒 AI"><Button variant="danger" aria-label="卸载星芒 AI" onClick={() => setDialog('uninstall')}>卸载</Button></SettingsRow></SettingsCard>
+          <SettingsCard>
+            {onRemoveCliHooks ? (
+              <SettingsRow className="wraps" title="卸载星芒前" description="移除星芒添加的命令行提醒和状态行，保留 API Key、线路、工具和您的其他配置。">
+                <Button onClick={() => setDialog('remove-cli-hooks')}>移除星芒写入的设置</Button>
+              </SettingsRow>
+            ) : (
+              <SettingsRow title="卸载星芒 AI"><Button variant="danger" aria-label="卸载星芒 AI" onClick={() => setDialog('uninstall')}>卸载</Button></SettingsRow>
+            )}
+          </SettingsCard>
         </>
       )}
       {dialog === 'notes' && <ReleaseNotesDialog releases={props.releases} currentVersion={props.currentVersion} onClose={closeDialog} />}
@@ -134,6 +157,7 @@ export function UpdatePage(props: UpdatePageProps) {
           onClose={closeDialog}
         />
       )}
+      {dialog === 'remove-cli-hooks' && onRemoveCliHooks && <RemoveCliHooks onRemove={onRemoveCliHooks} onClose={closeDialog} />}
       {dialog === 'uninstall' && uninstall && <UninstallDialog {...uninstall} onClose={closeDialog} />}
     </SettingsPage>
   )

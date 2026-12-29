@@ -1,3 +1,6 @@
+import { activeProviderIds, cliCatalog } from '../../catalog'
+import { cliHookEventsDirectory } from '../../cli-hooks'
+import { removeManagedCliHooks } from '../../config-files'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import { installAfterConfirmation, isOutdatedUpdate, type UpdaterService, type UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
@@ -87,16 +90,24 @@ function sameUpdate(left: UiUpdateSnapshot, right: UiUpdateSnapshot): boolean {
 }
 
 export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomainRuntime<UpdatesDomainService> {
-  const { hostOptions, runtimeLog } = environment
+  const { hostOptions, runtimeLog, platform, systemService } = environment
   const updater: UpdaterService = hostOptions.updaterService
   const listeners = new Set<(event: UiUpdateChangedEvent) => void>()
   let disposed = false
-  let last = buildUiUpdateSnapshot(updater.getState())
+  const roots = hostOptions.providerRoots
+  const serialize = systemService?.serializeToolConfigWrite
+  const canRemoveCliHooks = platform === 'darwin' && Boolean(roots && serialize)
+
+  function forPage(snapshot: UpdateSnapshot): UiUpdateSnapshot {
+    return { ...buildUiUpdateSnapshot(snapshot, platform), canRemoveCliHooks }
+  }
+
+  let last = forPage(updater.getState())
 
   // 经典界面由 registerIpcHandlers 接这一句（记日志、使用统计、托盘），1.0 没有它，在这里接。
   const unsubscribe = updater.subscribe((snapshot) => {
     hostOptions.broadcastUpdate(snapshot)
-    const next = buildUiUpdateSnapshot(snapshot)
+    const next = forPage(snapshot)
     if (sameUpdate(last, next)) return
     last = next
     for (const listener of listeners) listener({ type: 'update-changed', snapshot: next })
@@ -121,6 +132,33 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     return { ok: false, error: { code: 'NOT_READY', customerMessage, retryable } }
   }
 
+  // 客户还要自己退出并把应用拖走。不要启动卸载程序，也不登记「重装时恢复」，
+  // 否则下次读配置就可能把刚收回的提醒写回去。
+  let removal: ReturnType<UpdatesDomainService['removeCliHooks']> | undefined
+  async function removeCliHooks(): ReturnType<UpdatesDomainService['removeCliHooks']> {
+    if (!canRemoveCliHooks || !roots || !serialize || disposed) return refuse('当前无法移除命令行提醒和状态行。', false)
+    return serialize(async () => {
+      if (disposed) return refuse('星芒正在退出，请重新打开后再试。')
+      const queue = systemService.inspectInstallationQueue()
+      if (queue.activeKeys.length || queue.pendingKeys.length) return refuse('有工具正在安装、卸载或打开，请等操作完成后重试。')
+      const macEventsDirectory = cliHookEventsDirectory(environment.userDataDirectory)
+      const failed: string[] = []
+      for (const provider of activeProviderIds) {
+        try {
+          removeManagedCliHooks(provider, roots, { macEventsDirectory })
+        } catch {
+          // 解析错误可能带出配置内容。只告诉客户需要检查的工具名。
+          failed.push(cliCatalog[provider].name)
+        }
+      }
+      if (failed.length) {
+        const customerMessage = `${failed.join('、')} 的设置未能处理。请检查配置文件和读写权限后重试。`
+        return { ok: false, error: { code: 'FAILED', customerMessage, retryable: true } }
+      }
+      return { ok: true, data: { removed: true } }
+    })
+  }
+
   /** 下载失败、取消以后，更新器要重新查到这一版才肯再下。 */
   async function redownload(previous: UpdateSnapshot): Promise<void> {
     const checked = await updater.check({ manual: true })
@@ -140,7 +178,7 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     try {
       await installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed, (current) => {
         // 新状态可能在系统询问仍打开时就发过了，答应后还要解释这一次为什么没有安装。
-        const snapshot = buildUiUpdateSnapshot(current)
+        const snapshot = forPage(current)
         for (const listener of listeners) listener({ type: 'update-changed', snapshot, installChangedFrom: version })
       })
     } finally {
@@ -150,7 +188,11 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
 
   return {
     service: {
-      getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
+      getState: async () => ({ ok: true, data: forPage(updater.getState()) }),
+      removeCliHooks() {
+        removal ??= removeCliHooks().finally(() => { removal = undefined })
+        return removal
+      },
       check: async () => {
         const blocked = outdatedState(updater.getState())?.blockedMessage
         if (blocked) return refuse(blocked, false)

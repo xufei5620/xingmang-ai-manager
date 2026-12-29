@@ -10,6 +10,7 @@ export const updatesDomain = defineUiDomain<UpdatesDomainService>()({
     getState: { log: 'quiet-success', login: 'optional', input: 'none' },
     check: { log: 'normal', login: 'optional', input: 'none' },
     download: { log: 'normal', login: 'optional', input: 'none' },
+    removeCliHooks: { log: 'normal', login: 'optional', input: 'none' },
     install: {
       log: 'normal',
       login: 'optional',
