@@ -1207,6 +1207,133 @@ describe('codexhost-host', () => {
     }
   })
 
+  it.runIf(process.platform === 'win32')('clears the Windows retry notice when the last child exits after an aborted quit (X-26-6)', async () => {
+    const inspect = vi.fn(() => null)
+    const fixture = createWindowsCleanupFixture({ inspectProcessIdentity: inspect })
+    try {
+      await fixture.start()
+      await fixture.host.suspendForQuit()
+      expect(fixture.host.getState().lastError).toContain('重试')
+      fixture.host.resumeAfterAbortedQuit()
+      fixture.child.kill()
+      await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+      await fixture.host.quiesce()
+      expect(inspect).toHaveBeenCalledTimes(1)
+      expect(fixture.host.getState().lastError).toBeNull()
+    } finally {
+      fixture.child.kill()
+      await fixture.host.dispose()
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('shares one Windows cleanup retry across switching, preparing to quit and disposal (X-26-6)', async () => {
+    const inspect = vi.fn<NonNullable<CodexhostHostOptions['inspectProcessIdentity']>>().mockResolvedValueOnce(null)
+    const killTrackedChild = vi.fn()
+    const fixture = createWindowsCleanupFixture({ inspectProcessIdentity: inspect, killTrackedChild })
+    try {
+      await fixture.start()
+      await fixture.host.quiesce()
+      expect(fixture.host.getState().lastError).toContain('重试')
+      inspect.mockClear().mockResolvedValue(fixture.identity)
+      await Promise.all([fixture.host.quiesce(), fixture.host.suspendForQuit(), fixture.host.dispose()])
+      expect(inspect).toHaveBeenCalledTimes(1)
+      expect(killTrackedChild).toHaveBeenCalledTimes(1)
+      expect(fixture.host.getState()).toMatchObject({ status: 'disposed', lastError: expect.stringContaining('重试') })
+
+      killTrackedChild.mockImplementation(() => { fixture.child.kill() })
+      await fixture.host.dispose()
+      expect(killTrackedChild).toHaveBeenCalledTimes(2)
+      expect(fixture.host.getState().lastError).toBeNull()
+    } finally {
+      fixture.child.kill()
+      await fixture.host.dispose()
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('stops a session with one held Windows handle even when each inspector starts cold (X-26-6)', async () => {
+    const childProcess = await import('node:child_process')
+    const fixture = createWindowsCleanupFixture({})
+    const run = childProcess.execFile
+    const budgets: number[] = []
+    const commands = vi.spyOn(childProcess, 'execFile').mockImplementation((file, args, options, callback) => {
+      if (path.basename(file).toLowerCase() === 'taskkill.exe') throw new Error('tree command unavailable')
+      if (path.basename(file).toLowerCase() === 'powershell.exe') {
+        // Simulate a minimum cold start without making a slow runner pay
+        // for startup twice. Still run the actual inspector on the fixture.
+        const budget = options?.timeout ?? 0
+        budgets.push(budget)
+        if (budget <= 1_600) throw new Error('inspector timed out before startup')
+      }
+      return run(file, args, options, callback)
+    })
+    try {
+      await fixture.start()
+      await fixture.host.forceTerminateSession('cleanup')
+      expect(budgets).toHaveLength(1)
+      expect(budgets[0]).toBeLessThan(3_000)
+      await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+    } finally {
+      commands.mockRestore()
+      fixture.child.kill()
+      await fixture.host.dispose()
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('retries a missing Windows session snapshot without stopping the other session (X-26-6)', async () => {
+    const childProcess = await import('node:child_process')
+    const fixture = createWindowsCleanupFixture({})
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', windowsHide: true })
+    const otherStarted = Date.now()
+    const run = childProcess.execFile
+    let attempts = 0
+    const commands = vi.spyOn(childProcess, 'execFile').mockImplementation((file, args, options, callback) => {
+      if (path.basename(file).toLowerCase() === 'taskkill.exe') throw new Error('tree command unavailable')
+      if (path.basename(file).toLowerCase() === 'powershell.exe' && ++attempts === 1) throw new Error('inspector unavailable')
+      return run(file, args, options, callback)
+    })
+    try {
+      await fixture.start()
+      fixture.worker.emitWorkerMessage({
+        type: 'childProcess', phase: 'spawned', pid: other.pid, engine: 'claude',
+        command: process.execPath, startedAtMs: otherStarted, sessionId: 'other',
+      })
+      await fixture.host.forceTerminateSession('cleanup')
+      expect(attempts).toBe(2)
+      await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+      expect(process.kill(other.pid!, 0)).toBe(true)
+      await fixture.host.forceTerminateSession('cleanup')
+      expect(attempts).toBe(2)
+    } finally {
+      commands.mockRestore()
+      fixture.child.kill()
+      other.kill()
+      await fixture.host.dispose()
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('does not signal a live Windows session with an inconsistent spawn time (X-26-6)', async () => {
+    const childProcess = await import('node:child_process')
+    const fixture = createWindowsCleanupFixture({})
+    const run = childProcess.execFile
+    const commands = vi.spyOn(childProcess, 'execFile').mockImplementation((file, args, options, callback) => {
+      if (path.basename(file).toLowerCase() === 'taskkill.exe') throw new Error('unexpected tree command')
+      return run(file, args, options, callback)
+    })
+    try {
+      await fixture.start(Number(fixture.identity.startTimeId) - 250)
+      await expect(fixture.host.forceTerminateSession('cleanup')).rejects.toMatchObject({ code: 'workerTimeout' })
+      expect(commands.mock.calls.some(([file]) => path.basename(file).toLowerCase() === 'taskkill.exe')).toBe(false)
+      expect(process.kill(fixture.child.pid!, 0)).toBe(true)
+      fixture.child.kill()
+      await vi.waitFor(() => expect(fixture.child.exitCode ?? fixture.child.signalCode).not.toBeNull())
+      await fixture.host.forceTerminateSession('cleanup')
+    } finally {
+      commands.mockRestore()
+      fixture.child.kill()
+      await fixture.host.dispose()
+    }
+  })
+
   it.runIf(process.platform === 'win32')('checks, stops and confirms a fixture child without loading PowerShell modules or relying on taskkill (X-26-4)', async () => {
     const childProcess = await import('node:child_process')
     const fixture = createWindowsCleanupFixture({})

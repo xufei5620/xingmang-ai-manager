@@ -508,6 +508,10 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 750
 const WINDOWS_WORKER_TREE_BUDGET_MS = 150
 const WINDOWS_FORCE_CLEANUP_MS = 600
 const WINDOWS_CLEANUP_TIMEOUT_MS = DEFAULT_SHUTDOWN_TIMEOUT_MS + WINDOWS_FORCE_CLEANUP_MS
+// A single conversation has a 3 s force-stop guard. Leave room for the
+// adapter to release resources, without changing the app shutdown deadline.
+const WINDOWS_SESSION_STOP_MS = 2_800
+const WINDOWS_SESSION_RETRY_RESERVE_MS = 500
 const WINDOWS_CLEANUP_INCOMPLETE = '仍有托管进程未确认退出，将在下次清理时重试'
 const DEFAULT_CONTROL_TIMEOUT_MS = 10_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30_000
@@ -1837,6 +1841,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }>()
   const pendingCrashCleanups = new Set<Promise<void>>()
   const pendingWindowsWorkers = new Set<CodexhostWorkerProcess>()
+  const useWindowsHandles = platform === 'win32' && !options.inspectProcessIdentity && !options.killTrackedChild
 
   let status: CodexhostHostStatus = 'idle'
   let lastError: string | null = null
@@ -1900,7 +1905,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     // The Windows adapters echo the original spawn stamp on exit.
     if (platform === 'win32'
       ? startedAtMs > 0 && existing.info.startedAtMs === startedAtMs && existing.info.sessionId === msg.sessionId
-      : existing.info.startedAtMs <= startedAtMs) trackedChildren.delete(pid)
+      : existing.info.startedAtMs <= startedAtMs) forgetChild(existing.info)
     return true
   }
 
@@ -1952,8 +1957,16 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     return identities
   }
 
+  function clearCompletedWindowsCleanupNotice(): void {
+    if (lastError === WINDOWS_CLEANUP_INCOMPLETE && !trackedChildren.size && !pendingWindowsWorkers.size) {
+      lastError = null
+    }
+  }
+
   function forgetChild(entry: CodexhostTrackedChildProcess): void {
-    if (trackedChildren.get(entry.pid)?.info === entry) trackedChildren.delete(entry.pid)
+    if (trackedChildren.get(entry.pid)?.info !== entry) return
+    trackedChildren.delete(entry.pid)
+    clearCompletedWindowsCleanupNotice()
   }
 
   async function finishWindowsWorker(child: CodexhostWorkerProcess, deadline: number): Promise<void> {
@@ -1976,6 +1989,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(20, remaining)))
     }
     pendingWindowsWorkers.delete(child)
+    clearCompletedWindowsCleanupNotice()
   }
 
   async function waitForWindowsExits(
@@ -1993,6 +2007,35 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       if (!entries.length || !remaining) return entries
       await new Promise((resolve) => setTimeout(resolve, Math.min(20, remaining)))
     }
+  }
+
+  async function inspectAndStopWindowsChildren(
+    entries: readonly CodexhostTrackedChildProcess[],
+    deadline: number,
+    mode: 'session' | 'shutdown',
+  ): Promise<Map<number, CodexhostProcessIdentity | null>> {
+    // Keep one handle open from identity verification through termination.
+    // A probe can time out after dispatch, so never send a second stop for
+    // an approved record. Exit is confirmed separately by the caller.
+    const approved = new Map<number, CodexhostProcessIdentity>()
+    async function inspect(targets: readonly CodexhostTrackedChildProcess[], until: number) {
+      return await inspectWindowsProcessIdentitiesBatch(targets.map(entry => entry.pid), until, identity => {
+        const child = trackedChildren.get(identity.pid)?.info
+        if (!child || !targets.includes(child) || trackedChildStatus(child, identity) !== 'match') return false
+        approved.set(identity.pid, identity)
+        return true
+      })
+    }
+    const results = await inspect(entries, mode === 'session' ? deadline - WINDOWS_SESSION_RETRY_RESERVE_MS : deadline)
+    if (mode === 'session') {
+      const missing = entries.filter(entry => !approved.has(entry.pid)
+        && trackedChildStatus(entry, results.get(entry.pid)) === 'unknown')
+      if (missing.length && windowsTimeLeft(deadline)) {
+        for (const [pid, identity] of await inspect(missing, deadline)) results.set(pid, identity)
+      }
+    }
+    for (const [pid, identity] of approved) results.set(pid, identity)
+    return results
   }
 
   async function cleanupTrackedChildren(
@@ -2019,12 +2062,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     if (!entries.length) return
 
     const pids = entries.map((entry) => entry.pid)
-    const useWindowsHandles = windows && !options.inspectProcessIdentity && !options.killTrackedChild
     const identities = useWindowsHandles
-      ? await inspectWindowsProcessIdentitiesBatch(pids, deadline, (identity) => {
-          const child = trackedChildren.get(identity.pid)?.info
-          return !!child && entries.includes(child) && trackedChildStatus(child, identity) === 'match'
-        })
+      ? await inspectAndStopWindowsChildren(entries, deadline, 'shutdown')
       : await inspectIdentitiesOnce(pids, deadline)
     await Promise.allSettled(entries.map(async (entry) => {
       if (windows && trackedChildren.get(entry.pid)?.info !== entry) return
@@ -2067,8 +2106,6 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       if (remaining.length) {
         lastError = WINDOWS_CLEANUP_INCOMPLETE
         options.log?.('warn', 'codexhost.child.cleanup.incomplete', lastError, { count: remaining.length })
-      } else if (!trackedChildren.size && !pendingWindowsWorkers.size && lastError === WINDOWS_CLEANUP_INCOMPLETE) {
-        lastError = null
       }
     }
   }
@@ -2626,6 +2663,9 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function shutdownWorker(reason: 'quiesce' | 'suspend' | 'dispose'): Promise<void> {
+    // The owner already waits for crash cleanup. Concurrent callers share
+    // that attempt, while a later request may retry unconfirmed exits.
+    if (shutdownPromise && platform === 'win32') return shutdownPromise
     const deadline = performance.now() + (activeWorker ? shutdownTimeoutMs + WINDOWS_FORCE_CLEANUP_MS : WINDOWS_CLEANUP_TIMEOUT_MS)
     if (shutdownPromise) {
       await shutdownPromise
@@ -3401,14 +3441,19 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     let firstFailure: unknown = null
     const confirmedGonePids = new Set<number>()
     if (entries.length > 0) {
-      const initialIdentities = await inspectIdentitiesWithRetry(entries.map((entry) => entry.pid))
+      const stopDeadline = performance.now() + WINDOWS_SESSION_STOP_MS
+      const initialIdentities = useWindowsHandles
+        ? await inspectAndStopWindowsChildren(entries, stopDeadline, 'session')
+        : await inspectIdentitiesWithRetry(entries.map((entry) => entry.pid))
       const liveTargets: CodexhostTrackedChildProcess[] = []
+      const awaitingExit: CodexhostTrackedChildProcess[] = []
       const unconfirmedPids: number[] = []
       for (const entry of entries) {
         const identity = initialIdentities.get(entry.pid) ?? null
         const status = trackedChildStatus(entry, identity)
         if (status === 'match') {
-          liveTargets.push(entry)
+          if (useWindowsHandles) awaitingExit.push(entry)
+          else liveTargets.push(entry)
         } else if (status === 'gone') {
           confirmedGonePids.add(entry.pid)
         } else {
@@ -3424,6 +3469,11 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       }
 
       const killedTargets: CodexhostTrackedChildProcess[] = []
+      if (awaitingExit.length) {
+        // A successful signal alone does not mean the process exited.
+        // Keep unresolved records for the final session check and retry.
+        await waitForWindowsExits(awaitingExit, Math.min(stopDeadline, performance.now() + 120))
+      }
       for (const entry of liveTargets) {
         if (platform === 'win32' && trackedChildren.get(entry.pid)?.info !== entry) continue
         try {
@@ -3536,7 +3586,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     const run = shutdownWorker('dispose')
       .then(() => {
         disposedCleanly = platform !== 'win32' || (!trackedChildren.size && !pendingWindowsWorkers.size)
-        if (disposedCleanly && lastError === WINDOWS_CLEANUP_INCOMPLETE) lastError = null
+        if (disposedCleanly) clearCompletedWindowsCleanupNotice()
         status = 'disposed'
       })
       .catch((error) => {
