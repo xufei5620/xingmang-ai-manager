@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { BrowserWindow } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 import { calculateUiZoom, resolveWindowPlacement, type WindowBounds } from './window-preferences'
-import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
+import { createMenuBarRecovery, fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery, type DisplayScreen, type FittableWindow, type RecoverableWindow } from './window-recovery'
 
 const laptop = { id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }
 
@@ -219,6 +219,55 @@ describe('recoverOffscreenWindow', () => {
       expect(candidate.calls).toEqual([])
     }
   })
+})
+
+describe('macOS menu bar recovery', () => {
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+  function setup() {
+    const main = { isDestroyed: vi.fn(() => false), isVisible: vi.fn(() => false), isMinimized: vi.fn(() => false) }
+    const other = { isDestroyed: vi.fn(() => false), isVisible: vi.fn(() => false), isMinimized: vi.fn(() => false) }
+    const quitting = vi.fn(() => false)
+    const show = vi.fn()
+    const recovery = createMenuBarRecovery(main, () => [main, other], quitting, show)
+    return { main, other, quitting, show, recovery }
+  }
+
+  it('ignores background startup and shows just the main window once after an explicit hide', async () => {
+    const { recovery, show } = setup()
+    recovery.activated()
+    await tick()
+    expect(show).not.toHaveBeenCalled()
+    recovery.hidden()
+    recovery.activated()
+    recovery.activated()
+    await tick()
+    recovery.activated()
+    await tick()
+    expect(show).toHaveBeenCalledOnce()
+  })
+
+  it.each(['visible', 'minimized', 'closed', 'another window', 'minimized payment', 'quit', 'dock', 'switched away'] as const)(
+    'does not steal focus when the activation is followed by %s', async event => {
+      const { recovery, show, main, other, quitting } = setup()
+      recovery.hidden()
+      recovery.activated()
+      if (event === 'visible') main.isVisible.mockReturnValue(true)
+      if (event === 'minimized') main.isMinimized.mockReturnValue(true)
+      if (event === 'closed') main.isDestroyed.mockReturnValue(true)
+      if (event === 'another window') other.isVisible.mockReturnValue(true)
+      if (event === 'minimized payment') other.isMinimized.mockReturnValue(true)
+      if (event === 'quit') quitting.mockReturnValue(true)
+      if (event === 'dock') recovery.reset()
+      if (event === 'switched away') recovery.deactivated()
+      await tick()
+      expect(show).not.toHaveBeenCalled()
+      if (event === 'switched away') {
+        recovery.activated()
+        await tick()
+        expect(show).toHaveBeenCalledOnce()
+      }
+    },
+  )
 })
 
 describe('main window reveal', () => {

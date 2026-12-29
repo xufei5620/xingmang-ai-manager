@@ -539,6 +539,22 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('keeps the unfinished hint separate from project queries, title and pin edits and account selection', () => {
+    const list = uiBridgeValidators['xingmang-ui:chat.listConversations']
+    const edit = uiBridgeValidators['xingmang-ui:chat.updateConversation']
+    const query = { unfinishedOnly: true }
+    const seen = { conversationId: 'chat-1', dismissUnfinishedTurnId: 'turn-1' }
+    expect(list([query])).toEqual(query)
+    expect(edit([seen])).toEqual(seen)
+    expect(() => uiBridgeValidators['xingmang-ui:chat.listProjects']([query])).toThrow()
+    for (const bad of [{ limit: 1 }, { userId: 7 }, { providerId: 'codex' }, { cursor: 'a' }, { unfinishedOnly: 1 }]) {
+      expect(() => list([{ ...query, ...bad }])).toThrow()
+    }
+    for (const bad of [{ title: '改名' }, { pinned: true }, { siteId: 'xm' }, { dismissUnfinishedTurnId: '../x' }]) {
+      expect(() => edit([{ ...seen, ...bad }])).toThrow()
+    }
+  })
+
   it('requires an explicit null or canonical UTC answer time when marking a conversation read', async () => {
     const fixture = createBridgeFixture()
     const channel = 'xingmang-ui:chat.markConversationRead'

@@ -587,7 +587,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   const status = index && chat && options.domains
     ? createChatStatus({
         index, service: chat.service, currentLease: options.domains.readAccountLease,
-        reads: createChatReadStore(options.userDataDirectory),
+        reads: createChatReadStore(options.userDataDirectory), dataDirectory: options.userDataDirectory,
         platform: options.platform, system: options.domains.systemService,
       })
     : null
@@ -816,11 +816,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
     },
     async prepareToQuit(reason = 'quit') {
+      // 在停对话之前取一份。等停稳了再看，就分不出客户点的停止和退出时的停止了。
+      const remembered = !disposed && !releaseQuitHold ? status?.rememberForQuit().catch(error => {
+        options.runtimeLog.exception('ipc', 'ui-chat.remember-for-quit.failed', error)
+      }) : undefined
       if (!disposed) {
         releaseQuitHold ??= chat?.holdNewTurns('released') ?? null
         pauseChat()
       }
-      await Promise.all([chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
+      await Promise.all([remembered, chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
       await status?.drain()
     },
     resumeAfterAbortedQuit() {

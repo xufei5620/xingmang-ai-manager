@@ -872,6 +872,8 @@ export interface ChatConversationDetail extends ChatConversationSummary {
 
 export interface ChatConversationListPage {
   readonly items: readonly ChatConversationSummary[]
+  /** 只查上次退出打断的对话时有，关闭提示须带回同一轮的编号。 */
+  readonly unfinishedTurnId?: string
   readonly nextCursor: string | null
   readonly hasMore: boolean
 }
@@ -1099,6 +1101,8 @@ export const CHAT_CONVERSATION_TITLE_MAX_LENGTH = 60
 /** 只改星芒列表里的名字，不改工具自己的记录；客户改过以后不再被自动取的标题盖掉。 */
 export interface ChatUpdateConversationInput {
   readonly conversationId: string
+  /** 只关闭这一轮的首页提示，不能与改名或置顶一起用。 */
+  readonly dismissUnfinishedTurnId?: string
   readonly title?: string
   readonly pinned?: boolean
 }
@@ -1467,6 +1471,8 @@ export interface ChatDomainService {
   /** 每改一次叫一次，由主程序攒着写盘。文字、选择的名称和待处理的问题都空了才清掉。`no-room` 时不写入这次修改，保留上一份完整草稿。 */
   saveDraft(input: ChatSaveDraftInput): Promise<UiResult<ChatSaveDraftResult, ChatErrorCode>>
   listConversations(input?: {
+    /** 只查首页的一个入口，不分页、不按工具筛选。 */
+    readonly unfinishedOnly?: true
     readonly providerId?: string
     readonly cursor?: string
     readonly limit?: number

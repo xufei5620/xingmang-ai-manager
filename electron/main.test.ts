@@ -122,6 +122,16 @@ describe('main process window events', () => {
     expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
   })
 
+  it('wires macOS app switching to an explicit move to the menu bar', () => {
+    const { source } = mainSource()
+    const startup = startupCallback(source).getText(source)
+    expect(startup).toContain("const menuBarRecovery = process.platform === 'darwin' ? createMenuBarRecovery(")
+    expect(startup).toMatch(/onHiddenToTray: \(\) => \{\s*menuBarRecovery\?\.hidden\(\)/)
+    expect(startup).toContain("app.on('did-become-active', menuBarRecovery.activated)")
+    expect(startup).toContain("mainWindow.on('show', menuBarRecovery.reset)")
+    expect(startup).toMatch(/prepareToQuit: async \(reason\) => \{\s*menuBarRecovery\?\.reset\(\)/)
+  })
+
   it('recovers the main controls on desktop, tray, notification and display changes', () => {
     const { source } = mainSource()
     expect(moduleFunction(source, 'focusExistingWindow').getText(source)).toContain('revealMainWindow(window)')
@@ -356,6 +366,7 @@ describe('main process quit cleanup', () => {
       'updater',
       'display-watch',
       'update-install-prompt',
+      'menu-bar-recovery',
       'renderer-release',
       'power-off-watch',
       'unexpected-exit-flag',
@@ -445,6 +456,12 @@ describe('main process quit cleanup', () => {
         "screen.removeListener('display-metrics-changed', onDisplaysChanged)",
       ],
       'update-install-prompt': ['unsubscribeUpdateInstallPrompt()', 'updateInstallPrompter.dispose()'],
+      'menu-bar-recovery': [
+        'menuBarRecovery.reset()',
+        "mainWindow.off('show', menuBarRecovery.reset)",
+        "app.off('did-become-active', menuBarRecovery.activated)",
+        "app.off('did-resign-active', menuBarRecovery.deactivated)",
+      ],
       'renderer-release': ['detachAppearanceListener()', 'releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
       'power-off-watch': ["powerMonitor.off('shutdown', onPowerOff)"],
       'unexpected-exit-flag': ['appWillQuit = true'],
@@ -516,8 +533,9 @@ describe('main process quit cleanup', () => {
     // 没有宿主时监听里什么都不做。
     const guards = Object.fromEntries(quitCleanupSteps().map((step) => [step.name, step.guard]))
     expect(guards['power-off-watch']).toBe("process.platform === 'darwin'")
+    expect(guards['menu-bar-recovery']).toBe('menuBarRecovery')
     for (const [name, guard] of Object.entries(guards)) {
-      if (name !== 'power-off-watch') expect({ name, guard }).toEqual({ name, guard: null })
+      if (name !== 'power-off-watch' && name !== 'menu-bar-recovery') expect({ name, guard }).toEqual({ name, guard: null })
     }
     const { sourceText } = mainSource()
     // 网络加速 2026-10-30 下线以后，没有加速的平台（现在是全部）睡眠唤醒也什么都不做。

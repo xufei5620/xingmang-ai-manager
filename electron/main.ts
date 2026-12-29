@@ -44,7 +44,7 @@ import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
-import { fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
+import { createMenuBarRecovery, fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
@@ -4064,6 +4064,9 @@ if (!hasSingleInstanceLock) {
     // 顺序处理冷启动、再次启动和 macOS open-file 留下的事件。
     openPendingCanvasProjectFile()
     let trayHintShown = false
+    const menuBarRecovery = process.platform === 'darwin' ? createMenuBarRecovery(
+      mainWindow, () => BrowserWindow.getAllWindows(), () => lifecycle.isQuitting || lifecycle.isSystemShuttingDown, showMainWindow,
+    ) : null
     let confirmedQuitUpdate: ReturnType<typeof selectQuitUpdate> = null
     const lifecycle = createWindowLifecycle({
       readPreference: () => systemService.readStoredConfig().closeBehavior ?? 'ask',
@@ -4102,6 +4105,7 @@ if (!hasSingleInstanceLock) {
         runtimeLog.log('info', 'window', 'close.remembered', closeBehavior === 'tray' ? '以后点关闭直接缩到托盘' : '以后点关闭直接退出')
       },
       onHiddenToTray: () => {
+        menuBarRecovery?.hidden()
         // 第一次缩到托盘时说一次窗口去哪了。系统通知被关掉时，Windows 退到托盘气泡；
         // macOS 的菜单栏图标一直看得见，不补。两样都没出来就不记，下次再试。
         if (trayHintShown || systemService.readStoredConfig().trayHintShown) { trayHintShown = true; return }
@@ -4246,6 +4250,7 @@ if (!hasSingleInstanceLock) {
         uiServices?.resumeAfterAbortedQuit()
       },
       prepareToQuit: async (reason) => {
+        menuBarRecovery?.reset()
         canvasProjectFileInbox.suspendForQuit()
         videoStudioRequests.cancelPending()
         accountRestoreRetry.suspendForQuit()
@@ -4291,6 +4296,17 @@ if (!hasSingleInstanceLock) {
       },
     })
     lifecycle.attach(mainWindow, app)
+    if (menuBarRecovery) {
+      mainWindow.on('show', menuBarRecovery.reset)
+      app.on('did-become-active', menuBarRecovery.activated)
+      app.on('did-resign-active', menuBarRecovery.deactivated)
+      quitCleanup.add('menu-bar-recovery', () => {
+        menuBarRecovery.reset()
+        mainWindow.off('show', menuBarRecovery.reset)
+        app.off('did-become-active', menuBarRecovery.activated)
+        app.off('did-resign-active', menuBarRecovery.deactivated)
+      })
+    }
     // 缩到托盘满 10 分钟、手上没事就关掉界面进程省内存，叫出来时重新加载（renderer-release.ts）。
     // 关着的那段时间，托盘余额、余额提醒、新公告由主进程照原来的节奏看着（released-renderer-watch.ts）。
     const releasedWatch = createReleasedRendererWatch({

@@ -70,6 +70,8 @@ export interface NativeChatService extends ChatDomainService {
   getActiveTurnCount(): number
   /** What is still running and who asked for it, for the reminder before quitting. */
   getActiveTurns(): readonly NativeChatActiveTurn[]
+  /** A local receipt to look up on the next launch. Never a request to resume the tool. */
+  getUnfinishedHomeTurn(): { conversationId: string; turnId: string } | null
   /**
    * The same send as on the home page, for remote control, scheduled tasks,
    * teamwork and group chats. `permissionMode` in the input decides this turn.
@@ -392,6 +394,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }, () => reject('BACKEND_GUARD_BLOCKED', '正在导出这段对话，请稍等。'))
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
+    getUnfinishedHomeTurn: turns.unfinishedHomeTurn,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
     getProviderHistory: () => scope.scoped(async lease => {
       const { defaultProviderId, conversations } = await store.read(lease)

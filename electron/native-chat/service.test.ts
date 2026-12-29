@@ -564,6 +564,24 @@ describe('M1-27 native chat service', () => {
     expect((await f.store.read(account)).conversations[0]).toMatchObject({ activeTurnId: null, lastStopReason: null })
   })
 
+  it('offers the newest still answering home conversation, never a manual stop or a remote turn', async () => {
+    const f = fixture({ defaultScript: ask })
+    const first = await f.create('codex')
+    const second = await f.create('dsh')
+    const remote = await f.create('claude')
+    const one = take(await f.send(first))
+    const two = take(await f.send(second))
+    if (!one.accepted || !two.accepted) throw new Error('expected both replies to be running')
+    expect(await f.chat.submitTurn(f.input(remote), 'remote')).toMatchObject({ outcome: 'accepted' })
+    expect(f.chat.getUnfinishedHomeTurn()).toEqual({ conversationId: second, turnId: two.turnId })
+    const stopping = f.chat.stopTurn({ conversationId: second })
+    expect(f.chat.getUnfinishedHomeTurn()).toEqual({ conversationId: first, turnId: one.turnId })
+    take(await stopping)
+    take(await f.chat.stopTurn({ conversationId: first }))
+    expect(f.chat.getUnfinishedHomeTurn()).toBeNull()
+    await f.chat.quiesce()
+  })
+
   it('marks a turn left behind by a crash as interrupted before anything else', async () => {
     const f = fixture()
     const id = await f.create()
