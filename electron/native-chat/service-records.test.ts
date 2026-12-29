@@ -286,6 +286,28 @@ describe('the conversation list', () => {
     expect(await f.send(id)).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
   })
 
+  it('can create, rename and send with a damaged backup and keeps both conversations on restart', async () => {
+    const f = fixture(answer)
+    const first = await f.create()
+    const backup = path.join(f.root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json.bak')
+    writeFileSync(backup, '{broken')
+    const conversationId = await f.create()
+    writeFileSync(backup, '')
+    take(await f.chat.updateConversation({ conversationId, title: '我的网站' }))
+    writeFileSync(backup, '{"version":4}')
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+
+    const items = take(await f.build().listConversations()).items
+    expect(items).toHaveLength(2)
+    expect(items.find(item => item.conversationId === first)).toBeDefined()
+    expect(items.find(item => item.conversationId === conversationId)).toMatchObject({
+      title: '我的网站', lastMessagePreview: '好的', runState: 'idle',
+    })
+    expect(f.beginTurn).toHaveBeenCalledTimes(1)
+  })
+
   it('starts over only if the records are really unreadable, and keeps the old file', async () => {
     const f = fixture()
     await f.create()
@@ -538,6 +560,18 @@ describe('keeping the index small', () => {
     expect(() => decodeNativeChatIndex(account, file(4, bound))).toThrow()
     expect(decodeNativeChatIndex(account, file(5, bound))).toEqual(bound)
     expect(() => decodeNativeChatIndex(account, file(6, bound))).toThrow()
+
+    const current = path.join(f.root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json')
+    const original = readFileSync(current)
+    const newer = file(6, index)
+    writeFileSync(current + '.bak', newer)
+    const conversationId = index.conversations[0].conversationId
+    expect(await f.chat.updateConversation({ conversationId, title: '新名字' })).toMatchObject({
+      ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: expect.stringContaining('更新') },
+    })
+    expect(await f.chat.resetConversationRecords()).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(readFileSync(current)).toEqual(original)
+    expect(readFileSync(current + '.bak', 'utf8')).toBe(newer)
   })
 })
 
