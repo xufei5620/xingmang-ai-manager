@@ -1,3 +1,5 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { TopupOrder } from '../../../../core/billing-contract'
 import { uiErr, uiOk } from '../../../../core/common'
@@ -8,6 +10,8 @@ import type { UsageRecordsQuery, UsageRequest } from '../../../../core/usage-con
 import { buildInvoiceOverview, listUsageEntries, sampleProfiles } from '../../../fixtures/billing'
 import { createInvoiceDraft } from '../../../pages/settings/invoices/invoice-draft'
 import { createProfileDraft } from '../../../pages/settings/invoices/profile-draft'
+import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'
+import { defaultOrdersFilter, summarizeOrders } from '../../../pages/settings/orders/orders-view'
 import { defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
 import { createLatestRequest } from '../../latest-request'
 import { defineSettingsPage, findSettingsPage, readySettingsPages } from '../define'
@@ -355,6 +359,78 @@ describe('balance purchases', () => {
     await purchase.run(receipts, '4', 10, async () => true)
     expect([...purchase.getState().receipts]).toEqual([['3', 9], ['4', 10]])
     f.stop()
+  })
+})
+
+describe('payment history review', () => {
+  const blocked = {
+    ok: false,
+    error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '请核对订单。', retryable: false, historyReview: 'first-review' },
+  } as const
+
+  it('offers orders on startup and before checkout without acknowledging or paying', async () => {
+    const f = controllerFixture(null, Promise.resolve(blocked))
+    await flush()
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(blocked.error.customerMessage, 'orders')
+    f.payments.getCurrent.mockResolvedValueOnce(blocked)
+    await f.controller.place(f.placed)
+    expect(f.notify).toHaveBeenCalledTimes(2)
+    expect(f.notify).toHaveBeenLastCalledWith(blocked.error.customerMessage, 'orders')
+    expect(f.placed).not.toHaveBeenCalled()
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    expect(f.controller.getState()).toMatchObject({ placing: false, open: false })
+    f.stop()
+  })
+
+  it('offers orders for damage first reported by checkout and never replays the request', async () => {
+    const f = controllerFixture()
+    const checkout = vi.fn(async () => blocked)
+    const remember = vi.fn()
+    await f.controller.place(checkout, remember)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(blocked.error.customerMessage, 'orders')
+    expect(checkout).toHaveBeenCalledTimes(1)
+    expect(remember).not.toHaveBeenCalled()
+    expect(f.payments.acknowledge).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('does not offer review for the same words without a valid review or after a newer receipt', async () => {
+    const ordinary = uiErr(blocked.error.code, blocked.error.customerMessage)
+    const f = controllerFixture(null, Promise.resolve(ordinary))
+    await flush()
+    expect(f.notify).not.toHaveBeenCalled()
+    await f.controller.place(async () => ordinary)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(blocked.error.customerMessage)
+    f.notify.mockClear()
+    const remember = vi.fn()
+    await f.controller.place(async () => {
+      f.push({ ...payment, stage: 'unconfirmed', confirmation: { quoted: null } })
+      return blocked
+    }, remember)
+    expect(f.notify).not.toHaveBeenCalled()
+    expect(remember).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('shows the confirmation only on loaded orders, including an empty list', () => {
+    const onConfirm = vi.fn()
+    const noop = () => undefined
+    const render = (data: OrdersData, enabled = true) => renderToStaticMarkup(createElement(OrdersPage, {
+      data, filter: defaultOrdersFilter, today: '2026-12-20', earliest: '2026-12-20', expandedId: null,
+      onExpand: noop, onFilterChange: noop, onShowInvoices: noop, onRecharge: noop, onContinuePayment: noop, onOpenInvoice: noop, onCopy: noop, onRetry: noop,
+      historyReview: enabled ? { busy: false, onConfirm } : undefined,
+    }))
+    const label = '我已核对，恢复付款'
+    expect(render({ status: 'loading' })).not.toContain(label)
+    expect(render({ status: 'failed' })).not.toContain(label)
+    for (const orders of [[], toOrderRecords([order], 'xm', null)]) {
+      const data: OrdersData = { status: 'ready', orders, total: orders.length, hasAny: orders.length > 0, summary: summarizeOrders(orders) }
+      expect(render(data, false)).not.toContain(label)
+      expect(render(data)).toContain('已付款但未到账')
+      expect(render(data)).toContain('确认后不会自动付款')
+      expect(render(data)).toContain(label)
+    }
+    expect(onConfirm).not.toHaveBeenCalled()
   })
 })
 

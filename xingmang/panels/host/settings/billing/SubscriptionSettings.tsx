@@ -131,7 +131,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         if (result.ok) showToast({ text: `${option.title} 已开通` })
         else {
           // 没收到结果的，主进程会把这一次摆成弹窗，不再另说一句。
-          if (!flow.controller.getState().open) showToast({ text: result.error.customerMessage })
+          if (!flow.controller.getState().open) flow.controller.notifyFailure(result.error)
           refresh()
           refreshOrders()
         }

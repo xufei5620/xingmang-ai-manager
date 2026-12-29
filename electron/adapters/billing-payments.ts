@@ -4,7 +4,7 @@ import type { PaymentOrderProgress } from '../new-api-client'
 import { paymentFollowUpDelayMs, type PaymentWindowTerminalEvent } from '../payment-window'
 import type { PaymentSnapshot, PaymentStage as Stage } from '../ui-bridge/core/payment-contract'
 import { storedMethodNameLength, storedPaymentLifetimeMs, storedPlanTitleLength, type BillingPaymentStore, type PaymentOwner, type StoredPayment } from './billing-payment-store'
-import { parseBilling, rejectBilling, rejectChangedPayment, rejectPaymentRead, rejectReopen, rejectUnconfirmedPrice, rejectUnfinishedPayment, rejectUnknownPayment, type BillingLease, type createBillingScope } from './billing-scope'
+import { parseBilling, rejectBilling, rejectChangedPayment, rejectPaymentRead, rejectReopen, rejectUnconfirmedPrice, rejectUnfinishedPayment, rejectUnknownPayment, rejectUnreviewedHistory, type BillingLease, type createBillingScope } from './billing-scope'
 
 /** 站点已经收到钱、还没入账的，过了平常的跟单时限以后隔这么久问一次。 */
 const creditingFollowUpMs = 5 * 60 * 1_000
@@ -86,6 +86,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   const background = new Set<Tracked>()
   /** 已经把盘上那份读进来的账号。 */
   let loadedOwner: string | null = null
+  let historyReview: string | undefined
   let loading: { owner: string; done: Promise<void> } | null = null
   let disposed = false
   /** 正在用余额买、还没回话的账号。途中同一个人又登录一遍，也不能再买一次。 */
@@ -297,37 +298,55 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     await storeTail
     if (disposed || !scope.active(lease)) return
     let payments: StoredPayment[]
+    let review: string | undefined
     try {
-      payments = await store.read(lease)
+      payments = await store.read(lease, (id, damage) => {
+        review = id
+        if (damage) options.onStoreError?.(new Error(`付款确认记录损坏（${damage}）`))
+      })
     } catch (error) {
       // 文件暂时被占用时，里面可能有尚未看过的到账回执。下次核对必须重读。
+      if (scope.active(lease)) loadedOwner = null
       options.onStoreError?.(error)
       rejectPaymentRead()
     }
-    // 再次付款前还要核对文件可读，不能用上次页面加载时的空结果放行。已在内存里跟单的保留原付款入口。
-    if (disposed || !scope.active(lease) || tracked?.owner === owner || held || background.size) return
+    if (disposed || !scope.active(lease)) return
+    historyReview = review
+    loadedOwner = owner
+    // 付款前重读不能丢掉内存里的付款入口。恢复时只把之前没在跟的那几笔接回来。
+    const followingOrders = new Set([...background, tracked, held].map(item => item?.payment.tradeNo).filter(Boolean))
+    if (followingOrders.size && !review) return
     const fresh = payments.filter(({ createdAt, receipt, acknowledged }) =>
       (receipt && !acknowledged) || now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
     if (fresh.length !== payments.length) void updateStore(lease, current => current.filter(({ tradeNo }) => fresh.some(item => item.tradeNo === tradeNo)))
-    loadedOwner = owner
-    const targets = fresh.map(({ receipt, confirmation, ...payment }): Tracked => ({
+    const targets = fresh.filter(item => !followingOrders.has(item.tradeNo)).map(({ receipt, confirmation, ...payment }): Tracked => ({
       owner, payment, confirmation,
       stage: receipt ?? (confirmation ? 'unconfirmed' : isBalancePurchase(payment) ? 'review' : 'confirming'),
       statusRevision: ++statusRevision, reopen: null, timer: null,
     }))
     const last = targets.at(-1)
     if (!last) return
+    if (followingOrders.size) {
+      for (const target of targets) {
+        background.add(target)
+        if (unread(target)) presentReceipt(target, lease)
+        if (!settled(target.stage)) askThenFollow(target, lease)
+      }
+      if (targets.some(unread)) emit()
+      return
+    }
     tracked = targets.find(unread) ?? last
     if (tracked !== last && !unread(last)) held = last
     for (const target of targets) if (target !== tracked && target !== held) background.add(target)
-    emit()
+    // 已看过的旧单不用弹出。若此时先发它的消息，界面会把同一次读取的核对提醒当作过期回话。
+    if (!review || !tracked.payment.acknowledged) emit()
     for (const target of targets) {
       if (target !== held && !settled(target.stage)) askThenFollow(target, lease)
     }
   }
   async function ensureLoaded(lease: BillingLease, beforePayment = false) {
     const owner = ownerKey(lease)
-    if (loadedOwner === owner && !beforePayment) return
+    if (loadedOwner === owner && !beforePayment && !historyReview) return
     if (loading?.owner !== owner) loading = { owner, done: load(lease) }
     const entry = loading
     try {
@@ -418,6 +437,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       }
       function check() {
         scope.check(lease)
+        if (historyReview) rejectUnreviewedHistory(historyReview)
         if (changed()) rejectChangedPayment()
         // 收起报价允许另下单。客户又点了确认时，查单到开窗之间仍须占住这次付款。
         if (held || (tracked?.owner === owner && !settled(tracked.stage)
@@ -525,6 +545,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       if (lease && loadedOwner === ownerKey(lease)) return
       stopAll()
       loadedOwner = null
+      historyReview = undefined
       loading = null
       emit()
     },
@@ -541,6 +562,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     service: {
       getCurrent: () => scope.run(async lease => {
         await ensureLoaded(lease)
+        // 认得出的未读回执仍要先看。核对历史只解除损坏这道拦截，不能替代原来的逐单确认。
+        if (historyReview && (!tracked || tracked.payment.acknowledged)) rejectUnreviewedHistory(historyReview)
         return tracked && tracked.owner === ownerKey(lease) ? snapshot(tracked) : null
       }, true),
       check: (input: unknown) => scope.run(async lease => {
@@ -590,6 +613,20 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         }
       }),
       acknowledge: (input: unknown) => scope.run(async lease => {
+        if (isRecord(input) && 'historyReview' in input) {
+          if (Object.keys(input).length !== 1 || !store.confirmHistory || typeof input.historyReview !== 'string') return rejectBilling('INVALID_INPUT')
+          await storeTail
+          scope.check(lease)
+          if (loadedOwner !== ownerKey(lease) || historyReview !== input.historyReview) rejectChangedPayment()
+          try {
+            await store.confirmHistory(lease, input.historyReview)
+          } catch {
+            rejectPaymentRead()
+          }
+          scope.check(lease)
+          if (historyReview === input.historyReview) historyReview = undefined
+          return { acknowledged: true as const }
+        }
         const target = requireTracked(lease, input, ['stage', 'statusRevision'])
         if (!isRecord(input) || target.stage !== input.stage || target.statusRevision !== input.statusRevision) rejectChangedPayment()
         const clearReceipt = target.stage === 'success'

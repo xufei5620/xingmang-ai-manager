@@ -1,4 +1,4 @@
-import type { BillingErrorCode, UiResult } from '../../../../core/index'
+import type { BillingErrorCode, UiDomainError, UiResult } from '../../../../core/index'
 import type { PaymentDomainEvent, PaymentSnapshot, PaymentStage } from '../../../../core/payment-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
@@ -30,7 +30,7 @@ export interface PaymentControllerOptions {
   closePaymentWindow(): Promise<unknown>
   /** 客户看过、自己关掉的那几单。关掉设置再打开也还记得，所以由外面给。 */
   readonly dismissed: Map<string, Pick<PaymentSnapshot, 'stage' | 'statusRevision'> | 'reveal'>
-  notify(message: string): void
+  notify(message: string, action?: 'orders'): void
   /** 还没付就关了弹窗：告诉客户订单还在，给一个接着付的按钮。 */
   onKept(payment: PaymentSnapshot): void
   /** 服务器给了结果，订单、订阅要重新读。 */
@@ -41,6 +41,13 @@ const initialState: PaymentState = { payment: null, open: false, placing: false,
 
 export function isPaymentSettled(stage: PaymentStage): boolean {
   return stage === 'success' || stage === 'failed' || stage === 'expired'
+}
+
+/** 同一个错误码还用于报价变化和暂时读不到。只有本机留好了原件，才有本次核对的凭据。 */
+export function paymentHistoryReview(error: UiDomainError): string | null {
+  return error.code === 'BACKEND_GUARD_BLOCKED' && !error.retryable
+    && 'historyReview' in error && typeof error.historyReview === 'string' && error.historyReview.trim()
+    ? error.historyReview : null
 }
 
 /** 站点说钱已经收到，或者分不清收没收到。关掉弹窗不算同意再付一次。 */
@@ -135,6 +142,12 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (!disposed) store.setState((current) => ({ ...current, ...change }))
   }
 
+  function notifyFailure(error: UiDomainError, initial = false) {
+    if (disposed) return
+    if (paymentHistoryReview(error)) options.notify(error.customerMessage, 'orders')
+    else if (!initial || error.retryable) options.notify(error.customerMessage)
+  }
+
   function cancelAction() {
     action.invalidate()
     resumingTradeNo = null
@@ -155,7 +168,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       if (!reply.ok) {
         if (removing === payment) {
           removing = null
-          if (!disposed && store.getState().placing) options.notify(reply.error.customerMessage)
+          if (store.getState().placing) notifyFailure(reply.error)
         }
         if (removed?.payment === payment) removed = null
       }
@@ -284,7 +297,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
       if (!connected || before !== changes) return
       if (!result.ok) {
         // 已点付款时由付款前的核对提示，避免同一次读盘失败报两遍。
-        if (!checkedBeforePayment && result.error.retryable) options.notify(result.error.customerMessage)
+        if (!checkedBeforePayment) notifyFailure(result.error, true)
         return
       }
       if (!result.data) return
@@ -305,7 +318,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     acknowledging = payment
     const before = changes
     const result = await settle(() => payments.acknowledge(seenStatus(payment)))
-    if (!result.ok && !disposed && before === changes) options.notify(result.error.customerMessage)
+    if (!result.ok && before === changes) notifyFailure(result.error)
     return result.ok
   }
 
@@ -327,7 +340,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     const current = await settle(() => payments.getCurrent())
     if (disposed || before !== changes) return false
     if (!current.ok) {
-      options.notify(current.error.customerMessage)
+      notifyFailure(current.error)
       return false
     }
     latestRead = current.data
@@ -401,10 +414,16 @@ export function createPaymentController(options: PaymentControllerOptions) {
 
   async function place(order: PlaceOrder, onPlaced?: (tradeNo: string) => void) {
     await clearPrevious(async () => {
+      const before = changes
       const previousTradeNo = store.getState().payment?.tradeNo
       const result = await settle(order)
       if (disposed) return
       if (!result.ok) {
+        // 下单前发现损坏时根本没有新单，不能把同时到达的其他报价算作这次下单。
+        if (paymentHistoryReview(result.error)) {
+          if (before === changes) options.notify(result.error.customerMessage, 'orders')
+          return
+        }
         // 订单已经建好、只是付款窗口没打开的，主进程会报「未确认」，弹窗已经出来了，不再说一遍。
         const { payment, open } = store.getState()
         // 实付变动时没有成功回话，只有新单的核价提示。另一档核价失败不能接管旧单的重试。
@@ -432,7 +451,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (disposed) return
     patch({ busy: false })
     if (!result.ok) {
-      if (before === changes) options.notify(result.error.customerMessage)
+      if (before === changes) notifyFailure(result.error)
       return
     }
     const current = store.getState().payment
@@ -452,7 +471,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     if (disposed || before !== changes || store.getState().payment?.tradeNo !== payment.tradeNo) return
     if (result.ok) {
       if (result.data.tradeNo === payment.tradeNo && result.data.statusRevision >= payment.statusRevision) show(result.data)
-    } else options.notify(result.error.customerMessage)
+    } else notifyFailure(result.error)
   }
 
   function close(visible?: PaymentSnapshot, { showReminder = true } = {}) {
@@ -483,6 +502,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     /** 开始听主进程的消息，并读一次还没看完结果的那一单。返回的函数用来停。 */
     connect,
     place,
+    notifyFailure,
     canRetry(payment: PaymentSnapshot) {
       return !disposed && payment === store.getState().payment && endedWithoutPayment(payment.stage) && payment.tradeNo === placedTradeNo
     },

@@ -15,6 +15,7 @@ import type {} from './domains'
 import { InvoicesTab } from './InvoicesTab'
 import { findInvoiceOrder, withholdRefundedOrders } from './mapping'
 import { openTradeNos, readAllOrders, toOrderRecords } from './orders-source'
+import { paymentHistoryReview } from './payment-controller'
 import { useToday } from './today'
 import { useOlderOrders } from './use-older-orders'
 import { revealPayment } from './use-payment'
@@ -32,25 +33,59 @@ const settledStages: ReadonlySet<PaymentSnapshot['stage']> = new Set(['success',
 const noTarget: InvoiceTarget = { startOrderRef: null, showOrderRef: null }
 
 /** 付款在别处有了结果，这里跟着变，订单也要重新读。 */
-function useOpenTradeNos(payments: UiDomainApis['payments'] | null, onSettled: () => void) {
+function useOrderPayments(payments: UiDomainApis['payments'] | null, onSettled: () => void, retryOrders: () => void, showToast: HostSettingsProps['showToast']) {
   const [payment, setPayment] = useState<PaymentSnapshot | null>(null)
+  const [review, setReview] = useState<{ historyReview: string; current(): boolean } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const latest = useLatestRequest()
+  const read = useCallback(() => {
+    if (!payments) return
+    const current = latest.begin()
+    void settle(() => payments.getCurrent()).then((result) => {
+      if (!current()) return
+      const historyReview = result.ok ? null : paymentHistoryReview(result.error)
+      setPayment(result.ok ? result.data : null)
+      setReview(historyReview ? { historyReview, current } : null)
+    })
+  }, [payments, latest])
   useEffect(() => {
+    setPayment(null)
+    setReview(null)
+    setBusy(false)
     if (!payments) return undefined
-    let current = true
-    let changedByEvent = false
     const unsubscribe = payments.subscribe((event) => {
       if (event.type !== 'payment-changed') return
-      changedByEvent = true
+      latest.invalidate()
+      setReview(null)
+      setBusy(false)
       setPayment(event.payment)
       if (event.payment && settledStages.has(event.payment.stage)) onSettled()
     })
-    void settle(() => payments.getCurrent()).then((result) => { if (current && result.ok && !changedByEvent) setPayment(result.data) })
+    read()
     return () => {
-      current = false
+      latest.invalidate()
       unsubscribe()
     }
-  }, [payments, onSettled])
-  return useMemo(() => openTradeNos(payment), [payment])
+  }, [payments, onSettled, read, latest])
+
+  async function confirm() {
+    if (!payments || !review?.current()) return
+    // 一点击就让这一次读到的按钮失效，连点、换人或新到账都不能沿用旧的核对。
+    const current = latest.begin()
+    setBusy(true)
+    const result = await settle(() => payments.acknowledge({ historyReview: review.historyReview }))
+    if (!current()) return
+    setBusy(false)
+    setReview(null)
+    if (result.ok) return showToast({ text: '已恢复付款。如需付款，请重新下单。' })
+    showToast({ text: result.error.customerMessage })
+    // 原件有可能又变了。只重读，必须看到这次的订单后由客户再次确认。
+    retryOrders()
+    read()
+  }
+
+  const resumable = useMemo(() => openTradeNos(payment), [payment])
+  return { resumable, historyReview: review ? { busy, onConfirm: () => void confirm() } : undefined }
 }
 
 function OrdersSettings(props: HostSettingsProps) {
@@ -93,7 +128,7 @@ function OrdersSettings(props: HostSettingsProps) {
     refreshOrders()
     void refreshOverview()
   }, [refreshOrders, refreshOverview])
-  const resumable = useOpenTradeNos(payments, onSettled)
+  const { resumable, historyReview } = useOrderPayments(payments, onSettled, retry, showToast)
   const reopening = useRef(false)
   const latestReopen = useLatestRequest()
   // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
@@ -174,6 +209,7 @@ function OrdersSettings(props: HostSettingsProps) {
   return (
     <OrdersPage
       data={data}
+      historyReview={historyReview}
       filter={filter}
       kinds={listedKinds}
       extraStatuses={value?.siteId === 'api' ? refundStatuses : undefined}

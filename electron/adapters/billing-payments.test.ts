@@ -22,7 +22,7 @@ function memoryStore(): BillingPaymentStore & { files: Map<string, StoredPayment
   }
 }
 
-function fixture(store: BillingPaymentStore = memoryStore(), siteId: 'solov' | 'solov-api' = 'solov') {
+function fixture(store: BillingPaymentStore = memoryStore(), siteId: 'solov' | 'solov-api' = 'solov', onStoreError?: (error: unknown) => void) {
   const state = { userId: 3, revision: 8, windowOpen: false, orders: 0, checkingQr: false }
   const info: NewApiTopupInfo = {
     onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false,
@@ -56,7 +56,7 @@ function fixture(store: BillingPaymentStore = memoryStore(), siteId: 'solov' | '
   const adapter = createBillingAdapter({
     client: client as unknown as Parameters<typeof createBillingAdapter>[0]['client'],
     assertReady, accountWork: createAccountWorkGate({ assertReady, revision: client.getSessionRevision }),
-    paymentWindow: window, payments: { store, readStatus },
+    paymentWindow: window, payments: { store, readStatus, onStoreError },
   })
   if (!adapter.paymentService) throw new Error('payments are off')
   const payments: PaymentDomainService = adapter.paymentService
@@ -1675,7 +1675,125 @@ describe('billing payment store', () => {
     await expect(store.read({ siteId: 'xm', userId: 0 })).rejects.toThrow()
   })
 
-  it.each(['truncated', 'newer', 'missing method'])('blocks checkout on a %s record until the original receipt can be read', async damage => {
+  it.each(['solov', 'solov-api'] as const)('keeps a damaged %s history until the customer reviews orders, even across a restart', async site => {
+    const name = site === 'solov' ? 'xm-3.json' : 'api-3.json'
+    const original = '{"version":1,"payments":[{"tradeNo":"private-order'
+    fs.writeFileSync(path.join(root, name), original)
+    const before = fixture(createBillingPaymentStore(root), site)
+    try {
+      const first = await before.payments.getCurrent()
+      expect(first).toMatchObject({ ...blocked, error: { historyReview: expect.any(String), customerMessage: expect.stringContaining('我的订单') } })
+      expect(JSON.stringify(first)).not.toContain('private-order')
+      expect(await before.pay()).toMatchObject(blocked)
+      expect(before.client.createTopupPayment).not.toHaveBeenCalled()
+    } finally {
+      before.adapter.dispose()
+    }
+    const f = fixture(createBillingPaymentStore(root), site)
+    try {
+      expect(await f.pay()).toMatchObject(blocked)
+      const current = await f.payments.getCurrent()
+      if (current.ok || !('historyReview' in current.error) || typeof current.error.historyReview !== 'string') throw new Error('missing history review')
+      const confirmation = { historyReview: current.error.historyReview }
+      expect(await f.payments.acknowledge({ historyReview: 'stale' })).toMatchObject({ ok: false })
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(await f.payments.acknowledge(confirmation)).toEqual({ ok: true, data: { acknowledged: true } })
+      expect(await f.payments.acknowledge(confirmation)).toMatchObject({ ok: false })
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+      const backups = fs.readdirSync(root).filter(item => item !== name)
+      expect(backups).toHaveLength(1)
+      expect(fs.readFileSync(path.join(root, backups[0]), 'utf8')).toBe(original)
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('keeps following valid orders and reports only the damage category when an entry is unreadable', async () => {
+    const logged = vi.fn()
+    const file = path.join(root, 'xm-3.json')
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const store = createBillingPaymentStore(root)
+    const f = fixture(store, 'solov', logged)
+    const prior = { ...payment, acknowledged: true, createdAt: new Date().toISOString() }
+    try {
+      await store.write(mine, [prior])
+      expect(await f.payments.getCurrent()).toMatchObject({ data: firstOrder })
+      const found = { ...prior, tradeNo: 'recoverable' }
+      fs.writeFileSync(file, JSON.stringify({ version: 1, payments: [prior, { tradeNo: 'private-order' }, found] }))
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.readStatus.mock.calls).toEqual([['order-1'], ['recoverable']])
+      expect(logged.mock.calls.map(([error]) => String(error))).toEqual(['Error: 付款确认记录损坏（entry）'])
+      const review = await f.payments.getCurrent()
+      if (review.ok || !review.error.historyReview) throw new Error('missing history review')
+      f.state.userId = 4
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      expect(await f.payments.acknowledge({ historyReview: review.error.historyReview })).toMatchObject({ ok: false })
+      expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+      f.state.userId = 3
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await store.read(mine)).toEqual([prior, found])
+    } finally {
+      f.adapter.dispose()
+    }
+  })
+
+  it('offers review on the first visit even when a surviving order was already dismissed', async () => {
+    const previous = { ...payment, acknowledged: true, createdAt: new Date().toISOString() }
+    fs.writeFileSync(path.join(root, 'xm-3.json'), JSON.stringify({ version: 1, payments: [previous, null] }))
+    const f = fixture(createBillingPaymentStore(root))
+    const notify = vi.fn()
+    const controller = createPaymentController({
+      payments: f.payments, dismissed: new Map(), notify, onKept: vi.fn(), onSettled: vi.fn(),
+      readBalance: async () => null, closePaymentWindow: async () => undefined,
+    })
+    const stop = controller.connect()
+    try {
+      await f.payments.getCurrent()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(f.readStatus).toHaveBeenCalledExactlyOnceWith(payment.tradeNo)
+      expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('我的订单'), 'orders')
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+    } finally {
+      stop()
+      f.adapter.dispose()
+    }
+  })
+
+  it('never releases a charge while a review is pending or an archive move is failing', async () => {
+    const file = path.join(root, 'xm-3.json')
+    fs.writeFileSync(file, '{')
+    const f = await balanceFixture(createBillingPaymentStore(root))
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValue(new Error('occupied'))
+    try {
+      expect(await f.payments.getCurrent()).toMatchObject({ ok: false, error: { retryable: true, customerMessage: expect.stringContaining('重试') } })
+      expect(await f.buy()).toMatchObject(blocked)
+      expect(fs.readFileSync(file, 'utf8')).toBe('{')
+      rename.mockRestore()
+      const result = await f.payments.getCurrent()
+      if (result.ok || !result.error.historyReview) throw new Error('missing history review')
+      const confirmation = { historyReview: result.error.historyReview }
+      expect(await f.buy()).toMatchObject(blocked)
+      expect(await f.adapter.service.subscription.createSubscriptionPayment(online)).toMatchObject(blocked)
+      expect(await f.pay()).toMatchObject(blocked)
+      fs.writeFileSync(file, '{"version":2}')
+      expect(await f.payments.acknowledge(confirmation)).toMatchObject({ ok: false })
+      expect(await f.buy()).toMatchObject(blocked)
+      expect(f.client.purchaseSubscriptionWithBalance).not.toHaveBeenCalled()
+      expect(f.client.createSubscriptionPayment).not.toHaveBeenCalled()
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+    } finally {
+      rename.mockRestore()
+      f.adapter.dispose()
+    }
+  })
+
+  it.each(['truncated', 'newer', 'missing method'])('preserves a %s record and still blocks checkout when a receipt is restored', async damage => {
     const file = path.join(root, 'xm-3.json')
     const store = createBillingPaymentStore(root)
     const paid = { ...payment, receipt: 'success' as const }
@@ -1685,9 +1803,15 @@ describe('billing payment store', () => {
     fs.writeFileSync(file, broken)
     const f = fixture(store)
     try {
-      expect(await f.payments.getCurrent()).toMatchObject({ ok: false, error: { retryable: true, customerMessage: expect.stringContaining('重试') } })
+      const current = await f.payments.getCurrent()
+      if (damage === 'newer') {
+        expect(current).toMatchObject({ ok: true, data: { ...firstOrder, stage: 'success' } })
+      } else {
+        expect(current).toMatchObject({ ok: false, error: { retryable: false, historyReview: expect.any(String), customerMessage: expect.stringContaining('我的订单') } })
+      }
       expect(await f.pay()).toMatchObject(blocked)
-      expect(fs.readFileSync(file, 'utf8')).toBe(broken)
+      const archived = fs.readdirSync(root).find(name => name.startsWith('xm-3.json.damaged-'))
+      expect(fs.readFileSync(path.join(root, archived!), 'utf8')).toBe(broken)
       fs.writeFileSync(file, JSON.stringify({ version: 1, payments: [paid] }))
       expect(await f.pay()).toMatchObject(blocked)
       expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success' } })
@@ -1704,8 +1828,9 @@ describe('billing payment store', () => {
     try {
       expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
       fs.writeFileSync(file, '{')
-      expect(await f.pay()).toMatchObject({ ...blocked, error: { customerMessage: expect.stringContaining('读取失败') } })
-      expect(fs.readFileSync(file, 'utf8')).toBe('{')
+      expect(await f.pay()).toMatchObject({ ...blocked, error: { historyReview: expect.any(String), customerMessage: expect.stringContaining('我的订单') } })
+      const archived = fs.readdirSync(root).find(name => name.startsWith('xm-3.json.damaged-'))
+      expect(fs.readFileSync(path.join(root, archived!), 'utf8')).toBe('{')
       fs.writeFileSync(file, JSON.stringify({ version: 1, payments: [{ ...payment, receipt: 'success' }] }))
       expect(await f.pay()).toMatchObject(blocked)
       expect(await f.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success' } })

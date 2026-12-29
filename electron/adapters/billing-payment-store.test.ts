@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBillingPaymentStore, maximumStoredPayments, type StoredPayment } from './billing-payment-store'
 
 const owner = { siteId: 'xm', userId: 3 } as const
@@ -50,6 +50,104 @@ describe('billing payment history recovery', () => {
     await expect(store.write(owner, [payment])).rejects.toThrow(/重试/)
     await expect(store.write(owner, [])).rejects.toThrow(/重试/)
     expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('salvages known orders, keeps the original bytes and never confirms another account or a later incident', async () => {
+    const store = createBillingPaymentStore(directory)
+    const damaged = saved(missingMethod, receipt)
+    const review = vi.fn()
+    fs.writeFileSync(file, damaged)
+    expect(await store.read(owner, review)).toEqual([receipt])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'entry')
+    const id = review.mock.calls[0][0]
+    await store.write(owner, [])
+    const restarted = createBillingPaymentStore(directory)
+    expect(await restarted.read(owner, review)).toEqual([])
+    expect(review).toHaveBeenLastCalledWith(id, undefined)
+    await expect(restarted.confirmHistory({ ...owner, siteId: 'api' }, id)).rejects.toThrow()
+    await restarted.confirmHistory(owner, id)
+    const second = JSON.stringify({ version: 2, payments: [payment] })
+    fs.writeFileSync(file, second)
+    expect(await restarted.read(owner, review)).toEqual([payment])
+    expect(review).toHaveBeenLastCalledWith(expect.any(String), 'version')
+    await expect(restarted.confirmHistory(owner, id)).rejects.toThrow()
+    await restarted.confirmHistory(owner, review.mock.lastCall![0])
+    expect(await restarted.read(owner)).toEqual([payment])
+    expect(fs.readdirSync(directory).filter(name => name !== path.basename(file))
+      .map(name => fs.readFileSync(path.join(directory, name), 'utf8')).sort()).toEqual([damaged, second].sort())
+  })
+
+  it('never treats an unsafe file or a refused rename as recoverable', async () => {
+    const store = createBillingPaymentStore(directory)
+    const review = vi.fn()
+    fs.mkdirSync(file)
+    await expect(store.read(owner, review)).rejects.toThrow(/重试/)
+    fs.rmdirSync(file)
+    fs.writeFileSync(file, 'private-content')
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('private-path'))
+    try {
+      await expect(store.read(owner, review)).rejects.toThrow(/重试/)
+      expect(rename).toHaveBeenCalled()
+      expect(review).not.toHaveBeenCalled()
+      expect(fs.readFileSync(file, 'utf8')).toBe('private-content')
+    } finally {
+      rename.mockRestore()
+    }
+    expect(await store.read(owner, review)).toEqual([])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
+  })
+
+  it('finishes an interrupted recovery before any read can treat a missing file as empty', async () => {
+    const original = saved(receipt, null)
+    fs.writeFileSync(file, original)
+    const store = createBillingPaymentStore(directory)
+    const review = vi.fn()
+    const move = fs.promises.rename
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(move).mockRejectedValueOnce(new Error('no space'))
+    try {
+      await expect(store.read(owner, review)).rejects.toThrow(/重试/)
+      expect(review).not.toHaveBeenCalled()
+      await expect(store.write(owner, [payment])).rejects.toThrow()
+    } finally {
+      rename.mockRestore()
+    }
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([receipt])
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(fs.readdirSync(directory).some(name => fs.readFileSync(path.join(directory, name), 'utf8') === original)).toBe(true)
+  })
+
+  it('recovers only complete records before a truncated final order, even with braces in quoted text', async () => {
+    const known = { ...receipt, methodName: '支付 }, " \\ {' }
+    const partial = saved(known, payment).slice(0, -12)
+    fs.writeFileSync(file, partial)
+    const review = vi.fn()
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([known])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
+  })
+
+  it('waits for a failed final rename and will not replace an earlier recovery file', async () => {
+    const pending = file + '.recovering'
+    fs.writeFileSync(pending, 'earlier')
+    fs.writeFileSync(file, 'newer')
+    const store = createBillingPaymentStore(directory)
+    const review = vi.fn()
+    await expect(store.read(owner, review)).rejects.toThrow(/重试/)
+    expect(fs.readFileSync(file, 'utf8')).toBe('newer')
+    expect(fs.readFileSync(pending, 'utf8')).toBe('earlier')
+    fs.renameSync(pending, file + '.previous')
+    const move = fs.promises.rename
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(move).mockImplementationOnce(move)
+      .mockRejectedValueOnce(new Error('busy'))
+    try {
+      await expect(store.read(owner, review)).rejects.toThrow(/重试/)
+      expect(review).not.toHaveBeenCalled()
+      expect(fs.readFileSync(pending, 'utf8')).toBe('newer')
+    } finally {
+      rename.mockRestore()
+    }
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([])
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(file + '.previous', 'utf8')).toBe('earlier')
   })
 
   it('never replaces the previous history with a file too large to read', async () => {

@@ -1,5 +1,7 @@
+import { isHistoryReview } from '../../adapters/billing-payment-store'
+import { isRecord } from '../../input-guards'
 import type { PaymentDomainService, PaymentStage } from '../core/payment-contract'
-import { requireEnumValue, requireLiteralTrue, requirePlainObject, requireSafeIntInRange, requireSingleLineId } from '../validators'
+import { fail, requireEnumValue, requireLiteralTrue, requirePlainObject, requireSafeIntInRange, requireSingleLineId } from '../validators'
 import { defineUiDomain } from './define'
 
 function readTradeNo(value: unknown): { readonly tradeNo: string } {
@@ -10,6 +12,11 @@ function readTradeNo(value: unknown): { readonly tradeNo: string } {
 const paymentStages: ReadonlySet<PaymentStage> = new Set(['waiting', 'confirming', 'crediting', 'unconfirmed', 'review', 'success', 'failed', 'expired'])
 
 function readConfirmation(value: unknown) {
+  if (isRecord(value) && 'historyReview' in value) {
+    const { historyReview } = requirePlainObject(value, ['historyReview'], '订单核对')
+    if (!isHistoryReview(historyReview)) return fail('订单核对编号格式不正确')
+    return { historyReview }
+  }
   const input = requirePlainObject(value, ['tradeNo', 'stage', 'statusRevision'], '付款确认')
   return {
     tradeNo: requireSingleLineId(input.tradeNo, '订单号', 255),
