@@ -50,9 +50,12 @@ export function toExtensionItem(item: SkillItem): ExtensionItem {
   }
 }
 
-export function toExtensionsState(overview: SkillsOverview | null, loadError: string | null): ExtensionsState {
+export function toExtensionsState(overview: SkillsOverview | null, loadError: string | null, startingRefresh = false): ExtensionsState {
   // 成套的内容还没有核实过，先不列。
-  if (overview?.ready) return { status: 'ready', items: overview.items.map(toExtensionItem), bundles: [], problems: overview.problems }
+  if (overview?.ready) return {
+    status: 'ready', items: overview.items.map(toExtensionItem), bundles: [], problems: overview.problems,
+    refreshing: startingRefresh || overview.refreshing,
+  }
   return loadError === null ? { status: 'loading' } : { status: 'failed', message: loadError }
 }
 
@@ -110,8 +113,9 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
   const [overview, setOverview] = useState<SkillsOverview | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
-  const state = useMemo(() => toExtensionsState(overview, loadError), [overview, loadError])
   const actions = useHostActions()
+  const startingRefresh = actions.isBusy('refresh')
+  const state = useMemo(() => toExtensionsState(overview, loadError, startingRefresh), [overview, loadError, startingRefresh])
 
   useEffect(() => watchSkills(api, (next) => {
     setOverview(next)
@@ -120,6 +124,21 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
 
   function act(send: () => Promise<ReplyBase>) {
     void sendSkillAction(send, (text) => showToast({ text }))
+  }
+
+  async function reload() {
+    if (!overview) {
+      setLoadError(null)
+      setAttempt((count) => count + 1)
+      return
+    }
+    if (overview.refreshing) return
+    // refresh 只确认已经开始，读完时由主进程发来最新列表。
+    const result = await actions.run('refresh', async () => {
+      const reply = await api.refresh()
+      return reply.ok ? reply : { ok: false, message: reply.error.customerMessage }
+    }, '插件和技能暂时读不到，请重新读取')
+    if (result && !result.ok) showToast({ text: result.message })
   }
 
   // 选择框还没打开时先在本页挡住连点。收到 started 以后看主进程的进度，别的插件也会发 finished。
@@ -136,11 +155,7 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
   return (
     <PluginsPage
       state={state}
-      onReload={() => {
-        setLoadError(null)
-        if (overview === null) setAttempt((count) => count + 1)
-        else act(() => api.refresh())
-      }}
+      onReload={() => void reload()}
       onAdd={(itemId) => act(() => api.addItem({ itemId }))}
       onAddTogether={(itemIds) => { for (const itemId of itemIds) act(() => api.addItem({ itemId })) }}
       onToggle={(itemId, installIds, enabled) => act(() => api.setEnabled({ itemId, installIds, enabled }))}

@@ -75,6 +75,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const running = new Map<string, Promise<boolean>>()
   const attempts = new Map<string, string>()
   let visit = 0
+  let opening: { readonly companionId: string; aiOptions?: CompanionDetail['aiOptions'] } | null = null
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
   // 一次只生成一份。离开再回来不算改过，清空后打回原句也算改过。
@@ -196,7 +197,13 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   async function openBot(companionId: string): Promise<boolean> {
     const current = visit += 1
-    const { ok } = await call(() => options.service().getCompanion({ companionId }), (bot) => { if (visit === current) openDetail(bot) })
+    const request: NonNullable<typeof opening> = { companionId }
+    opening = request
+    const { ok } = await call(() => options.service().getCompanion({ companionId }), (bot) => {
+      if (visit !== current) return
+      openDetail(request.aiOptions ? { ...bot, aiOptions: request.aiOptions } : bot)
+    })
+    if (opening === request) opening = null
     return ok
   }
 
@@ -451,7 +458,11 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   function handle(event: CompanionDomainEvent): void {
     if (event.type === 'overview-changed') showOverview(event.overview)
-    else if (event.type === 'companion-changed') showBot(event.detail)
+    else if (event.type === 'companion-changed') {
+      // 模型名单与本地详情走不同的回信，只接本次点开的这一份。
+      if (opening?.companionId === event.detail.companionId) opening.aiOptions = event.detail.aiOptions
+      showBot(event.detail)
+    }
     else if (event.type === 'draft-changed') showDraft(event.draft)
   }
 

@@ -55,7 +55,7 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
     const recent = await usage.listRequests(query)
     return recent.ok ? uiOk({ overview: overview.data, recent: { requests: recent.data.requests }, total: recent.data.total }) : recent
   }, [usage, span])
-  const { data: overview, retry: retryOverview } = useLoaded<OverviewValue, string>(loadOverview)
+  const { data: overview, retry: retryOverview } = useLoaded<OverviewValue, string>(loadOverview, { retryOnReconnect: true })
   const ready = overview.status === 'ready' ? overview.value.overview : null
   const supportsConversations = ready?.capabilities.supportsConversations ?? false
   useEffect(() => {
@@ -88,7 +88,7 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
     }
     return result
   }, [usage, span, filter, listing, byConversation, recent, lookup, showToast])
-  const { data: records, retry: retryRecords } = useLoaded<RecordsPage | null, string>(loadRecords)
+  const { data: records, retry: retryRecords } = useLoaded<RecordsPage | null, string>(loadRecords, { retryOnReconnect: true })
 
   // 翻页时合计不变，读新一页的这一会儿照旧写着；换了筛选就不知道了。
   const known = useRef<{ readonly key: string; readonly page: RecordsPage } | null>(null)
@@ -150,7 +150,10 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
       onCopy={(text) => copyText(text, showToast)}
       exporting={actions.isBusy('export')}
       onExport={() => void exportRecords()}
-      onRetry={state.tab === 'overview' ? retryOverview : () => { retryRecords(); if (overview.status === 'failed') retryOverview() }}
+      onRetry={() => {
+        if (overview.status === 'failed') retryOverview()
+        if (listing && records.status === 'failed') retryRecords()
+      }}
     />
   )
 }

@@ -30,7 +30,6 @@ interface SubscriptionSource {
 function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
   const { billing, showToast, openSection } = props
   const today = useToday()
-  const { balance, read: readBalance, refresh: refreshBalance } = useBalance(billing)
   const load = useCallback(async () => {
     const capabilities = await billing.getCapabilities()
     if (!capabilities.ok) return capabilities
@@ -55,9 +54,10 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       if (current()) setChecked(before)
     }
   }, [latest, load, purchases])
-  const { data: loaded, refresh, refreshAfterWrite, retry } = useLoaded<SubscriptionSource, string>(read)
+  const { data: loaded, refresh, refreshAfterWrite, retry, refreshFailure } = useLoaded<SubscriptionSource, string>(read, { retryOnReconnect: true })
+  const { balance, read: readBalance, refresh: refreshBalance, failure: balanceFailure } = useBalance(billing)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
-  const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
+  const { data: orders, refresh: refreshOrders, refreshFailure: ordersFailure } = useLoaded(loadOrders, { retryOnReconnect: true })
   const refreshing = checked !== receipts
   useEffect(() => {
     if (!refreshing) return
@@ -169,6 +169,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       : shown)
   }
 
+  const orderFailure = orders.status === 'failed' ? orders.message : ordersFailure
   const data: SubscriptionData = !value
     ? loaded.status === 'failed' ? loaded : { status: 'loading' }
     : {
@@ -177,7 +178,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? pendingPreference ?? value.self?.billingPreference ?? null : null,
         preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? 'unverified' : undefined,
-        recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
+        recentOrders: orders.status === 'ready' && !orderFailure ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
     <>
@@ -190,6 +191,7 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         paymentMethodId={methodId}
         paying={paying}
         refreshing={refreshing}
+        readFailure={balanceFailure || orderFailure || (value?.preferenceUnverified ? undefined : refreshFailure)}
         missingPurchase={missingPurchase}
         onSelectPlan={setPickedPlanId}
         onSelectPaymentMethod={setPickedMethodId}
@@ -200,8 +202,13 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
         onRetry={() => {
-          if (value?.preferenceUnverified) return refresh()
-          retry()
+          if (value) {
+            if (value.preferenceUnverified || refreshFailure) void refresh()
+            if (balanceFailure) void refreshBalance()
+            if (orderFailure) void refreshOrders()
+            return
+          }
+          if (!retry()) return
           refreshBalance()
           refreshOrders()
         }}

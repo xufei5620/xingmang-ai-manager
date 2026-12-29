@@ -1736,7 +1736,7 @@ export default function register({ check, open, visit }) {
       })
       if (section === 'subscription') await tier(page, '订阅套餐').click()
       else await page.getByRole('button', { name: /充值/ }).first().click()
-      const retry = tier(page, '重试')
+      const retry = tier(page, '重新读取')
       await retry.waitFor()
       await page.evaluate(() => { window.fakeHost.offline = false })
       await retry.click()
@@ -1760,7 +1760,7 @@ export default function register({ check, open, visit }) {
       await page.evaluate(() => { window.fakeHost.offline = true })
       await page.getByRole('button', { name: /充值/ }).first().click()
       if (section === 'subscription') await tier(page, '订阅套餐').click()
-      const retry = tier(page, '重试')
+      const retry = tier(page, '重新读取')
       await retry.waitFor()
       await page.evaluate(() => {
         const { orders, calls } = window.fakeHost
@@ -1794,7 +1794,7 @@ export default function register({ check, open, visit }) {
     await openHost(page)
     await page.evaluate(() => { window.fakeHost.offline = true })
     await page.getByRole('button', { name: /充值/ }).first().click()
-    const retry = tier(page, '重试')
+    const retry = tier(page, '重新读取')
     await retry.waitFor()
     await page.evaluate(() => { window.fakeHost.offline = false; window.fakeHost.holdBalance = true })
     await retry.click()

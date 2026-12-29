@@ -143,6 +143,36 @@ describe('canvas features switched off from outside', () => {
   })
 })
 
+describe('canvas model list notices', () => {
+  it('offers a single read-only retry as soon as the canvas opens and keeps it separate from the generation buttons', () => {
+    const column = (loading: boolean, videoOnly = false) => draw(
+      <CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading, videoOnly, onReload: nothing }} />,
+    )
+    const failed = column(false)
+    expect(failed).toContain('没有读到模型，请检查网络后再试。')
+    expect(failed.match(/>重新读取<\/button>/g)).toHaveLength(1)
+    expect(button(failed, '重新读取')).not.toMatch(/disabled|按用量扣费/)
+    expect(column(true)).toContain('正在读取模型')
+    expect(button(column(true), '重新读取')).toContain('disabled=""')
+    expect(column(false, true)).toContain('没有读到视频模型')
+    expect(draw(<CanvasColumn section="image" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} />)).not.toContain('重新读取')
+  })
+
+  it('distinguishes a failed read from a genuinely empty model list and blocks repeat orders', () => {
+    const unread = { ...options, image: [], block: 'models-not-read' as const }
+    const board = drawBoard({ options: unread })
+    expect(board).toContain('模型读取失败')
+    expect(board).not.toContain('暂无可用模型')
+    expect(button(board, '生成')).toContain('disabled=""')
+    const reading = drawBoard({ options: { ...unread, loading: true } })
+    expect(reading).toContain('正在读取模型')
+    expect(reading).not.toContain('模型读取失败')
+    expect(button(reading, '生成')).toContain('disabled=""')
+    expect(button(drawTurn({ id: 'o', status: 'done', url: 'a.webp' }, unread), '重新生成')).toContain('disabled=""')
+    expect(button(drawTurn({ id: 'o', status: 'failed', charge: 'unknown' }, unread), '重试')).toContain('disabled=""')
+  })
+})
+
 describe('canvas money wording', () => {
   it('says what a paid button will do before it is clicked', () => {
     expect(button(drawBoard(), '生成')).toContain('title="生成 4 张图片，按用量扣费"')

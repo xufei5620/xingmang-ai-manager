@@ -127,7 +127,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
-  let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
+  const waitingOptions = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
+  let aiOptions: readonly ModelFamilyOption[] = waitingOptions
+  let readingOptions: { readonly readers: Set<string>; readonly done: Promise<void> } | null = null
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
   let lastCount: { folderId: string; count: number | null } | null = null
@@ -161,6 +163,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return current
     }
     current?.session.dispose()
+    aiOptions = waitingOptions
+    readingOptions = null
     placesRevision += 1
     lastCount = null
     tidyPlaces = shortcuts.map((place) => ({ place, fileCount: null }))
@@ -418,12 +422,35 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     await options.printHtml(page)
   }
 
-  async function refreshOptions(): Promise<void> {
+  async function readOptions(): Promise<readonly ModelFamilyOption[]> {
     try {
-      aiOptions = await model.listOptions()
+      return await model.listOptions()
     } catch {
-      aiOptions = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '暂时无法读取' }))
+      return waitingOptions.map((option) => ({ ...option, unavailableReason: '暂时无法读取' }))
     }
+  }
+
+  /** 详情先显示本机内容。读模型期间切换、反复打开的 Bot 共用同一份结果，各自只补一次。 */
+  function refreshOptions(session: BotSession, botId?: string): Promise<void> {
+    if (!readingOptions) {
+      const readers = new Set<string>()
+      const done = readOptions().then((options) => {
+        if (current?.session !== session) return
+        readingOptions = null
+        aiOptions = options
+        for (const id of readers) {
+          const live = session.peek(id)
+          if (current?.session !== session) return
+          if (live && !live.bot.draft && live.bot.removedAt === null) {
+            // 等待期间可能改过设置，不能把点开那一刻的旧详情送回去。
+            emit({ type: 'companion-changed', sessionRevision: current.lease.sessionRevision, detail: detailOf(live) })
+          }
+        }
+      })
+      readingOptions = { readers, done }
+    }
+    if (botId) readingOptions.readers.add(botId)
+    return readingOptions.done
   }
 
   function onCount(bot: StoredBot, count: number): void {
@@ -467,8 +494,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   /** 新建时先用能用的那一家，省得一上来就要改。 */
-  async function pickFamily(): Promise<StoredBot['ai']> {
-    await refreshOptions()
+  async function pickFamily(session: BotSession): Promise<StoredBot['ai']> {
+    await refreshOptions(session)
+    if (current?.session !== session) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
     return (aiOptions.find(({ family, available }) => family === defaultFamily && available) ?? aiOptions.find(({ available }) => available))?.family ?? defaultFamily
   }
 
@@ -559,14 +587,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
       const showPlaces = bot.kind === 'tidy' && !bot.tidy && !bot.run
-      await Promise.all([refreshOptions(), showPlaces ? refreshPlaces(bot) : null, scan(bot)])
+      void refreshOptions(session, botId).catch(onError)
+      await Promise.all([showPlaces ? refreshPlaces(bot) : null, scan(bot)])
     }),
 
     addPreset: (input) => reply(async () => {
       const { kind } = readFields(input)
       if (kind !== 'tidy' && kind !== 'news') throw invalid()
       const { session } = await open()
-      const ai = await pickFamily()
+      const ai = await pickFamily(session)
       const findPreset = () => session.list().find(({ bot }) => bot.kind === kind)
       if (kind === 'tidy') await refreshPlaces(findPreset()?.bot)
       const existing = findPreset()
@@ -589,7 +618,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       requireRoom(session)
       const creating = (async () => {
         const original = await requests.prepare(owner, request, atClick)
-        const ai = await pickFamily()
+        const ai = await pickFamily(session)
         // 读可用型号时可以回到新建页改写，连清空也算一次新输入。
         requests.assertCurrent(atClick)
         const drafts = session.drafts()

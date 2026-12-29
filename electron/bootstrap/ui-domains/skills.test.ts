@@ -12,7 +12,7 @@ import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createSkillsRuntime, describeSkillFailure, isTooBroadFolder, listSkillsForChat, type SkillsDependencies } from './skills'
 import { buildSkillsTable, summarizeToolResults } from './skills-model'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: {}, dialog: {} }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {}, app: { getAppPath: () => process.cwd() }, dialog: {} }))
 
 const common = { publisher: '官方', riskNote: '请留意', verifiedAt: '2026-09-21', note: null, summary: '说明', requiresAccount: false, inputs: [] }
 const catalog = parseCuratedCatalog({
@@ -55,6 +55,7 @@ function createFixture(overrides: {
     ...overrides.lists,
   }
   const mutate = vi.fn(overrides.mutate ?? (async () => undefined))
+  const classicMutation = vi.fn((input: ProviderExtensionMutation) => mutate(input))
   const codex = {
     listMcpServers: vi.fn(async (): Promise<Pick<McpServerDto, 'name' | 'enabled' | 'origin' | 'url'>[]> => []),
     addMcpServer: vi.fn(async () => []), removeMcpServer: vi.fn(async () => []), listSkills: vi.fn(async () => [nativeSkill]),
@@ -75,13 +76,13 @@ function createFixture(overrides: {
   const list = vi.fn((provider: ActiveProviderId) => lists[provider]())
   const fixture = createDomainFixture({
     definition: skillsDomain,
-    parts: { hostOptions: { extensionService: codex, providerExtensionService: { list, mutate, getRepositoryRoot: overrides.repositoryRoot ?? (() => null) } } as never },
+    parts: { hostOptions: { extensionService: codex, providerExtensionService: { list, mutate: classicMutation, applyMutation: mutate, getRepositoryRoot: overrides.repositoryRoot ?? (() => null) } } as never },
     create: (environment) => createSkillsRuntime(environment, dependencies, overrides.now),
   })
   const events = () => fixture.events() as SkillsDomainEvent[]
   const latest = (): SkillsOverview => events().flatMap((event) => (event.type === 'changed' ? [event.overview] : [])).at(-1)!
   return {
-    ...fixture, codex, mutate, list, discardArchives, lists, latest,
+    ...fixture, codex, mutate, classicMutation, list, discardArchives, lists, latest,
     finished: () => events().filter((event) => event.type === 'finished'),
     item: (name: string) => latest().items.find((entry) => entry.name === name)!,
     async open() {
@@ -210,6 +211,33 @@ describe('skills safety helpers', () => {
 })
 
 describe('skills domain', () => {
+  it('does not wait for a full system scan on a cold skills list or a manual reload', async () => {
+    const scanSystem = vi.fn(async () => { throw new Error('不应查更新') })
+    const cachedScan = vi.fn(async () => null)
+    const inspectExtensionTools = vi.fn(async () => ({ commandLine: ['claude'], codexDesktop: true }))
+    const list = vi.fn(async (provider: ActiveProviderId) => snapshot(provider, []))
+    const fixture = createDomainFixture({
+      definition: skillsDomain,
+      parts: {
+        systemService: { scanSystem, cachedScan, inspectExtensionTools } as never,
+        hostOptions: {
+          extensionService: { listSkills: async () => [] },
+          providerExtensionService: { list, getRepositoryRoot: () => null },
+        } as never,
+      },
+      create: (environment) => createSkillsRuntime(environment),
+    })
+    for (const method of ['getOverview', 'refresh']) {
+      const before = fixture.events().length
+      await fixture.call(method)
+      await vi.waitFor(() => expect(fixture.events().slice(before).at(-1)).toMatchObject({ type: 'changed', overview: { ready: true, hasTools: true } }))
+      await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(method === 'getOverview' ? 2 : 4))
+    }
+    expect(scanSystem).not.toHaveBeenCalled()
+    expect(inspectExtensionTools).toHaveBeenCalledTimes(2)
+    expect(list.mock.calls.map(([id]) => id)).toEqual(['claude', 'codex', 'claude', 'codex'])
+  })
+
   it('answers at once and sends the list when it has been read, signed in or not', async () => {
     const pending = deferred<ProviderExtensionsSnapshot>()
     const fixture = createFixture({ lists: { grok: () => pending.promise } })
@@ -285,6 +313,79 @@ describe('skills domain', () => {
     await fixture.call('removeItem', { itemId: item.id, installIds: [item.installs[0].id] })
     await vi.waitFor(() => expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'shop', scope: 'user' }))
     expect(fixture.codex.removeMcpServer).not.toHaveBeenCalled()
+  })
+
+  it('only reads local lists when opening, retrying and rereading after a change', async () => {
+    const fixture = createFixture()
+    await fixture.open()
+    const localReads = allTools.providers.map((provider) => [provider, { checkUpdates: false }])
+    expect(fixture.list.mock.calls).toEqual(localReads)
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.list.mock.calls).toEqual([...localReads, ...localReads]))
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.classicMutation).not.toHaveBeenCalled()
+    expect(fixture.mutate).toHaveBeenCalledOnce()
+    expect(fixture.list.mock.calls).toEqual([...localReads, ...localReads, ['claude', { checkUpdates: false }]])
+  })
+
+  it('shows progress until the shared reread finishes even if another action completes first', async () => {
+    const readTools = vi.fn<SkillsDependencies['readTools']>().mockResolvedValue(allTools)
+    const fixture = createFixture({ dependencies: { readTools } })
+    await fixture.open()
+    const pending = deferred<ProviderExtensionsSnapshot>()
+    fixture.lists.grok = () => pending.promise
+    await fixture.call('refresh')
+    await fixture.call('refresh')
+    expect(fixture.latest()).toMatchObject({ ready: true, refreshing: true, hasTools: true })
+    expect(await fixture.call('getOverview')).toMatchObject({ ok: true, data: { refreshing: true } })
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.latest().refreshing).toBe(true)
+    pending.reject(new Error('private path'))
+    await vi.waitFor(() => expect(fixture.latest().refreshing).toBeFalsy())
+    expect(fixture.latest().problems).toEqual(['Grok 里装了什么暂时读不到'])
+    expect(readTools.mock.calls).toEqual([[false], [true]])
+    fixture.lists.grok = async () => snapshot('grok', [])
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.latest().problems).toEqual([]))
+    expect(fixture.latest().refreshing).toBeFalsy()
+  })
+
+  it('keeps a scan failure visible until its retry actually finishes', async () => {
+    const pending = deferred<typeof allTools>()
+    const readTools = vi.fn<SkillsDependencies['readTools']>()
+      .mockRejectedValueOnce(new Error('private path'))
+      .mockReturnValueOnce(pending.promise)
+    const fixture = createFixture({ dependencies: { readTools } })
+    await fixture.open()
+    const problems = ['暂时没查出这台电脑上装了哪些工具']
+    expect(fixture.latest().problems).toEqual(problems)
+    await fixture.call('refresh')
+    expect(await fixture.call('getOverview')).toMatchObject({ ok: true, data: { refreshing: true, problems } })
+    pending.resolve(allTools)
+    await vi.waitFor(() => expect(fixture.latest().problems).toEqual([]))
+    expect(fixture.latest().refreshing).toBeFalsy()
+  })
+
+  it('follows a project switch during the first read without publishing the old list', async () => {
+    let root = path.resolve('/work/shop')
+    const slow = deferred<ProviderExtensionsSnapshot>()
+    const fixture = createFixture({
+      repositoryRoot: () => root,
+      dependencies: { readTools: async () => ({ providers: ['claude'], pluginProviders: ['claude'] }) },
+      lists: { claude: () => slow.promise },
+    })
+    await fixture.call('getOverview')
+    await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledOnce())
+    root = path.resolve('/work/blog')
+    fixture.lists.claude = async () => snapshot('claude', [extension('claude', 'skill', 'blog')])
+    await fixture.call('getOverview')
+    slow.resolve(snapshot('claude', [extension('claude', 'skill', 'shop')]))
+    await vi.waitFor(() => expect(fixture.item('blog')).toBeDefined())
+    expect(fixture.events()).toHaveLength(1)
+    expect(fixture.item('shop')).toBeUndefined()
+    expect(fixture.list).toHaveBeenCalledTimes(2)
   })
 
   it('reads again in the background when the page is opened much later', async () => {

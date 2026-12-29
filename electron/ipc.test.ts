@@ -115,6 +115,7 @@ function serviceStub(): SystemService {
     adoptRestoredConfig: vi.fn(async () => undefined),
     alignRestoredAccountSource: vi.fn(async () => undefined),
     scanSystem: vi.fn() as never,
+    inspectExtensionTools: vi.fn(async () => ({ commandLine: [], codexDesktop: false })),
     recentScan: vi.fn(() => null),
     cachedScan: vi.fn(async (): Promise<SystemSnapshot | null> => null),
     refreshNetworkLocation: vi.fn() as never,

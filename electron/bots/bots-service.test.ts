@@ -77,6 +77,63 @@ async function planned(): Promise<CompanionDetail> {
   return until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
 }
 
+describe('local Bot details while the model list is pending', () => {
+  async function openWithPendingModels() {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    await service.dispose()
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const listOptions = vi.fn(async () => {
+      await pending
+      return [{ family: 'gpt' as const, displayName: 'GPT', available: true, unavailableReason: null }]
+    })
+    const complete = vi.fn(async () => '')
+    service = kit.createService({ model: { listOptions, complete } })
+    await service.start()
+    const details: CompanionDetail[] = []
+    service.subscribe((event) => {
+      if (event.type === 'companion-changed') details.push(event.detail)
+    })
+    return { companionId, listOptions, complete, release, details }
+  }
+
+  it('opens stored news before the blocked model read and publishes the current detail once', async () => {
+    const { companionId, listOptions, complete, release, details } = await openWithPendingModels()
+    const opened = Promise.all([read(companionId)(), read(companionId)()])
+    try {
+      // 启动已读完存档。打开资讯没有本地 I/O，这一轮结束时应已能看到详情。
+      const local = await Promise.race([opened, new Promise<null>((resolve) => setImmediate(() => resolve(null)))])
+      expect(local?.map((result) => unwrap(result).news?.topics)).toEqual([['天气'], ['天气']])
+      expect(listOptions).toHaveBeenCalledTimes(1)
+      const latest = unwrap(await service.updateNewsSettings({ companionId, topics: ['天气', '体育'] }))
+      details.length = 0
+      release()
+      await settle()
+      expect(details).toEqual([{ ...latest, aiOptions: [{ family: 'gpt', displayName: 'GPT', available: true, unavailableReason: null }] }])
+      expect(complete).not.toHaveBeenCalled()
+    } finally {
+      release()
+      await opened
+    }
+  })
+
+  it('discards model results from a closed account even after returning to it', async () => {
+    const { companionId, release, details } = await openWithPendingModels()
+    const opened = read(companionId)()
+    await settle()
+    kit.signIn('8')
+    kit.signIn('7')
+    await service.start()
+    release()
+    await opened
+    await settle()
+    expect(details).toEqual([])
+    const changed = unwrap(await service.updateNewsSettings({ companionId, topics: ['本地'] }))
+    expect(changed.aiOptions.some((option) => option.available)).toBe(false)
+  })
+})
+
 describe('preset setup and explicit scheduling', () => {
   it('keeps previews out of My Bots and does not probe either Mac shortcut', async () => {
     await service.dispose()

@@ -71,6 +71,8 @@ export interface CanvasViewState extends PendingCreations {
   readonly options: CanvasGenerationOptions
   /** 正在读有哪些型号。读完之前不能说“没有”。 */
   readonly readingOptions: boolean
+  /** 没读成才要重试。账号确实没有可用型号的，不能叫客户反复查网络。 */
+  readonly optionsFailure?: 'all' | 'video'
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
@@ -174,7 +176,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const clipboard: BoardClipboard = { current: null }
   /** 接连删掉的几张素材。后一条提示顶掉前一条，所以「撤销」要把它们一起拿回来。 */
   let removedAssets: { readonly ids: readonly string[]; readonly at: number } = { ids: [], at: -Infinity }
-  let optionReads = 0
+  let connectionLifetime: AbortController | undefined
+  let optionRead: { reconnected: boolean } | undefined
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
@@ -244,15 +247,44 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   async function loadOptions(): Promise<void> {
     const current = api
-    optionReads += 1
+    const { overview } = state
+    if (!current || connectionLifetime?.signal.aborted || optionRead || !overview?.folderReady || !(overview.features.image || overview.features.video)) return
+    const pending = { reconnected: false }
+    optionRead = pending
     set({ readingOptions: true })
-    const read = await load((service) => service.getGenerationOptions(), (options) => set({ options, selections: settleSelections(options, state.options === noOptions ? undefined : state.selections) }), true)
-    optionReads -= 1
-    set({ readingOptions: optionReads > 0 })
-    const { overview, options } = state
-    if (read || current !== api || !overview?.folderReady || !overview.features.video || options.video.length > 0 || options.videoUnavailable) return
-    // 断网时连图片的型号都没读到，主进程来不及单说视频：照样整页写原因，不留一个点了必失败的「生成」。
-    set({ options: { ...options, videoUnavailable: videoModelsNotRead } })
+    const result = await ask(() => current.getGenerationOptions())
+    if (optionRead !== pending) return
+    optionRead = undefined
+    if (!result.ok && result.error.code === 'FOLDER_NOT_READY') folderLost()
+    if (!state.overview?.folderReady) return set({ readingOptions: false })
+    if (result.ok) {
+      const options = result.data
+      const videoFailed = options.videoUnavailable === videoModelsNotRead
+      const selections = settleSelections(options, state.selections)
+      set({
+        options, readingOptions: false, optionsFailure: videoFailed ? 'video' : undefined,
+        selections: videoFailed ? { ...selections, video: state.selections.video } : selections,
+      })
+    } else {
+      // 断网时连图片的型号都没读到，主进程来不及单说视频。上回读到过的仍留着。
+      const { options } = state
+      const missingVideo = overview.features.video && !options.video.length && !options.videoUnavailable
+      set({ options: missingVideo ? { ...options, videoUnavailable: videoModelsNotRead } : options, readingOptions: false, optionsFailure: 'all' })
+    }
+    // 主进程会合并同时在读的请求。断网那次还没回来就连上了，等它确实失败再补读一次。
+    if (pending.reconnected && state.online && state.optionsFailure) await loadOptions()
+  }
+
+  function retryOptions(): void {
+    if (state.optionsFailure) void loadOptions()
+  }
+
+  function setOnline(online: boolean): void {
+    if (state.online === online) return
+    set({ online })
+    if (!online) return
+    if (optionRead) optionRead.reconnected = true
+    else retryOptions()
   }
 
   async function loadTurns(place: TurnPlace, fresh = false): Promise<void> {
@@ -301,7 +333,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   async function start(fresh: boolean): Promise<void> {
+    const signal = connectionLifetime?.signal
+    if (!signal || signal.aborted) return
     const result = await ask(() => requireApi().getOverview())
+    if (signal.aborted) return
     if (!result.ok) return set({ problem: result.error.customerMessage })
     const { folderReady } = result.data
     set({ overview: result.data, entered: state.entered || folderReady, choosingFolder: state.choosingFolder && !folderReady, problem: undefined })
@@ -310,7 +345,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     // 开着的这些不一定在现在这个文件夹里：不对一遍，画面还在、关掉就没了。型号要问服务器，不等它；
     // 对的时候可能另存出一张，列表等对完再读。
     const checked = Promise.all(fresh ? [...openBoards()].map((board) => board.recheck()) : [])
-    await Promise.all([checked.then(loadProjects), loadClassic(), result.data.features.image || result.data.features.video ? loadOptions() : undefined])
+    await Promise.all([checked.then(loadProjects), loadClassic(), loadOptions()])
+    if (signal.aborted) return
     if (state.prompts.status === undefined) void promptShelf.load()
     if (fresh) await refreshTurns()
   }
@@ -669,12 +705,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   const cancelling = new Set<string>()
-  let cancellationNotices: AbortController | undefined
 
   /** 一格对应一张，套图和画板同一轮里可能还有别的图在排队。 */
   async function cancelQueued(turn: CanvasTurn, outputId: string, board?: BoardSession): Promise<void> {
     const { turnId, projectId } = turn
-    const signal = cancellationNotices?.signal
+    const signal = connectionLifetime?.signal
     if (!signal || signal.aborted || cancelling.has(outputId) || !turn.outputs.some((output) => output.outputId === outputId && output.status === 'queued')) return
     const target = { turnId, outputId, ...(projectId ? { projectId } : {}) }
     const latestOutput = () => findOutput(board ? board.turns() : state.turns.kit, outputId)
@@ -1472,15 +1507,19 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const interrupted = '刚才没有做完，请再试一次。'
       if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })
       if (state.upscale.running) set({ upscale: { ...state.upscale, running: false, problem: interrupted } })
-      cancellationNotices?.abort()
-      const notices = new AbortController()
-      cancellationNotices = notices
+      connectionLifetime?.abort()
+      const lifetime = new AbortController()
+      connectionLifetime = lifetime
+      lifetime.signal.addEventListener('abort', () => {
+        optionRead = undefined
+        if (state.readingOptions) set({ readingOptions: false })
+      })
       const disconnectPrompts = promptShelf.connect(next)
       const unsubscribe = next.subscribe(handle)
       void start(again)
       return () => {
         flush()
-        notices.abort()
+        lifetime.abort()
         disconnectPrompts()
         unsubscribe()
       }
@@ -1492,7 +1531,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     countUnsaved: () => [...openBoards()].filter((board) => board.isUnsaved()).length,
     saveAll,
     answerUnresolved,
-    setOnline: (online: boolean) => set({ online }),
+    setOnline,
+    retryOptions,
     flush,
     lookForPictures: pictures.lookAgain,
     open,

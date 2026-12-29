@@ -571,6 +571,7 @@ export interface SystemService {
    */
   serializeToolConfigWrite?<T>(operation: () => Promise<T>): Promise<T>
   scanSystem(forceRefresh?: boolean): Promise<SystemSnapshot>
+  inspectExtensionTools: ReturnType<typeof createSystemScanService>['inspectExtensionTools']
   /** 手上现成的扫描结果（正在跑的，或 `maxAgeMs` 以内跑完且之后没装卸过东西的）；没有就是 null，不会新起一轮。 */
   recentScan(maxAgeMs: number): Promise<SystemSnapshot> | null
   /**
@@ -1374,6 +1375,7 @@ export function createSystemService(
     refreshOfficialChatGptUsage,
     coalescedScan,
     scanSystem,
+    inspectExtensionTools,
     cachedScan,
     inspectCodexSetupStatus,
   } = createSystemScanService(context, {
@@ -1644,6 +1646,7 @@ export function createSystemService(
     alignRestoredAccountSource,
     restoreConfigBackup,
     scanSystem,
+    inspectExtensionTools,
     recentScan: (maxAgeMs: number) => coalescedScan.recent(maxAgeMs),
     cachedScan,
     refreshNetworkLocation,

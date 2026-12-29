@@ -240,7 +240,7 @@ describe('settings pages', () => {
     expect(drawKeys({ keys: [] })).toContain('暂无 API Key')
     const failed = drawKeys({ keys: null, loadFailure: '网络中断' })
     expect(failed).toContain('网络中断')
-    expect(failed).toContain('重试')
+    expect(failed).toContain('重新读取')
     expect(failed).not.toContain('加载失败')
     expect(failed).not.toContain('暂无 API Key')
   })

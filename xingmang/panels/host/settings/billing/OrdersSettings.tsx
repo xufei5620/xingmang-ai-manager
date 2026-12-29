@@ -67,31 +67,20 @@ function OrdersSettings(props: HostSettingsProps) {
     if (!orders.ok) return orders
     return uiOk({ ...orders.data, siteId: capabilities.data.siteId })
   }, [billing])
-  const { data: loaded, refresh: refreshOrders, refreshFailure, retry } = useLoaded(load, { timeout: 'per-page' })
+  const { data: loaded, refresh: refreshOrders, refreshFailure, retry } = useLoaded(load, { timeout: 'per-page', retryOnReconnect: true })
 
   const value = loaded.status === 'ready' ? loaded.value : null
   const knownOrders = useRef<readonly TopupOrder[]>([])
   knownOrders.current = value?.orders ?? knownOrders.current
 
-  const [fresh, setFresh] = useState<InvoiceOverview | null>(null)
-  /** 第一次读和后台重读共用一个号，晚回来的旧结果不能盖掉新的。 */
-  const latestOverview = useLatestRequest()
-  const loadOverview = useCallback(async () => {
-    if (!invoice) return uiOk(null)
-    const current = latestOverview.begin()
-    const result = await invoice.getOverview()
-    if (result.ok && current()) setFresh(result.data)
-    return result
-  }, [invoice, latestOverview])
-  const { data: readOverview, retry: retryOverview } = useLoaded<InvoiceOverview | null, string>(loadOverview)
+  const loadOverview = useCallback(async () => invoice ? invoice.getOverview() : uiOk(null), [invoice])
+  const { data: readOverview, refresh: readFreshOverview, refreshFailure: overviewFailure, retry: retryOverview } =
+    useLoaded<InvoiceOverview | null, string>(loadOverview, { retryOnReconnect: true })
   const refreshOverview = useCallback(async () => {
     if (!invoice) return null
-    const current = latestOverview.begin()
-    const result = await settle(() => invoice.getOverview())
-    if (!result.ok || !current()) return null
-    setFresh(result.data)
-    return withholdRefundedOrders(result.data, knownOrders.current)
-  }, [invoice, latestOverview])
+    const result = await readFreshOverview()
+    return result && withholdRefundedOrders(result, knownOrders.current)
+  }, [invoice, readFreshOverview])
   const onSettled = useCallback(() => {
     refreshOrders()
     void refreshOverview()
@@ -102,7 +91,7 @@ function OrdersSettings(props: HostSettingsProps) {
   // 客户又下了一单以后，前一单在后台到账不会再报付款变动，只有余额会变。
   useEffect(() => billing.subscribe((event) => { if (event.type === 'balance-changed') onSettled() }), [billing, onSettled])
   // 第一次没读到，后来付完款重读到了，也用读到的。
-  const reported = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
+  const reported = readOverview.status === 'ready' ? readOverview.value : null
   const overview = useMemo(() => reported && withholdRefundedOrders(reported, value?.orders ?? []), [reported, value])
 
   const searchTarget = useContext(settingTarget)
@@ -164,6 +153,15 @@ function OrdersSettings(props: HostSettingsProps) {
     openSection(reopened.data.kind === 'subscription' ? 'subscription' : 'recharge')
   }
 
+  // 两页共用订单与开票资料。只补没读到或未核实的那份，保留搜索词和已经打开的申请。
+  function retrySharedReads() {
+    if (loaded.status === 'failed') retry()
+    else if (refreshFailure) void refreshOrders()
+    if (readOverview.status === 'failed') retryOverview()
+    else if (overviewFailure) void refreshOverview()
+    if (older.status === 'failed') retrySearch()
+  }
+
   if (tab === 'invoices' && invoice) {
     return (
       <InvoicesTab
@@ -173,7 +171,8 @@ function OrdersSettings(props: HostSettingsProps) {
         startOrderRef={startOrderRef}
         showOrderRef={target.showOrderRef}
         refreshOverview={refreshOverview}
-        retryOverview={retryOverview}
+        retryOverview={retrySharedReads}
+        overviewFailure={overviewFailure}
         onShowOrders={() => { setTarget(noTarget); setTab('orders') }}
         showToast={showToast}
       />
@@ -195,7 +194,7 @@ function OrdersSettings(props: HostSettingsProps) {
       onContinuePayment={(order) => void continuePayment(order)}
       onOpenInvoice={openOrderInvoice}
       onCopy={(text) => copyText(text, showToast)}
-      onRetry={loaded.status === 'ready' && !refreshFailure && older.status === 'failed' ? retrySearch : retry}
+      onRetry={retrySharedReads}
     />
   )
 }

@@ -225,7 +225,9 @@ function installFakeBridge() {
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
-    getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
+    getGenerationOptions: record('getGenerationOptions', async () => disk.modelsUnread
+      ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+      : ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] })),
     listPrompts: async () => ok({
       prompts: [{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }],
       recovery: disk.promptRecovery,
@@ -482,6 +484,32 @@ export default function register({ check, open, visit }) {
     await words(page).getByText('存好了').waitFor()
     assert.equal(await page.locator('[data-node]').count(), 1)
   })
+
+  for (const recovery of ['online', 'manual']) {
+    check('canvas model recovery keeps the prompt and never generates on ' + recovery + ' retry', async (page) => {
+      await openHost(page, { paid: { turns: [] }, modelsUnread: true })
+      await openCanvas(page)
+      const retry = page.getByRole('button', { name: '重新读取', exact: true })
+      await retry.waitFor()
+      await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+      const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+      await prompt.fill('雨后的小路')
+      await setDisk(page, { modelsUnread: false })
+      if (recovery === 'manual') await retry.click()
+      else await page.evaluate(() => {
+        Object.defineProperty(navigator, 'onLine', { value: false, configurable: true })
+        window.dispatchEvent(new Event('offline'))
+        delete navigator.onLine
+        window.dispatchEvent(new Event('online'))
+        window.dispatchEvent(new Event('online'))
+      })
+      await retry.waitFor({ state: 'detached' })
+      assert.equal((await called(page, 'getGenerationOptions')).length, 2)
+      assert.equal(await prompt.inputValue(), '雨后的小路')
+      assert.equal(await page.locator('.canvas-prompt-tools > .xm-button').isEnabled(), true)
+      assert.deepEqual(await called(page, 'generateImages'), [])
+    })
+  }
 
   check('a failed canvas folder read shows its cause and retries without reopening the page', async (page) => {
     await openHost(page, { folder: 'missing', folderReadFails: true })
