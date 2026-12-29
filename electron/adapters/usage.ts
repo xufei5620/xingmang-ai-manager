@@ -1,4 +1,5 @@
 import type { NewApiAccountDashboardData, NewApiAccountUsageQuery, NewApiAccountUsageRecord } from '../new-api-client'
+import { createPendingActions } from '../pending-actions'
 import type { RelayBackendClient } from '../relay-backend'
 import { createBillingScope, parseBilling, rejectBilling, type BillingLease } from './billing-scope'
 import { DocumentSaveError, type DocumentSaver } from './save-document'
@@ -172,6 +173,7 @@ function summarizeRows(rows: readonly UsageRow[], { from, to }: Span) {
 export function createUsageAdapter({ client, assertReady, save, now = Date.now }: UsageAdapterOptions) {
   // 读用量可能要翻几十页，不算账号工作：换账号不该等它，每一页读之前和读完都核对账号。
   const scope = createBillingScope(client, assertReady, { run: (operation) => operation() })
+  const exportOnce = createPendingActions()
   const scans = new Map<string, { at: number; result: Promise<Scan> }>()
   const quotaUnits = new Map<string, Promise<number>>()
   const earliestDays = new Map<string, Promise<string | null>>()
@@ -353,6 +355,22 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return { ok: false, error: { code, customerMessage: messages[code], retryable: code === 'NETWORK_ERROR' || code === 'SERVER_ERROR' } }
   }
 
+  async function saveRecords(lease: BillingLease, filter: Filter) {
+    const { rows: all } = await getScan(lease, filter.span)
+    scope.check(lease)
+    const rows = all.filter((row) => matches(row, filter))
+    const { from, to } = filter.span
+    const fileName = await save({
+      defaultName: `用量明细 ${from === to ? from : `${from} 至 ${to}`}`,
+      extension: 'csv',
+      typeLabel: '用量明细',
+      content: Buffer.from(buildUsageCsv(rows), 'utf8'),
+    }, () => scope.check(lease))
+    return fileName === null
+      ? { saved: false as const, reason: 'canceled' as const }
+      : { saved: true as const, fileName, rowCount: rows.length }
+  }
+
   const service = {
     getOverview: (query: unknown) => run(async (lease) => {
       const span = parseBilling(() => readSpan(readObject(query, ['span']).span))
@@ -387,21 +405,17 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     }),
     /** 对话服务记下每一轮的请求编号以前，只能按请求列。 */
     listConversations: () => run<never>(async () => rejectBilling('UNSUPPORTED')),
-    exportRecords: (query: unknown) => run(async (lease) => {
-      const filter = parseBilling(() => readFilter(query))
-      const { rows: all } = await getScan(lease, filter.span)
-      const rows = all.filter((row) => matches(row, filter))
-      const { from, to } = filter.span
-      const fileName = await save({
-        defaultName: `用量明细 ${from === to ? from : `${from} 至 ${to}`}`,
-        extension: 'csv',
-        typeLabel: '用量明细',
-        content: Buffer.from(buildUsageCsv(rows), 'utf8'),
-      }, () => scope.check(lease))
-      return fileName === null
-        ? { saved: false as const, reason: 'canceled' as const }
-        : { saved: true as const, fileName, rowCount: rows.length }
-    }),
+    async exportRecords(query: unknown) {
+      const result = await run(async (lease) => {
+        const filter = parseBilling(() => readFilter(query))
+        return exportOnce(accountKey(lease), () => saveRecords(lease, filter), () => null)
+      })
+      if (!result.ok) return result
+      if (result.data === null) {
+        return { ok: false as const, error: { code: 'RATE_LIMITED' as const, customerMessage: '正在导出用量明细，请稍等。', retryable: false } }
+      }
+      return { ok: true as const, data: result.data }
+    },
     subscribe(listener: (event: UsageEvent) => void) {
       return scope.subscribe((event) => { if (event.type === 'account-scope-reset') listener(event) })
     },

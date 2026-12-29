@@ -35,13 +35,14 @@ export interface UsagePageProps {
   onOpenRecord(id: string): void
   onOpenConversation(id: string): void
   onCopy(text: string): void
+  exporting?: boolean
   onExport(): void
   onRetry(): void
 }
 
 const tabs = [{ value: 'overview', label: '概览' }, { value: 'records', label: '使用记录' }] as const
 
-export function UsagePage({ state, overview, records, sources, today, onStateChange, onOpenRecord, onOpenConversation, onCopy, onExport, onRetry }: UsagePageProps) {
+export function UsagePage({ state, overview, records, sources, today, onStateChange, onOpenRecord, onOpenConversation, onCopy, exporting, onExport, onRetry }: UsagePageProps) {
   const { tab, range, filter, expandedId } = state
   const change = (next: Partial<UsagePageState>) => onStateChange({ ...state, expandedId: null, ...next })
   const ready = overview.status === 'ready' ? overview.overview : null
@@ -90,6 +91,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
           onFilterChange={(next) => change({ filter: next })}
           onOpenConversation={onOpenConversation}
           onCopy={onCopy}
+          exporting={exporting}
           onExport={onExport}
           onRetry={onRetry}
         />

@@ -36,6 +36,8 @@ export interface SkillsDependencies {
 
 const staleAfterMs = 30_000
 const projectChanged = '工作文件夹已更换，请核对新的列表'
+// 导入时还没有列表项编号，两种来源用同一个编号排队、显示进度。
+const importKey = 'import'
 
 type ExtensionServices = {
   readonly codex: Pick<CodexExtensionService,
@@ -178,6 +180,7 @@ export function createSkillsRuntime(
       items: table.items,
       problems: loadProblem ? [loadProblem, ...table.problems] : table.problems,
       hasTools: tools.providers.length > 0,
+      ...(busy.has(importKey) ? { importing: true } : {}),
     }
   }
 
@@ -468,18 +471,27 @@ export function createSkillsRuntime(
       },
       async importSkill({ from }) {
         if (choosing) return failure('BUSY', '请先在打开的窗口里选好')
+        if (busy.has(importKey)) return failure('BUSY', '正在导入技能，请稍等')
         const targets = tools.providers
         if (targets.length === 0) return failure('NO_TOOL', '请先安装 Claude Code、Codex 或 Grok')
-        let chosen: string | null
+        let chosen: string | null = null
         choosing = true
+        busy.add(importKey)
         try {
+          emit({ type: 'changed', overview: overview() })
           chosen = from === 'folder' ? await dependencies.chooseFolder('选择技能文件夹') : await dependencies.chooseArchive()
+          if (disposed) chosen = null
         } finally {
           choosing = false
+          // 选好了由 schedule 在导入、清理和重读都结束后释放。取消或选择框出错不会进队列。
+          if (chosen === null) {
+            busy.delete(importKey)
+            emit({ type: 'changed', overview: overview() })
+          }
         }
         if (chosen === null) return { ok: true, data: { started: false } }
         const source = chosen
-        report(schedule(null, targets, async () => {
+        report(schedule(importKey, targets, async () => {
           try {
             const directory = from === 'folder' ? source : await dependencies.extractArchive(source)
             const readable = targets.filter((provider) => {

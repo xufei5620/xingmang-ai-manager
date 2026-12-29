@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { uiOk } from '../result'
-import type { UsageConversationsPage, UsageRequestsPage, UsageSourceId } from '../../../../core/usage-contract'
+import type { UsageConversationsPage, UsageExportResult, UsageRequestsPage, UsageSourceId } from '../../../../core/usage-contract'
 import { addDays, resolveDayRange } from '../../../pages/settings/records/calendar'
 import { UsagePage, type UsageOverviewState, type UsagePageState } from '../../../pages/settings/usage/UsagePage'
 import type { UsageRecordsData } from '../../../pages/settings/usage/UsageRecords'
 import { clearUsageFilter, defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
+import { useHostActions } from '../../../pages/shared/use-host-actions'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
-import { settle, useLoaded } from '../use-loaded'
+import { useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
 import { useToday } from './today'
@@ -30,6 +31,7 @@ function useDelayed<T>(value: T, milliseconds: number): T {
 
 function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const { usage } = domains
+  const actions = useHostActions()
   const today = useToday()
   const [state, setState] = useState(defaultState)
   const [earliest, setEarliest] = useState<string | null>(null)
@@ -85,8 +87,12 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
 
   async function exportRecords() {
     const { page: _page, pageSize: _pageSize, ...query } = buildUsageQuery(state.filter, span)
-    const result = await settle(() => usage.exportRecords(query))
-    if (!result.ok) return showToast({ text: result.error.customerMessage })
+    const result = await actions.run<{ ok: true; data: UsageExportResult }>('export', async () => {
+      const reply = await usage.exportRecords(query)
+      return reply.ok ? reply : { ok: false, message: reply.error.customerMessage }
+    }, '用量明细未能导出，请稍后重试。')
+    if (!result) return
+    if (!result.ok) return showToast({ text: result.message })
     if (result.data.saved) showToast({ text: `已导出 ${result.data.rowCount} 条，文件名 ${result.data.fileName}` })
   }
 
@@ -102,6 +108,7 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
       onOpenRecord={(id) => setState((current) => ({ ...current, tab: 'records', expandedId: id, filter: { ...clearUsageFilter(current.filter), view: supportsConversations ? 'conversations' : 'requests' } }))}
       onOpenConversation={() => undefined}
       onCopy={(text) => copyText(text, showToast)}
+      exporting={actions.isBusy('export')}
       onExport={() => void exportRecords()}
       onRetry={state.tab === 'overview' ? retryOverview : () => { retryRecords(); if (overview.status === 'failed') retryOverview() }}
     />

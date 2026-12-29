@@ -93,6 +93,8 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onPromptChange={controller.board.setPrompt}
           options={options}
           submitting={state.submitting}
+          duplicating={state.duplicatingBoards.has(board.key)}
+          savingTemplate={state.savingTemplates.has(board.key)}
           saveProblem={board.saveProblem}
           initialSelection={state.arrivedNodeId === undefined ? undefined : [state.arrivedNodeId]}
           assistantOpen={state.assistantOpen}
@@ -256,7 +258,16 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
       )
     case 'templates': {
       const { featured, mine } = toCanvasTemplates(state.templates, picture, now)
-      return <TemplatesPage featured={featured} templates={mine} onUse={(id) => void controller.templates.use(id)} onSaveCurrent={() => void controller.templates.saveCurrent()} />
+      return (
+        <TemplatesPage
+          featured={featured}
+          templates={mine}
+          usingTemplates={state.usingTemplates}
+          savingTemplate={state.board && state.savingTemplates.has(state.board.key)}
+          onUse={(id) => void controller.templates.use(id)}
+          onSaveCurrent={() => void controller.templates.saveCurrent()}
+        />
+      )
     }
     case 'prompts':
       return <PromptLibraryPage {...promptList} onUse={({ text }) => void controller.prompts.use(text)} onCopy={({ text }) => copyText(text, notify)} />

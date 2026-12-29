@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { buildCanvasVideoUrl } from '../ai-asset-protocol'
 import type { ImageResolution, MiniMaxVideoResolution } from '../ai-chat-protocol'
 import { attachmentName, describeRefusedFiles, type RefusedFile } from '../picked-file'
+import { createPendingActions } from '../pending-actions'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type {
   CanvasAssetImage, CanvasAssetSummary, CanvasClassicImportResult, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasFeatures,
@@ -130,6 +131,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const listeners = new Set<(event: CanvasDomainEvent) => void>()
   const thumbnails = new Map<string, CanvasAssetImage>()
   const localWork = new Map<string, AbortController>()
+  const runCreation = createPendingActions()
   /** 正在抄的旧画布。同一份连着叫两次，后一次等前一次的结果，不再抄一遍图。 */
   const importing = new Map<string, Promise<CanvasClassicImportResult>>()
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
@@ -221,6 +223,13 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   const read = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'READ_FAILED', work)
   const write = <T>(action: string, work: (account: Account) => Promise<T>) => answer(action, 'WRITE_FAILED', work)
+
+  /** 这三种写入每次都会新建一份。按登录、动作和原件分开，别让另一个画布也得等。 */
+  function createOnce<T>(action: string, sourceId: string, work: (account: Account) => Promise<T>) {
+    return write(action, (account) => runCreation(`${modelOwner(account)}/${action}/${sourceId}`, () => work(account), () => {
+      throw new CanvasFailure('STILL_RUNNING', '正在处理，请稍等。')
+    }))
+  }
 
   // 窗口可能在读型号、参考图时重开。此时盘上还没有这次重试，不能让新窗口据此判定未受理。
   function registerImages(projectId: string | undefined, work: (account: Account) => Promise<CanvasTurn>) {
@@ -497,7 +506,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       account.emit({ type: 'projects-changed' })
       return saved(project)
     }),
-    duplicateProject: ({ projectId }) => write('project-duplicate', async (account) => {
+    duplicateProject: ({ projectId }) => createOnce('project-duplicate', projectId, async (account) => {
       const project = await boards.duplicate(account.folder, projectId)
       account.emit({ type: 'projects-changed' })
       return summarize({ state: 'ready', project })
@@ -752,7 +761,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
         }),
       ]
     }),
-    useTemplate: ({ templateId }) => write('template-use', async (account) => {
+    useTemplate: ({ templateId }) => createOnce('template-use', templateId, async (account) => {
       const official = await options.templates.open(account.lease.siteId, templateId)
       const source = official ?? (isRecoveryUuid(templateId) ? await myTemplates.open(account.folder, templateId).then(({ project }) => ({ title: project.name, document: project.document })) : null)
       if (!source) throw new CanvasFailure('NOT_FOUND', '没有找到这个模板。')
@@ -761,7 +770,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       account.emit({ type: 'projects-changed' })
       return snapshot(project)
     }),
-    saveTemplate: ({ projectId, name }) => write('template-save', async (account) => {
+    saveTemplate: ({ projectId, name }) => createOnce('template-save', projectId, async (account) => {
       const { project } = await boards.open(account.folder, projectId)
       const template = await myTemplates.create(account.folder, name, withoutRunning(project.document))
       const coverAssetId = findCanvasCover(template.document)

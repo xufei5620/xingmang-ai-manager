@@ -35,6 +35,14 @@ describe('plugins page', () => {
     expect(draw({ onImportFolder: doNothing })).toContain('自定义')
   })
 
+  it('shows the pending import while keeping the menu available for other actions', () => {
+    const markup = draw({ onImportFolder: doNothing, onImportArchive: doNothing, onConnectServer: async () => null, importing: true })
+    const trigger = markup.match(/<button[^>]*aria-haspopup="menu"[^>]*>.*?<\/button>/)?.[0]
+    expect(trigger).toContain('正在导入')
+    expect(trigger).toContain('aria-busy="true"')
+    expect(trigger).not.toContain('disabled')
+  })
+
   it('shows only the own page when nothing is recommended', () => {
     const own = { ...sampleSkills[0], listed: false }
     const markup = draw({ state: ready([own]) })
