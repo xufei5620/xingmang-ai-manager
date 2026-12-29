@@ -1156,6 +1156,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     resolveKey: AntigravityKeyResolver,
     onProgress?: (progress: AntigravityProgress) => void,
     requestSignal?: AbortSignal,
+    onInstallFailure?: (error: unknown) => void,
   ): Promise<AntigravityInstallResult> {
     if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
     assertSupported()
@@ -1164,8 +1165,16 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     const active = activeInstalls.get(target)
     // 不能让另一个入口取消当前请求，或在自己点过取消后接着用另一轮的结果写设置。
     if (active && (active.kind === 'workbench' || active.requestSignal !== requestSignal)) throw new Error(otherInstallMessage)
-    await (active?.task ?? queueInstall(target,
-      () => target === 'cli' ? installCliNow(onProgress, undefined, signal) : installDesktopNow(onProgress, undefined, signal),
+    // 只数队列真正执行、又不是客户取消的那一次。排队时退出、复用同一次安装的点击和装好后的设置都不另计。
+    async function installNow(): Promise<void> {
+      try {
+        await (target === 'cli' ? installCliNow(onProgress, undefined, signal) : installDesktopNow(onProgress, undefined, signal))
+      } catch (error) {
+        if (!signal.aborted) onInstallFailure?.(error)
+        throw error
+      }
+    }
+    await (active?.task ?? queueInstall(target, installNow,
       (task) => activeInstalls.set(target, { kind: 'classic', task, requestSignal }),
       onProgress, signal,
     ))

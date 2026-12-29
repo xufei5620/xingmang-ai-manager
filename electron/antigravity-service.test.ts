@@ -1038,9 +1038,12 @@ describe('createAntigravityService install', () => {
         },
       },
     })
-    const desktop = h.service.install('desktop', resolve, undefined, new AbortController().signal)
-    await expect(h.service.install('cli', resolve, undefined, request.signal)).rejects.toBe(request.signal.reason)
+    const failed = vi.fn()
+    const desktop = h.service.install('desktop', resolve, undefined, new AbortController().signal, failed)
+    await expect(h.service.install('cli', resolve, undefined, request.signal, failed)).rejects.toBe(request.signal.reason)
     await expect(desktop).resolves.toHaveProperty('status')
+    // 客户自己取消的不算安装失败，不进每天的失败统计。
+    expect(failed).not.toHaveBeenCalled()
     expect(resolve).not.toHaveBeenCalled()
     expect(h.settingsWrites).toBe(0)
     expect(h.profiles).toBe(0)
