@@ -44,7 +44,7 @@ const AUDITED_ORCA_PATCH_KEYS = [
   'serve-sim@0.1.50',
   'sprintf-js@1.1.3',
   'ssh2@1.17.0',
-  'tar@8.0.2',
+  'tar@8.1.12',
   'vitest@5.1.2',
   'ws@8.23.2',
 ]

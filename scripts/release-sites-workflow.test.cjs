@@ -66,7 +66,10 @@ bash() {
     *) return 97 ;;
   esac
   local key="$folder/manifests/$PACKAGE_VERSION/latest-mac.yml"
-  [ "$(sha256sum "served/$key" | cut -d' ' -f1)" = "$4" ] || return 98
+  # macOS runner 的 /usr/bin 里没有 sha256sum。
+  local digest
+  digest=$("$TEST_NODE" -p 'require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")' "served/$key")
+  [ "$digest" = "$4" ] || return 98
   echo "archive $key" >> operations
 }
 aws() {

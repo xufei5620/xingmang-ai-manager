@@ -510,6 +510,9 @@ export default function register({ check, open, visit }) {
 
   check('home: words that come back without the skill and folder chosen for them say so until they are chosen again', async (page) => {
     await enter(page)
+    // 发过消息的文件夹会跟着草稿一起回来。这里要没用过「网店」的人，不受前面用例影响。
+    await signOut(page)
+    await signIn(page, 511)
     async function chooseSkill() {
       await openSkills(page)
       await page.getByRole('menuitemcheckbox', { name: '周报整理' }).click({ timeout: 5000 })
@@ -532,7 +535,7 @@ export default function register({ check, open, visit }) {
     // 改了字、又关了一次，还是要说。
     await box(page).fill('整理这一周，按天')
     await signOut(page)
-    await signIn(page, 7)
+    await signIn(page, 511)
     await chooseFolder()
     await reminder.getByText('技能“周报整理”没有保留，请重新选择').waitFor({ timeout: 5000 })
     await chooseSkill()
@@ -554,6 +557,8 @@ export default function register({ check, open, visit }) {
     await openConversation(page)
     assert.equal(await box(page).inputValue(), '再整理一份')
     assert.equal(await reminder.count(), 0)
+    await signOut(page)
+    await signIn(page, 7)
   })
 
   check('home: words that failed to go out come back once, and a message still on its way is not taken for unsent', async (page) => {

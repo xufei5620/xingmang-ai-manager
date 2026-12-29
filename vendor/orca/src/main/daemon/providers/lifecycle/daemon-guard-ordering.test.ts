@@ -83,7 +83,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
   try {
     // Round 38 H1: Acknowledged shutdown whose process stays signal-live after unlinking artifacts suppresses
     // died_respawn telemetry WITHOUT clearing the live launch guard across consecutive automatic retries.
-    const liveAckA = { pid: 9_301, startedAtMs: 1_000, launchNonce: 'r38-h1-ack-A' }
+    const liveAckA = { pid: 9_009_301, startedAtMs: 1_000, launchNonce: 'r38-h1-ack-A' }
     await rm(pidPath, { force: true })
     const killH1 = vi.spyOn(process, 'kill').mockImplementation(() => true)
     const identityH1 = proveSignalLivePidsAreDaemons()
@@ -140,7 +140,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
     // (a) Initial 'missing' probe followed by persistent 'unknown' probes in non-idle waitForProcessExit throws
     //     DaemonEndpointOwnershipError (never returning cleaned: false).
     // (b) Owned killStaleDaemon after confirmed SIGTERM exit STILL returns liveOwnerSurvived: true on final 'unknown' probe.
-    const liveH2A = { pid: 9_310, startedAtMs: 1_000, launchNonce: 'r38-h2-A' }
+    const liveH2A = { pid: 9_009_310, startedAtMs: 1_000, launchNonce: 'r38-h2-A' }
     await rm(pidPath, { force: true })
     publishDaemonPidFile(pidPath, liveH2A)
     const killH2Live = vi.spyOn(process, 'kill').mockImplementation(() => true)
@@ -202,7 +202,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 38 M1(a): Consuming watched exit 139 on ownership refusal retains exact exit proof so subsequent
     // missing-endpoint retries launch cleanly even if an unrelated process reuses A's PID.
-    const crashedM1A = { pid: 9_320, startedAtMs: 1_000, launchNonce: 'r38-m1-A' }
+    const crashedM1A = { pid: 9_009_320, startedAtMs: 1_000, launchNonce: 'r38-m1-A' }
     const childM1A = new EventEmitter()
     watchLaunchedDaemonExit(childM1A, crashedM1A)
     await rm(pidPath, { force: true })
@@ -244,7 +244,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
         }
         return {
           launchNonce: 'r38-m1-B',
-          observedIdentity: { pid: 9_321, startedAtMs: 2_000, launchNonce: 'r38-m1-B' },
+          observedIdentity: { pid: 9_009_321, startedAtMs: 2_000, launchNonce: 'r38-m1-B' },
           shutdown: async () => {}
         }
       }
@@ -267,7 +267,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 38 M1(b): confirmedAbsentOnly from preflight records provenStopped in daemon-current-adapter
     // without suppressing died_respawn telemetry, so a subsequent retry sees knownOwner=null even if PID is reused.
-    const m1bOwner = { pid: 9_325, startedAtMs: 1_000, launchNonce: 'r38-m1b-A' }
+    const m1bOwner = { pid: 9_009_325, startedAtMs: 1_000, launchNonce: 'r38-m1b-A' }
     const m1bGuards: unknown[] = []
     let m1bStep = 0
     const warnM1b = vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -285,7 +285,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
         }
         return {
           launchNonce: 'r38-m1b-B',
-          observedIdentity: { pid: 9_326, startedAtMs: 2_000, launchNonce: 'r38-m1b-B' },
+          observedIdentity: { pid: 9_009_326, startedAtMs: 2_000, launchNonce: 'r38-m1b-B' },
           shutdown: async () => {}
         }
       }
@@ -311,12 +311,12 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
       [-500, false]
     ] as const) {
       const oldM2X = {
-        pid: 9_330,
+        pid: 9_009_330,
         startedAtMs: 2_000,
         launchNonce: `r38-m2-X-${offsetMs}-${watchedX}`
       }
       const freshM2A = {
-        pid: 9_331,
+        pid: 9_009_331,
         startedAtMs: 2_000 + offsetMs,
         launchNonce: `r38-m2-A-${offsetMs}-${watchedX}`
       }
@@ -396,7 +396,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 38 M3: Initial 'unknown' probe on non-idle pre-connect cleanup checks ESRCH for confirmed
     // adopted target A and invokes onTargetStopped BEFORE rejecting with DaemonEndpointOwnershipError.
-    const deadAdoptedM3 = { pid: 9_340, startedAtMs: 1_000, launchNonce: 'r38-m3-adopted-A' }
+    const deadAdoptedM3 = { pid: 9_009_340, startedAtMs: 1_000, launchNonce: 'r38-m3-adopted-A' }
     const killM3 = vi.spyOn(process, 'kill').mockImplementation(() => {
       throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
     })
@@ -431,8 +431,8 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
     // shutdownIfIdle reply retires replacement B while B is still draining after unlinking artifacts.
     // The original adapter's next retry must keep knownOwner=B (refusing competing launch) until B exits,
     // without emitting false died_respawn telemetry for B.
-    const oldRestartA = { pid: 9_350, startedAtMs: 1_000, launchNonce: 'r39-old-A' }
-    const drainingReplB = { pid: 9_351, startedAtMs: 2_000, launchNonce: 'r39-draining-B' }
+    const oldRestartA = { pid: 9_009_350, startedAtMs: 1_000, launchNonce: 'r39-old-A' }
+    const drainingReplB = { pid: 9_009_351, startedAtMs: 2_000, launchNonce: 'r39-draining-B' }
     await rm(pidPath, { force: true })
     let replBDead = false
     const killR39 = vi.spyOn(process, 'kill').mockImplementation((pid) => {
@@ -483,7 +483,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
         }
         return {
           launchNonce: 'r39-fresh-C',
-          observedIdentity: { pid: 9_352, startedAtMs: 3_000, launchNonce: 'r39-fresh-C' },
+          observedIdentity: { pid: 9_009_352, startedAtMs: 3_000, launchNonce: 'r39-fresh-C' },
           shutdown: async () => {}
         }
       }
@@ -519,8 +519,8 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 40 H1: Confirmed manual retry for old A (restartOwnerStopped: true) after replacement B failed
     // health and accepted idle retirement keeps knownOwner=B through preflight while B is still draining.
-    const r40OldA = { pid: 9_360, startedAtMs: 1_000, launchNonce: 'r40-h1-old-A' }
-    const r40DrainB = { pid: 9_361, startedAtMs: 2_000, launchNonce: 'r40-h1-drain-B' }
+    const r40OldA = { pid: 9_009_360, startedAtMs: 1_000, launchNonce: 'r40-h1-old-A' }
+    const r40DrainB = { pid: 9_009_361, startedAtMs: 2_000, launchNonce: 'r40-h1-drain-B' }
     await rm(pidPath, { force: true })
     let r40BDead = false
     const killR40H1 = vi.spyOn(process, 'kill').mockImplementation((pid) => {
@@ -610,7 +610,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 40 H2: Automatic retry observes still-live B captured ONLY by preflight (pidPath vanishes after
     // reprobe fails) -> next automatic retry retains knownOwner=B and refuses launching C while B is live.
-    const r40PreflightB = { pid: 9_370, startedAtMs: 2_000, launchNonce: 'r40-h2-preflight-B' }
+    const r40PreflightB = { pid: 9_009_370, startedAtMs: 2_000, launchNonce: 'r40-h2-preflight-B' }
     await rm(pidPath, { force: true })
     publishDaemonPidFile(pidPath, r40PreflightB)
     let r40H2Dead = false
@@ -652,7 +652,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
         r40H2Spawns++
         return {
           launchNonce: 'r40-h2-C',
-          observedIdentity: { pid: 9_371, startedAtMs: 3_000, launchNonce: 'r40-h2-C' },
+          observedIdentity: { pid: 9_009_371, startedAtMs: 3_000, launchNonce: 'r40-h2-C' },
           shutdown: async () => {}
         }
       }
@@ -678,7 +678,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
     // Round 40 M1: After telemetry consumes watched exit 139 for A and an unrelated process reuses A's PID,
     // manual restart cleanup with targetConfirmedExited from provenStoppedKeys succeeds immediately when both
     // socket and pidPath are missing (no 5-second timeout).
-    const r40ReusedA = { pid: 9_380, startedAtMs: 1_000, launchNonce: 'r40-m1-reused-A' }
+    const r40ReusedA = { pid: 9_009_380, startedAtMs: 1_000, launchNonce: 'r40-m1-reused-A' }
     const childR40A = new EventEmitter()
     watchLaunchedDaemonExit(childR40A, r40ReusedA)
     await rm(pidPath, { force: true })
@@ -732,8 +732,8 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 41 H1: Late failed reprobe of older A must NOT bump A above B authenticated during the wait,
     // so after A exits, B remains the active guard owner.
-    const r41A = { pid: 9_390, startedAtMs: 2_000, launchNonce: 'r41-h1-A' }
-    const r41B = { pid: 9_391, startedAtMs: 1_500, launchNonce: 'r41-h1-B' }
+    const r41A = { pid: 9_009_390, startedAtMs: 2_000, launchNonce: 'r41-h1-A' }
+    const r41B = { pid: 9_009_391, startedAtMs: 1_500, launchNonce: 'r41-h1-B' }
     const spawnerR41H1 = new DaemonSpawner({
       runtimeDir: dir,
       launcher: async () => ({ shutdown: async () => {} })
@@ -748,7 +748,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 41 H2: PID reads [missing, missing, B] in killStaleDaemon mismatch retain B via observedLiveOwner
     // so a subsequent missing-endpoint retry still guards B.
-    const r41DiscB = { pid: 9_392, startedAtMs: 2_000, launchNonce: 'r41-h2-B' }
+    const r41DiscB = { pid: 9_009_392, startedAtMs: 2_000, launchNonce: 'r41-h2-B' }
     await rm(pidPath, { force: true })
     const killR41H2 = vi.spyOn(process, 'kill').mockImplementation(() => true)
     const identityR41H2 = proveSignalLivePidsAreDaemons()
@@ -804,7 +804,7 @@ it('preserves live guards across acked-unexited timeouts, draining idle retireme
 
     // Round 41 M1: PID reads [missing, B] for authenticated live B followed by a failed direct reprobe
     // throws DaemonEndpointOwnershipError (not raw transport error) and emits NO died_respawn.
-    const r41LiveB = { pid: 9_395, startedAtMs: 2_000, launchNonce: 'r41-m1-B' }
+    const r41LiveB = { pid: 9_009_395, startedAtMs: 2_000, launchNonce: 'r41-m1-B' }
     await rm(pidPath, { force: true })
     publishDaemonPidFile(pidPath, r41LiveB)
     const warnR41M1 = vi.spyOn(console, 'warn').mockImplementation(() => {})
