@@ -2,24 +2,33 @@ import type { CompanionDetail } from '../../../core/companion-contract'
 import { useState, type FormEvent } from 'react'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { isImeComposing } from '../../ui/ime'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { limits, resolvePose, resolveTone } from './bot-state'
 import type { BotsActions, SettingsChange } from './types'
 
-function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
+interface MemoryEditorProps {
+  initial: string
+  pending: boolean
+  onSave(text: string): void
+  onCancel(): void
+}
+
+function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps) {
   const [text, setText] = useState(initial)
-  const [pending, run] = usePending()
-  useUnsavedText('Bot 的记忆', !pending && text.trim() !== '' && text.trim() !== initial)
+  const leave = useLeaveGuard()
+  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, pending)
   function submit(event: FormEvent) {
     event.preventDefault()
+    if (pending) return
     if (text.trim() === '' || text.trim() === initial) onCancel()
-    else run(() => onSave(text.trim()))
+    else onSave(text.trim())
   }
   return (
-    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => { if (event.key === 'Escape') onCancel() }}>
-      <input autoFocus autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
+    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => { if (!pending && event.key === 'Escape' && !isImeComposing(event.nativeEvent)) leave(onCancel) }}>
+      <input autoFocus readOnly={pending} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
       <Button type="submit" variant="quiet" disabled={pending}>保存</Button>
     </form>
   )
@@ -28,30 +37,33 @@ function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(t
 function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   /** 正在改哪一条；'new' 是新加的那条。 */
   const [editing, setEditing] = useState<string | null>(null)
+  // 保存成功会关掉编辑框，等结果时不能换到另一条记忆或继续改动已提交的文字。
+  const [pending, run] = usePending()
   const leave = useLeaveGuard()
   const { memories, companionId } = bot
   const full = memories.length >= limits.maxMemories
-  async function save(text: string, memoryId?: string) {
-    // 没存上的留着输入框，不用再打一遍。
-    if (await actions.onSaveMemory(companionId, text, memoryId) !== false) setEditing(null)
+  function save(text: string, memoryId?: string) {
+    run(async () => {
+      if (await actions.onSaveMemory(companionId, text, memoryId) !== false) setEditing(null)
+    })
   }
   return (
     <>
       <div className="bots-side-heading">
         <h3>记忆</h3>
-        <Button variant="quiet" disabled={full} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => { if (editing !== 'new') leave(() => setEditing('new')) }}><Icon name="plus" size={15} />添加记忆</Button>
+        <Button variant="quiet" disabled={full || pending} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => { if (editing !== 'new') leave(() => setEditing('new')) }}><Icon name="plus" size={15} />添加记忆</Button>
       </div>
       <div className="bots-card bots-memories">
         {memories.map(({ memoryId, text }) => editing === memoryId
-          ? <MemoryEditor key={memoryId} initial={text} onSave={(next) => save(next, memoryId)} onCancel={() => setEditing(null)} />
+          ? <MemoryEditor key={memoryId} initial={text} pending={pending} onSave={(next) => save(next, memoryId)} onCancel={() => setEditing(null)} />
           : (
             <div key={memoryId}>
               <span>{text}</span>
-              <IconButton icon="pencil" iconSize={15} label="编辑" onClick={() => leave(() => setEditing(memoryId))} />
+              <IconButton icon="pencil" iconSize={15} label="编辑" disabled={pending} onClick={() => leave(() => setEditing(memoryId))} />
               <IconButton icon="x" iconSize={15} label="删除" onClick={(event) => { if (!isRepeatedClick(event)) void actions.onRemoveMemory(companionId, memoryId) }} />
             </div>
           ))}
-        {editing === 'new' && <MemoryEditor initial="" onSave={(text) => save(text)} onCancel={() => setEditing(null)} />}
+        {editing === 'new' && <MemoryEditor initial="" pending={pending} onSave={(text) => save(text)} onCancel={() => setEditing(null)} />}
         {memories.length === 0 && editing === null && <p>暂无记忆</p>}
       </div>
     </>

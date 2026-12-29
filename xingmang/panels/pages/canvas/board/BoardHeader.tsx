@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { Button, IconButton, MenuRow } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
+import { isImeComposing } from '../../../ui/ime'
 import { Popover, PopoverCard } from '../../../ui/Popover'
 
 export type SaveProblem = 'failed' | 'changed-elsewhere'
@@ -28,7 +29,7 @@ function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: B
     setDraft(undefined)
   }
   if (draft !== undefined) {
-    return <input className="canvas-rename" aria-label="画布名称" maxLength={40} autoFocus value={draft} onFocus={(event) => event.target.select()} onChange={(event) => setDraft(event.target.value)} onBlur={finish} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) finish(); else if (event.key === 'Escape') setDraft(undefined) }} />
+    return <input className="canvas-rename" aria-label="画布名称" maxLength={40} autoFocus value={draft} onFocus={(event) => event.target.select()} onChange={(event) => setDraft(event.target.value)} onBlur={finish} onKeyDown={(event) => { if (isImeComposing(event.nativeEvent)) return; if (event.key === 'Enter') finish(); else if (event.key === 'Escape') setDraft(undefined) }} />
   }
   return (
     <>

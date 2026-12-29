@@ -3,10 +3,15 @@ import { Button } from '../../ui/controls'
 import { useDeliberateClick } from '../../ui/deliberate-click'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 
+interface TrackedText {
+  readonly label: string
+  readonly saving: boolean
+}
+
 interface UnsavedTextTracker {
-  /** 写了一半的先记下名字；存好、撤掉、关掉以后调用返回的那个。 */
-  track(label: string): () => void
-  /** 要离开时用它包一层：没有写了一半的直接走，有就先问，客户点了「不保存」才走。先问的那次没有返回值。 */
+  /** 已经提交的保存不会随离开撤销，不能再让客户选「不保存」。 */
+  track(label: string, saving?: boolean): () => void
+  /** 没有待处理的内容就直接走，否则等客户确认离开。先问的那次没有返回值。 */
   guard<T>(leave: () => T): T | undefined
 }
 
@@ -14,8 +19,7 @@ interface UnsavedTextTracker {
 const UnsavedTextContext = createContext<UnsavedTextTracker>({ track: () => () => undefined, guard: (leave) => leave() })
 
 /** 问的时候要做的那件事也记着。 */
-interface Asking {
-  readonly label: string
+interface Asking extends TrackedText {
   leave(): void
 }
 
@@ -24,30 +28,31 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean): void {
+export function useUnsavedText(label: string, dirty: boolean, saving = false): void {
   const { track } = useContext(UnsavedTextContext)
-  useEffect(() => dirty ? track(label) : undefined, [dirty, label, track])
+  const active = dirty || saving
+  useEffect(() => active ? track(label, saving) : undefined, [active, label, saving, track])
 }
 
 function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
-  const labels = new Map<symbol, string>()
-  /** 客户已经答应不要了：接着走的这一下，路上再碰到别的关口不再问一遍。 */
+  const entries = new Set<TrackedText>()
+  /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
-    track(label) {
-      const key = Symbol(label)
-      labels.set(key, label)
+    track(label, saving = false) {
+      const entry = { label, saving }
+      entries.add(entry)
       return () => {
-        labels.delete(key)
+        entries.delete(entry)
         // 问着的时候存好了，或者整页被换掉（登录过期），这个问题就过时了。
-        if (labels.size === 0) ask(null)
+        if (entries.size === 0) ask(null)
       }
     },
     guard(leave) {
-      const [label] = labels.values()
-      if (label === undefined || answered) return leave()
+      const [entry] = entries
+      if (!entry || answered) return leave()
       ask({
-        label,
+        ...entry,
         leave() {
           ask(null)
           answered = true
@@ -67,7 +72,7 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
 export function useUnsavedTextGuard(): { readonly tracker: UnsavedTextTracker; readonly question: ReactNode } {
   const [asking, setAsking] = useState<Asking | null>(null)
   const [tracker] = useState(() => createTracker(setAsking))
-  return { tracker, question: asking && <UnsavedTextDialog label={asking.label} onLeave={asking.leave} onStay={() => setAsking(null)} /> }
+  return { tracker, question: asking && <UnsavedTextDialog asking={asking} onStay={() => setAsking(null)} /> }
 }
 
 /** 盖在页面上的那一层用：写了一半的只记自己的；要连底下那一页一起离开时，两处挨个问，都答应了才走。 */
@@ -79,13 +84,21 @@ export function UnsavedTextProvider({ tracker, children }: { tracker: UnsavedTex
   return <UnsavedTextContext value={tracker}>{children}</UnsavedTextContext>
 }
 
-/** 双击离开的那个按钮时，第二下不能正好落在「不保存」上。 */
-function UnsavedTextDialog({ label, onLeave, onStay }: { label: string; onLeave(): void; onStay(): void }) {
+/** 双击离开的那个按钮时，第二下不能正好确认离开。 */
+function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void }) {
   const confirm = useDeliberateClick()
+  const { label, saving, leave } = asking
+  const title = saving ? label : '有没保存的内容'
+  const footer = (
+    <>
+      <Button onClick={(event) => confirm(event, leave)}>{saving ? '仍然离开' : '不保存'}</Button>
+      <Button variant="primary" onClick={onStay}>{saving ? '留在这里' : '继续编辑'}</Button>
+    </>
+  )
   return (
-    <SettingsSubdialog label="有没保存的内容" width={400} top={250} className="small centered" onClose={onStay} footer={<><Button onClick={(event) => confirm(event, onLeave)}>不保存</Button><Button variant="primary" onClick={onStay}>继续编辑</Button></>}>
-      <h2>有没保存的内容</h2>
-      <p>{label}还没保存，现在离开就没了。</p>
+    <SettingsSubdialog label={title} width={400} top={250} className="small centered" onClose={onStay} footer={footer}>
+      <h2>{title}</h2>
+      <p>{saving ? '正在保存，离开后仍可能存上。' : `${label}还没保存，现在离开就没了。`}</p>
     </SettingsSubdialog>
   )
 }
