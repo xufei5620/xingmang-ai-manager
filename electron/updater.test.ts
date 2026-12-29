@@ -2046,6 +2046,27 @@ describe('withdrawn versions and staged rollout', () => {
     expect(decideUpdateOffer({ ...base, version: '0.2.11', rollbackFloor: '0.2.12' })).toEqual({ offer: false })
   })
 
+  it.each(['1.0.0', '1.7.0', '2.0.0'])('requires the recovery-aware rollback build from %s even on manual checks', (currentVersion) => {
+    const base = { currentVersion, badVersions: [currentVersion], rollout: null }
+    for (const manual of [false, true]) {
+      const check = { ...base, manual }
+      for (const version of ['0.2.22', '0.2.27', 'v0.2.27']) {
+        expect(decideUpdateOffer({ ...check, version })).toEqual({ offer: false })
+      }
+      expect(decideUpdateOffer({ ...check, version: '0.2.27', rollbackFloor: '0.2.22' })).toEqual({ offer: false })
+      expect(decideUpdateOffer({ ...check, version: '0.2.28' })).toEqual({ offer: true })
+      expect(decideUpdateOffer({ ...check, version: '0.2.28', rollbackFloor: '0.2.29' })).toEqual({ offer: false })
+      expect(decideUpdateOffer({ ...check, version: '0.2.28', badVersions: [currentVersion, '0.2.28'] })).toEqual({ offer: false })
+    }
+  })
+
+  it('keeps the existing rollback floor on a withdrawn classic client', () => {
+    const base = { currentVersion: '0.2.28', badVersions: ['0.2.28'], rollout: null, manual: false }
+    expect(decideUpdateOffer({ ...base, version: '0.2.21' })).toEqual({ offer: false })
+    expect(decideUpdateOffer({ ...base, version: '0.2.22' })).toEqual({ offer: true })
+    expect(decideUpdateOffer({ ...base, version: '0.2.27' })).toEqual({ offer: true })
+  })
+
   it('compares plain release versions', () => {
     expect(isOlderVersion('0.2.9', '0.2.10')).toBe(true)
     expect(isOlderVersion('0.2.10', '0.2.9')).toBe(false)
@@ -6179,6 +6200,18 @@ describe('update approval before system handoff', () => {
     await flush()
     expectStopped()
     expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null })
+  })
+
+  it.each(platforms)('refuses a late rollback below the recovery build on %s', async (platform) => {
+    const { client, download, handoff, prepare } = await setup(platform, '0.2.28')
+    expect(await client.isUserWithinRollout?.(updateInfo('0.2.28'))).toBe(true)
+    download('0.2.27')
+    await flush()
+    expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null, rollback: false })
+    expect(await client.isUserWithinRollout?.(updateInfo('0.2.27'))).toBe(false)
+    expect(() => service.install()).toThrow(/尚未下载/)
+    expect(prepare).not.toHaveBeenCalled()
+    expect(handoff).not.toHaveBeenCalled()
   })
 
   it.each(platforms)('only hands off a rollback while it is still authorised on %s', async (platform) => {
