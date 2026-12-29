@@ -68,6 +68,7 @@ function installRenameHost() {
       saveDraft: async () => ok({ kept: true }),
       listConversations: async () => ok({ items: [], nextCursor: null }),
       listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }),
+      getConversationStatus: async () => ok({ items: [], tools: [] }),
       getConversation: async ({ conversationId }) => {
         state.opened.push(conversationId)
         const { createFakeConversation, createFakeMessage } = await fixture

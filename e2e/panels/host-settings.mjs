@@ -129,6 +129,7 @@ function installFakeBridge() {
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }),
       saveDraft: async () => ok({ kept: true }),
       listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }),
+      getConversationStatus: async () => ok({ items: [], tools: [] }),
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       getConversation: record('getConversation', async ({ conversationId }) => {
         const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
