@@ -208,6 +208,8 @@ export interface HostSessionFollower {
 export interface MountHostSessionOptions {
   readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
   readonly chat?: HostSessionFollower
+  /** 从未登录、恢复中或过期转为已登录。会话通知和表单回执可能先后报同一次登录。 */
+  readonly onAuthenticated?: () => void
   /** 托盘、系统通知点了要打开某一页。需要确认离开的，等真的打开才调用第二个参数。 */
   readonly onPageRequested?: (page: UiRequestedPage, onOpened?: () => void, source?: 'notification') => void
   readonly onScaleRequested?: (shortcut: UiScaleShortcut) => void
@@ -268,6 +270,8 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     const before = state
     state = updater({ ...createInitialHostState(), ...before })
     apply(updater)
+    // 恢复后可能马上再次过期，等界面重画就看不到中间的已登录状态了。
+    if (before.phase !== 'signed-in' && state.phase === 'signed-in') options.onAuthenticated?.()
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {

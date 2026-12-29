@@ -247,6 +247,27 @@ describe('host session', () => {
     expect(view.state.balance).toBeNull()
   })
 
+  it('reports each transition to signed in even if another expiry follows before the UI renders', async () => {
+    const fake = createFakeBridge()
+    const onAuthenticated = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onAuthenticated })
+    await settle()
+    expect(onAuthenticated).toHaveBeenCalledOnce()
+    onAuthenticated.mockClear()
+
+    fake.emit.account({ type: 'session-expired', sessionRevision: 2, notice: expiredNotice })
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+    expect(onAuthenticated).not.toHaveBeenCalled()
+    const recovered = createFakeSession({ revision: 3, pendingNewPasswordSetup: true })
+    fake.emit.account({ type: 'session-changed', sessionRevision: 3, session: recovered })
+    session.applySession(recovered)
+    fake.emit.account({ type: 'session-expired', sessionRevision: 4, notice: expiredNotice })
+    expect(onAuthenticated).toHaveBeenCalledOnce()
+    session.applySession(createFakeSession({ revision: 5 }))
+    expect(onAuthenticated).toHaveBeenCalledTimes(2)
+    session.dispose()
+  })
+
   it('opens the login page with the account filled in when the sign-in had already expired at start', async () => {
     const { view } = mount(createFakeBridge({ account: { getSession: async () => uiOk(createFakeSession({ userId: null, expiredNotice })) } }))
     await settle()
