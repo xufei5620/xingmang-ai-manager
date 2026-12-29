@@ -171,6 +171,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     rounds: {},
   })
   let disposed = false
+  // “停下其他 AI”和“撤销”要靠这一页去做。离开群聊时连提示一起收走，不能留着按钮却什么也没做。
+  const leaving = new AbortController()
   let loads = 0
   let inspections = 0
   /** 正在交出去的动作。同一件事没回来以前再点不算。 */
@@ -491,6 +493,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     dispose() {
       disposed = true
+      leaving.abort()
       invalidateReads()
       unsubscribe()
       if (keeper.pendingStart?.finish === finishStart) delete keeper.pendingStart.finish
@@ -659,7 +662,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       const undo = () => void api.undo(groupId)
       if (afterAdoption) {
         notify({
-          text, actionLabel: '停下其他 AI', secondaryAction: { label: '撤销', onAction: undo },
+          text, signal: leaving.signal, actionLabel: '停下其他 AI', secondaryAction: { label: '撤销', onAction: undo },
           onAction: () => void once(`stop-peers/${groupId}/${afterAdoption}`, async () => {
             const stopped = await ask(() => domain.stop({ groupId, afterAdoption }), '停止失败，请重试')
             if (!stopped) return
@@ -668,7 +671,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
           }, false),
         })
       } else {
-        notify({ text, actionLabel: '撤销', onAction: undo })
+        notify({ text, signal: leaving.signal, actionLabel: '撤销', onAction: undo })
       }
       void readProjects()
     }),
