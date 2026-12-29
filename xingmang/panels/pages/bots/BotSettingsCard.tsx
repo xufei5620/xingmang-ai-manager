@@ -71,6 +71,7 @@ function ScheduleCard({ bot, startsAtLogin, firstNews, actions }: ScheduleCardPr
   const [offered] = useState(!startsAtLogin)
   const [saving, save] = usePending()
   const preset = bot.kind === 'custom' ? null : resolvePresetSchedule(bot)
+  const confirmSchedule = bot.scheduleNeedsConfirmation && !preset?.enabled
   const ai = bot.aiOptions.find(({ family }) => family === bot.ai)?.displayName ?? '所选 AI'
   const onChange = (change: SettingsChange) => actions.onChangeSettings(bot.companionId, change)
   return (
@@ -80,11 +81,13 @@ function ScheduleCard({ bot, startsAtLogin, firstNews, actions }: ScheduleCardPr
       {preset && (
         <div className="bots-automatic">
           <div id="bots-run-disclosure">
+            {confirmSchedule && <p>无法确认旧版的自动运行设置，已保留原定时间。如需自动运行，请手动开启。</p>}
             <p>{preset.hint}每次使用 AI 都会产生费用。</p>
             {bot.kind === 'tidy' && <p>运行时会把文件编号、文件名、大小、修改日期和你设置的记忆发送给 {ai}，不发送文件内容或完整路径。确认前不会移动文件，整理后可还原。</p>}
           </div>
           <div className="bots-auto-switch">
             <span className="bots-grow">自动运行{!preset.enabled && <small>{preset.ready ? '已关闭' : bot.kind === 'news' ? '默认关闭，设置主题和来源后可开启' : '默认关闭，选择文件夹后可开启'}</small>}</span>
+            {confirmSchedule && <Button variant="quiet" disabled={saving} onClick={() => save(() => onChange({ scheduleEnabled: false }))}>保持关闭</Button>}
             <button type="button" role="switch" className="xm-switch" aria-label="自动运行" aria-describedby="bots-run-disclosure" aria-checked={preset.enabled} disabled={saving || (!preset.enabled && !preset.ready)} onClick={() => save(() => onChange({ scheduleEnabled: !preset.enabled }))} />
           </div>
           {(firstNews || resolveHeaderActions(bot).run) && (

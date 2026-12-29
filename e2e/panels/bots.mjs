@@ -31,6 +31,10 @@ function installBotsHost() {
     subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
     getOverview: async () => {
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
+      if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
+        const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = { ...newsBot, scheduleEnabled: false, scheduleNeedsConfirmation: true, nextRunAt: null }
+      }
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
@@ -47,7 +51,7 @@ function installBotsHost() {
       const news = { ...bot.news, topics: topics ?? bot.news.topics, sites }
       return save({ news, state: news.topics.length && sites.length ? 'idle' : 'setup-required' })
     }),
-    updateSettings: record('updateSettings', ({ scheduleEnabled }) => save({ scheduleEnabled, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })),
+    updateSettings: record('updateSettings', ({ scheduleEnabled }) => save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })),
     runNow: record('runNow', () => save({ state: 'running' })),
     remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
     undoRemove: record('undoRemove', () => save(removed)),
@@ -154,6 +158,19 @@ export default function register({ check, open, visit }) {
       ['updateSettings', { companionId: 'news', scheduleEnabled: false }],
     ])
     await runOnce(page, 'news', generate, page.locator('.bots-working'))
+  })
+
+  check('bot host lets the customer keep an ambiguous old schedule off without enabling it first', async (page) => {
+    await enter(page, 'unconfirmed')
+    await page.locator('.bots-entry').getByText('每日资讯').click()
+    const hint = page.getByText(/无法确认旧版的自动运行设置/)
+    await hint.waitFor()
+    assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await calls(page), [])
+    await clickInSmallWindow(button(page, '保持关闭'))
+    await hint.waitFor({ state: 'detached' })
+    assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await calls(page), [['updateSettings', { companionId: 'news', scheduleEnabled: false }]])
   })
 
   check('bot host cancels removal without a request, then confirms and undoes it', async (page) => {

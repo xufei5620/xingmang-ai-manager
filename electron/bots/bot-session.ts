@@ -59,6 +59,24 @@ const maximumRunMs = 60 * 60_000
 const undoMs = 60_000
 const progressEveryMs = 100
 
+function restorePreset(bot: StoredBot): StoredBot {
+  if (bot.kind === 'custom') return bot
+  // 文件数只说明清点时的情况。Mac 重开不预读目录，不能把上次的零当成现在仍然为空。
+  if (bot.preset) return bot.preset.tidyFileCount === null ? bot : { ...bot, preset: { ...bot.preset, tidyFileCount: null } }
+
+  // 旧版填主题、选目录都会写 after，甚至会自动跑过。只有客户改设置才会改变默认时间或频率。
+  // 整理默认选创建当天的星期几，存档里没有创建日期，不能只凭星期几推断。
+  const { frequency, time } = bot.schedule
+  const changed = bot.kind === 'news' ? frequency !== 'daily' || time !== '08:00' : frequency !== 'weekly' || time !== '09:00'
+  const scheduled = bot.after !== null && isSetUp(bot)
+  if (scheduled && changed) return { ...bot, preset: { tidyFileCount: null } }
+  const joined = isSetUp(bot) || bot.last || bot.run || bot.history.length > 0
+  return {
+    ...bot, after: null, before: null,
+    ...(joined && { preset: { tidyFileCount: null, ...(scheduled && { scheduleNeedsConfirmation: true }) } }),
+  }
+}
+
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
   timer.unref()
@@ -533,12 +551,7 @@ export function createBotSession(options: BotSessionOptions) {
           await store.remove(owner, bot.botId).catch(onError)
           continue
         }
-        // 旧版会在只填了主题或选目录时写入 after，升级不能把它当成同意定时。
-        const loaded = bot.kind === 'custom' || bot.preset ? bot : {
-          ...bot, after: null, before: null,
-          ...((isSetUp(bot) || bot.last || bot.run || bot.history.length) && { preset: { tidyFileCount: null } }),
-        }
-        const entry = add(loaded, bot.question?.requestId ?? null)
+        const entry = add(restorePreset(bot), bot.question?.requestId ?? null)
         await recover(entry).catch(onError)
         if (!disposed) arm(entry)
       }
@@ -553,7 +566,7 @@ export function createBotSession(options: BotSessionOptions) {
       return add(bot)
     },
     /** 选择期间不排队运行。延迟回来的选择不能覆盖正在搬动的方案或已删除的 Bot。 */
-    async selectFolder(botId: string, requestId: string, action: string, select: () => Promise<{ path: string; count: number } | null>): Promise<void> {
+    async selectFolder(botId: string, requestId: string, action: string, select: () => Promise<{ path: string; count: number; identity: string | null } | null>): Promise<void> {
       const entry = find(botId)
       if (entry.active || entry.selecting) throw new BotRequestError('ALREADY_RUNNING', '正在处理，请稍后再试')
       if (noteRequest(entry, requestId, action)) return
@@ -564,9 +577,13 @@ export function createBotSession(options: BotSessionOptions) {
         await update(entry, (previous) => {
           find(botId)
           if (entry.active || previous.tidy?.phase === 'awaiting-confirmation') throw invalid('请先处理当前的整理方案')
+          const preset = { tidyFileCount: selected.count, ...(selected.identity !== null && { tidyFolderIdentity: selected.identity }) }
+          if (previous.folder?.allowed && previous.folder.path === selected.path && selected.identity !== null && previous.preset?.tidyFolderIdentity === selected.identity) {
+            return { ...previous, preset, requests: savedRequests(entry) }
+          }
           const bot = archiveTidy(previous)
           return {
-            ...bot, preset: { tidyFileCount: selected.count },
+            ...bot, preset,
             folder: { folderId: randomUUID(), path: selected.path, allowed: true },
             // 原来同意的是上一个目录。保留时间偏好，换了目录重新确认。
             after: null, before: null, run: null, tidy: null, failures: null, stopReason: null, stopDetail: null,

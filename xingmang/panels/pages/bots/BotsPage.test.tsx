@@ -71,6 +71,17 @@ describe('BotsPage', () => {
     expect(renderBot(newsBot)).not.toContain('生成首份资讯')
   })
 
+  it('explains why an unconfirmed old schedule is off and how to turn it on', () => {
+    const bot = { ...newsBot, scheduleEnabled: false, nextRunAt: null, scheduleNeedsConfirmation: true }
+    const html = renderBot(bot)
+    expect(html).toContain('无法确认旧版的自动运行设置')
+    expect(html).toContain('请手动开启')
+    expect(readButton(html, '保持关闭')).not.toBe('')
+    expect(readSwitch(html, '自动运行')).toContain('aria-checked="false"')
+    expect(readSwitch(html, '自动运行')).not.toContain('disabled')
+    expect(renderBot({ ...bot, scheduleEnabled: true })).not.toContain('无法确认旧版')
+  })
+
   it('uses the saved next run instead of guessing from the frequency or startup setting', () => {
     const bot = { ...newsBot, schedule: { frequency: 'monthly', day: 31, time: '07:30' }, scheduleEnabled: true, nextRunAt: '2027-02-28T07:30:00' } as const
     const html = renderBot(bot, { ...overview, runsWithoutOpening: false })
@@ -102,6 +113,7 @@ describe('BotsPage', () => {
     expect(running).toContain('下次运行 12 月 31 日 9:00')
     expect(renderBot({ ...bot, tidyFileCount: 0 })).toContain('这个文件夹里没有可整理的文件，请选择其他文件夹')
     expect(renderBot({ ...bot, tidyFileCount: null })).not.toContain('可整理 0 个文件')
+    expect(renderBot({ ...bot, tidyFileCount: null })).toContain('文件数量待确认')
     expect(renderBot({ ...bot, state: 'running' })).not.toContain('立即运行')
   })
 

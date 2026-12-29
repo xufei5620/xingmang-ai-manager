@@ -177,7 +177,7 @@ export function TidyStart({ bot, actions }: { bot: CompanionDetail; actions: Bot
     <div className="bots-tidy-start">
       <div className="bots-scene rounded"><Bird avatar={bot.avatar} pose={listing ? 'fly' : 'rest'} scale={1.9} /></div>
       <h1>{listing ? '分析文件中' : folder ? `已选择“${folder.displayName}”` : '选择要整理的文件夹'}</h1>
-      <p role="status">{listing ? folder?.displayName : choiceHint ?? (folder ? '暂时无法统计文件数量' : '选择文件夹只在本机统计文件，运行后可查看整理方案')}</p>
+      <p role="status">{listing ? folder?.displayName : choiceHint ?? (folder ? '文件数量待确认，可重新选择文件夹查看' : '选择文件夹只在本机统计文件，运行后可查看整理方案')}</p>
       {!listing && (
         <div className="bots-places">
           {bot.tidyPlaces.map(({ place, fileCount }) => (

@@ -19,7 +19,7 @@ import { createNewsEngine } from './news-engine'
 import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, OutputRootMissingError, saveOutput } from './outputs'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
-import { countTidyFiles, isRealFolder, listTidyFiles, normalizeFolderName, requireTidyShortcut, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { countTidyFiles, inspectTidyFolderIdentity, isRealFolder, listTidyFiles, normalizeFolderName, requireTidyShortcut, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 import { isSameSite, maximumLinkLength, parseSiteAddress, type WebReader } from './web-reader'
 
 export interface BotAccount {
@@ -685,6 +685,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
           ...bot,
           ...(webAllowed !== null && { webAllowed }), sites: changeSites(bot.sites, fields),
           ...(schedule && { schedule }), ...(ai && { ai }),
+          ...(automatic !== null && bot.preset?.scheduleNeedsConfirmation && { preset: { tidyFileCount: bot.preset.tidyFileCount } }),
           ...(allowed !== null && bot.folder && { folder: { ...bot.folder, allowed } }),
         }
         if (automatic && (!bot.preset || !isSetUp(next))) throw invalid('请先完成设置，再开启自动运行')
@@ -728,11 +729,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         if (chosen === null) return null
         session.find(botId)
         const target = resolveTidyFolder(chosen, folders)
+        const identity = inspectTidyFolderIdentity(target)
         const { files, remaining } = await listTidyFiles(target, folders, now().getTime())
         if (!session.find(botId).bot.preset) requireRoom(session)
+        if (identity !== null && identity !== inspectTidyFolderIdentity(target)) throw invalid('文件夹有变化，请重新选择')
         const count = files.length + remaining
+        // 重选原目录时编号不变，不能再用上次打开详情时的数量。
+        lastCount = null
         updateShortcut(target, count, place)
-        return { path: target, count }
+        return { path: target, count, identity }
       })
     }),
 

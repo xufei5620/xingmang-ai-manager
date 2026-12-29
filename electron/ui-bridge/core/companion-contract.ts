@@ -204,6 +204,8 @@ export interface CompanionDetail extends CompanionSummary {
   readonly schedule: CompanionSchedule
   /** 预设的自动运行开关，与暂停和开机启动互相独立。 */
   readonly scheduleEnabled?: boolean
+  /** 旧版无法确认用户曾主动设置定时，等待用户自行开启。 */
+  readonly scheduleNeedsConfirmation?: boolean
   /** 选中目录最近一次清点的可整理文件数。读不到时不猜成零。 */
   readonly tidyFileCount?: number | null
   readonly nextRunAt: string | null

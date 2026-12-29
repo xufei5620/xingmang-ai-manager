@@ -119,6 +119,18 @@ export function isRealFolder(folder: string): boolean {
   }
 }
 
+/** 只用于认出上次选过的目录。仍须照常核对目录和清点内容，取不到编号就不沿用定时。 */
+export function inspectTidyFolderIdentity(folder: string): string | null {
+  try {
+    assertNoReparseComponents(folder, '文件夹')
+    const stats = fs.lstatSync(folder, { bigint: true })
+    if (!stats.isDirectory() || stats.isSymbolicLink() || stats.ino <= 0n || stats.dev < 0n) return null
+    return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
+  } catch {
+    return null
+  }
+}
+
 /** 存得下来、三个系统上都只指这一层的一个文件。Mac 和 Linux 的文件名里可以有反斜杠，那种不碰。 */
 export function isPlainFileName(name: string): boolean {
   return name.length > 0 && name.length <= 255 && !/[/\\\0]/.test(name) && name !== '.' && name !== '..'

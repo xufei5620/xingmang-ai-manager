@@ -16,7 +16,12 @@ export interface StoredBot {
   readonly description: string
   readonly schedule: CompanionSchedule
   /** 新版预设第一次设好才有。旧版选目录、填主题就写入的 after 不能代表客户开启过定时。 */
-  readonly preset?: { readonly tidyFileCount: number | null }
+  readonly preset?: {
+    readonly tidyFileCount: number | null
+    readonly scheduleNeedsConfirmation?: true
+    /** 只在主进程核对，同一路径下新建的目录不能沿用旧的定时。 */
+    readonly tidyFolderIdentity?: string
+  }
   /** 只跑比它晚的时间点；null 是还没开始定时。 */
   readonly after: LocalSlot | null
   /** 电脑时间调错过、换算以后才有，见 schedule.ts 的 SlotMark。 */
@@ -289,8 +294,14 @@ const botFields = {
   requests: list(shape({ id: text(80), action: text(200) }), botLimits.requests), removedAt: nullable(isMoment),
 }
 const isBot = shape(botFields)
+const presetCount = { tidyFileCount: nullable(isCount) }
+const isPreset = shape(presetCount)
+const needsConfirmation = shape({ ...presetCount, scheduleNeedsConfirmation: oneOf(true) })
+const hasFolderIdentity = shape({
+  ...presetCount, tidyFolderIdentity: (value) => typeof value === 'string' && /^\d{1,40}:[1-9]\d{0,39}:-?\d{1,40}$/.test(value),
+})
 const isConfiguredPreset = shape({
-  ...botFields, kind: oneOf('news', 'tidy'), preset: shape({ tidyFileCount: nullable(isCount) }),
+  ...botFields, kind: oneOf('news', 'tidy'), preset: (value) => isPreset(value) || needsConfirmation(value) || hasFolderIdentity(value),
 })
 
 /** 读不懂的一律不认，也不猜着修。 */

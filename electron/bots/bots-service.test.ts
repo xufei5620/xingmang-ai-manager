@@ -155,6 +155,133 @@ describe('preset setup and explicit scheduling', () => {
     expect(unwrap(await read(companionId)())).toMatchObject({ nextRunAt: null, currentRun: null, news: { topics: ['天气'] } })
   })
 
+  it.each(['news', 'tidy'] as const)('preserves an explicitly changed old %s schedule without repeating the last run', async (kind) => {
+    const { companionId } = unwrap(await service.addPreset({ kind }))
+    if (kind === 'news') unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    else unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const time = kind === 'news' ? '08:30' : '09:30'
+    const scheduled = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time } }))
+    await kit.clock.advance(day)
+    const first = await until(read(companionId), ({ currentRun }) => currentRun?.scheduledFor === scheduled.nextRunAt)
+    await service.dispose()
+    editStored(companionId, (bot) => { delete bot.preset })
+    service = kit.createService()
+    await service.start()
+    const nextRunAt = new Date(`2026-12-26T${time}:00`).toISOString()
+    expect(unwrap(await read(companionId)())).toMatchObject({ scheduleEnabled: true, nextRunAt, currentRun: first.currentRun })
+    await kit.clock.advance(day)
+    const next = await until(read(companionId), ({ currentRun }) => currentRun?.scheduledFor === nextRunAt)
+    expect(next.history.filter((item) => item.scheduledFor === scheduled.nextRunAt)).toHaveLength(1)
+    await restart()
+    expect(unwrap(await read(companionId)()).nextRunAt).toBe(new Date(`2026-12-27T${time}:00`).toISOString())
+  })
+
+  it.each(['news', 'tidy'] as const)('asks before continuing an ambiguous old %s schedule even after editing its time', async (kind) => {
+    const { companionId } = unwrap(await service.addPreset({ kind }))
+    if (kind === 'news') unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    else unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await service.dispose()
+    editStored(companionId, (bot) => {
+      delete bot.preset
+      bot.after = '2026-12-20 08:00'
+    })
+    service = kit.createService()
+    await service.start()
+    const waiting = { scheduleEnabled: false, scheduleNeedsConfirmation: true, nextRunAt: null }
+    expect(unwrap(await read(companionId)())).toMatchObject(waiting)
+    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '11:00' } }))
+    await restart()
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)())).toMatchObject({ ...waiting, currentRun: null })
+    const enabled = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    expect(enabled.nextRunAt).toBe(new Date('2026-12-26T11:00:00').toISOString())
+    await restart()
+    expect(unwrap(await read(companionId)()).scheduleNeedsConfirmation).not.toBe(true)
+  })
+
+  it('remembers the decision to leave an old weekly default off without running it', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await service.dispose()
+    editStored(companionId, (bot) => {
+      delete bot.preset
+      bot.after = '2026-12-22 11:30'
+      bot.schedule = { frequency: 'weekly', weekday: 2, time: '09:00' }
+    })
+    service = kit.createService()
+    await service.start()
+    expect(unwrap(await service.getOverview()).companions[0]?.statusLabel).toBe('自动运行待确认')
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: false }))
+    await restart()
+    await kit.clock.advance(8 * day)
+    const detail = unwrap(await read(companionId)())
+    expect(detail).toMatchObject({ scheduleEnabled: false, nextRunAt: null, currentRun: null })
+    expect(detail.scheduleNeedsConfirmation).not.toBe(true)
+  })
+
+  it('does not arm a partial old preset with a custom time when a source is later added', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'] }))
+    await service.dispose()
+    editStored(companionId, (bot) => {
+      bot.after = '2026-12-20 08:00'
+      bot.schedule = { frequency: 'daily', time: '07:30' }
+    })
+    service = kit.createService()
+    await service.start()
+    const ready = unwrap(await service.updateNewsSettings({ companionId, addSite: 'example.com' }))
+    expect(ready).toMatchObject({ scheduleEnabled: false, nextRunAt: null })
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)()).currentRun).toBeNull()
+  })
+
+  it.each(['downloads', 'other'] as const)('refreshes only the count when reselecting the same folder through %s', async (place) => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const { folder } = unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const { nextRunAt } = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '09:30' } }))
+    await restart()
+    expect(unwrap(await read(companionId)()).tidyFileCount).toBe(0)
+    kit.write('合同.pdf')
+    kit.chosen = kit.downloads
+    const picked = unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    expect(picked).toMatchObject({ folder, tidyFileCount: 1, scheduleEnabled: true, nextRunAt })
+    expect(kit.requests).toHaveLength(0)
+    await restart()
+    await kit.clock.advance(day)
+    expect(kit.requests).toHaveLength(1)
+    expect(unwrap(await read(companionId)()).currentRun?.scheduledFor).toBe(nextRunAt)
+  })
+
+  it('requires consent again when a different directory replaces the original at the same path', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const choose = () => service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() })
+    const first = unwrap(await choose())
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    fs.renameSync(kit.downloads, path.join(kit.home, '旧下载'))
+    fs.mkdirSync(kit.downloads)
+    kit.write('新文件.pdf')
+    const changed = unwrap(await choose())
+    expect(changed.folder?.folderId).not.toBe(first.folder?.folderId)
+    expect(changed).toMatchObject({ scheduleEnabled: false, nextRunAt: null, tidyFileCount: 1 })
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(0)
+  })
+
+  it('does not reuse a saved empty count or probe the folder when reopening on macOS', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    expect(unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() })).tidyFileCount).toBe(0)
+    await service.dispose()
+    kit.write('新增.pdf')
+    const findPlace = vi.fn(() => kit.downloads)
+    const listHiddenFiles = vi.fn(async () => new Set<string>())
+    service = kit.createService({ folders: { platform: 'darwin', home: kit.home, ownFolders: [], listHiddenFiles }, findPlace })
+    await service.start()
+    expect(unwrap(await read(companionId)())).toMatchObject({ tidyFileCount: null, currentRun: null })
+    expect(findPlace).not.toHaveBeenCalled()
+    expect(listHiddenFiles).not.toHaveBeenCalled()
+    expect(kit.requests).toHaveLength(0)
+  })
+
   it('keeps a configured preset available to remove when the last source is removed', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
     const ready = unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
