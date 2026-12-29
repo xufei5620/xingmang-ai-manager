@@ -1,6 +1,7 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
+import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
 import type {
   ChatConversationDetail,
   ChatConversationSummary,
@@ -59,13 +60,19 @@ export function indexEntry(index: NativeChatIndex, id: string): IndexedConversat
   return entry
 }
 
+// A missing payer is checked against the account at send time. A missing
+// model, however, must never be inferred from the tool's current default.
+export function needsDeepSeekSelection(record: IndexedConversation): boolean {
+  return record.providerId === 'dsh' && record.modelId === null
+}
+
 export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
   const current = room.record
   if (entry.billingSourceKind !== 'xingmang-account' || current.billingSourceKind !== entry.billingSourceKind ||
       current.providerId !== entry.providerId || current.nativeSessionId !== entry.nativeSessionId ||
       current.projectPath !== entry.projectPath || current.projectFolder.folderId !== entry.projectFolder.folderId ||
       current.conversationId !== entry.conversationId || current.permissionMode !== entry.permissionMode ||
-      current.modelId !== entry.modelId || current.reasoningEffort !== entry.reasoningEffort ||
+      current.modelId !== entry.modelId || current.deepSeekGroupHash !== entry.deepSeekGroupHash || current.reasoningEffort !== entry.reasoningEffort ||
       current.interactionMode !== entry.interactionMode || current.fastMode !== entry.fastMode) reject('BACKEND_GUARD_BLOCKED')
 }
 
@@ -189,15 +196,17 @@ export function createConversations({
     await folders.confirm(lease, room.record)
     scope.check(lease)
     const r = room.record
+    if (needsDeepSeekSelection(r) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
     const options = take(await catalog.resolve(lease, r.providerId, r, {
       ...changes(r.providerId, input), pendingAttachmentIds: input.pendingAttachmentIds,
-    }, r.projectPath))
+    }, r.projectPath, deepSeekResumeFor(r, input.modelId)))
     const patch = preferences(options, scope.now())
     room.record = await store.update(lease, draft => {
       scope.check(lease)
       const entry = indexEntry(draft, r.conversationId)
       checkRoom(entry, room)
       settleStaleTurn(entry, scope.now())
+      if (!sameChatModel(entry.providerId, entry.modelId, patch.modelId)) delete entry.deepSeekGroupHash
       Object.assign(entry, patch)
       return structuredClone(entry)
     })

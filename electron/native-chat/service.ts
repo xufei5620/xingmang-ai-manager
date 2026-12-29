@@ -34,6 +34,7 @@ import {
 import type { NativeChatTiming } from './types'
 
 export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
+export type { ChooseDeepSeekGroup } from './service-runtime-groups'
 
 /** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
@@ -110,7 +111,7 @@ interface Host {
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
-  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
+  Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'selectDeepSeekGroup' | 'listAccountModels' | 'resolveAttachment' | 'claudeTools'> & {
     /** Conversations that must never show up in the list on the home page keep their own index. */
     hidden?: boolean
     /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
@@ -168,7 +169,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
     store: createNativeChatIndexStore(options.hidden ? hiddenRoot : root),
     keepRecords: options.hidden ? hiddenRecords : undefined,
-    listAccountModels: models.listAccountModels,
+    listAccountModels: models.listAccountModels, selectDeepSeekGroup: models.selectDeepSeekGroup,
     createRuntime: createNativeChatRuntimeFactory({
       ...options, ...models, claudeTools,
       // What the customer wrote for their own conversations is not meant for the ones the app runs by itself.
@@ -183,6 +184,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
 interface ChatDependencies extends Host {
   store: NativeChatIndexStore
   listAccountModels: NativeChatCatalogDeps['listAccountModels']
+  selectDeepSeekGroup?: NativeChatRuntimeDependencies['selectDeepSeekGroup']
   defaultProjectPath(lease: UiAccountLease): string
   createRuntime: NativeChatRuntimeFactory
   keepRecords?: number
@@ -228,9 +230,9 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       checkRoom(entry, room)
       return folders.verify(lease, entry)
     },
-    async readOptions(lease, providerId, projectFolder) {
+    async readOptions(lease, providerId, projectFolder, deepSeekResume) {
       scope.check(lease)
-      const runtime = createRuntime({ lease, providerId, conversationId: null, isCurrent: () => scope.isCurrent(lease) })
+      const runtime = createRuntime({ lease, providerId, conversationId: null, deepSeekResume, isCurrent: () => scope.isCurrent(lease) })
       const guard = createNativeChatGuard(runtime.adapter, { initialSessionRevision: lease.sessionRevision })
       checks.add(guard)
       try {
@@ -243,7 +245,10 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming })
+  const turns = createTurns({
+    scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming,
+    selectDeepSeekGroup: deps.selectDeepSeekGroup,
+  })
   const { restore, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
     async forkSession(lease, conversationId, projectFolder, source) {

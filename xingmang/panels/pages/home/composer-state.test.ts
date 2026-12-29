@@ -44,6 +44,37 @@ describe('composer selection', () => {
     expect(findSendBlock(unmarked, settled, [])).toBe('请选择模型后再发送')
   })
 
+  it.each([
+    ['deepseek-flash', 'deepseek-v4-flash'],
+    ['deepseek-v4-flash', 'deepseek-flash'],
+  ])('keeps %s on Flash under the name currently offered by DeepSeek', (saved, offered) => {
+    const provider = { ...providerById('deepseek'), id: 'dsh', models: [
+      { id: 'deepseek-v4-pro', name: 'Pro', isDefault: true, acceptsImages: false },
+      { id: offered, name: 'Flash', acceptsImages: true },
+    ] }
+    const settled = settleSelection(provider, { modelId: saved, permissionId: 'ask', usedPercent: null })
+    expect(resolveComposer(provider, settled).model?.id).toBe(offered)
+    expect(findSendBlock(provider, settled, [])).toBeUndefined()
+  })
+
+  it.each([
+    ['deepseek-flash', 'deepseek-v4-pro'],
+    ['deepseek-v4-flash', 'deepseek-v4-pro'],
+    ['deepseek-v4-pro', 'deepseek-flash'],
+    ['deepseek-v4-flash-vision-exp', 'deepseek-flash'],
+  ])('keeps an unavailable DeepSeek selection %s blocked across repeated menu refreshes', (saved, offered) => {
+    const provider = { ...providerById('deepseek'), id: 'dsh', models: [
+      { id: offered, name: offered, isDefault: true, acceptsImages: false },
+    ] }
+    const fresh = { permissionId: 'ask', usedPercent: null }
+    expect(settleSelection(provider, fresh).modelId).toBe(offered)
+    const gone = settleSelection(provider, { ...fresh, modelId: saved })
+    const again = settleSelection(provider, gone)
+    expect(resolveComposer(provider, again).model).toBeUndefined()
+    expect(findSendBlock(provider, again, [])).toContain('选择模型')
+    expect(findSendBlock(provider, settleSelection(provider, { ...again, modelId: offered }), [])).toBeUndefined()
+  })
+
   it('falls back to asking every time wherever that mode sits in the list, and to nothing without it', () => {
     for (const provider of composerProviders) {
       const gone = { ...composerSelections[provider.id], permissionId: 'removed-upstream', usedPercent: null }

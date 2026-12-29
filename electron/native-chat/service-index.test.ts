@@ -79,6 +79,24 @@ describe('native chat index', () => {
     expect(fs.existsSync(data)).toBe(false)
   })
 
+  it('round-trips a private DeepSeek payer fingerprint only for account conversations with a valid binding', async () => {
+    const { store, open, current } = fixture()
+    await store.update(xm, draft => { draft.conversations.push(conversation()) })
+    expect(JSON.parse(fs.readFileSync(current, 'utf8')).version).toBe(5)
+    const binding = { deepSeekGroupHash: 'a'.repeat(64) }
+    await open().update(xm, draft => { Object.assign(draft.conversations[0], binding) })
+    expect((await open().read(xm)).conversations[0]).toMatchObject(binding)
+    expect(JSON.parse(fs.readFileSync(current, 'utf8')).version).toBe(5)
+    for (const invalid of [
+      { deepSeekGroupHash: 'not-a-fingerprint' }, { deepSeekGroupHash: undefined },
+      { providerId: 'codex' }, { billingSourceKind: 'customer-own-credential' }, { modelId: null },
+    ]) {
+      await expect(store.update(xm, draft => { Object.assign(draft.conversations[0], invalid) }))
+        .rejects.toMatchObject({ code: 'invalid' })
+    }
+    expect((await open().read(xm)).conversations[0]).toMatchObject(binding)
+  })
+
   it('persists only the account index and retains pending turns across sign-in revisions and restarts', async () => {
     const { store, current, open } = fixture()
     const item = conversation()

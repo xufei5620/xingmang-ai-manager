@@ -39,6 +39,7 @@ export interface OutgoingMessage {
 }
 
 interface RetryControls {
+  replacement?: 'none' | 'ready' | 'choose'
   missing?: string
   onReselect?(): void
   onPasteImage?(): void
@@ -133,7 +134,13 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
 function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
   return (
     <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled ? undefined : retry.onPasteImage)}>
-      {retry.onChangeModel ? (
+      {retry.replacement ? (
+        <>
+          <span>{retry.replacement === 'none' ? '原模型的付款分组不可用，暂时没有其他可用模型' : '原模型或付款分组不可用，消息未发送'}</span>
+          {retry.replacement === 'choose' && <Button variant="quiet" disabled={disabled} onClick={retry.onChangeModel}>更换模型</Button>}
+          {retry.replacement === 'ready' && <Button variant="quiet" disabled={disabled} onClick={onResend}>重试</Button>}
+        </>
+      ) : retry.onChangeModel ? (
         <>
           <span>这个模型看不了图片</span>
           <Button variant="quiet" disabled={disabled} onClick={retry.onChangeModel}>换一个模型</Button>
@@ -157,9 +164,9 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
   return (
     <div className="conversation-turn">
       <UserBubble text={text} attachments={attachments} note={retry
-        ? <RetryNote retry={retry} disabled={disabled} onResend={status.kind === 'unsent' ? onResend : undefined} />
+        ? <RetryNote retry={retry} disabled={disabled} onResend={status.kind === 'unsent' || retry.replacement === 'ready' ? onResend : undefined} />
         : status.kind === 'unsent' && <div className="conversation-unsent" role="status"><Icon name="circle-alert" size={15} />未发送<Button variant="quiet" onClick={onResend}>重新发送</Button></div>} />
-      {status.kind !== 'unsent' && !retry?.onChangeModel && (
+      {status.kind !== 'unsent' && !retry?.replacement && !retry?.onChangeModel && (
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>

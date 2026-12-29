@@ -1,7 +1,18 @@
 import { modelProbeFailurePrefix } from '../relay-quota-failure'
 import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { ServiceFault } from './service-scope'
 import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode, type NativeChatQuotaContext } from './types'
+
+/** The model is still available. A fresh send can ask again without changing the draft. */
+export class DeepSeekGroupChoiceRequired extends ServiceFault {
+  constructor() {
+    super({
+      code: 'MODEL_TEMPORARILY_UNAVAILABLE', actionHint: 'choose-other-payment', retryable: false,
+      customerMessage: '还没有确认这段对话的付款分组，消息没有发出。请重新发送并选择分组。',
+    })
+  }
+}
 
 export function runtimeError(code: NativeChatErrorCode): NativeChatAdapterError {
   const safe = mapErrorToNativeChatError({ code })

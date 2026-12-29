@@ -3,6 +3,8 @@ import { staleAccountMessage, type AccountWorkGate, type QueuedAccountWork } fro
 import type { ActiveIdentityReader } from './active-identity'
 import type { OrcaAdapterLease, OrcaAdapterSiteId } from './adapters/orca'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
+import { deepSeekCatalogId, resolveOfferedDeepSeekModel } from './codex-model-catalog'
+import { deepSeekCodexModels, isDeepSeekCodexModel } from './deepseek-platform'
 import type { HarnessAccountStatus, HarnessAccountStore, HarnessBillingSource } from './harness-account-store'
 import { prepareHarnessDirectories, resolveHarnessDirectories } from './harness-directories'
 import type { HarnessRuntimeService } from './harness-runtime-service'
@@ -13,7 +15,6 @@ import { accountRealms, requireAccountRealm, requireRealmUserId, type RealmAccou
 import type { CredentialPersistence } from './safe-storage-backend'
 import type { RendererMessageTarget } from './system-service'
 
-const models = ['deepseek-flash', 'deepseek-v4-pro'] as const
 const providers = {
   'xingmang-account': 'xingmang-deepseek',
   'customer-own-credential': 'customer-deepseek',
@@ -252,7 +253,7 @@ export function createHarnessService(options: Options) {
     checkSource(source)
     if (source === 'customer-own-credential') {
       if (group != null) throw new Error('自带密钥不使用星芒分组')
-      return (await status(scope)).ownKeyConfigured ? [...models] : []
+      return (await status(scope)).ownKeyConfigured ? [...deepSeekCodexModels] : []
     }
     if (group == null) return []
     const name = groupName(group)
@@ -263,7 +264,8 @@ export function createHarnessService(options: Options) {
       if (!groups.some((item) => item.name === name)) return []
       const result = await chatCredentials.prepareGroup(name)
       scope.check()
-      return result.group === name ? models.filter((id) => result.models.includes(id)) : []
+      if (result.group !== name) return []
+      return deepSeekCodexModels.flatMap((id) => resolveOfferedDeepSeekModel(id, result.models) ?? [])
     })
   }
 
@@ -279,7 +281,7 @@ export function createHarnessService(options: Options) {
     return serialized(scope, () => store.getOwnKeyRevision(scope.owner, scope.isCurrent))
   }
 
-  function sessionAuthorization(scope: Scope, binding: HarnessBinding, model: string, revision: string | null) {
+  function sessionAuthorization(scope: Scope, binding: HarnessBinding, revision: string | null) {
     let revoked = false
     function check(): void {
       scope.check()
@@ -287,7 +289,7 @@ export function createHarnessService(options: Options) {
         throw new Error('本次 DeepSeek 授权已失效，请重新打开对话')
       }
     }
-    async function resolveCredential(): Promise<string> {
+    async function resolveCredential(model: string): Promise<string> {
       check()
       if (binding.source === 'customer-own-credential') {
         requireStorage()
@@ -314,13 +316,14 @@ export function createHarnessService(options: Options) {
   }
 
   async function launch<T>(lease: OrcaAdapterLease, request: HarnessChatRequest, start: (launch: HarnessChatLaunch) => Promise<T>) {
-    const { source, model, resume } = request
+    const { source, model: requested, resume } = request
     return queued(lease, async (scope, work) => {
       const binding = bind(scope, request)
-      if (!models.some((id) => id === model)) throw new Error('请选择可用的 DeepSeek 型号')
+      const catalogId = source === 'xingmang-account' ? deepSeekCatalogId(requested) : requested
+      if (!isDeepSeekCodexModel(catalogId)) throw new Error('请选择可用的 DeepSeek 型号')
       // 代号与密钥在同一份加密记录内。其他实例替换密钥后，运行中的会话不能改用新钥。
       const revision = source === 'customer-own-credential' ? await ownKeyRevision(scope) : null
-      const authorization = sessionAuthorization(scope, binding, model, revision)
+      const authorization = sessionAuthorization(scope, binding, revision)
       async function checkSourcePreference(): Promise<void> {
         if (!resume && (await status(scope)).source !== source) throw new Error('收费来源已更改，请重新确认')
         if (source === 'customer-own-credential' && await ownKeyRevision(scope) !== revision) {
@@ -334,7 +337,8 @@ export function createHarnessService(options: Options) {
           await checkSourcePreference()
           const available = await offered(scope, source, binding.group)
           authorization.check()
-          if (!available.includes(model)) throw new Error(source === 'customer-own-credential'
+          const model = resolveOfferedDeepSeekModel(catalogId, available)
+          if (!model) throw new Error(source === 'customer-own-credential'
             ? '请先配置自己的 DeepSeek 密钥' : '当前账号或分组没有这个 DeepSeek 型号')
           const dirs = await prepareHarnessDirectories({
             userDataPath: options.userDataPath, owner: scope.owner, source, isCurrent: scope.isCurrent,
@@ -351,7 +355,7 @@ export function createHarnessService(options: Options) {
               DSH_AGENTS_HOME: path.join(dirs.dshHome, '.agents'),
               DSH_TELEMETRY_DISABLED: '1',
             }),
-            resolveCredential: authorization.resolveCredential,
+            resolveCredential: () => authorization.resolveCredential(model),
             revoke: authorization.revoke,
           })
           authorization.check()

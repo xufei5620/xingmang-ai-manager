@@ -135,7 +135,7 @@ export function journal(
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
     details: {
-      nativeSessionId?: string; nativeTurnId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null
+      nativeSessionId?: string; nativeTurnId?: string; deepSeekGroupHash?: string; unopened?: boolean; reason?: ChatTurnStopReason | null
       progress?: boolean; requestSent?: boolean; answer?: string; failure?: ChatFailure; startedAt?: string
     } = {},
   ): Promise<void> {
@@ -152,6 +152,7 @@ export function journal(
         item.nativeSessionId = details.nativeSessionId
       } else if (status === 'accepted') {
         const { permissionMode } = keepPermission ? item : selection
+        if (details.deepSeekGroupHash) item.deepSeekGroupHash = details.deepSeekGroupHash
         Object.assign(item, selection, {
           permissionMode, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
           preview: previewOf(request.input.text) ?? item.preview,

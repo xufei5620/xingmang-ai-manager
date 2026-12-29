@@ -56,6 +56,44 @@ describe('native chat account model discovery', () => {
     expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
   })
 
+  it('counts both Flash names once per group without guessing between two payers', async () => {
+    const f = fixture()
+    const oldId = 'deepseek-v4-flash'
+    const id = 'deepseek-flash'
+    const lookup = (modelId: string) => f.resolveGroup({ providerId: 'dsh', lease: xm, modelId })
+    f.models.set('文字', ['deepseek-v4-pro', oldId, oldId, 'deepseek-v4-flash-other'])
+    expect(await f.listAccountModels(xm, 'dsh')).toEqual([oldId, 'deepseek-v4-pro'])
+    expect(await lookup(oldId)).toBe('文字')
+    f.models.set('文字', [oldId, id])
+    expect(await f.listAccountModels(xm, 'dsh')).toEqual([id])
+    f.models.set('文字', [oldId])
+    f.models.set('Plus', [id])
+    expect(await f.listAccountModels(xm, 'dsh')).toEqual([])
+    expect(await lookup(id)).toBeNull()
+    expect(await lookup(oldId)).toBeNull()
+    expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it('uses the subscribed group and its own Flash spelling across aliases', async () => {
+    const f = fixture(legacy)
+    const modelId = 'deepseek-v4-flash'
+    f.models.set('Plus', [modelId])
+    expect(await f.listAccountModels(legacy, 'dsh')).toEqual([modelId, 'deepseek-v4-pro'])
+    expect(await f.resolveGroup({ lease: legacy, providerId: 'dsh', modelId })).toBe('Plus')
+    expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it('requires exactly one payer for unbound history even with one active subscription across two Flash aliases', async () => {
+    const f = fixture(legacy)
+    const modelId = 'deepseek-v4-flash'
+    const request = { lease: legacy, providerId: 'dsh' as const, modelId, requireSingleDeepSeekGroup: true }
+    f.models.set('Plus', [modelId])
+    expect(await f.resolveGroup(request)).toBeNull()
+    f.models.set('文字', ['deepseek-v4-pro'])
+    expect(await f.resolveGroup(request)).toBe('Plus')
+    expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
   it('does not guess the default group if the recognized group is missing', async () => {
     const f = fixture()
     f.groups.splice(0, f.groups.length, { name: 'default' })
