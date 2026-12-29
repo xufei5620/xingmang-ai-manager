@@ -2242,6 +2242,28 @@ describe('billing and subscription requests', () => {
       expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: `stripe_${'0'.repeat(32)}` })]))).result.tradeNo).toBeNull()
     })
 
+    it('excludes a clearly different channel even beyond the order list display limit', async () => {
+      const other = wireOrder(9, { payment_method: ' '.repeat(70) + 'alipay', payment_provider: ' '.repeat(70) + 'epay' })
+      const { result } = await pay(ordersPage([wireOrder(7)]), ordersPage([other, wireOrder(8), wireOrder(7)]))
+      expect(result.tradeNo).toBe(refNo(8))
+      expect(parseTopupOrdersPage({ items: [other] }).orders[0]).toMatchObject({
+        paymentMethod: ' '.repeat(64), paymentProvider: ' '.repeat(64),
+      })
+    })
+
+    it('never picks a concurrent order when invisible characters split a channel, with random inputs', async () => {
+      await fc.assert(fc.asyncProperty(
+        fc.constantFrom('\u0000', '\u200b', '\u200d', '\u202e', '\u2060', '\ufe0f'),
+        fc.integer({ min: 0, max: 6 }), fc.boolean(),
+        async (hidden, index, reverse) => {
+          const name = 'stripe'.slice(0, index) + hidden + 'stripe'.slice(index)
+          const added = [wireOrder(9), wireOrder(8, { payment_method: name, payment_provider: 'unknown' })]
+          const { result } = await pay(ordersPage([]), ordersPage(reverse ? added.reverse() : added))
+          expect(result.tradeNo).toBeNull()
+        },
+      ))
+    })
+
     it('compares only the newest page when the account has more orders', async () => {
       const older = Array.from({ length: 100 }, (_, index) => wireOrder(200 - index, { status: 'success' }))
       const { result } = await pay(ordersPage(older, 150), ordersPage([wireOrder(201), ...older.slice(0, 99)], 151))
@@ -2293,6 +2315,11 @@ describe('billing and subscription requests', () => {
         () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: name, payment_provider: name }), wireOrder(7)]),
       ]),
       ['a new row whose channel is padded', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: ' ', payment_provider: ' Stripe ' }), wireOrder(7)])],
+      ['two zero-width channel fields', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '\u200b', payment_provider: '\u2060' }), wireOrder(7)])],
+      ['a split provider and no method', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: 'str\u200bipe' }), wireOrder(7)])],
+      ['a provider cut in the middle of its name', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: ' '.repeat(61) + 'stripe' }), wireOrder(7)])],
+      ['a method hidden beyond the display limit', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: ' '.repeat(70) + 'stripe', payment_provider: 'epay' }), wireOrder(7)])],
+      ['just one order with malformed channels', () => ordersPage([wireOrder(8, { payment_method: 'stripe\u200b', payment_provider: 'stripe\u200b' }), wireOrder(7)])],
       ['another page', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page: 2 })],
       ['another page size', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page_size: 10 })],
       ['a number too long to look up', () => ordersPage([wireOrder(8, { trade_no: `ref_${'8'.repeat(125)}` }), wireOrder(7)])],
