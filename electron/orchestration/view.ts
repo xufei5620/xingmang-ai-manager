@@ -140,8 +140,10 @@ function describeFiles(action: string, names: readonly string[]): string {
 
 function describeExecution(task: StoredTask): string | undefined {
   const record = task.execution
-  if (!record?.denied.length) return undefined
-  const { changed, deleted = [], uncertain, denied } = record
+  if (!record) return undefined
+  const { changed, deleted = [], uncertain } = record
+  const denied = [...record.denied, ...record.reviewDenied ?? []]
+  if (!denied.length) return undefined
   const files = describeFiles('已改动', changed) + describeFiles('已删除', deleted)
   const outcome = files || (uncertain ? '' : '没有修改文件。')
   return (record.previous ? '此前' : '本次') + outcome + (uncertain ? '部分文件改动未能核实。' : '') + denied.join('')
@@ -176,7 +178,7 @@ function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
     steps: buildSteps(task),
     artifact,
     resultSummary: task.resultSummary,
-    resultText: ready && !artifact ? task.resultText : undefined,
+    resultText: ready && !artifact?.exists ? task.resultText : undefined,
     executionNotice: describeExecution(task),
     customerNote: task.notes.at(-1) ?? null,
     reviews: task.reviews,

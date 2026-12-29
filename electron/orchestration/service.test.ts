@@ -886,6 +886,172 @@ describe('teamwork file queueing', () => {
 })
 
 describe('teamwork text results', () => {
+  it.each(['missing', 'truncated', 'wrong', 'late step', 'long preamble'])('retains the marked manuscript across messages with a %s ending', async (mode) => {
+    const world = create(behaveWell(plan({}), {
+      work({ sessionId, roundId, blockId, finishRaw }) {
+        const part = { type: 'text', sessionId, roundId } as const
+        if (mode === 'long preamble') world.emit({ ...part, messageId: 'intro', delta: '进度'.repeat(14_000) })
+        world.emit({ ...part, messageId: 'a', delta: '[XM正文]\n第一' })
+        world.emit({ ...part, messageId: 'a', delta: '段', afterTool: mode === 'late step' })
+        world.emit({ ...part, messageId: 'b', delta: '[XM正文]\n第二段' })
+        const mark = mode === 'missing' ? '' : mode === 'truncated' ? '\n[[XM-' + blockId.slice(0, 5)
+          : '\n[[XM-' + (mode === 'wrong' ? 'deadbeef' : blockId) + '\n{"summary":"交稿"}\nXM-' + blockId + ']]'
+        world.emit({ ...part, messageId: 'c', delta: '末段' + mark })
+        finishRaw('末段' + mark)
+      },
+    }))
+    await start(world)
+    const snapshot = await until(world, () => rounds(world, 'review').length > 0)
+    expect(snapshot.tasks[0].resultText).toBe('第一段\n第二段\n末段')
+    expect(rounds(world, 'review')[0].prompt).toContain('第一段\n第二段\n末段')
+  })
+
+  it('keeps a marked draft when an additional command is denied after delivery', async () => {
+    const world = create(behaveWell(plan({}), {
+      async work({ sessionId, roundId, request, finish }) {
+        const part = { type: 'text', sessionId, roundId } as const
+        world.emit({ ...part, messageId: 'a', delta: '[XM正文]\n开篇' })
+        world.emit({ ...part, messageId: 'b', delta: '结尾' })
+        await request({ kind: 'command', command: 'type notes.md' })
+        world.emit({ ...part, messageId: 'c', delta: '没有运行。', afterTool: true })
+        finish({ summary: '已写好' }, '没有运行。')
+      },
+    }))
+    await start(world)
+    const pending = await until(world, ({ approvals }) => approvals.length > 0)
+    unwrap(await world.domain.respondApproval({ teamworkId: pending.teamworkId, approvalId: pending.approvals[0].approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].executionNotice).toContain('未同意运行命令')
+    expect(done.tasks[0].resultText).toBe('开篇\n结尾')
+    expect(rounds(world, 'summary')[0].prompt).toContain('开篇\n结尾')
+  })
+
+  it('keeps an interrupted manuscript across stop, reopen and a tail-only continuation', async () => {
+    const paused = gate()
+    const world = create(behaveWell(plan({}), {
+      async work({ sessionId, roundId }) {
+        world.emit({ type: 'text', sessionId, roundId, messageId: 'a', delta: '[XM正文]\n    第一段' })
+        await paused.pass()
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await paused.reached
+    unwrap(await world.domain.stop({ teamworkId }))
+    paused.open()
+    await world.service.dispose()
+    const after = create(behaveWell(null, { work: (turn) => turn.finish({ summary: '已续写' }, '第二段') }))
+    const restored = await current(after)
+    expect(after.turns).toHaveLength(0)
+    unwrap(await after.domain.resume({ teamworkId, revision: restored.revision }))
+    const done = await until(after, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultText).toBe('    第一段\n第二段')
+    expect(rounds(after, 'work')[0].prompt).toContain('成品全文')
+    expect(rounds(after, 'work')[0].prompt).not.toMatch(/不要从头再来|不要重复做过的/)
+    expect(rounds(after, 'review')[0].prompt).toContain('    第一段\n第二段')
+  })
+
+  it('passes the original and partial revision to a replacement writer without leaking either to a stopped check', async () => {
+    const world = create(behaveWell(plan({}), {
+      work(turn) {
+        if (rounds(world, 'work').length === 1) return turn.finish({ summary: '前任摘要' }, '[XM正文]\n起初的定稿')
+        if (turn.providerId === 'grok') return turn.finishRaw('[XM正文]\n改后全文')
+        turn.say('[XM正文]\n修改到这里')
+        turn.fail('response-failed', true)
+      },
+      review: (turn) => turn.finish({ passed: rounds(world, 'work').length > 2, summary: '换个结尾' }),
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    unwrap(await world.domain.stop({ teamworkId }))
+    await world.service.reviewRunner.start({ taskId: teamworkId, reviewId: 'extra', providerId: 'deepseek', focusNote: '核对' })
+    await happens(() => rounds(world, 'review').length === 2)
+    expect.soft(rounds(world, 'review')[1].prompt).not.toMatch(/起初的定稿|修改到这里|前任摘要/)
+    const stopped = await current(world)
+    world.lost.add(rounds(world, 'work')[1].sessionId)
+    unwrap(await world.domain.resume({ teamworkId, revision: stopped.revision }))
+    const asking = await until(world, ({ tasks }) => tasks[0].decision?.kind === 'session-lost')
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: asking.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'grok' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    const prompt = rounds(world, 'work')[2].prompt
+    expect(prompt).toContain('起初的定稿')
+    expect(prompt).toContain('修改到这里')
+    expect(done.tasks[0]).toMatchObject({ resultText: '改后全文', resultSummary: '改后全文' })
+  })
+
+  it.each([true, false])('separates file chatter from the downstream text and keeps an unwritten draft (written: %s)', async (written) => {
+    const world = create(behaveWell(plan({ title: '落盘', writes: ['稿件.md'] }, { title: '后续', after: [1] }), {
+      async work(turn) {
+        if (titleOf(turn) === '后续') return turn.finish({ summary: '完成' }, '下游成果')
+        if (written) await writeFile(turn, '稿件.md', '文件内容')
+        turn.finish({ summary: '已处理' }, written ? '我去写个文件' : '未写入的正文')
+      },
+    }))
+    await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].artifact?.exists).toBe(written)
+    expect(done.tasks[0].resultText).toBe(written ? undefined : '未写入的正文')
+    for (const turn of [rounds(world, 'work')[1], ...rounds(world, 'review'), ...rounds(world, 'summary')]) {
+      expect(turn.prompt).not.toMatch(/我去写个文件|未写入的正文/)
+    }
+  })
+
+  it('sends completed text to the coordinator when the customer asks about it', async () => {
+    const world = create(behaveWell(plan({}), { work: (turn) => turn.finish({ summary: '写好了' }, '正文里的书名') }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'ask', text: '书名是什么？' }))
+    await happens(() => rounds(world, 'message').length > 0)
+    expect(rounds(world, 'message')[0].prompt).toContain('正文里的书名')
+  })
+
+  it('does not reuse the first summary for a replacement writer with no receipt or text', async () => {
+    const world = create(behaveWell(plan({}), {
+      work(turn) {
+        if (rounds(world, 'work').length === 1) return turn.finish({ summary: '旧说明' }, '初稿')
+        if (turn.providerId === 'grok') return turn.finishRaw('')
+        turn.fail('response-failed', true)
+      },
+      review: (turn) => turn.finish({ passed: rounds(world, 'work').length > 2, summary: '重写' }),
+    }))
+    const { teamworkId } = await start(world)
+    const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: broken.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'grok' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).not.toBe('旧说明')
+    expect(rounds(world, 'summary')[0].prompt).not.toMatch(/旧说明|初稿/)
+  })
+
+  it.each(['rewrite', 'review'])('keeps a new approved text visible after denial in a previous %s', async (mode) => {
+    const world = create(behaveWell(plan({}), {
+      async work(turn) {
+        const first = rounds(world, 'work').length === 1
+        if (mode === 'rewrite' && first) await turn.request({ kind: 'command', command: 'type notes.md' })
+        turn.finish({ summary: '完成' }, first ? '原稿' : '新版')
+      },
+      async review(turn) {
+        const first = rounds(world, 'review').length === 1
+        if (mode === 'review' && first) {
+          await turn.request({ kind: 'command', command: 'type notes.md' })
+          return turn.finishRaw('没有核对')
+        }
+        turn.finish({ passed: !first, summary: '说明' })
+      },
+    }))
+    world.control.providers = providers.map((provider) => ({ ...provider, readsByCommand: true }))
+    const { teamworkId } = await start(world)
+    const pending = await until(world, ({ approvals }) => approvals.length > 0)
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: pending.approvals[0].approvalId, choice: 'deny' }))
+    if (mode === 'review') {
+      const asking = await until(world, ({ tasks }) => tasks[0].status === 'needs-decision')
+      expect(asking.tasks[0].executionNotice).toContain('未同意')
+      unwrap(await world.domain.actOnTask({ teamworkId, revision: asking.revision, taskId: 't1', action: { kind: 'review-again', providerId: 'grok' } }))
+    }
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].reviews.at(-1)?.verdict).toBe('passed')
+    expect(done.tasks[0].resultText).toBe(mode === 'review' ? '原稿' : '新版')
+    expect(done.tasks[0].executionNotice).toBeUndefined()
+  })
+
   it('keeps progress, tool preambles and the final description out of the delivered text', async () => {
     const world = create(behaveWell(plan({}), {
       work({ sessionId, roundId, blockId, finishRaw }) {
