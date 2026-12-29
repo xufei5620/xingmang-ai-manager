@@ -157,6 +157,8 @@ async function installFakeHost(platform) {
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
+      // 跟主程序一样：从没选过型号时给空的，页面自己定下在售的默认那一款。
+      getDefaults: async ({ providerId }) => ok({ providerId, modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }),
       listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }), listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }) }),
     domains: {

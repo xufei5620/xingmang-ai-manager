@@ -53,7 +53,8 @@
 @media (max-width: 920px) {
   .purchase.topup { margin-inline: -20px; }
   .topup > .purchase-choices { padding-inline: 8px; }
-  .topup .purchase-methods > button { padding-inline: 8px; gap: 6px; }
+  /* 两种付款方式还排在一行，充值记录的标题才不会被挤出窗口。 */
+  .topup .purchase-methods > button { flex-basis: 8em; padding-inline: 8px; gap: 6px; }
 }
 @media (max-height: 555px) {
   .topup > .purchase-choices { padding-block: 8px; }
