@@ -50,7 +50,7 @@ async function bounds(locator: Locator) {
 }
 
 function agentsPage(tools: typeof agentTools) {
-  return <AgentsPage tools={tools} moreTools={[]} onOpenTool={noop} onInstall={noop} onInstallAll={noop}
+  return <AgentsPage platform="windows" tools={tools} moreTools={[]} onOpenTool={noop} onInstall={noop} onInstallAll={noop}
     onRetry={noop} onCancel={noop} onUpdate={noop} onReinstall={noop} onUninstall={noop} onLaunch={noop}
     onOpenInTerminal={noop} onRestart={noop} onRecheck={noop} onSourceChange={noop} onEnterOwnKey={noop}
     onModelChange={noop} onDriveChange={noop} onOpenLocation={noop} onShowBackups={noop} onSupport={noop} />

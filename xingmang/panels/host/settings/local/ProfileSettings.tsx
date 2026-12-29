@@ -71,7 +71,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
     refreshProfile()
   }, [refreshLocal, refreshProfile])
   const { avatar, imageUrl } = useAvatar(domains.avatars)
-  const [nameDraft, setNameDraft] = useSettingsDraft('display-name')
+  const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
   const checking = useLatestRequest()
   const [signOut, setSignOut] = useState<AccountTasks & { unsavedBoardCount: number }>()
@@ -138,12 +138,17 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         rememberPassword={capabilities.supportsRememberLogin ? remembered : undefined}
         clearingPassword={clearing.pending}
         onRename={capabilities.supportsDisplayNameUpdate ? async (displayName) => {
-          const result = await toAction(() => account.updateDisplayName({ displayName }))
-          if (result.ok) {
-            refresh()
-            showToast({ text: '昵称已修改' })
+          const finish = trackRename('昵称')
+          try {
+            const result = await toAction(() => account.updateDisplayName({ displayName }))
+            if (result.ok) {
+              refresh()
+              showToast({ text: '昵称已修改' })
+            }
+            return result
+          } finally {
+            finish()
           }
-          return result
         } : undefined}
         nameDraft={nameDraft}
         onNameDraftChange={(draft) => setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)}
