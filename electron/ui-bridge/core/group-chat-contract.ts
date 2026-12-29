@@ -136,6 +136,8 @@ export interface GroupChatMemberView {
 export interface GroupChatAdoptionView {
   readonly providerId: string
   readonly version: number
+  /** 只有采用时同轮的其他成员还没做完才有。 */
+  readonly stopOthersId?: string
 }
 
 /** 客户说的一句话，和它问了哪几家。 */
@@ -291,8 +293,10 @@ export interface GroupChatResumeInput {
 
 export interface GroupChatStopInput {
   readonly groupId: string
-  /** 不写就是全部停止。 */
+  /** 两项都没写才是全部停止。 */
   readonly providerId?: string
+  /** 只停这次采用时还没做完的同轮任务，不能跟 providerId 一起用。 */
+  readonly afterAdoption?: string
 }
 
 export interface GroupChatStopResult {

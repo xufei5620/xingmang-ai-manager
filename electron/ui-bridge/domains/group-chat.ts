@@ -39,7 +39,7 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
     cancelStart: { log: 'normal', input: group },
     followUp: { log: 'secret', input: checked(['groupId', 'clientRequestId', 'text', 'providerIds', 'references', 'attachments'], parseFollowUpInput) },
     resume: { log: 'normal', input: checked(['groupId', 'providerId', 'clientRequestId'], parseResumeInput) },
-    stop: { log: 'normal', input: checked(['groupId', 'providerId'], parseStopInput) },
+    stop: { log: 'normal', input: checked(['groupId', 'providerId', 'afterAdoption'], parseStopInput) },
     // 核对时已经照契约的样子重新拼过，这里只是把类型写回来。
     respond: { log: 'secret', input: checked(['groupId', 'providerId', 'response'], (value) => parseRespondInput(value) as GroupChatRespondInput) },
     readAnswers: { log: 'quiet-success', input: group },

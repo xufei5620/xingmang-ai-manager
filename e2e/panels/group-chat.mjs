@@ -8,9 +8,37 @@ function installGroupChatHost() {
   const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
   const groups = []
   window.groupStarts = []
+  const calls = window.groupActions = []
   const groupChat = service({
     subscribe: quiet,
-    getSnapshot: async () => ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 }),
+    getSnapshot: async () => {
+      if (location.search === '?adopt-others' && !groups.length) {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await sample()
+        const [group] = groupChatUndrawnFixtures.awaiting.groups
+        const claude = groupChatFixtures.done.groups[0].members.find(member => member.providerId === 'claude')
+        const codex = group.members.find(member => member.providerId === 'codex')
+        const pendingRequest = { ...codex.pendingRequest, approval: { ...codex.pendingRequest.approval, kind: 'command', files: [], command: 'ls', aiPurpose: '查看页面文件' } }
+        groups[0] ??= { ...group, members: [claude, { ...codex, pendingRequest, activity: '正在运行命令' }] }
+      }
+      return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
+    },
+    respond: async (input) => {
+      calls.push(input)
+      const [claude, codex] = groups[0].members
+      groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'running', activity: '已拒绝，等待 AI 回复', pendingRequest: null }] }
+      return ok(groups[0])
+    },
+    previewAdoption: async (input) => ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] }),
+    adopt: async () => {
+      groups[0] = { ...groups[0], adoption: { providerId: 'claude', version: 1, stopOthersId: '012345abcdef' } }
+      return ok(groups[0])
+    },
+    stop: async (input) => {
+      calls.push(input)
+      const [claude, codex] = groups[0].members
+      groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'stopped', pendingRequest: null, activity: null }] }
+      return ok({ group: groups[0], stopped: ['codex'], unconfirmed: [] })
+    },
     listMembers: async () => ok((await sample()).groupChatMembers),
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
     inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
@@ -40,6 +68,46 @@ function installGroupChatHost() {
 
 export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
+
+  check('a group approval identifies the task and adoption lets the customer stop only its peers', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html?adopt-others', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry').click()
+      const owner = page.locator('.group-chat-prompt-owner')
+      await owner.waitFor()
+      assert.match(await owner.textContent(), /Codex.*为花店制作官网/)
+      const prompt = page.getByRole('region', { name: 'Codex 待确认' })
+      await prompt.getByText('查看页面文件', { exact: false }).first().waitFor()
+      // 跟真实点击一样等过审批卡刚出现的半秒。
+      await page.waitForTimeout(550)
+      await prompt.getByRole('button', { name: '拒绝' }).click()
+      const codex = page.locator('.group-chat-card[data-provider="codex"]')
+      await codex.getByText('已拒绝，等待 AI 回复').waitFor()
+      const calls = () => page.evaluate(() => window.groupActions)
+      assert.equal((await calls())[0].response.decision, 'deny')
+      await page.getByRole('button', { name: '采用此版本', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: '写入', exact: true }).click()
+      const stop = page.locator('.xm-toast').getByRole('button', { name: '停下其他 AI' })
+      await stop.waitFor()
+      const undo = page.locator('.xm-toast').getByRole('button', { name: '撤销', exact: true })
+      assert.equal(await undo.isVisible(), true)
+      const [left, right] = await Promise.all([stop.boundingBox(), undo.boundingBox()])
+      assert.ok(left.x + left.width < right.x && right.x + right.width <= 960 && right.y + right.height <= 560)
+      assert.equal((await calls()).length, 1)
+      await stop.click()
+      await codex.getByText('已停止', { exact: true }).waitFor()
+      assert.deepEqual((await calls()).slice(1), [{ groupId: 'a1b2c3d4e5f6', afterAdoption: '012345abcdef' }])
+      await page.locator('.group-chat-card.featured[data-provider="claude"]').waitFor()
+    } finally {
+      await page.close()
+    }
+  })
 
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {

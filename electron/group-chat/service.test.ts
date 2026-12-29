@@ -6,6 +6,7 @@ import { createFakeNativeChatAdapter, type FakeNativeChatAdapter } from '../nati
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import { createChatDomain } from '../native-chat/service'
+import { commandReasons } from '../native-chat/service-interactive-commands'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { failure } from '../native-chat/service-scope'
 import { until } from '../until.test-support'
@@ -630,6 +631,49 @@ describe('project folder checks', () => {
 })
 
 describe('stopping', () => {
+  it('offers to stop only the unfinished peers of the adopted version and keeps their work', async () => {
+    const { groupId } = await startRunning()
+    const codex = port.last('codex')
+    port.emit(codex, { type: 'text', delta: '写到一半' })
+    port.emit(codex, { type: 'request-opened', request: { kind: 'permission', conversationId: codex.conversationId, requestId: 'first' }, writeTargets: null })
+    const file = path.join(port.workFolder('codex'), 'draft.txt')
+    fs.writeFileSync(file, '草稿')
+    port.finish('claude', { 'index.html': '花店' })
+    await untilStates(groupId, { claude: 'ready', codex: 'awaiting' })
+    const adopted = data(await adoptVersion(groupId, 'claude'))
+    const afterAdoption = adopted.adoption?.stopOthersId
+    expect(afterAdoption).toBeTruthy()
+    expect(port.stops).toEqual([])
+    expect(states(adopted)).toEqual({ dsh: 'running', codex: 'awaiting', claude: 'ready' })
+    const stopped = data(await service.stop({ groupId, afterAdoption }))
+    expect(stopped.stopped).toEqual(['dsh', 'codex'])
+    expect(stopped.group.members[1]).toMatchObject({ answer: '写到一半', state: 'stopped', pendingRequest: null })
+    expect(fs.readFileSync(file, 'utf8')).toBe('草稿')
+    expect(stopped.group.adoption).toEqual({ providerId: 'claude', version: 1 })
+    expect(port.stops).not.toContain(port.last('claude').conversationId)
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await untilStates(groupId, { codex: 'running' })
+    expect(data(await service.stop({ groupId, afterAdoption })).stopped).toEqual([])
+    expect(port.stops).toHaveLength(2)
+  })
+
+  it('never stops a different round or a new turn from an old adoption notice', async () => {
+    const { groupId } = await startRunning()
+    port.finish('claude', { 'index.html': '一' })
+    port.finish('dsh', { 'index.html': '二' })
+    await untilStates(groupId, { claude: 'ready', dsh: 'ready' })
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), providerIds: ['dsh'], text: '写下一版' }))
+    await untilStates(groupId, { dsh: 'running' })
+    const afterAdoption = data(await adoptVersion(groupId, 'claude')).adoption?.stopOthersId
+    expect(afterAdoption).toBeTruthy()
+    port.finish('codex', { 'index.html': '三' })
+    await untilStates(groupId, { codex: 'ready' })
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), providerIds: ['codex', 'claude'], text: '接着写' }))
+    await untilStates(groupId, { dsh: 'running', codex: 'running', claude: 'running' })
+    expect(data(await service.stop({ groupId, afterAdoption })).stopped).toEqual([])
+    expect(port.stops).toEqual([])
+  })
+
   it('stops one and leaves the others running', async () => {
     const { groupId } = await startRunning()
     const result = data(await service.stop({ groupId, providerId: 'codex' }))
@@ -851,6 +895,60 @@ describe('approvals', () => {
     expect(shown).toEqual([])
     expect(port.stops).toEqual([send.conversationId])
     expect(port.sends).toHaveLength(2)
+  })
+
+  it('replaces a denied command with the next progress and never grants a listing on its description alone', async () => {
+    const { chats, groupId } = await hostedApprovals(['codex'])
+    const [turn] = chats.turns
+    const command = 'ls -l'
+    const aiPurpose = '列出文件名和大小'
+    const showCommandReasons = commandReasons(command, aiPurpose)
+    expect(showCommandReasons).toEqual([])
+    const decision = turn.askApproval({ toolName: 'command', approval: { kind: 'command', command, aiPurpose, complete: true, showCommandReasons } })
+    const { pendingRequest } = (await untilStates(groupId, { codex: 'awaiting' })).members[0]
+    const response = { kind: 'permission', requestId: pendingRequest!.requestId, conversationId: turn.input.conversationId, decision: 'deny' }
+    const answered = data(await service.respond({ groupId, providerId: 'codex', response }))
+    expect(await decision).toEqual({ decision: 'deny' })
+    expect(answered.members[0]).toMatchObject({ activity: '已拒绝，等待 AI 回复', state: 'running', pendingRequest: null })
+    turn.text('换一种办法')
+    expect((await view(groupId)).members[0]).toMatchObject({ activity: '正在回复', answer: '换一种办法' })
+    turn.complete()
+  })
+
+  it('replaces the old command only after refusal succeeds and respects newer activity', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const send = port.last('codex')
+    const response = { kind: 'permission' as const, conversationId: send.conversationId, requestId: 'p', decision: 'deny' }
+    const answer = () => service.respond({ groupId, providerId: 'codex', response })
+    port.emit(send, { type: 'activity', label: '正在运行命令' })
+    port.emit(send, { type: 'request-opened', request: response, writeTargets: null })
+    const reply = vi.spyOn(port, 'respond').mockRejectedValueOnce(new GroupChatError('REQUEST_EXPIRED'))
+    expect(await answer()).toMatchObject({ ok: false })
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'awaiting', activity: '正在运行命令' })
+    expect(data(await answer()).members[0].activity).toBe('已拒绝，等待 AI 回复')
+    port.emit(send, { type: 'activity', label: '正在读取文件' })
+    expect((await view(groupId)).members[0].activity).toBe('正在读取文件')
+    port.emit(send, { type: 'request-opened', request: response, writeTargets: null })
+    reply.mockImplementationOnce(async () => {
+      port.emit(send, { type: 'request-resolved', requestId: 'p', confirmed: true })
+      port.emit(send, { type: 'activity', label: '正在搜索' })
+    })
+    expect(data(await answer()).members[0].activity).toBe('正在搜索')
+  })
+
+  it.each(['reply', 'command'])('does not let a late refusal overwrite a new %s', async (next) => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const send = port.last('codex')
+    const response = { kind: 'permission' as const, conversationId: send.conversationId, requestId: 'first', decision: 'deny' }
+    port.emit(send, { type: 'activity', label: '正在运行命令' })
+    port.emit(send, { type: 'request-opened', request: response, writeTargets: null })
+    vi.spyOn(port, 'respond').mockImplementationOnce(async () => {
+      port.emit(send, { type: 'request-resolved', requestId: 'first', confirmed: true })
+      if (next === 'reply') port.emit(send, { type: 'text', delta: '先说明情况' })
+      else port.emit(send, { type: 'activity', label: '正在运行命令' })
+    })
+    const answered = data(await service.respond({ groupId, providerId: 'codex', response }))
+    expect(answered.members[0].activity).toBe(next === 'reply' ? '正在回复' : '正在运行命令')
   })
 
   it('answers writes inside the own copy, refuses other places, and shows the rest', async () => {

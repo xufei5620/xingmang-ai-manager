@@ -201,6 +201,10 @@ export function parseResumeInput(value: unknown): GroupChatResumeInput {
 
 export function parseStopInput(value: unknown): GroupChatStopInput {
   const input = record(value)
+  if (input.afterAdoption !== undefined) {
+    if (input.providerId !== undefined) return fail()
+    return { groupId: parseGroupId(input.groupId), afterAdoption: parseGroupId(input.afterAdoption) }
+  }
   return { groupId: parseGroupId(input.groupId), ...(input.providerId === undefined ? {} : { providerId: providerId(input.providerId) }) }
 }
 
