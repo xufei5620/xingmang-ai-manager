@@ -80,6 +80,7 @@ function ConversationVisit(props: HostConversationProps) {
     const missing = (item ? chat.heldMissing(item) : view?.outgoingMissing) ?? []
     const needsImage = missing.some(isMissingImage)
     return {
+      order: chat.retryOrder(id, item),
       missing: describeMissing(missing),
       onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,

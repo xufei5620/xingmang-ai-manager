@@ -593,6 +593,96 @@ describe('words that were not sent', () => {
     }
   })
 
+  it('never clears the last saved words on the way to a refused send when the shelf is full', async () => {
+    const id = 'talk-1'
+    const original = { conversationId: id, text: '再做一张表' }
+    const { session, stored, handed, saveDraft, sendMessage, view } = await openWithDrafts([original])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    saveDraft.mockImplementation(async draft => uiOk(draft.unconfirmedText || draft.continuation
+      ? { kept: false, problem: 'no-room' as const } : { kept: true }))
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.send(id)
+    await settle()
+    expect(view(id)?.outgoing?.status).toMatchObject({ code: 'CONVERSATION_IN_USE' })
+    expect(handed).toEqual([
+      { conversationId: id, text: '', unconfirmedText: original.text },
+      { conversationId: id, text: '', continuation: expect.objectContaining({ retryText: original.text }) },
+      original,
+    ])
+    expect(session.hasUnsentWords()).toBe(true)
+  })
+
+  it('never rolls a late no-room reply back over the next draft', async () => {
+    const id = 'talk-1'
+    const { session, stored, saveDraft, handed, sendMessage } = await openWithDrafts([{ conversationId: id, text: '第一句' }])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    let refuse!: () => void
+    saveDraft.mockResolvedValueOnce(uiOk({ kept: true })).mockReturnValueOnce(new Promise(resolve => {
+      refuse = () => resolve(uiOk({ kept: false, problem: 'no-room' }))
+    }))
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.send(id)
+    await settle()
+    session.setText(id, '第二句')
+    refuse()
+    await settle()
+    expect(handed.at(-1)).toMatchObject({ text: '第二句', continuation: { retryText: '第一句' } })
+  })
+
+  it('saves the next draft as soon as a retry is accepted even when reloading history stalls', async () => {
+    const id = 'talk-1'
+    const getConversation = vi.fn(async () => uiOk(createFakeConversation(id)))
+    const { session, sendMessage, handed, view, sent } = await openWithDrafts([{
+      conversationId: id, text: '接着写', continuation: { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '第一句' },
+    }], { getConversation })
+    session.open(id)
+    await settle()
+    getConversation.mockReturnValueOnce(new Promise(() => undefined))
+    sendMessage.mockImplementationOnce(async input => accepted(input, 'first'))
+    session.resend(id)
+    await settle()
+    expect(sent).toHaveLength(1)
+    expect(getConversation).toHaveBeenCalledTimes(2)
+    expect(view(id)?.outgoing).toBeUndefined()
+    expect(handed.at(-1)).toEqual({ conversationId: id, text: '接着写' })
+    session.resend(id)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('retires an accepted retry before and after paging back to its question', async () => {
+    const id = 'talk-1'
+    const question = createFakeMessage('new:user', 'new', 'user', '再整理一次')
+    const replies = Array.from({ length: 100 }, (_, i) => createFakeMessage('answer-' + i, 'new', 'assistant', '回复'))
+    const getConversation = vi.fn(async () => uiOk(createFakeConversation(id)))
+    const { session, sendMessage, sent, handed, view } = await openWithDrafts([], { getConversation })
+    session.open(id)
+    await settle()
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText(id, question.content)
+    session.send(id)
+    await settle()
+    session.setText(id, '下一句')
+    sendMessage.mockImplementationOnce(async input => accepted(input, 'new'))
+    getConversation.mockResolvedValueOnce(uiOk(createFakeConversation(id, {
+      historyPagination: { hasEarlier: true, nextBeforeMessageId: replies[0].messageId }, messages: replies,
+    }))).mockResolvedValueOnce(uiOk(createFakeConversation(id, { messages: [question] })))
+    session.resend(id)
+    await settle()
+    expect(view(id)?.detail?.messages).toHaveLength(100)
+    expect.soft(view(id)?.outgoing).toBeUndefined()
+    expect.soft(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+    await session.loadEarlier(id)
+    expect(view(id)?.detail?.messages[0]).toEqual(question)
+    expect.soft(view(id)?.outgoing).toBeUndefined()
+    expect.soft(handed.at(-1)).toEqual({ conversationId: id, text: '下一句' })
+    session.resend(id)
+    expect(sent).toEqual([sent[0], sent[0]])
+  })
+
   it.each([true, false])('checks the receipt when an occupied retry pushes the same question off the page (accepted: %s)', async confirmed => {
     const id = 'talk-1'
     const before = [
@@ -1197,6 +1287,33 @@ describe('words that were not sent', () => {
       expect(session.getState().homeMissing).toEqual([skill])
       expect(await session.sendFromHome()).toBeUndefined()
       expect(createConversation).not.toHaveBeenCalled()
+    })
+
+    it.each([true, false])('preserves a shared skill on the next draft only if it was selected for both questions (both: %s)', async both => {
+      const id = 'talk-1'
+      const original = { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '做第一周', retryExtras: [skill] } as const
+      const { session, stored, handed, sent, view } = await openWithChoices([{
+        conversationId: id, text: '做第二周', extras: both ? [skill] : undefined, continuation: original,
+      }])
+      stored.set(id, createFakeConversation(id))
+      session.open(id)
+      await settle()
+      session.toggleSkill(id, skill.name)
+      session.resend(id)
+      await settle()
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ text: original.retryText, skillIds: [skill.name] })
+      expect(view(id)?.text).toBe('做第二周')
+      expect(handed.at(-1)?.extras).toEqual(both ? [skill] : undefined)
+      const reopened = await openWithChoices([handed.at(-1)!])
+      reopened.stored.set(id, createFakeConversation(id))
+      reopened.session.open(id)
+      await settle()
+      reopened.session.send(id)
+      expect(reopened.sent).toHaveLength(both ? 0 : 1)
+      session.send(id)
+      expect(sent[1].text).toBe('做第二周')
+      expect(sent[1].skillIds).toEqual(both ? [skill.name] : undefined)
     })
 
     it('does not lose the blocked question when the next draft has only a skill name', async () => {
@@ -2540,6 +2657,85 @@ describe('attachments', () => {
     await session.reselectRetryAttachments(id)
     session.resend(id)
     expect(sent[0]?.attachments?.map(file => file.attachmentId)).toEqual(['file-1', 'second', 'report'])
+  })
+
+  it('does not send two files in an inferred order when their saved names were shortened to the same prefix', async () => {
+    const id = 'talk-1'
+    const prefix = '图'.repeat(120)
+    const files = ['乙', '甲'].map(label => ({ ...picture, attachmentId: label, name: prefix + label + '.png' }))
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: {
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '先原图再修改图',
+          retryExtras: files.map(() => ({ kind: 'attachment' as const, name: prefix })),
+        },
+      }] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: files, limits }),
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id)
+    expect(view(id)?.outgoingAttachments).toEqual(files)
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    const stale = session.retryOrder(id)!
+    stale.onReset()
+    await session.reselectRetryAttachments(id)
+    stale.onConfirm()
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    session.retryOrder(id)!.onConfirm()
+    expect(sent).toHaveLength(0)
+    session.resend(id)
+    expect(sent[0].attachments).toEqual(files)
+    expect(view(id)?.text).toBe('下一句')
+  })
+
+  it('keeps distinct files in place and rejects ambiguous or stale picks for a single retry position', async () => {
+    const id = 'talk-1'
+    const name = '照片.png'
+    const first = { ...picture, attachmentId: 'first', name }
+    const second = { ...first, attachmentId: 'second' }
+    const report = { ...picture, attachmentId: 'report', name: '说明.txt', kind: 'text' as const, mimeType: 'text/plain' }
+    const batch = [{ ...second, attachmentId: 'b' }, { ...first, attachmentId: 'a' }, report]
+    const wrong = { ...picture, attachmentId: 'wrong', name: '其他.png' }
+    const extra = { ...first, attachmentId: 'extra' }
+    const picks = [batch, [], [wrong], [first], [second, extra], [second]]
+    const removed: string[] = []
+    const { session, stored, sent, view } = await openWithPicture({
+      listDrafts: async () => uiOk({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [{
+        conversationId: id, text: '下一句', continuation: {
+          ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '按顺序处理',
+          retryExtras: [first, report, second].map(({ name }) => ({ kind: 'attachment' as const, name })),
+        },
+      }] }),
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+      removeAttachment: async ({ attachmentId }) => {
+        removed.push(attachmentId)
+        return uiOk({ attachmentId, removed: true as const })
+      },
+    })
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.reselectRetryAttachments(id)
+    expect(view(id)?.outgoingAttachments).toEqual([report])
+    const stale = session.retryOrder(id)!
+    for (const position of [1, 1, 1, 3, 3]) {
+      expect(session.retryOrder(id)?.nextPosition).toBe(position)
+      await session.reselectRetryAttachments(id)
+    }
+    expect(removed).toEqual(['b', 'a', 'wrong', 'second', 'extra'])
+    stale.onReset()
+    stale.onConfirm()
+    session.resend(id)
+    expect(sent).toHaveLength(0)
+    session.retryOrder(id)!.onConfirm()
+    expect(sent).toHaveLength(0)
+    session.resend(id)
+    expect(sent[0].attachments).toEqual([first, report, second])
+    expect(view(id)?.text).toBe('下一句')
   })
 
   it('does not guess between two files with the same name when retrying a restored question', async () => {

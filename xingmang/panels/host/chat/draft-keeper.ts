@@ -181,6 +181,18 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     }
     const saved = await chat.saveDraft({ owner, conversationId: id, ...(tooLong ? short : words), ...parts }).catch(() => undefined)
     if (tooLong || handed.get(id) !== entry) return
+    // 普通草稿刚转成待核对，随后明确被占用挡下。若带上重试选项就放不下，
+    // 把原话和名字放回普通草稿。没拿到明确结果或另有新稿时绝不能这样做。
+    const retry = words.continuation
+    const pending = before?.words
+    let restored = false
+    if (saved?.ok && saved.data.problem === 'no-room' && retry?.retryText && !words.text && !words.extras?.length
+      && pending?.unconfirmedText === retry.retryText && !pending.continuation && !pending.text && !pending.extras?.length) {
+      const original = toWords(retry.retryText, retry.retryExtras ?? noExtras)
+      const result = await chat.saveDraft({ owner, conversationId: id, ...original, ...(words.heldQuestions && { heldQuestions: words.heldQuestions }) }).catch(() => undefined)
+      if (handed.get(id) !== entry) return
+      restored = !!result?.ok && result.data.kept
+    }
     const lost = !saved?.ok || !saved.data.kept
     handed.set(id, { ...entry, pending: false, lost })
     // 刚点了发送、只有那一句没记下的不说：它还在屏幕上，说了像是没发成。
@@ -190,7 +202,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       if (typed && !toldNotWritten) notify(notWrittenMessages[saved.data.cause ?? 'unknown'])
       toldNotWritten ||= typed
     } else if (saved?.ok) {
-      if (lost && !entry.lost) notify(noRoomMessage)
+      if (lost && !entry.lost) notify(restored ? '草稿空间不足，已保留原话。重开后请核对模型和权限再发送' : noRoomMessage)
       // 清掉一段不用占地方，短的一段也可能正好写得下。都写进去了才算好了，不然隔一会儿就说一遍。
       if (typed && !lostSomething()) toldNotWritten = false
     } else if (saved?.error.code === 'INVALID_INPUT' && words.heldQuestions?.length && !entry.lost) {

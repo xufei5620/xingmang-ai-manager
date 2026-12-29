@@ -1,10 +1,10 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatDomainService } from '../ui-bridge/core/chat-contract'
+import type { ChatDomainService, ChatSelectAttachmentsResult } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { failure, take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
-import { take } from './service-scope'
 
 // The real home page state on top of the real chat service and real files.
 
@@ -15,6 +15,11 @@ interface Screen {
   sendFromHome(): Promise<string | undefined>
   open(id: string): void
   setText(id: string, text: string): void
+  send(id: string): void
+  addAttachments(id: string, source: 'dialog'): Promise<void>
+  reselectRetryAttachments(id: string): Promise<void>
+  retryOrder(id: string): { onConfirm(): void } | undefined
+  resend(id: string): void
   getState(): {
     readonly homeText: string
     readonly choices: Readonly<Record<string, unknown>>
@@ -88,6 +93,121 @@ describe('words that were typed and not sent', () => {
     cleared.signIn(home)
     await ready(cleared)
     expect(cleared.getState().homeText).toBe('')
+  })
+
+  it.each(['png', 'txt'])('requires individual picks when the attachment service shortens both %s names identically', async extension => {
+    const [first, second] = ['甲', '乙'].map(label => path.resolve('a'.repeat(120) + label + '.' + extension))
+    const picks = [[first, second], [second, first], [first], [second]]
+    const files = extension === 'txt' ? [Buffer.from('第一份'), Buffer.from('第二份')] : [
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),
+    ]
+    const read = (file: string) => files[file === first ? 0 : 1]
+    const { chat, create, build, operations } = fixture({ defaultScript: { completionText: '收到' } }, {
+      attachments: {
+        codec: { decode: () => null },
+        pickFiles: async () => picks.shift() ?? [],
+        inspectFile: async (file, length) => ({ size: read(file).length, head: read(file).subarray(0, length) }),
+        readLocalFile: async file => read(file),
+        readClipboardImage: async () => null, readClipboardFiles: async () => [],
+      },
+    })
+    const id = await create()
+    const before = await openScreen({ ...chat, sendMessage: async () => ({ ok: false, error: failure('CONVERSATION_IN_USE') }) })
+    before.signIn(home)
+    before.open(id)
+    await ready(before)
+    await vi.waitFor(() => expect(before.getState().conversations[id]?.status).toBe('ready'))
+    await before.addAttachments(id, 'dialog')
+    before.setText(id, '按顺序对比')
+    before.send(id)
+    await vi.waitFor(() => expect(before.getState().conversations[id]?.outgoing).toMatchObject({ status: { code: 'CONVERSATION_IN_USE' } }))
+    before.setText(id, '下一句')
+    await chat.dispose()
+    before.signIn(null)
+
+    const restarted = build()
+    const selections: ChatSelectAttachmentsResult[] = []
+    const sendMessage = vi.fn(restarted.sendMessage)
+    const screen = await openScreen({
+      ...restarted, sendMessage,
+      async selectAttachments(input) {
+        const result = await restarted.selectAttachments(input)
+        selections.push(take(result))
+        return result
+      },
+    })
+    screen.signIn(home)
+    screen.open(id)
+    await ready(screen)
+    await vi.waitFor(() => expect(screen.getState().conversations[id]).toMatchObject({ status: 'ready', text: '下一句', outgoing: { text: '按顺序对比' } }))
+    await screen.reselectRetryAttachments(id)
+    const reversed = selections[0].added
+    expect(reversed).toHaveLength(2)
+    expect(reversed[0].name).toBe(reversed[1].name)
+    expect(reversed[0].name).toHaveLength(120)
+    expect(reversed[0].sizeBytes).toBe(reversed[1].sizeBytes)
+    screen.retryOrder(id)!.onConfirm()
+    screen.resend(id)
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await screen.reselectRetryAttachments(id)
+    await screen.reselectRetryAttachments(id)
+    expect(selections.map(result => result.added.length)).toEqual([2, 1, 1])
+    const chosen = [selections[1].added[0], selections[2].added[0]]
+    screen.resend(id)
+    screen.retryOrder(id)!.onConfirm()
+    expect(sendMessage).not.toHaveBeenCalled()
+    screen.resend(id)
+    screen.resend(id)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(await sendMessage.mock.results[0].value).toMatchObject({ ok: true, data: { accepted: true } })
+    expect(operations.flatMap(op => op.getCalls().sendMessage)).toMatchObject([{ attachments: chosen }])
+    expect(screen.getState().conversations[id]?.text).toBe('下一句')
+  })
+
+  it.each(['CONVERSATION_IN_USE', 'SEND_UNCONFIRMED'] as const)('recovers the full sentence after %s with a full draft folder', async code => {
+    const { chat, create, build, store } = fixture()
+    const owner = { siteId: account.siteId, userId: account.userId }
+    const id = await create()
+    const text = '再做一张表'
+    const drafts = [{ conversationId: id, text }]
+    for (let i = 0; i < 13; i++) drafts.push({ conversationId: 'other-' + i, text: '字'.repeat(200_000) })
+    const last = { conversationId: 'last', text: '' }
+    drafts.push(last)
+    await store.update(account, index => {
+      for (const { conversationId } of drafts.slice(1)) index.conversations.push({ ...index.conversations[0], conversationId })
+    })
+    const bytes = drafts.reduce((sum, draft) => sum + Buffer.byteLength(JSON.stringify({ version: 1, draft })) + 1, 0)
+    const left = 8 * 1024 * 1024 - bytes - (code === 'CONVERSATION_IN_USE' ? 18 : 0)
+    last.text = '字'.repeat(Math.floor(left / 3)) + 'x'.repeat(left % 3)
+    for (const result of await Promise.all(drafts.map(draft => chat.saveDraft({ ...draft, owner })))) {
+      expect(take(result)).toEqual({ kept: true })
+    }
+    const sendMessage = vi.fn<ChatDomainService['sendMessage']>(async () => ({ ok: false, error: failure(code) }))
+    const screen = await openScreen({ ...chat, sendMessage })
+    screen.signIn(home)
+    screen.open(id)
+    await vi.waitFor(() => expect(screen.getState().conversations[id]).toMatchObject({ status: 'ready', text }), { timeout: 5000 })
+    screen.send(id)
+    await vi.waitFor(() => expect(screen.getState().conversations[id]?.outgoing).toMatchObject({ text, status: { code } }))
+    await chat.dispose()
+    screen.signIn(null)
+    const restarted = build()
+    const again = await openScreen({ ...restarted, sendMessage })
+    again.signIn(home)
+    again.open(id)
+    const recovered = code === 'CONVERSATION_IN_USE'
+      ? { text, outgoing: undefined }
+      : { text: '', outgoing: { text, status: { code: 'SEND_UNCONFIRMED' } } }
+    await vi.waitFor(() => {
+      const view = again.getState().conversations[id]
+      expect(view?.status).toBe('ready')
+      expect(view?.text || view?.outgoing).toBeTruthy()
+    }, { timeout: 5000 })
+    expect(again.getState().conversations[id]).toMatchObject(recovered)
+    expect(take(await restarted.listDrafts()).drafts).toHaveLength(15)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
   })
 
   it('are there again after signing out and after a restart, for the same person only, and gone once sent', async () => {
