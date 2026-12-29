@@ -1327,6 +1327,8 @@ export interface ChatDraft {
   /** null 是首页的输入框。 */
   readonly conversationId: string | null
   readonly text: string
+  /** 仅首页恢复时两段合起来超长才有。原稿仍在 text，另存的新字与原稿之间显示一个换行。 */
+  readonly homeOverflow?: string
   /** `text` 当时带着的。没有就不写。 */
   readonly extras?: readonly ChatDraftExtra[]
   /** 已经交出去、说不准到没到的那一句。没有就不写。 */
@@ -1347,6 +1349,8 @@ export interface ChatDraftsSnapshot {
   readonly owner: ChatDraftOwner
   /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
   readonly maxTextLength: number
+  /** 旧主程序不收第二段，不能拿空稿替代。 */
+  readonly supportsHomeOverflow?: boolean
   readonly drafts: readonly ChatDraft[]
   /** 文件被占用或剩余容量不够读全的那几段，null 是首页。读到以前不要交那一处的新字，免得盖掉。没有就不写。 */
   readonly unread?: readonly (string | null)[]

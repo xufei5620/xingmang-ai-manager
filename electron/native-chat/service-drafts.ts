@@ -123,9 +123,10 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft): Entry {
+function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft): Entry {
   const draft: ChatDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
+    ...(homeOverflow !== undefined && { homeOverflow }),
     ...(continuation && { continuation: packContinuation(continuation) }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
     ...(unconfirmedText ? {
@@ -138,6 +139,8 @@ function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras
 
 /** A conversation does not list its folder. One where something has been typed since was not just begun when the app was killed. */
 function hasArrived(typed: ChatDraft, { text, unconfirmedText, unconfirmedExtras }: ChatDraft): boolean {
+  // A matching first part cannot account for the separate words typed offline.
+  if (typed.homeOverflow !== undefined) return false
   function listOf(extras: ChatDraft['extras']): string {
     return JSON.stringify((extras ?? []).flatMap(({ kind, name }) => kind === 'folder' ? [] : [[kind, name]]).sort())
   }
@@ -192,12 +195,15 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
 
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
+  const { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
+  if (homeOverflow !== undefined && (conversationId !== null || !isText(homeOverflow) || !text.trim() || !homeOverflow.trim()
+    || text.trimEnd().length + 1 + homeOverflow.length <= maximumTextLength
+    || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) return null
   if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
   if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -602,14 +608,14 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
       const index = await store.read(lease).catch(() => null)
       const gone = index ? found.drafts.flatMap(({ conversationId: id }) => id !== null && !index.conversations.some(({ conversationId }) => conversationId === id) ? [id] : []) : []
       if (gone.length) await drafts.forget(owner, gone)
-      return { ...found, owner, maxTextLength: maximumTextLength, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
+      return { ...found, owner, maxTextLength: maximumTextLength, supportsHomeOverflow: true, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
     }),
     // Goes by whose words they are and not by the login of the moment. Somebody
     // whose login has run out is still typing into their own page; once another
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

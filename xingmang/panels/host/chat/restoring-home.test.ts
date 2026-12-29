@@ -17,7 +17,7 @@ function readingLogin(siteId: 'xm' | 'api' = 'xm'): AccountSessionSnapshot {
   return { ...session, capabilities: { ...session.capabilities, accountKind: siteId === 'api' ? 'legacy' : 'xingmang' } }
 }
 
-async function start(initial = offline(), maxTextLength = 200) {
+async function start(initial = offline(), maxTextLength = 200, supportsHomeOverflow = false) {
   const draftOwner = initial.capabilities.accountKind === 'legacy' ? { ...owner, siteId: 'api' as const } : owner
   const reads: Array<(drafts: readonly ChatDraft[]) => void> = []
   const listDrafts = vi.fn(() => new Promise<readonly ChatDraft[]>(resolve => { reads.push(resolve) }))
@@ -26,7 +26,7 @@ async function start(initial = offline(), maxTextLength = 200) {
     account: { getSession: async () => uiOk(initial) },
     chat: {
       selectAttachments: async () => uiOk({ canceled: false, added: [picture], limits: createFakeCatalog([]).attachmentLimits }),
-      listDrafts: async () => uiOk({ owner: draftOwner, maxTextLength, drafts: await listDrafts() }),
+      listDrafts: async () => uiOk({ owner: draftOwner, maxTextLength, supportsHomeOverflow, drafts: await listDrafts() }),
       saveDraft,
     },
   })
@@ -47,6 +47,76 @@ async function start(initial = offline(), maxTextLength = 200) {
 }
 
 describe('home while restoring the saved login', () => {
+  it('keeps offline words separately at the limit, including later edits, and collapses them once they fit', async () => {
+    const { chat, host, change, saveDraft, notify, answer } = await start(offline(), 8, true)
+    const text = '上次写的六字'
+    chat.setHomeText('新字')
+    change(createFakeSession())
+    answer([{ conversationId: null, text }])
+    await settle()
+    const home = { owner, conversationId: null, text, extras }
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ ...home, homeOverflow: '新字' })
+    expect(chat.hasUnsentWords()).toBe(false)
+    chat.setHomeText(text + '\n新字\n后来补的')
+    change(createFakeSession({ revision: 2 }))
+    await settle()
+    expect(saveDraft).toHaveBeenCalledTimes(2)
+    expect(saveDraft).toHaveBeenLastCalledWith({ ...home, homeOverflow: '新字\n后来补的' })
+    expect(notify).not.toHaveBeenCalled()
+    chat.setHomeText(text.slice(1) + '\n新字')
+    await settle()
+    expect(saveDraft).toHaveBeenLastCalledWith({ ...home, text: text.slice(1) + '\n新字' })
+    host.dispose()
+  })
+
+  it('reopens a split draft once, keeps the last saved parts on overflow and allows explicit clearing', async () => {
+    const { chat, host, change, saveDraft, notify, answer } = await start(offline(), 8, true)
+    const text = '原'.repeat(8)
+    const homeOverflow = '新'.repeat(8)
+    chat.setHomeText('')
+    change(createFakeSession())
+    const saved = { conversationId: null, text, homeOverflow, extras }
+    answer([saved])
+    await settle()
+    const merged = text + '\n' + homeOverflow
+    expect(chat.getState().homeText).toBe(merged)
+    expect(saveDraft).not.toHaveBeenCalled()
+    chat.setHomeText(merged + '字')
+    await settle()
+    expect(chat.hasUnsentWords()).toBe(true)
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('太长'))
+    expect(saveDraft).not.toHaveBeenCalled()
+    chat.setHomeText(merged.slice(0, -1))
+    await settle()
+    expect(saveDraft).toHaveBeenLastCalledWith({ owner, ...saved, homeOverflow: homeOverflow.slice(0, -1) })
+    expect(chat.hasUnsentWords()).toBe(false)
+    chat.setHomeText('')
+    await settle()
+    expect(saveDraft).toHaveBeenLastCalledWith({ owner, conversationId: null, text: '', extras })
+    host.dispose()
+  })
+
+  it('retries the complete split draft on renewal and preserves the original line endings', async () => {
+    const { chat, host, change, saveDraft, notify, answer } = await start(offline(), 8, true)
+    const text = '原'.repeat(6) + '\r\n'
+    chat.setHomeText('新字')
+    saveDraft.mockResolvedValueOnce(uiOk({ kept: false, problem: 'not-written' }))
+    change(createFakeSession())
+    answer([{ conversationId: null, text }])
+    await settle()
+    expect(chat.hasUnsentWords()).toBe(true)
+    expect(notify).toHaveBeenCalledOnce()
+    change(createFakeSession({ revision: 2 }))
+    await settle()
+    const input = { owner, conversationId: null, text, homeOverflow: '新字', extras }
+    expect(saveDraft.mock.calls).toEqual([[input], [input]])
+    expect(chat.hasUnsentWords()).toBe(false)
+    chat.setHomeText('改了原来的字\n新字')
+    await settle()
+    expect(saveDraft).toHaveBeenLastCalledWith({ ...input, text: '改了原来的字' })
+    host.dispose()
+  })
+
   it('leaves the saved draft intact while the merged text is too long and saves as soon as it fits', async () => {
     const { chat, host, change, saveDraft, notify, answer } = await start(offline(), 200_000)
     const saved = '原'.repeat(199_998)

@@ -2738,7 +2738,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       const { siteId, userId } = lease
-      return uiOk({ owner: { siteId, userId }, maxTextLength: 200_000, drafts: structuredClone([...drafts.get(accountSlot(lease))?.values() ?? []]) })
+      return uiOk({ owner: { siteId, userId }, maxTextLength: 200_000, supportsHomeOverflow: true, drafts: structuredClone([...drafts.get(accountSlot(lease))?.values() ?? []]) })
     },
 
     async saveDraft({ owner, ...draft }) {

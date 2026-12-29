@@ -740,6 +740,21 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('allows one bounded extra part only on a merged home draft', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '原'.repeat(200_000), homeOverflow: '新'.repeat(200_000) }
+    await expect(run(draft)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledExactlyOnceWith(draft)
+    for (const change of [
+      { conversationId: 'conv-1' }, { text: '' }, { homeOverflow: 1 }, { homeOverflow: ' ' },
+      { text: '短', homeOverflow: '稿' }, { unconfirmedExtras: [] }, { unconfirmedRepeats: 1 },
+      { text: draft.text + '字' }, { homeOverflow: draft.homeOverflow + '字' }, { unconfirmedText: '发送中' },
+    ]) await expect(run({ ...draft, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledOnce()
+    fixture.dispose()
+  })
+
   it('only passes bounded continuation choices on a conversation draft', async () => {
     const fixture = createBridgeFixture()
     const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
