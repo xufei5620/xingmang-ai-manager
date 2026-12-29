@@ -54,7 +54,8 @@ export default function register({ check, open, visit }) {
       assert.ok(await selected.isVisible())
       await retry.click()
       await waitForRead(2)
-      assert.equal(await retry.count(), 0)
+      // 记下请求在前，换掉旧提示在后，中间隔一次重画。
+      await retry.waitFor({ state: 'detached' })
       await page.evaluate(() => window.modelReads[1].reject(new Error('internal failure')))
       await dialog.getByRole('alert').filter({ hasText: '暂时无法读取模型列表' }).waitFor()
       assert.doesNotMatch(await dialog.innerText(), /internal failure/)
