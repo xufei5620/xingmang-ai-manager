@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { readBoundedFileDigest } from './bounded-file'
+import { raceAbort } from './bounded-response'
 import {
   assertNpmReleaseMatchesOfficialLock,
   createNpmDownloadStallWatch,
@@ -39,9 +40,12 @@ import {
   readSafeUtf8File,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
+import { bypassClosedLoopbackProxies, staleProxyVariableNames, type LoopbackProbe } from './stale-proxy-environment'
+import { systemCertificateTrustVariable, withSystemCertificateTrust } from './system-certificate-trust'
 import { assertPlainDirectory, ensureTrustedDirectory, protectedDirectoryAclTimeoutMs } from './trusted-temp'
 import { isExactCliVersion } from './versions'
 import { resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode } from './windows-elevation'
+import { resolveWindowsSystemRoot } from './windows-system-root'
 
 export interface HarnessLocationOptions {
   userDataDirectory: string
@@ -60,6 +64,8 @@ export interface HarnessInstallOptions extends HarnessLocationOptions {
   npmExecutable?: string
   registryMetadataFetch: typeof fetch
   executeCommand: typeof runCommand
+  resolveSubprocessProxyEnvironment?: () => Promise<NodeJS.ProcessEnv>
+  probeLoopbackProxy?: LoopbackProbe
   signal?: AbortSignal
   onProgress?: (progress: HarnessInstallProgress) => void
   /** Main process diagnostics only. Never forward command output or paths. */
@@ -364,6 +370,42 @@ function describeNpmFailures(failures: readonly { registry: string; error: unkno
   })
 }
 
+const npmProxyNames = [...staleProxyVariableNames, 'NO_PROXY']
+
+// Keep the private home, npm configuration and executable search path isolated.
+// Neither the parent environment nor a proxy lookup may supply npm or Node options.
+function pickNpmVariables(env: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv {
+  const selected: NodeJS.ProcessEnv = {}
+  for (const key of Object.keys(env)) {
+    if (names.includes(key.toUpperCase())) selected[key] = env[key]
+  }
+  return selected
+}
+
+async function resolveSameUserNpmEnvironment(clean: NodeJS.ProcessEnv, options: HarnessInstallOptions) {
+  const inherited = pickNpmVariables(process.env, [...npmProxyNames, systemCertificateTrustVariable])
+  const base = withSystemCertificateTrust({ ...clean, ...inherited })
+  if (process.platform === 'win32') {
+    base.SystemRoot = resolveWindowsSystemRoot()
+    base.WINDIR = base.SystemRoot
+  }
+  // 跟装 Claude Code 一样分开查。系统设置里没开的端口不能盖过环境里能用的代理。
+  const { env } = await bypassClosedLoopbackProxies(base, options.probeLoopbackProxy)
+  if (!options.resolveSubprocessProxyEnvironment) return env
+  options.signal?.throwIfAborted()
+  try {
+    // 系统代理脚本可能一直不回话。查不到时保留原来的设置，取消安装则直接停。
+    const timeout = AbortSignal.timeout(2_000)
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+    const proxy = await raceAbort(options.resolveSubprocessProxyEnvironment(), signal)
+    const system = await bypassClosedLoopbackProxies(pickNpmVariables(proxy, npmProxyNames), options.probeLoopbackProxy)
+    return { ...env, ...system.env }
+  } catch {
+    options.signal?.throwIfAborted()
+    return env
+  }
+}
+
 async function installInto(
   stage: string, transaction: string, node: string, env: NodeJS.ProcessEnv, options: HarnessInstallOptions,
 ): Promise<{ directory: string; identity: string }> {
@@ -376,6 +418,11 @@ async function installInto(
     })
   ))
   if (metadata.integrity !== release.integrity) throw new Error('DeepSeek Harness 官方安装包校验失败，已停止安装')
+  if (!protectedWindows(options)) {
+    options.signal?.throwIfAborted()
+    env = await resolveSameUserNpmEnvironment(env, options)
+    options.signal?.throwIfAborted()
+  }
 
   const cache = path.join(transaction, 'cache')
   const userConfig = path.join(transaction, 'user.npmrc')
