@@ -467,7 +467,9 @@ describe('chat projects in the main window', () => {
     await fs.mkdir(folder)
     const info = await fs.lstat(folder, { bigint: true })
     const folderIdentity = [info.ino, info.birthtimeNs].join(':')
-    const createdAt = new Date().toISOString()
+    // A chat started in the very millisecond the folder last changed cannot be told
+    // from one started before it, so it is not adopted. Start this one a moment later.
+    const createdAt = new Date(Number((await fs.lstat(root, { bigint: true })).ctimeNs / 1_000_000n) + 5).toISOString()
     const codex = { providerId: 'codex' }
     const claude = { providerId: 'claude' }
     await store.update(owner, draft => {
