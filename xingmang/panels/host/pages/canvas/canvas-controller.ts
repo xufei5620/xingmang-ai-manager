@@ -1331,10 +1331,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const interrupted = '刚才没有做完，请再试一次。'
       if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })
       if (state.upscale.running) set({ upscale: { ...state.upscale, running: false, problem: interrupted } })
+      const disconnectPrompts = promptShelf.connect(next)
       const unsubscribe = next.subscribe(handle)
       void start(again)
       return () => {
         flush()
+        disconnectPrompts()
         unsubscribe()
       }
     },

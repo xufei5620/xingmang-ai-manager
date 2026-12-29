@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { officialPrompts } from '../../../../../electron/canvas-projects/canvas-prompt-catalog'
 import type { CanvasPromptSummary } from '../../../../core/canvas-contract'
-import type { ToastMessage } from '../../../ui/Toast'
+import { createToastQueue, type ToastMessage } from '../../../ui/Toast'
 import type { CanvasApi } from './canvas-mapping'
 import { promptCovers } from './prompt-covers'
 import { createPromptShelf, namePrompt, type PromptShelfState } from './prompt-shelf'
@@ -98,6 +98,51 @@ describe('prompt shelf', () => {
     expect(toasts.at(-1)).toMatchObject({ text: '已删除 2 条提示词', actionLabel: '撤销' })
     toasts.at(-1)?.onAction?.()
     await vi.waitFor(() => expect(read().prompts.map(({ text }) => text)).toEqual([other.text, mine.text, cake.text]))
+  })
+
+  it('combines deletions across visits and retries only the text that was not restored', async () => {
+    const { service } = setup()
+    const other = { ...mine, promptId: 'other', text: '冬天' }
+    const current = service as unknown as CanvasApi
+    let shown: (ToastMessage & { key: number }) | undefined
+    const queue = createToastQueue((next) => { shown = next })
+    function click() {
+      const message = shown!
+      queue.dismiss(message.key)
+      message.onAction?.()
+    }
+    function visit() {
+      return createPromptShelf({ api: () => current, changed: vi.fn(), notify: queue.show })
+    }
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: [mine, other] }).mockResolvedValueOnce({ ok: true, data: [other] })
+    const first = visit()
+    await first.load()
+    await first.remove(mine.promptId)
+    const back = visit()
+    await back.load()
+    await back.remove(other.promptId)
+    expect(shown?.text).toBe('已删除 2 条提示词')
+    service.savePrompt.mockResolvedValueOnce({ ok: true, data: mine }).mockResolvedValueOnce(refused)
+    click()
+    await vi.waitFor(() => expect(shown?.actionLabel).toBe('重试'))
+    click()
+    await vi.waitFor(() => expect(service.savePrompt).toHaveBeenCalledTimes(3))
+    expect(service.savePrompt.mock.calls).toMatchObject([[{ text: mine.text }], [{ text: other.text }], [{ text: other.text }]])
+  })
+
+  it('never combines deletions from different logins even when the prompt ids match', async () => {
+    const first = setup()
+    const next = setup()
+    next.service.listPrompts.mockResolvedValueOnce({ ok: true, data: [{ ...mine, text: '冬天' }] })
+    await first.shelf.load()
+    await first.shelf.remove(mine.promptId)
+    await next.shelf.load()
+    await next.shelf.remove(mine.promptId)
+    expect(next.toasts[0].text).toBe('已删除提示词')
+    next.toasts[0].onAction?.()
+    await next.shelf.load()
+    expect(first.service.savePrompt).not.toHaveBeenCalled()
+    expect(next.service.savePrompt.mock.calls).toMatchObject([[{ text: '冬天' }]])
   })
 
   it('does not restore a prompt whose undo notice already expired', async () => {

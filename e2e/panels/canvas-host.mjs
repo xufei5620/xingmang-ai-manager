@@ -69,7 +69,9 @@ function installFakeBridge() {
         { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
       ]),
       switchSavedAccount: record('switchAccount', async () => {
-        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
+        const lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+        emit('account', { type: 'account-scope-reset', sessionRevision: 2, lease })
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, lease, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
         return ok({ switched: true })
       }),
       reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
@@ -984,6 +986,67 @@ export default function register({ check, open, visit }) {
     await saved.waitFor()
     assert.equal(await page.getByRole('button', { name: '收藏', exact: true }).count(), 1)
   })
+
+  for (const twice of [true, false]) {
+    check(`prompt undo after visiting home restores ${twice ? 'both deletions' : 'the first deletion'} in the current and reopened library`, async (page) => {
+      const prompts = ['雨巷', '山水'].map((title) => ({ promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title, text: `${title}\n水墨`, favorite: true }))
+      const library = page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+      const card = (title) => page.locator('.canvas-prompts .canvas-card', { hasText: title })
+      const undo = page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+      async function remove(title) {
+        await card(title).getByRole('button', { name: '删除提示词' }).click()
+        await card(title).waitFor({ state: 'detached' })
+        await undo.waitFor()
+      }
+      await openHost(page, { prompts })
+      await openCanvas(page)
+      await library.click()
+      await remove('雨巷')
+      await page.getByRole('button', { name: '首页' }).first().click()
+      await page.locator('.composer').waitFor()
+      await openCanvas(page)
+      await library.click()
+      await card('山水').waitFor()
+      assert.equal(await undo.isVisible(), true)
+      if (twice) {
+        await remove('山水')
+        assert.match(await page.locator('.xm-toast').innerText(), /已删除 2 条提示词/)
+      }
+      await undo.click()
+      await card('雨巷').waitFor()
+      await card('山水').waitFor()
+      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }) => [{ title, text, category }]))
+      await reopen(page)
+      await library.click()
+      for (const { title } of prompts) await card(title).waitFor()
+      assert.equal(await page.locator('.canvas-prompts .canvas-card').count(), 2)
+    })
+  }
+
+  for (const change of ['login expires', 'account changes']) {
+    check(`prompt undo disappears when the ${change} away from the canvas`, async (page) => {
+      const mine = { promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title: '湖面', text: '湖面', favorite: true }
+      await openHost(page, { prompts: [mine] })
+      await openCanvas(page)
+      await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+      await page.getByRole('button', { name: '删除提示词' }).click()
+      const undo = page.locator('.xm-toast button').filter({ hasText: '撤销' })
+      await undo.waitFor()
+      await page.getByRole('button', { name: '首页' }).first().click()
+      await page.locator('.composer').waitFor()
+      if (change === 'login expires') {
+        await page.evaluate(() => window.fakeHost.expire())
+        await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+      } else {
+        await page.getByRole('button', { name: '示例' }).first().click()
+        await page.getByTitle('切换账号').click()
+        await page.getByRole('menuitemradio', { name: /小林/ }).click()
+        await page.getByRole('button', { name: '小林' }).first().waitFor()
+      }
+      assert.equal(await undo.count(), 0)
+      assert.deepEqual(await called(page, 'savePrompt'), [])
+    })
+  }
 
   check('a double click in the creation assistant deletes just one saved prompt and reopening it keeps undo', async (page) => {
     const prompts = ['橙香', '薄荷'].map((title) => ({ promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title, text: title, favorite: true }))

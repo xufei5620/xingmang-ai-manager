@@ -2405,6 +2405,35 @@ describe('canvas controller, sign-in', () => {
 })
 
 describe('canvas prompts', () => {
+  it('finishes undo in the library opened while the previous page was restoring a prompt', async () => {
+    const { fake, controller, toasts, disconnect } = await open()
+    const mine = { promptId: 'first', origin: 'mine', title: '雨巷', text: '小雨', category: '我的', favorite: true } as const
+    const restored = { ...mine, promptId: 'restored' }
+    let finish = () => undefined as void
+    fake.service.listPrompts.mockResolvedValueOnce(uiOk([mine]))
+    fake.service.savePrompt.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return uiOk(restored)
+    })
+    controller.open('prompts')
+    await settleWork()
+    controller.prompts.remove(mine.promptId)
+    await settleWork()
+    disconnect()
+    toasts.at(-1)?.onAction?.()
+    await settleWork()
+    expect(fake.service.savePrompt).toHaveBeenCalledOnce()
+    const back = createCanvasController({ notify: vi.fn() })
+    const stop = back.connect(fake.service)
+    back.open('prompts')
+    await settleWork()
+    fake.service.listPrompts.mockResolvedValue(uiOk([restored]))
+    finish()
+    await settleWork()
+    expect(back.getState().prompts.prompts).toEqual([restored])
+    stop()
+  })
+
   it('puts a prompt from the library on the board as a selected text and never generates', async () => {
     const { controller, fake, nodes, texts } = await open()
     controller.open('prompts')
