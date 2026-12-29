@@ -1353,6 +1353,26 @@ describe('words that were not sent', () => {
       expect(view('talk-3')).toBeUndefined()
     })
 
+    it.each([
+      ['talk-2', uiOk({ kept: false, problem: 'not-written', cause: 'disk-full' } as const), '磁盘'],
+      ['talk-3', uiOk({ kept: false, problem: 'not-written', cause: 'in-use' } as const), '占用'],
+      ['talk-3', uiOk({ kept: false, problem: 'no-room' } as const), '草稿空间'],
+      ['talk-2', uiErr('INVALID_INPUT' as const, '该草稿超过保存上限'), '该草稿超过保存上限'],
+    ] as const)('explains a failed move at %s and keeps the original question (%s)', async (id, failure, reason) => {
+      const { session, saveDraft, answerCreate, view, notes, sent } = await openMoving()
+      saveDraft.mockImplementation(async input => input.folderMove && input.conversationId === id ? failure : uiOk({ kept: true }))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      answerCreate()
+      expect(await moving).toBeUndefined()
+      expect(view('talk-2')?.outgoing?.text).toBe('第一句')
+      expect(view('talk-3')?.text).toBe('')
+      expect(sent).toHaveLength(1)
+      expect(notes.at(-1)).toContain(reason)
+      expect(notes.at(-1)).toContain('仍在原对话')
+      expect(notes.at(-1)).toContain('新对话已保留')
+    })
+
     it('keeps the source available when the new draft does not fit', async () => {
       const { session, saveDraft, answerCreate, view } = await openMoving()
       saveDraft.mockImplementation(async input => uiOk(input.conversationId === 'talk-3'
@@ -2218,6 +2238,69 @@ describe('chat session on the home page', () => {
     await settle()
     expect(session.getState()).toMatchObject({ providerId: 'claude' })
     expect(session.getState().choices.claude?.modelId).toBe('claude-large')
+  })
+
+  it('reports the failure of this reload even with a previous detail on screen', async () => {
+    const { session, stored, view } = await open()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    const before = view('talk-1').detail
+    stored.clear()
+    expect(await session.reload('talk-1')).toMatchObject({ ok: false, customerMessage: '对话不存在' })
+    expect(view('talk-1').detail).toBe(before)
+    expect(view('talk-1').detailStale).toBe(true)
+  })
+
+  it('preserves the reason until the initial conversation list can be read', async () => {
+    const listConversations = vi.fn<ChatBridgeService['listConversations']>().mockResolvedValueOnce(uiErr('UNAUTHENTICATED', '请重新登录后查看记录'))
+    const { session } = await open({ listConversations })
+    expect(session.getState().list).toMatchObject({ status: 'failed', unreadable: false, failedMessage: '请重新登录后查看记录' })
+    listConversations.mockResolvedValue(uiOk({ items: [], nextCursor: null, hasMore: false }))
+    await session.reloadList()
+    expect(session.getState().list.status).toBe('ready')
+    expect(session.getState().list.failedMessage).toBeUndefined()
+  })
+
+  it.each([true, false])('keeps the reason and retry policy of an earlier page (retryable: %s)', async retryable => {
+    const detail = createFakeConversation('talk-1', { historyPagination: { hasEarlier: true, nextBeforeMessageId: 'cut' } })
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>().mockResolvedValueOnce(uiOk(detail))
+      .mockResolvedValueOnce(uiErr('CONVERSATION_NOT_FOUND', '找不到这一段记录', { retryable }))
+      .mockResolvedValue(uiOk(createFakeConversation('talk-1')))
+    const { session, view } = await open({ getConversation })
+    session.open('talk-1')
+    await settle()
+    await session.loadEarlier('talk-1')
+    expect(view('talk-1')).toMatchObject({ earlier: 'failed', earlierFailure: { customerMessage: '找不到这一段记录', retryable } })
+    await session.loadEarlier('talk-1')
+    expect(getConversation).toHaveBeenCalledTimes(retryable ? 3 : 2)
+    if (!retryable) await session.reload('talk-1')
+    expect(view('talk-1').earlier).toBe('idle')
+    expect(view('talk-1').earlierFailure).toBeUndefined()
+  })
+
+  it('ignores a late page failure when the same boundary is read again after a fresh detail', async () => {
+    const detail = createFakeConversation('talk-1', { historyPagination: { hasEarlier: true, nextBeforeMessageId: 'cut' } })
+    let fail!: () => void
+    let finish!: () => void
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>()
+      .mockResolvedValueOnce(uiOk(detail))
+      .mockImplementationOnce(() => new Promise(resolve => { fail = () => resolve(uiErr('CONVERSATION_NOT_FOUND', '旧的提示')) }))
+      .mockResolvedValueOnce(uiOk(detail))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(uiOk(createFakeConversation('talk-1'))) }))
+    const { session, view } = await open({ getConversation })
+    session.open('talk-1')
+    await settle()
+    const old = session.loadEarlier('talk-1')
+    await session.reload('talk-1')
+    const latest = session.loadEarlier('talk-1')
+    fail()
+    await old
+    expect(view('talk-1').earlier).toBe('loading')
+    finish()
+    await latest
+    expect(view('talk-1').earlier).toBe('idle')
+    expect(view('talk-1').earlierFailure).toBeUndefined()
   })
 
   it('reports an unreadable AI list and recovers when it is read again', async () => {

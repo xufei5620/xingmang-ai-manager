@@ -11,10 +11,12 @@ import { countCharacters, findNameProblem, maximumNameLength } from './account-s
 import type { AccountDevices, AccountProfile } from './types'
 import './account.css'
 
+type DeviceListState = AccountDevices & { message?: string }
+
 export interface AccountPageProps {
   profile: AccountProfile
   /** 不给就没有“登录设备”这一段，历史账号没有。 */
-  devices?: AccountDevices
+  devices?: DeviceListState
   /** 不支持就不给，暂时读不到给 null。 */
   rememberPassword?: boolean | null
   clearingPassword?: boolean
@@ -95,7 +97,7 @@ function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: st
   )
 }
 
-function DeviceList({ devices, onReloadDevices, onSignOutDevice, onSignOutOthers }: { devices: AccountDevices } & Pick<AccountPageProps, 'onReloadDevices' | 'onSignOutDevice' | 'onSignOutOthers'>) {
+function DeviceList({ devices, onReloadDevices, onSignOutDevice, onSignOutOthers }: { devices: DeviceListState } & Pick<AccountPageProps, 'onReloadDevices' | 'onSignOutDevice' | 'onSignOutOthers'>) {
   const [askingId, setAskingId] = useState<string>()
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
@@ -114,7 +116,11 @@ function DeviceList({ devices, onReloadDevices, onSignOutDevice, onSignOutOthers
       <SettingsHeading trailing={others.length > 1 && <button type="button" className="xm-link" disabled={pending} onClick={() => void submit(onSignOutOthers)}>退出其他设备</button>}>登录设备</SettingsHeading>
       <SettingsCard>
         {devices.status === 'loading' && <SettingsRow title={<span className="account-devices-note" role="status">正在读取</span>} />}
-        {devices.status === 'failed' && <SettingsRow title={<span className="account-devices-note" role="alert">登录设备读取失败</span>}><Button onClick={onReloadDevices}><Icon name="refresh-cw" size={16} />重试</Button></SettingsRow>}
+        {devices.status === 'failed' && (
+          <SettingsRow title={<span className="account-devices-note" role="alert">登录设备读取失败{devices.message && `。${devices.message}`}</span>}>
+            <Button onClick={onReloadDevices}><Icon name="refresh-cw" size={16} />重试</Button>
+          </SettingsRow>
+        )}
         {devices.status === 'ready' && <SettingsRow title="本机" description={devices.systemLabel} />}
         {others.map(({ id, name, detail }) => (
           <SettingsRow key={id} title={name} description={id === askingId ? '该设备需重新登录才能使用此账号' : detail}>

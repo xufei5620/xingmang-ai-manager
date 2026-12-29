@@ -86,6 +86,7 @@ export interface ConversationPageProps extends StopProgress {
   /** 没发出去的那一句正往新文件夹里的对话搬，搬完以前不能再动它。 */
   movingFolder?: boolean
   earlier: 'idle' | 'loading' | 'failed'
+  earlierFailure?: { customerMessage: string; retryable: boolean }
   compacting?: boolean
   /** 正在交上去的那一条批准。这时再点不算。 */
   answeringRequestId?: string
@@ -310,6 +311,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress, lastStopRequestSent }), [lastStopReason, lastStopHasProgress, lastStopRequestSent])
   const stable = useStableActions(actions, openModelMenu, setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
+  const earlierMessage = earlier === 'failed' ? props.earlierFailure?.customerMessage || '较早的内容读取失败' : undefined
+  const loadEarlier = earlier === 'failed' && props.earlierFailure?.retryable === false ? undefined : actions.onLoadEarlier
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
   const { away, jumpToLatest } = useTranscriptScroll({
     view,
@@ -368,7 +371,7 @@ export function ConversationPage(props: ConversationPageProps) {
       <ConversationFrame
         header={props.header}
         viewRef={view}
-        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} onLoadEarlier={actions.onLoadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
+        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} earlierMessage={earlierMessage} onLoadEarlier={loadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
         actions={<>{hasPanel && <IconButton className="conversation-panel-toggle" icon={panelOpen ? 'panel-left-close' : 'panel-left-open'} iconSize={18} label="文件和过程" aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)} />}{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
         footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
@@ -376,7 +379,7 @@ export function ConversationPage(props: ConversationPageProps) {
         {state.status === 'loading' && <Skeleton />}
         {state.status === 'failed' && <ReadFailed customerMessage={state.customerMessage} onReload={actions.onReload} />}
         {detail && earlier === 'loading' && <div className="conversation-earlier" role="status"><Icon name="loader-circle" size={16} className="conversation-spin" />正在读取较早的内容</div>}
-        {detail && earlier === 'failed' && <div className="conversation-earlier" role="status">较早的内容读取失败<Button variant="quiet" onClick={actions.onLoadEarlier}>重新读取</Button></div>}
+        {detail && earlierMessage && <div className="conversation-earlier" role="status">{earlierMessage}{loadEarlier && <Button variant="quiet" onClick={loadEarlier}>重新读取</Button>}</div>}
         {detail && turns.map(({ turnId, messages }, index) => {
           const latest = index === turns.length - 1 && !outgoing
           return (

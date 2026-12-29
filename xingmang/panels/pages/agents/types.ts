@@ -107,6 +107,8 @@ export interface AgentsPageProps {
   moreTools: ReadonlyArray<MoreTool>
   /** 开着详情的那一个，不给就是没开。 */
   openToolId?: string
+  /** 列表没读到时仍保留当前型号和上次读到的选项。 */
+  modelListError?: { message: string; retry(): void }
   /** 从首页点「去安装」过来的是哪一个：翻到它的卡片，停在那颗按钮上。 */
   arrivedToolId?: string
   /** 能选装到哪个盘时才给；主程序先挑好剩余空间最大的那个。 */

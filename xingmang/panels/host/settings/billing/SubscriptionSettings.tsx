@@ -55,7 +55,13 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       if (current()) setChecked(before)
     }
   }, [latest, load, purchases])
-  const { data: loaded, refresh, refreshAfterWrite, retry } = useLoaded<SubscriptionSource, string>(read)
+  const [checking, setChecking] = useState(false)
+  const checkingNow = useRef(false)
+  const onRefreshingChange = useCallback((busy: boolean) => {
+    checkingNow.current = busy
+    setChecking(busy)
+  }, [])
+  const { data: loaded, refresh, refreshFailure, refreshAfterWrite, retry } = useLoaded<SubscriptionSource, string>(read, { onRefreshingChange })
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
   const refreshing = checked !== receipts
@@ -176,7 +182,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         plans,
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? pendingPreference ?? value.self?.billingPreference ?? null : null,
-        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? 'unverified' : undefined,
+        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? (checking ? 'checking' : 'unverified') : undefined,
+        preferenceFailure: value.preferenceUnverified ? refreshFailure : undefined,
         recentOrders: orders.status === 'ready' ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
@@ -200,7 +207,11 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
         onRetry={() => {
-          if (value?.preferenceUnverified) return refresh()
+          if (value?.preferenceUnverified) {
+            // 只挡住客户连点。扣费顺序写入后的核对仍然要取代在途的旧查询。
+            if (!checkingNow.current) refresh()
+            return
+          }
           retry()
           refreshBalance()
           refreshOrders()

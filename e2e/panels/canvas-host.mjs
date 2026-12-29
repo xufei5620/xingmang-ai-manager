@@ -159,6 +159,13 @@ function installFakeBridge() {
             return ok(snapshotOf(project))
           }),
           openProject: record('openProject', late(onDisk(async ({ projectId }) => find(projectId) ? ok(snapshotOf(find(projectId))) : missing()))),
+          renameProject: record('renameProject', writing(async ({ projectId, name }) => {
+            const project = find(projectId)
+            if (!project) return missing()
+            const renamed = { ...project, name, updatedAt: new Date().toISOString() }
+            change({ projects: disk.projects.map((other) => other === project ? renamed : other) })
+            return ok({ projectId, revision: revisionOf(renamed.document), updatedAt: renamed.updatedAt })
+          })),
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
@@ -695,6 +702,33 @@ export default function register({ check, open, visit }) {
       assert.equal(await notice.count(), 0)
     })
   }
+
+  check('a failed first save explains why the board kept its name and allows another rename', async (page) => {
+    const writeFailure = '没有存上，请看看硬盘空间，再试一次。'
+    await openHost(page, { writeFailure })
+    await openCanvas(page)
+    await draw(page, '海报内容')
+    await saveFailed(page).waitFor()
+    const title = page.locator('.canvas-board-name')
+    async function rename() {
+      await title.click()
+      await page.getByRole('menuitem', { name: '重命名' }).click()
+      const input = page.getByRole('textbox', { name: '画布名称' })
+      await input.fill('夏日海报')
+      await input.press('Enter')
+    }
+    await rename()
+    const notice = page.locator('.xm-toast').getByText(/名字没有改/)
+    await notice.waitFor()
+    assert.equal(await notice.textContent(), '名字没有改。' + writeFailure)
+    assert.equal(await title.textContent(), '新画布')
+    assert.equal((await called(page, 'renameProject')).length, 0)
+    await setDisk(page, { writeFailure: null })
+    await rename()
+    await title.getByText('夏日海报').waitFor()
+    assert.equal((await called(page, 'renameProject')).length, 1)
+    assert.deepEqual(await savedWords(page), ['海报内容'])
+  })
 
   check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
     await openHost(page, { full: true })

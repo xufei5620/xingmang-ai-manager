@@ -118,6 +118,7 @@ button.conversation-file:hover { background: var(--fill); }
 .conversation-file-gap { width: 16px; }
 .conversation-file.more { justify-content: center; gap: 6px; font-size: 14px; color: var(--ink-2); }
 .conversation-file.note { font-size: 13.5px; color: var(--ink-3); }
+.conversation-file.note[role='status'] { height: auto; min-height: 42px; padding-block: 5px; overflow-wrap: anywhere; }
 .conversation-diff { border-top: 1px solid var(--line); font: 13px/24px var(--font-mono); font-variant-ligatures: none; padding: 6px 0; max-height: 252px; overflow: auto; background: var(--fill); overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 .conversation-diff > div { width: max-content; min-width: 100%; }
 .conversation-diff > div > div { white-space: pre; padding-right: 16px; }
@@ -148,7 +149,7 @@ button.conversation-file:hover { background: var(--fill); }
 .conversation-notice-track i { display: block; height: 6px; border-radius: 9px; background: #4a86d8; transition: width .2s; }
 
 /* 读旧对话 */
-.conversation-earlier { align-self: center; display: flex; align-items: center; gap: 9px; height: 32px; font-size: 14px; color: var(--ink-3); flex: none; }
+.conversation-earlier { align-self: center; display: flex; align-items: center; gap: 9px; min-height: 32px; max-width: 100%; overflow-wrap: anywhere; font-size: 14px; color: var(--ink-3); flex: none; }
 .conversation-earlier .xm-button { height: 32px; }
 /* 读得快就不显示，免得一闪 */
 .conversation-skeleton { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; animation: xm-fade .15s .3s backwards; }

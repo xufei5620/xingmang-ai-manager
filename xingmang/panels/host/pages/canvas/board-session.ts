@@ -377,7 +377,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       }
     },
     async rename(name) {
-      if (!await save()) return '没有存上，名字没有改，请稍后再试。'
+      if (!await save()) return failure ? `名字没有改。${failure}` : '没有存上，名字没有改，请稍后再试。'
       return enqueue(async () => {
         const { projectId } = snapshot
         if (!projectId || closed) return null

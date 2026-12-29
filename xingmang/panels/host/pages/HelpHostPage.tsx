@@ -161,6 +161,10 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
     open({ id: 'logs' })
   }
 
+  function openPolicy(link: 'terms' | 'privacy') {
+    void openWebsite(link, () => diagnostics.openLink({ link }), (text) => showToast({ text }), '网页未能打开，请重试')
+  }
+
   const summary = summarizeCheck(check)
   let page
   if (screen.id === 'article') {
@@ -259,8 +263,8 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
         onContactSupport={openSupport}
         onOpenSupportInBrowser={() => runHostAction(diagnostics.openLink({ link: 'support' }))}
         onOpenLogs={openLogs}
-        onOpenTerms={() => void openWebsite('terms', () => diagnostics.openLink({ link: 'terms' }))}
-        onOpenPrivacy={() => void openWebsite('privacy', () => diagnostics.openLink({ link: 'privacy' }))}
+        onOpenTerms={() => openPolicy('terms')}
+        onOpenPrivacy={() => openPolicy('privacy')}
         onNotify={showToast}
       />
     )
