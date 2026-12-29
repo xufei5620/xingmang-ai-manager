@@ -38,7 +38,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       type: 'question',
       title: '切换账号来源',
       message: `要将 Codex 切换到${name}吗？`,
-      detail: `Codex 命令行和桌面端正在使用你自己的 DeepSeek 开放平台密钥。切换后，两端的用量将从${balance}扣除。切换前会自动备份，可在「设置 › 数据隐私 › 查看备份」还原。`,
+      detail: `Codex 命令行和桌面端正在使用你自己的 DeepSeek 开放平台密钥。切换后，两端的用量将从${balance}扣除。切换前会自动备份，想换回来，可在「设置 › 数据隐私」中点「查看备份」还原。`,
       buttons: ['取消', `切换到${name}`],
       defaultId: 0,
       cancelId: 0,
