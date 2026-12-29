@@ -9,6 +9,8 @@ import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
 import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
 import { assertSafeConfigPath } from './config-files-context'
 import { noteToolConfigWrite } from './config-read-cache'
+import { installedPackageSite } from './installed-package-site'
+import { accountSiteFor, type PackageSite } from './package-site'
 import { resolveRelocatedPath } from './relocated-folders'
 import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetrySync } from './safe-local-data'
 import { measureDirectoryBytes } from './storage-usage'
@@ -66,7 +68,7 @@ export interface ConfigBackupManifestV2 {
 export type ConfigBackupManifest = ConfigBackupManifestV1 | ConfigBackupManifestV2
 
 /**
- * `current` = 当前账号由本软件签发的那把；`other` = 别的 Key（记得是哪个账号时
+ * `current` = 当前账号由本软件签发的那把；`other` = 别的 Key（确认是本包同站账号时
  * 带上 `keyAccountName`）；`none` = 备份里没有 Key；`unknown` = 旧备份没记，或者
  * 没登录又说不出是谁的。
  */
@@ -207,9 +209,22 @@ export function buildBackupKeyRecord(
   }
 }
 
+// 两个包共用备份目录。只有 backup-account-context.ts 写出的本站账号标识才能显示名字，退出后也一样。
+function isBackupAccountForPackage(accountId: string | undefined, packageSite: PackageSite): boolean {
+  if (!accountId) return false
+  try {
+    const owner: unknown = JSON.parse(accountId)
+    return Array.isArray(owner) && owner.length === 2 && Number.isSafeInteger(owner[1]) && owner[1] > 0
+      && accountId === JSON.stringify([accountSiteFor(packageSite), owner[1]])
+  } catch {
+    return false
+  }
+}
+
 export function classifyBackupKey(
   record: ConfigBackupKeyRecord | undefined,
   context: ConfigBackupAccountContext | null | undefined,
+  packageSite: PackageSite = installedPackageSite,
 ): { keyOwnership: ConfigBackupKeyOwnership, keyAccountName: string | null } {
   if (!record) return { keyOwnership: 'unknown', keyAccountName: null }
   if (record.digest === null) return { keyOwnership: 'none', keyAccountName: null }
@@ -217,7 +232,9 @@ export function classifyBackupKey(
   // 记下来的是同一个账号、但名单里已经没有这把 Key（被删掉或换过）：说它是
   // 「当前账号的」会让用户恢复出一把已经作废的 Key，所以不带账号名。
   if (record.accountName && record.accountId !== context?.accountId) {
-    return { keyOwnership: 'other', keyAccountName: record.accountName }
+    const showName = isBackupAccountForPackage(record.accountId, packageSite)
+      && (!context || isBackupAccountForPackage(context.accountId, packageSite))
+    return { keyOwnership: 'other', keyAccountName: showName ? record.accountName : null }
   }
   return { keyOwnership: context ? 'other' : 'unknown', keyAccountName: null }
 }

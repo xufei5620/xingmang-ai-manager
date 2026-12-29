@@ -84,7 +84,7 @@ export const libraryFormat: KeptJsonFormat<StoredLibrary> = {
   read(text) {
     let value: unknown
     try { value = JSON.parse(text) } catch { return { state: 'damaged' } }
-    if (typeof value === 'object' && value !== null && 'version' in value && typeof value.version === 'number' && value.version > 2) {
+    if (typeof value === 'object' && value !== null && 'version' in value && isIntegerBetween(value.version, 3, Number.MAX_SAFE_INTEGER)) {
       return { state: 'newer-version' }
     }
     return hasExactKeys(value, ['version', 'assets']) && (value.version === 1 || value.version === 2) && isArrayOf(value.assets, 0, maximumListed, isStoredAsset)
@@ -138,17 +138,20 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     return path.join(root.directory, 'projects', 'v1', 'library.json')
   }
 
-  async function load(root: RecoveryRoot): Promise<StoredLibrary> {
+  async function load(root: RecoveryRoot, purpose: 'list' | 'update' | 'describe' = 'list'): Promise<StoredLibrary> {
     const kept = await readKeptJson(filePath(root), libraryFormat)
     if (kept.state === 'ready') return kept.value
-    if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '图片清单是用更新的版本存的，请先更新星芒。')
+    // 只剩新版备份时，列清单仍要说读不出来。登记新图会先保留备份，按编号取原图则不依赖清单里的标题。
+    if (kept.state === 'newer-version' && (purpose === 'list' || !kept.fromBackup)) {
+      throw new CanvasFailure('NEWER_VERSION', '图片清单是用更新的版本存的，请先更新星芒。')
+    }
     // 清单只是目录，图都还在、画布也认得。坏了就从空的重新记，坏的那份改名留着（kept-json-file.ts）。
     return { version: 1, assets: [] }
   }
 
   async function update(folder: CanvasFolder, change: (assets: readonly StoredAsset[]) => readonly StoredAsset[]): Promise<void> {
     await folder.change(async (root) => {
-      const { assets } = await load(root)
+      const { assets } = await load(root, 'update')
       const next = change(assets)
       if (next === assets) return
       // 装不下时先丢已经移走的，再丢最早的。
@@ -292,7 +295,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
       return { assets: page.map(summarize), ...(rest.length > limit ? { nextCursor: page.at(-1)!.assetId } : {}) }
     },
     async describe(folder: CanvasFolder, assetId: string): Promise<CanvasAssetSummary | null> {
-      const found = (await folder.read(load)).assets.find((asset) => asset.assetId === assetId)
+      const found = (await folder.read((root) => load(root, 'describe'))).assets.find((asset) => asset.assetId === assetId)
       return found ? summarize(found) : null
     },
     setRemoved: (folder: CanvasFolder, assetId: string, removed: boolean) => update(folder, (assets) => {

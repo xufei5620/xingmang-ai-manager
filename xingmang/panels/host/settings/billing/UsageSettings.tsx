@@ -5,14 +5,15 @@ import { addDays, resolveDayRange } from '../../../pages/settings/records/calend
 import { UsagePage, type UsageOverviewState, type UsagePageState } from '../../../pages/settings/usage/UsagePage'
 import type { UsageRecordsData } from '../../../pages/settings/usage/UsageRecords'
 import { clearUsageFilter, defaultUsageFilter } from '../../../pages/settings/usage/usage-view'
+import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
 import { useToday } from './today'
-import { buildUsageQuery } from './usage-query'
+import { buildUsageQuery, findRecentRequestPage, type RecentRequest } from './usage-query'
 
-type OverviewValue = Pick<Extract<UsageOverviewState, { status: 'ready' }>, 'overview' | 'recent'>
+type OverviewValue = Pick<Extract<UsageOverviewState, { status: 'ready' }>, 'overview' | 'recent'> & { total: number }
 type RecordsPage = UsageRequestsPage | UsageConversationsPage
 
 const recentCount = 7
@@ -44,10 +45,10 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
     const query = { span, page: 1, pageSize: recentCount }
     if (overview.data.capabilities.supportsConversations) {
       const recent = await usage.listConversations(query)
-      return recent.ok ? uiOk({ overview: overview.data, recent: { conversations: recent.data.conversations } }) : recent
+      return recent.ok ? uiOk({ overview: overview.data, recent: { conversations: recent.data.conversations }, total: recent.data.total }) : recent
     }
     const recent = await usage.listRequests(query)
-    return recent.ok ? uiOk({ overview: overview.data, recent: { requests: recent.data.requests } }) : recent
+    return recent.ok ? uiOk({ overview: overview.data, recent: { requests: recent.data.requests }, total: recent.data.total }) : recent
   }, [usage, span])
   const { data: overview, retry: retryOverview } = useLoaded<OverviewValue, string>(loadOverview)
   const ready = overview.status === 'ready' ? overview.value.overview : null
@@ -60,20 +61,29 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
     if (ready) setSources((current) => [...new Set([...current, ...ready.bySource.map(({ sourceId }) => sourceId)])])
   }, [ready])
 
+  const lookup = useLatestRequest()
+  const [recent, setRecent] = useState<RecentRequest | null>(null)
   const filter = useDelayed(state.filter, state.filter.search === defaultUsageFilter.search ? 0 : searchDelayMs)
-  const listing = state.tab === 'records'
+  const settledFilter = filter === state.filter
+  const listing = state.tab === 'records' && settledFilter
   const byConversation = supportsConversations && filter.view === 'conversations' && filter.model === null
   const loadRecords = useCallback(async () => {
+    const current = lookup.begin()
     if (!listing) return uiOk(null)
     const query = buildUsageQuery(filter, span)
-    return byConversation ? usage.listConversations(query) : usage.listRequests(query)
-  }, [usage, span, filter, listing, byConversation])
+    if (byConversation) return usage.listConversations(query)
+    if (!recent) return usage.listRequests(query)
+    const result = await findRecentRequestPage(usage.listRequests, query, recent, current)
+    if (current() && result.ok && !result.data.requests.some((row) => row.recordId === recent.recordId)) {
+      showToast({ text: '暂时找不到这笔记录，请重新打开用量明细刷新。' })
+    }
+    return result
+  }, [usage, span, filter, listing, byConversation, recent, lookup, showToast])
   const { data: records, retry: retryRecords } = useLoaded<RecordsPage | null, string>(loadRecords)
 
   // 翻页时合计不变，读新一页的这一会儿照旧写着；换了筛选就不知道了。
   const known = useRef<{ readonly key: string; readonly page: RecordsPage } | null>(null)
   const totalsKey = JSON.stringify([span, { ...state.filter, page: 1, pageSize: 1 }])
-  const settledFilter = filter === state.filter
   if (settledFilter && records.status === 'ready' && records.value) known.current = { key: totalsKey, page: records.value }
   const recordsData: UsageRecordsData = settledFilter && records.status === 'ready' && records.value
     ? { status: 'ready', page: records.value }
@@ -82,6 +92,29 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
   const overviewState: UsageOverviewState = overview.status === 'ready'
     ? { status: 'ready', overview: overview.value.overview, recent: overview.value.recent }
     : { status: overview.status }
+
+  function openRecord(id: string) {
+    if (overview.status !== 'ready') return
+    const { recent, total } = overview.value
+    if ('requests' in recent) {
+      const index = recent.requests.findIndex((row) => row.recordId === id)
+      const request = recent.requests[index]
+      if (!request) return
+      setRecent({ recordId: id, occurredAt: request.occurredAt, index, total })
+    }
+    setState({ ...state, tab: 'records', expandedId: id, filter: { ...clearUsageFilter(state.filter), view: supportsConversations ? 'conversations' : 'requests' } })
+  }
+
+  // 直接用定位时读到的那一页，展开或收起也不重查。客户翻页、换条件或离开后就不再追这笔。
+  const shown = recent && recordsData.status === 'ready'
+    ? { ...state, filter: { ...state.filter, page: recordsData.page.page } }
+    : state
+  function changeState(next: UsagePageState) {
+    if (next.tab === state.tab && next.filter === shown.filter) return setState({ ...next, filter: state.filter })
+    lookup.invalidate()
+    setRecent(null)
+    setState(next)
+  }
 
   async function exportRecords() {
     const { page: _page, pageSize: _pageSize, ...query } = buildUsageQuery(state.filter, span)
@@ -92,14 +125,13 @@ function UsageSettings({ domains, showToast }: HostSettingsProps<'usage'>) {
 
   return (
     <UsagePage
-      state={state}
+      state={shown}
       overview={overviewState}
       records={recordsData}
       sources={sources}
       today={today}
-      onStateChange={setState}
-      // “最近使用”就是同一段日期里最新的几条，一定在第一页。
-      onOpenRecord={(id) => setState((current) => ({ ...current, tab: 'records', expandedId: id, filter: { ...clearUsageFilter(current.filter), view: supportsConversations ? 'conversations' : 'requests' } }))}
+      onStateChange={changeState}
+      onOpenRecord={openRecord}
       onOpenConversation={() => undefined}
       onCopy={(text) => copyText(text, showToast)}
       onExport={() => void exportRecords()}

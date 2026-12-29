@@ -22,14 +22,14 @@
 // Windows 出包时 release:build:unsigned 自己会拒绝同版本，但 macOS 那条路没有这一步，
 // 只发 Mac 时原来要到最后打 tag 那一步才发现，线上的 Mac 包那时已经被覆盖了。
 //
-// 0.2.27 起每一版出两套包（yoyo 2026-12-03 选「两包」）：星芒站那套进 xingmang-manager/，历史站那套
-// 进 xingmang-manager-api/，各有各的清单和状态文件，所以上面这些按站各查一遍，--site 只是让说的话
-// 带上是哪个站。历史站那份再带 --other-site <星芒站同名的那份>：两套包的安装文件同名，出包时少传一个
+// 发布范围必须用实际清单的版本再查一次，不能只相信出包时的站点选择。
+// 两站一起发时，历史站那份再带 --other-site <星芒站同名的那份>：两套包的安装文件同名，出包时少传一个
 // 开关，出来的就是两套一模一样的星芒站包，历史站目录里放的是星芒站那套。逐个文件比 SHA-512，有一个
 // 一样就停下。
 const fs = require('node:fs')
-const { UPDATE_MANIFEST_NAMES, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
-const { parseCurrentStatus } = require('./service-status.cjs')
+const { UPDATE_MANIFEST_NAMES, assertReleaseManifestPlatform, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
+const { parseReleaseWithdrawals } = require('./service-status.cjs')
+const { assertReleaseSite } = require('./release-sites.cjs')
 
 const MANIFEST_NAMES = new Set(UPDATE_MANIFEST_NAMES)
 
@@ -50,9 +50,14 @@ function fileFingerprints(metadata) {
 }
 
 /** 返回 'first' / 'upgrade' / 'same'；不能发时抛 PublishGuardError。 */
-function assessPublish(localText, liveText, name) {
+function assessPublish(localText, liveText, name, site) {
   if (!MANIFEST_NAMES.has(name)) throw new PublishGuardError(`不认识的更新清单：${name}`)
   const local = parseLatestMetadata(localText, name)
+  try {
+    assertReleaseSite(site, local.version)
+  } catch (error) {
+    throw new PublishGuardError(error.message)
+  }
   if (liveText === null || liveText === undefined) return 'first'
   const live = parseLatestMetadata(liveText, name)
   const comparison = compareReleaseVersions(live.version, local.version)
@@ -70,18 +75,13 @@ function assessPublish(localText, liveText, name) {
 function assertNotWithdrawn(localText, statusText, name) {
   if (statusText === null || statusText === undefined) return
   const version = String(parseLatestMetadata(localText, name).version).replace(/^v/i, '')
-  let status
+  let withdrawn
   try {
-    status = parseCurrentStatus(statusText)
-  } catch {
-    throw new PublishGuardError('线上的 service-status.json 读回来看不懂，确认不了这一版有没有被撤回，线上什么都没改；过几分钟重跑')
+    withdrawn = parseReleaseWithdrawals(statusText).includes(version)
+  } catch (error) {
+    throw new PublishGuardError(`线上的 ${error.message}，确认不了这一版有没有被撤回，线上什么都没改；过几分钟重跑`)
   }
-  const badVersions = status.badVersions
-  if (badVersions === undefined) return
-  if (!Array.isArray(badVersions)) {
-    throw new PublishGuardError('线上 service-status.json 的撤回名单格式不对，确认不了这一版有没有被撤回，线上什么都没改')
-  }
-  if (badVersions.some((entry) => typeof entry === 'string' && entry.trim().replace(/^v/i, '') === version)) {
+  if (withdrawn) {
     throw new PublishGuardError(`${version} 已经被撤回，不能再发它的 ${name}：修好的版本请提升版本号再发；真要让它重新上线，先用 service-status 工作流把它移出撤回名单（填 -${version}）`)
   }
 }
@@ -104,6 +104,26 @@ function assertSitesDiffer(localText, otherSiteText, name) {
   }
 }
 
+// 两次快照必须是真能读的文件。解析只为核对格式，工作流仍然比较原始字节。
+function checkExcludedFile(site, name, file) {
+  siteLabel(site)
+  try {
+    const bytes = fs.readFileSync(file)
+    if (name === 'latest.yml' || name === 'latest-mac.yml') {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      assertReleaseManifestPlatform(parseLatestMetadata(text, name), name)
+      return
+    }
+    if (name === 'service-status.json') {
+      parseReleaseWithdrawals(bytes)
+      return
+    }
+  } catch {
+    // 远端响应和解析器附带的原文都不能写入工作流日志。
+  }
+  throw new PublishGuardError(`无法解析未发布站点 ${site} 的 ${name}，不能确认原件`)
+}
+
 function parseArguments(argv) {
   const options = {}
   for (let index = 0; index < argv.length; index += 2) {
@@ -116,6 +136,12 @@ function parseArguments(argv) {
 
 function main(argv) {
   const options = parseArguments(argv)
+  if (options.excluded !== undefined) {
+    if (!options.site || !options.name || Object.keys(options).length !== 3) {
+      throw new PublishGuardError('--excluded 只和 --site、--name 一起用')
+    }
+    return checkExcludedFile(options.site, options.name, options.excluded)
+  }
   if (!options.local || !options.name) {
     throw new PublishGuardError(`用法：publish-guard.cjs --local <file> --name <${UPDATE_MANIFEST_NAMES.join('|')}> [--live <file>] [--status <file>] [--site xm|api] [--other-site <file>]`)
   }
@@ -128,8 +154,8 @@ function main(argv) {
     const liveText = options.live ? fs.readFileSync(options.live, 'utf8') : null
     const localText = fs.readFileSync(options.local, 'utf8')
     if (options['other-site'] !== undefined) assertSitesDiffer(localText, fs.readFileSync(options['other-site'], 'utf8'), options.name)
-    const verdict = assessPublish(localText, liveText, options.name)
-    assertNotWithdrawn(localText, options.status ? fs.readFileSync(options.status, 'utf8') : null, options.name)
+    const verdict = assessPublish(localText, liveText, options.name, options.site)
+    assertNotWithdrawn(localText, options.status ? fs.readFileSync(options.status) : null, options.name)
     const messages = {
       first: `线上还没有 ${options.name}，这是这个平台的第一次发布`,
       upgrade: `${options.name}：线上是旧版本，可以发`,

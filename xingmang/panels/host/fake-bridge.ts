@@ -7,7 +7,7 @@ import type {
   BillingDomainService,
   ChatConversationDetail,
   ChatDomainEvent,
-  ChatDomainService,
+  ChatBridgeService,
   ChatMessageRecord,
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
@@ -34,7 +34,7 @@ export interface FakeBridgeParts {
   readonly window?: Partial<UiWindowService>
   readonly account?: Partial<AccountDomainService>
   readonly billing?: Partial<BillingDomainService>
-  readonly chat?: Partial<ChatDomainService>
+  readonly chat?: Partial<ChatBridgeService>
 }
 
 function createChannel<TEvent>() {
@@ -73,7 +73,7 @@ export function createFakeBridge(parts: FakeBridgeParts = {}): FakeBridge {
       account: fillUnsupported<AccountDomainService>({ getSession: async () => uiOk(createFakeSession()), subscribe: account.subscribe, ...parts.account }),
       recovery: fillUnsupported<UiRecoveryService>({}),
       billing: fillUnsupported<BillingDomainService>({ getBalance: async () => uiOk(createFakeBalance(2.5)), subscribe: billing.subscribe, ...parts.billing }),
-      chat: fillUnsupported<ChatDomainService>({ subscribe: chat.subscribe, ...parts.chat }),
+      chat: fillUnsupported<ChatBridgeService>({ subscribe: chat.subscribe, ...parts.chat }),
       domains: { list: async () => uiOk({ ready: [], failed: [] }), forSession: () => ({}) as ReturnType<XingmangUiBridgeApi['domains']['forSession']> },
     },
     emit: { window: window.emit, account: account.emit, billing: billing.emit, chat: chat.emit },

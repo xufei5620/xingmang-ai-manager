@@ -6,6 +6,7 @@ import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
 import type { NativeChatHoldUntil } from '../native-chat/service'
+import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import { RealmAccountError } from '../realm-account'
@@ -19,6 +20,7 @@ import {
 import type {
   AccountDomainService,
   BillingDomainService,
+  ChatBridgeService,
   ChatDomainService,
   UiDomainError,
   UiPlatformId,
@@ -32,6 +34,9 @@ import type {
   UiWindowService,
   UiWindowState,
 } from '../ui-bridge/contract'
+import { createChatProjects } from './chat-projects'
+import { createChatReadStore } from './chat-read-store'
+import { createChatStatus } from './chat-status'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 import { createUiDomainsHost } from './ui-domains/host'
 import type { QuitReason } from '../window-lifecycle'
@@ -71,12 +76,15 @@ export type UiWindowEventName =
   | 'restore'
   | 'maximize'
   | 'unmaximize'
+  | 'enter-full-screen'
+  | 'leave-full-screen'
   | 'closed'
 
 export interface UiWindowTarget extends UiBridgeMainWindow {
   isVisible(): boolean
   isMinimized(): boolean
   isMaximized(): boolean
+  isFullScreen?(): boolean
   isFocused(): boolean
   minimize(): void
   maximize(): void
@@ -273,7 +281,7 @@ export function createUnsupportedAccountService(): AccountDomainService {
 /**
  * 1.0 阶段尚未接入真实宿主对话服务的占位实现：全部方法严格返回 UNSUPPORTED，不返回示例数据。
  */
-export function createUnsupportedChatService(): ChatDomainService {
+export function createUnsupportedChatService(): ChatBridgeService {
   return {
     listProviders: () => unsupportedResult(),
     getDefaultProvider: () => unsupportedResult(),
@@ -288,6 +296,11 @@ export function createUnsupportedChatService(): ChatDomainService {
     listDrafts: () => unsupportedResult(),
     saveDraft: () => unsupportedResult(),
     listConversations: () => unsupportedResult(),
+    listProjects: () => unsupportedResult(),
+    getConversationStatus: () => unsupportedResult(),
+    markConversationRead: () => unsupportedResult(),
+    updateProject: () => unsupportedResult(),
+    reselectProjectFolder: () => unsupportedResult(),
     getConversation: () => unsupportedResult(),
     getFileChangeDiff: () => unsupportedResult(),
     openFileChangeInSystemApp: () => unsupportedResult(),
@@ -408,8 +421,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
 
   function currentWindowState(): UiWindowState {
     const target = options.mainWindow()
+    const fullScreen = isWindowTarget(target) ? target.isFullScreen?.() : undefined
     return {
       platform: mapPlatformId(options.platform),
+      ...(fullScreen !== undefined && { fullScreen }),
       maximized: isWindowTarget(target) && typeof (target as UiWindowTarget).isMaximized === 'function'
         ? (target as UiWindowTarget).isMaximized()
         : false,
@@ -556,6 +571,21 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
 
   const account = options.account ? createUiAccountHost(options.account) : null
   const chat = options.chat ?? null
+  // Only the main window's public index belongs in the sidebar. Its store
+  // shares the native chat read/write queue and never loads tool histories.
+  const index = chat && options.domains ? createNativeChatIndexStore(options.userDataDirectory) : null
+  const projects = index && options.domains
+    ? createChatProjects(index, options.domains.readAccountLease, {
+        dataDirectory: options.userDataDirectory, nativeChat: options.domains.nativeChat,
+      })
+    : null
+  const status = index && chat && options.domains
+    ? createChatStatus({
+        index, service: chat.service, currentLease: options.domains.readAccountLease,
+        reads: createChatReadStore(options.userDataDirectory),
+        platform: options.platform, system: options.domains.systemService,
+      })
+    : null
 
   const registerBridge = options.registerBridge ?? registerUiBridgeHandlers
   const unregisterBridge = registerBridge({
@@ -568,7 +598,16 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     getSessionRevision: () => options.accountClient.getSessionRevision?.() ?? 0,
     account: account?.service ?? createUnsupportedAccountService(),
     billing: billingAdapter.service,
-    chat: chat?.service ?? createUnsupportedChatService(),
+    chat: chat ? {
+      ...chat.service,
+      listProjects: projects?.listProjects ?? (() => unsupportedResult()),
+      ...(status?.methods ?? {
+        getConversationStatus: () => unsupportedResult(),
+        markConversationRead: () => unsupportedResult(),
+      }),
+      updateProject: projects?.updateProject ?? (() => unsupportedResult()),
+      reselectProjectFolder: projects?.reselectProjectFolder ?? (() => unsupportedResult()),
+    } : createUnsupportedChatService(),
     windowService,
     recovery: options.recovery ?? createUnavailableRecoveryService(),
   })
@@ -622,6 +661,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     chatPaused = false
     chatPausing = null
     chatOwner = owner
+    projects?.settle()
+    status?.settle()
     // 登录过期、退出以后没有人：只停着，不说换了人。同一个人回来能接着聊，换成别人时对话服务自己会清。
     if (options.accountClient.getSessionState().account == null || !options.accountClient.getSessionState().authenticated) {
       chatStopped = chat.quiesce().catch((error) => {
@@ -637,6 +678,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
 
   function pauseChat(): void {
     if (!chat) return
+    projects?.pause()
+    status?.pause()
     chatPaused = true
     chatStopped = chat.quiesce().catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
@@ -650,6 +693,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   function pauseChatAfterDomains(): void {
     if (!domains) return pauseChat()
     if (!chat) return
+    projects?.pause()
+    status?.pause()
     chatPaused = true
     // 等各领域停下的这段时间里新消息不收，不然刚发出去就被停掉，钱照扣。收场时 accountSwitched 会放开。
     chat.holdNewTurns()
@@ -673,9 +718,6 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     const onBackground = () => {
       if (!disposed) billingAdapter.setForeground(false)
     }
-    const onMaximizeState = () => {
-      emitWindowState()
-    }
     const onClosed = () => {
       if (!disposed) billingAdapter.setForeground(false)
       detachWindowListeners?.()
@@ -687,8 +729,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     target.on('blur', onBackground)
     target.on('hide', onBackground)
     target.on('minimize', onBackground)
-    target.on('maximize', onMaximizeState)
-    target.on('unmaximize', onMaximizeState)
+    target.on('maximize', emitWindowState)
+    target.on('unmaximize', emitWindowState)
+    target.on('enter-full-screen', emitWindowState)
+    target.on('leave-full-screen', emitWindowState)
     target.on('closed', onClosed)
 
     detachWindowListeners = () => {
@@ -698,8 +742,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       target.removeListener('blur', onBackground)
       target.removeListener('hide', onBackground)
       target.removeListener('minimize', onBackground)
-      target.removeListener('maximize', onMaximizeState)
-      target.removeListener('unmaximize', onMaximizeState)
+      target.removeListener('maximize', emitWindowState)
+      target.removeListener('unmaximize', emitWindowState)
+      target.removeListener('enter-full-screen', emitWindowState)
+      target.removeListener('leave-full-screen', emitWindowState)
       target.removeListener('closed', onClosed)
       detachWindowListeners = null
     }
@@ -742,6 +788,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     async domainsQuiesced() {
       await Promise.all([chatStopped, domains?.quiesced()])
+      await status?.drain()
     },
     activeWork() {
       const replying = chat?.getActiveTurnCount() ?? 0
@@ -753,6 +800,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         pauseChat()
       }
       await Promise.all([chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
+      await status?.drain()
     },
     resumeAfterAbortedQuit() {
       releaseQuitHold?.()
@@ -795,6 +843,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       detachWindowListeners?.()
       windowListeners.clear()
       account?.dispose()
+      projects?.close()
+      status?.close()
       void chat?.dispose().catch(() => undefined)
       billingAdapter.dispose()
     },

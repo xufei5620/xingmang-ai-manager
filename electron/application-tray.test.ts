@@ -60,6 +60,34 @@ describe('tray update entry', () => {
   const base = { availableVersion: '0.2.12', error: null, failedStep: null, diskShortfall: null } as const
   const shortfall = { neededBytes: 300, freeBytes: 10 }
 
+  it.each([
+    { phase: 'available', requiredVersion: '1.3.0' },
+    { phase: 'cancelled', requiredVersion: '1.3.0' },
+    { phase: 'error', failedStep: 'download', requiredVersion: '1.3.0' },
+    { phase: 'downloaded', requiredVersion: '1.3.0' },
+    { phase: 'downloaded', requiredVersion: null, downloadedBelowMinimum: true, installMethod: 'system-installer' },
+    { phase: 'available', requiredVersion: null, availableBelowMinimum: true, installMethod: 'system-installer' },
+  ] as const)('opens updates for a fresh check instead of installing an outdated version (%o)', async change => {
+    const update = resolveTrayUpdateEntry({ ...base, availableVersion: '1.2.0', ...change })
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onInstallUpdate: vi.fn() }
+    const pending: Promise<unknown>[] = []
+    const menu = buildApplicationTrayMenu({ installedTools: [], update }, actions, action => { pending.push(Promise.resolve(action())) })
+    expect(menu.map(item => item.label).join(' ')).not.toMatch(/发现新版本|安装新版本/)
+    click(menu, '版本更新：版本过低，去检查更新')
+    await Promise.all(pending)
+    expect(actions.onNavigate).toHaveBeenCalledExactlyOnceWith('updates')
+    expect(actions.onInstallUpdate).not.toHaveBeenCalled()
+  })
+
+  it('opens the recovery instructions when a handoff blocks rechecking and preserves rollback installs', () => {
+    const old = { ...base, phase: 'downloaded' as const, requiredVersion: '1.3.0' }
+    const update = resolveTrayUpdateEntry({ ...old, installHandoffLocked: true })
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onInstallUpdate: vi.fn() }
+    const menu = buildApplicationTrayMenu({ installedTools: [], update }, actions, () => undefined)
+    expect(menu.map(item => item.label)).toContain('版本更新：版本过低，点击查看')
+    expect(resolveTrayUpdateEntry({ ...old, rollback: true })).toEqual({ kind: 'downloaded', version: '0.2.12', rollback: true })
+  })
+
   it('keeps an entry for every phase in which a newer version is known', () => {
     expect(resolveTrayUpdateEntry({ ...base, phase: 'available' })).toEqual({ kind: 'available', version: '0.2.12', waitingForDisk: false })
     expect(resolveTrayUpdateEntry({ ...base, phase: 'available', diskShortfall: shortfall }))

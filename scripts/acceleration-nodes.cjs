@@ -180,10 +180,10 @@ async function fetchLiveDocument(url, fetchImpl = globalThis.fetch) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-function liveNodesUrl() {
-  const { resolveUpdateUrlForVersion } = require('./update-release-utils.cjs')
+function liveNodesUrl(environment = {}) {
+  const { resolvePackageSite, resolveUpdateUrlForVersion } = require('./update-release-utils.cjs')
   const { version } = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'))
-  return new URL('acceleration-nodes.json', `${resolveUpdateUrlForVersion(version).replace(/\/+$/, '')}/`).href
+  return new URL('acceleration-nodes.json', `${resolveUpdateUrlForVersion(version, resolvePackageSite(environment)).replace(/\/+$/, '')}/`).href
 }
 
 function describePlan(plan) {
@@ -262,7 +262,7 @@ async function main(argv, environment = process.env, fetchImpl = globalThis.fetc
   if (options.command === 'check') {
     const lines = checkReleaseAgainstLive({
       profileSource: readRepositoryProfile(),
-      currentText: await fetchLiveDocument(liveNodesUrl(), fetchImpl),
+      currentText: await fetchLiveDocument(liveNodesUrl(environment), fetchImpl),
       runtime,
       pinnedKeys,
     })

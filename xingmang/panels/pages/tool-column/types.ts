@@ -45,9 +45,11 @@ export type ConversationOrder = 'project' | 'time'
 
 export type ToolConversations =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; problem?: string }
   | {
       status: 'ready'
+      /** 后来再读没读成，列着的还是上一次的。没说原因时是空的。 */
+      problem?: string
       /** 置顶的只在最上面列一次，下面不再重复。 */
       pinned: ReadonlyArray<ToolConversation>
       projects: ReadonlyArray<ToolProject>
@@ -80,8 +82,8 @@ export interface ToolColumnActions {
   onOpenFolder?(projectId: string): void
   /** 文件夹不在了，重新指一个。 */
   onChooseFolder?(projectId: string): void
-  /** 只改显示的名字，不改电脑上的文件夹。 */
-  onRenameProject?(projectId: string, name: string): void
+  /** 只改显示的名字，不改电脑上的文件夹。null 是用回文件夹自己的名字。 */
+  onRenameProject?(projectId: string, name: string | null): void
   onPinProject?(projectId: string, pinned: boolean): void
   onRemoveProject?(projectId: string): void
 }

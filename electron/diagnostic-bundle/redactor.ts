@@ -1,10 +1,24 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import type { PackageSite } from '../package-site'
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
 import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 7
+export const bundleRedactorVersion = 9
+
+// 代号也是域名的一部分。只认独立的代号和完整的主机名，不能把本站或第三方的地址一起遮掉。
+// 网址的参数和片段已经过通用脱敏，另一站的下载路径也不应留作安装指引。
+function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp): RegExp {
+  const boundary = String.raw`(?![\w-]|\.[\w-])`
+  const address = String.raw`(?:https?://)?(?:${hosts.source})\.solov\.cc${boundary}(?::\d{1,5})?(?:/[\w./%~+-]*)?(?:\?\[REDACTED\])?`
+  return new RegExp(String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source})${boundary}|${address})`, 'gi')
+}
+
+const otherPackageReferences: Readonly<Record<PackageSite, RegExp>> = {
+  xm: packageReferences(/历史账[号户]|历史站|老站/, /solov-api|sub2api/, /api(?:-direct)?|invoice-api|docs-sub/),
+  api: packageReferences(/星芒账[号户]/, /solov|new-api/, /xm(?:-direct)?|invoice-xm|docs-new/),
+}
 
 // 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
 const plainMessageSources: ReadonlySet<string> = new Set([
@@ -23,6 +37,8 @@ export interface BundleRedactionContext {
   readonly identityNames: readonly string[]
   /** 各工具配置里真写着的密钥、客户自己的 DeepSeek 密钥。 */
   readonly secrets: readonly string[]
+  /** 只在给客户看的日志和反馈中按包隐藏另一站。 */
+  readonly packageSite?: PackageSite
   /** 经典诊断报告还用本机分隔符表示已知的工具路径。 */
   readonly classic?: boolean
 }
@@ -244,11 +260,15 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
   const secretForms = [...new Set(secrets.flatMap((entry) => [entry, encodeURIComponent(entry)]))]
     .sort((left, right) => right.length - left.length)
 
+  const otherPackage = context.packageSite && otherPackageReferences[context.packageSite]
+  const otherRoute = context.packageSite && (context.packageSite === 'xm' ? 'solov-api' : 'solov')
+
   function hideKnownSecrets(value: string): string {
     return secretForms.reduce((rest, secret) => rest.replaceAll(secret, redacted), value)
   }
 
   function mentions(value: string): boolean {
+    if (otherPackage && value.search(otherPackage) !== -1) return true
     const personal = value.replace(reservedText, ' ')
     return homes.some(({ pattern }) => value.search(pattern) !== -1) || patterns.some((pattern) => personal.search(pattern) !== -1)
   }
@@ -299,6 +319,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     result = maskEmailAddresses(result.replace(gluedLabel, userLabel))
     // 路径换成记号之后，左右两段可能连成新的参数或编码片段。
     if (result !== source) result = protect(result)
+    // 提前替换域名会让邮箱失去可识别的后缀，反而留下完整的用户名。
+    if (otherPackage) result = result.replace(otherPackage, redacted)
     return result.length > limit || source.length < value.length ? cutAtBreak(result, limit) + ' [TRUNCATED]' : result
   }
 
@@ -315,7 +337,8 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
         const privateArgs = new Set(credentialArgumentValues(input.map((arg) => typeof arg === 'string' ? arg : '')))
         return input.map((entry) => privateArgs.has(entry) ? redacted : redactValue(entry, ancestors))
       }
-      return Object.fromEntries(Object.entries(input).map(([key, entry]) => [
+      // 启动日志同时记录两站的偏好和实际线路。只遮键名仍会多显示一条线路。
+      return Object.fromEntries(Object.entries(input).filter(([key]) => key !== otherRoute).map(([key, entry]) => [
         text(key),
         isSensitiveField(key, entry) ? redacted : redactValue(entry, ancestors),
       ]))
@@ -341,6 +364,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
       current = decoded
     }
     for (const form of forms) {
+      if (otherPackage && form.search(otherPackage) !== -1) return false
       if (secretForms.some((secret) => form.includes(secret)) || form.search(posixPath) !== -1) return false
       if (fields ? homes.some(({ pattern }) => form.search(pattern) !== -1) : mentions(form)) return false
     }

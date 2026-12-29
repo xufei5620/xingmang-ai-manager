@@ -11,6 +11,7 @@ import {
   decideIdleInstall,
   isAwayFromComputer,
   resolveInstallPromptVersion,
+  selectQuitUpdate,
   type IdleInstallInput,
   type InstallPrompt,
   type InstallPromptAnswer,
@@ -255,7 +256,65 @@ describe('decideIdleInstall', () => {
   })
 })
 
+describe('the download selected for quit', () => {
+  it('drops a pending automatic quit install when the rollback pause resumes, but allows a new manual choice', () => {
+    let state = snapshot({ downloadId: 7, requiredVersion: '0.2.22', pausedAfterRollback: false })
+    const automatic = selectQuitUpdate(() => state)
+    expect(automatic?.isCurrent()).toBe(true)
+    state = { ...state, requiredVersion: null, pausedAfterRollback: true }
+    expect(automatic?.isCurrent()).toBe(false)
+    const manual = selectQuitUpdate(() => state)
+    expect(manual?.isCurrent()).toBe(true)
+  })
+
+  it('keeps approval across unrelated notifications but never transfers it to a different download', () => {
+    const original = snapshot({ downloadId: 7 })
+    let state = original
+    const selected = selectQuitUpdate(() => state)
+    expect(selected).toMatchObject({ version: original.availableVersion, rollback: false })
+    state = { ...original, releaseName: '新说明' }
+    expect(selected?.isCurrent()).toBe(true)
+    for (const change of [
+      { downloadId: 8 }, { downloadId: undefined }, { availableVersion: '0.2.23' },
+      { phase: 'idle' }, { requiredVersion: '0.2.23' }, { downloadedBelowMinimum: true },
+      { installHandoffLocked: true }, { error: { code: 'FAILED', message: '安装失败' } },
+    ] as const) {
+      state = { ...original, ...change }
+      expect(selected?.isCurrent()).toBe(false)
+    }
+  })
+
+  it('skips unidentifiable, locked and below-minimum downloads before making an offer', () => {
+    expect(selectQuitUpdate(() => snapshot())).toBeNull()
+    expect(selectQuitUpdate(() => snapshot({ downloadId: 7, installHandoffLocked: true }))).toBeNull()
+    expect(selectQuitUpdate(() => snapshot({
+      downloadId: 7, installMethod: 'system-installer', requiredVersion: null, downloadedBelowMinimum: true,
+    }))).toBeNull()
+  })
+})
+
 describe('createUpdateInstallPrompter', () => {
+  it('does not carry an open prompt over to another download of the same version', async () => {
+    const test = harness()
+    test.state.snapshot = snapshot({ downloadId: 1 })
+    const prompter = createUpdateInstallPrompter(test.options)
+    prompter.observe(test.state.snapshot)
+    test.state.idleMs = PROMPT_QUIET_INPUT_MS
+    await test.runTimers()
+    expect(test.asks).toHaveLength(1)
+    test.state.snapshot = snapshot({ downloadId: 2 })
+    prompter.observe(test.state.snapshot)
+    test.asks[0].answer('install')
+    await settle()
+    expect(test.installedNow).toEqual([])
+    await test.runTimers()
+    expect(test.asks).toHaveLength(2)
+    test.asks[1].answer('install')
+    await settle()
+    expect(test.installedNow).toEqual(['0.2.22'])
+    prompter.dispose()
+  })
+
   it('words the prompt as a rollback when the package waiting on disk is older than this version', async () => {
     const test = harness()
     test.state.snapshot = snapshot({ currentVersion: '0.2.22', availableVersion: '0.2.21', rollback: true })

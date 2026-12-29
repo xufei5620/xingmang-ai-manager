@@ -3,7 +3,7 @@ import type { AntigravityStatus } from '../antigravity-service'
 import type { ActiveProviderId } from '../catalog'
 import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
 import type { HarnessRuntimeStatus } from '../harness-runtime-service'
-import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemSnapshot, ToolStatus } from '../system-service'
+import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemService, SystemSnapshot, ToolStatus } from '../system-service'
 import { redactHomeDirectory } from '../startup-log'
 import type { ToolInstallPreparation } from '../tool-install-board'
 import {
@@ -16,6 +16,7 @@ import {
   type AgentToolSnapshot,
   type AgentToolStatus,
 } from '../ui-bridge/core/agents-contract'
+import type { ChatProviderCatalogSnapshot, ChatToolInstallation } from '../ui-bridge/core/chat-contract'
 
 export type AgentToolTarget =
   | { readonly kind: 'cli'; readonly provider: ActiveProviderId }
@@ -146,6 +147,51 @@ export function detectedStatus(id: AgentToolId, facts: AgentToolFacts): AgentToo
       return facts.harness.ready ? installedStatus(facts.harness.installedVersion, null) : notInstalled
     }
   }
+}
+
+// recentScan 也可能给出还在跑的那一轮。两份结果各自限时，慢的一份不能让另一份也丢掉。
+async function readInstallationCache<T>(read: () => T | Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 35) }),
+    ])
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 对话列表只借用已有的检测结果，不能为显示安装状态再启动一轮检测。 */
+export async function readChatToolInstallations(
+  system: Pick<SystemService, 'recentScan' | 'cachedScan' | 'getLastExternalClients' | 'cachedExternalClients'> | undefined,
+  catalog: ChatProviderCatalogSnapshot | null,
+  platform: NodeJS.Platform,
+): Promise<ChatToolInstallation[]> {
+  const desktopSupported = platform !== 'linux'
+  const [scan, externals] = await Promise.all([
+    system ? readInstallationCache(() => system.recentScan(24 * 60 * 60 * 1000) ?? system.cachedScan({ startScan: false })) : null,
+    system && desktopSupported ? readInstallationCache(() => system.getLastExternalClients() ?? system.cachedExternalClients()) : null,
+  ])
+  const facts: AgentToolFacts = { system: scan, externals, officialProviders: [] }
+  function installed(id: AgentToolId): boolean | null {
+    const { kind } = detectedStatus(id, facts)
+    return kind === 'installed' ? true : kind === 'not-installed' ? false : null
+  }
+  function cli(providerId: 'codex' | 'claude' | 'dsh'): boolean | null {
+    const availability = catalog?.providers.find(entry => entry.id === providerId)?.availability
+    const fromCatalog = availability === 'ready' ? true : availability === 'not-installed' ? false : null
+    if (providerId === 'dsh') return fromCatalog
+    // 落盘的上次检测可能已经过时，不能盖过这次对话目录里明确的安装结果。
+    return scan?.cachedAt ? fromCatalog ?? installed(providerId) : installed(providerId) ?? fromCatalog
+  }
+  return [
+    { providerId: 'codex', installed: cli('codex'), desktopInstalled: desktopSupported ? installed('codex-desktop') : null },
+    { providerId: 'claude', installed: cli('claude'), desktopInstalled: desktopSupported ? installed('claude-desktop') : null },
+    { providerId: 'dsh', installed: cli('dsh'), desktopInstalled: null },
+  ]
 }
 
 function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): AgentSourceId | null {

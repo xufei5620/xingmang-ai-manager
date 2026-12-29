@@ -263,7 +263,10 @@ export interface LinuxTerminalMessages {
   failure: readonly string[]
 }
 
-export interface LinuxTerminalLaunchPlan extends Omit<LinuxTerminalScriptPlan, 'launcherPath'> {}
+export interface LinuxTerminalLaunchPlan extends Omit<LinuxTerminalScriptPlan, 'launcherPath'> {
+  /** 只在主进程里判断，写脚本和等待上一个候选终端时都可能已经取消。 */
+  canLaunch?: () => boolean
+}
 
 /**
  * Variables written into the launcher. The script has to state them itself
@@ -473,6 +476,14 @@ export class LinuxTerminalLaunchError extends Error {
   }
 }
 
+/** 取消后不能再换别的程序或打开文件夹。 */
+export class LinuxTerminalLaunchCancelledError extends LinuxTerminalLaunchError {
+  constructor(attempts: readonly LinuxTerminalAttempt[]) {
+    super('已取消打开命令窗口。', attempts)
+    this.name = 'LinuxTerminalLaunchCancelledError'
+  }
+}
+
 export interface LinuxTerminalLaunchResult {
   terminal: LinuxTerminalCandidate
   /** The candidates that failed before this one worked. */
@@ -674,8 +685,9 @@ export async function launchLinuxTerminal(
   assertLinuxTerminalPlan(plan)
   const candidates = (dependencies.findTerminals ?? findLinuxTerminals)(plan.env)
   if (!candidates.length) throw new LinuxTerminalLaunchError(linuxTerminalFailureMessages.notFound, [])
+  const { canLaunch, ...scriptPlan } = plan
   const { directory, launcherPath, identity } = await createLauncher(
-    plan,
+    scriptPlan,
     (dependencies.launcherBaseDirectories ?? resolveLinuxLauncherBaseDirectories)(plan.env),
   )
 
@@ -685,6 +697,7 @@ export async function launchLinuxTerminal(
   const attempts: LinuxTerminalAttempt[] = []
   try {
     for (const candidate of candidates) {
+      if (canLaunch?.() === false) throw new LinuxTerminalLaunchCancelledError(attempts)
       // The script enters the project folder itself and explains in Chinese when it
       // cannot. Starting the terminal there would turn an unreadable folder into a
       // spawn failure that blames the terminal instead.

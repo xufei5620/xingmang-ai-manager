@@ -171,6 +171,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       userHome: support.userHome,
       codexHome: support.codexHome,
       identityNames: support.identityNames,
+      packageSite: support.packageSite,
       secrets,
     })
   }
