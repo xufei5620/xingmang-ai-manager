@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, buildImageDownloadHeldNotice, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
+import { createRelayLineFetch } from './relay-line-fetch'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
 
 function response(body: unknown, status = 200): Response {
@@ -498,7 +499,6 @@ describe('AI image service', () => {
   it.each([
     ['the name does not resolve', 'net::ERR_NAME_NOT_RESOLVED', networkFailureMessages.dns],
     ['the connection is refused', 'net::ERR_CONNECTION_REFUSED', networkFailureMessages.refused],
-    ['the computer is offline', 'net::ERR_INTERNET_DISCONNECTED', networkFailureMessages.offline],
     ['a company proxy refuses the tunnel', 'net::ERR_TUNNEL_CONNECTION_FAILED', networkFailureMessages.proxy],
     ['the proxy software is not running', 'net::ERR_PROXY_CONNECTION_FAILED', networkFailureMessages.proxy],
   ])('names the network cause instead of an ambiguous charge when %s before the POST left', async (_label, failure, expected) => {
@@ -510,6 +510,20 @@ describe('AI image service', () => {
     await expect(result).rejects.toThrow(expected)
     await expect(result).rejects.not.toThrow(/不明确|重复提交|扣费/)
     expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('reports offline and retracts the dispatch when generation stops before sending', async () => {
+    const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('net::ERR_INTERNET_DISCONNECTED'))
+    const routed = createRelayLineFetch({
+      route: () => ({ line: 'direct', automatic: true }), reportFailure: vi.fn(), subscribe: vi.fn(),
+    }, send, { isOnline: () => false })
+    const dispatched: boolean[] = []
+    await expect(setup(routed).service.generate(4, {
+      requestId: 'offline-image', group: '生图分组', model: 'gpt-image-2', prompt: '图',
+    }, { onStage: () => undefined, onRelayDispatch: (sent) => { dispatched.push(sent) } }))
+      .rejects.toThrow(networkFailureMessages.offline)
+    expect(send).not.toHaveBeenCalled()
+    expect(dispatched).toEqual([true, false])
   })
 
   it('names the network cause for an image edit that never left either', async () => {
@@ -526,12 +540,14 @@ describe('AI image service', () => {
     ['the request times out', new Error('net::ERR_TIMED_OUT')],
     ['a caller deadline passes', new DOMException('The operation was aborted due to timeout', 'TimeoutError')],
     ['the network changes mid-request', new Error('net::ERR_NETWORK_CHANGED')],
+    ['the network disconnects while waiting for a reply', new Error('net::ERR_INTERNET_DISCONNECTED')],
   ])('still warns against resubmitting when %s, because the POST may have been charged', async (label, failure) => {
     const fetchImpl = vi.fn(async () => { throw failure }) as unknown as typeof fetch
     const { service } = setup(fetchImpl)
     await expect(service.generate(4, {
       requestId: `maybe-sent-${label}`, group: '生图分组', model: 'gpt-image-2', prompt: '图', expectedUserId: 7,
     })).rejects.toThrow(/结果不明确.*请勿立即重复提交/)
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('does not let the request timeout interrupt downloading an image that was already generated', async () => {
