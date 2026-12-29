@@ -53,22 +53,26 @@ function decodeBrokenText(bytes: Buffer): string {
   }
 }
 
+/** 搬家与日常读写用同一份原始字节判断，不能先解码再把超长的描述当成整份记录损坏。 */
+export function decodeKeptSource<T>(bytes: Buffer, format: KeptJsonFormat<T>): Source<T> {
+  const text = bytes.toString('utf8')
+  if (isUtf8(bytes)) return text
+  // 正文缺字节时仍可能认出新版。读和写都要优先保护新版，不能退回旧备份覆盖它。
+  let decoded = format.read(text)
+  if (decoded.state === 'damaged' && format.canRecoverText && text.includes('\ufffd\ufffd')) {
+    decoded = format.read(decodeBrokenText(bytes))
+    if (decoded.state === 'damaged' && format.recoverOverflow) decoded = format.recoverOverflow(bytes)
+  }
+  if (decoded.state !== 'ready') return decoded
+  return format.canRecoverText?.(decoded.value)
+    ? { state: 'damaged', recoverable: { value: decoded.value, bytes } }
+    : { state: 'damaged' }
+}
+
 async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<Source<T>> {
   try {
     const bytes = await readSafeFileBytes(file, format.label, format.maximumBytes)
-    if (bytes === null) return { state: 'missing' }
-    const text = bytes.toString('utf8')
-    if (isUtf8(bytes)) return text
-    // 正文缺字节时仍可能认出新版。读和写都要优先保护新版，不能退回旧备份覆盖它。
-    let decoded = format.read(text)
-    if (decoded.state === 'damaged' && format.canRecoverText && text.includes('\ufffd\ufffd')) {
-      decoded = format.read(decodeBrokenText(bytes))
-      if (decoded.state === 'damaged' && format.recoverOverflow) decoded = format.recoverOverflow(bytes)
-    }
-    if (decoded.state !== 'ready') return decoded
-    return format.canRecoverText?.(decoded.value)
-      ? { state: 'damaged', recoverable: { value: decoded.value, bytes } }
-      : { state: 'damaged' }
+    return bytes === null ? { state: 'missing' } : decodeKeptSource(bytes, format)
   } catch (error) {
     if (error instanceof SafeDataReadLimitError) return { state: 'damaged' }
     throw error

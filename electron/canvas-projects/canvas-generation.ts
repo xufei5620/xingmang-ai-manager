@@ -42,6 +42,11 @@ export interface CanvasAccount {
 
 export type NewTurn = Omit<StoredTurn, 'deskProjectId' | 'createdAt' | 'outputs'>
 
+interface StartingClick {
+  readonly turnId: string
+  readonly startNew: boolean
+}
+
 export interface NewOutput {
   readonly outputId: string
   readonly operationId: string
@@ -129,38 +134,52 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
   /** 仅在客户主动生成时恢复。账本没有点击编号，不能按张数、描述或先后次序猜。 */
   async function restoreCheckedBackup(
-    account: CanvasAccount, root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, text: string,
-  ): Promise<boolean> {
+    account: CanvasAccount, root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, text: string, click: StartingClick,
+  ): Promise<'restored' | 'unverified' | StoredTurn> {
     const history = inspectBackupTurns(text)
-    if (!history) return false
+    if (!history) return 'unverified'
     const deskProjectId = projectId ?? await account.desk.standaloneProject(account.userId)
     const { requests, uncertain } = await known(account, deskProjectId)
-    if (uncertain) return false
+    if (uncertain) return 'unverified'
     const matched = new Set<string>()
     for (const turn of history.turns) {
-      if (turn.place !== place || turn.projectId !== projectId || turn.deskProjectId !== deskProjectId) return false
+      if (turn.place !== place || turn.projectId !== projectId || turn.deskProjectId !== deskProjectId) return 'unverified'
       for (const { outputId, operationId } of turn.outputs) {
-        if (matched.has(outputId) || requests.get(outputId)?.operationId !== operationId) return false
+        if (matched.has(outputId) || requests.get(outputId)?.operationId !== operationId) return 'unverified'
         matched.add(outputId)
       }
     }
-    if (matched.size !== requests.size) return false
-    await account.folder.change(async (current) => {
+    if (matched.size !== requests.size) return 'unverified'
+    // 一次重交只能认出自己这一轮，不能替其余轮次确认点击编号。整份转成正本后，
+    // 关掉确认框再点（或重开）就会被当成新请求，所以先留着唯一的新版备份。
+    const existing = history.turns.find(({ turnId }) => turnId === click.turnId)
+    if (!existing && matched.size && !click.startNew) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
+    return account.folder.change(async (current) => {
       if (current.rootId !== root.rootId || current.generation !== root.generation) throw new CanvasFailure('FOLDER_NOT_READY', canvasMessages.folderMoving)
-      await writeKeptJson(turnsPath(current, place, projectId), history, recordFormat(place, projectId), account.folder.assertCurrent, { checkedBackup: text })
+      const file = turnsPath(current, place, projectId)
+      const format = recordFormat(place, projectId)
+      if (existing && history.turns.length > 1) {
+        const latest = await readKeptJson(file, format)
+        if (latest.state !== 'newer-version' || latest.newerBackupText !== text) {
+          throw new CanvasFailure('DAMAGED', '生成记录已经变化，请重新核对。')
+        }
+        return existing
+      }
+      await writeKeptJson(file, history, format, account.folder.assertCurrent, { checkedBackup: text })
+      return 'restored' as const
     })
-    return true
   }
 
   async function readHistory(
-    root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, mode: 'read' | 'write' | { beforeStart: CanvasAccount } = 'read',
+    root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, mode: 'read' | 'write' | { beforeStart: CanvasAccount; click: StartingClick } = 'read',
   ) {
     const beforeStops = stopRevision
     const load = () => readKeptJson(turnsPath(root, place, projectId), recordFormat(place, projectId))
     let kept = await load()
-    if (typeof mode === 'object' && place !== 'video' && kept.state === 'newer-version' && kept.newerBackupText
-      && await restoreCheckedBackup(mode.beforeStart, root, place, projectId, kept.newerBackupText)) {
-      kept = await load()
+    if (typeof mode === 'object' && place !== 'video' && kept.state === 'newer-version' && kept.newerBackupText) {
+      const result = await restoreCheckedBackup(mode.beforeStart, root, place, projectId, kept.newerBackupText, mode.click)
+      if (typeof result === 'object') return { turns: [result], incomplete: true, beforeStops }
+      if (result === 'restored') kept = await load()
     }
     if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '生成记录是用更新的版本存的，请先更新星芒。')
     // 上一份可以用来找回已有结果，但它不能证明后来没发过。账本只有图片编号，不能反推出点击编号。
@@ -767,8 +786,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   return {
-    async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, beforeStart = false): Promise<readonly CanvasTurn[]> {
-      const read = () => account.folder.read((root) => readHistory(root, place, projectId, beforeStart ? { beforeStart: account } : 'read'))
+    async list(account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, click?: StartingClick): Promise<readonly CanvasTurn[]> {
+      const read = () => account.folder.read((root) => readHistory(root, place, projectId, click ? { beforeStart: account, click } : 'read'))
       const history = await read()
       const restored = (place === 'video' && await regain(account, history.turns))
         || (place === 'board' && projectId && !history.incomplete && await restoreCopiedRetries(account, projectId, history.turns))
