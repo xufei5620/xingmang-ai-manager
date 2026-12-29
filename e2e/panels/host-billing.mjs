@@ -58,6 +58,7 @@ function installFakeBridge() {
   const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
   const overview = { capabilities: { siteId: 'xm', types: ['ordinary', 'special'], specialRequiredFields: ['address'], supportsReissue: false, supportsSendToEmail: false, supportsProfileRemoval: false }, minimumMinor: 1000, orders: [{ orderRef: 'o-9', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: orders[0].createdAt, tradeNo: 'USR900', topupOrderId: 9 }], profiles: [profile], defaults: { profileId: 'p1', email: 'demo@example.com', type: 'ordinary' } }
   const invoiceRequest = (page) => ({ id: `page-${page}`, status: 'pending-review', type: 'ordinary', title: `第${page}页工作室`, taxId: '91360200MA0000000X', email: 'demo@example.com', amountMinor: 1800, orderRefs: ['o-9'], invoiceNumber: null, hasDocument: false, reissueRequested: false, reason: null, revision: 1, createdAt: `2026-12-1${page}T03:00:00Z`, issuedAt: null })
+  let withdrawal = { ...invoiceRequest(1), id: 'request-23', revision: 7 }
   const record = (name, act) => async (...args) => {
     calls.push([name, ...args])
     if (setup.hold === name) {
@@ -275,6 +276,7 @@ function installFakeBridge() {
           },
           listRequests: record('listInvoices', async ({ cursor } = {}) => {
             if (!setup.invoicePages) return ok({ requests: [], nextCursor: null })
+            if (setup.invoicePages === 'withdraw') return ok({ requests: [withdrawal], nextCursor: null })
             const page = Number(cursor ?? 1)
             if (page === 3 && setup.invoicePages !== 'issued') await new Promise((resolve) => { window.fakeHost.releasePage = resolve })
             return ok({ requests: [{ ...invoiceRequest(page), ...(setup.invoicePages === 'issued' ? { orderRefs: [page === 3 ? 'o-9' : `other-${page}`] } : {}) }], nextCursor: page < 3 ? String(page + 1) : null })
@@ -285,6 +287,10 @@ function installFakeBridge() {
             return ok(overview.profiles[0])
           }),
           submitRequest: record('submit', async () => fail('RESULT_UNKNOWN', '未收到结果')),
+          withdrawRequest: record('withdraw', async () => {
+            withdrawal = { ...withdrawal, status: 'withdrawn', revision: withdrawal.revision + 1 }
+            return ok(withdrawal)
+          }),
           subscribe: listen('invoice'),
         },
       }),
@@ -1914,6 +1920,9 @@ export default function register({ check, open, visit }) {
     await openRecharge(page)
     await settings(page).getByRole('button', { name: '使用充值码' }).click()
     const dialog = page.getByRole('dialog', { name: '使用充值码' })
+    await dialog.getByRole('button', { name: '使用', exact: true }).click()
+    assert.deepEqual(await called(page, 'redeem'), [])
+    await dialog.getByText('请输入充值码').waitFor()
     await dialog.getByRole('textbox', { name: '充值码' }).fill('BAD')
     await dialog.getByRole('button', { name: '使用', exact: true }).click()
     await dialog.getByText('兑换码无效或已使用，请核对兑换记录。').waitFor()
@@ -2391,6 +2400,20 @@ export default function register({ check, open, visit }) {
     assert.deepEqual({ ...submitted[0][0], clientRequestId: undefined }, { purpose: { kind: 'new' }, profileId: 'p1', expectedProfileRevision: 1, email: 'demo@example.com', type: 'ordinary', orderRefs: ['o-9'], expectedAmountMinor: 1800, clientRequestId: undefined })
     await dialog.getByRole('button', { name: '查看开票记录' }).click()
     await settings(page).getByText('暂无开票记录').waitFor()
+  })
+
+  check('an invoice withdrawal sends the displayed request and revision once, then refreshes the row', async (page) => {
+    await openRecharge(page, { invoicePages: 'withdraw' })
+    const view = settings(page)
+    await view.getByRole('button', { name: '订单发票' }).click()
+    await view.getByRole('radio', { name: '发票' }).or(view.getByRole('tab', { name: '发票' })).first().click()
+    await view.getByText('第1页工作室').click()
+    await view.getByRole('button', { name: '撤回申请' }).click()
+    const requests = await called(page, 'withdraw')
+    assert.deepEqual(requests.map(([{ requestId, expectedRevision }]) => [requestId, expectedRevision]), [['request-23', 7]])
+    assert.ok(requests[0][0].clientRequestId)
+    await view.getByRole('button', { name: '重新申请' }).waitFor()
+    assert.equal(await view.getByRole('button', { name: '撤回申请' }).count(), 0)
   })
 
   check('a page of invoice records that comes back after the list was read again is dropped', async (page) => {

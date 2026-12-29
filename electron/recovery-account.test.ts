@@ -272,6 +272,21 @@ describe('recovery ownership probes', () => {
     })
   })
 
+  it.each([
+    ['classic', null], ['inbox', 'recovery-inbox'], ['media', 'media-roots'],
+  ] as const)('rechecks the relocated root before reporting %s ownership', async (expected, marker) => {
+    await withRecoveryHome('appdata', ({ userData, home, realUserData }) => {
+      const suffix = path.join('v1', 'xm-account', 'user-7')
+      if (marker) fs.mkdirSync(path.join(realUserData, marker, suffix), { recursive: true })
+      expect(probeRecoveryOwnership(userData, suffix)).toBe(expected)
+
+      const acceptsTarget = vi.fn(() => false).mockReturnValueOnce(true)
+      setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget })
+      expect(() => probeRecoveryOwnership(userData, suffix)).toThrow()
+      expect(acceptsTarget).toHaveBeenCalledTimes(2)
+    })
+  })
+
   for (const name of ['recovery-inbox', 'media-roots']) {
     it(`never applies the home exception to the ${name} marker`, async () => {
       await withRecoveryHome('appdata', ({ realUserData, userData, home }) => {

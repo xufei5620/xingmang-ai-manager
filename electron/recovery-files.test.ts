@@ -562,4 +562,19 @@ describe('discardRecoveryPart', () => {
     })).rejects.toThrow()
     expect(fs.readFileSync(file, 'utf8')).toBe('changed by another writer')
   })
+
+  it('keeps a different file at the same path even when the open handle still matches', async () => {
+    const file = interrupted('recovered', 'v1', deliveryId)
+    const other = interrupted('recovered', 'v1', deliveryId)
+    const lstat = fs.lstatSync
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {})
+    let checks = 0
+    await expect(discardRecoveryPart(file, attemptId, () => {
+      if (++checks !== 2) return
+      // Simulate a different inode at the name without changing the open file's ctime.
+      vi.spyOn(fs, 'lstatSync').mockImplementation((target, options) => lstat(target === file ? other : target, options))
+    })).rejects.toThrow(/已变化/)
+    expect(unlink).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file, 'utf8')).toBe('partial')
+  })
 })
