@@ -4,6 +4,7 @@ import { AppLayout } from '../../app/AppLayout'
 import { PageHeader } from '../../app/PageHeader'
 import { Button, Segmented } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { isImeComposing } from '../../ui/ime'
 import { StatusMark } from '../../ui/marks'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderBadge } from '../../ui/ProviderLogo'
@@ -143,10 +144,13 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   useEffect(() => {
     if (!zoomed) return undefined
     function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !event.defaultPrevented) onZoom(null)
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+      event.preventDefault()
+      onZoom(null)
     }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
+    // 在外壳的 window 监听之前接住，退出放大预览时不能跟着离开群聊。
+    document.addEventListener('keydown', closeOnEscape)
+    return () => document.removeEventListener('keydown', closeOnEscape)
   }, [onZoom, zoomed])
 
   function adopt(member: GroupChatMemberView, button: HTMLButtonElement) {

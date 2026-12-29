@@ -9,7 +9,7 @@ function toState({ snapshot, failed }: LoadedMessages): MessagesState {
   return { status: failed ? 'failed' : 'loading' }
 }
 
-function MessagesHostPage({ domains, openFeatures, showToast, navigate, openConversation }: HostPageProps<'messages' | 'announcements'>) {
+function MessagesHostPage({ domains, openFeatures, showToast, navigate, openConversation, back }: HostPageProps<'messages' | 'announcements'>) {
   // 换了人整页会重来，这里不用再分是谁的。
   const messages = useMessages(domains.messages, null)
   const { reading, open, readAll } = useMessageActions({
@@ -17,7 +17,7 @@ function MessagesHostPage({ domains, openFeatures, showToast, navigate, openConv
   })
   return (
     <>
-      <MessagesView state={toState(messages)} categories={messages.snapshot?.categories} onOpen={open} onReadAll={readAll} onReload={messages.reload} />
+      <MessagesView back={back} state={toState(messages)} categories={messages.snapshot?.categories} onOpen={open} onReadAll={readAll} onReload={messages.reload} />
       {reading}
     </>
   )

@@ -97,9 +97,9 @@ export function FrequencyMenu({ schedule, plain, onChange }: FrequencyMenuProps)
               <div className="bots-month-day">
                 <span>每月</span>
                 <span className="bots-stepper">
-                  <button type="button" aria-label="早一天" disabled={schedule.day <= 1} onClick={() => onChange({ ...schedule, day: schedule.day - 1 })}><Icon name="minus" size={16} /></button>
+                  <button type="button" title="早一天" aria-label="早一天" disabled={schedule.day <= 1} onClick={() => onChange({ ...schedule, day: schedule.day - 1 })}><Icon name="minus" size={16} /></button>
                   <b>{schedule.day} 日</b>
-                  <button type="button" aria-label="晚一天" disabled={schedule.day >= 31} onClick={() => onChange({ ...schedule, day: schedule.day + 1 })}><Icon name="plus" size={16} /></button>
+                  <button type="button" title="晚一天" aria-label="晚一天" disabled={schedule.day >= 31} onClick={() => onChange({ ...schedule, day: schedule.day + 1 })}><Icon name="plus" size={16} /></button>
                 </span>
               </div>
             )}

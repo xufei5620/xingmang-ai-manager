@@ -31,6 +31,7 @@ const sidebarPositions = { expanded: { left: 12, bottom: 66 }, collapsed: { left
 export function Popover({ anchor, boundary, width, label, compact, fromSidebar, onClose, children }: PopoverProps) {
   const overlayRoot = useContext(OverlayRootContext)
   const panel = useRef<HTMLDivElement>(null)
+  const sidebarMenu = fromSidebar !== undefined
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null)
 
   useLayoutEffect(() => {
@@ -73,9 +74,12 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   useLayoutEffect(() => {
     if (!overlayRoot) return undefined
     const trigger = anchor.current
-    panel.current?.focus({ preventScroll: true })
+    // 账号菜单的外框没有焦点圈。用键盘打开时直接停在第一项，鼠标打开仍由方向键从头选。
+    const first = sidebarMenu && trigger?.matches(':focus-visible') ? listFocusable(panel.current)[0] : undefined
+    const target = first ?? panel.current
+    target?.focus({ preventScroll: true })
     return () => trigger?.focus({ preventScroll: true })
-  }, [anchor, overlayRoot])
+  }, [anchor, sidebarMenu, overlayRoot])
 
   // 进下一级、退回上一级时，点过的那一行被换掉，焦点跟着没了，方向键就不管用。这时把焦点放回菜单，按方向键从新列表的第一行开始。
   useLayoutEffect(() => {

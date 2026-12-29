@@ -43,6 +43,7 @@ export const pageSearchEntries: ReadonlyArray<SearchEntry> = [
   { id: 'agents', label: 'AI 智能体', icon: 'bot', keywords: '安装 配置 工具', page: 'agents' },
   { id: 'help', label: '帮助与客服', icon: 'life-buoy', page: 'help' },
   { id: 'messages', label: '消息中心', icon: 'bell', page: 'messages' },
+  { id: 'settings', label: '设置', icon: 'settings', page: 'settings' },
   { id: 'invite', label: '邀请好友', icon: 'gift', keywords: '返利', page: 'invite' },
   { id: 'history', label: '历史对话', icon: 'history', page: 'history' },
 ]

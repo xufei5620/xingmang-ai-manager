@@ -223,7 +223,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
   const openFromSearch = (id: string) => {
     closeDialog()
-    goTo(id, 'sidebar')
+    goTo(id === 'settings' ? 'general' : id, 'sidebar')
   }
   const goBack = () => move(leavePage(trail))
   const highlightId = findPreviewPage(activeId)?.highlightId ?? activeId

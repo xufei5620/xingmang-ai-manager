@@ -13,7 +13,7 @@
   flex: none;
   background: var(--card);
   box-shadow: 0 0 0 1px var(--line-2), 0 1px 2px #12294d0f;
-  transition: .14s;
+  transition: background .14s, color .14s, box-shadow .14s, transform .14s, filter .14s;
 }
 .xm-button:hover { box-shadow: 0 0 0 1px var(--line-2), 0 3px 10px #12294d1f; transform: translateY(-.5px); }
 .xm-button:active { transform: scale(.98); }
@@ -34,7 +34,7 @@
   place-items: center;
   color: var(--ink-2);
   flex: none;
-  transition: .14s;
+  transition: background .14s, color .14s, transform .14s, opacity .14s;
   position: relative;
 }
 .xm-icon-button:hover { background: var(--hover); }

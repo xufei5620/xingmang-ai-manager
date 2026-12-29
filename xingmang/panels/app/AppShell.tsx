@@ -1,6 +1,9 @@
 import { useEffect, useRef, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { classNames } from '../ui/class-names'
+import { isImeComposing } from '../ui/ime'
 import type { ToastMessage } from '../ui/Toast'
+import { isWorkPage } from './features'
+import { KeyboardHint } from './KeyboardHint'
 import { ShellOverlayRoot } from './ShellOverlayRoot'
 import { Sidebar } from './Sidebar'
 import { TopBar, type TopBarProps } from './TopBar'
@@ -51,16 +54,32 @@ function readNarrowOnServer(): boolean {
 
 export function AppShell(props: AppShellProps) {
   const overlayRoot = useRef<HTMLDivElement | null>(null)
+  const main = useRef<HTMLElement>(null)
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
   const macos = props.platform === 'macos'
   const { onBack } = props
-  const { onSearch } = props.sidebar
+  const { activeId, onSearch } = props.sidebar
 
   useEffect(() => {
     function runShortcut(event: KeyboardEvent) {
       // 弹窗开着时不再叠一个搜索上去，也不把底下的页面换掉。
-      if (event.shiftKey || overlayRoot.current?.querySelector('[role="dialog"]')) return
+      if (event.defaultPrevented || event.shiftKey || isImeComposing(event) || overlayRoot.current?.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      if (event.key === 'Escape') {
+        if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || overlayRoot.current?.querySelector('[role="menu"]')) return
+        if (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest('input, textarea, select, [role="textbox"]'))) return
+        // 网页作品不允许键盘退出。帮助文章等有自己的上一级，跟画面上那颗返回按钮走。
+        if (isWorkPage(activeId) && !onBack) return
+        const button = main.current?.querySelector<HTMLButtonElement>('button.xm-back')
+        if (button && button.checkVisibility() && !button.closest('[inert]')) {
+          event.preventDefault()
+          button.click()
+        } else if (!button && onBack) {
+          event.preventDefault()
+          onBack()
+        }
+        return
+      }
       const command = macos ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
       const back = macos ? command && !event.altKey && event.key === '[' : event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft'
       const action = command && !event.altKey && event.key.toLowerCase() === 'k' ? onSearch : back ? onBack : undefined
@@ -70,7 +89,7 @@ export function AppShell(props: AppShellProps) {
     }
     window.addEventListener('keydown', runShortcut)
     return () => window.removeEventListener('keydown', runShortcut)
-  }, [macos, onBack, onSearch])
+  }, [macos, activeId, onBack, onSearch])
 
   return (
     <ShellOverlayRoot
@@ -81,14 +100,14 @@ export function AppShell(props: AppShellProps) {
       maximized={props.maximized}
       fullScreen={props.fullScreen}
       overlayRef={overlayRoot}
-      overlays={props.overlays}
+      overlays={<>{props.overlays}<KeyboardHint main={main} /></>}
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
       onOpenPrivacy={props.onOpenPrivacy}
     >
       <Sidebar {...props.sidebar} accountRef={props.accountRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
       <TopBar {...props.topBar} platform={props.platform} messagesRef={props.messagesRef} windowActions={props.windowActions} maximized={props.maximized} />
-      <main className={classNames('xm-main', collapsed && 'wide')}>
+      <main ref={main} className={classNames('xm-main', collapsed && 'wide')}>
         <div className="xm-drag-strip" />
         {props.children}
       </main>
