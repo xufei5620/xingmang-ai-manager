@@ -74,6 +74,7 @@ export function findSendBlock(provider: ComposerProvider | undefined, selection:
   if (!model && provider.unavailable && provider.stateLabel && provider.stateLabel !== '暂不可用') return `${provider.name} ${provider.stateLabel}`
   if (!model && provider.id === 'dsh' && selection.modelId && provider.models.length) return '原模型暂不可用，请重新选择模型后再发送'
   if (!model && provider.modelReadFailure) return provider.modelReadFailure
+  if (!model && provider.modelRestriction) return provider.modelRestriction
   if (!model) return provider.models.length ? '请选择模型后再发送' : `${provider.name} 暂无可用模型`
   // 读不到权限选项时，发出去会按工具自己的默认来，可能就是不问直接做。
   if (!permission) return provider.permissions.length ? '请选择权限后再发送' : `未读取到 ${provider.name} 的权限选项，暂时无法发送`

@@ -31,6 +31,21 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
+  it('shows only the relevant next step for a send blocked before dispatch', () => {
+    const back = { label: '历史对话', onBack: () => undefined }
+    for (const [code, customerMessage, actionHint, next] of [
+      ['PROVIDER_UNAVAILABLE', '请在星芒里重新安装 Codex。', 'install-tool', '去重新安装'],
+      ['TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。', 'configure-tool', '重新读取模型'],
+      ['PROJECT_FOLDER_NOT_FOUND', '请重新选择这段对话的项目文件夹，再继续。', undefined, '重新选择文件夹'],
+    ] as const) {
+      const outgoing = { text: '请继续', attachments: [], status: { kind: 'blocked', code, customerMessage, actionHint, retryable: false } } as const
+      const html = renderToStaticMarkup(<ConversationPreview scenario={{ outgoing }} openFeatures={allFeatures} back={back} onNotify={() => undefined} />)
+      expect(html).toContain(customerMessage)
+      expect(html).toContain(`>${next}</`)
+      expect(html).not.toMatch(/服务暂时无响应|未完成配置|可能已改名|>配置<|>重试<|>重新发送</)
+    }
+  })
+
   it('lets the customer change models and explicitly retry a message rejected before dispatch', () => {
     const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'MODEL_UNAVAILABLE' } } as const
     const html = renderToStaticMarkup(<ConversationPreview scenario={{ outgoing }} openFeatures={allFeatures} onNotify={() => undefined} />)

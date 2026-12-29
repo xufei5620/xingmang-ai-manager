@@ -66,7 +66,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const { providerId, choose } = useTeamworkCoordinator(chat, { providerId: state.providerId, providers, catalog }, teamworks, teamworkEnabled)
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
-  const models = modelReadStatus(catalog, provider, chat)
+  const models = modelReadStatus(state, provider, chat)
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
   const defaultTool = firstRun?.snapshot.defaultTool
   const picked = firstRun ? pickHomeInstall(firstRun, provider) : undefined

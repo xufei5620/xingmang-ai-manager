@@ -118,6 +118,9 @@ export function toComposerProvider(option: ChatProviderOption): ComposerProvider
     ...(option.availability === 'unavailable' && !models.length && {
       modelReadFailure: `${option.displayName} 模型读取失败，${option.unavailableReason || '请检查网络后重试。'}`,
     }),
+    ...(option.availability === 'not-configured' && !models.length && {
+      modelRestriction: option.unavailableReason?.trim() || `${option.displayName} 暂无可用模型`,
+    }),
     ...(option.availability === 'not-installed' ? { installable: true } : {}),
     ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
     ...(option.skillSupport.supported ? { usesSkills: { max: option.skillSupport.maxSkillsPerMessage } } : {}),

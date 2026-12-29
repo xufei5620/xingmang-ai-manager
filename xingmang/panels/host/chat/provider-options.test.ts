@@ -73,6 +73,18 @@ describe('provider options', () => {
     expect(findSendBlock({ ...missing, stateLabel: '暂不可用' }, toSelection(missing, emptyChoice, null), [])).toMatch(/ 暂无可用模型$/)
   })
 
+  it.each([
+    ['codex', '当前账号没有可供这个工具使用的模型。'],
+    ['claude', '当前账号与这个工具没有共同可用的模型。'],
+    ['dsh', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。'],
+  ])('keeps the model restriction for %s available to the composer and its reload button', (id, unavailableReason) => {
+    const provider = toComposerProvider(createFakeProvider(id, { availability: 'not-configured', models: [], unavailableReason }))
+    expect(provider.modelRestriction).toBe(unavailableReason)
+    expect(provider.modelReadFailure).toBeUndefined()
+    expect(findSendBlock(provider, toSelection(provider, full, null), [])).toBe(unavailableReason)
+    expect(provider.installable).toBeUndefined()
+  })
+
   it('keeps a failed model lookup distinct from an empty account and a missing tool', () => {
     const reason = '设备当前未连接网络，请先连接网络后重试。'
     const offline = toComposerProvider(createFakeProvider('codex', { availability: 'unavailable', models: [], unavailableReason: reason }))

@@ -17,7 +17,7 @@ import { findLast } from './find-last'
 import { writeLateAnswer, type QuestionResponse } from './question-draft'
 import { mergeQuestionRecords, type QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
-import type { NoticeActionId } from './stop-notice'
+import type { NoticeActionId, SendFailure } from './stop-notice'
 import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
@@ -40,7 +40,7 @@ export interface OutgoingMessage {
     | { kind: 'sending' }
     | { kind: 'unsent' }
     /** 星芒没让它发出去，例如还没安装、余额不足。 */
-    | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string; modelId?: string }
+    | (SendFailure & { kind: 'blocked'; code: ChatErrorCode; modelId?: string })
 }
 
 interface RetryControls {
@@ -216,7 +216,7 @@ function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onRese
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
+function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, reloadInComposer, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean; reloadInComposer: boolean } & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
@@ -227,7 +227,11 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{
+              ...status, unsent: true, hasProgress: false, providerName, modelName, reloadInComposer,
+              canFork: disabled ? undefined : canFork, canChooseFolder, inDefaultWorkspace, movingFolder,
+              hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder,
+            }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -413,7 +417,7 @@ export function ConversationPage(props: ConversationPageProps) {
                 </div>} />
           </div>
         ))}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} modelName={refusedModelName} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && retryControls(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} modelName={refusedModelName} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && retryControls(props.retry)} reloadInComposer={!!composer.onReloadModels} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
       {decision && <UnsentDialog decision={decision} onClose={() => setDecision(undefined)} />}
     </ClockContext>

@@ -1,7 +1,8 @@
 import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
+import type { UiDomainError } from '../../../core/common'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model' | 'reload-models'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -12,10 +13,12 @@ export interface StopNotice {
   actions: ReadonlyArray<{ id: NoticeActionId; label: string; primary: boolean }>
 }
 
-export interface StopCause {
+export type SendFailure = Partial<Pick<UiDomainError, 'customerMessage' | 'actionHint' | 'retryable'>>
+
+export interface StopCause extends SendFailure {
   code?: ChatErrorCode | ChatBlockedDecision['code']
   reason?: ChatTurnStopReason
-  customerMessage?: string
+  reloadInComposer?: boolean
   /** 主程序退回来的那一句：没有交出去过。 */
   unsent?: boolean
   /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
@@ -48,6 +51,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  'reload-models': '重新读取模型',
   'enable-key': '去启用',
   fork: '新开一条接着聊',
   retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'choose-folder': '重新选择文件夹', 'change-model': '更换模型',
@@ -60,6 +64,15 @@ function actions(...ids: ReadonlyArray<NoticeActionId>): StopNotice['actions'] {
 /** 重试会把同一句话从头再来，命令再跑一遍、钱再扣一次，所以只在什么都没做时给。 */
 export function resumeAction(hasProgress: boolean): 'continue' | 'retry' {
   return hasProgress ? 'continue' : 'retry'
+}
+
+/** 这个错误码也用于密钥停用和工具配置错误，不能一律叫客户去配置。 */
+export function needsModelReload(cause: Pick<StopCause, 'code' | 'customerMessage'>): boolean {
+  return cause.code === 'TOOL_NOT_CONFIGURED' && cause.customerMessage === '当前账号没有可供这个工具使用的模型。'
+}
+
+export function needsReinstall(cause: Pick<StopCause, 'code' | 'actionHint'>): boolean {
+  return cause.code === 'PROVIDER_UNAVAILABLE' && cause.actionHint === 'install-tool'
 }
 
 function describeCause(cause: StopCause): StopNotice {
@@ -75,6 +88,15 @@ function describeCause(cause: StopCause): StopNotice {
     }
     case 'PROVIDER_RESPONSE_FAILED':
     case 'PROVIDER_UNAVAILABLE':
+      if (cause.unsent && needsReinstall(cause)) {
+        return {
+          tone: 'warning', icon: 'package', title: '消息未发送', detail: `请在星芒里重新安装 ${providerName}。`,
+          actions: [{ id: 'install', label: '去重新安装', primary: true }],
+        }
+      }
+      if (cause.unsent && cause.retryable === false && cause.actionHint !== 'retry') {
+        return { tone: 'warning', icon: 'circle-alert', title: '消息未发送', detail: cause.customerMessage || `${providerName} 暂不可用`, actions: [] }
+      }
       return hasProgress
         ? { tone: 'danger', icon: 'circle-alert', title: '回答已中断', detail: `${providerName} 服务暂时无响应，已完成的步骤已保留`, actions: actions(resume) }
         : { tone: 'danger', icon: 'circle-alert', title: '回答失败', detail: `${providerName} 服务暂时无响应`, actions: actions(resume) }
@@ -110,6 +132,9 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':
+      if (cause.unsent && needsModelReload(cause)) {
+        return { tone: 'warning', icon: 'box', title: '消息未发送', detail: cause.customerMessage, actions: cause.reloadInComposer ? [] : actions('reload-models') }
+      }
       if (cause.customerMessage === '对话用的 API Key 被你停用了') {
         return { tone: 'warning', icon: 'settings', title: cause.customerMessage, detail: '在设置中启用原来的 API Key 后，回到这里重试', actions: actions('enable-key', resume) }
       }
@@ -127,6 +152,13 @@ function describeCause(cause: StopCause): StopNotice {
     case 'PROJECT_FOLDER_NOT_FOUND':
       if (cause.movingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在换到新文件夹', actions: [] }
       if (cause.checkingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在核对项目文件夹', actions: [] }
+      if (cause.unsent && !cause.hasReplacement && cause.customerMessage === '请重新选择这段对话的项目文件夹，再继续。') {
+        return {
+          tone: 'warning', icon: 'folder-search', title: '需要重新选择项目文件夹',
+          detail: cause.canChooseFolder ? cause.customerMessage : '请在对话页重新选择这段对话的项目文件夹，再继续。',
+          actions: cause.canChooseFolder ? actions('choose-folder') : [],
+        }
+      }
       if (cause.inDefaultWorkspace) {
         const notice = { tone: 'warning', icon: 'folder-search', title: '找不到默认工作文件夹' } as const
         return cause.canChooseFolder

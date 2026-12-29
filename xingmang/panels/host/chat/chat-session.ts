@@ -26,6 +26,7 @@ import { findLast } from '../../pages/conversation/find-last'
 import type { QuestionResponse } from '../../pages/conversation/question-draft'
 import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLogEntry } from '../../pages/conversation/question-log'
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
+import { needsModelReload, needsReinstall, type SendFailure } from '../../pages/conversation/stop-notice'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
@@ -96,6 +97,7 @@ export interface OpenConversation {
 
 export interface ChatSessionState {
   catalog: 'loading' | 'failed' | 'ready'
+  catalogFailure?: string
   options: ReadonlyArray<ChatProviderOption>
   providers: ReadonlyArray<ComposerProvider>
   providerId: string
@@ -455,9 +457,20 @@ export function createChatSession(options: ChatSessionOptions) {
         const provider = providers.find((candidate) => candidate.id === id)
         return provider ? [[id, settleHomeChoice(provider, choice)]] : []
       }))
+      // 只有重新读到这家可用的模型，才让客户手动发原句。保留附件、请求号和下一句草稿。
+      let updated: Record<string, OpenConversation> | undefined
+      for (const [id, view] of Object.entries(current.conversations)) {
+        const outgoing = view.outgoing
+        if (outgoing?.status.kind !== 'blocked' || !(needsModelReload(outgoing.status) || needsReinstall(outgoing.status))) continue
+        if (!providers.some(provider => provider.id === view.detail?.providerId && !provider.unavailable && provider.models.length)) continue
+        updated ??= { ...current.conversations }
+        updated[id] = { ...view, outgoing: { ...outgoing, status: { kind: 'unsent' } } }
+      }
       return {
         ...current,
         catalog: 'ready',
+        catalogFailure: undefined,
+        conversations: updated ?? current.conversations,
         acceptsAttachments: snapshot.attachmentLimits.maxCount > 0,
         options: snapshot.providers,
         providers,
@@ -511,12 +524,16 @@ export function createChatSession(options: ChatSessionOptions) {
   async function loadCatalog(): Promise<void> {
     const started = generation
     const read = catalogRead += 1
-    if (store.getState().options.length === 0) update({ catalog: 'loading' })
+    if (store.getState().options.length === 0) update({ catalog: 'loading', catalogFailure: undefined })
     const result = await ask(() => chat.listProviders())
     if (started !== generation || read !== catalogRead) return
     if (result.ok) applyCatalog(result.data)
     // 正在换登录时读不到，换完主程序会说一声，到时再读。
-    else if (result.error.code !== 'ACCOUNT_SWITCHED' && store.getState().options.length === 0) update({ catalog: 'failed' })
+    else if (result.error.code !== 'ACCOUNT_SWITCHED') {
+      const { code, customerMessage } = result.error
+      const fallback = code === 'UNAUTHENTICATED' ? '登录已失效，请重新登录。' : '暂时无法读取模型，请稍后重试。'
+      update({ catalog: 'failed', catalogFailure: customerMessage.trim() || fallback })
+    }
   }
 
   async function loadList(): Promise<void> {
@@ -1162,7 +1179,7 @@ export function createChatSession(options: ChatSessionOptions) {
       } : current)
       return notify(result.error.customerMessage)
     }
-    const failure = result.ok ? { code: result.data.accepted ? 'SEND_UNCONFIRMED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
+    const failure = !result.ok ? result.error : result.data.accepted ? { code: 'SEND_UNCONFIRMED' as const } : result.data.blocked
     // 主程序明确拒绝了这次型号，原句还没交给工具。只在原句上换，不能带走下一句草稿。
     if (view.detail.providerId === 'dsh' && choice.modelId && failure.code === 'MODEL_UNAVAILABLE') {
       const refusedModel = choice.modelId
@@ -1182,7 +1199,7 @@ export function createChatSession(options: ChatSessionOptions) {
     settleFailure(id, text, choice, failure)
   }
 
-  function settleFailure(id: string, text: string, choice: ChatChoice, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
+  function settleFailure(id: string, text: string, choice: ChatChoice, { code, customerMessage, actionHint, retryable }: SendFailure & { code: ChatErrorCode | 'NO_ANSWER' }) {
     const giveBack = (current: OpenConversation): OpenConversation => {
       // 原句有自己的附件、技能和权限，退回它自己的气泡，不能跟后来写的字合成一条。
       if (current.retryChoice && current.outgoing) return { ...current, outgoing: { ...current.outgoing, status: { kind: 'unsent' } } }
@@ -1230,7 +1247,7 @@ export function createChatSession(options: ChatSessionOptions) {
       retryChoice: code === 'CONVERSATION_IN_USE' || isModelRejection(code) ? choice : current.retryChoice,
       outgoing: {
         text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []),
-        status: known ? { kind: 'blocked', code, customerMessage, ...(code === 'MODEL_UNAVAILABLE' && choice.modelId && { modelId: choice.modelId }) } : { kind: 'unsent' },
+        status: known ? { kind: 'blocked', code, customerMessage, actionHint, retryable, ...(code === 'MODEL_UNAVAILABLE' && choice.modelId && { modelId: choice.modelId }) } : { kind: 'unsent' },
       },
     }))
     if (!known && customerMessage) notify(customerMessage)

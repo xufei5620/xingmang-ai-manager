@@ -2230,6 +2230,26 @@ describe('chat session on the home page', () => {
     expect(session.getState()).toMatchObject({ catalog: 'ready', providerId: 'codex' })
   })
 
+  it('keeps the reason for a failed model list only until recovery or account change', async () => {
+    const message = '当前账号未登录或登录已过期，请重新登录后再试。'
+    let expired = true
+    const { session, sent } = await open({
+      listProviders: async () => expired ? uiErr('UNAUTHENTICATED', message, { actionHint: 'sign-in' }) : uiOk(createFakeCatalog([createFakeProvider('codex')])),
+    })
+    expect(session.getState().catalogFailure).toBe(message)
+    expired = false
+    await session.reloadCatalog()
+    expect(session.getState().catalogFailure).toBeUndefined()
+    expect(session.getState().catalog).toBe('ready')
+    expired = true
+    session.signIn('xm:8')
+    await settle()
+    expect(session.getState().catalogFailure).toBe(message)
+    session.signIn(null)
+    expect(session.getState().catalogFailure).toBeUndefined()
+    expect(sent).toEqual([])
+  })
+
   it('can send again, with the choices made before, once the list lost in an outage has been read again', async () => {
     const { session, emit } = await open()
     const list = (change: object) => emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog(['codex', 'claude'].map((id) => createFakeProvider(id, change))) })
@@ -2255,6 +2275,27 @@ describe('chat session on the home page', () => {
     answer(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
     await settle()
     expect(session.getState().providers.map(({ id }) => id)).toEqual(['claude'])
+  })
+
+  it('ignores a failed read that arrives after newer models or another account', async () => {
+    let fail!: () => void
+    const { session, emit } = await open({
+      listProviders: () => new Promise(resolve => { fail = () => resolve(uiErr('UNAUTHENTICATED', '上次登录已过期')) }),
+    })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
+    fail()
+    await settle()
+    expect(session.getState().catalog).toBe('ready')
+    expect(session.getState().catalogFailure).toBeUndefined()
+    const oldRead = session.reloadCatalog()
+    const failOld = fail
+    session.signIn('xm:8')
+    failOld()
+    await oldRead
+    expect(session.getState().catalog).toBe('loading')
+    expect(session.getState().catalogFailure).toBeUndefined()
+    fail()
+    await settle()
   })
 })
 
@@ -2864,6 +2905,59 @@ describe('chat session in a conversation', () => {
     expect(respondInteractiveRequest).toHaveBeenCalledWith({ kind: 'permission', conversationId: 'talk-1', requestId: 'ask-1', decision: 'allow-once' })
     expect(view('talk-1')?.answeringRequestId).toBeUndefined()
     expect(notes).toEqual(['网络连接失败'])
+  })
+
+  it('carries the install hint and explicit retry refusal to the unsent message', async () => {
+    const { session, sendMessage, view, emit } = await openTalk()
+    const customerMessage = '请在星芒里重新安装 Codex。'
+    sendMessage.mockResolvedValueOnce(uiErr('PROVIDER_UNAVAILABLE', customerMessage, { actionHint: 'install-tool', retryable: false }))
+    session.say('talk-1', '整理文件')
+    await settle()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', code: 'PROVIDER_UNAVAILABLE', customerMessage, actionHint: 'install-tool', retryable: false })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex', { availability: 'not-installed', models: [] })]) })
+    expect(view('talk-1').outgoing?.status.kind).toBe('blocked')
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
+    expect(view('talk-1').outgoing).toMatchObject({ text: '整理文件', status: { kind: 'unsent' } })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the next step from a declined send receipt too', async () => {
+    const { session, sendMessage, view } = await openTalk()
+    const blocked = { code: 'TOOL_NOT_CONFIGURED', customerMessage: '当前账号没有可供这个工具使用的模型。', actionHint: 'configure-tool' } as const
+    sendMessage.mockResolvedValueOnce(uiOk({ accepted: false, blocked }))
+    session.say('talk-1', '整理文件')
+    await settle()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', ...blocked })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('only restores manual sending when the same provider has usable models again', async () => {
+    const { session, sendMessage, emit, view } = await openTalk()
+    const conversationId = 'talk-1'
+    const message = '当前账号没有可供这个工具使用的模型。'
+    sendMessage.mockResolvedValueOnce(uiErr('TOOL_NOT_CONFIGURED', message, { actionHint: 'configure-tool' }))
+    session.say(conversationId, '原来的问题')
+    await settle()
+    session.setText(conversationId, '后面写的')
+    const reload = (provider: ReturnType<typeof createFakeProvider>) => emit({
+      type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([provider, createFakeProvider('claude')]),
+    })
+    reload(createFakeProvider('codex', { models: [], availability: 'not-configured', unavailableReason: message }))
+    expect(view(conversationId).outgoing?.status.kind).toBe('blocked')
+    reload(createFakeProvider('codex'))
+    expect(view(conversationId)).toMatchObject({ text: '后面写的', outgoing: { text: '原来的问题', status: { kind: 'unsent' } } })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not unblock a disabled key on a provider refresh', async () => {
+    const { session, sendMessage, view } = await openTalk()
+    const customerMessage = '对话用的 API Key 被你停用了'
+    sendMessage.mockResolvedValueOnce(uiErr('TOOL_NOT_CONFIGURED', customerMessage))
+    session.say('talk-1', '整理文件')
+    await settle()
+    await session.reloadCatalog()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', customerMessage })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
   })
 
   it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
