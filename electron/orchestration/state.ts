@@ -33,6 +33,9 @@ export interface StoredRound {
   sessionId: string | null
   /** prepared 还没发；sending 正在发，断在这里就是说不准；accepted 对方收下了。 */
   state: 'prepared' | 'sending' | 'accepted' | 'completed' | 'failed' | 'stopped' | 'unconfirmed'
+  /** 开始发送后，只有明确的未发回执能排除扣费。旧记录没有回执。 */
+  requestSent?: boolean
+  coordinatorRejected?: boolean
   readonly createdAt: string
 }
 
@@ -85,10 +88,12 @@ export interface StoredTeamwork {
   readonly folder: ProjectFolder
   readonly folderName: string
   readonly permissionMode: ChatPermissionMode
-  readonly coordinatorProviderId: string
+  /** 第一次改选后，仍用创建时的设置核对迟到的同一请求。 */
+  initialCoordinator?: Readonly<Pick<StoredTeamwork, 'coordinatorProviderId' | 'modelId' | 'reasoningEffort'>>
+  coordinatorProviderId: string
   /** 客户给主 AI 选的，没写就按它自己的默认。 */
-  readonly modelId?: string
-  readonly reasoningEffort?: string
+  modelId?: string
+  reasoningEffort?: string
   readonly request: string
   title: string
   revision: number
@@ -115,6 +120,21 @@ export const stuckStatuses: ReadonlySet<TeamworkTaskStatus> = new Set(['interrup
 
 export function activeTasks(team: StoredTeamwork): ReadonlyArray<StoredTask> {
   return team.tasks.filter(({ removed }) => !removed)
+}
+
+export function failedPlan(team: StoredTeamwork): StoredRound | undefined {
+  return team.status === 'plan-failed' ? team.rounds.filter(({ purpose }) => purpose === 'plan').at(-1) : undefined
+}
+
+/** 换主 AI 后旧的拒绝仍有效，只有同一家成功列出清单才解除。旧存档也保留了各轮的主 AI。 */
+export function rejectedCoordinatorIds(team: StoredTeamwork): string[] {
+  const rejected = new Set<string>()
+  for (const round of team.rounds) {
+    if (round.purpose !== 'plan') continue
+    if (round.coordinatorRejected) rejected.add(round.providerId)
+    else if (round.state === 'completed') rejected.delete(round.providerId)
+  }
+  return [...rejected]
 }
 
 /** 主 AI 正在列清单、写总结，或者正在回客户的话。 */

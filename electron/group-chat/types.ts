@@ -105,7 +105,7 @@ const failureMessages: Readonly<Record<GroupChatErrorCode, string>> = {
   FOLDER_TOO_LARGE: '文件夹超出上限，请选择子文件夹',
   FOLDER_NEEDS_DOWNLOAD: '部分文件尚未下载到本机',
   INSUFFICIENT_SPACE: '磁盘空间不足，请清理后重试',
-  SEND_UNCONFIRMED: '上次发送未确认结果，请先核对内容',
+  SEND_UNCONFIRMED: '上次发送未确认结果，可能已扣费，请先核对内容和用量',
   PREVIEW_EXPIRED: '文件有变化，请重新确认',
   FILE_CHANGED: '文件在写入时发生变化，已全部恢复',
   FILE_IN_USE: '文件正被其他软件占用，已全部恢复',

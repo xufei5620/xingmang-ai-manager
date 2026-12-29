@@ -127,6 +127,7 @@ export interface Teamwork {
   phase: TeamworkPhase
   coordinatorId: string
   permissionMode: ChatPermissionMode
+  coordinatorRejected?: boolean
   /** 给客户认的文件夹名，由主进程给，界面不拼路径。 */
   folderLabel: string
   /** 看过的文件夹里有什么。没有就不写。 */
@@ -141,6 +142,8 @@ export interface Teamwork {
   consentedFiles?: ReadonlyArray<ConsentedFile>
   /** 还不能开始的原因。 */
   startBlockedReason?: string
+  /** 只有主程序明确说可能扣过费，才在重新生成前提醒。 */
+  planMayHaveCharged?: boolean
   /** 还没装的那几家，清单下面提示装上可以分给更多 AI。 */
   suggestedInstallIds?: ReadonlyArray<string>
   providers: ReadonlyArray<TeamworkProvider>

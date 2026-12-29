@@ -10,6 +10,7 @@ import type { AgentEvent } from './agent-port'
 import type { TeamworkSnapshot } from '../ui-bridge/core/teamwork-contract'
 import { classifyChatFailure, createHostedAgents } from './hosted-agents'
 import { createTeamworkService } from './service'
+import { describePlanFailure } from './view'
 
 const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 let base: string
@@ -172,10 +173,27 @@ describe('teamwork over the hosted chats', () => {
     expect(await agents.openSession({ lease: { ...lease, sessionRevision: 2 }, providerId: 'codex', folder, sessionId: 'gone', access: 'read-only' })).toMatchObject({ ok: false })
   })
 
+  it.each([
+    ['TOOL_NOT_INSTALLED', '未安装'],
+    ['TOOL_NOT_CONFIGURED', '未完成配置'],
+    ['SUBSCRIPTION_LIMIT', '订阅额度'],
+    ['CHAT_ALLOWANCE_LIMIT', '对话密钥'],
+    ['PROVIDER_RESPONSE_FAILED', '回答中断'],
+  ] as const)('describes %s on the failed plan without guessing a network or process failure', (code, detail) => {
+    expect(describePlanFailure(classifyChatFailure(code, true), false)).toContain(detail)
+  })
+
   it('tells the customer network from a service that does not answer', () => {
     expect(classifyChatFailure('NETWORK_ERROR', false)).toBe('local-network-offline')
     expect(classifyChatFailure('NETWORK_ERROR', true)).toBe('service-unreachable')
     expect(classifyChatFailure('INSUFFICIENT_BALANCE', true)).toBe('insufficient-balance')
+  })
+
+  it('distinguishes a refused model from an unreachable provider or an empty balance', () => {
+    expect(classifyChatFailure('MODEL_TEMPORARILY_UNAVAILABLE', true)).toBe('model-unavailable')
+    expect(classifyChatFailure('MODEL_UNAVAILABLE', true)).toBe('model-unavailable')
+    expect(classifyChatFailure('PROVIDER_UNAVAILABLE', true)).toBe('no-available-account')
+    expect(classifyChatFailure('INSUFFICIENT_BALANCE', false)).toBe('insufficient-balance')
   })
 
   it('keeps a Codex conversation in use separate from both network and unknown failures', () => {

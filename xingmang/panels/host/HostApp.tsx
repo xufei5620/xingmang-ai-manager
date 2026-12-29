@@ -759,7 +759,7 @@ export function HostApp(props: HostAppProps) {
         chatState,
         works,
         worksFailed: failedDomains.includes('works'),
-        teamworkEntrance: teamwork && starter ? { items: teamworks, starter, start: () => starter.start(teamwork, owner, 'teamwork'), open: openTeamwork } : undefined,
+        teamworkEntrance: teamwork && starter ? { items: teamworks, starter, start: (id) => starter.start(teamwork, owner, 'teamwork', id), open: openTeamwork } : undefined,
       })
     }
     if (isWorkPage(trail.current)) {
@@ -834,7 +834,8 @@ export function HostApp(props: HostAppProps) {
         platform={hostState.platform}
         openFeatures={workingFeatures}
         offline={notice && { title: signInRetry.title, retrying: signInRetry.retrying, onRetry: signInRetry.retry }}
-        startTeamwork={teamwork && starter ? () => starter.start(teamwork, owner, 'home') : undefined}
+        teamworks={teamworks}
+        startTeamwork={teamwork && starter ? (id) => starter.start(teamwork, owner, 'home', id) : undefined}
         teamworkStarter={starter ?? undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}

@@ -62,6 +62,10 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-request li span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .teamwork-request pre { margin-top: 11px; max-height: 160px; overflow: auto; scrollbar-width: thin; border-radius: 11px; background: color-mix(in srgb, var(--panel) 55%, transparent); box-shadow: inset 0 0 0 1px var(--gold-line); padding: 10px 12px; font: 13px/1.6 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .teamwork-request footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.teamwork-plan-failure { overflow-wrap: anywhere; }
+.teamwork-plan-failure .teamwork-charge-warning { margin-top: 8px; color: var(--ink); font-weight: 600; }
+.teamwork-plan-failure footer { align-items: center; }
+.teamwork-plan-failure .xm-button { max-width: 100%; height: auto; min-height: 36px; white-space: normal; }
 
 .teamwork-summary-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .teamwork-undone { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-radius: 13px; background: var(--fill); }

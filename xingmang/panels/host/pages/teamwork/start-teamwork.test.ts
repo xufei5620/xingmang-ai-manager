@@ -74,6 +74,15 @@ describe('starting a teamwork from the home page', () => {
     }
   })
 
+  it('starts with the displayed coordinator and its own settings while keeping the home choice', async () => {
+    const state = { homeText: '写周报', providerId: 'dsh', folderId: 'picked', choices: { dsh: { permissionMode: 'ask', modelId: 'old' }, codex: { permissionMode: 'ask', modelId: 'own' } } } as unknown as ChatSessionState
+    const create = vi.fn(async () => ({ ok: true }))
+    const starter = createTeamworkStarter({ chat: { getState: () => state, setHomeText: vi.fn() }, notify: vi.fn() })
+    await starter.start({ create } as unknown as UiDomainApis['teamwork'], 'xm:7', 'home', 'codex')
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ coordinatorProviderId: 'codex', modelId: 'own', text: '写周报', projectId: 'picked' }))
+    expect(state.providerId).toBe('dsh')
+  })
+
   it('clears what was sent, but keeps what the customer typed while waiting', async () => {
     const plain = fixture(async () => ({ ok: true }))
     expect(await plain.start()).toBe(plain.calls.mock.calls[0][0].conversationId)

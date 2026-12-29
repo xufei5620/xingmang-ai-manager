@@ -1,6 +1,7 @@
 import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkResultPicture, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
+import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { findRestorable } from './to-teamwork'
 
@@ -8,6 +9,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
+  readonly planPending: boolean
   readonly snapshot: TeamworkSnapshot | null
   readonly rollback: TaskRollbackSnapshot | null
   /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
@@ -24,12 +26,15 @@ export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 /** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
 export function createTeamworkSession({ domains, conversationId, notify }: { readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
   const { teamwork, taskRollback } = domains
-  const store = createObservable<TeamworkSessionState>({ status: 'loading', snapshot: null, rollback: null, preview: null })
+  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, snapshot: null, rollback: null, preview: null })
   let open = false
   const busy = new Set<string>()
+  const latestRead = createLatestRequest()
 
   function showSnapshot(next: TeamworkSnapshot): void {
     if (!open || next.conversationId !== conversationId) return
+    const previous = store.getState().snapshot
+    if (previous?.teamworkId !== next.teamworkId) latestRead.invalidate()
     // 回复和事件谁先到都不一定，旧的不能盖掉新的。
     store.setState((current) => current.snapshot && current.snapshot.teamworkId === next.teamworkId && current.snapshot.revision > next.revision ? current : { ...current, status: 'ready', snapshot: next })
   }
@@ -38,12 +43,14 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
     store.setState((current) => open && current.snapshot?.teamworkId === next.taskId ? { ...current, rollback: next } : current)
   }
 
-  async function ask<TData>(send: () => Reply<TData>): Promise<TData | undefined> {
+  async function ask<TData>(send: () => Reply<TData>, planTeamId?: string): Promise<TData | undefined> {
     const reply = await send().catch(() => undefined)
-    if (!open) return undefined
+    if (!open || (planTeamId !== undefined && store.getState().snapshot?.teamworkId !== planTeamId)) return undefined
     if (reply?.ok) return reply.data
-    if (reply) notify(reply.error.customerMessage)
-    else {
+    if (reply) {
+      notify(reply.error.customerMessage)
+      if (planTeamId !== undefined) await read()
+    } else {
       // 回复丢了，可能已经做了：先读一次最新的，免得拿着旧画面再点一次。
       await read()
       if (open) notify(unconfirmedText)
@@ -71,8 +78,9 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function read(): Promise<void> {
+    const current = latestRead.begin()
     const reply = await teamwork.getByConversation({ conversationId }).catch(() => undefined)
-    if (!open) return
+    if (!open || !current()) return
     if (reply?.ok && reply.data) {
       showSnapshot(reply.data)
       await readRollback()
@@ -99,12 +107,18 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
     start(): () => void {
       open = true
       const stops = [
-        teamwork.subscribe((event) => { if (event.type === 'teamwork-updated') showSnapshot(event.snapshot) }),
+        teamwork.subscribe((event) => {
+          if (event.type !== 'teamwork-updated' || event.snapshot.conversationId !== conversationId) return
+          showSnapshot(event.snapshot)
+          // 事件带的是这轮开始时的名单。跟重新打开一样，只重读当前能选的 AI，不重新发消息。
+          if (event.snapshot.status === 'plan-failed' && store.getState().snapshot === event.snapshot) void read()
+        }),
         taskRollback.subscribe((event) => { if (event.type === 'task-updated') showRollback(event.snapshot) }),
       ]
       void read()
       return () => {
         open = false
+        latestRead.invalidate()
         for (const stop of stops) stop()
       }
     },
@@ -116,12 +130,32 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
 
     /** 照最新的那一份去做；做成了回 true。 */
     act(key: string, send: (snapshot: TeamworkSnapshot, api: TeamworkDomains['teamwork']) => Reply<TeamworkSnapshot>): Promise<boolean> {
+      if (!open || (key === 'message' && busy.has('plan'))) return Promise.resolve(false)
       return once(key, async () => {
         const { snapshot } = store.getState()
         const next = snapshot && await ask(() => send(snapshot, teamwork))
         if (next) showSnapshot(next)
         return Boolean(next)
       }).then((done) => done === true)
+    },
+
+    /** 换主 AI 只对眼前这次失败生效。补发消息也会重新列清单，不能同时发两次。 */
+    async regeneratePlan(shown: TeamworkSnapshot, coordinatorProviderId = shown.coordinatorProviderId): Promise<void> {
+      const { snapshot } = store.getState()
+      if (!open || busy.has('message') || snapshot?.status !== 'plan-failed' || snapshot.coordinatorBusy) return
+      const { teamworkId, revision } = shown
+      if (shown.status !== 'plan-failed' || shown.conversationId !== conversationId || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
+      if (!snapshot.providers.some((provider) => provider.providerId === coordinatorProviderId && provider.available)) return
+      await once('plan', async () => {
+        store.setState((current) => ({ ...current, planPending: true }))
+        try {
+          const change = coordinatorProviderId === shown.coordinatorProviderId ? {} : { coordinatorProviderId }
+          const next = await ask(() => teamwork.regeneratePlan({ teamworkId, revision, ...change }), teamworkId)
+          if (next?.teamworkId === teamworkId && store.getState().snapshot?.teamworkId === teamworkId) showSnapshot(next)
+        } finally {
+          store.setState((current) => ({ ...current, planPending: false }))
+        }
+      })
     },
 
     async showInFolder(location: string | null): Promise<void> {

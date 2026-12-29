@@ -1,6 +1,6 @@
 import type { AgentFailureKind, AgentProvider } from './agent-port'
 import { cleanLine } from './answer-block'
-import { CHAT_CONVERSATION_IN_USE_MESSAGE } from '../ui-bridge/core/chat-contract'
+import { CHAT_CONVERSATION_IN_USE_MESSAGE, CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type {
   TeamworkApproval,
   TeamworkArtifact,
@@ -13,7 +13,7 @@ import type {
   TeamworkTaskStatus,
   TeamworkTaskStep,
 } from '../ui-bridge/core/teamwork-contract'
-import { activeTasks, finishedStatuses, isCoordinatorBusy, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
+import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, rejectedCoordinatorIds, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
 
 const statusLabels: Readonly<Record<TeamworkTaskStatus, string>> = {
   waiting: '等待中',
@@ -36,6 +36,12 @@ const interruptionMessages: Readonly<Record<AgentFailureKind | 'app-restarted', 
   'conversation-in-use': CHAT_CONVERSATION_IN_USE_MESSAGE,
   'insufficient-balance': '余额不足，请充值后继续。',
   'no-available-account': '暂时没有可用的服务，可稍后再试或换一个 AI。',
+  'model-unavailable': CHAT_MODEL_UNAVAILABLE_MESSAGE,
+  'tool-not-installed': '未安装这个 AI 工具，请先安装或换一个 AI。',
+  'tool-not-configured': '这个 AI 工具未完成配置，请先配置或换一个 AI。',
+  'subscription-limit': '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  'chat-allowance-limit': '对话密钥的额度不足，请在设置里检查 API Key 的限额。',
+  'response-failed': '回答中断，可稍后再试或换一个 AI。',
   'tool-exited': '程序意外退出，未完成的部分需要继续。',
   'app-restarted': '软件已退出过，未完成的部分需要继续。',
   'unknown-error': '任务中断，未完成的部分需要继续。',
@@ -50,6 +56,14 @@ const extensionKinds: ReadonlyArray<readonly [TeamworkArtifactKind, RegExp]> = [
 
 export function describeInterruption(kind: AgentFailureKind | 'app-restarted', unconfirmed: boolean): string {
   if (unconfirmed && kind !== 'local-network-offline') return '未能确认上一次的结果，没有自动重新发送。请查看后继续。'
+  return interruptionMessages[kind]
+}
+
+export function describePlanFailure(kind: AgentFailureKind, unconfirmed: boolean): string {
+  if (unconfirmed) return '未能确认上一次的发送结果。'
+  if (kind === 'insufficient-balance') return '余额不足，请充值后重新生成任务清单。'
+  if (kind === 'local-network-offline') return '网络已断开，请检查网络后重新生成任务清单。'
+  if (kind === 'unknown-error') return '没有生成任务清单，未返回具体原因。'
   return interruptionMessages[kind]
 }
 
@@ -204,6 +218,7 @@ export function primaryTaskId(team: StoredTeamwork): string | null {
 
 export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): TeamworkSnapshot {
   const tasks = activeTasks(team)
+  const failed = failedPlan(team)
   const beforeStart = team.status === 'planning' || team.status === 'plan-failed' || team.status === 'awaiting-start'
   return structuredClone({
     teamworkId: team.teamworkId,
@@ -216,6 +231,8 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     status: resolveTeamStatus(team, open),
     coordinatorBusy: isCoordinatorBusy(team),
     coordinatorProviderId: team.coordinatorProviderId,
+    rejectedCoordinatorIds: rejectedCoordinatorIds(team),
+    ...(failed ? { coordinatorRejected: failed.coordinatorRejected === true, planMayHaveCharged: failed.requestSent ?? failed.sessionId !== null } : {}),
     permissionMode: team.permissionMode,
     reviewEnabled: team.reviewEnabled,
     reviewAvailable: team.providers.filter(canWork).length > 1,

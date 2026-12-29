@@ -34,8 +34,12 @@ describe('notices', () => {
     expect(notice).toMatchObject({ title: '订阅额度暂不可用，已暂停', actions: ['continue'] })
     expect(notice?.detail).toContain('请检查订阅')
     expect(notice?.actions).not.toContain('recharge')
-    expect(resolveNotice({ ...salesNoBalanceBot, stopReason: 'ai-unavailable', stopDetail: null }))
-      .toMatchObject({ title: '所选 AI 暂不可用，已暂停', actions: ['change-ai', 'continue'] })
+  })
+
+  it('suggests changing the model first while keeping completed work', () => {
+    expect(resolveNotice({ ...salesFailedBot, stopReason: 'ai-unavailable' })).toMatchObject({
+      title: '这个模型暂时用不了，换一个模型试试', detail: expect.stringContaining('已完成的结果保留'), actions: ['change-ai', 'continue'],
+    })
   })
 
   it('says why the bot stopped and what can be done', () => {

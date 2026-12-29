@@ -5,6 +5,7 @@ import type { UnattendedRateLimiter } from '../automations/unattended-rate-limit
 import { matchNetworkFailureMessage } from '../network-failure'
 import type { RealmAccountOwner } from '../realm-account'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
@@ -374,7 +375,7 @@ export function createBotSession(options: BotSessionOptions) {
       if (error.reason === 'subscription-limit') {
         return { stopReason: 'subscription-limit', step: '请求 AI', summary: '订阅额度暂不可用', detail: subscriptionStopDetail }
       }
-      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
+      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: CHAT_MODEL_UNAVAILABLE_MESSAGE }
       return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
     }
     if (error instanceof BotStepError) return { stopReason: error.reason === 'folder-unavailable' ? 'folder-unavailable' : null, step: error.step, summary: error.message }

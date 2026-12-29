@@ -61,6 +61,13 @@ describe('automation schedule wording', () => {
 })
 
 describe('automation run actions', () => {
+  it('suggests changing the model and keeps the normal continue action after progress', () => {
+    const interrupted = run('failed', { failureReason: 'model-unavailable', resume: 'continue' })
+    expect(describeRun(interrupted).label).toBe('这个模型暂时用不了，换一个模型试试')
+    expect(runActions(interrupted)).toEqual(['continue'])
+    expect(describeRun(run('failed', { failureReason: 'insufficient-balance' })).label).toBe('余额不足')
+  })
+
   it('explains how to free the Codex conversation and keeps the normal continue action', () => {
     const blocked = run('failed', { failureReason: 'conversation-in-use', resume: 'continue' })
     expect(describeRun(blocked).label).toContain('完全退出 Codex')

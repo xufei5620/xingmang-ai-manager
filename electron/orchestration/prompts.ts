@@ -23,7 +23,10 @@ function numberOf(taskId: string): string {
   return taskId.slice(1)
 }
 
-export function buildPlanPrompt(team: StoredTeamwork, blockId: string, adjustment: string | null, contents: string): string {
+export function buildPlanPrompt(team: StoredTeamwork, blockId: string, fresh: boolean, contents: string): string {
+  // 新对话看不到前面的调整，上一份清单的标题和目标也不一定写进了每条要求。
+  const adjustments = team.entries.filter((entry) => entry.kind === 'customer-message')
+  const adjustment = fresh ? adjustments.map(({ text }) => text).join('\n') : adjustments.at(-1)?.text
   const helpers = team.providers.filter(({ available, asksBeforeWriting }) => available && asksBeforeWriting).map(({ providerId, displayName }) => `${providerId}（${displayName}）`)
   const example = '{"title":"整件事的短标题","main":2,"tasks":[{"title":"这一项叫什么","goal":"要得到什么","requirements":["具体要求"],"steps":["第一步","第二步"],"reads":["会用到的文件"],"writes":["会新建或修改的文件"],"after":[],"provider":"编号"}]}'
   return [

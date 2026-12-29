@@ -56,11 +56,17 @@ function isStoredTeamwork(value: unknown): value is StoredTeamwork {
   return isRecord(value) && value.schemaVersion === 1 && hasTexts(value, ['teamworkId', 'conversationId', 'projectId', 'folderName', 'coordinatorProviderId', 'request', 'title', 'updatedAt'])
     && isRecord(value.owner) && isRecord(value.folder) && hasTexts(value.folder, ['requested', 'real'])
     && permissionModes.includes(String(value.permissionMode)) && teamStatuses.includes(String(value.status))
+    && (value.initialCoordinator === undefined || (isRecord(value.initialCoordinator)
+      && typeof value.initialCoordinator.coordinatorProviderId === 'string'
+      && (value.initialCoordinator.modelId === undefined || typeof value.initialCoordinator.modelId === 'string')
+      && (value.initialCoordinator.reasoningEffort === undefined || typeof value.initialCoordinator.reasoningEffort === 'string')))
     && Number.isSafeInteger(value.revision) && Number.isSafeInteger(value.allowance) && typeof value.reviewEnabled === 'boolean'
     && hasLists(value, ['providers', 'tasks', 'rounds', 'requestIds', 'entries', 'summary'])
     && (value.tasks as unknown[]).every(isStoredTask) && (value.entries as unknown[]).every(isRecord) && isTextList(value.summary) && isTextList(value.requestIds)
     && (value.providers as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['providerId', 'displayName', 'billingSource']))
-    && (value.rounds as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['roundId', 'purpose', 'providerId']) && roundStates.includes(String(item.state)))
+    && (value.rounds as unknown[]).every((item) => isRecord(item) && hasTexts(item, ['roundId', 'purpose', 'providerId']) && roundStates.includes(String(item.state))
+      && (item.requestSent === undefined || typeof item.requestSent === 'boolean')
+      && (item.coordinatorRejected === undefined || typeof item.coordinatorRejected === 'boolean'))
 }
 
 /** 每组分工一个文件，按站点和账号分开放。 */

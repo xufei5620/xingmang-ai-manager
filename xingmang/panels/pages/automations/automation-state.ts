@@ -8,6 +8,7 @@ import type {
   AutomationTaskDraft,
   AutomationTaskView,
 } from '../../../core/automation-contract'
+import type { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../../../core/chat-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
@@ -120,6 +121,7 @@ function describePending({ pendingChange, declineOnly }: AutomationRunView): str
 const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
   network: '网络中断',
   'insufficient-balance': '余额不足',
+  'model-unavailable': '这个模型暂时用不了，换一个模型试试' satisfies typeof CHAT_MODEL_UNAVAILABLE_MESSAGE,
   'ai-unavailable': '所选 AI 暂不可用',
   'ai-busy': '所选 AI 繁忙',
   'conversation-in-use': '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。',
