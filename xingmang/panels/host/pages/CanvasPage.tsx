@@ -87,7 +87,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           features={features}
           platform={platform}
           clipboard={controller.clipboard}
-          canPaste={() => controller.board.canPaste(board.key)}
+          beforePaste={() => controller.board.beginPaste(board.key)}
           name={board.name}
           history={controller.paintBoard(board.history)}
           onHistoryChange={controller.board.update}
