@@ -39,7 +39,13 @@ export interface RecordsFailure {
 }
 
 export function RecordsFailed({ message, onRetry }: { message?: string; onRetry(): void }) {
-  return <EmptyRecords title={message?.trim() || '暂时读不到，请稍后重试。'}><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
+  return <EmptyRecords title={message?.trim() || '暂时读不到，请稍后重试。'}><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button></EmptyRecords>
+}
+
+/** 只缺部分数据时保留页面和已选内容。 */
+export function ReadNotice({ message, onRetry }: { message?: string; onRetry(): void }) {
+  if (!message) return null
+  return <div role="alert" className="settings-failure"><span>{message}</span><Button small onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button></div>
 }
 
 const skeletonWidths = [150, 110, 180, 130]

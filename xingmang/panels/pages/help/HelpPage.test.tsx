@@ -65,6 +65,8 @@ describe('HelpPage', () => {
 
   it('keeps an unread service status apart from a healthy one', () => {
     expect(renderHome()).toContain('<p class="good">当前没有维护</p>')
+    expect(renderHome()).toContain('重新读取')
+    expect(renderHome({ services: { status: 'loading' } })).not.toContain('重新读取')
     const maintenance = renderHome({ services: { status: 'ready', data: helpServicesMaintenance } })
     expect(maintenance).toContain('<p class="warning">正在维护</p>')
     expect(maintenance).toContain('更新于 20:05')

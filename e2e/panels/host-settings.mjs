@@ -1658,7 +1658,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => { window.fakeHost.release(); window.fakeHost.networkBack() })
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await available.count(), 0)
-    const retry = panel.getByRole('button', { name: '重试' })
+    const retry = panel.getByRole('button', { name: '重新读取' })
     const reads = (await called(page, 'listAccess')).length
     await retry.click()
     await retry.waitFor({ state: 'detached' })

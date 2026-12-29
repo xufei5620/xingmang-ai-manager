@@ -2697,6 +2697,12 @@ describe('Codex Desktop updates on macOS', () => {
     return { service, target, installMacosDesktopApp, latest, signals, progress }
   }
 
+  it('keeps desktop installation detection local for the skills list', async () => {
+    const f = updateFixture(installed('26.930.31730'))
+    await expect(f.service.inspectCodexDesktop({ localOnly: true })).resolves.toMatchObject({ installed: true, updateCheck: 'skipped' })
+    expect(f.latest).not.toHaveBeenCalled()
+  })
+
   it('reads the bucket for the scan, once per architecture lookup', async () => {
     const f = updateFixture(installed('26.930.31730'))
     await expect(f.service.inspectCodexDesktop()).resolves.toMatchObject({ installed: true, latestVersion: '26.1003.2', updateState: 'available', mirrorUpdateAvailable: true })

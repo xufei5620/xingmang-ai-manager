@@ -52,8 +52,11 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
   const now = new Date()
   const { section, overview, turns } = state
   const features: CanvasFeatures = overview?.features ?? nothingReady
+  const missingModels = section === 'video'
+    ? state.optionsFailure !== undefined && !state.options.video.length
+    : state.optionsFailure === 'all' && !state.options.image.length
   const options: GenerationOptions = {
-    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
+    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : missingModels ? 'models-not-read' : undefined,
     onRecharge: () => navigate('recharge'),
     onChooseFolder: controller.chooseFolder,
     loading: state.readingOptions,
@@ -294,9 +297,10 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
   const { canvas, storage } = domains
 
   useEffect(() => showCanvas(accountScope, controller), [accountScope, controller])
-  useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
   useEffect(() => {
     const update = () => controller.setOnline(navigator.onLine !== false)
+    // 有没存好的画布时会沿用上一次的控制器。离开期间网络可能已经恢复。
+    update()
     // 关窗口、切到别的程序时，不等那一小会儿了，马上存。
     window.addEventListener('online', update)
     window.addEventListener('offline', update)
@@ -311,6 +315,7 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       window.removeEventListener('focus', controller.lookForPictures)
     }
   }, [controller])
+  useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
 
   // 素材文件夹选好了、换了、找不到了，画布跟着重新看一眼。复制作品时一直报进度，只认换了样子的。
   useEffect(() => {
@@ -350,6 +355,9 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       back={{ label: '首页', onBack: () => navigate('home') }}
       section={state.section}
       features={state.overview?.features ?? nothingReady}
+      modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
+        videoOnly: state.optionsFailure === 'video', loading: state.readingOptions, onReload: controller.retryOptions,
+      } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}
       boardName={state.board?.name}
       boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3, state.unsaved)}

@@ -79,6 +79,7 @@ export function spendTitle(work: string): string {
 
 export const blockTexts: Readonly<Record<GenerationBlock, { text: string; action?: string }>> = {
   offline: { text: '网络已断开，连上后才能生成' },
+  'models-not-read': { text: '模型读取失败，请在左侧点「重新读取」' },
   'insufficient-balance': { text: '余额不足，充值后才能生成', action: '充值' },
   'folder-not-ready': { text: '素材文件夹用不了，做好的作品没有地方放', action: '去设置' },
 }

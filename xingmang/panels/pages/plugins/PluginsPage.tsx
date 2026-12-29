@@ -202,7 +202,10 @@ export function PluginsPage(props: PluginsPageProps) {
             {state.status === 'loading' && <div className="plugins-message" role="status"><span className="plugins-mark busy"><Icon name="loader-circle" size={22} /></span><span>正在读取</span></div>}
             {state.status === 'failed' && <div className="plugins-message" role="alert"><img src={emptyBird} height={150} alt="" /><b>{state.message}</b><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
             {state.status === 'ready' && state.problems.length > 0 && (
-              <div className="plugins-problems" role="status"><Icon name="triangle-alert" size={17} /><span>{state.problems.join('')}</span><Button small onClick={props.onReload}>重新读取</Button></div>
+              <div className="plugins-problems" role="status">
+                <Icon name="triangle-alert" size={17} /><span>{state.problems.join('')}</span>
+                <Button small disabled={state.refreshing} aria-busy={state.refreshing} onClick={props.onReload}>{state.refreshing ? '正在读取' : '重新读取'}</Button>
+              </div>
             )}
             {state.status === 'ready' && content(state.bundles)}
           </div>

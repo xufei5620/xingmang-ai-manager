@@ -5,7 +5,7 @@ function focusIsInside(locator) {
 }
 
 // 正式入口配本地假主程序。只把文字交给页面外的临时存档，重开时没有原来的截图。
-function installSupportHost({ restoring, accountKind, guides }) {
+function installSupportHost({ restoring, accountKind, guides, statusRead }) {
   const siteId = accountKind === 'legacy' ? 'api' : 'xm'
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
@@ -45,10 +45,20 @@ function installSupportHost({ restoring, accountKind, guides }) {
   window.askClose = () => {
     for (const listener of closeListeners) listener({ type: 'close-asked', requestId: 'ask', runningTaskCount: 0, unsavedBoardCount: window.unsaved.boardCount, supportDraft: window.unsaved.supportDraft })
   }
+  const pendingStatus = new Promise((resolve) => { window.failStatus = resolve })
+  window.statusReads = 0
   const diagnostics = service({
     subscribe: quiet,
     getSupportContact: async () => ok({ accountLines: [] }),
-    getServiceStatus: async () => ok({ maintenance: false }),
+    getServiceStatus: async () => {
+      if (!statusRead) return ok({ maintenance: false })
+      window.statusReads += 1
+      if (!window.recovered && statusRead !== 'ready') {
+        if (statusRead === 'held') await pendingStatus
+        return { ok: false, error: { code: 'READ_FAILED', customerMessage: '服务状态读取失败', retryable: true } }
+      }
+      return ok({ maintenance: !!window.recovered, checkedAt: new Date().toISOString() })
+    },
     createSupportReport: async () => {
       const screenshotAvailable = !!window.shotAvailable
       if (window.slowReport) await new Promise((resolve) => { window.finishReport = resolve })
@@ -137,7 +147,7 @@ function installDiagnosisHost() {
 export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
-  function checkHost(name, run, { restoring = false, accountKind = 'xingmang', guides = false } = {}) {
+  function checkHost(name, run, { restoring = false, accountKind = 'xingmang', guides = false, statusRead } = {}) {
     check(name, async (shared) => {
       await openPage('帮助与客服1_首页')
       const origin = new URL(shared.url()).origin
@@ -152,7 +162,7 @@ export default function register({ check, open, visit }) {
           byAccount.set(owner, value.text ? value : null)
           writes.push(value)
         })
-        await page.addInitScript(installSupportHost, { restoring, accountKind, guides })
+        await page.addInitScript(installSupportHost, { restoring, accountKind, guides, statusRead })
         const start = async () => {
           await visit(page, '/xingmang/panels/host/index.html', '.composer')
           await page.keyboard.press('F1')
@@ -189,6 +199,35 @@ export default function register({ check, open, visit }) {
   const button = (page, name) => page.getByRole('button', { name, exact: true })
   const description = (page) => page.getByRole('textbox', { name: '问题描述' })
   const screenshot = (page) => page.getByRole('img', { name: '已附上的截图' })
+
+  for (const statusRead of ['failed', 'held', 'ready']) {
+    checkHost('help reconnect refreshes the service card once after a ' + statusRead + ' read', async ({ page }) => {
+      const card = page.locator('.help-card').filter({ hasText: '服务状态' })
+      const status = (text) => card.getByText(text)
+      if (statusRead === 'held') await page.waitForFunction(() => window.statusReads > 0)
+      else await status(statusRead === 'ready' ? '当前没有维护' : '服务状态读取失败').waitFor()
+      // 开发模式会重挂一次。只统计断网以后新增的查询。
+      const before = await page.evaluate(() => {
+        const count = window.statusReads
+        window.recovered = true
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+        window.dispatchEvent(new Event('online'))
+        return count
+      })
+      if (statusRead === 'held') {
+        assert.equal(await page.evaluate(() => window.statusReads), before)
+        await page.evaluate(() => window.failStatus())
+      }
+      await status('正在维护').waitFor({ timeout: 3000 })
+      assert.equal(await page.evaluate(() => window.statusReads), before + 1)
+      await page.evaluate(() => { window.recovered = false })
+      await card.getByRole('button', { name: '重新读取' }).click()
+      await status(statusRead === 'ready' ? '当前没有维护' : '服务状态读取失败').waitFor()
+      assert.equal(await page.evaluate(() => window.statusReads), before + 2)
+      assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+    }, { statusRead })
+  }
 
   checkHelp('opens network and update settings at their own sections', async (page) => {
     for (const [title, target] of [

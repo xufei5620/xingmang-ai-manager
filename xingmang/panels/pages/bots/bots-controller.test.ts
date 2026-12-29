@@ -778,6 +778,20 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toEqual({ page: 'create', draft: null })
   })
 
+  it('keeps the model list when its event beats the reply for the open Bot', async () => {
+    let finish!: (result: unknown) => void
+    const { controller, actions, emit, names } = setUp({
+      getCompanion: () => new Promise((resolve) => { finish = resolve }),
+    })
+    const opening = actions.onOpenBot(salesDoneBot.companionId)
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: salesDoneBot })
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: { ...newsSetupBot, aiOptions: [] } })
+    finish(ok({ ...salesDoneBot, aiOptions: [] }))
+    await opening
+    expect(shownBot(controller)).toEqual(salesDoneBot)
+    expect(names()).toEqual(['getCompanion'])
+  })
+
   it('does not jump back to a bot opened before another one', async () => {
     const waiting = new Map<string, (value: unknown) => void>()
     const { controller, actions } = setUp({ getCompanion: ({ companionId }: { companionId: string }) => new Promise((resolve) => { waiting.set(companionId, resolve) }) })
