@@ -95,7 +95,7 @@ export default function register({ check, open, visit }) {
           return local ? route.continue() : route.abort()
         })
         await page.addInitScript(installMessageHost, platform)
-        await visit(page, '/xingmang/panels/host/index.html', '.messages .xm-unread')
+        await visit(page, '/xingmang/panels/host/index.html', 'button[aria-label^="消息，"]')
         await run(page)
         assert.deepEqual(errors, [])
       } finally {
@@ -108,7 +108,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '应用中心' }).click()
     await page.locator('.app-center-body').waitFor()
     for (const origin of ['.app-center-body', '.message-center']) {
-      await page.locator('.xm-sidebar .messages').click()
+      await page.getByRole('button', { name: /^消息/ }).click()
       if (origin === '.message-center') await page.getByRole('button', { name: '查看全部消息' }).click()
       await page.getByText('隐私提醒', { exact: true }).click()
       const settings = page.getByRole('dialog', { name: '设置' })
@@ -132,7 +132,7 @@ export default function register({ check, open, visit }) {
     const config = await resolveConfig({ configFile: resolve(panels, 'vite.config.ts'), logLevel: 'silent' }, 'build')
     const { code } = await preprocessCSS(await readFile(file, 'utf8'), file, config)
     await page.addStyleTag({ content: code })
-    await page.locator('.xm-sidebar .messages').click()
+    await page.getByRole('button', { name: /^消息/ }).click()
     await page.getByText('示例通知', { exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '示例通知' })
     await dialog.getByText('最后一行', { exact: false }).waitFor()
