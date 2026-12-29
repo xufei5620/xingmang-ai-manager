@@ -875,12 +875,12 @@ describe('canvas service: generating pictures', () => {
     await service.generateImages(draw())
     await fixture.idle(host)
     const { outputs: [output] } = lastTurn(events)
-    expect(['rejected', 'failed']).toContain(output.status)
+    expect(output.status).toBe('rejected')
     expect(output.charge).toBe('unknown')
     expect(output.customerMessage).not.toMatch(/safety|rejected/)
   })
 
-  it('makes a refused picture again without asking, as before: only clips ask about those', async () => {
+  it('asks before paying again for a failed picture with an unknown charge', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
     for (const code of [400, 429]) {
@@ -890,11 +890,90 @@ describe('canvas service: generating pictures', () => {
       const { outputs: [refused] } = lastTurn(events)
       expect(refused).toMatchObject({ status: 'failed', charge: 'unknown' })
       fixture.relay.mockResolvedValueOnce(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
-      dataOf(await service.generateImages(draw({ retryOutputId: refused.outputId })))
+      const retry = draw({ retryOutputId: refused.outputId })
+      const sent = fixture.relay.mock.calls.length
+      expect(await service.generateImages(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+      expect(fixture.relay).toHaveBeenCalledTimes(sent)
+      dataOf(await service.generateImages({ ...retry, startNew: true }))
       await fixture.idle(host)
       expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'done' })
     }
     expect(fixture.relay).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps a refusal and asks about a failed picture if the billing record is missing', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    for (const code of ['moderation_blocked', 'invalid_size']) {
+      fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '拒绝生成', code } }, 400))
+      dataOf(await service.generateImages(draw()))
+      await fixture.idle(host)
+    }
+    const next = fixture.open()
+    vi.spyOn(next.desk, 'list').mockResolvedValue({ requests: [], damaged: 0 })
+    const listed = dataOf(await next.service.listTurns({ place: 'image' }))
+    expect(listed.map(({ outputs }) => outputs[0])).toMatchObject([
+      { status: 'rejected', charge: 'unknown' }, { status: 'failed', charge: 'unknown' },
+    ])
+    const retry = draw({ retryOutputId: listed[1].outputs[0].outputId })
+    expect(await next.service.generateImages(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a failed picture directly when a full refund was confirmed', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, desk, events } = fixture.open()
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '尺寸不支持' } }, 400))
+    dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    const [{ outputId }] = lastTurn(events).outputs
+    const projectId = await desk.standaloneProject(7)
+    await desk.settle(7, { projectId, requestId: outputId }, { checkedAt: '2026-12-26T00:10:00.000Z', debitQuota: 50, refundQuota: 50 }, { source: 'wallet', micros: 0, ended: true })
+    expect(dataOf(await service.listTurns({ place: 'image' }))[0].outputs[0]).toMatchObject({ status: 'failed', charge: 'not-charged' })
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    dataOf(await service.generateImages(draw({ retryOutputId: outputId })))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0].status).toBe('done')
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('asks before retrying a failed board slot after reopening and sends only the confirmed retry', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const { projectId } = dataOf(await service.createProject({}))
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '尺寸不支持' } }, 400))
+    dataOf(await service.generateImages(draw({ projectId })))
+    await fixture.idle(host)
+    const [refused] = lastTurn(events).outputs
+    expect(refused).toMatchObject({ status: 'failed', charge: 'unknown' })
+    const next = fixture.open()
+    const retry = draw({ projectId, retryOutputId: refused.outputId })
+    expect(await next.service.generateImages(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fixture.relay).toHaveBeenCalledOnce()
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    dataOf(await next.service.generateImages({ ...retry, startNew: true }))
+    await fixture.idle(next.host)
+    expect(lastTurn(next.events).outputs[0].status).toBe('done')
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('recognizes a refused edit and asks before repeating an unverified edit', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const input = { assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(), recipe: { tool: 'background' as const, prompt: '换成蓝色' } }
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '图片内容审核未通过' } }, 400))
+    dataOf(await service.editImage(input))
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'rejected', charge: 'unknown' })
+    fixture.relay.mockResolvedValueOnce(relayAnswer({ error: { message: '尺寸不支持' } }, 400))
+    dataOf(await service.editImage({ ...input, clientRequestId: randomUUID() }))
+    await fixture.idle(host)
+    const [failed] = lastTurn(events).outputs
+    expect(failed).toMatchObject({ status: 'failed', charge: 'unknown' })
+    expect(await service.editImage({ ...input, clientRequestId: randomUUID(), retryOutputId: failed.outputId }))
+      .toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
   })
 
   it('stops only what is still waiting in line', async () => {

@@ -1253,6 +1253,37 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  check('a rejected board picture focuses the description without resending or losing a newer draft', async (page) => {
+    const disk = unclearWork()
+    disk.paid.turns[0].outputs[0] = { outputId: 'o1', status: 'rejected', charge: 'unknown' }
+    disk.paid.turns[0].outputs[1].customerMessage = '参考图过大，请换一张。'
+    await openHost(page, disk)
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    const edit = left.getByRole('button', { name: '改描述' })
+    const prompt = page.locator('.canvas-board-prompt textarea')
+    await edit.waitFor()
+    assert.match(await left.innerText(), /描述没通过审核，换个说法再试/)
+    assert.match(await left.innerText(), /可能已扣费/)
+    assert.equal(await retryOf(page, '左').count(), 0)
+    await edit.click()
+    assert.equal(await prompt.inputValue(), '一杯咖啡')
+    assert.equal(await prompt.evaluate((field) => document.activeElement === field), true)
+    await prompt.fill('另一句还没写完')
+    await edit.click()
+    assert.equal(await prompt.inputValue(), '另一句还没写完')
+    assert.deepEqual(await called(page, 'generateImages'), [])
+    const right = page.locator('[data-node="n2"]')
+    assert.match(await right.innerText(), /参考图过大，请换一张。/)
+    await retryOf(page, '右').click()
+    await unclear(page).getByText(/上一次可能已经扣费，再生成一次？/).waitFor()
+    await unclear(page).getByRole('button', { name: '先不生成' }).click()
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.equal(await paidFor(page), 0)
+    assert.equal(await prompt.inputValue(), '另一句还没写完')
+  })
+
   check('the first cancel right after a board retry stops only that new picture once', async (page) => {
     const disk = queuedWork()
     disk.paid.board = 'queue-retry'
@@ -2125,7 +2156,8 @@ export default function register({ check, open, visit }) {
         // 头一秒按钮是灰的，startNew(page).click() 会等它能点了才点：直接在那个位置按鼠标。
         await page.mouse.click(...await centerOf(startNew(page)))
       })
-      await unclear(page).getByRole('heading', { name: '上一次没有做成，可能已扣费' }).waitFor()
+      await unclear(page).getByRole('heading', { name: '上一次可能已经扣费，再生成一次？' }).waitFor()
+      assert.match(await unclear(page).innerText(), /上一次没有做成/)
       const asked = async () => (await called(page, 'generateVideo')).map(([input]) => input.startNew)
       assert.deepEqual(await asked(), [undefined, undefined])
       await stopClicking(page)
@@ -2186,7 +2218,9 @@ export default function register({ check, open, visit }) {
       await page.locator('.canvas-video').getByText('正在生成').waitFor()
       await settleVideo(page, { status: 'rejected', charge: 'unknown', customerMessage: '内容未通过安全审核' })
       assert.equal(await page.locator('.canvas-references').count(), 0)
-      await page.getByRole('button', { name: '修改描述' }).click()
+      await page.getByText('描述没通过审核，换个说法再试', { exact: false }).first().waitFor()
+      assert.equal(await page.locator('.canvas-video').getByRole('button', { name: '重试' }).count(), 0)
+      await page.getByRole('button', { name: '改描述' }).click()
       await page.locator('.canvas-references').getByText('首帧').waitFor()
       assert.equal(await words.inputValue(), '模特穿跑鞋走路')
       assert.equal(await words.evaluate((field) => field === document.activeElement), true)

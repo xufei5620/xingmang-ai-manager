@@ -216,6 +216,10 @@ export function describeOutput(
   }
   if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance', charge: request && isProvenFree(request) ? 'not-charged' : 'unknown' }
   if (!request) {
+    // 服务端明确拒绝过，不能因为账单没读到就改口说「没有发出去」。
+    if (stored.ending === 'rejected' || stored.ending === 'failed') {
+      return { ...base, status: stored.ending, charge: 'unknown', customerMessage: stored.message ?? outputMessages.recordMissing }
+    }
     // 记录里本来该有、却没读出来：不敢说没扣费。
     if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
     // 早就有过结果、现在记录不见了（文件夹被清过）：同样不敢说没扣费。

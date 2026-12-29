@@ -297,7 +297,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     // 扣没扣费、是不是只差存盘不进画布文件，重新打开时从生成记录里补回来。光补它不算改过，不能只看了一眼就变成「刚刚编辑」。
     const stored = changed.some((key) => {
       if (key === 'state') return savedNodeState(node.state) !== savedNodeState(result.state)
-      return key !== 'charge' && key !== 'unsaved' && key !== 'awaitingTurn'
+      return key !== 'charge' && key !== 'failureMessage' && key !== 'unsaved' && key !== 'awaitingTurn'
     })
     update((history) => applyResult(history, node.id, result), stored)
     if (result.assetId !== undefined) void fitPicture(node.id, result.assetId)

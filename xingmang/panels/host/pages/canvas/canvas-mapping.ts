@@ -134,14 +134,15 @@ export function besideContent({ nodes }: BoardDocument, count: number): Point {
 }
 
 /** 生成结果写到画布那一格上是什么样。 */
-export function toNodeResult({ status, assetId, charge, cancelled }: CanvasOutput): NodeResult {
+export function toNodeResult({ status, assetId, charge, cancelled, customerMessage }: CanvasOutput): NodeResult {
   switch (status) {
     case 'done': return { state: undefined, charge: undefined, unsaved: undefined, operationId: undefined, assetId }
     case 'queued': case 'running': return { state: status, charge: undefined, unsaved: undefined }
     case 'unconfirmed': return { state: 'unconfirmed', charge: undefined, unsaved: undefined }
     // 画布文件里照旧写没查清：老版本认得，重新打开时再从生成记录里补回来。
     case 'unsaved': return { state: 'unconfirmed', charge: undefined, unsaved: true }
-    default: return { state: cancelled && charge === 'not-charged' ? 'cancelled' : 'failed', charge: charge ?? 'unknown', unsaved: undefined }
+    case 'rejected': return { state: 'rejected', charge: charge ?? 'unknown', unsaved: undefined }
+    default: return { state: cancelled && charge === 'not-charged' ? 'cancelled' : 'failed', charge: charge ?? 'unknown', failureMessage: customerMessage, unsaved: undefined }
   }
 }
 

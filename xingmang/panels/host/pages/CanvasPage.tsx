@@ -114,6 +114,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onGenerate={(request) => void controller.board.generate(request)}
           onCancelNode={controller.board.cancelNode}
           onRetryNode={(id) => void controller.board.retryNode(id)}
+          onEditNodePrompt={controller.board.editNodePrompt}
           onCheckNode={(id) => void controller.board.checkNode(id)}
           onImport={(files, center) => void controller.board.importPictures(files, center)}
           onEditImage={controller.edit.open}
