@@ -48,6 +48,12 @@ async function pathSnapshot(filePath: string, label: string): Promise<fs.BigIntS
   return after
 }
 
+/** 只用于安排读取顺序和分配上限。真正读取时仍要重新核对路径、文件和大小。 */
+export async function readBoundedFileSize(requestedPath: string, label: string): Promise<number> {
+  const stats = await pathSnapshot(resolveRelocatedPath(requestedPath), label)
+  return Number(stats.size)
+}
+
 function readBufferSize(stats: fs.BigIntStats, maximumBytes: number, label: string): number {
   if (stats.size > BigInt(maximumBytes)) {
     throw new Error(`${label}超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`)

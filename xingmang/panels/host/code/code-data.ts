@@ -146,7 +146,12 @@ export function shouldReloadChanges(before: readonly CodeWorkbenchConversation[]
   })
 }
 
-const hiddenNotices = { binary: '该文件不是文本，无法显示改动', 'too-large': '文件过大，无法显示改动', unreadable: '该文件无法读取' } as const
+const hiddenNotices = {
+  binary: '该文件不是文本，无法显示改动',
+  'too-large': '文件过大，无法显示改动',
+  'preview-limit': '新文件合计超过预览上限，本次未显示这个文件的改动',
+  unreadable: '该文件无法读取',
+} as const
 
 export function toChangesState(changes: CodeWorkbenchChanges): ChangesState {
   if (changes.status === 'unsupported') return changes
@@ -157,6 +162,7 @@ export function toChangesState(changes: CodeWorkbenchChanges): ChangesState {
       id: changeId, name, added, removed, lines, viewed,
       ...(hidden === undefined ? {} : { notice: hiddenNotices[hidden] }),
       ...(hidden === 'too-large' ? { tooLarge: true } : {}),
+      ...(hidden === 'preview-limit' ? { previewLimited: true } : {}),
       ...(truncated ? { truncated } : {}),
     })),
   }

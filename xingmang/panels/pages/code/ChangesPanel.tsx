@@ -10,7 +10,7 @@ export type ChangesState =
   /** 不是 Git 项目，电脑上没有 Git，或者以管理员身份运行着，看不了改动。 */
   | { status: 'unsupported'; reason: 'no-history' | 'git-missing' | 'elevated' }
   /** truncated：改动的文件太多，没有列全。 */
-  | { status: 'ready'; files: ReadonlyArray<ChangedFile & { tooLarge?: boolean }>; truncated?: boolean; refreshing?: boolean }
+  | { status: 'ready'; files: ReadonlyArray<ChangedFile & { tooLarge?: boolean; previewLimited?: boolean }>; truncated?: boolean; refreshing?: boolean }
 
 export interface ChangesPanelProps {
   state: ChangesState
@@ -48,7 +48,9 @@ export function ChangesPanel({ state, onReload, onRevert, onViewedChange }: Chan
             <button key={file.id} type="button" role="option" aria-selected={file.id === selected.id} title={file.name} onClick={() => setSelectedId(file.id)}>
               <span className="name">{file.name}</span>{file.viewed && <Icon name="check" size={14} className="viewed" />}
               <span className="xm-spacer" />
-              {file.tooLarge ? <span className="code-change-large">过大</span> : <><span className="added">{file.added > 0 && `+${file.added}`}</span><span className="removed">{file.removed > 0 && `-${file.removed}`}</span></>}
+              {file.tooLarge || file.previewLimited
+                ? <span className="code-change-large">{file.tooLarge ? '过大' : '未预览'}</span>
+                : <><span className="added">{file.added > 0 && `+${file.added}`}</span><span className="removed">{file.removed > 0 && `-${file.removed}`}</span></>}
             </button>
           ))}
         </div>

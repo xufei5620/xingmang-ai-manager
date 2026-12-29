@@ -79,6 +79,13 @@ describe('coding page data', () => {
     expect(shouldReloadChanges([running], [{ ...running, detail: '正在读文件' }])).toBe(false)
   })
 
+  it('explains a full new file preview separately from a single oversized file', () => {
+    const file = { changeId: 'c1', name: 'last.txt', kind: 'added', added: 0, removed: 0, lines: [], viewed: false, hidden: 'preview-limit' } as const
+    const state = toChangesState({ status: 'ready', truncated: false, files: [file] })
+    expect(state).toMatchObject({ status: 'ready', files: [{ previewLimited: true, notice: '新文件合计超过预览上限，本次未显示这个文件的改动' }] })
+    if (state.status === 'ready') expect(state.files[0]).not.toHaveProperty('tooLarge')
+  })
+
   it('flags only the oversized file and keeps the neighbouring diff readable', () => {
     const file = { changeId: 'c1', name: 'large.txt', kind: 'modified', added: 0, removed: 0, lines: [], viewed: false } as const
     const lines = [{ kind: 'added', number: 1, text: 'hello' }] as const

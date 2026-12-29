@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CODE_WORKBENCH_LIMITS as limits } from '../ui-bridge/core/code-workbench-contract'
 import { parseFileDiff, splitPatch, unquoteName } from './diff-text'
 import { createProjectChangesReader, neutralise, type ProjectChange } from './git-changes'
@@ -146,6 +146,55 @@ describe('project changes', () => {
     const result = await read(project, signal)
     expect(result).toMatchObject({ status: 'ready', truncated: true })
     expect(result.status === 'ready' && result.files).toHaveLength(limits.maxChangedFiles)
+  })
+
+  it('keeps a small new file and its full count regardless of where its name sorts', async () => {
+    git('init', '--quiet')
+    for (let i = 0; i < 10; i++) write('middle-' + i + '.bin', Buffer.alloc(400 * 1024))
+    write('z.txt', '123456789\n'.repeat(10_240))
+    for (const name of ['z.txt', 'a.txt']) {
+      if (name === 'a.txt') fs.renameSync(path.join(project, 'z.txt'), path.join(project, name))
+      const files = await readFiles()
+      const small = name === 'a.txt' ? files[0] : files.at(-1)
+      expect(small).toMatchObject({ name, added: 10_240, removed: 0, truncated: true })
+      expect(small?.lines).toHaveLength(limits.maxLinesPerFile)
+      expect(small?.lines.at(-1)).toEqual({ kind: 'added', number: 2_000, text: '123456789' })
+      expect(files.filter((file) => file.hidden === 'binary')).toHaveLength(9)
+      expect(files.filter((file) => file.hidden === 'preview-limit')).toHaveLength(1)
+    }
+  })
+
+  it('distinguishes an exact new file budget from one byte over without losing a 17-byte preview', async () => {
+    git('init', '--quiet')
+    const limit = 512 * 1024
+    for (let i = 0; i < 7; i++) write('a' + i + '.bin', Buffer.alloc(limit))
+    write('b.bin', Buffer.alloc(limit - 17))
+    write('z.txt', '1234567890123456\n')
+    const exact = await readFiles()
+    expect(exact.filter((file) => file.hidden === 'binary')).toHaveLength(8)
+    expect(exact.at(-1)).toMatchObject({ name: 'z.txt', added: 1, lines: [{ text: '1234567890123456' }] })
+
+    write('b.bin', Buffer.alloc(limit - 16))
+    const over = await readFiles()
+    expect(over.at(-1)).toEqual(exact.at(-1))
+    expect(over.filter((file) => file.hidden === 'preview-limit')).toHaveLength(1)
+    expect(over.some((file) => file.hidden === 'too-large')).toBe(false)
+  })
+
+  it('does not open oversized new files for a prefix that cannot be shown', async () => {
+    git('init', '--quiet')
+    for (let i = 0; i < 12; i++) write('a' + i + '.txt', Buffer.alloc(600 * 1024))
+    write('z.txt', 'ok\n')
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      const files = await readFiles()
+      expect(files.filter((file) => file.hidden === 'too-large')).toHaveLength(12)
+      expect(files.at(-1)).toMatchObject({ name: 'z.txt', added: 1, lines: [{ text: 'ok' }] })
+      const opened = open.mock.calls.map(([file]) => String(file)).filter((file) => path.dirname(file) === project)
+      expect(opened).toEqual([path.join(project, 'z.txt')])
+    } finally {
+      open.mockRestore()
+    }
   })
 
   it('keeps small patches and their counts when another patch exceeds the output limit', async () => {

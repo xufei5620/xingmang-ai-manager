@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import { readBoundedFilePrefix } from '../bounded-file'
+import { readBoundedFile, readBoundedFileSize } from '../bounded-file'
 import { findExecutable, readGitChangesOutput, runCommand, trustedCommandEnvironment } from '../command-runner'
 import { inspectCommandLineToolsShim, isMacOsCommandLineToolsShim } from '../macos-command-line-tools'
 import {
@@ -184,6 +184,44 @@ async function trackedChanges(patch: (paths: string[]) => Promise<GitOutput>) {
   return { files, truncated: names.length > limits.maxChangedFiles || end < 0 }
 }
 
+/** 先让小文件拿到完整的行数和预览。展示仍按文件名排序，不让排在前面的大文件用完总量。 */
+async function newFileChanges(projectPath: string, names: readonly string[], signal: AbortSignal): Promise<ProjectChange[]> {
+  const files: ProjectChange[] = []
+  const pending: { entry: DiffEntry; filePath: string; size: number }[] = []
+  for (const name of names) {
+    signal.throwIfAborted()
+    const entry: DiffEntry = { name, kind: 'added' }
+    const filePath = path.join(projectPath, name)
+    try {
+      const size = await readBoundedFileSize(filePath, '新文件')
+      if (size > maxNewFileBytes) files.push(hide(entry, 'too-large'))
+      else pending.push({ entry, filePath, size })
+    } catch {
+      files.push(hide(entry, 'unreadable'))
+    }
+  }
+
+  let remaining = maxNewFilesBytes
+  for (const { entry, filePath, size } of pending.sort((a, b) => a.size - b.size)) {
+    signal.throwIfAborted()
+    if (size > remaining) {
+      files.push(hide(entry, 'preview-limit'))
+      continue
+    }
+    // 先扣再读，读到一半出错也不能把已经读过的字节再分给别的文件。
+    remaining -= size
+    try {
+      const content = size === 0 ? Buffer.alloc(0) : await readBoundedFile(filePath, size, '新文件')
+      files.push(content.subarray(0, 8_000).includes(0)
+        ? { ...hide(entry, 'binary'), changeId: identify(entry, content) }
+        : describe(entry, content, describeNewFile(content.toString('utf8'))))
+    } catch {
+      files.push(hide(entry, 'unreadable'))
+    }
+  }
+  return files
+}
+
 /** 跟项目自己的版本记录比，看改了哪些文件。只读，不联网，不运行项目里指定的任何命令。 */
 export function createProjectChangesReader(options: ProjectChangesOptions) {
   return async function readProjectChanges(projectPath: string, signal: AbortSignal): Promise<ProjectChanges> {
@@ -229,29 +267,7 @@ export function createProjectChangesReader(options: ProjectChangesOptions) {
     const listed = await readGitChangesOutput(command(['ls-files', '--others', '--exclude-standard', '--', '.', ':(exclude,glob)**/node_modules/**']), gitOptions)
     const added = completeLines(listed).split('\n').map(unquoteName).filter(isInside)
     const room = Math.max(0, limits.maxChangedFiles - files.length)
-    let remaining = maxNewFilesBytes
-    for (const name of added.slice(0, room)) {
-      signal.throwIfAborted()
-      const entry: DiffEntry = { name, kind: 'added' }
-      if (remaining <= 0) {
-        files.push(hide(entry, 'too-large'))
-        continue
-      }
-      try {
-        const { bytes: content, complete } = await readBoundedFilePrefix(path.join(projectPath, name), Math.min(maxNewFileBytes, remaining), '新文件')
-        if (!complete) {
-          files.push(hide(entry, 'too-large'))
-          continue
-        }
-        remaining -= content.length
-        files.push(content.subarray(0, 8_000).includes(0)
-          ? { ...hide(entry, 'binary'), changeId: identify(entry, content) }
-          : describe(entry, content, describeNewFile(content.toString('utf8'))))
-      } catch {
-        // 是链接、正被占用：照样列出来，只是看不了内容。
-        files.push(hide(entry, 'unreadable'))
-      }
-    }
+    files.push(...await newFileChanges(projectPath, added.slice(0, room), signal))
     return { status: 'ready', truncated: truncated || listed.truncated || added.length > room, files: files.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')) }
   }
 }
