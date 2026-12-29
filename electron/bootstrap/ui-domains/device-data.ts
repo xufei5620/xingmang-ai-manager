@@ -112,12 +112,17 @@ export function createDeviceDataRuntime(
       }),
       restoreBackup: ({ backupId, acceptOtherOwner }) => settle('restore', new DeviceDataError('RESTORE_FAILED', '还原未完成，请关闭正在使用的工具后重试'), async () => {
         const context = await readCurrentBackupAccountContext(hostOptions, client)
-        const owner = backupStore.list(context).find(({ id }) => id === backupId)?.keyOwnership ?? 'unknown'
+        const entry = backupStore.list(context).find(({ id }) => id === backupId)
+        const owner = entry?.keyOwnership ?? 'unknown'
         if (!acceptOtherOwner && owner !== 'current' && owner !== 'none') {
           throw new DeviceDataError('OTHER_OWNER', '此备份中的 API Key 可能不属于当前账号，请重新打开备份列表确认', false)
         }
         try {
-          const { provider } = await restoreAccountBackup({ options: hostOptions, accountService: client, backupStore, service: systemService, runtimeLog }, backupId)
+          // 只在原有写入队列内重新核对切换前的备份。普通备份、迁移和还原前备份仍走原路径。
+          const store = entry?.valid && entry.provider === 'codex' && entry.reason === 'pre-save' && entry.fileCount === 3
+            ? { restore: backupStore.restoreDeepSeekSwitch.bind(backupStore) }
+            : backupStore
+          const { provider } = await restoreAccountBackup({ options: hostOptions, accountService: client, backupStore: store, service: systemService, runtimeLog }, backupId)
           return { providerId: provider }
         } finally {
           announce()

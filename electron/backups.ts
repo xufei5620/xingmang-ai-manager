@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import * as TOML from '@iarna/toml'
 import { readBoundedFileSync, readBoundedUtf8FileSync } from './bounded-file'
 import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
-import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
-import { assertSafeConfigPath } from './config-files-context'
+import { classifyCodexConfigProfile, codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
+import { assertSafeConfigPath, withoutByteOrderMark } from './config-files-context'
 import { noteToolConfigWrite } from './config-read-cache'
 import { installedPackageSite } from './installed-package-site'
 import { accountSiteFor, type PackageSite } from './package-site'
@@ -1002,6 +1003,52 @@ export class ConfigBackupStore {
     } catch {
       // 保留策略失败不能让已成功落盘的备份创建报错。
     }
+  }
+
+  /** 1.0「查看备份」里撤销从 DeepSeek 到星芒的切换。普通还原仍不能写入第三个文件。 */
+  restoreDeepSeekSwitch(id: string, context?: ConfigBackupAccountContext | null): ConfigRestoreResult {
+    const sourceRoot = this.providerRoots.codexHome
+    const origin = { provider: 'codex', sourceRoot, includeDeepSeekSnapshot: true } as const
+    // originalSnapshotTargets binds a v2 pre-save to this exact directory and
+    // the complete ordered set. Never take an additional path from the caller.
+    const { manifest, targets } = validateBackup(this.userDataDirectory, this.providerRoots, id, origin)
+    const [config, auth, snapshot] = targets
+    const changed = '切换时的 DeepSeek 配置已变化，已停止还原。'
+    if (!config.backupPath || !auth.backupPath) throw new Error(changed)
+    const bytes = readBoundedFileSync(config.backupPath, MAX_BACKUP_FILE_BYTES, '备份文件')
+    if (createHash('sha256').update(bytes).digest('hex') !== config.sha256) throw new Error(changed)
+    const text = withoutByteOrderMark(bytes.toString('utf8'))
+    let profile
+    try {
+      profile = classifyCodexConfigProfile(TOML.parse(text), '')
+    } catch {
+      // TOML errors can quote the customer's configuration.
+      throw new Error(changed)
+    }
+    if (profile !== 'deepseek') throw new Error(changed)
+    // Only replace the snapshot our switch would have written. The active
+    // config is copied without its BOM and with a final newline on departure.
+    const expected = createHash('sha256').update(text.endsWith('\n') ? text : text + '\n').digest('hex')
+    const snapshotPath = resolveRelocatedPath(snapshot.targetPath)
+    const versions = new Map(targets.map(({ targetPath }) => {
+      const file = resolveRelocatedPath(targetPath)
+      return [file, fileSnapshotIfPresent(file, '当前配置文件')] as const
+    }))
+    const rootVersion = sourceRootDigest(sourceRoot)
+    return this.restore(id, context, {
+      ...origin,
+      preSaveFingerprint: manifestFingerprint(manifest),
+      assertCurrent() {
+        if (sourceRootDigest(sourceRoot) !== rootVersion) throw new Error(changed)
+      },
+      assertFileVersion(file) {
+        const original = versions.get(file)
+        if (original === undefined) throw new Error(changed)
+        if (original) assertFileMatchesSnapshot(file, original, '当前配置文件')
+        else assertPathAbsent(file, '配置目标')
+        if (file === snapshotPath && (!original || sha256File(file) !== expected)) throw new Error(changed)
+      },
+    })
   }
 
   restore(id: string, context?: ConfigBackupAccountContext | null, guard?: ConfigRestoreGuard): ConfigRestoreResult {

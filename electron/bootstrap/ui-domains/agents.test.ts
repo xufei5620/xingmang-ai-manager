@@ -5,11 +5,14 @@ import type { UiDomainEnvironment } from './types'
 
 const state = vi.hoisted(() => ({
   focus: new Set<(event?: unknown, window?: object) => void>(),
+  ask: vi.fn(),
+  confirmSwitch: undefined as (() => Promise<boolean>) | undefined,
   run: vi.fn(),
   order: [] as string[],
 }))
 
 vi.mock('electron', () => ({
+  dialog: { showMessageBox: state.ask },
   app: {
     on: (_event: string, listener: () => void) => { state.focus.add(listener) },
     removeListener: (_event: string, listener: () => void) => { state.focus.delete(listener) },
@@ -17,7 +20,8 @@ vi.mock('electron', () => ({
   shell: {},
 }))
 vi.mock('../../agents/host-operations', () => ({
-  createHostOperations: () => {
+  createHostOperations: (_options: unknown, _ready: unknown, confirmSwitch: typeof state.confirmSwitch) => {
+    state.confirmSwitch = confirmSwitch
     state.order.push('bound')
     return { run: state.run, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
   },
@@ -61,11 +65,25 @@ function createFixture(withTool = false) {
 
 beforeEach(() => {
   state.focus.clear()
+  state.ask.mockReset()
   state.run.mockReset()
   state.order = []
 })
 
 describe('agents runtime', () => {
+  it('requires a deliberate choice to start charging the account instead of DeepSeek', async () => {
+    const { runtime, main } = createFixture(true)
+    expect(state.confirmSwitch).toBeTypeOf('function')
+    state.ask.mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 })
+    expect(await state.confirmSwitch!()).toBe(false)
+    expect(state.ask).toHaveBeenCalledWith(main, expect.objectContaining({
+      buttons: ['取消', '切换到星芒账号'], defaultId: 0, cancelId: 0,
+      detail: expect.stringMatching(/DeepSeek.*星芒余额/),
+    }))
+    expect(await state.confirmSwitch!()).toBe(true)
+    runtime.dispose?.()
+  })
+
   it('starts writing keys once, only after the saved session is back and the ports are bound', async () => {
     const fixture = createFixture()
     await flush()

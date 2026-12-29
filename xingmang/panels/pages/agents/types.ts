@@ -78,6 +78,8 @@ export interface AgentTool {
   sources: ReadonlyArray<AgentSource>
   /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
   sourceId?: AgentSourceId
+  /** 已识别但不能在本页选择的来源，只显示说明。 */
+  sourceNotice?: string
   configIssue?: 'broken' | 'incomplete'
   /** 改过来源、而工具还开着：重新打开才生效。 */
   needsRestart?: boolean

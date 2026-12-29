@@ -1090,6 +1090,25 @@ describe('agents service', () => {
     expect(describe('private-input EPERM')).not.toMatch(/原来的设置|private-input|EPERM/)
   })
 
+  it('treats a cancelled DeepSeek switch as neither a change nor a failure on both Codex tools', async () => {
+    const cancel = vi.fn(() => null)
+    const app = createFixture({ 'config:switch-account-source': cancel })
+    Object.assign(app.config.providers.codex, { matchesRelay: false, codexDeepSeek: true, configurationOwnership: 'manual' })
+    app.installed.add('codex')
+    app.installed.add('codex-desktop')
+    await app.ready()
+    for (const toolId of ['codex', 'codex-desktop'] as const) {
+      const published = deferred<void>()
+      const unsubscribe = app.service.subscribe(event => { if (event.type === 'snapshot-changed') published.resolve() })
+      await expect(app.service.setSource({ toolId, source: 'account' })).resolves.toMatchObject({ ok: true })
+      await published.promise
+      unsubscribe()
+    }
+    expect(cancel).toHaveBeenCalledTimes(2)
+    expect(app.runtimeLog.exception).not.toHaveBeenCalled()
+    expect(app.notices()).toEqual([])
+  })
+
   it('switches the account source through the one path that backs up and rolls back', async () => {
     const fixture = createFixture({
       'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: { running: ['claude'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } }),

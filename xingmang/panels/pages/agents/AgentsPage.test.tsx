@@ -1,8 +1,12 @@
+import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
+import { blankSnapshot, toAgentTools } from '../../host/pages/agents-view'
 import { AgentsPage } from './AgentsPage'
 import type { AgentsPageProps } from './types'
+
+vi.mock('../../ui/Dialog', () => ({ Dialog: ({ children }: { children: ReactNode }) => children }))
 
 function doNothing() {}
 
@@ -35,6 +39,23 @@ function card(html: string, name: string): string {
 }
 
 describe('AgentsPage', () => {
+  it.each(['codex', 'codex-desktop'] as const)('identifies DeepSeek on %s without offering it as an account choice', (id) => {
+    const [tool] = blankSnapshot('checking').tools
+    const tools = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{
+        ...tool, id, status: { kind: 'installed', version: null, updateVersion: null },
+        sources: ['account', 'official', 'customer-own-credential'], source: null, modelId: null, codexDeepSeek: true,
+      }],
+    }, { [id]: ['cached-model'] }, 'windows')
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} moreTools={[]} openToolId={id} />)
+    expect(html).toContain('role="status">正在使用 DeepSeek 开放平台（自己的密钥）')
+    expect(html.match(/DeepSeek 开放平台/g)).toHaveLength(1)
+    expect(html.match(/role="radio"/g)).toHaveLength(3)
+    expect(html).toContain('星芒账号')
+    expect(html).not.toMatch(/aria-checked="true"|默认模型|cached-model|type="password"/)
+  })
+
   it('offers open for installed tools and update only when there is one', () => {
     const html = renderToStaticMarkup(<AgentsPage {...base} />)
     expect(card(html, 'Codex')).toContain('更新')

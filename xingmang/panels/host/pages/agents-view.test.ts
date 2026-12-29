@@ -21,6 +21,31 @@ describe('agents page view', () => {
     expect(unread.every(({ status }) => status.kind === 'unknown')).toBe(true)
   })
 
+  it.each(['codex', 'codex-desktop'] as const)('keeps the existing DeepSeek setup on %s separate from selectable sources and cached models', (id) => {
+    const [base] = blankSnapshot('checking').tools
+    const [tool] = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{
+        ...base, id, status: { kind: 'installed', version: null, updateVersion: null },
+        sources: ['account', 'official', 'customer-own-credential'], codexDeepSeek: true, source: null, modelId: null,
+      }],
+    }, { [id]: ['cached-model'] }, 'windows')
+    expect(tool.sourceNotice).toBe('正在使用 DeepSeek 开放平台（自己的密钥）')
+    expect(tool.sources.map((source) => source.id)).toEqual(['account', 'official', 'own-key'])
+    expect(tool.sourceId).toBeUndefined()
+    expect(tool.modelId).toBeUndefined()
+    expect(tool.models).toEqual([])
+  })
+
+  it('does not infer the DeepSeek platform from an unknown source or a personal key', () => {
+    const [base] = blankSnapshot('checking').tools
+    const tools = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{ ...base, id: 'codex', source: null }, { ...base, id: 'codex-desktop', source: 'customer-own-credential' }],
+    }, {}, 'windows')
+    for (const tool of tools) expect(tool.sourceNotice).toBeUndefined()
+  })
+
   it('names the sources in customer words and keeps the model in use even when it is not listed', () => {
     const [base] = blankSnapshot('checking').tools.filter(({ id }) => id === 'codex')
     const [tool] = toAgentTools({
@@ -33,6 +58,7 @@ describe('agents page view', () => {
       { id: 'own-key', label: '自有 API Key', detail: '使用指定的密钥' },
     ])
     expect(tool.models?.map(({ id }) => id)).toEqual(['model-b', 'model-a'])
+    expect(tool.sourceNotice).toBeUndefined()
     expect(tool.status).toEqual({ kind: 'installed', version: '1.2.0', updateVersion: undefined })
     expect(toAgentTools({ accountLabel: '星芒账号', tools: [{ ...base, source: 'customer-own-credential' }] }, {}, 'windows')[0].sourceId).toBe('own-key')
   })

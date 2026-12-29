@@ -658,12 +658,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (result?.target) return report ? describeRunningTools(report, result.target) || undefined : restartHint(provider)
   }
 
-  async function changeSource(id: AgentToolId, source: AccountSourceTarget): Promise<ChangeResult> {
+  async function changeSource(id: AgentToolId, source: AccountSourceTarget): Promise<ChangeResult | null> {
     const { target } = agentTools[id]
     const provider = configProvider(id)
     if (provider) {
-      const result = await deps.operations.run('config:switch-account-source', [provider, source], silent) as AccountSourceSwitchResult
-      return sourceMessage(provider, source, result)
+      const result = await deps.operations.run('config:switch-account-source', [provider, source], silent) as AccountSourceSwitchResult | null
+      return result === null ? null : sourceMessage(provider, source, result)
     }
     if (target.kind === 'antigravity') {
       return await deps.operations.run('antigravity:switch-source', [source], silent) as AntigravitySourceSwitchResult
@@ -687,7 +687,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
-  function change(id: AgentToolId, fallback: string, work: () => Promise<ChangeResult>): AgentActionResult {
+  function change(id: AgentToolId, fallback: string, work: () => Promise<ChangeResult | null>): AgentActionResult {
     const provider = configProvider(id)
     const key = provider ?? agentTools[id].target.kind
     const account = deps.captureAccount()
@@ -702,6 +702,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (!account.isCurrent()) return
         const result = await work()
         if (!account.isCurrent()) return
+        if (result === null) {
+          // 取消时仍需刷新，弹框前客户可能刚在别处切到了 DeepSeek。
+          await refresh(['config'])
+          return
+        }
         const hint = provider ? await afterConfigChange(provider, before, account.isCurrent, result) : undefined
         if (!account.isCurrent()) return
         await refresh(partsFor(id))
