@@ -52,10 +52,13 @@ function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: st
       onDone()
       return
     }
-    const result = await run(() => onRename(draft.trim()))
-    if (!result) return
-    if (result.ok) onDone()
-    else setError(result.message)
+    const result = await run(async () => {
+      const saved = await onRename(draft.trim())
+      // 切页会卸载编辑器，run 不再返回结果。保存成功仍要通知设置窗口结束这份草稿。
+      if (saved.ok) onDone()
+      return saved
+    })
+    if (result && !result.ok) setError(result.message)
   }
 
   function cancelOnEscape(event: KeyboardEvent<HTMLFormElement>) {
