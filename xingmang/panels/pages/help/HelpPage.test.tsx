@@ -97,6 +97,33 @@ describe('HelpPage', () => {
 })
 
 describe('HelpArticlePage', () => {
+  it('links key problems to the affected provider or overrides without assuming a fix', () => {
+    for (const id of ['provider-claude', 'provider-grok', 'provider-environment-override', 'codex-dotenv', 'workspace-config-override']) {
+      const issue = { ...diagnosisIssues[1], id, title: '请检查当前工具的配置', fixable: false }
+      const html = renderArticle({ diagnosis: { status: 'done', issues: [issue], fixed: diagnosisFixed } })
+      expect(html, id).toContain('请检查当前工具的配置')
+      expect(html).toContain('查看处理方法')
+      expect(html).not.toContain('可点击“修复”')
+      expect(html).toContain('在终端中打开')
+      expect(html).toContain('账号来源')
+    }
+  })
+
+  it('matches connection and proxy results without promising a system proxy reset', () => {
+    for (const [articleId, id] of [['offline', 'relay-dns'], ['offline', 'certificate-trust'], ['proxy', 'system-proxy-software'], ['proxy', 'claude-settings-proxy']]) {
+      const issue = { ...diagnosisIssues[0], id, title: '检测到连接问题', fixable: false }
+      const html = renderArticle({ articleId, diagnosis: { status: 'done', issues: [issue], fixed: diagnosisFixed } })
+      expect(html, id).toContain(issue.title)
+      expect(html).toContain('查看处理方法')
+      expect(html).not.toContain('已清除失效的代理设置')
+      expect(html).not.toContain('企业网络证书')
+    }
+    const proxy = renderArticle({ articleId: 'proxy' })
+    expect(proxy).toContain('系统设置')
+    expect(proxy).toContain('当前用户')
+    expect(proxy).toContain('不能撤销')
+  })
+
   it('lists the steps, marks the current article and offers the local fix', () => {
     const html = renderArticle()
     expect(html).toContain('aria-current="page"')

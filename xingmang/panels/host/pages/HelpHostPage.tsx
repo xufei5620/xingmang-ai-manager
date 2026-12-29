@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { AccountKind } from '../../../core/account-contract'
 import type { DiagnosticsCheckState, DiagnosticsDomainService } from '../../../core/diagnostics-contract'
 import { DiagnosisPage } from '../../pages/diagnosis/DiagnosisPage'
 import { helpArticles, helpCategories } from '../../pages/help/help-content'
@@ -11,9 +12,9 @@ import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
 import { Dialog } from '../../ui/Dialog'
-import type { UiDomainApi } from '../bridge'
+import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
-import { diagnosisRequest } from '../page-request'
+import { diagnosisRequest, settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import {
   articlesForOpenFeatures, createActionWaiter, failureOf, logSources, pageOfTarget, presentLogs, presentRun, presentServices,
@@ -59,7 +60,8 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   const exportId = useRef<string | null>(null)
   const screen = trail.at(-1) ?? homeScreen
   const previous = trail.at(-2)
-  const articles = articlesForOpenFeatures(helpArticles, openFeatures)
+  const [account, setAccount] = useState<{ source: typeof diagnostics; kind: AccountKind }>()
+  const articles = articlesForOpenFeatures(helpArticles, openFeatures, account?.source === diagnostics ? account.kind : undefined)
 
   useEffect(() => {
     let current = true
@@ -70,6 +72,10 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
       if (event.type === 'check-changed') accept(event.state)
       else waiter.settle(event)
     })
+    // 只取本机登录快照的账号类型。换了登录代次就丢弃旧回话，读不到仍能离线看帮助。
+    void readXingmangUiBridge()?.account.getSession().then((result) => {
+      if (current && result.ok) setAccount({ source: diagnostics, kind: result.data.capabilities.accountKind })
+    }).catch(() => undefined)
     void diagnostics.getCheckState().then((result) => { if (result.ok) accept(result.data) }).catch(() => undefined)
     void diagnostics.getSupportContact().then((result) => {
       if (current && result.ok) setContact({ lines: result.data.accountLines, ...(result.data.qrDataUrl ? { qrUrl: result.data.qrDataUrl } : {}) })
@@ -171,6 +177,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
         onOpenTarget={(target) => {
           if (target === 'diagnosis') return open({ id: 'diagnosis' })
           const id = pageOfTarget(target, openFeatures)
+          if (id === 'settings' && target === 'network-settings') settingsRequest.ask('network')
           if (id) navigate(id)
         }}
         onOpenDiagnosis={() => open({ id: 'diagnosis' })}

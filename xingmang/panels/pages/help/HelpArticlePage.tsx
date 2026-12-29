@@ -25,8 +25,9 @@ export function HelpArticlePage(props: HelpArticlePageProps) {
       </div>
     )
   }
-  const issue = diagnosis.status === 'done' ? diagnosis.issues.find(({ id }) => id === article.issueId) : undefined
-  const fixed = diagnosis.status === 'done' && !issue ? diagnosis.fixed.find(({ id }) => id === article.issueId) : undefined
+  const matches = ({ id }: { id: string }) => article.issueIds?.includes(id)
+  const issue = diagnosis.status === 'done' ? diagnosis.issues.find(matches) : undefined
+  const fixed = diagnosis.status === 'done' && !issue ? diagnosis.fixed.find(matches) : undefined
   const category = categories.find(({ id }) => id === article.categoryId)
 
   async function markSolved(save: NonNullable<HelpArticlePageProps['onMarkSolved']>, articleId: string) {

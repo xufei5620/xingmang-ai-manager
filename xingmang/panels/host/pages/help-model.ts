@@ -1,7 +1,9 @@
+import type { AccountKind } from '../../../core/account-contract'
 import type { DiagnosticsCheckRun, DiagnosticsCheckState, DiagnosticsDomainEvent, DiagnosticsErrorCode, DiagnosticsLogEntry, DiagnosticsServiceStatus } from '../../../core/diagnostics-contract'
 import type { UiResult } from '../../../core/common'
 import { isPageOpen, type OpenFeatures, type SidebarPageId } from '../../app/features'
 import type { DiagnosisRun } from '../../pages/diagnosis/types'
+import { helpKeywordsForAccount, helpStepsForAccount } from '../../pages/help/help-content'
 import type { DiagnosisSummary, HelpArticle, HelpServiceStatus, HelpTarget } from '../../pages/help/types'
 import type { LogEntry, LogSource } from '../../pages/logs/types'
 import type { HostActionFailure, HostActionResult } from '../../pages/shared/host-action'
@@ -104,8 +106,9 @@ export function presentServices({ maintenance, checkedAt }: DiagnosticsServiceSt
   return { maintenance, updatedLabel: timeLabel(checkedAt, now) }
 }
 
-// 解决步骤里的按钮去哪一页。没写的（正在运行的任务、素材）还没有单独的页面。
-const targetPages: Readonly<Partial<Record<HelpTarget, SidebarPageId>>> = {
+// 检测和客服在帮助页内打开，其他按钮都要有一个可以导航的页面。
+const targetPages: Readonly<Record<Exclude<HelpTarget, 'diagnosis' | 'support'>, SidebarPageId>> = {
+  canvas: 'canvas',
   agents: 'agents',
   'network-settings': 'settings',
   updates: 'updates',
@@ -118,15 +121,17 @@ const targetPages: Readonly<Partial<Record<HelpTarget, SidebarPageId>>> = {
 }
 
 export function pageOfTarget(target: HelpTarget, openFeatures: OpenFeatures): SidebarPageId | null {
+  if (target === 'diagnosis' || target === 'support') return null
   const page = targetPages[target]
-  return page && isPageOpen(page, openFeatures) ? page : null
+  return isPageOpen(page, openFeatures) ? page : null
 }
 
 /** 去不了的按钮不给，步骤的字照样留着。 */
-export function articlesForOpenFeatures(articles: ReadonlyArray<HelpArticle>, openFeatures: OpenFeatures): HelpArticle[] {
+export function articlesForOpenFeatures(articles: ReadonlyArray<HelpArticle>, openFeatures: OpenFeatures, kind?: AccountKind): HelpArticle[] {
   return articles.map((article) => ({
     ...article,
-    steps: article.steps.map(({ action, ...step }) => (
+    keywords: helpKeywordsForAccount(article, kind),
+    steps: helpStepsForAccount(article, kind).map(({ action, ...step }) => (
       action && (action.target === 'diagnosis' || action.target === 'support' || pageOfTarget(action.target, openFeatures)) ? { ...step, action } : step
     )),
   }))
