@@ -211,6 +211,7 @@ export function createSettingsRuntime(
   }
 
   const messages = createSettingsMessages({
+    remoteNotice: hostOptions.codexRemote?.pausedNotice,
     readStored: () => systemService.readStoredConfig(),
     updateStored: (update) => systemService.updateStoredConfig(update),
     readUsageSharing() {

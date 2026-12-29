@@ -442,7 +442,7 @@ async function setup(options: {
   startFails?: boolean
   /** 这台 Windows 电脑登录的账号本身就带管理员权限（CodexRemoteServiceOptions.alwaysElevatedAccount）。 */
   alwaysElevatedAccount?: boolean
-  /** 现在用的是新界面（CodexRemoteServiceOptions.newInterface）。 */
+  /** 现在由新界面接管手机遥控。 */
   newInterface?: boolean
   /** 起出来的 Codex 报的版本（initialize 的 userAgent）；缺省读不出版本。 */
   codexVersion?: string
@@ -564,7 +564,7 @@ async function setup(options: {
     },
     inspectAvailability: () => unavailable.reason,
     ...(options.alwaysElevatedAccount ? { alwaysElevatedAccount: true } : {}),
-    ...(options.newInterface ? { newInterface: true } : {}),
+    ...(options.newInterface ? { mode: 'current' as const } : {}),
     checkCodexReady: async () => options.codexProblem ?? null,
     onStateChanged: (snapshot) => {
       snapshots.push(snapshot)

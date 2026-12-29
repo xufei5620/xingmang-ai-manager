@@ -3,6 +3,7 @@ import type { SourceMessage, SourceMessages } from '../../message-center/types'
 import type { CodexPayloadNotice, CodexPayloadNoticeKind, ToolRouteRestartHint } from '../../running-tools'
 
 export interface SettingsMessagesOptions {
+  remoteNotice?: { pending(): Promise<boolean>; markRead(): Promise<void> }
   readStored(): AppSettings
   updateStored(update: AppSettingsUpdate): Promise<unknown>
   /** 匿名使用统计这会儿发不发。读不到给 null，先不说。 */
@@ -86,9 +87,16 @@ export function describePayload({ id, kind }: CodexPayloadNotice): SourceMessage
   }
 }
 
-/** 设置这一块要客户知道的：默认往外发什么、换了线路要重开哪几样。经典界面里是角落的卡片，这里进消息中心。 */
-export function createSettingsMessages({ readStored, updateStored, readUsageSharing }: SettingsMessagesOptions): SettingsMessages {
-  const listeners = new Set<(messages: readonly SourceMessage[]) => void>()
+const remotePaused: SourceMessage = {
+  key: 'remote-paused', category: 'announcement', title: '手机遥控在这个版本暂时不可用',
+  detail: '原来的绑定都还在', at: null, target: { kind: 'notice' },
+}
+
+/** 设置这一块要客户知道的：默认往外发什么、换了线路要重开哪几样、旧版的遥控是否暂停。 */
+export function createSettingsMessages({ readStored, updateStored, readUsageSharing, remoteNotice }: SettingsMessagesOptions): SettingsMessages {
+  const listeners = new Set<(messages: readonly SourceMessage[] | null) => void>()
+  let remotePending: boolean | undefined
+  let readingRemote: Promise<void> | undefined
   /** 告知那一条看过以后，这次打开里还留着给客户再看；别的看过就收起来。 */
   let told: SourceMessage | null = null
   const handled = new Set<string>()
@@ -106,17 +114,31 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
     const sending = untold ? { ...describeSending(untold), read: false } : told
     return [
       ...(sending ? [sending] : []),
+      ...(remotePending ? [{ ...remotePaused, read: false }] : []),
       ...[restart && reminds ? describeRestart(restart) : null, payload].flatMap((message) => (message && !handled.has(message.key) ? [{ ...message, read: false }] : [])),
     ]
   }
 
   return {
-    read: async () => collect(),
+    async read() {
+      // 旧设置暂时读不到也不耽误别的消息。等下次刷新再试，不当作已告知。
+      if (remoteNotice && remotePending === undefined) {
+        readingRemote ??= remoteNotice.pending()
+          .then((pending) => { remotePending = pending }, () => undefined)
+          .finally(() => { readingRemote = undefined })
+        await readingRemote
+      }
+      return collect()
+    },
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
     async markRead(keys) {
+      if (remoteNotice && remotePending && keys.includes(remotePaused.key)) {
+        await remoteNotice.markRead()
+        remotePending = false
+      }
       const untold = resolveUntoldSending(readStored(), readUsageSharing())
       const sending = untold && describeSending(untold)
       if (untold && sending && keys.includes(sending.key)) {
@@ -131,7 +153,8 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
     },
     refresh() {
       if (listeners.size === 0) return
-      const messages = collect()
+      // 旧设置还没读完时，交给消息中心合并重读，不能拿少了一条的快照盖掉第一次读取。
+      const messages = remoteNotice && remotePending === undefined ? null : collect()
       for (const listener of listeners) listener(messages)
     },
     forget() {

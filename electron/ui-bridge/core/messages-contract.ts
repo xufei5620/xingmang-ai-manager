@@ -9,6 +9,8 @@ export type MessageCenterCategory = 'waiting' | 'task' | 'announcement'
 
 /** 点开以后去哪里。 */
 export type MessageTarget =
+  /** 只告知，点了标为已读，留在原处。 */
+  | { readonly kind: 'notice' }
   | { readonly kind: 'conversation'; readonly conversationId: string }
   | { readonly kind: 'teamwork'; readonly conversationId: string }
   | { readonly kind: 'group-chat'; readonly groupId: string }

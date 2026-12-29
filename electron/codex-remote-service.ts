@@ -88,6 +88,7 @@ import {
 import { classifyWorkspace, sensitiveWorkspaceLabel } from './workspace-guard'
 import { isRecord } from './input-guards'
 import { compareVersionNumbers } from './versions'
+import type { RemoteControlMode } from './remote-control/offered'
 
 // 手机遥控的底座：谁能指挥（配对、只认绑定的那一个人）、Codex 每次要动手前问谁（审批）、
 // 发出电脑的字遮掉什么（脱敏），都只在这里决定。渠道（飞书、微信）只管收发。
@@ -258,11 +259,8 @@ export interface CodexRemoteServiceOptions {
    * 一次运行里不会变。缺省 = 不是。
    */
   alwaysElevatedAccount?: boolean
-  /**
-   * 现在用的是不是新界面。是的话打开星芒时不自动连：新界面有自己的手机遥控，两套不能都连着。
-   * 一次运行里不会变。缺省 = 不是。
-   */
-  newInterface?: boolean
+  /** 只有经典遥控能用旧的自动打开设置。一次运行里不会变。 */
+  mode?: RemoteControlMode
   /** 打开渠道前看一眼 Codex 命令行工具在不在；不在就给上屏的原因。缺省 = 不看，等真用到时再报。 */
   checkCodexReady?(): Promise<string | null>
   /**
@@ -1447,6 +1445,15 @@ export class CodexRemoteService {
     return (this.options.inspectElevation ?? this.options.inspectAvailability)()
   }
 
+  /** 给消息中心的只有是否要提醒和记已读，不需要解密渠道凭据或读配对人的资料。 */
+  get pausedNotice() {
+    if (this.options.mode !== 'paused') return undefined
+    return {
+      pending: () => this.options.store.hasPendingPauseNotice(),
+      markRead: () => this.options.store.markPauseNoticeRead(),
+    }
+  }
+
   /** 有渠道开着。托盘那一项「关掉手机遥控」跟着它；闲时装更新看的是 idleInstallHold。 */
   hasEnabledChannel(): boolean {
     return remoteChannelIds.some((id) => this.runtimes[id].enabled)
@@ -2068,11 +2075,11 @@ export class CodexRemoteService {
    * 那一行下面说；过 autoStartRetryMs 再试一次，开机那一会儿没准备好的，这时多半好了。
    */
   async startOnLaunch(): Promise<void> {
-    if (this.options.newInterface) return
     await this.autoStart('remote.auto-started')
   }
 
   private async autoStart(event: 'remote.auto-started' | 'remote.auto-start-retried'): Promise<void> {
+    if (this.options.mode && this.options.mode !== 'classic') return
     if (this.disposed || !(await this.options.store.readSettings()).autoStart) return
     const { opened, failure } = await this.enableReadyChannels()
     this.options.log(failure ? 'warn' : 'info', event, { opened: opened.length, failed: failure !== null })

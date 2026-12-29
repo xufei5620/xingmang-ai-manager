@@ -79,6 +79,13 @@ describe('watching messages', () => {
 })
 
 describe('opening what a notice leads to', () => {
+  it('keeps an informational notice in the message list', () => {
+    const routes = { navigate: vi.fn(), openConversation: vi.fn() }
+    openMessageTarget({ kind: 'notice' }, routes)
+    expect(routes.navigate).not.toHaveBeenCalled()
+    expect(routes.openConversation).not.toHaveBeenCalled()
+  })
+
   const target: MessageTarget = { kind: 'conversation', conversationId: 'c1' }
 
   function createRequests(...waiting: (MessageTarget | null)[]) {
