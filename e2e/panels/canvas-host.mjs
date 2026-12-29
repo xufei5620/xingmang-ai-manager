@@ -1077,7 +1077,7 @@ export default function register({ check, open, visit }) {
     await cards(page).first().click()
     const left = page.locator('[data-node="n1"]')
     await left.getByText('排队中').click()
-    await page.keyboard.press('Control+x')
+    await page.keyboard.press('ControlOrMeta+x')
     await left.waitFor({ state: 'detached' })
     const notice = page.locator('.xm-toast')
     assert.match(await notice.innerText(), /剪切.*取消排队.*拖动/)
