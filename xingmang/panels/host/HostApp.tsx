@@ -11,7 +11,7 @@ import { SignedOutShell } from '../app/SignedOutShell'
 import { settingsSections, type SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
-import type { AccountSessionSnapshot } from '../../core/index'
+import type { AccountSessionSnapshot, ChatProjectSummary } from '../../core/index'
 import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
@@ -66,10 +66,10 @@ import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
 import { countRunningConversations } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
-import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation } from './tools/to-tool-column'
-import { ToolFrame, type ToolColumnView } from './tools/ToolFrame'
+import { findGroupId, findProject, findRealProject, findSummary, listProjectConversations, nameOfProject, pickConversation } from './tools/to-tool-column'
+import { ToolFrame } from './tools/ToolFrame'
 import { useTalkStatuses } from './tools/use-talk-status'
-import { useToolLists } from './tools/use-tool-lists'
+import { useProjectFolderStates, useToolColumns } from './tools/use-tool-columns'
 import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
@@ -152,7 +152,6 @@ export function HostApp(props: HostAppProps) {
   const [failedDomains, setFailedDomains] = useState<readonly string[]>(props.initialFailedDomains ?? [])
   const [switchingAccount, setSwitchingAccount] = useState(false)
   const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
-  const [toolColumn, setToolColumn] = useState<ToolColumnView>({ order: 'project', collapsed: false })
   /** 每个工具这次最后看的是哪条，切回去时还在那里。 */
   const lastOpened = useRef<Record<string, string>>({})
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
@@ -199,7 +198,9 @@ export function HostApp(props: HostAppProps) {
   const starter = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify, place.scope])
   useLayoutEffect(() => starter?.reset, [starter])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
-  const toolLists = useToolLists(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
+  const toolColumns = useToolColumns(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
+  const toolLists = toolColumns?.lists
+  const folderStates = useProjectFolderStates(toolColumns)
   if (place !== savedPlace) {
     setPlace(place)
     setPanel(null)
@@ -460,7 +461,7 @@ export function HostApp(props: HostAppProps) {
   }
 
   /** 直接用这个工具新建对话。还没装好、名单还没读到的，在首页选中它，那里能装。 */
-  function startConversation(providerId: string): void {
+  function goToStart(providerId: string): void {
     const provider = chatState.providers.find(({ id }) => id === providerId)
     if (provider && !provider.unavailable) return moveTo((trail) => enterPage(trail, 'conversation'), `${newConversationPrefix}${providerId}`)
     // 只选中，不记成默认。
@@ -468,9 +469,25 @@ export function HostApp(props: HostAppProps) {
     openPage('home', 'sidebar')
   }
 
+  /** 新对话放在 `project` 里，没有就是新文件夹。`chosen` 是客户点名要在这个项目里。 */
+  function startIn(providerId: string, project: ChatProjectSummary | undefined, chosen = false): void {
+    chat?.startIn(project && !project.isDefaultWorkspace ? { projectId: project.projectId, name: nameOfProject(project) } : null, chosen)
+    goToStart(providerId)
+  }
+
+  function startConversation(providerId: string): void {
+    startIn(providerId, undefined)
+  }
+
+  /** 正看着的那条在哪个项目里，新建的先放在哪。已经在新建了的，照选好的不动。 */
+  function startHere(providerId: string): void {
+    if (startingTool === undefined) startIn(providerId, talk && findProject(toolLists?.getState(), talk.conversationId))
+    else goToStart(providerId)
+  }
+
   function switchTool(providerId: string): void {
     const id = pickConversation(toolLists?.getState()[providerId], lastOpened.current[providerId])
-    if (id === undefined) startConversation(providerId)
+    if (id === undefined) startHere(providerId)
     else openConversation(id)
   }
 
@@ -520,16 +537,40 @@ export function HostApp(props: HostAppProps) {
   })
 
   const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
-  /** 项目换到新文件夹以前就有的那几条。它们的文件夹不在了，不等于这个项目现在的文件夹也不在了。 */
-  const [movedIds, setMovedIds] = useState<ReadonlySet<string>>(() => new Set())
-  const strandedIds = useMemo(() => new Set(strandedKey.split('\n').filter((id) => id !== '' && !movedIds.has(id))), [strandedKey, movedIds])
+  // 旧对话的文件夹不在了，不等于它的项目现在用着的那个也不在了，要另外问。
+  useEffect(() => {
+    for (const id of strandedKey.split('\n')) {
+      const project = findProject(toolLists?.getState(), id)
+      if (project && !project.isDefaultWorkspace) void toolColumns?.folders.check(project.projectId)
+    }
+  }, [strandedKey, toolColumns])
 
   async function removeConversation(id: string, providerId: string): Promise<void> {
     if (await chat?.remove(id) && shownTalk.current === id) startConversation(providerId)
   }
 
-  function leaveRemoved(ids: ReadonlyArray<string>, providerId: string): void {
+  function leaveRemoved(projectId: string, ids: ReadonlyArray<string>, providerId: string): void {
+    // 正要在它里面新建的，也不放在那里了，不然一发出去整个项目又列回来。
+    if (chat?.getState().startProject?.projectId === projectId) chat.startIn(null, true)
     if (shownTalk.current !== null && ids.includes(shownTalk.current)) startConversation(providerId)
+  }
+
+  /**
+   * 正看着的这段发不出去了，换一条接着聊：还在原来的项目里，没发出去的那一句直接放进新对话，不经过首页。
+   * 不知道是哪个项目的，到新建对话页由客户自己选文件夹。
+   */
+  async function continueInNew(from: string, providerId: string | undefined): Promise<void> {
+    if (!chat) return
+    const project = findProject(toolLists?.getState(), from)
+    if (providerId !== undefined && (project || talk?.projectFolder.isDefaultWorkspace)) {
+      const continued = await chat.continueInNew(from, project && !project.isDefaultWorkspace ? project.projectId : null)
+      // 没建成的，原因已经说了，那一句还在原处。建的时候去了别处的，不拉回来。
+      if (!continued || shownTalk.current !== from) return
+      return continued.conversationId === undefined ? startHere(providerId) : openConversation(continued.conversationId)
+    }
+    chat.carryUnsentHome(from)
+    if (providerId === undefined) openPage('home', 'sidebar')
+    else startHere(providerId)
   }
 
   /**
@@ -545,7 +586,7 @@ export function HostApp(props: HostAppProps) {
     // 换过文件夹、对话却没建成的，项目也已经是新的了，都要重读。
     void toolLists?.rereadProjects()
     if (!chosen) return
-    if (members.length > 0) setMovedIds((current) => new Set([...current, ...members]))
+    if (members.length > 0) toolColumns?.folders.accept(groupId)
     else if (from && !from.projectFolder.isDefaultWorkspace) notify('没有找到原来的项目，新对话将列在新项目中')
     // 选文件夹的时候去了别处的，不拉回来。
     if (shownTalk.current !== talkId) return
@@ -713,6 +754,8 @@ export function HostApp(props: HostAppProps) {
       )
     }
     if (startingTool !== undefined) {
+      const { startProject } = chatState
+      const project = startProject && findRealProject(toolLists?.getState(), startProject.projectId)
       return (
         <HostToolStart
           chat={chat}
@@ -720,10 +763,17 @@ export function HostApp(props: HostAppProps) {
           provider={findProvider(startingTool)}
           openFeatures={workingFeatures}
           header={header}
+          // 选好以后又改了名的，写改过的那个。
+          project={startProject ? {
+            name: project ? nameOfProject(project) : startProject.name,
+            missing: folderStates.get(startProject.projectId) === false,
+            onChooseFolder: () => void chooseFolder(startingTool, startProject.projectId),
+          } : undefined}
+          onCheckProject={(projectId) => void toolColumns?.folders.check(projectId)}
           onOpenConversation={openConversation}
           onOpenAgents={() => openPage('agents', 'page')}
           onOpenSkills={() => openPage('skills', 'page')}
-          onUseProvider={startConversation}
+          onUseProvider={startHere}
         />
       )
     }
@@ -736,23 +786,19 @@ export function HostApp(props: HostAppProps) {
           state={chatState}
           conversationId={conversationId}
           summary={talk}
-          projectName={project?.displayName}
+          projectName={project && nameOfProject(project)}
           onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, talk && findGroupId(toolLists?.getState(), talk))}
           onOpenFolder={folderId ? () => void chat.openFolder(folderId, conversationId) : undefined}
           openFeatures={workingFeatures}
           header={header}
-          onNewConversation={() => {
-            chat.carryUnsentHome(conversationId)
-            if (columnToolId === undefined) openPage('home', 'sidebar')
-            else startConversation(columnToolId)
-          }}
+          onNewConversation={() => void continueInNew(conversationId, columnToolId)}
           onRecharge={() => openPage('recharge', 'page')}
           onOpenDisabledKeys={() => openSection('api-keys', { kind: 'show-disabled-keys' })}
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}
           onOpenAgents={() => openPage('agents', 'page')}
           onOpenSkills={() => openPage('skills', 'page')}
-          onUseProvider={startConversation}
+          onUseProvider={startHere}
           onNotify={notify}
         />
       )
@@ -1025,28 +1071,27 @@ export function HostApp(props: HostAppProps) {
     >
       {/* 换了人整页重来，上一个人的内容不留在屏幕上；同一个人续期不重来。 */}
       <Fragment key={owner ?? 'signed-out'}>
-        {chat && toolLists && columnToolId !== undefined ? (
+        {chat && toolColumns && columnToolId !== undefined ? (
           // 在一个工具里换着看对话，左边那一栏不跟着重来。那一栏自己坏了就只剩对话，照样能聊。
           <PageBoundary key="tool-column" onFail={() => undefined} failure={drawVisit({ back })}>
             <ToolFrame
               chat={chat}
-              lists={toolLists}
+              columns={toolColumns}
               statuses={talkStatuses}
               provider={findProvider(columnToolId)}
               providers={chatState.providers}
               activeId={talk?.conversationId}
-              strandedIds={strandedIds}
               choosingFolder={chatState.folderMove !== null}
               starting={startingTool !== undefined}
+              startingIn={startingTool === undefined ? undefined : chatState.startProject?.projectId}
               back={back}
-              view={toolColumn}
               agents={domains && hostState.authenticated && readyDomains.includes('agents') ? domains.agents : undefined}
-              onViewChange={(change) => setToolColumn((current) => ({ ...current, ...change }))}
               onSwitchTool={switchTool}
-              onStart={() => startConversation(columnToolId)}
+              onStart={() => startHere(columnToolId)}
+              onStartInProject={(projectId) => startIn(columnToolId, findRealProject(toolLists?.getState(), projectId), true)}
               onOpen={openConversation}
               onRemove={(id) => void removeConversation(id, columnToolId)}
-              onRemovedProject={(ids) => leaveRemoved(ids, columnToolId)}
+              onRemovedProject={(projectId, ids) => leaveRemoved(projectId, ids, columnToolId)}
               onChooseFolder={(groupId) => void chooseFolder(columnToolId, groupId)}
               onShowAll={() => openPage('history', 'sidebar')}
               showToast={showToast}
