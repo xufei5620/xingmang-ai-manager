@@ -11,6 +11,7 @@ export const TEAMWORK_LIMITS = {
   maxTasks: 8,
   maxAutoReworkRounds: 2,
   fileWaitTimeoutMs: 10 * 60 * 1000,
+  maxTextPreviewBytes: 131_072, // 128 KiB
 } as const
 
 export type TeamworkErrorCode =
@@ -249,6 +250,15 @@ export interface TeamworkResultPicture {
   readonly height: number
 }
 
+/** 只读的主成果正文。只在查看结果时返回，不随分工记录或事件传递。 */
+export interface TeamworkTextPreview {
+  readonly name: string
+  readonly format: 'markdown' | 'text'
+  readonly text: string
+}
+
+export type TeamworkResultPreview = TeamworkResultPicture | TeamworkTextPreview
+
 export interface TeamworkTaskTarget extends TeamworkTarget {
   readonly taskId: string
 }
@@ -343,8 +353,8 @@ export interface TeamworkDomainService {
   stop(input: { readonly teamworkId: string }): TeamworkReply
   /** 在电脑自己的文件夹窗口里指给客户看，不替客户打开。location 是文件在文件夹里的位置，null 就打开整个文件夹。 */
   showInFolder(input: { readonly teamworkId: string; readonly location: string | null }): Promise<UiResult<null, TeamworkErrorCode>>
-  /** 只看当前版本的网页成果。不能预览时返回 null。 */
-  getResultPicture(input: TeamworkTarget): Promise<UiResult<TeamworkResultPicture | null, TeamworkErrorCode>>
+  /** 沿用原通道，只看当前版本的网页截图或文档正文。不能预览时返回 null。 */
+  getResultPicture(input: TeamworkTarget): Promise<UiResult<TeamworkResultPreview | null, TeamworkErrorCode>>
   resume(input: TeamworkTarget): TeamworkReply
   subscribe(listener: (event: TeamworkEvent) => void): UiUnsubscribe
 }

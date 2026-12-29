@@ -2,7 +2,7 @@ import type { ChatDomainService, ChatDraft, ChatDraftsSnapshot } from '../../../
 import type { ChatSessionState, OpenConversation } from './chat-session'
 import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
-type Words = Omit<ChatDraft, 'conversationId'>
+type Words = Omit<ChatDraft, 'conversationId'> & { readonly homeFolderId?: string }
 type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
 
 interface Handed {
@@ -21,7 +21,7 @@ export interface DraftKeeperOptions {
   getState(): ChatSessionState
   notify(text: string): void
   /** 上次没发出去的字读回来了，填回输入框。 */
-  onRestore(drafts: ReadonlyArray<ChatDraft>): void
+  onRestore(drafts: ReadonlyArray<ChatDraft>, folder: ChatDraftsSnapshot['homeFolder']): void
   /** 文字和选择的名称是否还没确认写入，或删空还没确认。 */
   onRiskChange(atRisk: boolean): void
 }
@@ -78,10 +78,12 @@ function toWords(text: string, extras: DraftExtras): Words {
   return extras.length === 0 ? { text } : { text, extras }
 }
 
-function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState): Words {
+function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState, supportsFolder: boolean): Words {
   // 新建时项目是替客户放好的，一个字没写就不用记，下次打开也不用说少了它。
   const folderName = startProject ? homeText.trim() === '' ? undefined : startProject.name : folders.find(({ id }) => id === folderId)?.name
-  return toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
+  const words = toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
+  return supportsFolder && folderId && !startProject && folderName && !homeMissing.some(item => item.kind === 'folder')
+    ? { ...words, homeFolderId: folderId } : words
 }
 
 /** 同名截图也各占一个位置。分次补选后，切到另一条问题和关窗都按同一个顺序记名字。 */
@@ -126,7 +128,7 @@ function sameWords(left: Words | undefined, right: Words): boolean {
   const a = left?.continuation
   const b = right.continuation
   return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
-    && left?.heldQuestions === right.heldQuestions
+    && left?.heldQuestions === right.heldQuestions && left?.homeFolderId === right.homeFolderId
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
     && sameChoice(a, b) && sameChoice(left?.forkDraftChoice, right.forkDraftChoice)
     && a?.retryText === b?.retryText && sameExtras(a?.retryExtras, b?.retryExtras)
@@ -142,7 +144,7 @@ function isEmpty({ text, unconfirmedText, extras, continuation, heldQuestions }:
  */
 export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskChange }: DraftKeeperOptions) {
   /** 读回来以前是 null。这之前一个字都不交，不然会盖掉上次存的。 */
-  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> | null = null
+  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> & { supportsFolder: boolean } | null = null
   let round = 0
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
@@ -234,7 +236,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
 
   function follow() {
     const state = getState()
-    const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
+    const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state, !!kept?.supportsFolder)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
     if (!kept) return onRiskChange(boxes.some(([, words]) => !isEmpty(words)))
     for (const [id, words] of boxes) {
       const outgoing = id === null ? undefined : state.conversations[id]?.outgoing
@@ -326,18 +328,20 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     // 头一次全要。后来只要上次没读出来的，别的早就在屏幕上了。
     const isNew = (id: string | null) => kept === null || unread.has(id)
     const found = drafts.filter(({ conversationId }) => isNew(conversationId))
+    const { homeFolder } = result.data
     unread = new Set(left.filter(isNew))
     const restored = found.map(draft => {
       const { conversationId, homeOverflow, ...words } = draft
       const homeBase = conversationId === null && (homeOverflow !== undefined || getState().homeText.length > 0) ? words.text : undefined
       if (homeOverflow !== undefined) words.text = joinWords(words.text, homeOverflow)
-      handed.set(conversationId, { words, homeBase, tooLong: false, pending: false, lost: notWritten })
+      const saved = conversationId === null && homeFolder ? { ...words, homeFolderId: homeFolder.folderId } : words
+      handed.set(conversationId, { words: saved, homeBase, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
       return { conversationId, ...words }
     })
-    onRestore(restored)
+    onRestore(restored, homeFolder)
     // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
-    kept = { owner: { siteId, userId }, maxTextLength, supportsHomeOverflow: result.data.supportsHomeOverflow }
+    kept = { owner: { siteId, userId }, maxTextLength, supportsHomeOverflow: result.data.supportsHomeOverflow, supportsFolder: homeFolder !== undefined }
     follow()
     // 主程序手里有、电脑里还没有的，再交一遍才知道写进去了没有。
     handLost()

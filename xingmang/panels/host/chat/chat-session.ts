@@ -738,18 +738,24 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
-  function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
+  function restoreDrafts(saved: ReadonlyArray<ChatDraft>, folder?: ChatProjectFolderRef | null) {
     const home = saved.find(({ conversationId }) => conversationId === null)
     if (home) store.setState((current) => {
       // 读盘前已经进了新建页，那里带来的项目也不能替刚读出的草稿确认位置。
       const needsFolder = home.extras?.some((extra) => extra.kind === 'folder')
+      const homeText = joinHomeWords(home.text, current.homeText)
+      // 读盘前客户亲手选的优先。两份不同的文字合在一起时，不能擅自替新写的那句选旧位置。
+      const picked = current.folders.find(item => item.id === current.folderId)
+      const restored = needsFolder && !picked && folder && !folder.isDefaultWorkspace && homeText === home.text
+        ? { id: folder.folderId, name: folder.displayName } : undefined
       return {
         ...current,
-        ...(needsFolder && { startProject: null, suspendedProject: undefined, folderId: null }),
-        homeText: joinHomeWords(home.text, current.homeText),
+        ...(needsFolder && { startProject: null, suspendedProject: undefined, folderId: picked?.id ?? restored?.id ?? null }),
+        ...(restored && { folders: [...current.folders, restored] }),
+        homeText,
         homeMissing: withoutChosen(
           joinExtras(home.extras ?? noExtras, current.homeMissing),
-          toExtras(current.homeAttachments, current.homeSkills, needsFolder ? undefined : folderNameOf(current)),
+          toExtras(current.homeAttachments, current.homeSkills, needsFolder ? picked?.name ?? restored?.name : folderNameOf(current)),
         ),
       }
     })

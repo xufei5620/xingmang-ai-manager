@@ -394,6 +394,38 @@ export default function register({ check, open, visit }) {
     assert.equal((await calls(page, 'send')).length, 0, 'nothing is sent by itself')
   })
 
+  check('home: a listed folder comes back with the draft and is used only on send', async (page) => {
+    await enter(page)
+    await signOut(page)
+    await signIn(page, 335)
+    async function chooseShop() {
+      await page.getByRole('button', { name: '添加内容' }).click()
+      await page.getByRole('menuitem', { name: '工作文件夹' }).click()
+      await page.getByRole('menuitem', { name: '选择其他文件夹' }).click()
+      await chip(page, '网店').waitFor()
+    }
+    await chooseShop()
+    await box(page).fill('首次整理订单')
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    await reopen(page)
+    await chooseShop()
+    await box(page).fill('  这一次按金额排序')
+    await reopen(page)
+    await chip(page, '网店').waitFor()
+    assert.equal(await box(page).inputValue(), '  这一次按金额排序')
+    assert.equal(await composer(page).locator('.composer-notice.missing').count(), 0)
+    assert.deepEqual(await calls(page, 'select-folder'), [])
+    assert.deepEqual(await calls(page, 'create'), [])
+    assert.deepEqual(await calls(page, 'send'), [])
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    assert.deepEqual((await calls(page, 'create')).map(input => input.projectFolderId), ['folder-1-reopened'])
+    await reopen(page)
+    await signOut(page)
+    await signIn(page, 7)
+  })
+
   check('home: words that come back without the skill and folder chosen for them say so until they are chosen again', async (page) => {
     await enter(page)
     async function chooseSkill() {

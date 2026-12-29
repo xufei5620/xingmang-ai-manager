@@ -27,7 +27,7 @@ import {
 import { createFileLocks } from './file-locks'
 import { decidePermission, isHiddenPath, type PermissionDecision, type ResolvedFileAction } from './permission'
 import { buildSchedule, readPlan, readRouting, readVerdict } from './plan'
-import { buildResultPreview } from './result-preview'
+import { buildResultPreview, buildTextResultPreview } from './result-preview'
 import {
   buildExtraReviewPrompt,
   buildMessagePrompt,
@@ -2042,7 +2042,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const changedAccount = refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
       const unavailable = { ok: true, data: null } as const
       const { drawResult, readChanges } = options
-      if (!drawResult || !readChanges || suspended) return unavailable
+      if (!readChanges || suspended) return unavailable
       const controller = new AbortController()
       const { signal } = controller
       try {
@@ -2055,9 +2055,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         const primary = taskOf(team, primaryTaskId(team))
         if (!primary || primary.status !== 'completed') return unavailable
         const artifact = findArtifact(primary)
-        if (!artifact?.exists || artifact.kind !== 'web-page') return unavailable
+        if (!artifact?.exists || (artifact.kind !== 'web-page' && artifact.kind !== 'document')) return unavailable
         const changed = activeTasks(team).filter((task) => task.status === 'completed').flatMap((task) => task.changed)
-        // 界面只看当前结果，不把上一次打开的图片缓存给下一次登录或撤销后的版本。
+        // 界面只看当前结果，不把上一次打开的预览缓存给下一次登录或撤销后的版本。
         drawing?.abort()
         drawing = controller
         const current = () => !signal.aborted && !suspended && isCurrent(lease) && teams.get(teamworkId) === team && team.revision === revision
@@ -2073,14 +2073,21 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         const files = new Set(data.files.filter((file) => file.rollbackStatus !== 'rolled-back' && file.operation !== 'deleted'
           && !file.modifiedByCustomerAfterTask && !file.subsequentAiEdits.length && file.cannotRollbackCode !== 'already-rolled-back'
           && file.cannotRollbackCode !== 'task-still-running').map((file) => file.relativeLocation))
-        const request = await buildResultPreview(folder, changed.filter((file) => files.has(file)), signal, artifact.location)
+        const available = changed.filter((file) => files.has(file))
+        if (artifact.kind === 'document') {
+          const text = await buildTextResultPreview(folder, available, signal, artifact.location)
+          if (!isCurrent(lease)) return changedAccount
+          return current() && text ? { ok: true, data: text } : unavailable
+        }
+        if (!drawResult) return unavailable
+        const request = await buildResultPreview(folder, available, signal, artifact.location)
         if (!current() || !request) return unavailable
         const { bytes, mimeType, width, height } = await drawResult(request)
         if (!isCurrent(lease)) return changedAccount
         if (!current() || !request.isComplete()) return unavailable
         return { ok: true, data: { url: `data:${mimeType};base64,${bytes.toString('base64')}`, width, height } }
       } catch {
-        // 预览失败只给打开文件夹的入口，不把网页内容或本地位置带入错误信息。
+        // 预览失败只给打开文件夹的入口，不把文件内容或本地位置带入错误信息。
         return isCurrent(lease) ? unavailable : changedAccount
       } finally {
         if (drawing === controller) drawing = undefined

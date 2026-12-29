@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
@@ -58,6 +58,8 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
   /** Where a folder that was just chosen is, to show it to the customer. Says which of the things that can be wrong with it is. */
   locate(lease: UiAccountLease, folderId: string): UiResult<string, ChatErrorCode>
   inspectProject(lease: UiAccountLease, target: NativeChatProjectTarget): string | null
+  draftDirectoryId(lease: UiAccountLease, folderId: string): string | undefined
+  restoreDraftFolder(lease: UiAccountLease, target: NativeChatProjectTarget, directoryId: string): ChatProjectFolderRef | null
   prepareProject(lease: UiAccountLease, target: NativeChatProjectTarget): PreparedProject
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
@@ -74,6 +76,7 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
 
 interface Grant extends Project {
   fingerprint: string
+  directoryId?: string
   conversationId?: string
   createdAt: number
 }
@@ -228,6 +231,27 @@ function sameProject(a: Project, b: Project): boolean {
 function remember(entries: Map<string, Grant>, grant: Grant, limit: number): void {
   entries.set(grant.projectFolder.folderId, grant)
   if (entries.size > limit) entries.delete(entries.keys().next().value!)
+}
+
+// Every folder selection has a fresh grant. A grant cannot identify a project,
+// and a name alone would combine unrelated folders. Never walk these paths:
+// the list must also work with an unplugged drive and gives no file access.
+export function projectIds(lease: UiAccountLease) {
+  const ids = new Map<string | null, string>()
+  return (record: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> & { projectFolder?: IndexedConversation['projectFolder'] }, pathOnly = false) => {
+    const location = record.projectPath
+    const directory = record.projectFolder?.isDefaultWorkspace ? null
+      : location.startsWith('/') ? path.posix.resolve(location) : path.win32.resolve(location).toLowerCase()
+    // Reusing a path after a move must not give the replacement the old
+    // project's settings. Older records have only the path to go by.
+    const key = directory && record.folderIdentity && !pathOnly ? directory + '\0' + record.folderIdentity : directory
+    let id = ids.get(key)
+    if (!id) {
+      id = createHash('sha256').update(JSON.stringify([lease.siteId, lease.userId, key])).digest('hex')
+      ids.set(key, id)
+    }
+    return id
+  }
 }
 
 export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatFolders {
@@ -455,6 +479,32 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
     },
     inspectProject(lease, target) {
       return checkProject(lease, target) ? target.projectPath : null
+    },
+    draftDirectoryId(lease, folderId) {
+      const scope = current()
+      if (!scope || !sameLease(lease, scope.lease)) return
+      const grant = unusedSelection(scope, folderId)
+      if (!grant) return
+      // Use the identity from the picker, not a new occupant of the same
+      // path. Saving a keystroke must neither stat a drive nor await a lookup.
+      return grant.directoryId ??= projectIds(lease)({
+        projectPath: grant.projectPath, folderIdentity: lastingIdentity(grant.fingerprint),
+      })
+    },
+    restoreDraftFolder(lease, target, directoryId) {
+      if (deps.rememberFolders !== true || projectIds(lease)(target) !== directoryId) return null
+      const checked = checkProject(lease, target)
+      if (!checked) return null
+      const { scope, fingerprint } = checked
+      const { projectPath } = target
+      // A retry for a different, unreadable draft must not fill the pending
+      // queue or extend the lifetime of the choice already on screen.
+      for (const [id, grant] of scope.staged) {
+        if (grant.directoryId === directoryId && grant.fingerprint === fingerprint && unusedSelection(scope, id)) return grant.projectFolder
+      }
+      const folder = Object.freeze({ folderId: randomUUID(), displayName: path.basename(projectPath), isDefaultWorkspace: false })
+      remember(scope.staged, { projectFolder: folder, projectPath, fingerprint, directoryId, createdAt: Date.now() }, maxPending)
+      return folder
     },
     prepareProject(lease, target) {
       const { scope, fingerprint } = checkProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND')

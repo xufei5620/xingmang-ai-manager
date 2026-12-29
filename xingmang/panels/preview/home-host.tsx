@@ -364,12 +364,19 @@ const fake = createFakeBridge({
       if (window.homeHost.beforeRead && !await window.homeHost.beforeRead()) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话内容读不出来')
       return ok(conversations.get(conversationId))
     },
-    listDrafts: async () => person === null
-      ? refused('UNAUTHENTICATED', '请先登录')
-      : ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts: readStored<ChatDraft[]>(`drafts:${person}`, []) }),
-    async saveDraft({ owner, ...draft }: ChatSaveDraftInput) {
-      calls.push(['draft', { owner, ...draft }])
+    async listDrafts() {
+      if (person === null) return refused('UNAUTHENTICATED', '请先登录')
+      const drafts = readStored<ChatDraft[]>(`drafts:${person}`, [])
+      // 模拟选择框只有「网店」。先有过这个项目，再给重开的首页新的编号。
+      const known = readStored<boolean>(`shopDraft:${person}`, false) && findProjectFolder('project-网店')
+      const homeFolder = known ? { ...known, folderId: 'folder-1-reopened' } : null
+      return ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts, homeFolder })
+    },
+    async saveDraft(input: ChatSaveDraftInput) {
+      calls.push(['draft', input])
+      const { owner, homeFolderId, ...draft } = input
       if (owner.userId !== person) return refused('ACCOUNT_SWITCHED', '账号已切换')
+      if (draft.conversationId === null) writeStored(`shopDraft:${person}`, !!homeFolderId?.startsWith('folder-1'))
       const others = readStored<ChatDraft[]>(`drafts:${person}`, []).filter(({ conversationId }) => conversationId !== draft.conversationId)
       writeStored(`drafts:${person}`, draft.text.trim() || draft.unconfirmedText ? [...others, draft] : others)
       return ok({ kept: true })

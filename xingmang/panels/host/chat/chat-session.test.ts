@@ -1434,6 +1434,42 @@ describe('words that were not sent', () => {
       expect(handed.at(-1)).toEqual({ conversationId: null, text: '整理', extras: [folder] })
     })
 
+    it('restores only the confirmed folder, keeps other missing choices and hands over each new selection', async () => {
+      const homeFolder = { folderId: 'restored', displayName: '网店', isDefaultWorkspace: false }
+      const draft = { conversationId: null, text: '做周报', extras: [file, skill, folder] }
+      const { session, handed, createConversation } = await openWithChoices([], {
+        listDrafts: async () => uiOk({ owner, maxTextLength: 50, drafts: [draft], homeFolder }),
+      })
+      expect(session.getState()).toMatchObject({ homeText: '做周报', folderId: 'restored', homeMissing: [file, skill] })
+      expect(handed).toEqual([])
+      expect(await session.sendFromHome()).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
+      await session.browseFolder()
+      expect(handed.at(-1)).toEqual({ ...draft, homeFolderId: 'f1' })
+      session.selectFolder('restored')
+      expect(handed.at(-1)).toEqual({ ...draft, homeFolderId: 'restored' })
+      session.selectFolder(null)
+      expect(handed.at(-1)).toEqual({ ...draft, extras: [file, skill] })
+    })
+
+    it('keeps the manual selection when a draft arrives after a new choice with the same name', async () => {
+      let finish!: () => void
+      const { session, handed } = await openWithChoices([], {
+        listDrafts: () => new Promise(resolve => {
+          finish = () => resolve(uiOk({
+            owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '原话', extras: [folder] }],
+            homeFolder: { folderId: 'from-disk', displayName: '网店', isDefaultWorkspace: false },
+          }))
+        }),
+      })
+      await session.browseFolder()
+      session.setHomeText('新字')
+      finish()
+      await settle()
+      expect(session.getState()).toMatchObject({ homeText: '原话\n新字', folderId: 'f1', folders: [{ id: 'f1', name: '网店' }] })
+      expect(handed.at(-1)).toEqual({ conversationId: null, text: '原话\n新字', extras: [folder], homeFolderId: 'f1' })
+    })
+
     it('never treats a restored folder label as permission to use a matching project', async () => {
       const first = await openWithChoices()
       await first.session.browseFolder()

@@ -3135,13 +3135,36 @@ describe('teamwork conversation with the customer', () => {
     expect(draw).toHaveBeenCalledTimes(1)
   })
 
-  it('does not substitute an index for a non-web primary result', async () => {
+  it.each(['report.md', 'report.pdf'])('does not substitute an index for a non-web primary result %s', async (name) => {
     const draw = vi.fn<NonNullable<TeamworkServiceOptions['drawResult']>>()
-    const world = create(behaveWell(plan({ writes: ['index.html', 'style.css'] }, { writes: ['report.md'] })), { drawResult: draw })
+    const world = create(behaveWell(plan({ writes: ['index.html', 'style.css'] }, { writes: [name] })), { drawResult: draw })
     const { teamworkId } = await start(world)
     const { revision } = await until(world, ({ status }) => status === 'completed')
-    expect(unwrap(await world.domain.getResultPicture({ teamworkId, revision }))).toBeNull()
+    const preview = unwrap(await world.domain.getResultPicture({ teamworkId, revision }))
+    if (name === 'report.md') expect(preview).toEqual({ name, format: 'markdown', text: '任务2 写的' })
+    else expect(preview).toBeNull()
     expect(draw).not.toHaveBeenCalled()
+  })
+
+  it.each([['周报.MD', 'markdown'], ['说明.txt', 'text']])('reads only the completed primary document %s on demand without a picture maker', async (name, format) => {
+    const text = '# 周报\r\n\r\n  这里是正文。\n'
+    const world = create(behaveWell(plan({ writes: [name, 'draft.md'] }), {
+      work: async (turn) => {
+        await writeFile(turn, 'draft.md', '这不是定稿')
+        await writeFile(turn, name, text)
+        turn.finish({ summary: '已写好文档' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    const target = { teamworkId, revision: done.revision }
+    expect(JSON.stringify(done)).not.toContain('这里是正文')
+    expect(unwrap(await world.domain.getResultPicture(target))).toEqual({ name, format, text })
+    expect(read(name)).toBe(text)
+    fs.writeFileSync(at(name), '客户另存')
+    expect(unwrap(await world.domain.getResultPicture(target))).toBeNull()
+    fs.rmSync(at(name))
+    expect(unwrap(await world.domain.getResultPicture(target))).toBeNull()
   })
 
   it('does not return a blank picture for an incomplete snapshot', async () => {

@@ -157,6 +157,18 @@ describe('teamwork page session', () => {
     next.stop()
   })
 
+  it('passes the current text preview through and drops a reply after rollback', async () => {
+    const document = { name: '周报.md', format: 'markdown', text: '## 任务正文' } as const
+    const f = await fixture({ getResultPicture: async () => ({ ok: true, data: document }) })
+    f.emit(snapshot(3, { status: 'completed' }))
+    expect(await f.session.readResultPicture()).toEqual(document)
+    const pending = f.session.readResultPicture()
+    const rolledBack = { taskId: 't', updatedAt: '2' } as TaskRollbackSnapshot
+    for (const listener of f.undoListeners) listener({ type: 'task-updated', sessionRevision: 1, snapshot: rolledBack })
+    expect(await pending).toBeUndefined()
+    f.stop()
+  })
+
   it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
     const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
     const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
@@ -174,6 +186,18 @@ describe('teamwork page session', () => {
     expect(await f.session.readResultPicture()).toBeNull()
     expect(await f.session.readResultPicture()).toBeNull()
     expect(f.notify).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('rejects blank and oversized document previews even for multibyte text', async () => {
+    const preview = { name: '说明.txt', format: 'text' } as const
+    const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
+      .mockResolvedValueOnce({ ok: true, data: { ...preview, text: ' \n' } })
+      .mockResolvedValueOnce({ ok: true, data: { ...preview, text: '文'.repeat(50_000) } })
+    const f = await fixture({ getResultPicture })
+    f.emit(snapshot(3, { status: 'completed' }))
+    expect(await f.session.readResultPicture()).toBeNull()
+    expect(await f.session.readResultPicture()).toBeNull()
     f.stop()
   })
 

@@ -26,7 +26,7 @@ import { createNativeChatFolders, type NativeChatProjectTarget } from './service
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
-import { createDraftMethods, createNativeChatDrafts, type NativeChatDrafts } from './service-drafts'
+import { createDraftMethods, createNativeChatDrafts, type ListNativeDrafts, type NativeChatDrafts } from './service-drafts'
 import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
 import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
 import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
@@ -66,6 +66,7 @@ export interface NativeChatHostedAccess {
 export const providerFillGapMs = 2 * 60_000
 
 export interface NativeChatService extends ChatDomainService {
+  readonly listDrafts: ListNativeDrafts
   readonly hosted: NativeChatHostedAccess
   getActiveTurnCount(): number
   /** What is still running and who asked for it, for the reminder before quitting. */
@@ -367,7 +368,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     listProviders: catalog.listProviders, getDefaultProvider: catalog.getDefaultProvider,
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
-    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, store, drafts),
+    selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods, ...createDraftMethods(scope, store, folders, drafts),
     ...createChatFileMethods({ scope, rooms, folders, store, openFolder: deps.openFolder, openFile: deps.openFile, revealFile: deps.revealFile }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
