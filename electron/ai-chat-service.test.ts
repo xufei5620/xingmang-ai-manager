@@ -827,15 +827,23 @@ describe('AI chat streaming service', () => {
       billing: { onRelayDispatch: (sent) => { reports.push(['dispatch', sent]) }, onRelayAnswer: (id) => { reports.push(['answer', id]) } },
     })
     expect(reports).toEqual([['dispatch', true], ['answer', 'req-parse-1']])
-    const offline = createAiChatService({ credentialCoordinator: credentialCoordinator(), fetchImpl: vi.fn<TestFetch>(async () => { throw new Error('net::ERR_INTERNET_DISCONNECTED') }), emit: vi.fn() })
-    reports.length = 0
-    await expect(offline.completeOnce({
+    service.dispose()
+  })
+
+  it.each([
+    ['ERR_NAME_NOT_RESOLVED', [true, false]],
+    ['ERR_INTERNET_DISCONNECTED', [true]],
+  ] as const)('tracks whether a completeOnce request may have been sent after %s', async (code, expected) => {
+    const fetchImpl = vi.fn<TestFetch>().mockRejectedValue(new Error(`net::${code}`))
+    const service = createAiChatService({ credentialCoordinator: credentialCoordinator(), fetchImpl, emit: vi.fn() })
+    const reports: unknown[] = []
+    await expect(service.completeOnce({
       group: 'Gemini', model: 'gpt-5.4', messages: [{ role: 'user', content: '解析' }],
       billing: { onRelayDispatch: (sent) => { reports.push(['dispatch', sent]) }, onRelayAnswer: (id) => { reports.push(['answer', id]) } },
     })).rejects.toThrow()
-    expect(reports).toEqual([['dispatch', true], ['dispatch', false]])
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    expect(reports).toEqual(expected.map((sent) => ['dispatch', sent]))
     service.dispose()
-    offline.dispose()
   })
 
   it('says what went wrong with the network instead of blaming the key when preparing the group fails offline', async () => {

@@ -498,7 +498,6 @@ describe('AI image service', () => {
   it.each([
     ['the name does not resolve', 'net::ERR_NAME_NOT_RESOLVED', networkFailureMessages.dns],
     ['the connection is refused', 'net::ERR_CONNECTION_REFUSED', networkFailureMessages.refused],
-    ['the computer is offline', 'net::ERR_INTERNET_DISCONNECTED', networkFailureMessages.offline],
     ['a company proxy refuses the tunnel', 'net::ERR_TUNNEL_CONNECTION_FAILED', networkFailureMessages.proxy],
     ['the proxy software is not running', 'net::ERR_PROXY_CONNECTION_FAILED', networkFailureMessages.proxy],
   ])('names the network cause instead of an ambiguous charge when %s before the POST left', async (_label, failure, expected) => {
@@ -526,12 +525,14 @@ describe('AI image service', () => {
     ['the request times out', new Error('net::ERR_TIMED_OUT')],
     ['a caller deadline passes', new DOMException('The operation was aborted due to timeout', 'TimeoutError')],
     ['the network changes mid-request', new Error('net::ERR_NETWORK_CHANGED')],
+    ['the network disconnects while waiting for a reply', new Error('net::ERR_INTERNET_DISCONNECTED')],
   ])('still warns against resubmitting when %s, because the POST may have been charged', async (label, failure) => {
     const fetchImpl = vi.fn(async () => { throw failure }) as unknown as typeof fetch
     const { service } = setup(fetchImpl)
     await expect(service.generate(4, {
       requestId: `maybe-sent-${label}`, group: '生图分组', model: 'gpt-image-2', prompt: '图', expectedUserId: 7,
     })).rejects.toThrow(/结果不明确.*请勿立即重复提交/)
+    expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
   it('does not let the request timeout interrupt downloading an image that was already generated', async () => {
