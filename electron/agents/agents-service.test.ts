@@ -380,6 +380,17 @@ describe('agents service', () => {
     expect(f.whenReady).not.toHaveBeenCalled()
   })
 
+  it('looks again right after a failed open, so a desktop app removed in the system gives way to the CLI', async () => {
+    const inspect = vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' as string | null }))
+    const desktop = { inspect, launch: vi.fn(async () => { throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。') }) }
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop as never })
+    await f.ready()
+    inspect.mockResolvedValue({ supported: true, installed: false } as never)
+    await f.service.launch({ toolId: 'deepseek-desktop' })
+    await vi.waitFor(async () => expect((await f.statusOf('deepseek-desktop'))?.kind).toBe('not-installed'))
+    expect(inspect).toHaveBeenCalledTimes(2)
+  })
+
   it('never installs or configures a DeepSeek desktop through a stale request', async () => {
     const f = createFixture({}, undefined, {
       deepSeekDesktop: { inspect: async () => ({ supported: true, installed: false }), launch: vi.fn() },

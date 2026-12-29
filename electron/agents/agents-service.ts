@@ -1278,6 +1278,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
             ? '账号已更换，请重新打开。'
             : customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`)
           notify(toolId, 'problem', problem, origin)
+          // 客户可能刚在系统里卸掉了桌面版。马上重看，下一次点就能改开命令行版，不必等五分钟。
+          if (toolId === 'deepseek-desktop' || toolId === 'deepseek') void refresh(['deepSeekDesktop'])
         } finally {
           opening.delete(toolId)
         }
