@@ -112,6 +112,117 @@ describe('cleanup of locked task snapshots', () => {
     return { store, task, copy, file, copies: path.dirname(file), directory: path.dirname(path.dirname(file)) }
   }
 
+  const invalidRecords = [
+    ['missing', null],
+    ['empty', ''],
+    ['truncated', '{"schemaVersion":1,'],
+    ['incomplete', '{}'],
+    ['newer', '{"schemaVersion":2}'],
+  ] as const
+
+  it.each(invalidRecords)('counts %s records against the limit without evicting their copies', async (_, text) => {
+    const { store, directory, file } = await savedCopy()
+    const record = path.join(directory, 'task.json')
+    if (text === null) fs.unlinkSync(record)
+    else fs.writeFileSync(record, text)
+    await expect(store.makeRoom(6, () => false)).rejects.toBeInstanceOf(CopySpaceError)
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+    expect(text === null ? fs.existsSync(record) : fs.readFileSync(record, 'utf8')).toBe(text ?? false)
+  })
+
+  it.each(invalidRecords)('skips %s records during expiry before any account is loaded', async (_, text) => {
+    const { directory, file } = await savedCopy()
+    const record = path.join(directory, 'task.json')
+    if (text === null) fs.unlinkSync(record)
+    else fs.writeFileSync(record, text)
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
+    await create({ now: () => later }).recorder.prune()
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+    expect(text === null ? fs.existsSync(record) : fs.readFileSync(record, 'utf8')).toBe(text ?? false)
+  })
+
+  it('does not spend valid copies when the rest of the space belongs to an unrecognized task', async () => {
+    const { store, directory, file, task } = await savedCopy()
+    const other = path.join(directory, '..', 'other')
+    fs.mkdirSync(path.join(other, 'files'), { recursive: true })
+    const otherCopy = path.join(other, 'files', 'original')
+    fs.writeFileSync(otherCopy, 'abcd')
+    // An otherwise valid record copied into a different directory is not proof of ownership.
+    fs.writeFileSync(path.join(other, 'task.json'), JSON.stringify(task))
+    await expect(store.makeRoom(7, () => false)).rejects.toBeInstanceOf(CopySpaceError)
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+    await store.makeRoom(6, () => false)
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(otherCopy, 'utf8')).toBe('abcd')
+  })
+
+  it('rechecks the record before retrying a locked removal and retains its space charge', async () => {
+    const { store, directory, file } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => {
+      fs.writeFileSync(path.join(directory, 'task.json'), '{"schemaVersion":9}')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    await expect(store.makeRoom(6, () => false)).rejects.toBeInstanceOf(CopySpaceError)
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+    await expect(store.makeRoom(6, () => true)).rejects.toBeInstanceOf(CopySpaceError)
+  })
+
+  it('leaves a record that disappears during a locked expiry alone', async () => {
+    const { store, directory, file } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => {
+      fs.unlinkSync(path.join(directory, 'task.json'))
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
+    expect(await store.prune(later, () => false)).toEqual([])
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+  })
+
+  it('does not present a cached task as recoverable once cleanup detects a newer record', async () => {
+    const { directory, file } = await savedCopy()
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
+    const service = create({ now: () => later })
+    expect((await fileOf(service, 'a.txt')).canRollback).toBe(true)
+    fs.writeFileSync(path.join(directory, 'task.json'), '{"schemaVersion":2}')
+    await service.recorder.prune()
+    expect(await service.domain.getTaskSnapshot({ taskId })).toMatchObject({
+      ok: false, error: { customerMessage: expect.stringContaining('新版') },
+    })
+    expect(unwrap(await service.domain.listTasks()).items).toEqual([])
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+  })
+
+  it('retains records with a mismatched owner or invalid text even when the shape would pass', async () => {
+    const { store, directory, file, task } = await savedCopy()
+    const record = path.join(directory, 'task.json')
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
+    fs.writeFileSync(record, JSON.stringify({ ...task, owner: { ...task.owner, siteId: 'api' } }))
+    expect(await store.prune(later, () => false)).toEqual([])
+    const bytes = Buffer.from(JSON.stringify(task))
+    bytes[bytes.indexOf(task.title)] = 0xff
+    fs.writeFileSync(record, bytes)
+    expect(await store.load(task.owner)).toEqual([])
+    expect(await store.prune(later, () => false)).toEqual([])
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+  })
+
+  it.each([['{"schemaVersion":2}', '新版'], ['{', '读不到']])('explains %s only to the affected account', async (text, reason) => {
+    const { directory } = await savedCopy()
+    const record = path.join(directory, 'task.json')
+    fs.writeFileSync(record, text)
+    const service = create()
+    const readTask = () => service.domain.getTaskSnapshot({ taskId })
+    expect(await readTask()).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND', actionHint: 'restart-app', customerMessage: expect.stringContaining(reason) } })
+    await expect(begin(service)).rejects.toThrow(reason)
+    expect(fs.readFileSync(record, 'utf8')).toBe(text)
+    lease = { siteId: 'api', userId: 7, sessionRevision: 2 }
+    const other = await readTask()
+    expect(other).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+    expect(other).not.toHaveProperty('error.actionHint')
+  })
+
   it('waits out a lock when clearing old copies to make room', async () => {
     const { store, copies } = await savedCopy()
     const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' }))

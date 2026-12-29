@@ -301,6 +301,14 @@ export function readSafeUtf8FileSync(
   label: string,
   maximumBytes?: number,
 ): string | null {
+  return readSafeFileBytesSync(requestedPath, label, maximumBytes)?.toString('utf8') ?? null
+}
+
+export function readSafeFileBytesSync(
+  requestedPath: string,
+  label: string,
+  maximumBytes: number | undefined,
+): Buffer | null {
   validateReadLimit(maximumBytes, label)
   const filePath = resolveRelocatedPath(requestedPath)
   const descriptor = openSafeDataFileSync(filePath, label)
@@ -322,7 +330,7 @@ export function readSafeUtf8FileSync(
       throw new Error(`${label}在读取过程中发生变化`)
     }
     validateOpenedSafeDataFile(filePath, after, label)
-    return buffer.toString('utf8')
+    return buffer
   } finally {
     fs.closeSync(descriptor)
   }

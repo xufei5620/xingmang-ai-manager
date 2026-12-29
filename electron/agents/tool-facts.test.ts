@@ -3,7 +3,7 @@ import type { ExternalClientStatus } from '../external-client-contract'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
 import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
-import { type AgentToolFacts, agentTools, buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations } from './tool-facts'
+import { agentTools, buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
 
 const home = 'C:\\Users\\zhang'
 

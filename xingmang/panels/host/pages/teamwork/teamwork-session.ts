@@ -89,10 +89,13 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     const { snapshot, rollback } = store.getState()
     const taskId = snapshot?.teamworkId
     if (taskId === undefined) return
-    // 还没动过文件时没有这一份，不用告诉客户。
+    const current = latestRead.capture()
     const reply = await taskRollback.getTaskSnapshot({ taskId }).catch(() => undefined)
     // 读取期间已收到停止、撤销或恢复事件，不能把画面退回到原来的文件清单。
-    if (reply?.ok && store.getState().rollback === rollback) showRollback(reply.data)
+    if (!open || !current() || store.getState().rollback !== rollback) return
+    if (reply?.ok) showRollback(reply.data)
+    // 没动过文件时也没有撤销记录，只在主程序认出有一份读不懂的记录时提示。
+    else if (reply?.error?.code === 'TASK_NOT_FOUND' && reply.error.actionHint === 'restart-app') notify(reply.error.customerMessage)
   }
 
   async function read(): Promise<void> {
@@ -166,7 +169,10 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
           // 事件带的是这轮开始时的名单。跟重新打开一样，只重读当前能选的 AI，不重新发消息。
           if (event.snapshot.status === 'plan-failed' && store.getState().snapshot === event.snapshot) void read()
         }),
-        taskRollback.subscribe((event) => { if (event.type === 'task-updated') showRollback(event.snapshot) }),
+        taskRollback.subscribe((event) => {
+          if (event.type === 'account-scope-reset') latestRead.invalidate()
+          if (event.type === 'task-updated') showRollback(event.snapshot)
+        }),
       ]
       void read()
       return () => {

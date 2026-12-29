@@ -156,6 +156,7 @@ export interface TaskRollbackServiceOptions {
   readonly trashItem: (filePath: string) => Promise<void>
   readonly now?: () => Date
   readonly limits?: TaskStoreLimits
+  readonly onRecordSkipped?: (message: string) => void
   readonly scanLimits?: FolderScanLimits
   readonly reviewRunner?: TaskReviewRunner
 }
@@ -356,9 +357,16 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollba
 
 export function createTaskRollbackService(options: TaskRollbackServiceOptions): TaskRollbackService {
   const limits = options.limits ?? TASK_ROLLBACK_LIMITS
-  const store = createTaskStore(options.rootDirectory, limits)
   const now = options.now ?? (() => new Date())
   const owners = new Map<string, Map<string, StoredTask>>()
+  const skipped = new Map<string, string>()
+  const store = createTaskStore(options.rootDirectory, limits, (key, message) => {
+    // 清理时才发现存档已经换过，不能继续拿内存里的旧清单让客户撤销。
+    forgetTask(key)
+    if (skipped.get(key) === message) return
+    skipped.set(key, message)
+    options.onRecordSkipped?.(message)
+  })
   /** 这次打开以后开始、还没做完的。只有它们的副本不许清。 */
   const running = new Set<string>()
   /** 客户答应盖掉的那一版，和盖掉以前记着的 AI 那一版。只在写完核对之前有用。 */
@@ -418,12 +426,18 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     emit({ type: 'task-updated', sessionRevision: lease.sessionRevision, snapshot: await buildSnapshot(task) })
   }
 
+  function forgetTask(key: string): void {
+    const [owner, taskId] = key.split('/')
+    if (owner && taskId) owners.get(owner)?.delete(taskId)
+  }
+
   async function tasksOf(owner: TaskOwner): Promise<Map<string, StoredTask>> {
     const ownerKey = `${owner.siteId}-${owner.userId}`
     const known = owners.get(ownerKey)
     if (known) return known
     const tasks = new Map<string, StoredTask>()
     for (const task of await store.load({ siteId: owner.siteId, userId: owner.userId })) {
+      skipped.delete(keyOf(task))
       tasks.set(task.taskId, task)
       await recover(task)
     }
@@ -763,7 +777,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const taskId = typeof input === 'object' && input !== null && 'taskId' in input ? input.taskId : null
     if (!isStorableIdentifier(taskId)) return { ok: false, refusal: refuse('INVALID_INPUT', '操作未完成，请重试。') }
     const task = (await tasksOf(lease)).get(taskId)
-    return task ? { ok: true, lease, task } : { ok: false, refusal: refuse('TASK_NOT_FOUND', '没有找到这次任务的记录。') }
+    if (task) return { ok: true, lease, task }
+    const reason = skipped.get(taskKey(lease, taskId))
+    if (reason) return { ok: false, refusal: refuse('TASK_NOT_FOUND', reason, { actionHint: 'restart-app' }) }
+    return { ok: false, refusal: refuse('TASK_NOT_FOUND', '没有找到这次任务的记录。') }
   }
 
   async function keepCurrent(task: StoredTask, folder: ProjectFolder, relative: string, target: FileFingerprint | null): Promise<StoredPathStep> {
@@ -903,6 +920,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (!isStorableIdentifier(input.taskId)) throw new Error('任务编号无效')
       const tasks = await tasksOf(lease)
       if (tasks.has(input.taskId)) throw new Error('这个任务已经开始过')
+      // 继续分工会给已过期的任务重建记录，不能把读不懂的那份也当成已过期。
+      const reason = skipped.get(taskKey(lease, input.taskId))
+      if (reason) throw new Error(reason)
       const task: StoredTask = {
         schemaVersion: 1,
         taskId: input.taskId,
@@ -1204,8 +1224,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     prune: () => enqueue(async () => {
       const removed = await store.prune(now(), isProtected)
       for (const key of removed) {
-        const [owner, taskId] = key.split('/')
-        if (owner && taskId) owners.get(owner)?.delete(taskId)
+        forgetTask(key)
+        skipped.delete(key)
       }
     }),
   }
