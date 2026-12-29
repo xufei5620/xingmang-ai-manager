@@ -220,6 +220,10 @@ export function sourceFor(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): ToolSource {
+  if (config.configReadFailed) return 'unknown'
+  // Grok 的登录另存在 auth.json，不能证明损坏的 config.toml 在用官方账号。
+  // 也不能当作从未配置过，否则登录时会替客户自动写入当前账号。
+  if (provider === 'grok' && (config.configBroken || config.grokModelIncomplete)) return 'unknown'
   // Codex 自己的「用 ChatGPT 登录」会把 auth.json 改成 ChatGPT 令牌，却不动仍指向
   // 当前账号服务的 config.toml：令牌被发给服务，每次请求都 401。这不是官方账号，
   // 是一份被改成半截的配置，按「被改过」提示，首页给出修复与切回官方两条路。
@@ -302,13 +306,16 @@ export function codexNeedsRepair(config: Pick<ProviderConfigSummary, 'codexProvi
  * - codexAuth：Codex 的 auth.json。Codex 不报错，当成没登录，打开就要重新登录。
  * - claudeSettings：settings.json。Claude Code 弹英文的「Settings Error」、整份不用。
  *   星芒自己读不出 Key 时会把它认成官方账号，其实不是。
- * Grok CLI 的配置主进程不判。类型本身定在 broken-config-launch.ts（见那边的说明）。
+ * - grokConfig：Grok CLI 的 config.toml。只认主进程确认的损坏，不根据有没有登录或密钥推断。
+ * 类型本身定在 broken-config-launch.ts（见那边的说明）。
  */
 export type { BrokenConfig }
 
-export function brokenConfigOf(config: Pick<ProviderConfigSummary, 'configBroken' | 'codexAuthBroken'>, provider: ProviderId): BrokenConfig | null {
+export function brokenConfigOf(config: Pick<ProviderConfigSummary, 'configBroken' | 'codexAuthBroken' | 'grokModelIncomplete'>, provider: ProviderId): BrokenConfig | null {
   if (provider === 'codex') return config.configBroken === true ? 'codexConfig' : config.codexAuthBroken === true ? 'codexAuth' : null
+  if (provider === 'grok' && config.grokModelIncomplete) return 'grokModel'
   if (config.configBroken !== true) return null
+  if (provider === 'grok') return 'grokConfig'
   return provider === 'claude' ? 'claudeSettings' : null
 }
 
@@ -317,17 +324,19 @@ export const brokenConfigDetails: Record<BrokenConfig, string> = {
   codexConfig: 'Codex 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留',
   codexAuth: 'Codex 无法读取登录信息，打开时将要求重新登录。修复前将先备份，历史会话保留',
   claudeSettings: 'Claude Code 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留',
+  grokConfig: 'Grok CLI 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留',
+  grokModel: 'Grok CLI 的默认模型设置不完整。修复前将先备份，历史会话保留',
 }
 
 /**
  * 「配置文件坏了」的「立即修复」按哪边重新生成，等于配置里「高级」的「重置为初始状态」。
  * 看得出原来用的是官方登录就照旧用官方账号，不顺手换成当前账号：Codex 登录的是 ChatGPT，
- * 或者只坏了 auth.json、config.toml 里又没有别的服务地址。
+ * 或者只坏了 auth.json、config.toml 里又没有别的服务地址。Grok 配置里的密钥优先于单独保存的登录。
  * 其余按当前账号（Claude Code 的官方登录不记在 settings.json 里，看不出来）。
  */
 export function brokenConfigRepairTarget(
   broken: BrokenConfig,
-  config: Pick<ProviderConfigSummary, 'codexAuthMode' | 'actualBaseUrl'>,
+  config: Pick<ProviderConfigSummary, 'codexAuthMode' | 'actualBaseUrl' | 'grokLoginMode'> & { hasApiKey?: boolean },
 ): AccountSourceTarget {
   switch (broken) {
     case 'codexConfig':
@@ -336,6 +345,9 @@ export function brokenConfigRepairTarget(
       return config.codexAuthMode === 'chatgpt' || !config.actualBaseUrl ? 'official' : 'account'
     case 'claudeSettings':
       return 'account'
+    case 'grokConfig':
+    case 'grokModel':
+      return config.grokLoginMode && !config.hasApiKey && !config.actualBaseUrl ? 'official' : 'account'
   }
 }
 
@@ -377,6 +389,8 @@ export function connectionReady(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): boolean {
+  // 旧快照里即使还带着可用的密钥和地址，Grok 仍然读不了这份文件。
+  if (config.configReadFailed || (provider === 'grok' && brokenConfigOf(config, provider))) return false
   const source = sourceFor(config, provider, storage)
   if (source === 'official') return true
   if (codexNeedsRepair(config, provider)) return false
@@ -511,12 +525,12 @@ export function officialAccountSubtitle(
 /**
  * 官方账号那一栏登没登录：读得出邮箱的（ChatGPT、Grok 登录）就是登录了。Claude Code 的邮箱不在
  * 读得到的配置里，按主进程读的登录记录（officialLoginPresent）说；记录读不出来是 unknown，写「登录
- * 状态未确认」，不说成待登录（#2375 B09）。别的工具没有这一项，照旧按邮箱。
+ * 状态未确认」，不说成待登录（#2375 B09）。Grok 的登录记录可以没有邮箱，修复配置时也要认出这份登录。
  */
 export function officialLoginState(
-  config: Pick<ProviderConfigSummary, 'officialAccountEmail' | 'officialLoginPresent'>,
+  config: Pick<ProviderConfigSummary, 'officialAccountEmail' | 'officialLoginPresent' | 'grokLoginMode'>,
 ): 'signedIn' | 'unknown' | 'absent' {
-  if (config.officialAccountEmail || config.officialLoginPresent === true) return 'signedIn'
+  if (config.officialAccountEmail || config.officialLoginPresent === true || config.grokLoginMode) return 'signedIn'
   return config.officialLoginPresent === null ? 'unknown' : 'absent'
 }
 

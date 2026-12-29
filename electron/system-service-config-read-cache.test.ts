@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { providerIds, type ProviderId } from './catalog'
-import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
+import { inspectOfficialLogin, inspectProviderConfig, providerConfigPaths, saveProviderConfig, switchProviderToOfficialAccount } from './config-files'
 import { relayProviderBaseUrls } from './relay-sites'
 import { createSystemService, type SystemServiceOptions } from './system-service'
 import { ToolConfigOwnershipStore } from './tool-config-ownership'
@@ -14,6 +14,7 @@ const primary = relayProviderBaseUrls('solov', 'primary')
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -32,6 +33,104 @@ function fixture(options: SystemServiceOptions = {}) {
 }
 
 describe('config:get disk reads', () => {
+  it.each(['config.toml', 'auth.json'])('isolates a rejected Grok %s path without treating it as empty or broken', (name) => {
+    const { roots, service } = fixture()
+    saveProviderConfig('claude', 'claude-fixture', 'claude-model', 'reset', roots, {}, primary)
+    saveProviderConfig('codex', 'codex-fixture', 'codex-model', 'reset', roots, {}, primary)
+    const grokRoot = path.dirname(providerConfigPaths('grok', roots)[0])
+    fs.mkdirSync(path.join(grokRoot, name), { recursive: true })
+    expect(() => inspectProviderConfig('grok', roots)).toThrow(/普通文件/)
+    for (const preview of [false, true]) {
+      const { providers } = service.getConfig(preview)
+      expect(providers.claude.model).toBe('claude-model')
+      if (!preview) expect(providers.codex.model).toBe('codex-model')
+      expect(providers.grok).toMatchObject({
+        configReadFailed: true, configurationOwnership: 'unknown', hasApiKey: false,
+        matchesRelay: false, apiKeyPreview: null,
+      })
+      expect(providers.grok).not.toHaveProperty('configBroken')
+      expect(providers.grok).not.toHaveProperty('grokInstallerOnly')
+      expect(providers.grok).not.toHaveProperty('apiKey')
+    }
+    expect(() => service.revealApiKey('grok', false)).toThrow()
+    expect(fs.readdirSync(grokRoot)).toEqual([name])
+  })
+
+  it.each(['config.toml', 'auth.json'])('retries a blocked Grok %s without a stamp change and protects both sources', async (name) => {
+    const relayFetch = vi.fn(async () => Response.json({ data: [{ id: 'test-model' }] }))
+    const { roots, service } = fixture({ relayFetch, getExternalClientAccountId: () => 'fixture-owner' })
+    const [file] = providerConfigPaths('grok', roots)
+    const directory = path.dirname(file)
+    saveProviderConfig('grok', 'grok-sensitive-fixture', 'test-model', 'reset', roots, {}, primary)
+    fs.writeFileSync(path.join(directory, 'auth.json'), JSON.stringify({ issuer: { auth_mode: 'oidc' } }))
+    const original = fs.readFileSync(file, 'utf8')
+    const open = fs.openSync
+    const blocked = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (String(target) === path.join(directory, name)) throw Object.assign(new Error('grok-sensitive-error'), { code: 'EBUSY' })
+      return open(target, flags, mode)
+    })
+    const summary = service.getConfig(false).providers.grok
+    expect(summary).toMatchObject({ configReadFailed: true, configurationOwnership: 'unknown', apiKeyPreview: null })
+    expect(JSON.stringify(summary)).not.toContain('grok-sensitive')
+    expect(inspectProviderConfig('grok', roots)).toMatchObject({ configReadFailed: true, apiKey: '', hasApiKey: false })
+    expect(service.revealApiKey('grok', false)).toBe('')
+    await expect(service.saveConfig({ provider: 'grok', apiKey: 'other', model: 'test-model', mode: 'repair' }, false,
+      undefined, { source: 'account', automatic: true })).rejects.toThrow(/读取/)
+    expect(relayFetch).not.toHaveBeenCalled()
+    for (const mode of ['merge', 'repair', 'reset'] as const) {
+      expect(() => saveProviderConfig('grok', 'other', 'test-model', mode, roots, {}, primary)).toThrow()
+      expect(() => switchProviderToOfficialAccount('grok', roots, {}, primary, mode)).toThrow()
+    }
+    blocked.mockRestore()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    const recovered = service.getConfig(false).providers.grok
+    expect(recovered).toMatchObject({ hasApiKey: true, model: 'test-model', grokLoginMode: 'oidc' })
+    expect(recovered).not.toHaveProperty('configReadFailed')
+  })
+
+  it('stops first-time Grok setup if its login record becomes unreadable while checking models', async () => {
+    let blocked = false
+    const relayFetch = vi.fn(async () => {
+      blocked = true
+      return Response.json({ data: [{ id: 'test-model' }] })
+    })
+    const { roots, service } = fixture({ relayFetch, getExternalClientAccountId: () => 'fixture-owner' })
+    const [file] = providerConfigPaths('grok', roots)
+    const auth = path.join(path.dirname(file), 'auth.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(auth, '{}')
+    const open = fs.openSync
+    vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
+      if (blocked && String(target) === auth) throw Object.assign(new Error('unavailable'), { code: 'EACCES' })
+      return open(target, flags, mode)
+    })
+    const setup = () => service.saveConfig({ provider: 'grok', apiKey: 'fixture', model: 'test-model', mode: 'merge' },
+      false, undefined, { source: 'account', automatic: true })
+    await expect(setup()).rejects.toThrow(/变化/)
+    expect(service.getConfig(false).providers.grok).toMatchObject({ configReadFailed: true, configurationOwnership: 'unknown' })
+    await expect(setup()).rejects.toThrow(/读取/)
+    expect(relayFetch).toHaveBeenCalledTimes(1)
+    expect(fs.existsSync(file)).toBe(false)
+    expect(inspectOfficialLogin('grok', roots)).toBeNull()
+  })
+
+  it('does not cache a failed Grok inspection that never reached a file and retries genuine missing files', () => {
+    let blocked = true
+    const { service } = fixture({
+      inspectProviderConfig: (provider, ...args) => {
+        if (provider === 'grok' && blocked) throw new Error('private-error')
+        return inspectProviderConfig(provider, ...args)
+      },
+    })
+    const failed = service.getConfig(false).providers.grok
+    expect(failed.configReadFailed).toBe(true)
+    expect(JSON.stringify(failed)).not.toContain('private-error')
+    blocked = false
+    const missing = service.getConfig(false).providers.grok
+    expect(missing).toMatchObject({ exists: false, configurationOwnership: 'missing' })
+    expect(missing).not.toHaveProperty('configReadFailed')
+  })
+
   it('reuses the disk reads of the last summary within the window', () => {
     const inspect = vi.fn(inspectProviderConfig)
     const { service } = fixture({ inspectProviderConfig: inspect })

@@ -3,9 +3,12 @@
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
 import { AccountSourceRollbackError, restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
+import { configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
 import type { QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import { noteToolConfigWrite } from '../config-read-cache'
+import { configWriteBlockerIn } from '../config-write-blocker'
 import type { DiskSpaceReading } from '../disk-space'
 import type { ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
 import { resolveInstallDiskShortage } from '../first-run/install-failure'
@@ -20,6 +23,7 @@ import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsRepor
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallFailure, ToolInstallRun } from '../tool-install-board'
+import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
 import {
@@ -110,11 +114,13 @@ export interface AgentsService extends AgentsDomainService {
 }
 
 type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'config'
+type AgentActionResult = UiResult<AgentsAccepted, AgentsErrorCode>
 
 const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'config']
 const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
+const unreadableConfigMessage = '未能读取工具配置，请检查文件权限后重试。'
 
 function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId): NonNullable<AgentToolFacts['system']> {
   return {
@@ -165,10 +171,39 @@ const ownKeyRefusals: Readonly<Record<RelayQuotaFailure, string>> = {
   keyInvalid: 'API Key 无效、已停用或额度已用完，请核对后重新填写。',
 }
 
+/** 只用本地写入步骤确定的结论。错误原文可能夹着路径、错误码，或长过普通提示的上限。 */
+function configFailureHint(text: string): string | null {
+  const restored = text.endsWith('已恢复到切换前的配置。')
+  if (/自动恢复也(?:没有|未)完成/.test(text)) return `自动恢复未完成，请在${uiPageNames().backups}中恢复切换前的备份。`
+  if (!restored && text.includes('部分文件无法自动回滚')) return '自动恢复未完成，请联系客服从备份恢复配置。'
+  if (!restored && text.includes('配置已写入，但临时文件无法安全清理')) return '配置已写入，但临时文件未能清理，请联系客服。'
+  const unchanged = text.includes('配置未改动')
+  const outcome = restored ? '已恢复到切换前的配置。' : unchanged ? '配置未改动。' : ''
+  switch (configWriteBlockerIn(text)) {
+    case 'readOnly': return `${outcome}配置文件是只读的，请先取消只读属性再试。`
+    case 'adminOwned': return `${outcome}设置文件夹归电脑管理员所有，请联系管理员或客服。`
+  }
+  if (text.startsWith('切换前的备份未完成')) return '切换前的备份未完成，配置未改动。'
+  return null
+}
+
+function describeChangeFailure(error: unknown, fallback: string): string {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  const hint = configFailureHint(text)
+  if (hint) return hint
+  const outcome = text.endsWith('已恢复到切换前的配置。') ? '已恢复到切换前的配置。'
+    : text.endsWith('原配置未改动。') ? '原配置未改动。' : ''
+  return customerSentence(text, fallback + outcome)
+}
+
 /** 服务器的回话可能带着密钥，或者一段打码的；凡是带着的整句不要。 */
 export function describeOwnKeyFailure(error: unknown, apiKey: string): string {
-  const fallback = 'API Key 未能保存，仍使用原来的设置。'
+  const fallback = '未能确认密钥是否已保存，请重新检测。'
   const text = error instanceof Error ? error.message : ''
+  if (!text.startsWith(modelProbeFailurePrefix)) {
+    const hint = configFailureHint(text)
+    if (hint) return hint
+  }
   if (isKeyGroupRejectionMessage(text)) return '该 API Key 所在的分组不可用，请更换后重试。'
   const refusal = relayQuotaFailureInMessage(text)
   if (refusal) return ownKeyRefusals[refusal]
@@ -642,7 +677,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
-  function change(id: AgentToolId, fallback: string, work: () => Promise<ChangeResult>): UiResult<AgentsAccepted, AgentsErrorCode> {
+  function change(id: AgentToolId, fallback: string, work: () => Promise<ChangeResult>): AgentActionResult {
     const provider = configProvider(id)
     const key = provider ?? agentTools[id].target.kind
     const account = deps.captureAccount()
@@ -668,7 +703,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (account.isCurrent()) await refresh(partsFor(id))
         const message = error instanceof AccountSourceRollbackError
           ? '账号切换未完成，自动恢复也未完成。请在「设置 › 数据隐私」中点「查看备份」，恢复切换前的配置。'
-          : customerSentence(error, fallback)
+          : describeChangeFailure(error, fallback)
         if (account.isCurrent()) notify(id, 'problem', message, origin)
       } finally {
         changing.delete(key)
@@ -683,7 +718,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
    * 走配置窗口那条现成的保存：核对密钥、先备份再写、写坏了退回，并记成客户自己填的，以后自动写密钥时不动它。
    * 明文只交给那两条，失败的原因也不原样记日志：服务器的回话里可能带着它。
    */
-  async function saveOwnKey(id: AgentToolId, provider: ActiveProviderId, apiKey: string): Promise<UiResult<AgentsAccepted, AgentsErrorCode>> {
+  async function saveOwnKey(id: AgentToolId, provider: ActiveProviderId, apiKey: string): Promise<AgentActionResult> {
     const account = deps.captureAccount()
     if (!account) return refused('CREDENTIAL_NOT_SAVED', '请先登录账号。')
     changing.add(provider)
@@ -695,7 +730,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const before = await beforeConfigChange(provider)
       // 核对时账号换了，这把是给上一个账号那边填的，不能写到新账号名下。
       if (!account.isCurrent()) return refused('CREDENTIAL_NOT_SAVED', '账号已更换，请重新填写。')
-      await deps.operations.run('config:save', [{ provider, apiKey, model, mode: 'merge' }], silent)
+      const mode = configRepairIssue(facts.config?.providers[provider]) ? 'repair' : 'merge'
+      await deps.operations.run('config:save', [{ provider, apiKey, model, mode }], silent)
       if (!account.isCurrent()) return accepted
       const hint = await afterConfigChange(provider, before, account.isCurrent)
       return hint ? { ok: true, data: { accepted: true, restartHint: hint } } : accepted
@@ -726,20 +762,57 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     await refresh(['config'])
   }
 
+  function configReadable(provider: ActiveProviderId): boolean {
+    const config = facts.config?.providers[provider]
+    return !!config && !config.configReadFailed
+  }
+
+  function retryConfigRead(): Promise<void> {
+    // 文件解除占用时，大小、时间可能都没变。让 config:get 的短时缓存也作废，只重读配置，不重新扫描安装状态。
+    noteToolConfigWrite()
+    return refresh(['config'])
+  }
+
+  async function withReadableConfig(
+    provider: ActiveProviderId | null,
+    work: () => AgentActionResult | Promise<AgentActionResult>,
+  ): Promise<AgentActionResult> {
+    if (provider && !configReadable(provider)) {
+      const account = deps.captureAccount()
+      await retryConfigRead()
+      if (!account?.isCurrent()) return refused('READ_FAILED', '账号已更换，请重试。', true)
+      if (!configReadable(provider)) return refused('READ_FAILED', unreadableConfigMessage, true)
+    }
+    return work()
+  }
+
   /** 只给这一次的决定。等工具打开成功，才记住沿用过期密钥。 */
   async function prepareAccount(provider: ActiveProviderId, toolName: string, assertSameAccount: () => void): Promise<'ready' | 'keep' | 'cancel'> {
+    function assertUsableConfig(): void {
+      assertSameAccount()
+      if (!configReadable(provider)) throw new Error(unreadableConfigMessage)
+      const repair = configRepairAttention(facts.config?.providers[provider])
+      if (repair) throw new Error(repair.reason)
+    }
+    // 客户可能在页面打开后改了文件。只更新配置，让「管理」在收到打开失败的提示前就能重新选择原来的来源。
+    if (configReadable(provider)) await refresh(['config'])
+    else await retryConfigRead()
+    assertUsableConfig()
     const setup = deps.system.toolSetup
     if (!setup) return 'ready'
     let readiness = await setup.whenReady(provider)
     assertSameAccount()
     // 上一次没写成，或者登录以后客户自己才装上：先补一次，别把旧的结果交给客户。
-    if (readiness.status === 'needs-attention' && readiness.action === 'retry') {
+    const retry = readiness.status === 'needs-attention' && readiness.action === 'retry'
+    if (retry) {
       await setup.retry(provider)
+      assertSameAccount()
       readiness = await setup.whenReady(provider)
       assertSameAccount()
-      await refresh(['config'])
     }
-    assertSameAccount()
+    // 等账号接好期间文件也可能变坏。即使重读时已经恢复，这次也仍按 whenReady 的结论拦下。
+    if (retry || (readiness.status === 'needs-attention' && readiness.blockLaunch)) await retryConfigRead()
+    assertUsableConfig()
     // 上次已经打开过也只沿用到本次结束。失败或取消后，下次再给客户更换的机会。
     const kept = keptExpiredKeys.delete(provider)
     if (readiness.status === 'needs-attention' && readiness.action === 'confirm-key') {
@@ -748,14 +821,17 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (choice === 'cancel') return 'cancel'
       if (choice === 'replace') {
         await setup.confirmReplacement(provider)
+        assertSameAccount()
         readiness = await setup.whenReady(provider)
+        assertSameAccount()
+        await retryConfigRead()
+        assertUsableConfig()
         // 客户点了更换却没换成，不能当没事一样用旧的打开。
         if (readiness.status === 'needs-attention') throw new Error(customerSentence(readiness.reason, '密钥未能更换，请重试。'))
-        await refresh(['config'])
       }
-      assertSameAccount()
     }
     if (readiness.status === 'ready') return 'ready'
+    if (readiness.blockLaunch) throw new Error(readiness.reason)
     // 客户自己接的、用官方登录的照样能打开，只拦真的什么账号都没有的。
     const config = facts.config?.providers[provider]
     if (config?.hasApiKey || config?.officialLoginPresent) return readiness.action === 'confirm-key' ? 'keep' : 'ready'
@@ -1031,19 +1107,24 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async setSource({ toolId, source }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
-      if (currentSource(toolId, facts) === source) return accepted
-      return change(toolId, '账号未能切换，请重新检查账号来源。', () => changeSource(toolId, source))
+      const provider = configProvider(toolId)
+      return withReadableConfig(provider, () => {
+        if (currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return accepted
+        return change(toolId, '账号未能切换，请重新检查账号来源。', () => changeSource(toolId, source))
+      })
     },
     async saveOwnKey({ toolId, ownApiKey }) {
       const provider = configProvider(toolId)
       if (!provider || !agentTools[toolId].sources.includes('customer-own-credential')) return refused('NOT_SUPPORTED', '该工具不支持自有 API Key。')
-      if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
-      if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
-      // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。
-      const key = normalizePastedApiKey(ownApiKey)
-      if (!key) return refused('CREDENTIAL_NOT_SAVED', pastedApiKeyFormatMessage)
-      if (isMaskedApiKey(key)) return refused('CREDENTIAL_NOT_SAVED', maskedApiKeyMessage)
-      return saveOwnKey(toolId, provider, key)
+      return withReadableConfig(provider, () => {
+        if (isBusy(toolId) || changing.has(provider)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
+        if (detectedStatus(toolId, facts).kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
+        // 空的不能往下传：保存那边把空当成“沿用已保存的那把”。
+        const key = normalizePastedApiKey(ownApiKey)
+        if (!key) return refused('CREDENTIAL_NOT_SAVED', pastedApiKeyFormatMessage)
+        if (isMaskedApiKey(key)) return refused('CREDENTIAL_NOT_SAVED', maskedApiKeyMessage)
+        return saveOwnKey(toolId, provider, key)
+      })
     },
     async listModels({ toolId }) {
       const provider = configProvider(toolId)

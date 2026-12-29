@@ -180,9 +180,13 @@ export interface NativeConfigInspection {
    * 工具自己也读不了它的主配置（Codex 的 config.toml、Claude Code 与 Gemini CLI 的 settings.json；
    * 判定见 codex-config-syntax.ts、cli-config-health.ts）：Codex 桌面端停在「无法加载组织设置」、
    * 命令行报错，Claude Code 弹「Settings Error」整份不用，Gemini CLI 报错退出。这时读出来的 Key、
-   * 地址都不作数，首页据此说「配置文件坏了」并给「立即修复」。Grok 不判；缺省 = 没发现。
+   * 地址都不作数，首页据此说「配置文件坏了」并给「立即修复」。Grok 也只判断明确损坏的写法。
    */
   configBroken?: boolean
+  /** Grok 配置或登录记录无法安全读取。不能当作未配置、文件损坏或允许覆盖，恢复后重新检测。 */
+  configReadFailed?: boolean
+  /** Grok 能读懂这份配置，但默认型号缺少对应的表。修复只补这一处，不重置整份。 */
+  grokModelIncomplete?: boolean
   /**
    * Codex 读不了 auth.json（判定见 cli-config-health.ts）。它不报错，当成没登录：打开就要重新
    * 登录。只给 Codex；缺省 = 没发现。
@@ -311,6 +315,15 @@ export type NativeConfigWriteMode = NativeConfigSaveMode | 'repair'
 
 export interface NativeConfigWriteHooks {
   beforeReplace?: (targetPath: string, index: number) => void
+  onReplaced?: () => void
+  /** Check each destination again before undoing a partial batch, including retries. */
+  beforeRollback?: (plan: FilePlan) => void
+  /** Only a fully committed batch can authorize a later rollback over the bytes we wrote. */
+  onCommitted?: (plans: readonly FilePlan[]) => void
+}
+
+export interface AccountSwitchWrite extends NativeConfigWriteHooks {
+  assertOriginal(): void
 }
 
 export type FilePlan = FileWritePlan | FileRemovePlan
@@ -436,9 +449,19 @@ const mainConfigBrokenChecks: Record<ProviderId, (content: Buffer) => boolean> =
 }
 
 // 切换账号时从检测到真正落盘可能隔着一次取密钥、查型号。读不到就停，已经修好就照合并保留客户的设置。
-function grokWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
+function claudeWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
   if (requested !== 'repair') return requested
+  const content = requireRawConfigBytes(filePath, '现有 Claude Code 设置')
+  return content !== null && isClaudeSettingsBroken(content) ? 'repair' : 'merge'
+}
+
+function grokWriteMode(filePath: string, requested: NativeConfigWriteMode): NativeConfigWriteMode {
+  const root = path.dirname(filePath)
+  const auth = path.join(root, 'auth.json')
+  assertSafeConfigPath(auth, root, 'file')
+  requireRawConfigBytes(auth, 'Grok 官方登录记录')
   const content = requireRawConfigBytes(filePath, '现有 Grok config.toml')
+  if (requested !== 'repair') return requested
   return content !== null && isGrokConfigFileBroken(content) ? 'repair' : 'merge'
 }
 
@@ -498,9 +521,9 @@ function parseTomlOrNull(content: string): Record<string, unknown> | null {
 
 // `brokenTool`：读不懂时指给客户去哪重置（broken-config-advice.ts），传首页那一行的工具名。只有保存、
 // 写 Key（merge）那几处传；不传照旧报 label 那句，开机核对、画图登记这些多半只进日志（第三十批 C）。
-function requireJson(filePath: string, label: string, brokenTool?: string): Record<string, unknown> {
+function requireJson(filePath: string, label: string, brokenTool?: string, blank: 'reject' | 'empty-object' = 'reject'): Record<string, unknown> {
   const content = requireConfigText(filePath, label)
-  if (content === null) return {}
+  if (content === null || (blank === 'empty-object' && !content.trim())) return {}
   try {
     const parsed = JSON.parse(content) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -763,11 +786,44 @@ function turnOffGrokVideoTools(parsed: Record<string, unknown>): void {
   if (features && features.video_gen === undefined) features.video_gen = false
 }
 
+// TOML 日期会解析成 Date，不能像模型表一样往上挂字段，否则写回时这些字段会丢失。
+function isGrokModelTable(value: unknown): value is Record<string, unknown> {
+  return isJsonRecord(value) && !(value instanceof Date)
+}
+
+function missingGrokModel(parsed: Record<string, unknown> | null): string | null {
+  const name = nestedString(parsed, ['models', 'default'])
+  if (!parsed || !name || Object.hasOwn(Object.prototype, name)) return null
+  const entries = parsed.model
+  return isGrokModelTable(entries) && Object.hasOwn(entries, name) && isGrokModelTable(entries[name]) ? null : name
+}
+
+// 没有对应表的纯空白名字也要客户确认修复，但补表时用缺省名。已有表和非空别名按 TOML 原名匹配。
+function grokModelNameForSave(parsed: Record<string, unknown> | null): string {
+  const name = nestedString(parsed, ['models', 'default'])
+  if (!name || (!name.trim() && missingGrokModel(parsed))) return 'grok'
+  return name
+}
+
+// 只在客户点了修复后、按落盘前重读的内容处理。总表能用就只清坏的那一项，别的型号原样留着。
+function removeInvalidGrokModel(parsed: Record<string, unknown>): string | null {
+  const missing = missingGrokModel(parsed)
+  if (!missing) return null
+  if (isGrokModelTable(parsed.model)) delete parsed.model[missing]
+  else delete parsed.model
+  return missing
+}
+
 function addManagedGrokModel(parsed: Record<string, unknown>): void {
-  const models = ensureRecord(parsed, 'models')
-  models.default = 'grok'
-  if (!nestedString(parsed, ['models', 'web_search'])) models.web_search = 'grok'
-  const table = ensureRecord(ensureRecord(parsed, 'model'), 'grok')
+  const name = grokModelNameForSave(parsed)
+  const models = fillableRecord(parsed, 'models')
+  const entries = fillableRecord(parsed, 'model')
+  const table = isGrokModelTable(entries) ? fillableRecord(entries, name) : null
+  if (!isGrokModelTable(models) || !isGrokModelTable(table)) {
+    throw new Error(describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'))
+  }
+  models.default = name
+  if (!nestedString(parsed, ['models', 'web_search'])) models.web_search = name
   table.api_backend ??= 'responses'
   table.context_window ??= 1000000
   table.supports_backend_search ??= true
@@ -783,28 +839,29 @@ function addManagedGrokModel(parsed: Record<string, unknown>): void {
 // 对话表、出图地址、多出来的表可能分别停在不同线路或旧别名上（客户或别的软件改过、换线时某一处没跟上），
 // 只删跟传进来地址一模一样的，别的线路上那几处原样留着，切回官方以后 Grok 照样去请求中转、扣当前账号的钱，
 // 出图工具还会带着官方登录的令牌过去。别的站的地址不在这里认（relayProviderBaseUrlMatches 不跨站）。
-function removeGrokRelayConfig(parsed: Record<string, unknown>, relayBaseUrl: string): void {
+function removeGrokRelayConfig(parsed: Record<string, unknown>, relayBaseUrl: string, repairGrokModel: boolean): void {
   const relay = normalizeUrl(relayBaseUrl)
   function pointsAtRelay(value: unknown): boolean {
     return typeof value === 'string' && (normalizeUrl(value) === relay || relayProviderBaseUrlMatches('grok', value, relayBaseUrl))
   }
   const removed = new Set<string>()
+  const missingModel = repairGrokModel ? removeInvalidGrokModel(parsed) : null
+  if (missingModel) removed.add(missingModel)
   const modelTables = parsed.model
-  if (modelTables && typeof modelTables === 'object' && !Array.isArray(modelTables)) {
-    const tables = modelTables as Record<string, unknown>
-    for (const [name, table] of Object.entries(tables)) {
-      if (!table || typeof table !== 'object' || Array.isArray(table)) continue
-      if (pointsAtRelay((table as Record<string, unknown>).base_url)) {
-        delete tables[name]
+  if (isGrokModelTable(modelTables)) {
+    for (const [name, table] of Object.entries(modelTables)) {
+      if (isGrokModelTable(table) && pointsAtRelay(table.base_url)) {
+        delete modelTables[name]
         removed.add(name)
       }
     }
-    if (Object.keys(tables).length === 0) delete parsed.model
+    if (Object.keys(modelTables).length === 0) delete parsed.model
   }
-  const selectors = parsed.models
-  if (selectors && typeof selectors === 'object' && !Array.isArray(selectors)) {
-    const models = selectors as Record<string, unknown>
-    for (const [key, value] of Object.entries(models)) {
+  const models = parsed.models
+  if (isGrokModelTable(models)) {
+    // 只清理已知的型号引用。客户的其他字段碰巧跟被移除的型号同名也不能删。
+    for (const key of ['default', 'web_search', ...grokRelayModelRoles]) {
+      const value = models[key]
       if (typeof value === 'string' && removed.has(value)) delete models[key]
     }
     // 接中转时 allowed_models 只留了中转那一项（pinGrokModelsToRelay）；表删了名单还在，
@@ -1058,7 +1115,7 @@ export function claudeCloudBackendSwitchedOn(settings: Record<string, unknown> |
 export function grokModelListLeavesOutDefault(config: Record<string, unknown> | null): boolean {
   const models = config && isJsonRecord(config.models) ? config.models : null
   if (!models || models.allowed_models === undefined) return false
-  const alias = nestedString(config, ['models', 'default']) || 'grok'
+  const alias = grokModelNameForSave(config)
   return !Array.isArray(models.allowed_models) || !models.allowed_models.includes(alias)
 }
 
@@ -1223,6 +1280,11 @@ function readGrokInstallerOnly(file: NativeConfigFile): boolean {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
   }
   return isGrokInstallerOnlyConfig(readToml(file.path))
+}
+
+// readConfigBytes 也会在拒读时返回 null。只有第一次查文件就得到 ENOENT 才能当作没有。
+function grokFileReadFailed(filePath: string): boolean {
+  return readConfigBytes(filePath) === null && inspectionReads?.stamps.get(filePath) !== 'missing'
 }
 
 // auth.json 按「签发方::客户端」分区，例如 `https://auth.x.ai::<uuid>`，每个分区里是
@@ -2715,11 +2777,31 @@ export function inspectProviderConfig(
 ): NativeConfigInspection {
   return withSharedConfigReads(() => {
     const result = inspectProviderConfigFiles(provider, rootsInput, siteBaseUrlsInput)
-    if (options?.requireCompleteRead && (result.configBroken || result.codexAuthBroken || !result.files.every(completeConfigRead))) {
+    if (options?.requireCompleteRead && (result.configReadFailed || result.configBroken || result.codexAuthBroken || !result.files.every(completeConfigRead))) {
       throw new Error('未能完整核对工具配置')
     }
     return result
   })
+}
+
+// 读不到时不能声称配置不存在。即使调用方只认识旧字段，也不能把这一份当作新安装放行自动写入。
+export function unreadableGrokConfig(filePath: string, baseUrl: string, files: NativeConfigFile[] = []): NativeConfigInspection {
+  // 文件被占用、路径校验没过都可能不改变文件戳，下次 config:get 必须重读。
+  inspectionReads?.stamps.set(filePath, null)
+  return {
+    configReadFailed: true,
+    baseUrl,
+    actualBaseUrl: '',
+    exists: true,
+    hasApiKey: false,
+    matchesRelay: false,
+    apiKey: '',
+    model: '',
+    dataDirectory: path.dirname(filePath),
+    dataDirectoryExists: false,
+    files,
+    updatedAt: null,
+  }
 }
 
 function inspectProviderConfigFiles(
@@ -2732,6 +2814,8 @@ function inspectProviderConfigFiles(
   const paths = providerConfigPaths(provider, roots)
   // Validate before parsing any existing file so a junction cannot redirect the read.
   for (const filePath of paths) assertSafeConfigPath(filePath, providerRoot, 'file')
+  const grokAuth = provider === 'grok' ? path.join(providerRoot, 'auth.json') : null
+  if (grokAuth) assertSafeConfigPath(grokAuth, providerRoot, 'file')
   const dataDirectory = path.dirname(paths[0])
   const files = paths.map((filePath): NativeConfigFile => {
     const exists = (() => {
@@ -2747,6 +2831,10 @@ function inspectProviderConfigFiles(
   const modifiedTimes = files
     .filter((file) => file.exists)
     .map((file) => fs.lstatSync(file.path).mtimeMs)
+
+  if (grokAuth && (grokFileReadFailed(paths[0]) || grokFileReadFailed(grokAuth))) {
+    return unreadableGrokConfig(paths[0], siteBaseUrlsInput.grok, files)
+  }
 
   const apiKey = readProviderApiKey(provider, paths)
   const model = readProviderModel(provider, paths)
@@ -2782,6 +2870,7 @@ function inspectProviderConfigFiles(
     ...readConfigFilesBroken(provider, paths),
     ...(provider === 'grok' ? {
       grokLoginMode: readGrokLogin(path.dirname(paths[0]))?.mode ?? null,
+      ...(missingGrokModel(readToml(paths[0])) ? { grokModelIncomplete: true } : {}),
       ...(readGrokInstallerOnly(files[0]) ? { grokInstallerOnly: true } : {}),
     } : {}),
     ...(configurationConflict ? { configurationConflict } : {}),
@@ -3827,6 +3916,7 @@ function createMergePlans(
   cliHook?: CliHookInvocation,
   codexModelCatalog?: string | null,
   seeded: SeededToolDefaults = {},
+  repairGrokModel = false,
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
   if (seeded.routeMergeSiteId !== undefined) {
@@ -3851,7 +3941,8 @@ function createMergePlans(
     case 'claude': {
       // 还没有 settings.json 时整份用模板；模板补的「不逐条确认」要记进快照，那份计划一起带上。
       if (!fs.existsSync(paths[0])) return [...initialPlans.values()]
-      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code')
+      // Claude Code accepts an empty file just like {}, as does isClaudeSettingsBroken.
+      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code', 'empty-object')
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
       const officialModel = claudeOfficialModelToKeep(parsed)
       const wasOfficial = claudeSettingsLookOfficial(parsed)
@@ -3915,14 +4006,14 @@ function createMergePlans(
       const parsed = requireToml(paths[0], '现有 Grok config.toml', 'Grok CLI')
       // 切回官方时整张中转模型表连同 models.default 一起拿掉（createOfficialAccountPlans）。
       // 再切回当前账号时按初始模板补回，不让用户去点「重置为初始状态」。
-      if (!nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
+      const missing = repairGrokModel ? removeInvalidGrokModel(parsed) : null
+      if (missing || !nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
       const defaultModel = nestedString(parsed, ['models', 'default'])
-      const models = ensureRecord(parsed, 'model')
-      const target = models[defaultModel]
-      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+      const models = parsed.model
+      const targetModel = isGrokModelTable(models) && Object.hasOwn(models, defaultModel) ? models[defaultModel] : undefined
+      if (!isGrokModelTable(targetModel)) {
         throw new Error(describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'))
       }
-      const targetModel = target as Record<string, unknown>
       targetModel.api_key = apiKey
       targetModel.model = model
       targetModel.base_url = siteBaseUrls.grok
@@ -4325,6 +4416,8 @@ export function saveProviderConfig(
 
   const statusLineCommand = claudeStatusLineCommand?.trim() || undefined
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
+  const repairGrokModel = provider === 'grok' && mode === 'repair'
+  if (provider === 'claude') mode = claudeWriteMode(configuredPaths[0], mode)
   if (provider === 'grok') mode = grokWriteMode(configuredPaths[0], mode)
   // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
   // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
@@ -4337,7 +4430,7 @@ export function saveProviderConfig(
   const codexSalvaged = mode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const plans = [
     ...(mode === 'merge'
-      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded, repairGrokModel)
       : codexAuthOnlyRepair || codexSalvaged !== null
         ? createCodexRelayRepairPlans(apiKey, model, roots, siteBaseUrlsInput, cliHook, codexModelCatalog, codexSalvaged ?? undefined)
         : createPlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)),
@@ -5363,6 +5456,7 @@ function createOfficialAccountPlans(
   roots: ProviderConfigRoots,
   siteBaseUrls: Record<ProviderId, string>,
   mode: NativeConfigSaveMode,
+  repairGrokModel: boolean,
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
   switch (provider) {
@@ -5451,7 +5545,7 @@ function createOfficialAccountPlans(
       if (mode === 'reset') return [{ path: paths[0], content: ['[cli]', 'auto_update = false', ''].join('\n') }]
       if (!fs.existsSync(paths[0])) return []
       const parsed = requireToml(paths[0], '现有 Grok config.toml', brokenConfigToolNames.grok)
-      removeGrokRelayConfig(parsed, siteBaseUrls.grok)
+      removeGrokRelayConfig(parsed, siteBaseUrls.grok, repairGrokModel)
       disableGrokSelfUpdate(parsed)
       // 与 Claude / Gemini 同理钩子跟着收回；[compat.claude] 那一行留着，Claude Code 可能还接着当前账号。
       removeGrokCliHooks(parsed)
@@ -5480,11 +5574,14 @@ export function switchProviderToOfficialAccount(
 
   // 「立即修复」照重置的口子过（它本来就是给坏文件用的），只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时
   // 换一份计划（X-1）。
+  const repairGrokModel = provider === 'grok' && writeMode === 'repair'
+  if (provider === 'claude') writeMode = claudeWriteMode(configuredPaths[0], writeMode)
   if (provider === 'grok') writeMode = grokWriteMode(configuredPaths[0], writeMode)
   const saveMode: NativeConfigSaveMode = writeMode === 'merge' ? 'merge' : 'reset'
   const codexAuthOnlyRepair = writeMode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
   const codexSalvaged = writeMode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const inspection = inspectProviderConfig(provider, roots, siteBaseUrlsInput)
+  if (inspection.configReadFailed) throw new Error('无法读取 Grok 的配置或登录记录，已保留原配置，请重新检测')
   // Codex 自己的 ChatGPT 登录会把 auth.json 换成令牌、Key 置空，却不动 config.toml；
   // 切账号站点也会让现有中转地址不同于当前站点。两种情况都必须按已知中转来源
   // 切回，才能同时恢复官方 config.toml 与 auth.json。
@@ -5504,7 +5601,10 @@ export function switchProviderToOfficialAccount(
   if (mode !== 'relay' && saveMode !== 'reset' && (inspection.configBroken === true || inspection.codexAuthBroken === true)) {
     throw new Error(describeBrokenConfig(brokenConfigToolNames[provider]))
   }
-  if (mode === 'official' && saveMode !== 'reset') throw new Error('当前已在使用您自己的官方订阅账号，无需切换')
+  if (mode === 'official' && saveMode !== 'reset' && !(repairGrokModel && inspection.grokModelIncomplete)) {
+    if (inspection.grokModelIncomplete) throw new Error(describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'))
+    throw new Error('当前已在使用您自己的官方订阅账号，无需切换')
+  }
   if (mode === 'unknown') {
     throw new Error('当前配置不是星芒中转（可能是您自行填写的第三方地址），为避免损坏配置，已取消切换')
   }
@@ -5513,7 +5613,7 @@ export function switchProviderToOfficialAccount(
     ? createCodexOfficialRepairPlans(roots, siteBaseUrlsInput)
     : codexSalvaged !== null
       ? createCodexOfficialSalvagePlans(roots, siteBaseUrlsInput, codexSalvaged)
-      : createOfficialAccountPlans(provider, roots, siteBaseUrlsInput, saveMode)
+      : createOfficialAccountPlans(provider, roots, siteBaseUrlsInput, saveMode, repairGrokModel)
   if (plans.length === 0) throw new Error('没有找到可切换的配置文件')
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
@@ -6127,7 +6227,7 @@ export function inspectOfficialLogin(
     case 'grok': {
       const credentials = path.join(providerRoot, 'auth.json')
       assertSafeConfigPath(credentials, providerRoot, 'file')
-      return readGrokLogin(providerRoot) !== null
+      return withSharedConfigReads(() => grokFileReadFailed(credentials) ? null : readGrokLogin(providerRoot) !== null)
     }
   }
 }

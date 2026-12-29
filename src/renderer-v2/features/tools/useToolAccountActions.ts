@@ -9,6 +9,7 @@ import { markDiagnosticsStale } from '../app/environment-status'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { commandConfirmationAskedNotice } from './CommandConfirmationDialog'
 import type { ConfigSaveOutcome } from './ConfigDialog'
+import { readGrokConfigForLaunch } from './broken-config-launch'
 import { remindsAfterCcSwitchRestore } from './cc-switch-restore'
 import { brokenConfigDetails, brokenConfigOf, brokenConfigRepairTarget, providerFor, spacedName, type ToolId } from './model'
 import { applyManualSourceMarker, getSourceMarkerStorage } from './source-marker'
@@ -115,26 +116,33 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
     })
   }, [accountEpoch, mounted, toast, toolbox.refreshConfig, toolbox.run, toolsApi])
   /**
-   * 首页「配置文件坏了」的「立即修复」：工具自己都读不了它的配置（Codex 的 config.toml、auth.json，
-   * Claude Code 的 settings.json）。主进程先备份，再按现在用的账号把读不了的那份重新生成，跟配置里「高级」的
-   * 「重置为初始状态」一样；只有 Codex 只坏了 auth.json 时不一样：config.toml 只改账号几处，客户自己加的连接、
-   * 信任过的文件夹照留（repair，X-1）。看得出原来用官方登录的照旧用官方账号，其余按当前账号
-   * （brokenConfigRepairTarget）；没登录就先去登录。
+   * 首页「立即修复」：主进程先备份，再按原来源重建工具读不了的文件。Grok 在写入前会复核
+   * config.toml，已经修好的按合并处理；Codex 只坏了 auth.json 时保留 config.toml 里的自定义设置。
+   * 看得出用官方登录的照旧用官方账号，其余按当前账号（brokenConfigRepairTarget），没登录就先去登录。
    */
   const repairBrokenToolConfig = useCallback(async (tool: ToolId): Promise<boolean> => {
     const provider = providerFor(tool)
-    const config = toolbox.snapshot?.config.providers[provider]
-    if (!config) throw new Error('请先完成工具检测')
-    // 按钮只在坏了时给；这期间重新检测过、文件已经好了，就不用再重置一次。
-    const broken = brokenConfigOf(config, provider)
-    if (!broken) return false
-    const target = brokenConfigRepairTarget(broken, config)
-    if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return false }
+    const scanned = toolbox.snapshot?.config.providers[provider]
+    if (!scanned) throw new Error('请先完成工具检测')
+    const issue = brokenConfigOf(scanned, provider)
+    if (!issue && provider !== 'grok') return false
     const sameAccount = accountEpoch.capture()
     let written = false
     // 按工具家族登记：两行 Codex 共用一份配置，一行在修时另一行也是「修复中」，不会两次重置叠着跑。
-    await toolbox.run(`repair-config:${provider}`, brokenConfigDetails[broken], async () => {
+    await toolbox.run(`repair-config:${provider}`, issue ? brokenConfigDetails[issue] : '正在修复', async () => {
+      let attempted = false
       try {
+        // 打开 Grok 时可能才发现问题，首页还是旧状态。把重读也放进同一把锁，修不修、用哪边的账号都看这一份。
+        const config = provider === 'grok' ? (await readGrokConfigForLaunch(toolsApi.readConfig)).providers.grok : scanned
+        if (!isCurrent(sameAccount)) return
+        const broken = brokenConfigOf(config, provider)
+        if (!broken) {
+          if (issue) await toolbox.refreshConfig().catch(() => undefined)
+          return
+        }
+        const target = brokenConfigRepairTarget(broken, config)
+        if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return }
+        attempted = true
         if (target === 'official') {
           await toolsApi.official(tool, 'repair')
           if (!isCurrent(sameAccount)) return
@@ -155,11 +163,11 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
         if (!isCurrent(sameAccount)) return
         throw cause
       } finally {
-        if (isCurrent(sameAccount)) await toolbox.refresh(true).catch(() => undefined)
+        if (attempted && isCurrent(sameAccount)) await toolbox.refresh(true).catch(() => undefined)
       }
     })
-    return written
-  }, [accountEpoch, mounted, session.account, session.authenticated, toast, toolbox.refresh, toolbox.run, toolbox.snapshot, toolsApi, setAuth, settleToolKeyFailure])
+    return written && isCurrent(sameAccount)
+  }, [accountEpoch, mounted, session.account, session.authenticated, toast, toolbox.refresh, toolbox.refreshConfig, toolbox.run, toolbox.snapshot, toolsApi, setAuth, settleToolKeyFailure])
   // 设置窗口写进了新 Key：读回配置成功才告诉密钥页，好收起那条「还在用刚撤销的密钥」（#546），首页横幅里上一轮
   // 替它写密钥没写成的那一条也一起收起（总单 17：点「确认连接」连好了，黄条还挂到重开软件）。只留着原来那把 Key
   // 的保存不走这里，没写成的那一条照旧挂着。读回失败就不收，警告宁可多留一会儿。

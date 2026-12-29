@@ -11,6 +11,7 @@ import {
   inspectClaudeOfficialSkipsConfirmation,
   moveClaudeConsoleKeyAside,
   type NativeConfigInspection,
+  type AccountSwitchWrite,
   readStoredCodexRelayModel,
   restoreClaudeConsoleKey,
   restoreClaudeOfficialCommandConfirmation,
@@ -157,10 +158,11 @@ export function createOfficialCredentialService(context: ServiceContext) {
     await serializeConfigWrite(async () => { restoreOfficialCredentialsNow() })
   }
 
-  async function setOfficialSourcePreference(provider: ProviderId, official: boolean): Promise<void> {
+  async function setOfficialSourcePreference(provider: ProviderId, official: boolean, mode: 'sync' | 'restore' = 'sync'): Promise<void> {
     await serializeConfigWrite(async () => {
       await store.setOfficialProvider(provider, official)
-      if (provider === 'codex') await applyXingmangAiSkillForCodexAccount(official)
+      // 回退已经还原了原件。再同步一次会重写刚恢复的配置，甚至重建原来不存在的文件。
+      if (provider === 'codex' && mode === 'sync') await applyXingmangAiSkillForCodexAccount(official)
       await notifyRemoteCodexConfigChanged(provider)
     })
   }
@@ -254,8 +256,10 @@ export function createOfficialCredentialService(context: ServiceContext) {
     })
   }
 
-  async function switchToOfficialAccount(provider: ProviderId, mode: ConfigSavePayload['mode'] = 'merge') {
+  async function switchToOfficialAccount(provider: ProviderId, mode: ConfigSavePayload['mode'] = 'merge', switchWrite?: AccountSwitchWrite) {
     return serializeConfigWrite(async () => {
+      // 排队时原件可能已修好。先核对，再动官方凭据或重建配置。
+      switchWrite?.assertOriginal()
       const current = inspectNativeProviderConfig(provider)
       const activeSite = providerRelaySite(provider, current, true)
       const relayModel = relayModelBeforeOfficialSwitch(provider, current, activeSite)
@@ -263,14 +267,14 @@ export function createOfficialCredentialService(context: ServiceContext) {
       const restoredConsoleKey = provider === 'claude' && restoreOfficialCredentialsNow()
       let result: ReturnType<typeof switchProviderToOfficialAccount>
       try {
-        result = switchProviderToOfficialAccount(provider, providerRoots, {}, activeSite.providerBaseUrls, mode)
+        result = switchProviderToOfficialAccount(provider, providerRoots, switchWrite, activeSite.providerBaseUrls, mode)
       } catch (error) {
         if (restoredConsoleKey) throw withCredentialUndo(error, moveOfficialCredentialsAside, '原登录留下的官方密钥已放回，可能与当前账号的密钥冲突，请再次切换')
         throw error
       }
       await store.setOfficialProvider(provider, true)
       if (relayModel) await rememberRelayModel(provider, relayModel)
-      if (provider === 'codex') await applyXingmangAiSkillForCodexAccount(true)
+      if (provider === 'codex') await applyXingmangAiSkillForCodexAccount(true, switchWrite)
       await notifyRemoteCodexConfigChanged(provider)
       return result
     })
@@ -365,12 +369,13 @@ export function createOfficialCredentialService(context: ServiceContext) {
     }
   }
 
-  async function applyXingmangAiSkillForCodexAccount(official: boolean): Promise<void> {
+  async function applyXingmangAiSkillForCodexAccount(official: boolean, switchWrite?: AccountSwitchWrite): Promise<void> {
     try {
       await syncXingmangAiSkillCodexAvailability({
         userHome: providerRoots.userHome,
         officialCodex: official,
         configPath: path.join(providerRoots.codexHome, 'config.toml'),
+        switchWrite,
       })
     } catch {
       // Account switch already committed. Skill toggle is best-effort so a
@@ -378,7 +383,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
     }
     try {
       // 切到当前账号时关掉 Codex 自带的 imagegen；切到官方账号时切换那一步已经把它打开了。
-      await syncCodexImagegenForAccount({ codexHome: providerRoots.codexHome, officialCodex: official })
+      await syncCodexImagegenForAccount({ codexHome: providerRoots.codexHome, officialCodex: official, switchWrite })
     } catch {
       // Same as above: best-effort after a committed switch.
     }
