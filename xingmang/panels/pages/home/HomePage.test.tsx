@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { OpenFeatures } from '../../app/features'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, recentWorks } from '../../fixtures/home'
 import { allFeatures, firstReleaseFeatures } from '../../fixtures/open-features'
+import { ToolStart } from '../tool-column/ToolStart'
 import { BackgroundMenu } from './BackgroundMenu'
 import { pasteFiles, type ComposerProps } from './Composer'
 import { AddMenu, ProviderMenu } from './ComposerMenus'
@@ -151,6 +152,30 @@ describe('home page', () => {
     const background = (cities: typeof heroCities) => renderToStaticMarkup(<BackgroundMenu preferences={heroPreferences} cities={cities} dark={false} onChange={doNothing} onUpload={doNothing} />)
     expect(background(heroCities)).toContain('随天气变化')
     expect(background([])).not.toContain('随天气变化')
+  })
+})
+
+describe('working folder for a new conversation', () => {
+  it('names the default folder in the add menu until a folder is chosen', () => {
+    const menu = (folderId: string | null) => renderToStaticMarkup(<AddMenu {...composer} folderId={folderId} openFeatures={firstReleaseFeatures} acceptsImages modelName="DeepSeek Flash" />)
+    expect(menu(null)).toContain('class="xm-menu-hint">默认文件夹<')
+    expect(menu('pottery')).toContain('class="xm-menu-hint">陶艺课预约<')
+  })
+
+  it('explains the default only when starting outside a project or a chosen folder', () => {
+    const start = (folderId: string | null, project?: { name: string }) => renderToStaticMarkup(
+      <ToolStart header={{}} project={project} composer={{ ...composer, folderId, provider: composerProviders[0], openFeatures: firstReleaseFeatures }} />,
+    )
+    const note = '没选文件夹的对话都放在这里'
+    const markup = start(null)
+    expect(markup).toContain('>默认文件夹<')
+    expect(markup).toContain(note)
+    const selected = start('pottery')
+    expect(selected).toContain('>陶艺课预约<')
+    expect(selected).not.toContain(note)
+    const project = start(null, { name: '新文件夹' })
+    expect(project).toContain('>新文件夹<')
+    expect(project).not.toContain(note)
   })
 })
 

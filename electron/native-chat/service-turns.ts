@@ -14,7 +14,7 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import { deepSeekResumeFor, sameChatModel } from './service-catalog-options'
 import { changes, checkRoom, indexEntry, needsDeepSeekSelection, preferences, updated } from './service-conversations'
 import { fileChangeProofs } from './service-files'
-import type { NativeChatFolders } from './service-folders'
+import { sharedWorkspaceNotice, type NativeChatFolders } from './service-folders'
 import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
 import type { ChatRoom, ChatRooms } from './service-rooms'
 import type { NativeChatSupportedImageMime, ResolvedNativeChatAttachment } from './attachments'
@@ -465,6 +465,7 @@ function begin(
     }
     runtime = deps.createRuntime({
       lease, providerId, conversationId, deepSeekResume: resume, isCurrent: () => current() && !stopping && !terminal,
+      workspaceNotice: origin === 'home' ? sharedWorkspaceNotice(record.projectFolder) : undefined,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })

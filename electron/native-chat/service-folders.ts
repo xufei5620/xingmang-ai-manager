@@ -121,8 +121,18 @@ function selectionTarget(input: unknown): string | undefined | null {
   return field && 'value' in field && (field.value === undefined || validId(field.value)) ? field.value : null
 }
 
+// The opaque reference is saved with the conversation. Tag new ones so a
+// restart never opts old chats in, without changing the index format or
+// mistaking a customer folder with the same display name for the default.
+const sharedFolderPrefix = 'shared-'
+
 function defaultRef(): ChatProjectFolderRef {
-  return Object.freeze({ folderId: randomUUID(), displayName: '默认工作目录', isDefaultWorkspace: true })
+  return Object.freeze({ folderId: sharedFolderPrefix + randomUUID(), displayName: '默认文件夹', isDefaultWorkspace: true })
+}
+
+export function sharedWorkspaceNotice(folder: ChatProjectFolderRef): string | undefined {
+  if (!folder.isDefaultWorkspace || !folder.folderId.startsWith(sharedFolderPrefix)) return undefined
+  return '这个文件夹里可能有其他对话留下的文件。新建文件遇到重名时，请换个文件名，不要覆盖已有文件，除非用户明确指定要修改那份文件。'
 }
 
 function newScope(lease: UiAccountLease, previous?: Scope): Scope {
