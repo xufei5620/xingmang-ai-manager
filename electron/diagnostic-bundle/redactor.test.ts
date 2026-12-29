@@ -2,7 +2,7 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { appReleaseDownloadUrlFor } from '../app-download-page'
 import { claudeDesktopOfflinePackagesUrlFor } from '../claude-desktop-install-failure'
-import { createRelayEndpointRoutingSnapshot } from '../relay-sites'
+import { createRelayEndpointRoutingSnapshot, sub2ApiSupportServiceUrl, supportServiceUrl } from '../relay-sites'
 import { createBundleRedactor, redactReportText } from './redactor'
 
 const context = {
@@ -10,6 +10,11 @@ const context = {
   codexHome: '/home/ExamplePerson/.codex',
   identityNames: ['FixtureHost'],
   secrets: ['samplePrefix', 'samplePrefixLonger', 'a1b2'],
+}
+
+const packageMarkers = {
+  xm: { label: '星芒站', feed: 'xingmang-manager', support: supportServiceUrl, realm: 'xm-account' },
+  api: { label: '旧站', feed: 'xingmang-manager-api', support: sub2ApiSupportServiceUrl, realm: 'api-account' },
 }
 
 describe('outgoing diagnostic text', () => {
@@ -117,6 +122,51 @@ describe('outgoing diagnostic text', () => {
       expect(shown).toContain('ENOTFOUND')
       expect(scrub.isClean(shown)).toBe(true)
     }
+  })
+
+  describe.each(['xm', 'api'] as const)('package references on %s', (site) => {
+    const scrub = createBundleRedactor({ ...context, packageSite: site })
+    const own = packageMarkers[site]
+    const other = packageMarkers[site === 'xm' ? 'api' : 'xm']
+
+    it.each(['label', 'feed', 'support', 'realm'] as const)('removes the other %s in keys and values while keeping this package readable', (field) => {
+      const raw = other[field]
+      expect(scrub.isClean(raw)).toBe(false)
+      const output = scrub.value({ [raw]: { message: '连接失败 ' + raw, code: 'ENOTFOUND' }, own: own[field] })
+      expect(output).toEqual({ '[REDACTED]': { message: '连接失败 [REDACTED]', code: 'ENOTFOUND' }, own: own[field] })
+      expect(scrub.isClean(JSON.stringify(output))).toBe(true)
+      expect(redactor.text(raw)).toBe(raw)
+    })
+
+    it('covers update paths, support identifiers and account owners without hiding similar names', () => {
+      const otherId = other.support.slice(other.support.lastIndexOf('/') + 1)
+      const ownId = own.support.slice(own.support.lastIndexOf('/') + 1)
+      for (const raw of [
+        'https://updatesnew.shenfengwl.fun/' + other.feed + '/latest.yml',
+        otherId, 'kfid/' + otherId.toUpperCase(), encodeURIComponent(other.support),
+        other.realm + ':42', other.realm.toUpperCase(), encodeURIComponent(other.label),
+      ]) {
+        expect(scrub.isClean(raw), raw).toBe(false)
+        const shown = scrub.text('失败 ' + raw + ' ENOTFOUND')
+        expect(shown.toLowerCase()).not.toContain(otherId)
+        expect(shown).not.toContain(raw)
+        expect(shown).toContain('ENOTFOUND')
+        expect(scrub.isClean(shown)).toBe(true)
+      }
+      const visible = ['https://updatesnew.shenfengwl.fun/' + own.feed + '/latest.yml', ownId, own.realm + ':42',
+        'custom-' + other.realm, other.feed + '-test', 'https://work.weixin.qq.com/kfid/third-party'].join(' ')
+      expect(scrub.text(visible)).toBe(visible)
+      expect(scrub.isClean(visible)).toBe(true)
+    })
+
+    it('removes the other account realm from log records with random account numbers', () => {
+      fc.assert(fc.property(fc.integer({ min: 1, max: 999_999 }), (n) => {
+        const output = scrub.value({ owner: other.realm + ':' + n, attempts: n })
+        expect(JSON.stringify(output)).not.toContain(other.realm)
+        expect(output).toMatchObject({ attempts: n })
+        expect(scrub.isClean(JSON.stringify(output))).toBe(true)
+      }))
+    })
   })
 
   it('masks addresses and paths before replacing a domain or label inside them', () => {

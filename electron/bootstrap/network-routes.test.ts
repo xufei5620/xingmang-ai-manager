@@ -52,10 +52,12 @@ function create(overrides: Partial<NetworkRoutesOptions> = {}, answer: typeof fe
   // here, so nothing in these tests reaches a real account site.
   const sessionFetch = vi.fn<typeof fetch>(answer)
   const chromiumSessionFetch = vi.fn<NetworkRoutesOptions['chromiumSessionFetch']>(() => sessionFetch as unknown as typeof fetch)
+  const log = vi.fn<RuntimeLogStore['log']>()
   const routes = createNetworkRoutes({
     managerDataDirectory: root,
+    startupLogSite: 'solov',
     settingsStore: { read: () => ({}) as ReturnType<NetworkRoutesOptions['settingsStore']['read']> },
-    runtimeLog: { log: vi.fn(), exception: vi.fn() } as unknown as RuntimeLogStore,
+    runtimeLog: { log, exception: vi.fn() } as unknown as RuntimeLogStore,
     chromiumSessionFetch,
     readStoredConfig: () => ({ relaySiteId: 'solov' }),
     accelerationRunning: async () => false,
@@ -69,10 +71,28 @@ function create(overrides: Partial<NetworkRoutesOptions> = {}, answer: typeof fe
     routes.relayRouteController.dispose()
     routes.toolRouteController.dispose()
   })
-  return { routes, chromiumSessionFetch, sessionFetch }
+  return { routes, chromiumSessionFetch, sessionFetch, log }
 }
 
 describe('network routes', () => {
+  it.each(['solov', 'solov-api'] as const)('logs only the package site %s at startup without narrowing the routes', (site) => {
+    const readAccountSiteId = vi.fn(() => { throw new Error('account not ready') })
+    const { routes, log } = create({ startupLogSite: site, readAccountSiteId })
+    const lines = { solov: { line: 'direct', settled: true }, 'solov-api': { line: 'primary', settled: false } }
+    expect(log.mock.calls.filter(([, , event]) => event === 'relay.route.active')).toEqual([
+      ['info', 'config', 'relay.route.active', '本次运行用的连接线路', {
+        preferences: { [site]: 'auto' }, lines: { [site]: lines[site] },
+      }],
+      ['info', 'config', 'relay.route.active', '本次运行写进工具配置的线路', {
+        kind: 'tool', lines: { [site]: lines[site].line },
+      }],
+    ])
+    expect(readAccountSiteId).not.toHaveBeenCalled()
+    expect(routes.relayRouting.preferences).toEqual({ solov: 'auto', 'solov-api': 'auto' })
+    expect(routes.relayRouting.lines()).toEqual(lines)
+    expect(routes.toolRouting.lines()).toEqual({ solov: { line: 'direct', settled: false }, 'solov-api': lines['solov-api'] })
+  })
+
   it('retries a stalled system proxy setup and does not dispatch the expired fetch', async () => {
     vi.useFakeTimers()
     const { routes, sessionFetch } = create()

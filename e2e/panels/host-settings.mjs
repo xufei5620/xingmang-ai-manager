@@ -189,6 +189,18 @@ function installFakeBridge() {
     domains: {
       list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
+        diagnostics: {
+          getCheckState: async () => ok({ revision: 0, run: { status: 'idle' }, issues: [], fixed: [], optional: [], healthy: [] }),
+          getSupportContact: async () => ok({ accountLines: [] }),
+          getServiceStatus: async () => ok({ maintenance: false, checkedAt: new Date().toISOString() }),
+          listLogs: record('listLogs', async () => setup.logsFail
+            ? fail('UNAVAILABLE', '暂时无法读取运行日志')
+            : ok([{ id: 'entry-1', at: new Date().toISOString(), level: 'info', sourceId: 'tools', message: '工具检查已完成', detail: '检查结果正常' }])),
+          copyLog: record('copyLog', async () => ok({ copied: true })),
+          exportLogs: record('exportLogs', async () => ok({ exportId: 'logs-1', folderLabel: '下载', count: 1 })),
+          openLogFolder: record('openLogFolder', async () => ok({ opened: true })),
+          subscribe: quiet,
+        },
         deviceData: {
           getStorageUsage: record('getStorageUsage', async () => {
             if (setup.usageFails) return fail('UNAVAILABLE', '暂时无法计算占用空间')
@@ -334,6 +346,7 @@ function installFakeBridge() {
     setup.profileFails = false
     setup.usageFails = false
     setup.backupsFail = false
+    setup.logsFail = false
     setup.accountsFail = false
   }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
@@ -1996,12 +2009,95 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'readLicenses')).length, 0)
   })
 
+  const logDomains = ['settings', 'deviceData', 'diagnostics']
+
+  check('privacy settings show the runtime logs and open a folder only on request', async (page) => {
+    await openSettings(page, { domains: logDomains }, '数据隐私')
+    const view = settings(page).getByRole('button', { name: '查看运行日志' })
+    await view.click()
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    const logs = page.getByRole('dialog', { name: '运行日志' }).locator('.logs-page')
+    await logs.getByText('工具检查已完成').waitFor()
+    assert.equal(await settings(page).evaluate((dialog) => dialog.inert), true)
+    assert.deepEqual(await called(page, 'listLogs'), [[]])
+    assert.deepEqual(await called(page, 'openLogFolder'), [])
+    await logs.getByRole('button', { name: '打开文件夹' }).click()
+    assert.deepEqual(await called(page, 'openLogFolder'), [[]])
+    await logs.getByRole('button', { name: '返回数据隐私' }).click()
+    await view.waitFor()
+    await page.setViewportSize({ width: 960, height: 560 })
+    await view.click()
+    await logs.getByText('工具检查已完成').waitFor()
+    const folder = await logs.getByRole('button', { name: '打开文件夹' }).boundingBox()
+    assert.ok(folder && folder.x >= 0 && folder.y >= 0 && folder.x + folder.width <= 960 && folder.y + folder.height <= 560)
+    await page.keyboard.press('Escape')
+    await view.waitFor()
+    assert.deepEqual(await called(page, 'listLogs'), [[], []])
+    assert.deepEqual(await called(page, 'openLogFolder'), [[]])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.keyboard.press('F1')
+    await page.locator('.help-page').waitFor()
+    assert.equal(await page.locator('.logs-page').count(), 0)
+  })
+
+  check('a pending runtime log read cannot bring back logs from the previous account', async (page) => {
+    await openSettings(page, { domains: logDomains, held: 'listLogs' }, '数据隐私')
+    await settings(page).getByRole('button', { name: '查看运行日志' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'listLogs'))
+    await page.evaluate(async () => {
+      const session = (await window.xingmangUi.account.getSession()).data
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...session, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    await page.evaluate(() => window.fakeHost.release())
+    await page.keyboard.press('F1')
+    await page.locator('.help-page').waitFor()
+    assert.equal(await page.locator('.logs-page').count(), 0)
+    assert.deepEqual(await called(page, 'listLogs'), [[]])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+  })
+
+  check('runtime logs retry in place, send only entry IDs and leave settings drafts intact', async (page) => {
+    await openSettings(page, { domains: logDomains, logsFail: true }, '对话偏好')
+    const panel = settings(page)
+    const editor = page.getByRole('dialog', { name: '自定义指令' }).getByRole('textbox', { name: '自定义指令' })
+    await panel.getByRole('button', { name: '编辑' }).click()
+    await editor.fill('请使用短句')
+    await page.keyboard.press('Escape')
+    await panel.getByRole('button', { name: '数据隐私', exact: true }).click()
+    await panel.getByRole('button', { name: '查看运行日志' }).click()
+    const logs = page.getByRole('dialog', { name: '运行日志' })
+    await logs.getByText('暂时无法读取运行日志').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await logs.getByRole('button', { name: '重新读取' }).click()
+    await logs.getByText('工具检查已完成').click()
+    await logs.getByRole('button', { name: '复制这条日志的细节' }).click()
+    await logs.getByRole('button', { name: '导出', exact: true }).click()
+    assert.deepEqual(await called(page, 'listLogs'), [[], []])
+    assert.deepEqual(await called(page, 'copyLog'), [[{ entryId: 'entry-1' }]])
+    assert.deepEqual(await called(page, 'exportLogs'), [[{ entryIds: ['entry-1'] }]])
+    assert.deepEqual(await called(page, 'openLogFolder'), [])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    await page.keyboard.press('Escape')
+    await panel.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await panel.getByRole('button', { name: '编辑' }).click()
+    assert.equal(await editor.inputValue(), '请使用短句')
+    assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
+
   check('backups that cannot be read are not called missing', async (page) => {
     await openSettings(page, { backupsFail: true }, '数据隐私')
     await settings(page).getByText('暂时无法读取备份').waitFor()
     assert.equal(await settings(page).getByText('尚未备份').count(), 0)
     await settings(page).getByRole('button', { name: '查看运行日志' }).click()
-    assert.equal((await called(page, 'openLogs')).length, 1)
+    await page.getByText('运行日志暂时无法查看，请重新打开星芒后再试').waitFor()
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    assert.deepEqual(await called(page, 'listLogs'), [])
+    assert.equal(await settings(page).count(), 1)
   })
 
   check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {

@@ -11,6 +11,7 @@ import { createPaymentController } from '../xingmang/panels/host/settings/billin
 import { createAccountWorkGate } from './account-work-gate'
 import { createBillingAdapter } from './adapters/billing'
 import type { BillingPaymentStore, StoredPayment } from './adapters/billing-payment-store'
+import { openSubscriptionCheckout, openTopupCheckout } from './billing-checkout'
 import { classifyNetworkFailure } from './network-failure'
 import type { NewApiPaymentForm, NewApiTopupInfo, NewApiTopupOrderStatus } from './new-api-client'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
@@ -59,7 +60,7 @@ function paymentForm(overrides: Partial<NewApiPaymentForm> = {}): NewApiPaymentF
 const alipayAppLaunchUrl = 'alipays://platformapi/startapp?saId=10000007&clientVersion=3.7.0.0718&qrcode=https%3A%2F%2Fqr.alipay.com%2Ffake'
 const weixinAppLaunchUrl = 'weixin://wxpay/bizpayurl?pr=fake'
 
-function createHarness(loadError?: Error, terminalSnapshot = '', options: Pick<PaymentWindowControllerOptions, 'createOrderStatusReader' | 'iconPath' | 'proxyMode'> = {}) {
+function createHarness(loadError?: Error, terminalSnapshot = '', options: Pick<PaymentWindowControllerOptions, 'createOrderStatusReader' | 'iconPath' | 'proxyMode' | 'packageSite'> = {}) {
   const windowEvents = new Map<string, (...args: any[]) => void>()
   const webContentsEvents = new Map<string, (...args: any[]) => void>()
   const sessionEvents = new Map<string, (...args: any[]) => void>()
@@ -303,13 +304,95 @@ describe('payment window title', () => {
       .toBe('安全支付 - 星芒AI（当前网页：xn--fsqu00a.xn--0zwm56d）')
   })
 
-  it('keeps the plain title for our own sites, the drawn QR page and unparsable addresses', () => {
+  it('keeps the plain title for the package site, the drawn QR page and unparsable addresses', () => {
+    expect(buildPaymentWindowTitle('https://api.solov.cc/payment/return', 'api')).toBe('安全支付 - 星芒AI')
     for (const url of [
       'https://xm.solov.cc/console/topup',
-      'https://api.solov.cc/payment/return',
       'data:text/html;charset=utf-8,%3Ctitle%3E',
       'not a url',
     ]) expect(buildPaymentWindowTitle(url)).toBe('安全支付 - 星芒AI')
+  })
+})
+
+describe.each([
+  [undefined, 'xm', 'api'],
+  ['xm', 'xm', 'api'],
+  ['api', 'api', 'xm'],
+] as const)('payment isolation for package %s', (packageSite, own, other) => {
+  const account = `https://${own}.solov.cc`
+  const foreign = `https://${other}.solov.cc`
+
+  it('only hides the host of the exact package origin', () => {
+    expect(buildPaymentWindowTitle(`${account}/return`, packageSite)).toBe('安全支付 - 星芒AI')
+    for (const origin of [foreign, `${account}:8443`]) {
+      expect(buildPaymentWindowTitle(origin, packageSite)).toBe(`安全支付 - 星芒AI（当前网页：${new URL(origin).host}）`)
+    }
+  })
+
+  it('only grants the package origin and the provider for GET and POST with random return paths', () => {
+    const provider = 'https://pay.example.com'
+    const url = validatePaymentUrl(`${provider}/checkout`, packageSite)
+    const form = validatePaymentForm(paymentForm(), packageSite)
+    for (const checkout of [url, form]) {
+      expect([...checkout.allowedOrigins]).toEqual([account, provider])
+      fc.assert(fc.property(fc.string(), (path) => {
+        const suffix = `/payment/return?q=${encodeURIComponent(path)}`
+        return isAllowedPaymentNavigationUrl(account + suffix, checkout.allowedOrigins)
+          && !isAllowedPaymentNavigationUrl(foreign + suffix, checkout.allowedOrigins)
+      }))
+    }
+  })
+
+  it.each(['form', 'url', 'qr'])('isolates %s callbacks, redirects, popups and committed titles', async (kind) => {
+    const harness = createHarness(undefined, '', { packageSite })
+    if (kind === 'form') await harness.controller.open(paymentForm())
+    else if (kind === 'url') await harness.controller.openUrl('https://openapi.alipay.com/gateway.do')
+    else await harness.controller.openQrCode(qrPayment())
+
+    for (const name of ['will-navigate', 'will-redirect']) {
+      const navigate = harness.webContentsEvents.get(name)!
+      const allowed = { preventDefault: vi.fn() }
+      navigate(allowed, `${account}/payment/return`)
+      if (kind === 'form') navigate(allowed, 'https://pay.example.com/result')
+      if (kind === 'url') navigate(allowed, 'https://excashier.alipay.com/result')
+      expect(allowed.preventDefault).not.toHaveBeenCalled()
+      const blocked = { preventDefault: vi.fn() }
+      navigate(blocked, `${foreign}/payment/return`)
+      expect(blocked.preventDefault).toHaveBeenCalledOnce()
+    }
+    const popup = harness.webContents.setWindowOpenHandler.mock.calls[0]![0]
+    expect(popup({ url: account })).toEqual({ action: 'deny' })
+    expect(popup({ url: foreign })).toEqual({ action: 'deny' })
+    expect(harness.onBlockedNavigation).toHaveBeenCalledTimes(3)
+    expect(harness.onBlockedNavigation).toHaveBeenLastCalledWith(foreign)
+    harness.webContentsEvents.get('did-navigate')!({}, account)
+    expect(harness.window.setTitle).toHaveBeenLastCalledWith('安全支付 - 星芒AI')
+    harness.webContentsEvents.get('did-navigate')!({}, foreign)
+    expect(harness.window.setTitle).toHaveBeenLastCalledWith(`安全支付 - 星芒AI（当前网页：${other}.solov.cc）`)
+    harness.controller.destroy()
+  })
+
+  it('keeps checkouts on the package site working through billing prevalidation', async () => {
+    const target = `${account}/payment/checkout`
+    const link = createHarness(undefined, '', { packageSite })
+    await openSubscriptionCheckout({ kind: 'url', url: target, tradeNo: null, expiresAt: null }, link.controller)
+    expect(link.window.loadURL).toHaveBeenCalledWith(target, undefined)
+    expect(link.createWindow).toHaveBeenCalledWith(expect.objectContaining({ title: '安全支付 - 星芒AI' }))
+    link.controller.destroy()
+    const form = createHarness(undefined, '', { packageSite })
+    await openTopupCheckout(paymentForm({ action: target, allowedOrigin: account }), form.controller)
+    expect(form.window.loadURL).toHaveBeenCalledWith(target, expect.objectContaining({ postData: expect.any(Array) }))
+    form.controller.destroy()
+  })
+
+  it('never treats the other account site as a checkout provider', async () => {
+    const harness = createHarness(undefined, '', { packageSite })
+    for (const origin of [foreign, `https://${other}-direct.solov.cc`, `${foreign}.:8443`]) {
+      const action = `${origin}/checkout`
+      await expect(harness.controller.openUrl(action)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+      await expect(harness.controller.open(paymentForm({ action, allowedOrigin: origin }))).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    }
+    expect(harness.createWindow).not.toHaveBeenCalled()
   })
 })
 

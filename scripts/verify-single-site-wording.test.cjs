@@ -7,6 +7,7 @@ const { readFragments } = require('./changelog-collect.cjs')
 
 const root = path.resolve(__dirname, '..')
 const siteWords = /历史账[号户]|历史站|老站|星芒账[号户]|(?<![\w.-])(?:sub2api|(?:invoice-api|api(?:-direct)?|docs-(?:sub|new))\.solov\.cc)(?![\w-]|\.[\w-])/gi
+const bundledWords = new RegExp(siteWords.source + '|旧站|api-account|solov-api|xingmang-manager-api|kfcffe6f62fdaa0ccf4', 'gi')
 const xm = '星芒账号'
 const history = '历史账号'
 const api = 'api.solov.cc'
@@ -19,8 +20,7 @@ function reviewedUses() {
     for (const word of words) entries.push([file, owner, word].join(' '))
   }
 
-  // 站点表只随当前包或账号取用。支付回调地址还用来让窗口标题不显示域名。
-  allow('electron/payment-window.ts', 'paymentCallbackOrigin', api)
+  // 站点表只随当前包或账号取用。
   allow('electron/realm-account.ts', 'accountRealms/api-account/solov-api/origin', api)
   allow('electron/relay-sites.ts', 'relaySites/solov-api/label', history)
   for (const field of ['providerBaseUrls/claude', 'providerBaseUrls/codex', 'providerBaseUrls/grok',
@@ -192,7 +192,7 @@ function siteGuard(node) {
   return ''
 }
 
-function sourceUses(file, text) {
+function sourceUses(file, text, words = siteWords) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
   const hits = []
   function add(node, value) {
@@ -201,7 +201,7 @@ function sourceUses(file, text) {
     if (ts.isStringLiteral(node) && value === 'sub2api' && (ts.isLiteralTypeNode(parent)
       || ts.isCaseClause(parent) || (ts.isBinaryExpression(parent)
         && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind)))) return
-    for (const match of value.match(siteWords) ?? []) {
+    for (const match of value.match(words) ?? []) {
       const word = match.toLowerCase()
       const owner = ownerOf(node) + siteGuard(node)
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
@@ -249,11 +249,21 @@ function sourceUses(file, text) {
   return hits
 }
 
+// 技能说明、目录数据和脚本原文会直接交给客户。脚本和 JSON 还要查转义、拼接后的字面量。
+function bundledUses(file, text) {
+  const raw = text.match(bundledWords)
+  if (raw) return raw.map((word) => file + ' ' + word)
+  if (!/\.(?:[cm]?[jt]sx?|json)$/.test(file)) return []
+  return sourceUses(file, text, bundledWords).map(({ key }) => key)
+}
+
 function* sourceFiles(directory) {
   for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true })) {
     const file = directory + '/' + entry.name
     if (entry.isDirectory()) {
       if (!['node_modules', 'test-fixtures', 'testing'].includes(entry.name)) yield* sourceFiles(file)
+    } else if (file.startsWith('bundled-skills/') || file.startsWith('bundled-catalog/')) {
+      if (!/\.(?:png|webp|onnx)$/i.test(entry.name)) yield file
     } else if (/\.[cm]?[jt]sx?$/.test(entry.name) && !/\.(test|test-support|d)\.[cm]?[jt]sx?$|^browser-check\.mjs$/.test(entry.name)) {
       yield file
     }
@@ -317,6 +327,29 @@ test('only the reviewed site-specific declarations use a site name or historical
   }
   assert.deepEqual(errors, [])
   assert.deepEqual(remaining, [], '请移除不再使用的登记')
+})
+
+test('the bundled skill and catalog scan includes scripts, instructions and data', () => {
+  const files = [...sourceFiles('bundled-skills'), ...sourceFiles('bundled-catalog')]
+  for (const file of ['bundled-skills/xingmang-ai/SKILL.md', 'bundled-skills/xingmang-ai/scripts/mcp-server.mjs',
+    'bundled-catalog/cli-hooks/xingmang-hook.cjs', 'bundled-catalog/curated-extensions.json']) {
+    assert.ok(files.includes(file), file)
+  }
+  for (const [file, text] of [
+    ['examples.md', '旧站'], ['entries.json', '{"path":"api-account"}'],
+    ['help.txt', 'xingmang-manager-api solov-api'], ['links.mjs', "const url = 'https://api-' + 'direct.solov.cc'"],
+    ['help.md', 'https://work.weixin.qq.com/kfid/kfcffe6f62fdaa0ccf4'],
+  ]) assert.ok(bundledUses(file, text).length, file)
+})
+
+test('the default bundled skills and catalog never mention the other site', () => {
+  const hits = []
+  for (const directory of ['bundled-skills', 'bundled-catalog']) {
+    for (const file of sourceFiles(directory)) {
+      hits.push(...bundledUses(file, fs.readFileSync(path.join(root, file), 'utf8')))
+    }
+  }
+  assert.deepEqual(hits, [])
 })
 
 test('shared user release notes never name the other site', () => {
