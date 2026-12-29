@@ -75,7 +75,7 @@ function ChooseStep({ sampleDay, state, connecting, onChoose }: ChooseStepProps)
       </div>
       {connecting ? <small role="status">正在连接 {mailProviderNames[connecting]}</small> : <small>Outlook 与企业邮箱即将支持</small>}
       <div className="mail-card mail-sample" aria-hidden="true">
-        <div className="mail-banner"><div><b>{sampleDay.monthDay}</b><span>{sampleDay.weekday}</span></div><h1>23 封新邮件，3 封待回复</h1></div>
+        <div className="mail-banner"><div><b>{sampleDay.monthDay}</b><span>{sampleDay.weekday}</span><strong>示例</strong></div><h1>23 封新邮件，3 封待回复</h1></div>
         <div className="mail-list">
           {samples.map(({ letter, color, title, name, when, urgent }) => (
             <div key={name} className="mail-entry">
@@ -103,7 +103,7 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   const { providerId, mailboxId } = view
   const guide = credentialGuides[providerId]
   const name = mailProviderNames[providerId]
-  const [address, setAddress] = useState(() => findMailOwner(misplacedAddress) === providerId ? misplacedAddress : '')
+  const [address, setAddress] = useState(() => findMailOwner(misplacedAddress) === providerId ? misplacedAddress : data.initialAddress ?? '')
   const [confirmedGoogleAddress, setConfirmedGoogleAddress] = useState<string>()
   const [addressPhase, setAddressPhase] = useState<'typing' | 'finished'>('finished')
   const askGoogle = confirmedGoogleAddress !== address && needsGoogleConfirmation(providerId, address, addressPhase)
@@ -117,6 +117,7 @@ function CredentialStep({ data, view, actions, onView, notify, misplacedAddress,
   const credentialInput = useRef<HTMLInputElement>(null)
   const addressInput = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
+  useEffect(() => { actions.rememberAddress?.(address) }, [actions, address])
   useEffect(() => {
     alive.current = true
     const input = address === '' ? addressInput : credentialInput

@@ -18,6 +18,7 @@ export type MailView =
 
 /** 改设置的几个等存好了（或没存成）才算完；没存成的提示由接数据的那一层给。 */
 export interface MailActions {
+  rememberAddress?(address: string): void
   /** 本次提交可能在本页就被拦下，仍要收掉上一次的结果。 */
   clearConnectionFailure?(): void
   connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ConnectResult>
@@ -51,6 +52,7 @@ export interface MailActions {
 
 export interface MailData {
   readonly state: MailAppState
+  readonly initialAddress?: string
   readonly connecting?: MailProviderId | null
   readonly connectionFailure?: string | null
   readonly connectionCheck?: { readonly failure: string | null; reload(): void }

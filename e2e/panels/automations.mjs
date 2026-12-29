@@ -33,6 +33,12 @@ function installFakeHost() {
             getOverview: async () => {
               if (window.newerFile) return refuse('STORAGE_NEWER', '自动任务由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。')
               const { sampleOverview, emptyOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+              if (window.monthEndPlan) {
+                const january = new Date(2027, 0, 31, 20)
+                const next = Date.now() < january.getTime() ? january : new Date(2027, 1, 28, 20)
+                const task = { ...sampleOverview.tasks[0], schedule: { frequency: 'monthly', day: 31, time: '20:00' }, nextRunAt: next.toISOString() }
+                return ok({ ...emptyOverview, tasks: [task] })
+              }
               if (!window.missingTools && !window.toolProblems) return ok(sampleOverview)
               const aiOptions = sampleOverview.aiOptions.slice(0, 3).map((tool, index) => ({
                 ...tool, available: false,
@@ -375,6 +381,46 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await open.click()
     assert.equal(await content.inputValue(), sentence.repeat(2))
+  }))
+
+  check('an open task card rereads the next month-end time without running the task', (shared) => withHost(shared, async (page, entry) => {
+    const time = await page.evaluate(() => {
+      window.monthEndPlan = true
+      return new Date(2027, 0, 31, 19, 59).getTime()
+    })
+    await page.clock.install({ time })
+    await entry.click()
+    const card = page.locator('.automations-card')
+    await card.getByText('下次计划 1 月 31 日 20:00').waitFor()
+    await page.clock.fastForward(65_000)
+    await card.getByText('下次计划 2 月 28 日 20:00').waitFor()
+    assert.equal(await page.evaluate(() => !!(window.triedToCreate || window.triedToRun)), false)
+  }))
+
+  check('the AI picker offers installation before submission and keeps the new task on return', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => { window.missingTools = true })
+    await entry.click()
+    await page.locator('.automations-empty').getByRole('button', { name: '新建任务' }).click()
+    const editor = page.getByRole('dialog', { name: '新建任务' })
+    const title = editor.getByRole('textbox', { name: '任务名称' })
+    const content = editor.getByRole('textbox', { name: '任务内容' })
+    await title.fill('月末整理')
+    await content.fill('列出待处理的订单')
+    await editor.getByRole('button', { name: '暂无可用 AI' }).click()
+    const menu = page.getByRole('menu', { name: '暂无可用 AI' })
+    await menu.waitFor()
+    const install = menu.getByRole('menuitem', { name: '去安装' })
+    assert.equal(await install.count(), 1)
+    await install.click()
+    await page.locator('.agents-page').waitFor()
+    await page.evaluate(() => { window.missingTools = false })
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    await editor.getByText('已恢复未完成的内容').waitFor()
+    assert.equal(await title.inputValue(), '月末整理')
+    assert.equal(await content.inputValue(), '列出待处理的订单')
+    assert.equal(await page.evaluate(() => !!(window.triedToCreate || window.triedToRun)), false)
   }))
 
   check('the empty state opens the editor and the install link keeps the draft without creating a task', (shared) => withHost(shared, async (page, entry) => {

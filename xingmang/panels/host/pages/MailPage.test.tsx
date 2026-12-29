@@ -228,6 +228,42 @@ describe('mail controller', () => {
     }
   })
 
+  it('keeps an unfinished address for this account and form only, including during a failed connection', async () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const request = delayed()
+    const before = createFixture({ connectMailbox: request.read }, state)
+    await before.settle()
+    before.controller.show({ screen: 'setup', step: 'credential', providerId: 'qq', from: 'setup' })
+    before.controller.actions.rememberAddress?.('draft@qq.com')
+    const connecting = before.controller.actions.connect({ providerId: 'qq', address: 'draft@qq.com', credential: 'mock-code' })
+    before.stop()
+    const back = createFixture({}, state, before.memory)
+    await back.settle()
+    expect(back.memory.addressDraft).toBe('draft@qq.com')
+    expect(JSON.stringify(back.memory)).not.toContain('mock-code')
+    expect(createMailPageMemory().addressDraft).toBeUndefined()
+    back.controller.actions.rememberAddress?.('new@qq.com')
+    request.finish(fail('CREDENTIAL_REJECTED', '授权码不正确'))
+    await connecting
+    expect(back.memory.addressDraft).toBe('new@qq.com')
+    back.controller.show({ screen: 'setup', step: 'credential', providerId: 'gmail', from: 'setup' })
+    expect(back.memory.addressDraft).toBeUndefined()
+    back.stop()
+  })
+
+  it('forgets a connection draft after success, including when the form is no longer mounted', async () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const fixture = createFixture({}, state)
+    await fixture.settle()
+    fixture.controller.show({ screen: 'setup', step: 'credential', providerId: 'qq', from: 'setup' })
+    fixture.controller.actions.rememberAddress?.('draft@qq.com')
+    expect(fixture.memory.addressDraft).toBe('draft@qq.com')
+    const connecting = fixture.controller.actions.connect({ providerId: 'qq', address: 'draft@qq.com', credential: 'mock-code' })
+    fixture.stop()
+    await connecting
+    expect(fixture.memory.addressDraft).toBeUndefined()
+  })
+
   it('keeps a first connection with its account and rejects another submit from a new controller', async () => {
     const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
     const input = { providerId: 'gmail', address: 'lin@gmail.com', credential: 'abcdefghijklmnop' } as const

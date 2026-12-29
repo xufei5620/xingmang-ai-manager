@@ -6,7 +6,7 @@ import { emptyOverview, sampleOverview } from '../../fixtures/automations'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
 import { createInitialHostState } from '../host-state'
-import { watchAutomations } from './AutomationsPage'
+import { expiredPlanAt, watchAutomations } from './AutomationsPage'
 
 type OverviewReply = Awaited<ReturnType<AutomationDomainService['getOverview']>>
 
@@ -45,6 +45,20 @@ function createSource() {
 }
 
 describe('automations host page', () => {
+  it('only asks for a fresh schedule once an active plan reaches its local time', () => {
+    const slot = new Date(2028, 1, 29, 20)
+    const task = { ...sampleOverview.tasks[0], nextRunAt: slot.toISOString() }
+    const overview = { ...emptyOverview, tasks: [task] }
+    expect(expiredPlanAt(overview, new Date(slot.getTime() - 1))).toBeNull()
+    expect(expiredPlanAt(overview, slot)).toBe(task.nextRunAt)
+    expect(expiredPlanAt(overview, new Date(slot.getTime() + 30_000))).toBe(task.nextRunAt)
+    expect(expiredPlanAt({ ...emptyOverview, tasks: [
+      { ...task, enabled: false },
+      { ...task, pause: { id: 'pause', reason: 'ran-too-long' } },
+      { ...task, nextRunAt: null },
+    ] }, slot)).toBeNull()
+  })
+
   it('retries a stuck first read once on the page without letting the first reply roll it back', async () => {
     vi.useFakeTimers()
     const first = createSource()

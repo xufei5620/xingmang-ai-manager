@@ -83,7 +83,7 @@ function localTime(date: Date): string {
 export function describeNextRun(task: AutomationTaskView, now: Date): string {
   if (!task.enabled) return '已停用'
   const date = task.nextRunAt && new Date(task.nextRunAt)
-  if (!date || Number.isNaN(date.getTime())) return '下次时间待确认'
+  if (!date || Number.isNaN(date.getTime()) || date <= now) return '下次时间待确认'
   return `下次计划 ${calendarDate(date, now)} ${localTime(date)}`
 }
 
@@ -313,22 +313,27 @@ function describeUnavailableAi({ displayName, unavailableReason }: AutomationAiO
   return { action: null, text: `${displayName} ${noModel ? '在当前账号下没有可用模型' : reason}` }
 }
 
+/** 选择 AI 时可能还没填内容，安装入口和提交时的提示用同一份判断。 */
+export function findToolProblem(options: ReadonlyArray<AutomationAiOption>): { field: 'install' | 'tools'; text: string } | null {
+  if (!options.length || options.some(({ available }) => available)) return null
+  const problems = options.map(describeUnavailableAi)
+  if (problems.every(({ action }) => action === 'install')) {
+    const names = options.map(({ displayName }) => displayName)
+    const tools = names.length === 1 ? names[0] : `${names.slice(0, -1).join('、')} 或 ${names.at(-1)} 中的一个`
+    return { field: 'install', text: `请先安装 ${tools}` }
+  }
+  return {
+    field: problems.some(({ action }) => action !== null) ? 'install' : 'tools',
+    text: problems.map(({ text }) => text).join('\n'),
+  }
+}
+
 /** 不能保存、不能试运行时，提示客户缺什么。 */
 export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai' | 'install' | 'tools'; text: string } | null {
   if (!draft.content.trim()) return { field: 'content', text: '请输入任务内容' }
   if (!options.length) return { field: 'ai', text: '暂时没有可用的 AI，请稍后重试' }
-  if (!options.some(({ available }) => available)) {
-    const problems = options.map(describeUnavailableAi)
-    if (problems.every(({ action }) => action === 'install')) {
-      const names = options.map(({ displayName }) => displayName)
-      const tools = names.length === 1 ? names[0] : `${names.slice(0, -1).join('、')} 或 ${names.at(-1)} 中的一个`
-      return { field: 'install', text: `请先安装 ${tools}` }
-    }
-    return {
-      field: problems.some(({ action }) => action !== null) ? 'install' : 'tools',
-      text: problems.map(({ text }) => text).join('\n'),
-    }
-  }
+  const problem = findToolProblem(options)
+  if (problem) return problem
   const ai = findAi(options, draft.providerId)
   if (!ai) return { field: 'ai', text: '请选择 AI' }
   if (!ai.available) return { field: 'ai', text: ai.unavailableReason ?? `${ai.displayName} 暂不可用` }
