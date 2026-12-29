@@ -393,7 +393,7 @@ export default function register({ check, open, visit }) {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await visitFailedPlan(page, shared)
+      await visitTeamwork(page, shared)
       await page.evaluate(async () => {
         const { teamwork, taskRollback } = window.xingmangUi.domains.forSession()
         const team = (await teamwork.getByConversation()).data

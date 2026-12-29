@@ -43,6 +43,7 @@ export function createDomainFixture<TService extends object>(options: {
     billing: {} as never,
     support: {} as never,
     nativeChat: null,
+    resolveConversationWorkspace: undefined,
     whenChatReady: async () => undefined,
     hostedChats: () => null,
     unattendedModel: () => null,

@@ -149,7 +149,7 @@ export interface UiServicesHostOptions {
   readonly billingAdapterFactory?: (options: BillingAdapterOptions) => ReturnType<typeof createBillingAdapter>
   readonly registerBridge?: typeof registerUiBridgeHandlers
   /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
-  readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing'>
+  readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing' | 'resolveConversationWorkspace'>
   readonly createDomains?: typeof createUiDomainsHost
 }
 
