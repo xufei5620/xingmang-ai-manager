@@ -37,7 +37,7 @@ export function LocalIssueCard({ issue, fixing, onFix, onOpenDiagnosis }: LocalI
   return (
     <div className="page-card help-local-issue" role="status">
       <span className="help-local-icon"><Icon name="scan-search" size={21} /></span>
-      <div><small>本机检测</small><b>{issue.title}</b></div>
+      <div><small>本机检测</small><b>{issue.title}</b>{issue.fixable && <small>{issue.remedy}</small>}</div>
       {!issue.fixable
         ? <Button onClick={onOpenDiagnosis}>查看处理方法</Button>
         : fixing ? <WorkingLabel>正在修复</WorkingLabel> : <Button variant="primary" onClick={onFix}>立即修复</Button>}

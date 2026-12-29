@@ -17,6 +17,120 @@ function article(id: string): HelpArticle {
 }
 
 describe('help content', () => {
+  it('points to the canvas library and the location selected during export', () => {
+    const steps = article('image-location').steps
+    expect(steps[0]?.text).toMatch(/无限画布.*我的素材/)
+    expect(steps[0]?.action).toEqual({ label: '无限画布', target: 'canvas' })
+    expect(steps[1]?.text).toMatch(/下载.*选择.*位置/)
+    expect(steps.map(({ text }) => text).join(' ')).not.toContain('“图片”文件夹')
+  })
+
+  it('does not promise how many minutes a payment takes to arrive', () => {
+    expect(article('payment').steps[0]?.text).toContain('通常很快到账')
+    expect(helpArticles.flatMap(({ steps }) => steps).map(({ text }) => text).join('\n')).not.toMatch(/分钟内?到账/)
+  })
+
+  it('directs usage questions to individual requests, not a conversation rollup', () => {
+    const text = article('usage').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/使用记录.*请求编号.*扣费方式/)
+    expect(text).not.toContain('按对话汇总')
+  })
+
+  it('uses actual installation, download and diagnostic controls', () => {
+    const steps = article('tool-install').steps
+    expect(steps.map(({ text, action }) => text + action?.label).join('')).not.toMatch(/选择安装位置|其他磁盘|2 GB|自动补全/)
+    expect(steps[0]?.action).toEqual({ label: 'AI 智能体', target: 'agents' })
+    expect(steps[1]?.action?.target).toBe('network-settings')
+  })
+
+  it('only suggests reinstalling when the managed tool offers that command', () => {
+    expect(article('tool-crash').steps[1]?.text).toMatch(/三个点.*部分.*重新安装/)
+    expect(article('antivirus').steps.at(-1)?.text).toMatch(/“重试”.*“安装”/)
+    expect(article('antivirus').steps.map(({ text }) => text).join('')).not.toContain('添加到信任区')
+  })
+
+  it('distinguishes exit-time updates from a successful switch', () => {
+    const text = article('classic').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/等待完成.*继续安装.*仍然退出/)
+    expect(text).toMatch(/退出，下次再安装.*更新后.*切换/)
+    expect(text).toMatch(/重新加载.*取消.*切回并重新启动/)
+  })
+
+  it('explains how to take notes to a new chat when compression is unavailable', () => {
+    const guide = article('context-full')
+    expect(guide.steps[0]?.text).toMatch(/复制.*新建对话.*粘贴/)
+    expect(guide.steps[0]?.text).not.toMatch(/选择携带摘要|压缩并继续/)
+    expect(guide.steps[0]?.action?.target).toBe('new-conversation')
+  })
+
+  it('takes the customer to history without promising cross-tool continuation', () => {
+    const guide = article('native-app')
+    expect(guide.steps[0]?.action?.target).toBe('history')
+    expect(guide.steps[0]?.text).toContain('历史对话')
+    expect(guide.steps[0]?.text).not.toContain('同步写入')
+  })
+
+  it('explains how to make the sales Bot example ready for a trial', () => {
+    const text = article('bots').steps.map(({ text }) => text).join(' ')
+    expect(text).toMatch(/“权限”.*“选择”.*允许访问此文件夹.*发送给 AI 的文件.*勾选.*“试运行”/)
+    expect(search('发送给 AI 的文件')).toContain('bots')
+  })
+
+  it('locates interrupted tasks, files and billable requests in both task guides', () => {
+    const text = article('teamwork').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/右侧.*“文件”/)
+    expect(text).toMatch(/右上角.*“继续”.*所有/)
+    expect(text).toMatch(/没有进展.*“重试”.*再次扣费/)
+    expect(text).toMatch(/“由另一个 AI 检查”默认开启.*按实际用量计费.*关闭/)
+    expect(article('automations').steps.at(-1)?.text).toMatch(/已有进展.*“继续”.*“重试”.*再次扣费/)
+  })
+
+  it('separates stopping a run, disabling a schedule and pending requests', () => {
+    const text = article('automations').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/开关.*排队.*尝试停止.*已发出.*仍可能扣费/)
+    expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
+  })
+
+  it('distinguishes the group stop icon from stopping just one waiting member', () => {
+    const text = article('group-chat').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/方块.*全部停止/)
+    expect(text).toMatch(/待确认.*“停止”只停.*一家/)
+    expect(text).toMatch(/未确认停止.*再次停止/)
+  })
+
+  it('explains what checking a picture can recover before asking again', () => {
+    const text = article('canvas').steps.map(({ text }) => text).join('\n')
+    expect(text).toMatch(/查询结果.*本机.*链接/)
+    expect(text).toMatch(/没找回.*用量明细/)
+    expect(text).toMatch(/重试.*重新生成.*扣费/)
+  })
+
+  it('distinguishes a single retry from the group button and the confirmation dialog', () => {
+    const steps = article('canvas').steps.map(({ text }) => text)
+    expect(steps.find((text) => text.includes('没找回'))).toMatch(/先.*用量明细.*别点其他组/)
+    expect(steps.find((text) => text.includes('“重试”'))).toMatch(/卡片.*“重试”只.*这一张.*全部成功.*标题.*“重新生成”.*整组/)
+    expect(steps.find((text) => text.includes('确认框'))).toMatch(/“重新生成”.*重试一张.*只.*一张.*“先不生成”/)
+  })
+
+  it('warns about replacing the draft before offering prompt editing on the image page only', () => {
+    const steps = article('image-failed').steps.map(({ text }) => text)
+    expect(steps.find((text) => text.includes('“修改描述”'))).toMatch(/“生成图片”页.*先.*复制.*“修改描述”.*原描述.*替换.*输入框/)
+    expect(steps).toContainEqual(expect.stringMatching(/画布.*只有“重试”.*没有“修改描述”/))
+    expect(search('修改描述 输入框')).toContain('image-failed')
+  })
+
+  it('separates possible image charges, recovery and a new paid attempt', () => {
+    const steps = article('image-failed').steps
+    const text = steps.map((step) => step.text).join('\n')
+    expect(text).not.toMatch(/失败不扣费|重新下载/)
+    expect(text).toMatch(/“未扣费”.*“可能已扣费，以用量明细为准”/)
+    expect(text).toMatch(/“结果待核对”.*“查询结果”/)
+    expect(text).toMatch(/“图片没有存下来”.*“重新保存”/)
+    expect(text).toMatch(/“重试”.*重新生成.*扣费/)
+    expect(steps.some(({ action }) => action?.target === 'usage')).toBe(true)
+    expect(steps.flatMap(({ action }) => action ? [action.target] : [])).toEqual(['usage'])
+  })
+
   it('gives every article a unique id, a known category and at least one step', () => {
     expect(new Set(helpArticles.map(({ id }) => id)).size).toBe(helpArticles.length)
     const known = helpCategories.map(({ id }) => id)
@@ -29,9 +143,19 @@ describe('help content', () => {
 })
 
 describe('findArticles', () => {
+  it('also finds visible steps and actions while keeping title and keyword matches first', () => {
+    expect(search('权限')).toContain('home-chat')
+    expect(search('发送结果未确认')).toEqual(['interrupted', 'home-chat'])
+    expect(search('隐私过滤 立即更新')).toContain('mail-report')
+    expect(search('群聊 未确认停止')).toEqual(['group-chat'])
+    expect(search('没有存下来')).toEqual(expect.arrayContaining(['canvas', 'image-failed']))
+    expect(search('用量明细')[0]).toBe('usage')
+    expect(search('试运行')).toEqual(expect.arrayContaining(['bots', 'automations']))
+  })
+
   it('lists everything or one category when nothing is typed', () => {
     expect(search('')).toHaveLength(helpArticles.length)
-    expect(search('   ', 'network')).toEqual(['offline', 'proxy'])
+    expect(search('   ', 'network')).toEqual(['offline', 'proxy', 'send-logs'])
   })
 
   it('needs every word to match when an exact match exists, ignoring case', () => {
