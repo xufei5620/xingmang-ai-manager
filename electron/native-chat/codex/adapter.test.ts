@@ -54,6 +54,7 @@ async function startMockResponsesUpstream(
 
 function makeAdapterForScenario(options: {
   scenario: FakeCodexScenario
+  platform?: NodeJS.Platform
   userHome?: string
   codexHome?: string
   realApiKey?: string
@@ -82,6 +83,7 @@ function makeAdapterForScenario(options: {
   const adapter = createCodexNativeChatAdapter({
     userHome,
     isPackaged: true,
+    ...(options.platform ? { platform: options.platform, detachedProcessGroup: false } : {}),
     askBeforeEveryWrite: options.askBeforeEveryWrite,
     allowLoopbackUpstream: true,
     stopTimeoutMs: options.stopTimeoutMs ?? 500,
@@ -369,6 +371,52 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(fs.existsSync(path.join(codexHome, 'auth.json'))).toBe(false)
 
     await guard.close()
+  })
+
+  it.each([
+    { platform: 'win32', thread: 'start', source: {} },
+    { platform: 'win32', thread: 'resume', source: { nativeSessionId: 'thr_existing' } },
+    { platform: 'win32', thread: 'fork', source: { forkFromNativeSessionId: 'thr_existing' } },
+    { platform: 'darwin', thread: 'start', source: {} },
+    { platform: 'linux', thread: 'start', source: {} },
+  ] as const)('keeps Windows text encoding advice separate from user input and settings on $platform thread/$thread', async ({ platform, thread, source }) => {
+    // 假工具回报的是真实位置。换着平台跑时不替它解析链接，macOS 的临时目录要先换成真实位置。
+    const projectFolder = fs.realpathSync.native(trackTempDir('xm-codex-encoding-'))
+    const codexHome = trackTempDir('xm-codex-home-')
+    const config = 'developer_instructions = "先说结论"\n'
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), config)
+    fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), '用中文回答')
+    const { adapter, logFile } = makeAdapterForScenario({ platform, codexHome, windowsExecutionMode: 'same-user', scenario: {} })
+    const text = '新建 a.txt 和 b.txt，各写一行中文'
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe(event => events.push(event))
+    try {
+      const { nativeSessionId } = await adapter.openOrResumeSession({ ...source, projectFolder, modelId: 'gpt-5', permissionMode: 'ask' })
+      await adapter.sendMessage({ nativeSessionId, requestId: 'write', text, permissionMode: 'ask' })
+      await vi.waitFor(() => expect(events.some(event => event.type === 'turn-completed')).toBe(true))
+      const logs = readJsonLines(logFile)
+      const open = logs.find(line => line.type === `thread/${thread}`)?.params
+      expect(open).toBeDefined()
+      expect(open).not.toHaveProperty('developerInstructions')
+      expect(open).not.toHaveProperty('config.developer_instructions')
+      const turn = logs.find(line => line.type === 'turn/start')?.params
+      expect(turn).toMatchObject({ input: [{ type: 'text', text, text_elements: [] }] })
+      if (platform === 'win32') {
+        expect(logs.find(line => line.type === 'initialize')?.params).toMatchObject({ capabilities: { experimentalApi: true } })
+        expect(turn).toMatchObject({
+          additionalContext: {
+            xingmang_windows_text_files: { kind: 'application', value: expect.stringMatching(/apply_patch.*-Encoding UTF8/) },
+          },
+        })
+      } else {
+        expect(turn).not.toHaveProperty('additionalContext')
+      }
+      expect(JSON.stringify(events)).not.toContain('-Encoding UTF8')
+      expect(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')).toBe(config)
+      expect(fs.readFileSync(path.join(codexHome, 'AGENTS.md'), 'utf8')).toBe('用中文回答')
+    } finally {
+      await adapter.close()
+    }
   })
 
   describe('skills chosen for a message', () => {

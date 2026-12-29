@@ -22,7 +22,9 @@ export interface BoardNode {
   durationLabel?: string
   /** 所在的分组。 */
   groupId?: string
-  state?: 'planned' | 'running' | 'failed' | 'unconfirmed'
+  state?: 'planned' | 'queued' | 'running' | 'cancelled' | 'failed' | 'unconfirmed'
+  /** 存档把排队和已提交都记作 running，读到生成记录后才能分清。 */
+  awaitingTurn?: true
   /** 没做成时扣没扣费。只拿来显示，不存进工程。 */
   charge?: ChargeState
   /** 图已经做好、扣过费，只是没存进素材文件夹。跟着生成记录走，不存进工程。 */
@@ -110,7 +112,7 @@ export interface SavedBoardNode {
   assetId?: string
   durationLabel?: string
   groupId?: string
-  state?: NonNullable<BoardNode['state']>
+  state?: Exclude<BoardNode['state'], 'queued' | 'cancelled'>
   operationId?: string
 }
 
@@ -119,12 +121,19 @@ export interface SavedBoardDocument {
   edges: BoardEdge[]
 }
 
+/** 旧版也要能打开。是否仍能取消只认这次读到的生成记录，不沿用上次关窗时的排队状态。 */
+export function savedNodeState(state: BoardNode['state']): SavedBoardNode['state'] {
+  if (state === 'queued') return 'running'
+  if (state === 'cancelled') return 'failed'
+  return state
+}
+
 /** 交给主程序存盘的样子。图片地址、扣没扣费只拿来显示，带上了主程序整份不收。 */
 export function savedDocument({ nodes, edges }: BoardDocument): SavedBoardDocument {
   return {
     nodes: nodes.map(({ id, kind, title, x, y, width, height, text, assetId, durationLabel, groupId, state, operationId }) => ({
       id, kind, title: limitText(title, maximumTitle), x, y, width, height,
-      ...(text !== undefined && { text: limitText(text) }), ...(assetId && { assetId }), ...(durationLabel && { durationLabel }), ...(groupId && { groupId }), ...(state && { state }), ...(operationId && { operationId }),
+      ...(text !== undefined && { text: limitText(text) }), ...(assetId && { assetId }), ...(durationLabel && { durationLabel }), ...(groupId && { groupId }), ...(state && { state: savedNodeState(state) }), ...(operationId && { operationId }),
     })),
     edges: edges.map(({ id, from, to }) => ({ id, from, to })),
   }
@@ -173,13 +182,13 @@ export function zoomAt(view: BoardView, point: Point, factor: number): BoardView
   return { scale, x: point.x - anchor.x * scale, y: point.y - anchor.y * scale }
 }
 
-/** 把内容放进看得见的那一块，最多放到原来的大小。 */
-export function fitView(nodes: ReadonlyArray<BoardNode>, viewport: { width: number; height: number }, insets: Insets): BoardView {
+/** 把内容放进看得见的那一块，默认最多放到原来的大小。 */
+export function fitView(nodes: ReadonlyArray<BoardNode>, viewport: { width: number; height: number }, insets: Insets, limit = 1): BoardView {
   const bounds = boundsOf(nodes)
   const width = Math.max(120, viewport.width - insets.left - insets.right)
   const height = Math.max(120, viewport.height - insets.top - insets.bottom)
   if (!bounds) return { x: insets.left + width / 2, y: insets.top + height / 2, scale: 1 }
-  const scale = clampScale(Math.min(1, width / bounds.width, height / bounds.height))
+  const scale = clampScale(Math.min(limit, width / bounds.width, height / bounds.height))
   return {
     scale,
     x: insets.left + (width - bounds.width * scale) / 2 - bounds.x * scale,
@@ -271,13 +280,43 @@ function reaches(edges: ReadonlyArray<BoardEdge>, start: string, target: string)
   return false
 }
 
-export function canConnect(document: BoardDocument, from: string, to: string): boolean {
-  if (document.edges.length >= maximumEdges) return false
+/** 容差按屏幕像素算。格子靠得近时先看距离，相同才取画在上面的那一格。 */
+export function connectionTarget(nodes: ReadonlyArray<BoardNode>, at: Point, scale: number, fromId?: string): BoardNode | undefined {
+  let nearest: BoardNode | undefined
+  let group: BoardNode | undefined
+  let distance = 12 / scale
+  for (const node of nodes) {
+    const dx = Math.max(node.x - at.x, 0, at.x - node.x - node.width)
+    const dy = Math.max(node.y - at.y, 0, at.y - node.y - titleHeight - node.height)
+    if (node.kind === 'group') {
+      if (dx === 0 && dy === 0) group = node
+      continue
+    }
+    const gap = Math.hypot(dx, dy)
+    // 起点只认框内，避免它抢走窄缝里的连线。拖回框内仍走自连提示。
+    if (node.id === fromId && gap > 0) continue
+    if (gap <= distance) {
+      nearest = node
+      distance = gap
+    }
+  }
+  return nearest ?? group
+}
+
+export function connectionProblem(document: BoardDocument, from: string, to: string): string | undefined {
+  if (document.edges.length >= maximumEdges) return `一张画布最多连 ${maximumEdges} 条线，请先删除一些连线`
   const source = document.nodes.find(({ id }) => id === from)
   const target = document.nodes.find(({ id }) => id === to)
-  if (!source || !target || source.kind === 'group' || target.kind === 'group') return false
-  if (document.edges.some((edge) => edge.from === from && edge.to === to)) return false
-  return !reaches(document.edges, to, from)
+  if (!source || !target) return '格子已不在画布上'
+  if (source.kind === 'group' || target.kind === 'group') return '不能连接分组，请拖到组里的格子上'
+  if (from === to) return '不能连接自己，请拖到另一个格子上'
+  if (document.edges.some((edge) => edge.from === from && edge.to === to)) return '这两个格子已经连过了'
+  if (reaches(document.edges, to, from)) return '这样连会绕圈，请换一个格子'
+  return undefined
+}
+
+export function canConnect(document: BoardDocument, from: string, to: string): boolean {
+  return connectionProblem(document, from, to) === undefined
 }
 
 export function connect(document: BoardDocument, id: string, from: string, to: string): BoardDocument {
@@ -324,6 +363,7 @@ export function pasteNodes(document: BoardDocument, clip: BoardDocument, offset:
     groupId: node.groupId === undefined ? undefined : renamed.get(node.groupId) ?? (groups.has(node.groupId) ? node.groupId : undefined),
     // 复制出来的只是图，那次还没查清的生成仍归原来那一格。
     state: undefined,
+    awaitingTurn: undefined,
     charge: undefined,
     operationId: undefined,
   }))
@@ -378,7 +418,7 @@ function isEmptyPicture(node: BoardNode | undefined): boolean {
 
 /** 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。 */
 function canFill(node: BoardNode | undefined): boolean {
-  return isEmptyPicture(node) && node?.state !== 'running' && node?.state !== 'unconfirmed'
+  return isEmptyPicture(node) && node?.state !== 'queued' && node?.state !== 'running' && node?.state !== 'unconfirmed'
 }
 
 /** 前面几张放得下。放进选中的空格子的那一张不多占地方。 */
@@ -433,6 +473,43 @@ export function placeText(document: BoardDocument, id: string, text: string, cen
   const width = text.length > 40 ? 260 : 200
   const node = createNode('text', id, center, { text, width, height: Math.max(defaultSizes.text.height, textHeight(text, width)) })
   return addNodes(document, [{ ...node, ...freeSpot(document.nodes, nodeRect(node)) }], [])
+}
+
+/** 新格先在眼前找空处。按每个格子的上下沿试一行，行内从左往右找离中心最近的空档。 */
+export function positionNewNode(nodes: ReadonlyArray<BoardNode>, node: BoardNode, visible: Rect): BoardNode {
+  const rect = nodeRect(node)
+  const left = Math.ceil(visible.x)
+  const top = Math.ceil(visible.y)
+  const right = Math.floor(visible.x + visible.width - rect.width)
+  const bottom = Math.floor(visible.y + visible.height - rect.height)
+  const others = nodes.filter(({ kind }) => kind !== 'group').map(nodeRect).sort((a, b) => a.x - b.x)
+  // 窗口小的时候宁可少留空隙，也别把新格挤到画面外。
+  for (const gap of [pictureGap, 0]) {
+    const rows = new Set([rect.y, top, bottom])
+    for (const other of others) {
+      rows.add(Math.ceil(other.y + other.height + gap))
+      rows.add(Math.floor(other.y - rect.height - gap))
+    }
+    for (const y of [...rows].sort((a, b) => Math.abs(a - rect.y) - Math.abs(b - rect.y))) {
+      if (y < top || y > bottom) continue
+      let start = left
+      let best: number | undefined
+      function consider(end: number) {
+        if (start > end) return
+        const x = Math.min(end, Math.max(start, rect.x))
+        if (best === undefined || Math.abs(x - rect.x) < Math.abs(best - rect.x)) best = x
+      }
+      for (const other of others) {
+        if (other.y >= y + rect.height + gap || other.y + other.height + gap <= y) continue
+        consider(Math.min(right, Math.floor(other.x - rect.width - gap)))
+        start = Math.max(start, Math.ceil(other.x + other.width + gap))
+        if (start > right) break
+      }
+      consider(right)
+      if (best !== undefined) return { ...node, x: best, y }
+    }
+  }
+  return { ...node, ...freeSpot(nodes, rect) }
 }
 
 /** 往下找第一处不压着别的格子的地方。分组是底，压着不算。 */

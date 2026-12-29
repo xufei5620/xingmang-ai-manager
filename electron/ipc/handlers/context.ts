@@ -89,7 +89,7 @@ export interface IpcHandlerContext {
    * 装工具之前看一眼当前账号（install-account-gate.ts，yoyo 2026-12-13「不让装」）：没登录、余额为 $0 时抛那两句之一，
    * 记一行是装哪个被拦下的。余额一时读不到照样放行。命令行工具、Codex 桌面端、外部客户端、Antigravity 的安装共用。
    */
-  assertInstallAccount(target: string): Promise<void>
+  assertInstallAccount(target: string, signal?: AbortSignal): Promise<void>
 }
 
 /**
@@ -353,11 +353,11 @@ export function createIpcHandlerContext(
     if (!options.codexRemote) throw new Error('遥控暂未准备好，请稍后再试。')
     return options.codexRemote
   }
-  const assertInstallAccount = async (target: string): Promise<void> => {
+  const assertInstallAccount = async (target: string, signal?: AbortSignal): Promise<void> => {
     const check = options.installAccountCheck
     if (!check) return
     try {
-      await check.assertCanInstall()
+      await check.assertCanInstall(signal)
     } catch (error) {
       if (error instanceof InstallAccountGateError) {
         options.runtimeLog.log('info', 'maintenance', 'install.account-gate.refused', error.gate === 'login' ? '没有登录，这次没装' : '当前账号余额为 $0，这次没装', { target, gate: error.gate })

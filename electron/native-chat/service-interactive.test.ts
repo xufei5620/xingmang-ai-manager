@@ -7,7 +7,7 @@ import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { buildWhitelistedAdapterEvent, createStreamBuffers } from './events'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import * as safeLocal from '../safe-local-data'
-import type { ChatDomainEvent, ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
+import { CHAT_FILE_CHANGE_SCAN_LIMITS, type ChatDomainEvent, type ChatInteractiveResponseInput } from '../ui-bridge/core/chat-contract'
 import type { NativeChatApprovalRequestedEvent, NativeChatQuestionRequestedEvent } from './types'
 import { commandReasons } from './service-interactive-commands'
 import { createNativeChatPrompts } from './service-interactive'
@@ -28,7 +28,7 @@ const question: NativeChatQuestionRequestedEvent = {
   ],
 }
 
-function fixture(options: { unattended?: boolean; plans?: boolean } = {}) {
+function fixture(options: { unattended?: boolean; plans?: boolean; projectPath?: string } = {}) {
   const events: ChatDomainEvent[] = []
   const guard = {
     respondApproval: vi.fn<NativeChatGuard['respondApproval']>(async ({ approvalId, decision }) =>
@@ -696,6 +696,277 @@ describe('native chat interactive prompts', () => {
       expect(incomplete).toMatchObject({ writeTargets: null, approval: {
         complete: false, files: [{ displayName: 'index.html', outsideProjectFolder: true }],
       } })
+    })
+
+    it('shows a single project-relative target for dotted paths and checks it again before consent', async () => {
+      const file = path.join(root, '源码', '测试.ts')
+      fs.mkdirSync(path.dirname(file))
+      fs.writeFileSync(file, 'before')
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'Edit', arguments: { file_path: './源码/./测试.ts', old_string: 'before', new_string: 'after' } })
+      expect(p.pending()).toMatchObject({ approval: { complete: true, files: [{ displayName: '源码/测试.ts', previewDiff: '-before\n+after' }] } })
+      fs.writeFileSync(file, 'another edit')
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+      expect(build('Write', { file_path: './源码/新建/说明.md' }).writeTargets).toEqual([
+        { absolutePath: path.join(root, '源码', '新建', '说明.md'), change: 'create' },
+      ])
+    })
+
+    it('recognises the project and its subfolders with trailing separators and dot segments', () => {
+      const folder = path.join(root, '源码')
+      fs.mkdirSync(folder)
+      const command = { command: 'git status', description: '看状态' }
+      const here = build('commandExecution', { ...command, cwd: root + '/./' })
+      expect(here.approval).toMatchObject({ complete: true, showCommandReasons: [] })
+      expect(here.approval).not.toHaveProperty('folderName')
+      expect(build('bash', { ...command, cwd: root, workdir: '.' }).approval.complete).toBe(true)
+      const nested = build('commandExecution', { ...command, cwd: root + '/./源码/' })
+      expect(nested.approval).toMatchObject({ complete: true, folderName: '源码', showCommandReasons: [] })
+      expect(build('exec_command', { ...command, workdir: './源码/' }).approval).toMatchObject({ complete: true, folderName: '源码' })
+      fs.renameSync(folder, path.join(root, '原目录'))
+      fs.mkdirSync(folder)
+      expect(nested.unchanged()).toBe(false)
+      expect(here.unchanged()).toBe(true)
+    })
+
+    it.runIf(process.platform === 'win32')('verifies drive case, folder case and mixed separators against the original Windows path', () => {
+      const dir = path.join(root, 'Source')
+      const file = path.join(dir, 'File.ts')
+      fs.mkdirSync(dir)
+      fs.writeFileSync(file, 'test')
+      const alias = root.toLowerCase().replaceAll('\\', '/')
+      const edit = build('Edit', { file_path: alias + '/source\\FILE.TS' })
+      expect(edit.approval).toMatchObject({ complete: true, files: [{ displayName: 'Source/File.ts' }] })
+      expect(edit.writeTargets).toEqual([{ absolutePath: file, change: 'modify' }])
+      expect(build('bash', { command: 'git status', cwd: alias + '/' }).approval.complete).toBe(true)
+      expect(build('bash', { command: 'git status', cwd: alias + '/source\\' }).approval).toMatchObject({ complete: true, folderName: 'Source' })
+      expect(build('Write', { file_path: alias + '/source/New.ts' }).writeTargets).toEqual([{ absolutePath: path.join(dir, 'New.ts'), change: 'create' }])
+      const change = (name: string) => ({ path: name, kind: { type: 'update' } })
+      expect(build('fileChange', { changes: [change(file), change('./source/FILE.ts')] }).approval.complete).toBe(false)
+      expect(edit.unchanged()).toBe(true)
+      fs.renameSync(dir, path.join(root, 'original'))
+      fs.symlinkSync(path.join(root, 'original'), dir, 'junction')
+      expect(edit.unchanged()).toBe(false)
+    })
+
+    it('uses the filesystem to decide whether Unicode spellings refer to the same place', () => {
+      const folder = path.join(root, '资料é')
+      fs.mkdirSync(folder)
+      const file = path.join(folder, '说明é.md')
+      fs.writeFileSync(file, 'one')
+      const alternate = path.join(root, '资料e\u0301', '说明e\u0301.md')
+      const same = fs.existsSync(alternate)
+      const edit = build('Edit', { file_path: alternate })
+      expect(edit.approval.complete).toBe(same)
+      expect(build('bash', { command: 'git status', cwd: path.dirname(alternate) + '/' }).approval.complete).toBe(same)
+      if (same) {
+        expect(edit.writeTargets?.[0].absolutePath).toBe(fs.realpathSync.native(file))
+      } else {
+        fs.mkdirSync(path.dirname(alternate))
+        fs.writeFileSync(alternate, 'two')
+        expect(build('Edit', { file_path: alternate }).writeTargets).toEqual([{ absolutePath: alternate, change: 'modify' }])
+      }
+    })
+
+    it('does not mistake a neighbouring project for a spelling of this one', () => {
+      const selected = path.join(root, '项目é')
+      const alternate = path.join(root, '项目e\u0301')
+      fs.mkdirSync(selected)
+      const same = fs.existsSync(alternate)
+      if (!same) fs.mkdirSync(alternate)
+      const file = path.join(alternate, 'test.txt')
+      fs.writeFileSync(file, 'text')
+      for (const [toolName, args] of [
+        ['Edit', { file_path: file }], ['Write', { file_path: path.join(alternate, 'new.txt') }],
+        ['bash', { command: 'git status', cwd: alternate }],
+      ] as const) {
+        const result = buildNativeApproval({ ...permission, toolName, arguments: args }, selected)
+        expect(result.approval.complete).toBe(same)
+        if (toolName !== 'bash') expect(result.approval.files.some(item => item.outsideProjectFolder)).toBe(false)
+      }
+    })
+
+    it('does not infer an outside write from case or Unicode spelling when the target cannot be verified', () => {
+      const project = path.join(root, 'Résumé', 'Data')
+      const alternate = path.join(root, 're\u0301sume\u0301', 'DATA')
+      for (const folder of [project.toUpperCase(), alternate]) {
+        const file = path.join(folder, 'report.txt')
+        for (const [toolName, args] of [
+          ['Edit', { file_path: file }],
+          ['fileChange', { changes: [{ path: 'old.txt', kind: { type: 'update', move_path: file } }] }],
+          ['apply_patch', { input: '*** Begin Patch\n*** Update File: ' + file + '\n@@\n-old\n+new\n*** End Patch' }],
+        ] as const) {
+          expect(buildNativeApproval({ ...permission, toolName, arguments: args }, project)).toMatchObject({
+            writeTargets: null, fileChanges: null, approval: { complete: false, files: [], showCommandReasons: [] },
+          })
+        }
+      }
+      const other = path.join(path.dirname(alternate), 'Elsewhere', 'report.txt')
+      expect(buildNativeApproval({ ...permission, toolName: 'Write', arguments: { file_path: other } }, project).approval)
+        .toMatchObject({ complete: false, files: [{ displayName: 'report.txt', outsideProjectFolder: true }] })
+    })
+
+    it('approves only a single existing notebook and sends the original decision once', async () => {
+      const file = path.join(root, '示例.ipynb')
+      fs.writeFileSync(file, '{"cells":[]}')
+      const args = { notebook_path: file, new_source: 'print(1)', cell_type: 'code', edit_mode: 'insert' }
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'NotebookEdit', arguments: args })
+      expect(p.pending()).toMatchObject({ approval: {
+        kind: 'edit-file', complete: true, aiPurpose: '在笔记本开头插入一格', files: [{ displayName: '示例.ipynb', previewDiff: '+print(1)' }],
+      } })
+      expect(JSON.stringify(p.pending())).not.toContain(JSON.stringify(root).slice(1, -1))
+      const allow = p.allow()
+      expect(await p.respond(allow)).toMatchObject({ ok: true })
+      expect(await p.respond(allow)).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision: 'allow-once' }))
+      fs.writeFileSync(file, JSON.stringify({ cells: [{ id: 'cell-1', source: 'print(1)' }] }))
+      const replace = build('NotebookEdit', { notebook_path: file, cell_id: 'cell-1', new_source: '[REDACTED]' })
+      expect(replace.writeTargets).toEqual([{ absolutePath: file, change: 'modify' }])
+      expect(replace.approval.files[0].previewDiff).toBe(' 替换第 1 格\n-print(1)\n+（已隐藏）')
+      expect(replace.approval.files[0]).not.toHaveProperty('previewDiffTruncated')
+      const long = build('NotebookEdit', { ...args, new_source: 'x\n'.repeat(5000) })
+      expect(long.approval.files[0]).toMatchObject({ previewDiffTruncated: true })
+      const remove = build('NotebookEdit', { ...args, edit_mode: 'delete', cell_id: 'cell-1', new_source: '' })
+      expect(remove.approval).toMatchObject({ kind: 'edit-file', complete: true, aiPurpose: expect.stringContaining('删除') })
+      expect(remove.approval.files[0].previewDiff).toBe(' 删除第 1 格\n-print(1)')
+      fs.writeFileSync(file, 'changed')
+      expect(replace.unchanged()).toBe(false)
+    })
+
+    it.each(['delete', 'replace'])('identifies the old cell on both the card and the expanded %s preview', edit_mode => {
+      const file = path.join(root, 'notes.ipynb')
+      fs.writeFileSync(file, JSON.stringify({ cells: [
+        { id: 'first', source: ['甲', '开头\r\n', '甲第二行\n', '尾部'], outputs: ['未公开的结果'] },
+        { id: 'second', source: '乙开头\n乙第二行' },
+      ] }))
+      for (const [cell_id, position, label, other] of [['first', 1, '甲', '乙'], ['second', 2, '乙', '甲']] as const) {
+        const new_source = edit_mode === 'replace' ? '相同的新内容' : ''
+        const { approval } = build('NotebookEdit', { notebook_path: file, cell_id, edit_mode, new_source })
+        const title = (edit_mode === 'delete' ? '删除' : '替换') + '第 ' + position + ' 格'
+        expect(approval.complete).toBe(true)
+        expect(approval.aiPurpose).toContain(title)
+        expect(approval.aiPurpose).toContain(label + '开头')
+        expect(approval.aiPurpose).toContain(label + '第二行')
+        expect(approval.files[0].previewDiff).toBe(' ' + title + '\n-' + label + '开头\n-' + label + '第二行' + (new_source ? '\n+' + new_source : ''))
+        expect(!!approval.files[0].previewDiffTruncated).toBe(position === 1)
+        expect(JSON.stringify(approval)).not.toContain(other)
+        expect(JSON.stringify(approval)).not.toMatch(/尾部|未公开的结果/)
+      }
+    })
+
+    it('names the insertion point and withholds consent if the notebook changes while waiting', async () => {
+      const file = path.join(root, 'notes.ipynb')
+      const cells = [{ id: 'a', source: 'before' }, { id: 'b', source: 'after' }]
+      fs.writeFileSync(file, JSON.stringify({ cells }))
+      const args = { notebook_path: file, edit_mode: 'insert', cell_type: 'markdown', cell_id: 'b', new_source: '新标题' }
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'NotebookEdit', arguments: args })
+      expect(p.pending()).toMatchObject({ approval: {
+        complete: true, aiPurpose: '在第 2 格后插入一格', files: [{ previewDiff: ' 在第 2 格后插入一格\n+新标题' }],
+      } })
+      fs.writeFileSync(file, JSON.stringify({ cells: cells.reverse() }))
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    })
+
+    it('only allows refusal for a missing or ambiguous cell and an unreadable notebook', async () => {
+      const file = path.join(root, 'notes.ipynb')
+      const cell = { id: 'target', source: 'ordinary text' }
+      const valid = JSON.stringify({ cells: [cell] })
+      for (const [text, cell_id] of [
+        [valid, undefined], [valid, 'absent'], [valid, 'TARGET'], ['{', 'target'], ['{}', 'target'],
+        [JSON.stringify({ cells: [cell, cell] }), 'target'], [JSON.stringify({ cells: [null, cell] }), 'target'],
+        [JSON.stringify({ cells: [{ ...cell, source: ['x', null] }] }), 'target'],
+      ] as const) {
+        fs.writeFileSync(file, text)
+        for (const edit_mode of ['delete', 'replace', 'insert']) {
+          if (!cell_id && edit_mode === 'insert') continue
+          const args = { notebook_path: file, cell_id, edit_mode, cell_type: 'code', new_source: '' }
+          const p = fixture({ projectPath: root })
+          p.add({ ...permission, toolName: 'NotebookEdit', arguments: args })
+          expect(build('NotebookEdit', args)).toMatchObject({ approval: { complete: false }, writeTargets: null, fileChanges: null })
+          expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+          expect(p.guard.respondApproval).not.toHaveBeenCalled()
+          expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+        }
+      }
+    })
+
+    it('never approves a notebook outside the preview budget or with undecodable cell text', () => {
+      const file = path.join(root, 'notes.ipynb')
+      const args = { notebook_path: file, cell_id: 'one', new_source: 'replacement' }
+      const notebook = JSON.stringify({ cells: [{ id: 'one', source: 'old' }] })
+      const invalid = Buffer.from(notebook)
+      invalid[invalid.indexOf('old')] = 0xff
+      for (const data of [notebook + ' '.repeat(CHAT_FILE_CHANGE_SCAN_LIMITS.maxDiffPreviewBytes), invalid]) {
+        fs.writeFileSync(file, data)
+        expect(build('NotebookEdit', args)).toMatchObject({ approval: { complete: false }, writeTargets: null })
+      }
+    })
+
+    it('keeps long first lines from pushing the second line out of the card and rejects duplicate IDs', () => {
+      const file = path.join(root, 'notes.ipynb')
+      const args = { notebook_path: file, cell_id: 'target', new_source: 'replacement' }
+      fc.assert(fc.property(fc.integer({ min: 100, max: 300 }), fc.integer({ min: 0, max: 12 }), (length, index) => {
+        const cell = { id: args.cell_id, source: '甲'.repeat(length) + '\n第二行' }
+        const cells = Array.from({ length: index }, (_, i) => ({ id: 'other-' + i, source: '' }))
+        fs.writeFileSync(file, JSON.stringify({ cells: [...cells, cell] }))
+        const { approval } = build('NotebookEdit', args)
+        expect(approval.aiPurpose).toContain('第 ' + (index + 1) + ' 格')
+        expect(approval.aiPurpose).toContain('第二行')
+        expect(approval.aiPurpose?.length).toBeLessThan(200)
+        fs.writeFileSync(file, JSON.stringify({ cells: [cell, ...cells, cell] }))
+        expect(build('NotebookEdit', args).approval.complete).toBe(false)
+      }), { numRuns: 20 })
+    })
+
+    it('masks sensitive text and invisible controls before publishing either cell excerpt', () => {
+      const file = path.join(root, 'notes.ipynb')
+      fs.writeFileSync(file, JSON.stringify({ cells: [{ id: 'one', source: 'password="fake-value"\nsecond\u202e\nlast' }] }))
+      const { approval } = build('NotebookEdit', { notebook_path: file, cell_id: 'one', new_source: '[REDACTED]' })
+      expect(approval.complete).toBe(true)
+      for (const text of [approval.aiPurpose, approval.files[0].previewDiff]) {
+        expect(text).toContain('（已隐藏）')
+        expect(text).toContain('second')
+        expect(text).not.toMatch(/fake-value|\u202e|last|REDACTED/)
+      }
+    })
+
+    it('keeps ambiguous notebook inputs, other tools and unverified notebook targets unapprovable', () => {
+      const file = path.join(root, 'a.ipynb')
+      fs.writeFileSync(file, JSON.stringify({ cells: [{ id: 'a', source: 'old' }] }))
+      const args = { notebook_path: file, cell_id: 'a', new_source: 'x' }
+      expect(build('NotebookEdit', args).approval.complete).toBe(true)
+      for (const extra of [
+        { file_path: file }, { command: 'git status' }, { notebook_path: 'missing.ipynb' }, { notebook_path: '[REDACTED]' },
+        { new_source: 2 }, { new_source: '[TRUNCATED]' }, { cell_type: 'other' }, { edit_mode: 'unknown' }, { cell_id: {} },
+      ]) expect(build('NotebookEdit', { ...args, ...extra })).toMatchObject({ approval: { complete: false }, writeTargets: null })
+      for (const extra of [{ server: 'other' }, { detailsTruncated: true }, { allowedDecisions: ['deny'] as const }]) {
+        expect(buildNativeApproval({ ...permission, toolName: 'NotebookEdit', arguments: args, ...extra }, root).approval.complete).toBe(false)
+      }
+      expect(build('Edit', args).approval.complete).toBe(false)
+      expect(build('MultiEdit', args).approval.complete).toBe(false)
+      fs.linkSync(file, path.join(root, 'another.ipynb'))
+      expect(build('NotebookEdit', args)).toMatchObject({ approval: { complete: false }, writeTargets: null })
+    })
+
+    it('never turns a shortcut, link or parent traversal into consent by normalising it', () => {
+      const dir = path.join(root, 'folder')
+      fs.mkdirSync(dir)
+      fs.writeFileSync(path.join(root, 'shortcut.lnk'), 'not a target')
+      fs.symlinkSync(dir, path.join(root, 'link'), process.platform === 'win32' ? 'junction' : 'dir')
+      for (const file_path of ['shortcut.lnk', './link/new.txt', './link/../new.txt', './folder/../new.txt', './folder/.', './new.txt/',
+        './folder/../file', 'D:file', 'file.txt:stream', './con.txt', '\\\\host\\folder\\a', '~/file', './[TRUNCATED]']) {
+        expect(build('Write', { file_path }).approval.complete, file_path).toBe(false)
+      }
+      for (const workdir of ['link', 'link/..', '../', 'folder/..']) {
+        expect(build('bash', { command: 'git status', workdir }).approval.complete, workdir).toBe(false)
+      }
+      fc.assert(fc.property(fc.stringMatching(/^[a-z]{1,10}$/), name => {
+        expect(build('Write', { file_path: './' + name + '/../file.txt' }).approval.complete).toBe(false)
+      }))
     })
 
     it('lets a new file come with new folders, unless something appears there meanwhile', () => {

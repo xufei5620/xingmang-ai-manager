@@ -12,8 +12,8 @@ import type { PromptListProps } from '../prompt-list'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask, PromptSample } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, boardFullText, bringNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
-  pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
+  addNodes, boardFullText, bringNodes, clampScale, connect, connectionProblem, connectionTarget, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
+  pasteNodes, pickNodes, positionNewNode, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
 import { BoardHeader, type SaveProblem } from './BoardHeader'
@@ -81,6 +81,7 @@ export interface CanvasBoardProps {
   /** 点了就算，外面要给一个“撤销”。 */
   onDelete(): void
   onGenerate(request: BoardGenerateRequest): void
+  onCancelNode(nodeId: string): void
   /** 只重做这一格，会再扣一次费。 */
   onRetryNode(nodeId: string): void
   /** 只去查已经发出去的那一次，不再发。 */
@@ -100,7 +101,7 @@ type Gesture =
   | { kind: 'pan'; from: Point; view: BoardView; grid: Point }
   | { kind: 'move'; from: Point; offset: Point; ids: ReadonlySet<string>; clickedId: string; adding: boolean; moved: boolean }
   | { kind: 'resize'; from: Point; offset: Point; id: string }
-  | { kind: 'connect'; id: string; to: Point; targetId?: string }
+  | { kind: 'connect'; id: string; to: Point; targetId?: string; problem?: string }
   | { kind: 'marquee'; from: Point; to: Point; kept: ReadonlySet<string> }
 
 type BoardTool = 'select' | 'hand'
@@ -116,6 +117,7 @@ const steps: Readonly<Record<string, Point>> = { arrowleft: { x: -1, y: 0 }, arr
 
 const promptHeight = 122
 const blockedPromptHeight = 166
+const promptBottomGap = 66
 const assistantWidth = 340
 // 最小窗口放大到 125% 再开大字，扣掉两栏后画板还剩 551px。
 const narrowestPrompt = 540
@@ -263,17 +265,38 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const area = insets(assistantOpen)
     return toBoard(view, { x: area.left + (size.width - area.left - area.right) / 2, y: area.top + (size.height - area.top - area.bottom) / 2 })
   }
-  function isInView(node: BoardNode): boolean {
-    const area = insets(assistantOpen)
+  function isInView(node: BoardNode, area = insets(assistantOpen), at = view): boolean {
     const { x, y, width, height } = nodeRect(node)
-    const left = x * view.scale + view.x
-    const top = y * view.scale + view.y
-    return left >= area.left && top >= area.top && left + width * view.scale <= size.width - area.right && top + height * view.scale <= size.height - area.bottom
+    const left = x * at.scale + at.x
+    const top = y * at.scale + at.y
+    // fitView 刚好贴边时，缩放再平移会有浮点误差，不能因此只保留新格的视野。
+    const tolerance = .5
+    return left >= area.left - tolerance && top >= area.top - tolerance
+      && left + width * at.scale <= size.width - area.right + tolerance
+      && top + height * at.scale <= size.height - area.bottom + tolerance
   }
   function hasRoom(count: number): boolean {
     if (nodes.length + count <= maximumNodes) return true
     onNotify({ text: boardFullText })
     return false
+  }
+
+  function insertNode(node: BoardNode) {
+    const area = insets(assistantOpen)
+    // 选中新格时描述框会跟过来。给它留出位置，才不会挡住刚放好的内容。
+    if (features.image && roomForPrompt && (node.kind === 'image' || node.kind === 'text')) {
+      area.bottom = (options.block ? blockedPromptHeight : promptHeight) + promptBottomGap + 14
+    }
+    const width = size.width - area.left - area.right
+    const height = size.height - area.top - area.bottom
+    const corner = toBoard(view, { x: area.left, y: area.top })
+    const placed = positionNewNode(nodes, node, { ...corner, width: width / view.scale, height: height / view.scale })
+    edit((current) => addNodes(current, [placed], []))
+    if (isInView(placed, area)) return
+    // 放不下时一起看眼前这几格，不让远处的东西把它们缩得太小。
+    const nearby = nodes.filter((item) => item.kind !== 'group' && isInView(item))
+    const next = fitView([...nearby, placed], size, area, view.scale)
+    settle(isInView(placed, area, next) ? next : fitView([placed], size, area, view.scale))
   }
 
   function addNode(kind: BoardNodeKind) {
@@ -282,7 +305,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (kind === 'group' && existing.some((node) => node.kind !== 'group')) edit((current) => groupNodes(current, id, selected))
     else {
       const node = createNode(kind, id, centerPoint())
-      edit((current) => kind === 'group' ? regroup({ ...current, nodes: [node, ...current.nodes] }) : addNodes(current, [node], []))
+      if (kind === 'group') edit((current) => regroup({ ...current, nodes: [node, ...current.nodes] }))
+      else insertNode(node)
       if (kind === 'text') setEditingId(id)
     }
     select(new Set([id]))
@@ -304,13 +328,21 @@ export function CanvasBoard(props: CanvasBoardProps) {
     onNotify({ text: roomForPrompt ? '已添加到画布' : '已添加到画布，关闭创作助手后可以生成', actionLabel: '撤销', onAction: () => onHistoryChange((current) => record(current, removeNodes(current.present, new Set([id])))) })
   }
 
-  function removeSelected() {
+  function removeSelected(action: 'delete' | 'cut' = 'delete') {
     if (selected.size === 0) return
+    if (existing.some((node) => node.awaitingTurn)) return onNotify({ text: '正在核对生成状态，请稍后再删除。' })
     const removed = new Set(existing.map(({ id }) => id))
     const paid = existing.some(({ state }) => state === 'running' || state === 'unconfirmed')
+    // 先按原格找到生成编号。删掉以后即使撤销，也只能拿回格子，不能重新花钱生成。
+    const queued = existing.filter(({ state }) => state === 'queued')
+    for (const node of queued) props.onCancelNode(node.id)
     edit((current) => removeNodes(current, selected))
     select(nothing)
-    if (removed.size > 0) onNotify({ text: paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除', actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
+    if (removed.size === 0) return
+    const text = action === 'cut' && queued.length > 0
+      ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片做好后会在“我的素材”里。' : '')
+      : paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
+    onNotify({ text, actionLabel: '撤销', onAction: () => onHistoryChange((current) => restoreRemoved(current, removed)) })
   }
 
   function paste(content: BoardDocument, offset: number) {
@@ -335,7 +367,10 @@ export function CanvasBoard(props: CanvasBoardProps) {
       return setGesture({ kind: 'pan', from: point, view, grid })
     }
     const portId = idAt(event.target, 'port')
-    if (portId) return setGesture({ kind: 'connect', id: portId, to: at })
+    if (portId) {
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return setGesture({ kind: 'connect', id: portId, to: at })
+    }
     const resizeId = idAt(event.target, 'resize')
     if (resizeId) return setGesture({ kind: 'resize', from: at, offset: { x: 0, y: 0 }, id: resizeId })
     const nodeId = idAt(event.target, 'node')
@@ -362,8 +397,9 @@ export function CanvasBoard(props: CanvasBoardProps) {
       case 'pan': return current
       case 'marquee': return { ...current, to: at }
       case 'connect': {
-        const target = [...nodes].reverse().find((node) => node.kind !== 'group' && at.x >= node.x - 12 && at.x <= node.x + node.width && at.y >= node.y && at.y <= node.y + node.height + titleHeight)
-        return { ...current, to: at, targetId: target && canConnect(board, current.id, target.id) ? target.id : undefined }
+        const target = connectionTarget(nodes, at, view.scale, current.id)
+        const problem = target && connectionProblem(board, current.id, target.id)
+        return { ...current, to: at, targetId: problem ? undefined : target?.id, problem }
       }
       case 'resize': return { ...current, offset: { x: at.x - current.from.x, y: at.y - current.from.y } }
       case 'move': {
@@ -393,7 +429,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (!gesture) return
     setGesture(null)
     const last = track(gesture, event)
-    if (last.kind === 'connect' && last.targetId) {
+    if (last.kind === 'connect' && last.problem) onNotify({ text: last.problem })
+    else if (last.kind === 'connect' && last.targetId) {
       const { id, targetId } = last
       const edgeId = newId()
       edit((current) => connect(current, edgeId, id, targetId))
@@ -467,7 +504,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     clipboard.current = { token, content, from: boardToken, pasted: 0 }
     event.clipboardData.setData('text/plain', content.nodes.map(({ text, title }) => text ?? title).join('\n'))
     event.clipboardData.setData(clipType, token)
-    if (cut) removeSelected()
+    if (cut) removeSelected('cut')
   }
 
   // 点「最近打开」或关掉弹窗后，焦点可能留在画板外。只要画板还在前台，图片就贴到这张上。
@@ -498,7 +535,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (text !== pasted) onNotify({ text: '文字太长，只保留了前面 2 万字' })
     const width = text.length > 120 ? 360 : 200
     const node = createNode('text', newId(), centerPoint(), { text, width, height: textHeight(text, width) })
-    edit((current) => addNodes(current, [node], []))
+    insertNode(node)
     select(new Set([node.id]))
   })
 
@@ -557,6 +594,11 @@ export function CanvasBoard(props: CanvasBoardProps) {
     if (from) connecting = <svg className="canvas-edges" width="1" height="1" aria-hidden="true"><path className="draft" d={edgePath({ start: outputPort(from), end: to ? inputPort(to) : gesture.to })} /></svg>
   }
   const marquee = gesture?.kind === 'marquee' ? rectBetween(gesture.from, gesture.to) : null
+  const worldStyle = {
+    transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+    // 缩到最小时圆点也要抓得住，点按范围至少留 16 个屏幕像素。
+    '--canvas-port-scale': Math.max(1, .75 / view.scale),
+  }
 
   return (
     <div
@@ -632,7 +674,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         {nodeTools.filter(({ kind }) => nodeKindAvailable(kind, features)).map((item) => <ToolButton key={item.kind} icon={item.icon} label={item.label} onClick={() => addNode(item.kind)} />)}
       </div>
 
-      <div className={classNames('canvas-world', motion !== 'still' && motion)} style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }} onTransitionEnd={(event) => { if (event.target === event.currentTarget) stopSettling() }}>
+      <div className={classNames('canvas-world', motion !== 'still' && motion)} style={worldStyle} onTransitionEnd={(event) => { if (event.target === event.currentTarget) stopSettling() }}>
         <BoardScene
           document={shown}
           selected={selected}
@@ -643,6 +685,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
           onText={setText}
           onEditEnd={endEditing}
           onRetry={onRetryNode}
+          onCancel={props.onCancelNode}
           onCheck={onCheckNode}
           blocked={options.block !== undefined}
         />
@@ -655,7 +698,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
 
       {underHeader && <i className="canvas-header-fade" />}
       {prompting && (
-        <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, { ...size, width: size.width - covered }, options.block ? blockedPromptHeight : promptHeight, empty)}>
+        <div className="canvas-board-prompt" data-board-control style={placePrompt(single, view, { ...size, width: size.width - covered }, options.block ? blockedPromptHeight : promptHeight, nodes)}>
           <PromptBar
             task={task}
             options={options}
@@ -708,15 +751,18 @@ interface BoardSize {
 }
 
 /** 描述框跟在选中的那一格下面，出了画面就往里收。 */
-function placePrompt(single: BoardNode | undefined, view: BoardView, size: BoardSize, height: number, empty: boolean): { left: number; top: number; width: number } {
+function placePrompt(single: BoardNode | undefined, view: BoardView, size: BoardSize, height: number, nodes: ReadonlyArray<BoardNode>): { left: number; top: number; width: number } {
   const width = Math.min(single ? 576 : 602, size.width - 100)
-  const lowest = size.height - height - 66
-  if (!single) return { width, left: Math.max(84, (size.width - width) / 2), top: empty ? Math.min(520, lowest) : lowest }
-  return {
-    width,
-    left: Math.max(84, Math.min(size.width - width - 16, (single.x + single.width / 2) * view.scale + view.x - width / 2)),
-    top: Math.max(66, Math.min(lowest, (single.y + single.height + titleHeight) * view.scale + view.y + 25)),
+  const lowest = size.height - height - promptBottomGap
+  if (!single) return { width, left: Math.max(84, (size.width - width) / 2), top: nodes.length === 0 ? Math.min(520, lowest) : lowest }
+  const left = Math.max(84, Math.min(size.width - width - 16, (single.x + single.width / 2) * view.scale + view.x - width / 2))
+  const top = Math.max(66, Math.min(lowest, (single.y + single.height + titleHeight) * view.scale + view.y + 25))
+  // 新格放在旧格上方时，描述框紧跟着它反而会盖住旧格。底下空着就放到底下。
+  function coversNode(y: number) {
+    const rect = { ...toBoard(view, { x: left, y }), width: width / view.scale, height: height / view.scale }
+    return nodes.some((node) => node.kind !== 'group' && overlaps(nodeRect(node), rect))
   }
+  return { width, left, top: top < lowest && coversNode(top) && !coversNode(lowest) ? lowest : top }
 }
 
 function EmptyBoard({ birdTop, right, drawing }: { birdTop: number; right: number; drawing: boolean }) {

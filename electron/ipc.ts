@@ -269,8 +269,8 @@ export interface IpcRegistrationOptions {
    *  payload is the already-validated one, never the raw IPC value. */
   onRendererError?(error: RendererErrorPayload): void
   /**
-   * 每次操作结束（成功或失败）都告诉一声，匿名使用统计靠它数装失败、付款页打开慢（usage-stats.ts）。
-   * 参数只给装工具那两条通道的第一个（usageArgumentChannels），其余一律不给。缺省 = 不数。
+   * 匿名使用统计靠它数装失败、付款页打开慢（usage-stats.ts）。Antigravity 安装失败由队列任务单独报告。
+   * 参数只给 usageArgumentChannels 里各通道的第一个，其余一律不给。缺省 = 不数。
    * 它抛错也不影响这次操作的结果。
    */
   observeOperation?(operation: UsageOperation): void
@@ -460,7 +460,8 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
       )
     },
     onFailure: (channel, policy, args, error, startedAt) => {
-      observe(channel, [...args], startedAt, true, error)
+      // 远程停装、账号拦截也会走到这里。Antigravity 只在队列任务里记一次安装失败。
+      if (channel !== 'antigravity:install') observe(channel, [...args], startedAt, true, error)
       if (policy.log === 'polling') failedPollingChannels.add(channel)
       if (policy.log === 'silent') return
       const reason = error instanceof Error ? error.message : String(error)

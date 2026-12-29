@@ -1,3 +1,4 @@
+import { isRecord, isStringArray } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import { readSafeUtf8FileSync } from '../safe-local-data'
 import { CHAT_FILE_CHANGE_SCAN_LIMITS, type ChatApprovalFileItem } from '../ui-bridge/core/chat-contract'
@@ -44,6 +45,36 @@ function current(target: string): string | null {
   }
 }
 
+// Read only a verified project file, under the same bound as other previews.
+// Zero denotes insertion at the beginning. Never guess an index from an ID.
+function notebookCell(target: string, id: string | undefined) {
+  const text = current(target)
+  // The bounded UTF-8 reader uses a replacement character for undecodable bytes.
+  // A lossy read cannot establish which original text the customer would remove.
+  if (text === null || text.includes('\ufffd')) return null
+  let notebook: unknown
+  try {
+    notebook = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!isRecord(notebook) || !Array.isArray(notebook.cells)) return null
+  const ids = new Set<string>()
+  let selected: { position: number; source: string } | null = null
+  for (const [index, cell] of notebook.cells.entries()) {
+    if (!isRecord(cell) || typeof cell.id !== 'string' || !cell.id.trim() || ids.has(cell.id)) return null
+    ids.add(cell.id)
+    const source = cell.source
+    if (typeof source !== 'string' && !isStringArray(source)) return null
+    if (cell.id === id) selected = { position: index + 1, source: typeof source === 'string' ? source : source.join('') }
+  }
+  return id === undefined ? { position: 0, source: '' } : selected
+}
+
+function safePreviewText(text: string): string {
+  return redactSecretPatterns(text).replace(/[\0-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd')
+}
+
 /** One budget for the whole card, so that a patch of many files stays readable. */
 export function createApprovalPreviews() {
   let bytes: number = maxDiffPreviewBytes
@@ -51,8 +82,7 @@ export function createApprovalPreviews() {
 
   function publish(all: string[], incomplete = false): ApprovalPreview | null {
     // What cannot be seen on screen must not pass for something harmless.
-    const safe = redactSecretPatterns(all.join('\n'))
-      .replace(/[\0-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd').split('\n')
+    const safe = safePreviewText(all.join('\n')).split('\n')
     const shown: string[] = []
     for (const line of safe) {
       const size = Buffer.byteLength(line) + 1
@@ -77,6 +107,24 @@ export function createApprovalPreviews() {
       if (typeof diff !== 'string') return null
       if (type === 'add') return write(diff, target)
       return publish(type === 'delete' ? marked(diff, '-') : lines(diff))
+    },
+    notebook(target: string, id: string | undefined, source: string, mode: 'insert' | 'replace' | 'delete') {
+      const cell = notebookCell(target, id)
+      if (!cell) return null
+      if (mode === 'insert') {
+        const purpose = cell.position ? `在第 ${cell.position} 格后插入一格` : '在笔记本开头插入一格'
+        const where = cell.position ? [' ' + purpose] : []
+        return { purpose, preview: publish([...where, ...marked(source, '+')]) }
+      }
+      // Never send outputs, metadata or neighbouring cells to the renderer.
+      // Redact before shortening either line, so a long first line cannot hide the second.
+      const title = `${mode === 'delete' ? '删除' : '替换'}第 ${cell.position} 格`
+      const old = lines(cell.source)
+      const excerpt = safePreviewText(old.slice(0, 2).join('\n')).replaceAll('[REDACTED]', '（已隐藏）').split('\n')
+      const summary = excerpt.map(line => line.length > 80 ? line.slice(0, 80) + '…' : line.trim() || '（空行）')
+      const purpose = `${title}「${summary.join(' ⏎ ')}」`
+      const added = mode === 'replace' ? marked(source, '+') : []
+      return { purpose, preview: publish([' ' + title, ...excerpt.map(line => '-' + line), ...added], old.length > 2) }
     },
     edit(args: Record<string, unknown>, writes: boolean, target: string): ApprovalPreview | null {
       const { content, old_string: before, new_string: after } = args

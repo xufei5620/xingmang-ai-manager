@@ -16,6 +16,7 @@
 #      XINGMANG_CANVAS_PROGID 那段）。
 #  10. 换目录重装：在旧注册表记录被替换前记下已核验的安装位置，收尾时修正当前用户的
 #      开始菜单入口和补建的桌面图标、收掉旧安装包留下的空目录（installer-relocation.nsh）。
+#  11. 公共开始菜单入口可用后，收掉旧版留在当前用户开始菜单的同一份默认入口。
 #
 # 2 和 3 是一对。老版本允许用户把安装目录选成任意已有目录（比如 D:\下载），
 # 而卸载时执行的是 electron-builder 默认的 `RMDir /r $INSTDIR`——整个目录连
@@ -989,8 +990,7 @@ Var xingmangManifestUninstaller
 # 用户主动删掉的图标不会被复活。补到当前用户那里的图标，模板卸载时不管，由
 # un.xingmangRemoveFallbackShortcuts 按同样的路径删掉，两边要一起改。
 #
-# 补图标这段脚本在提权的安装进程里执行，所以只允许出现 CreateShortCut 与路径判断，
-# 不读注册表以外的外部输入，也永远不删除任何文件。
+# 补图标的宏只建不删。收掉重复入口在补建结束后单独核对，见 xingmangRemoveDuplicateStartMenu。
 
 !macro xingmangCreateShortcutIfMissing LinkPath
   ${IfNot} ${FileExists} "${LinkPath}"
@@ -999,6 +999,14 @@ Var xingmangManifestUninstaller
       CreateShortCut "${LinkPath}" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
     !else
       CreateShortCut "${LinkPath}" "$appExe" "" "$appExe" 0
+    !endif
+    # 跟模板的 addStartMenuLink 一致。只标记这次成功补建的公共入口，
+    # 不给已有文件或个人目录里的快捷方式补写属性。
+    !if "${LinkPath}" == "$newStartMenuLink"
+      ${IfNot} ${Errors}
+      ${AndIf} $installMode == "all"
+        WinShell::SetLnkAUMI "${LinkPath}" "${APP_ID}"
+      ${EndIf}
     !endif
     ClearErrors
   ${EndIf}
@@ -1057,6 +1065,18 @@ Var xingmangManifestUninstaller
       ${EndIf}
     !endif
   ${EndIf}
+
+  # 原地覆盖和静默更新也核对。只收普通重复件，保留 Electron 另行登记通知的入口。
+  # 不为此重建已经删掉的入口，也不调用会影响用户固定项的卸载逻辑。
+  !ifdef INSTALL_MODE_PER_ALL_USERS
+    !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+      System::Store "S"
+      StrCpy $9 $newStartMenuLink
+      Call xingmangRemoveDuplicateStartMenu
+      System::Store "L"
+      ClearErrors
+    !endif
+  !endif
 
   # 每次安装都写：升级时旧卸载程序先把关联整个删掉，模板随后又写回不带引号的那条。
   WriteRegStr SHELL_CONTEXT "Software\Classes\${XINGMANG_CANVAS_PROGID}\shell\open\command" "" '"$appExe" "%1"'

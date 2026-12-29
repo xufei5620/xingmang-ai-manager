@@ -84,14 +84,56 @@ function networkTarget(args: Record<string, unknown>): string | undefined {
   }
 }
 
+function sameSpelling(left: string, right: string): boolean {
+  return left === right || left.normalize().toLowerCase() === right.normalize().toLowerCase()
+}
+
+// Check the segments *before* resolve: a dot stays in place, but resolving a
+// parent would erase part of the path the tool will actually traverse.
+function requestedPath(project: string, input: unknown, kind: 'file' | 'cwd' | 'workdir'): string | null {
+  if (!path.isAbsolute(project) || path.resolve(project) !== project || project === path.parse(project).root || /^[\\/]{2}/.test(project)
+    || !visible(input, 4096) || input !== input.trim() || /^[\\/]{2}/.test(input)
+    || (kind === 'cwd' && !path.isAbsolute(input))
+    || (process.platform === 'win32' ? !/^[a-z]:[\\/]/i.test(input) && /^([a-z]:|[\\/])/i.test(input) : input.includes('\\'))) return null
+  const parts = input.slice(path.parse(input).root.length).split(/[\\/]/)
+  if (kind !== 'file' && parts.at(-1) === '') parts.pop()
+  if (kind === 'file' && (parts.at(-1) === '.' || /\.(?:lnk|url|webloc)$/i.test(input))) return null
+  if (parts.length > 64 || parts.some(p => p !== '.' && (!p || p.length > 255 || /[<>:"|?*\t\n]|[. ]$/.test(p)
+    || /^(?:~|con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(p)))) return null
+  const target = path.resolve(project, input)
+  const prefix = target.split(path.sep).slice(0, project.split(path.sep).length).join(path.sep)
+  // Only a prefilter. Never substitute the spelling of another file or folder.
+  return sameSpelling(prefix, project) && (kind !== 'file' || target !== prefix) ? target : null
+}
+
+// Case and Unicode folding alone cannot prove identity on a case-sensitive
+// volume. Ask the filesystem about the original spelling, including on consent.
+function onDisk(requested: string, stat: fs.BigIntStats): string | null {
+  if (stat.isSymbolicLink() || !stat.ino) return null
+  const actual = fs.realpathSync.native(requested)
+  if (actual === requested) return actual
+  if (!sameSpelling(actual, requested)) return null
+  const other = fs.lstatSync(actual, { bigint: true })
+  return !other.isSymbolicLink() && stat.dev === other.dev && stat.ino === other.ino ? actual : null
+}
+
+interface VerifiedPlace {
+  readonly absolutePath: string
+  readonly relative: string
+  readonly proof: string
+}
+
 /** Every part up to the target must be a plain folder on the same drive, reached without any link. */
-function folderIdentity(project: string, folder: string): string | null {
+function folderIdentity(project: string, folder: string): VerifiedPlace | null {
   try {
-    if (findReparseComponent(folder) || fs.realpathSync.native(folder) !== folder) return null
+    if (findReparseComponent(folder)) return null
     const stat = fs.lstatSync(folder, { bigint: true })
     const root = fs.lstatSync(project, { bigint: true })
-    if (!stat.isDirectory() || !root.isDirectory() || !stat.ino || !root.ino || root.dev !== stat.dev) return null
-    return [root.dev, root.ino, stat.ino].join('/')
+    if (!stat.isDirectory() || !root.isDirectory() || root.dev !== stat.dev) return null
+    const base = onDisk(project, root)
+    const actual = onDisk(folder, stat)
+    if (!base || !actual || (actual !== base && !actual.startsWith(base + path.sep))) return null
+    return { absolutePath: actual, relative: actual.slice(base.length + 1), proof: [root.dev, root.ino, stat.ino, stat.birthtimeNs].join('/') }
   } catch {
     return null
   }
@@ -100,19 +142,29 @@ function folderIdentity(project: string, folder: string): string | null {
 // A new file may come with new folders around it. What can be proven is the
 // nearest folder that exists. Everything below it must still be missing when
 // the customer agrees, or somebody else has put something there meanwhile.
-function fileIdentity(project: string, target: string, mayCreate: boolean): string | null {
+function fileIdentity(project: string, target: string, mayCreate: boolean): (VerifiedPlace & NativeWriteTarget) | null {
   try {
     let parent = path.dirname(target)
-    while (mayCreate && parent !== project && !localPathPresentSync(parent)) parent = path.dirname(parent)
+    while (mayCreate && !sameSpelling(parent, project) && !localPathPresentSync(parent)) parent = path.dirname(parent)
     const prefix = folderIdentity(project, parent)
     if (!prefix) return null
-    if (parent !== path.dirname(target)) return [prefix, path.relative(parent, target)].join('/')
-    if (!assertSafeDataFile(target, '申请修改的文件')) return mayCreate ? prefix : null
+    if (parent !== path.dirname(target) || !assertSafeDataFile(target, '申请修改的文件')) {
+      if (!mayCreate) return null
+      const tail = target.slice(parent.length + 1)
+      return {
+        absolutePath: path.join(prefix.absolutePath, tail), relative: path.join(prefix.relative, tail),
+        proof: [prefix.proof, tail].join('/'), change: 'create',
+      }
+    }
     const folder = fs.lstatSync(parent, { bigint: true })
     const stat = fs.lstatSync(target, { bigint: true })
-    if (!stat.isFile() || stat.nlink !== 1n || !stat.ino || stat.dev !== folder.dev
-      || fs.realpathSync.native(target) !== target) return null
-    return [prefix, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('/')
+    if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== folder.dev) return null
+    const actual = onDisk(target, stat)
+    if (!actual || path.dirname(actual) !== prefix.absolutePath) return null
+    return {
+      absolutePath: actual, relative: path.join(prefix.relative, path.basename(actual)),
+      proof: [prefix.proof, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('/'), change: 'modify',
+    }
   } catch {
     return null
   }
@@ -134,13 +186,14 @@ function pathForOutsideCheck(value: string): string | null {
   return plain
 }
 
-// Only the first differing component can establish that the paths diverge.
-// It may be an 8.3 alias on either side. Do not open the candidate to check.
-function mayBeShortNameAlias(project: string, target: string): boolean {
+// A case or Unicode spelling difference does not prove a boundary crossing.
+// The first distinct component can also be a Windows short name on either side.
+function mayBeProjectAlias(project: string, target: string): boolean {
   const base = path.resolve(project).split(path.sep)
   const parts = target.split(path.sep)
-  const index = base.findIndex((part, i) => part.toLowerCase() !== parts[i]?.toLowerCase())
-  return index >= 0 && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
+  const index = base.findIndex((part, i) => parts[i] === undefined || !sameSpelling(part, parts[i]))
+  if (index < 0) return true
+  return process.platform === 'win32' && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
 }
 
 // Negative evidence only. Never open or preview the file outside the project,
@@ -154,7 +207,7 @@ function outsideFile(project: string | undefined, file: unknown): ChatApprovalFi
   const target = path.resolve(base, candidate)
   const relative = path.relative(base, target)
   if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return null
-  if (process.platform === 'win32' && mayBeShortNameAlias(base, target)) return null
+  if (mayBeProjectAlias(base, target)) return null
   const leaf = path.basename(file)
   const safe = visible(leaf, 255) && !/[<>:"|?*\t\n]|[. ]$/.test(leaf) && leaf === leaf.trim()
   return { displayName: safe ? leaf : '项目外文件', outsideProjectFolder: true }
@@ -163,40 +216,44 @@ function outsideFile(project: string | undefined, file: unknown): ChatApprovalFi
 function fileScope(
   project: string | undefined, args: Record<string, unknown>, mayCreate: boolean, preview: (target: string) => ApprovalPreview | null,
 ): FileScope | null {
-  if (!project || !path.isAbsolute(project) || path.resolve(project) !== project
-    || project === path.parse(project).root || /^[\\/]{2}/.test(project)) return null
-  const file = singleFile(args)
-  if (!visible(file, 4096) || file !== file.trim() || /^[\\/]{2}/.test(file)
-    || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(file) && /^([a-z]:|[\\/])/i.test(file))
-    || (process.platform !== 'win32' && file.includes('\\'))) return null
-  const parts = file.slice(path.parse(file).root.length).split(/[\\/]/)
-  if (parts.length > 64 || parts.some(p => !p || p.length > 255 || /[<>:"|?*\t\n]|[. ]$/.test(p)
-    || /^(?:~|con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(p))) return null
-  const target = path.resolve(project, file)
-  const relative = path.relative(project, target)
-  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)
-    || path.join(project, relative) !== target) return null
-  const proof = fileIdentity(project, target, mayCreate)
-  if (!proof) return null
-  // Whatever the tool calls it, adding a file that exists replaces it.
-  const exists = localPathPresentSync(target)
+  if (!project) return null
+  const target = requestedPath(project, singleFile(args), 'file')
+  if (!target) return null
+  const place = fileIdentity(project, target, mayCreate)
+  if (!place || !visible(place.relative, 4096)) return null
+  const { absolutePath, change } = place
   return {
     item: {
-      displayName: relative.split(path.sep).join('/'), outsideProjectFolder: false,
-      ...(exists && mayCreate ? { overwritesExisting: true as const } : {}), ...preview(target),
+      displayName: place.relative.split(path.sep).join('/'), outsideProjectFolder: false,
+      ...(change === 'modify' && mayCreate ? { overwritesExisting: true as const } : {}), ...preview(absolutePath),
     },
-    target: { absolutePath: target, change: exists ? 'modify' : 'create' },
-    unchanged: () => fileIdentity(project, target, mayCreate) === proof,
+    target: { absolutePath, change },
+    unchanged: () => {
+      const now = fileIdentity(project, target, mayCreate)
+      return now?.absolutePath === absolutePath && now.change === change && now.proof === place.proof
+    },
   }
 }
 
-/** A command may run in a folder inside the project, which is not outside of it. */
-function subfolder(project: string | undefined, folder: unknown): { name: string; unchanged: () => boolean } | null {
-  if (!project || !visible(folder, 4096) || !path.isAbsolute(folder) || path.resolve(folder) !== folder) return null
-  const relative = path.relative(project, folder)
-  if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return null
-  const proof = folderIdentity(project, folder)
-  return proof ? { name: relative.split(path.sep).join('/'), unchanged: () => folderIdentity(project, folder) === proof } : null
+function commandFolder(project: string, args: Record<string, unknown>) {
+  const checks: Array<() => boolean> = []
+  let name = ''
+  for (const key of ['cwd', 'workdir'] as const) {
+    if (args[key] == null) continue
+    const folder = requestedPath(project, args[key], key)
+    if (!folder) return null
+    const place = folderIdentity(project, folder)
+    if (!place || (place.relative && !visible(place.relative, 4096))) return null
+    // Both fields may repeat the project itself. Never choose between two
+    // different working directories on the customer's behalf.
+    if (checks.length && (name || place.relative)) return null
+    name = place.relative.split(path.sep).join('/')
+    checks.push(() => {
+      const now = folderIdentity(project, folder)
+      return now?.absolutePath === place.absolutePath && now.proof === place.proof
+    })
+  }
+  return { name, unchanged: () => checks.every(check => check()) }
 }
 
 function knownFields(value: Record<string, unknown>, allowed: readonly string[]): boolean {
@@ -251,7 +308,7 @@ function patchScopes(
  */
 function withoutContents(args: Record<string, unknown>): Record<string, unknown> {
   const rest = { ...args }
-  for (const key of ['content', 'old_string', 'new_string']) {
+  for (const key of ['content', 'old_string', 'new_string', 'new_source']) {
     const value = args[key]
     if (typeof value === 'string') rest[key] = value.replace(/\[REDACTED\]|%USERPROFILE%/gi, '')
   }
@@ -314,7 +371,24 @@ const commandFields = [...commonFields, 'command', 'cwd', 'timeout', 'commandAct
   // DeepSeek.
   'workdir', 'timeoutMs']
 const fileFields = [...commonFields, 'file_path', 'filePath', 'path', 'old_string', 'new_string', 'replace_all', 'content']
+const notebookFields = ['notebook_path', 'new_source', 'cell_id', 'cell_type', 'edit_mode']
 const networkFields = [...commonFields, 'url', 'host', 'networkHost', 'prompt']
+
+// NotebookEdit modifies a cell in one existing notebook. A cell deletion is
+// not a file deletion. Never infer the target from another tool's path fields.
+function notebookScope(project: string | undefined, args: Record<string, unknown>) {
+  const { notebook_path: file, new_source: source, cell_id: cell, cell_type: type, edit_mode: mode = 'replace' } = args
+  if (!knownFields(args, notebookFields) || typeof file !== 'string' || !/\.ipynb$/i.test(file)
+    || typeof source !== 'string' || (cell !== undefined && !visible(cell))
+    || (type !== undefined && type !== 'code' && type !== 'markdown')
+    || (mode !== 'insert' && mode !== 'replace' && mode !== 'delete')) return null
+  if (mode !== 'insert' && cell === undefined) return null
+  const scope = fileScope(project, { path: file }, false, () => null)
+  if (!scope) return null
+  const details = createApprovalPreviews().notebook(scope.target.absolutePath, cell, source, mode)
+  if (!details || !scope.unchanged()) return null
+  return { scope: { ...scope, item: { ...scope.item, ...details.preview } }, purpose: details.purpose }
+}
 
 function onlyFields(args: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(args).every(k => args[k] == null || allowed.includes(k))
@@ -351,10 +425,10 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     showCommandReasons = commandReasons(command ?? '', aiPurpose)
     if (args.dangerouslyDisableSandbox === true || wider) showCommandReasons.push({ code: 'requires-elevation' })
     // Codex names the folder in full, DeepSeek also from the project folder.
-    const workdir = projectPath && typeof args.workdir === 'string' ? path.resolve(projectPath, args.workdir) : args.workdir
-    const elsewhere = [args.cwd, workdir].filter(folder => folder != null && folder !== projectPath)
-    if (elsewhere.length === 1) workFolder = subfolder(projectPath, elsewhere[0])
-    if (elsewhere.length && !workFolder) showCommandReasons.push({ code: 'outside-project-folder' })
+    if (args.cwd != null || args.workdir != null) {
+      workFolder = projectPath ? commandFolder(projectPath, args) : null
+      if (!workFolder) showCommandReasons.push({ code: 'outside-project-folder' })
+    }
     if (showCommandReasons.some(r => r.code === 'ambiguous-delete')) kind = 'ambiguous-delete'
     if (args.networkApprovalContext != null) {
       kind = 'network'
@@ -367,6 +441,15 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
       && (args.availableDecisions == null || (Array.isArray(args.availableDecisions) && args.availableDecisions.includes('accept')))
       && (kind === 'command' || (kind === 'network' && !!networkHost))
       && !showCommandReasons.some(r => r.code === 'outside-project-folder' || r.code === 'ambiguous-delete')
+  } else if (name === 'notebookedit') {
+    kind = 'edit-file'
+    const notebook = notebookScope(projectPath, args)
+    if (notebook) {
+      scopes = [notebook.scope]
+      fileChanges = [notebook.scope.target]
+      aiPurpose = notebook.purpose
+      complete = true
+    }
   } else if (['edit', 'edit_file', 'write', 'write_file', 'filechange', 'apply_patch', 'delete', 'delete_file'].includes(name)) {
     kind = name.startsWith('delete') ? 'delete-file' : 'edit-file'
     if (visible(args.justification)) aiPurpose = args.justification
@@ -435,7 +518,7 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
     unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
     approval: {
       kind, files, trashDisposition,
-      ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),
+      ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder?.name ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),
       showCommandReasons, queuePosition: 1, queueTotal: 1, complete,
     },
   }

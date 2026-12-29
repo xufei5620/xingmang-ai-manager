@@ -57,4 +57,17 @@ describe('invoices page', () => {
     expect(draw([made('a', 'topup'), made('b', 'adjustment')])).toContain('2 笔可开票，含客服入账 1 笔')
     for (const kind of ['topup', 'other'] as const) expect(draw([made('a', kind)])).not.toContain('客服入账')
   })
+
+  it('keeps eligible support credits inspectable below the minimum without counting held or issued ones', () => {
+    const [order] = buildInvoiceOverview().orders
+    if (!order) throw new Error('missing sample')
+    const credit: InvoiceOrder = { ...order, kind: 'adjustment', state: 'available', amountMinor: 525 }
+    const excluded = (['held', 'issued', 'unavailable'] as const).map((state) => ({ ...credit, orderRef: state, state }))
+    const html = draw([credit, ...excluded], 1000)
+    expect(html).toContain('还差 ¥4.75 可开票')
+    expect(html).toContain('含客服入账 1 笔')
+    expect(html).toContain('查看明细')
+    expect(html).not.toContain('1 笔可开票')
+    expect(draw(excluded)).not.toContain('客服入账')
+  })
 })

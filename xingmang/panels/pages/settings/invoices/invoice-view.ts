@@ -67,9 +67,11 @@ export function groupOrdersByMonth(orders: ReadonlyArray<InvoiceOrder>, today: D
 const orderKindLabels: Readonly<Record<InvoiceOrder['kind'], string>> = { topup: '充值', subscription: '订阅', adjustment: '客服入账', other: '其他' }
 
 /** 客服入账不是客户下的单，「订单」页里没有，要写明，不然两页的笔数对不上。 */
-export function describeAvailableCount(available: ReadonlyArray<InvoiceOrder>): string {
-  const adjusted = available.filter(({ kind }) => kind === 'adjustment').length
-  return `${available.length} 笔可开票${adjusted > 0 ? `，含${orderKindLabels.adjustment} ${adjusted} 笔` : ''}`
+export function summarizeAvailableOrders(available: ReadonlyArray<InvoiceOrder>, enough: boolean) {
+  const adjustments = available.filter(({ kind }) => kind === 'adjustment')
+  const count = enough ? `${available.length} 笔可开票` : `共 ${available.length} 笔`
+  const label = adjustments.length > 0 ? `${count}，含${orderKindLabels.adjustment} ${adjustments.length} 笔` : count
+  return { label, adjustments }
 }
 
 export function describeInvoiceOrder({ kind, planTitle }: InvoiceOrder): string {

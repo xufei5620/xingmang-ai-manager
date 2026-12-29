@@ -71,7 +71,7 @@ export interface InstallAccountCheckDependencies {
 export interface InstallAccountCheck {
   verdict(): Promise<InstallAccountVerdict>
   /** 没登录、余额为 $0 时抛 InstallAccountGateError；读不到余额照样放行（只是不走桶）。 */
-  assertCanInstall(): Promise<void>
+  assertCanInstall(signal?: AbortSignal): Promise<void>
   /** 只有确认有余额（allowed）才给桶里的安装包；读的那一下出错也不给。 */
   allowsBucketObjects(): Promise<boolean>
 }
@@ -102,39 +102,49 @@ export function createInstallAccountCheck(dependencies: InstallAccountCheckDepen
   let allowed: { scope: string; at: number } | null = null
   let inFlight: { scope: string; pending: Promise<InstallAccountVerdict> } | null = null
 
-  async function readVerdict(scope: string): Promise<InstallAccountVerdict> {
+  async function readVerdict(): Promise<InstallAccountVerdict> {
     const balance = await within(dependencies.readBalance(), readTimeoutMs).catch(() => null)
     const base = { signedIn: true, balance, supportsSubscriptions: dependencies.supportsSubscriptions(), now: now() }
     const subscription = installAccountVerdictNeedsSubscription(base)
       ? await within(dependencies.readSubscription(), readTimeoutMs).catch(() => null)
       : undefined
-    // 读的这一阵换了人或退出了：读到的是上一个账号的，不算数。
-    if (dependencies.accountScope() !== scope) return 'unknown'
-    const verdict = resolveInstallAccountVerdict({ ...base, subscription })
-    if (verdict === 'allowed') allowed = { scope, at: now() }
-    else if (allowed?.scope === scope) allowed = null
-    return verdict
+    return resolveInstallAccountVerdict({ ...base, subscription })
   }
 
-  async function verdict(): Promise<InstallAccountVerdict> {
+  async function verdict(signal?: AbortSignal): Promise<InstallAccountVerdict> {
+    signal?.throwIfAborted()
     if (dependencies.sessionSettled) await settleWithin(dependencies.sessionSettled(), dependencies.sessionWaitMs ?? defaultSessionWaitMs)
+    signal?.throwIfAborted()
     const scope = dependencies.accountScope()
     if (!scope) return dependencies.sessionPending?.() === true ? 'unknown' : 'login-required'
     const cached = allowed
     if (cached && cached.scope === scope && now() - cached.at >= 0 && now() - cached.at < allowedTtlMs) return 'allowed'
     // 同一个账号同时来的几问（装工具那一下和紧跟着的下载）共用一次读。
-    if (inFlight?.scope === scope) return inFlight.pending
-    const pending = readVerdict(scope)
-    const entry = { scope, pending }
-    inFlight = entry
-    void pending.finally(() => { if (inFlight === entry) inFlight = null }).catch(() => undefined)
-    return pending
+    if (inFlight?.scope !== scope) inFlight = { scope, pending: readVerdict() }
+    const entry = inFlight
+    // 取消时只让后来的人重新查。已经在等的其他工具仍拿原答复，但旧答复不能再改缓存。
+    const detach = () => { if (inFlight === entry) inFlight = null }
+    signal?.addEventListener('abort', detach, { once: true })
+    try {
+      const result = await entry.pending
+      signal?.throwIfAborted()
+      // 读的这一阵换了人或退出了：读到的是上一个账号的，不算数。
+      if (dependencies.accountScope() !== scope) return 'unknown'
+      if (inFlight === entry) {
+        if (result === 'allowed') allowed = { scope, at: now() }
+        else if (allowed?.scope === scope) allowed = null
+      }
+      return result
+    } finally {
+      signal?.removeEventListener('abort', detach)
+      detach()
+    }
   }
 
   return {
     verdict,
-    async assertCanInstall() {
-      const result = await verdict()
+    async assertCanInstall(signal) {
+      const result = await verdict(signal)
       if (result === 'login-required') throw new InstallAccountGateError('login')
       if (result === 'balance-empty') throw new InstallAccountGateError('recharge')
     },

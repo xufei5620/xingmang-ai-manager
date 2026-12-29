@@ -86,15 +86,16 @@
 @keyframes xm-toast-enter { from { opacity: 0; scale: .94; } }
 
 .xm-announcement { display: flex; height: 644px; border-radius: 28px; overflow: hidden; }
-.xm-announcement-text { width: 408px; flex: 0 1 408px; min-width: 330px; padding: 46px 42px 38px; display: flex; flex-direction: column; overflow: hidden auto; scrollbar-width: none; }
-.xm-announcement-text .date { color: var(--blue); font-weight: 500; font-size: 14px; }
+.xm-announcement-text { width: 408px; flex: 0 1 408px; min-width: 330px; padding: 46px 42px 38px; display: flex; flex-direction: column; gap: 22px; }
+.xm-announcement-body { flex: 1; min-height: 0; overflow: hidden auto; overflow-wrap: anywhere; }
+.xm-announcement-body:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.xm-announcement-text .date { display: block; color: var(--blue); font-weight: 500; font-size: 14px; }
 .xm-announcement-text h1 { font-size: 36px; line-height: 1.34; margin-top: 12px; }
-.xm-announcement-text h1 > span { display: block; white-space: nowrap; }
+.xm-announcement-text h1 > span { display: block; }
 .xm-announcement-text section { margin-top: 22px; }
 .xm-announcement-text b { font-size: 16px; }
 .xm-announcement-text p { font-size: 14px; line-height: 1.65; margin-top: 3px; color: var(--ink-3); white-space: pre-line; }
-.xm-announcement-text .xm-button { height: 48px; border-radius: 14px; font-size: 16px; margin-top: auto; flex: none; position: sticky; bottom: 0; }
-.xm-announcement-text section:last-of-type { margin-bottom: 22px; }
+.xm-announcement-text .xm-button { height: 48px; border-radius: 14px; font-size: 16px; flex: none; }
 .xm-announcement-picture { flex: 1; min-width: 0; background-size: cover; background-position: 50% 100%; background-repeat: no-repeat; container-type: inline-size; }
 .xm-announcement-picture > div { padding-top: 66px; text-align: center; color: #16305a; font-size: min(44px, 7.34cqi); font-weight: 600; letter-spacing: 2px; white-space: nowrap; }
 .xm-announcement-close { position: absolute; right: 18px; top: 18px; width: 38px; height: 38px; border-radius: 50%; background: #ffffffd9; display: grid; place-items: center; color: #22375a; }

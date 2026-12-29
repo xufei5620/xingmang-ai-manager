@@ -388,6 +388,7 @@ function createNsisRuntime({
   disk = new Map(),
   uninstallOldVersionImpl = () => ({ exitCode: 0, errors: false }),
   nativeFunctions = {},
+  systemCall,
   messageBoxReply = null,
 } = {}) {
   const initialDefines = {
@@ -477,7 +478,7 @@ function createNsisRuntime({
     if (cond === '${Errors}') return errorFlag
     const fe = cond.match(/^\$\{FileExists\}\s+(.+)$/)
     if (fe) return fileExists(unquoteNsis(fe[1]))
-    const m = cond.match(/^(.+?)\s+(==|!=|<|>|<=|>=|=)\s+(.+)$/)
+    const m = cond.match(/^(.+?)\s+(==|!=|<>|<|>|<=|>=|=)\s+(.+)$/)
     assert.ok(m, `unsupported NSIS condition: ${cond}`)
     const left = evalAtom(m[1])
     const right = evalAtom(m[3])
@@ -488,6 +489,8 @@ function createNsisRuntime({
         return String(left).toLowerCase() !== String(right).toLowerCase()
       case '=':
         return Number(left) === Number(right)
+      case '<>':
+        return Number(left) !== Number(right)
       case '<':
         return Number(left) < Number(right)
       case '>':
@@ -971,6 +974,11 @@ function createNsisRuntime({
         continue
       }
 
+      if (systemCall && line.startsWith('System::Call ')) {
+        systemCall(line, vars)
+        ip += 1
+        continue
+      }
       throw new Error(`unhandled NSIS statement: ${line}`)
     }
     return { outcome: 'done', errorLevel, vars }
@@ -1094,6 +1102,7 @@ function simulateRelocation({
         vars.set('R0', desktopUser)
       },
       xingmangRetargetUserShortcut(vars) {
+        assert.equal(vars.get('9'), vars.get('R0').startsWith('C:\\UserPrograms\\') ? 'menu' : 'desktop')
         links.push([vars.get('R0'), vars.get('xingmangPreviousExe'), vars.get('appExe')])
       },
       xingmangRemoveEmptyDirectory(vars) {
@@ -1250,6 +1259,132 @@ test('a matching name alone, an unrelated target, or a customized shortcut never
     { appId: '' }, { ...fallback, description: '' }, { ...fallback, icon: '' },
     { ...fallback, cwd: '' }, { ...fallback, appId: 'com.example.other' },
   ]) assert.equal(owned(candidate), false, JSON.stringify(candidate))
+})
+
+// W28: the public link was already there before the first launch of 0.2.27.
+// Run the installer decision with only file handles, the desktop SID and COM faked.
+function finishStartMenu({ common = {}, user = {}, desktopUser = '1', installMode = 'all',
+  appPresent = true, appBytes = '1024', defaultPrograms = 'C:\\UserPrograms' } = {}) {
+  const name = '星芒AI管理工具.lnk'
+  const publicLink = path.win32.join('C:\\CommonPrograms', name)
+  const userLink = path.win32.join('C:\\UserPrograms', name)
+  const remaining = new Map([[publicLink, common], [userLink, user]].filter(([, link]) => link))
+  const handles = new Map()
+  const rt = createNsisRuntime({
+    installMode,
+    nativeFunctions: {
+      xingmangInstallerIsDesktopUser(vars) { vars.set('R0', desktopUser) },
+      xingmangOpenRelocationPath(vars) {
+        const file = vars.get('R0')
+        const isApp = file === vars.get('appExe')
+        assert.equal(vars.get('R2'), isApp ? 'app' : file === publicLink ? 'publicMenu' : 'userMenu')
+        const open = isApp ? appPresent : remaining.has(file) && !remaining.get(file).locked
+        const handle = String(handles.size + 1)
+        if (open) handles.set(handle, file)
+        vars.set('R1', open ? handle : '-1')
+        // Windows opens a case-only rename under the requested spelling. The
+        // normalized handle path is the spelling actually stored on disk.
+        const link = remaining.get(file)
+        vars.set('R3', '\\\\?\\' + (link?.name ? path.win32.join(path.win32.dirname(file), link.name) : file))
+        vars.set('R4', isApp ? appBytes : '256')
+        vars.set('R5', '0')
+        vars.set('R6', String(link?.attributes ?? 0x20))
+      },
+      xingmangReadMenuShortcut(vars) {
+        const link = remaining.get(handles.get(vars.get('R1')))
+        const { target = vars.get('appExe'), args = '', appId = 'com.xingmang.ai.manager',
+          description = '', cwd = '', icon = '', index = '0' } = link
+        const fields = [target, args, appId, description, cwd, icon, index]
+        fields.forEach((value, i) => vars.set('R' + i, value))
+        vars.set('4', String(link.toastType ?? 0))
+        vars.set('R9', link.invalid ? '0' : '1')
+      },
+    },
+    systemCall(line, vars) {
+      if (line.includes('CompareStringOrdinal')) {
+        const comparison = line.match(/CompareStringOrdinal\(w (R\d), i -1, w "([^"]+)", i -1, i 0\) i \.(R\d)/)
+        assert.ok(comparison, line)
+        vars.set(comparison[3], vars.get(comparison[1]) === comparison[2] ? '2' : '1')
+      } else if (line.includes('SHGetFolderPathW')) {
+        vars.set('R0', defaultPrograms)
+        vars.set('R1', '0')
+      } else if (line.includes('SetFileInformationByHandle')) {
+        assert.deepEqual([...handles.values()], [vars.get('appExe'), publicLink, userLink])
+        assert.equal(handles.get(vars.get('R1')), userLink)
+        remaining.delete(userLink)
+      } else {
+        const close = line.match(/CloseHandle\(p ([Rr]\d)\)/)
+        assert.ok(close, line)
+        assert.ok(handles.delete(vars.get(close[1].replace(/^r/, ''))), line)
+      }
+    },
+  })
+  rt.vars.set('9', publicLink)
+  assert.match(macroBody('customInstall'), /Call xingmangRemoveDuplicateStartMenu/)
+  rt.runFunction('xingmangRemoveDuplicateStartMenu')
+  assert.equal(handles.size, 0)
+  if (rt.vars.has('SMPROGRAMS')) assert.equal(rt.vars.get('SMPROGRAMS'), 'C:\\CommonPrograms')
+  assert.equal(remaining.get(publicLink), common || undefined)
+  return [...remaining.keys()].map(file => path.win32.dirname(file))
+}
+
+test('an all-users install removes plain duplicates and keeps the only working menu entry', () => {
+  const single = ['C:\\CommonPrograms']
+  assert.deepEqual(finishStartMenu(), single, 'matching app IDs without a toast activator')
+  const cwd = 'C:\\Program Files\\xingmang-ai-manager'
+  const fallback = { appId: '', description: '星芒AI管理工具', cwd, icon: path.win32.join(cwd, HISTORICAL_EXECUTABLE) }
+  assert.deepEqual(finishStartMenu({ user: fallback }), single, 'legacy fallback')
+  assert.deepEqual(finishStartMenu({ user: null }), single, 'fresh install or second run')
+  assert.deepEqual(finishStartMenu({ common: null }), ['C:\\UserPrograms'], 'only the fallback works')
+  assert.deepEqual(finishStartMenu({ common: null, user: null }), [], 'deleted before silent update')
+})
+
+test('a missing app, another user, an unverified menu or a customized entry preserves the user link', () => {
+  const both = ['C:\\CommonPrograms', 'C:\\UserPrograms']
+  for (const opts of [{ appPresent: false }, { appBytes: '0' }, { desktopUser: '0' }, { installMode: 'current' },
+    { defaultPrograms: 'C:\\Other' }]) assert.deepEqual(finishStartMenu(opts), both)
+  for (const link of [{ locked: true }, { invalid: true }, { target: 'D:\\Other\\星芒AI管理工具.exe' },
+    { args: '--customer' }, { cwd: 'D:\\Custom' }, { icon: 'D:\\Custom.ico' }, { index: '2' },
+    { appId: 'other' }, { appId: '' }, { description: 'My custom menu entry' }]) {
+    assert.deepEqual(finishStartMenu({ common: link }), both, JSON.stringify(link))
+    assert.deepEqual(finishStartMenu({ user: link }), both, JSON.stringify(link))
+  }
+})
+
+test('a case-only menu rename or edit is not a default link even on a case-insensitive volume', () => {
+  const both = ['C:\\CommonPrograms', 'C:\\UserPrograms']
+  for (const link of [{ name: '星芒ai管理工具.lnk' }, { name: '星芒AI管理工具.LNK' },
+    { description: '星芒ai管理工具' }, { description: '星芒AI管理工具\u200b' }]) {
+    assert.deepEqual(finishStartMenu({ user: link }), both, JSON.stringify(link))
+    assert.deepEqual(finishStartMenu({ common: link }), both, JSON.stringify(link))
+  }
+  const cwd = 'C:\\Program Files\\xingmang-ai-manager'
+  const fallback = { appId: '', description: '星芒ai管理工具', cwd, icon: path.win32.join(cwd, HISTORICAL_EXECUTABLE) }
+  assert.deepEqual(finishStartMenu({ user: fallback }), both)
+})
+
+test('neither a hidden common link nor a hidden user link authorizes deletion', () => {
+  const both = ['C:\\CommonPrograms', 'C:\\UserPrograms']
+  for (const attributes of [0x02, 0x22, 0x06]) {
+    assert.deepEqual(finishStartMenu({ common: { attributes } }), both)
+    assert.deepEqual(finishStartMenu({ user: { attributes } }), both)
+  }
+})
+
+test('the public fallback must carry the app identity and cannot replace a per-user toast registration', () => {
+  const both = ['C:\\CommonPrograms', 'C:\\UserPrograms']
+  const cwd = 'C:\\Program Files\\xingmang-ai-manager'
+  const fallback = { appId: '', description: '星芒AI管理工具', cwd, icon: path.win32.join(cwd, HISTORICAL_EXECUTABLE) }
+  assert.deepEqual(finishStartMenu({ common: fallback }), both)
+  const common = { ...fallback, appId: 'com.xingmang.ai.manager' }
+  assert.deepEqual(finishStartMenu({ common, user: fallback }), ['C:\\CommonPrograms'])
+  // VT_CLSID, unexpected type, and failed property read. Electron looks in
+  // the user's Programs folder even when the common link has the same ID.
+  for (const toastType of [72, 31, -1]) {
+    const user = { description: '星芒AI管理工具', cwd, toastType }
+    assert.deepEqual(finishStartMenu({ common, user }), both)
+    assert.deepEqual(finishStartMenu({ common: { ...common, toastType: 72 }, user }), both)
+  }
 })
 
 test('elevated relocation uses only checked local handles and never follows or resolves a shell link', () => {

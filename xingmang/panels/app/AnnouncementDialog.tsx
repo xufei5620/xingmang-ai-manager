@@ -16,9 +16,11 @@ export function AnnouncementDialog({ announcement, onAccept, onClose }: { announ
   return (
     <Dialog label={announcement.title.join('')} width={1008} className="xm-announcement" onClose={onClose}>
       <div className="xm-announcement-text">
-        <span className="date">{announcement.dateLabel}</span>
-        <h1>{announcement.title.map((line) => <span key={line}>{line}</span>)}</h1>
-        {announcement.sections.map((section) => <section key={section.title}><b>{section.title}</b><p>{section.text}</p></section>)}
+        <div className="xm-announcement-body" role="region" aria-label="公告正文" tabIndex={0}>
+          <span className="date">{announcement.dateLabel}</span>
+          <h1>{announcement.title.map((line) => <span key={line}>{line}</span>)}</h1>
+          {announcement.sections.map((section) => <section key={section.title}><b>{section.title}</b><p>{section.text}</p></section>)}
+        </div>
         <Button variant="primary" onClick={onAccept}>{announcement.actionLabel}</Button>
       </div>
       <div className="xm-announcement-picture" style={{ backgroundImage: `url("${announcement.imageUrl}")` }}>

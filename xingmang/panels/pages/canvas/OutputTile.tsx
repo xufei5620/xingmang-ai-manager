@@ -1,4 +1,4 @@
-import { SettlingButton } from '../../ui/controls'
+import { Button, SettlingButton } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { classNames } from '../../ui/class-names'
 import { chargeLabel, spendTitle } from './generation-options'
@@ -46,6 +46,8 @@ interface OutputTileProps extends OutputRecovery {
   label: string
   /** 做的是视频，话跟着换。 */
   video?: boolean
+  /** 套图只取消这一张，其他页面仍由整轮的按钮处理。 */
+  onCancel?(): void
 }
 
 interface Problem {
@@ -80,9 +82,18 @@ export function ProblemButton({ problem, blocked, shared }: { problem: Problem; 
   return <SettlingButton guard={problem.spends && shared ? shared : own} title={problem.spends && spendTitle(problem.spends)} disabled={problem.spends !== undefined && blocked} onSubmit={problem.onAction}>{problem.action}</SettlingButton>
 }
 
-export function OutputTile({ output, highlighted, actions, label, video, ...recovery }: OutputTileProps) {
+/** 「重新生成」会出现在刚点过的「取消排队」上，连点的第二下不能重新扣费。 */
+export function CancelledPicture({ blocked, onRetry }: Pick<OutputRecovery, 'blocked' | 'onRetry'>) {
+  const guard = useSubmitOnceShown()
+  return <><b>已取消，未扣费</b><SettlingButton small data-board-control guard={guard} title={spendTitle('重做这一张')} disabled={blocked} onSubmit={onRetry}>重新生成</SettlingButton></>
+}
+
+export function OutputTile({ output, highlighted, actions, label, video, onCancel, ...recovery }: OutputTileProps) {
   if (output.status === 'done') {
     return <Picture className={classNames('canvas-output', highlighted && 'highlighted')} src={output.url} position={output.position} alt={label}><PictureActions actions={actions} /></Picture>
+  }
+  if (output.status === 'cancelled') {
+    return <div className="canvas-output waiting problem" role="status"><CancelledPicture blocked={recovery.blocked} onRetry={recovery.onRetry} /></div>
   }
   const problem = describeProblem(output, recovery, video)
   if (problem) {
@@ -93,14 +104,20 @@ export function OutputTile({ output, highlighted, actions, label, video, ...reco
     )
   }
   if (output.status === 'queued') {
-    return <div className="canvas-output waiting problem" role="status"><Icon name="hourglass" size={30} /><b>排队中</b>{output.ahead !== undefined && <span>前面还有 {output.ahead} {video ? '段' : '张'}</span>}</div>
+    return (
+      <div className="canvas-output waiting problem" role="status">
+        <Icon name="hourglass" size={30} /><b>排队中</b>
+        {output.ahead !== undefined && <span>前面还有 {output.ahead} {video ? '段' : '张'}</span>}
+        {onCancel && <Button small title="取消排队不扣费" onClick={onCancel}>取消排队</Button>}
+      </div>
+    )
   }
   const percent = output.status === 'running' ? output.percent : undefined
   const remaining = output.status === 'running' ? output.remainingSeconds : undefined
   return (
     <div className="canvas-output waiting">
       {percent === undefined
-        ? <><span className="canvas-spin"><Icon name="loader-circle" size={28} /></span><span role="status">{video ? '正在生成，可能要几分钟' : '正在生成'}</span></>
+        ? <><span className="canvas-spin"><Icon name="loader-circle" size={28} /></span><span role="status">{onCancel ? '已提交，做好后扣费' : video ? '正在生成，可能要几分钟' : '正在生成'}</span></>
         : <><b>{percent}%</b><div className="canvas-progress" role="progressbar" aria-label="生成进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><i style={{ width: `${percent}%` }} /></div></>}
       {remaining !== undefined && <span>约剩 {remaining} 秒</span>}
       {/* 交出去之前关掉软件，这一单说不准，所以写“提交后”。 */}

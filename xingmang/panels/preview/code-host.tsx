@@ -34,6 +34,8 @@ declare global {
       /** quiet：主程序那边已经换了一条，界面还没收到。 */
       ask(conversationId: string, requestId?: string, quiet?: boolean): void
       release(): void
+      holdNextRead: boolean
+      releaseRead?(): void
       finish(conversationId: string, text?: string): void
       setChanges(names: readonly string[]): void
     }
@@ -115,6 +117,11 @@ const fake = createFakeBridge({
     saveDraft: async () => ok({ kept: true }),
     getConversation: async ({ conversationId }) => {
       const detail = known.has(conversationId) ? details.get(conversationId) : undefined
+      if (window.codeHost.holdNextRead) {
+        window.codeHost.holdNextRead = false
+        await new Promise<void>((resolve) => { window.codeHost.releaseRead = resolve })
+        delete window.codeHost.releaseRead
+      }
       return detail ? ok(structuredClone(detail)) : missing()
     },
     sendMessage: async ({ conversationId, text, clientRequestId }) => {
@@ -259,6 +266,7 @@ window.codeHost = {
   removed: [],
   failSaves: false,
   failAssignment: false,
+  holdNextRead: false,
   release: () => release(),
   ask(conversationId, requestId = 'request-1', quiet = false) {
     const detail = details.get(conversationId)

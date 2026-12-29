@@ -109,6 +109,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onSaveTemplate={() => void controller.board.saveTemplate()}
           onDelete={() => void controller.board.remove()}
           onGenerate={(request) => void controller.board.generate(request)}
+          onCancelNode={controller.board.cancelNode}
           onRetryNode={(id) => void controller.board.retryNode(id)}
           onCheckNode={(id) => void controller.board.checkNode(id)}
           onImport={(files, center) => void controller.board.importPictures(files, center)}
@@ -218,6 +219,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           submitting={state.submitting}
           onPickPicture={(slot) => void controller.kit.pick(slot)}
           onGenerate={(items) => void controller.kit.generate(items)}
+          onCancel={controller.kit.cancel}
           onEdit={controller.kit.edit}
           onDownload={(id) => void controller.kit.download(id)}
           onAddToBoard={() => void controller.kit.addToBoard()}

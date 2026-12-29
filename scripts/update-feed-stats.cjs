@@ -246,13 +246,13 @@ function hasField(fields, name) {
 
 // 套餐不同，能查多久以前、一次能查多长、能按哪些字段分组都不一样（免费版尤其短），
 // 每次都先问 Cloudflare，而不是在这里写死。
-async function readDatasetLimits(client, zoneTag) {
+async function readDatasetLimits(client, zoneTag, { requireUserAgent = true } = {}) {
   const zone = await queryGraphql(client, SETTINGS_QUERY, { zoneTag })
   const settings = isRecord(zone.settings) ? zone.settings.httpRequestsAdaptiveGroups : null
   if (!isRecord(settings)) throw new StatsError('Cloudflare 没告诉这个域名的统计能查多久，没法往下查')
   if (settings.enabled === false) throw new StatsError('这个域名的套餐不提供按请求分组的统计，版本分布查不了')
   const fields = Array.isArray(settings.availableFields) ? settings.availableFields : null
-  if (fields && !hasField(fields, 'userAgent')) {
+  if (requireUserAgent && fields && !hasField(fields, 'userAgent')) {
     // 字段名是 Cloudflare 的统计口径，不含任何访问数据；列出来才知道这个套餐还能按什么分。
     throw new StatsError(`这个域名的套餐不能按 User-Agent 分组，版本分布查不了。这个套餐能用的字段：${fields.filter((field) => typeof field === 'string').join(', ').slice(0, 3000)}`)
   }
@@ -313,7 +313,7 @@ function validDimension(name, value) {
   return name === 'edgeResponseStatus' ? Number.isSafeInteger(value) && value >= 100 && value <= 599 : typeof value === 'string'
 }
 
-function parseGroupRows(zone, dimensionNames) {
+function parseGroupRows(zone, dimensionNames, includeProblems = false) {
   const groups = zone.httpRequestsAdaptiveGroups
   if (!Array.isArray(groups)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
   return groups.map((group) => {
@@ -324,6 +324,12 @@ function parseGroupRows(zone, dimensionNames) {
     const time = dimensionNames.includes('datetimeHour') ? Date.parse(dimensions.datetimeHour) : null
     if (Number.isNaN(time)) throw new StatsError('Cloudflare 统计接口返回的分组格式不对')
     const sampleInterval = isRecord(group.avg) && typeof group.avg.sampleInterval === 'number' && group.avg.sampleInterval >= 1 ? group.avg.sampleInterval : 1
+    if (includeProblems) {
+      const { clientRequestPath: path, clientRequestQuery: query } = dimensions
+      // 与 reserveCounts 一样，1500 包括路径和问号。合法的路径和参数都只含 ASCII。
+      const fits = query && path.length + query.length + (query.startsWith('?') ? 0 : 1) <= 1500
+      return { count: group.count, sampleInterval, path, problemCounts: fits ? parseProblemCounts(query) : [] }
+    }
     return {
       count: group.count,
       sampleInterval,
@@ -394,7 +400,7 @@ async function queryPiece(client, zoneTag, limits, piece, spec) {
   const zone = await queryGraphql(client, buildGroupsQuery(limits.pageSize, spec.dimensions), { zoneTag, filter })
   const rows = spec.feed
     ? parseGroupRows(zone, spec.dimensions).map((row) => ({ ...row, path: canonicalFeedPath(row.path, spec.feed) }))
-    : parseGroupRows(zone, spec.dimensions)
+    : parseGroupRows(zone, spec.dimensions, spec.includeProblems)
   if (rows.length < limits.pageSize) return [{ ...piece, rows }]
   // 分组顶到上限说明这一段没取全，对半拆开分别查，保持时间先后。
   const span = piece.end - piece.start
@@ -954,6 +960,13 @@ function summarizeUsage(usagePieces, window) {
     for (const row of piece.rows) {
       const weight = row.count * row.sampleInterval
       sampleInterval = Math.max(sampleInterval, row.sampleInterval)
+      if (row.problemCounts) {
+        // 本机排行不需要日报里的账号类型、线路、工具版本等字段。
+        const daily = parseUsagePath(row.path)
+        if (daily) records.push({ day: daily.day, dayStart: daily.dayStart, weight, problemCounts: row.problemCounts })
+        else unrecognized += weight
+        continue
+      }
       const record = parseUsagePath(row.path)
       if (record) records.push({ ...record, weight, ...(row.installDetails?.length ? { installDetails: row.installDetails } : {}) })
       else unrecognized += weight
@@ -1771,12 +1784,15 @@ async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl
  * 放量体检（scripts/rollout-health.cjs）用：从 from 起到现在的每天打卡。这个套餐的统计不能按请求路径分时
  * usage 是 null，和 renderReport 的约定一样。
  */
-async function collectUsageSince({ token, from, now = new Date(), fetchImpl = fetch }) {
+async function collectUsageSince({ token, from, now = new Date(), fetchImpl = fetch, includeProblems = false }) {
   const client = createApiClient(validateToken(token), fetchImpl)
   const zoneTag = await resolveZoneId(client)
-  const limits = await readDatasetLimits(client, zoneTag)
+  const limits = await readDatasetLimits(client, zoneTag, { requireUserAgent: !includeProblems })
   const window = planWindowSince(now, from, limits)
-  const spec = usageQuery(limits)
+  // 本机问题排行只查日报的路径和参数。字段不可见时，不能把缺数据当成零次失败。
+  if (includeProblems && !limits.withQuery) return { window, usage: null }
+  const spec = usageQuery(limits, includeProblems)
+  if (spec && includeProblems) spec.includeProblems = true
   return { window, usage: spec ? summarizeUsage(await queryWindow(client, zoneTag, limits, window, spec), window) : null }
 }
 
@@ -1807,7 +1823,21 @@ if (require.main === module) {
     })
 }
 
+// 本机排行也沿用安装明细的编号和译名，不另抄一份工具和步骤表。
+function problemLabels(code) {
+  const [, target, stepOrReason, installReason] = code.split('-')
+  const reason = installReason ?? stepOrReason
+  return {
+    tool: target === 'app' ? '星芒' : INSTALL_DETAIL_TOOLS.get(target),
+    step: installReason ? INSTALL_STEPS.get(stepOrReason) : null,
+    reason: !installReason && reason === 'net' ? '无法连接服务' : INSTALL_REASONS.get(reason),
+  }
+}
+
 module.exports = {
+  problemLabels,
+  formatUsageDay,
+  formatShare,
   StatsError,
   aggregateStats,
   classifyUserAgent,
