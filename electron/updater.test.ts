@@ -6364,7 +6364,11 @@ describe('automatic updates after returning to the classic app', () => {
       finish()
       await vi.advanceTimersByTimeAsync(0)
       expect(service.getState()).toEqual(ready)
+      expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
       expect(service.install()).toEqual({ accepted: true })
+      expect(client.quitAndInstall).toHaveBeenCalledOnce()
     } finally {
       service.dispose()
       vi.useRealTimers()
@@ -6406,6 +6410,58 @@ describe('automatic updates after returning to the classic app', () => {
       expect(client.downloadUpdate).toHaveBeenCalledOnce()
       expect(service.getState().availableVersion).toBeNull()
       expect(() => service.install()).toThrow()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each([
+    { unreadable: false, automatic: true, next: '1.0.3' },
+    { unreadable: true, automatic: true, next: '1.0.3' },
+    { unreadable: false, automatic: false, next: '1.0.3' },
+    { unreadable: false, automatic: true, next: '1.0.1' },
+  ])('rechecks a minimum raised during a manual disk check after rollback (%j)', async ({ unreadable, automatic, next }) => {
+    const client = new FakeUpdater()
+    let offered = '1.0.1'
+    let selected = ''
+    const downloads: string[] = []
+    client.checkForUpdates.mockImplementation(async () => {
+      selected = offered
+      client.emit('update-available', updateInfo(selected))
+    })
+    client.downloadUpdate.mockImplementation(async () => {
+      downloads.push(selected)
+      client.emit('update-downloaded', updateInfo(selected))
+    })
+    let releaseDisk!: (bytes: number) => void
+    const disk = new Promise<number>((resolve) => { releaseDisk = resolve })
+    const readFreeDiskBytes = vi.fn(() => disk)
+    const service = createUpdaterService(client, {
+      ...classic, currentVersion: '1.0.0', readFreeDiskBytes, readAutoUpdate: () => automatic,
+      rollbackFromVersion: unreadable ? null : '1.0.1', rollbackRecordUnreadable: unreadable,
+    })
+    try {
+      await expect(service.check({ manual: true })).resolves.toMatchObject({
+        phase: 'available', availableVersion: '1.0.1', pausedAfterRollback: true,
+      })
+      const pending = Promise.all([service.download(), service.download()])
+      expect(readFreeDiskBytes).toHaveBeenCalledOnce()
+      offered = next
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.2' })
+      expect(service.getState()).toMatchObject({ availableBelowMinimum: true, requiredVersion: '1.0.2' })
+      expect(client.checkForUpdates).toHaveBeenCalledOnce()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      releaseDisk(2_000_000_000)
+      const [result, repeated] = await pending
+      expect(downloads).not.toContain('1.0.1')
+      expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+      const downloaded = automatic && next === '1.0.3'
+      expect(downloads).toEqual(downloaded ? ['1.0.3'] : [])
+      expect(result).toMatchObject({ phase: downloaded ? 'downloaded' : 'available', availableVersion: next, requiredVersion: '1.0.2' })
+      expect(result.availableBelowMinimum).toBe(next === '1.0.1' ? true : undefined)
+      expect(repeated).toEqual(result)
+      expect(service.getState()).toEqual(result)
+      expect(client.quitAndInstall).not.toHaveBeenCalled()
     } finally {
       service.dispose()
     }

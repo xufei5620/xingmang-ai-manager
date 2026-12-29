@@ -8574,6 +8574,33 @@ test('the update failure bubble retries the failed step without a detour', async
   } finally { await page.close() }
 })
 
+test('a changed download needs a fresh click on the version card and the home bubble', async () => {
+  for (const card of [true, false]) {
+    const page = await open('updateRetryAvailable=1')
+    try {
+      const updates = card ? await openVersionCard(page) : null
+      if (!card) await page.getByTestId('page-home').waitFor()
+      const calls = (method) => page.evaluate((name) => window.v2Test.calls.filter((entry) => entry.method === name).length, method)
+      await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+        phase: 'error', currentVersion: '0.1.31', availableVersion: '0.1.33', releaseName: null, releaseNotesText: null,
+        checkedAt: new Date().toISOString(), progress: null, failedStep: 'download', pausedAfterRollback: false,
+        error: { code: 'ETIMEDOUT', message: '下载更新超时' }, development: true,
+      }))
+      const retry = updates ? updates.getByTestId('updates-failure-download') : page.getByRole('alert')
+      await retry.getByRole('button', { name: '重新下载', exact: true }).click()
+      await expect.poll(() => calls('checkForUpdates')).toBe(1)
+      assert.equal(await calls('downloadUpdate'), 0)
+      const label = updates ? updates.getByTestId('updates-new-version') : page.locator('.v2-notification')
+      await expect(label).toContainText('0.1.32')
+      const download = updates ? updates.getByRole('button', { name: '下载更新', exact: true }) : page.getByTestId('update-bubble-download')
+      await download.click()
+      await expect.poll(() => calls('downloadUpdate')).toBe(1)
+      assert.equal(await calls('checkForUpdates'), 1)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // 已知31：版本更新卡确认框里的「重启并安装」让主进程先看有没有工具在装（askIfInstalling），有就先问退出时那一句。
 // 客户在那一句里点了「继续安装」（或者 D10 那一句里点了「等待完成」）：确认框关掉，不说「安装请求已提交」，新版本留着。
 test('the version card asks about running installs before restarting and stays quiet when the user keeps installing (known 31)', async () => {

@@ -47,6 +47,8 @@ export type UiUpdateErrorCode = 'NOT_READY' | 'FAILED'
 export interface UiUpdateChangedEvent {
   readonly type: 'update-changed'
   readonly snapshot: UiUpdateSnapshot
+  /** 确认期间换了安装包。只提醒这一次，重新打开更新页不再提示。 */
+  readonly installChangedFrom?: string
 }
 
 export interface UpdatesDomainService {
@@ -54,7 +56,7 @@ export interface UpdatesDomainService {
   /** 三个都是先回“开始了”，结果走事件。 */
   check(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
   download(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
-  /** 有没做完的活，主进程会先问客户一句。 */
-  install(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  /** 只安装客户点击的那一版。有没做完的活，主进程会先问客户一句。 */
+  install(input: { readonly version: string }): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
   subscribe(listener: (event: UiUpdateChangedEvent) => void): UiUnsubscribe
 }

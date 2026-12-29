@@ -32,10 +32,16 @@ export function readInstallOutcome(version: string, { state }: UiUpdateSnapshot)
 }
 
 /** 客户答应的是 `version`，这时下好的已经不是它了，就告诉客户，不替客户改装别的。还是它给 null。 */
-export function describeChangedUpdate(version: string, snapshot: UiUpdateSnapshot | null): string | null {
-  const ready = readReadyUpdate(snapshot)
-  if (ready?.version === version) return null
-  return ready ? `更新已换成 ${ready.version}，请重新点击“重启更新”` : `${version} 已不能安装，当前版本可继续使用`
+export function describeChangedUpdate(version: string, snapshot: UiUpdateSnapshot | null, retry = false): string | null {
+  const state = snapshot?.state
+  if (state?.status === 'ready') return state.version === version ? null : `更新已换成 ${state.version}，请重新点击“重启更新”`
+  if (state?.status === 'outdated') return state.blockedMessage ?? '此版本低于最低版本要求，请重新检查更新。'
+  if (state?.status === 'failed' && state.failedStep === 'install' && !state.manualInstallOnly) {
+    if (state.version !== version) return `更新已换成 ${state.version}，请重新点击“重新安装”`
+    if (retry) return null
+  }
+  if (state && 'version' in state && state.version && state.version !== version) return `更新已换成 ${state.version}，请在版本更新页核对后再操作`
+  return `${version} 已不能安装，当前版本可继续使用`
 }
 
 /** 左侧栏的“重启更新”和右下角的版本号用同一份。没接通给 null。 */
@@ -63,7 +69,12 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
     }
     const unsubscribe = updates.subscribe((event) => {
       heard = true
-      if (current) follow(event.snapshot)
+      if (!current) return
+      if (event.installChangedFrom) {
+        asked.current = null
+        latest.current.notify(describeChangedUpdate(event.installChangedFrom, event.snapshot, true) ?? '安装包已更换，请核对后重新点击安装')
+      }
+      follow(event.snapshot)
     })
     // 读的时候变过的以听到的为准。读不到就不写版本号，设置里的“版本更新”会说清为什么。
     void updates.getState().then((result) => { if (current && !heard && result.ok) follow(result.data) }).catch(() => undefined)
@@ -82,7 +93,7 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
       asked.current = null
       latest.current.notify(text)
     }
-    void updates.install()
+    void updates.install({ version })
       .then((result) => { if (!result.ok) refuse(result.error.customerMessage) })
       .catch(() => refuse('暂时无法重启更新，请稍后再试'))
   }

@@ -78,7 +78,7 @@ describe('update actions', () => {
       currentVersion="1.1.0" dark={false} releases={[]} downloadAutomatically
       runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('低于最低版本要求')
-    expect(html).toContain('>重新检查</button>')
+    expect(html).toContain('>检查更新</button>')
     expect(html).not.toMatch(/已下载|可更新|>下载更新<|重新下载|重新安装|重启更新/)
   })
 
@@ -98,7 +98,7 @@ describe('update actions', () => {
       runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('1.0.1')
     expect(html).toContain('低于最低版本要求')
-    expect(html).toContain('重新检查')
+    expect(html).toContain('>检查更新</button>')
     expect(html).not.toMatch(/重启|重新安装|重新下载/)
   })
 
