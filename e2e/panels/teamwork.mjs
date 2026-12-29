@@ -40,6 +40,7 @@ function installFailedPlanHost(refuseFirst = false) {
       return ok({ ...structuredClone(failed), revision: 8, status: 'planning', coordinatorProviderId: input.coordinatorProviderId })
     },
   }
+  const taskRollback = service({ subscribe: quiet })
   window.xingmangUi = {
     account: service({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
     window: service({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
@@ -53,7 +54,7 @@ function installFailedPlanHost(refuseFirst = false) {
       listConversations: async () => ok({ items: [], nextCursor: null }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
     }),
-    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback: service({ subscribe: quiet }) }) },
+    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback }) },
   }
 }
 
@@ -296,6 +297,79 @@ export default function register({ check, open, visit }) {
       await page.getByText('正在拆分任务').waitFor()
       assert.deepEqual(await page.evaluate(() => window.planCalls), [first, { ...first, coordinatorProviderId: 'claude' }])
       assert.equal(await draft.inputValue(), '再加一列')
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('teamwork warns about both edits and never offers another batch after a failed undo', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared)
+      await page.evaluate(async () => {
+        const { teamwork, taskRollback } = window.xingmangUi.domains.forSession()
+        const team = (await teamwork.getByConversation()).data
+        teamwork.getByConversation = async () => ({ ok: true, data: { ...team, status: 'completed', startBlockedReason: null } })
+        const file = {
+          fileChangeId: 'b', displayName: '表格.csv', relativeLocation: '导出/表格.csv', executedByProviderId: 'codex',
+          operation: 'modified', canRollback: true, rollbackStatus: 'active', modifiedByCustomerAfterTask: true, subsequentAiEdits: [{ laterTaskId: 'later' }],
+        }
+        const previous = { ...file, fileChangeId: 'a', relativeLocation: '旧表.csv', rollbackStatus: 'rolled-back', canRollback: false }
+        const first = { rollbackRecordId: 'first', canUndoRollback: true, undone: false, affectedFileChangeIds: ['a'], failedFiles: [], undoFailedFiles: [] }
+        const snapshot = { taskId: 'team', taskStatus: 'completed', files: [previous, file], rollbackHistory: [first] }
+        const failedFiles = [{ fileChangeId: 'b', relativeLocation: file.relativeLocation, reasonMessage: '文件正在使用中' }]
+        const record = { rollbackRecordId: 'second', canUndoRollback: false, undone: false, outcome: 'all-failed', affectedFileChangeIds: [], failedFiles }
+        const retried = { ...first, rollbackRecordId: 'third', affectedFileChangeIds: ['b'], outcome: 'all-succeeded' }
+        const undone = { ...file, rollbackStatus: 'rolled-back', canRollback: false }
+        taskRollback.subscribe = (receive) => {
+          window.rewriteFile = () => receive({ type: 'task-updated', sessionRevision: 1, snapshot: {
+            ...snapshot, files: [previous, undone, { ...file, fileChangeId: 'rewritten' }],
+            rollbackHistory: [first, record, { ...retried, canUndoRollback: false }],
+          } })
+          return () => { delete window.rewriteFile }
+        }
+        taskRollback.getTaskSnapshot = async () => ({ ok: true, data: snapshot })
+        taskRollback.previewRollback = async () => ({ ok: true, data: {
+          taskId: 'team', previewId: 'preview', rollbackableFiles: [file], nonRollbackableFiles: [previous],
+        } })
+        taskRollback.executeRollback = async (input) => {
+          if (window.undoChoice) return { ok: true, data: {
+            record: retried, outcome: retried.outcome, failedFiles: [], customerNotice: '已撤销 1 项修改',
+            snapshot: { ...snapshot, files: [previous, undone], rollbackHistory: [first, record, retried] },
+          } }
+          window.undoChoice = input
+          return { ok: true, data: { record, outcome: record.outcome, failedFiles, snapshot: { ...snapshot, rollbackHistory: [first, record] }, customerNotice: '1 个文件未能撤销' } }
+        }
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      await page.locator('.teamwork-undone').getByRole('button', { name: '恢复' }).waitFor()
+      await page.getByRole('button', { name: '撤销本次修改', exact: true }).click()
+      const item = page.getByRole('checkbox', { name: /表格.csv/ })
+      await item.waitFor()
+      assert.equal(await item.getAttribute('aria-checked'), 'false')
+      assert.match(await item.innerText(), /完成后您修改过此文件/)
+      assert.match(await item.innerText(), /此后的任务也修改过此文件，会一并撤销/)
+      await item.click()
+      await page.getByRole('button', { name: '撤销', exact: true }).click()
+      await page.locator('.xm-toast').getByText('1 个文件未能撤销').waitFor()
+      assert.equal(await page.getByRole('button', { name: '恢复', exact: true }).count(), 0)
+      assert.equal(await page.evaluate(() => window.undoChoice.confirmCascadeLaterAiEdits), true)
+      assert.deepEqual(await page.evaluate(() => window.undoChoice.customerFileChoices), [{ fileChangeId: 'b', decision: 'overwrite' }])
+      const details = page.locator('.teamwork').getByRole('status').filter({ hasText: '导出/表格.csv' })
+      assert.match(await details.innerText(), /文件正在使用中/)
+      await page.getByRole('button', { name: '撤销本次修改', exact: true }).click()
+      await item.click()
+      await page.getByRole('button', { name: '撤销', exact: true }).click()
+      const toastRestore = page.locator('.xm-toast').getByRole('button', { name: '恢复' })
+      await toastRestore.waitFor()
+      await page.locator('.teamwork-undone').getByText('已撤销 1 项修改').waitFor()
+      assert.equal(await details.count(), 0)
+      await page.evaluate(() => window.rewriteFile())
+      await toastRestore.waitFor({ state: 'detached' })
+      assert.equal(await page.getByRole('button', { name: '恢复', exact: true }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: '撤销本次修改', exact: true }).count(), 1)
     } finally {
       await page.close()
     }

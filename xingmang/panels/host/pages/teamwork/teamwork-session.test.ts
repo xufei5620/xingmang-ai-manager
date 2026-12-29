@@ -1,11 +1,32 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackRecordSummary, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { settle } from '../../fake-bridge'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
 function snapshot(revision: number, change: Partial<TeamworkSnapshot> = {}): TeamworkSnapshot {
   return { teamworkId: 't', conversationId: 'c', revision, status: 'running', ...change } as TeamworkSnapshot
+}
+
+function batch(rollbackRecordId: string, change: Partial<TaskRollbackRecordSummary> = {}): TaskRollbackRecordSummary {
+  return {
+    taskId: 't', rollbackRecordId, scope: 'whole-task', outcome: 'all-succeeded', createdAt: '1',
+    affectedFileChangeIds: ['a'], skippedFileChangeIds: [], recycleBinFileChangeIds: [], failedFiles: [],
+    canRetryFailedFiles: false, canUndoRollback: true, undone: false, undoUnavailableReason: null,
+    undoOutcome: null, undoFailedFiles: [], canRetryUndoFailedFiles: false, ...change,
+  }
+}
+
+function rollbackState(...rollbackHistory: TaskRollbackRecordSummary[]): TaskRollbackSnapshot {
+  return {
+    taskId: 't', projectId: 'p', conversationId: 'c', owner: { siteId: 'xm', userId: 7 }, title: '周报',
+    executedByProviderId: 'codex', executedByDisplayName: 'Codex', taskStatus: 'completed', updatedAt: '1',
+    changedFileCount: 0, rollbackableFileCount: 0, hasCustomerEditsAfterTask: false, ranCommands: false,
+    interrupted: false, interruptionSummary: null, canRollbackWholeTask: false, latestReviewVerdict: null, latestReviewerDisplayName: null,
+    interruptionProgress: { interrupted: false, interruptionReason: null, completedSteps: 1, totalSteps: 1, completedFileCount: 1, plannedFileCount: 1, summary: '' },
+    commandSummary: { ranCommands: false, commandCount: 0, untrackedDiffCount: 0, notice: null },
+    files: [], nonRollbackableExternalItems: [], wholeTaskCannotRollbackReason: null, rollbackHistory, latestReview: null, reviews: [],
+  }
 }
 
 function failedPlan(): TeamworkSnapshot {
@@ -293,25 +314,79 @@ describe('teamwork page session', () => {
     f.stop()
   })
 
-  it('undoes exactly what was chosen from the list on screen', async () => {
-    const executeRollback = vi.fn(async (_input: unknown) => ({ ok: true, data: { snapshot: { taskId: 't' }, customerNotice: '已撤销 1 项修改' } }))
+  it('closes the undo list when completed work starts again and ignores a late list even after completion', async () => {
+    const preview = { taskId: 't', previewId: 'p' } as TaskRollbackPreviewResult
+    const f = await fixture({}, { previewRollback: async () => ({ ok: true, data: preview }) })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.openUndo()
+    expect(f.session.getState().preview).toBe(preview)
+    f.emit(snapshot(4))
+    expect(f.session.getState().preview).toBeNull()
+    f.emit(snapshot(5, { status: 'completed' }))
+    const late = f.session.openUndo()
+    f.emit(snapshot(6))
+    f.emit(snapshot(7, { status: 'completed' }))
+    await late
+    expect(f.session.getState().preview).toBeNull()
+    f.stop()
+  })
+
+  it('does not offer a restore or use an earlier successful batch when every file failed', async () => {
+    const record = batch('failed', { canUndoRollback: false, outcome: 'all-failed', affectedFileChangeIds: [] })
+    const rollback = rollbackState(batch('earlier'), record)
+    const undoRollback = vi.fn()
     const f = await fixture({}, {
-      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a' }, { fileChangeId: 'b' }], nonRollbackableFiles: [] } }),
+      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a', subsequentAiEdits: [] }] } }),
+      executeRollback: async () => ({ ok: true, data: { record, outcome: 'all-failed', snapshot: rollback, customerNotice: '1 个文件未能撤销' } }),
+      undoRollback,
+    } as never)
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.openUndo()
+    expect(await f.session.undo(['a'])).toEqual({ text: '1 个文件未能撤销', rollbackRecordId: undefined })
+    await f.session.restore('earlier')
+    await f.session.restore('failed')
+    expect(undoRollback).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('never redirects an old restore action after a second undo or after the page closes', async () => {
+    const undoRollback = vi.fn(async () => ({ ok: false as const, error: { code: 'ROLLBACK_CANNOT_BE_UNDONE' as const, customerMessage: '已过期', retryable: false } }))
+    const f = await fixture({}, { undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    const current = rollbackState(batch('new'))
+    for (const receive of f.undoListeners) receive({ type: 'task-updated', sessionRevision: 1, snapshot: current })
+    await f.session.restore('old')
+    expect(undoRollback).not.toHaveBeenCalled()
+    await Promise.all([f.session.restore('new'), f.session.restore('new')])
+    expect(undoRollback).toHaveBeenCalledExactlyOnceWith({ taskId: 't', rollbackRecordId: 'new' })
+    f.stop()
+    await f.session.restore('new')
+    expect(undoRollback).toHaveBeenCalledTimes(1)
+  })
+
+  it('undoes exactly what was chosen from the list on screen', async () => {
+    const record = batch('selected')
+    const executeRollback = vi.fn(async (_input: unknown) => ({ ok: true, data: { record, outcome: record.outcome, snapshot: rollbackState(record), customerNotice: '已撤销 1 项修改' } }))
+    const f = await fixture({}, {
+      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a', subsequentAiEdits: [] }, { fileChangeId: 'b', operation: 'created', subsequentAiEdits: [{ laterTaskId: 'later' }] }], nonRollbackableFiles: [] } }),
       executeRollback,
     } as never)
+    f.emit(snapshot(3, { status: 'completed' }))
     await f.session.openUndo()
-    expect(await f.session.undo(['a'])).toBe('已撤销 1 项修改')
+    expect(await f.session.undo(['a'])).toEqual({ text: '已撤销 1 项修改', rollbackRecordId: 'selected' })
     expect(executeRollback.mock.calls[0][0]).toMatchObject({ previewId: 'p', customerFileChoices: [{ fileChangeId: 'a', decision: 'overwrite' }, { fileChangeId: 'b', decision: 'skip' }] })
+    expect(executeRollback.mock.calls[0][0]).toMatchObject({ confirmCascadeLaterAiEdits: false, confirmRecycleBinDelete: false })
     expect(f.session.getState().preview).toBeNull()
   })
 
   it('keeps what the customer changed after an undo when restoring', async () => {
     const undoRollback = vi.fn(async (input: { customerFileChoices?: unknown }) => ({ ok: true, data: input.customerFileChoices ? { executed: true, snapshot: { taskId: 't' }, customerNotice: '已恢复' } : { executed: false, customerModifiedFiles: [{ fileChangeId: 'a' }] } }))
     const f = await fixture({}, {
-      getTaskSnapshot: async () => ({ ok: true, data: { taskId: 't', rollbackHistory: [{ rollbackRecordId: 'r', canUndoRollback: true, undone: false, createdAt: '1' }] } }), undoRollback,
+      getTaskSnapshot: async () => ({ ok: true, data: rollbackState(batch('r')) }), undoRollback,
     } as never)
     await vi.waitFor(() => expect(f.session.getState().rollback).not.toBeNull())
-    await f.session.restore()
+    f.emit(snapshot(3, { status: 'stopped' }))
+    await f.session.restore('r')
     expect(undoRollback).toHaveBeenLastCalledWith({ taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'a', decision: 'skip' }] })
     expect(f.notify).toHaveBeenCalledWith('1 个文件在撤销后修改过，已保留您的版本')
   })

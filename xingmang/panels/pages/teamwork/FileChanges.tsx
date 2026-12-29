@@ -64,7 +64,11 @@ export function UndoDialog({ changes, providers, trashName = '回收站', onUndo
               <button key={id} type="button" role="checkbox" aria-checked={checked} onClick={() => toggle(id)}>
                 <i className="teamwork-check">{checked && <Icon name="check" size={14} />}</i>
                 <Icon name={icon} size={18} />
-                <span className="teamwork-fill"><b title={name}>{name}</b>{(editedByCustomer || editedLater) && <small>{editedByCustomer ? '完成后您修改过此文件' : '此后的任务也修改过此文件，会一并撤销'}</small>}</span>
+                <span className="teamwork-fill">
+                  <b title={name}>{name}</b>
+                  {editedByCustomer && <small>完成后您修改过此文件</small>}
+                  {editedLater && <small>此后的任务也修改过此文件，会一并撤销</small>}
+                </span>
                 <span className="teamwork-file-provider">{findProvider(providers, providerId)?.name}</span>
                 <span className={classNames('teamwork-tag', kind === 'deleted' && 'plain')}>{fileChangeLabels[kind]}</span>
               </button>

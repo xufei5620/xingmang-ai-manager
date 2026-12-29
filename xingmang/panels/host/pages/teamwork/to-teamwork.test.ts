@@ -174,6 +174,34 @@ describe('teamwork on screen', () => {
     expect(findRestorable(null)).toBeUndefined()
   })
 
+  it('never falls back past a failed or superseded batch even with identical timestamps', () => {
+    const first = { rollbackRecordId: 'first', createdAt: '1', canUndoRollback: true, undone: false, affectedFileChangeIds: ['a'], failedFiles: [] }
+    const second = { ...first, rollbackRecordId: 'second', affectedFileChangeIds: ['b'] }
+    const read = (last: Partial<TaskRollbackRecordSummary>) => ({ rollbackHistory: [first, { ...second, ...last }] } as unknown as TaskRollbackSnapshot)
+    expect(findRestorable(read({ outcome: 'all-failed', canUndoRollback: false, affectedFileChangeIds: [] }))).toBeUndefined()
+    expect(findRestorable(read({ canUndoRollback: false }))).toBeUndefined()
+    expect(findRestorable(read({ outcome: 'partial-succeeded' }))).toBe('second')
+    expect(findRestorable({ ...read({}), taskStatus: 'running' })).toBeUndefined()
+  })
+
+  it('keeps every failed location and reason and counts only the batch on the restore button', () => {
+    const files = ['a', 'b', 'c', 'd'].map((fileChangeId, index) => file({ fileChangeId, relativeLocation: fileChangeId, rollbackStatus: index < 2 ? 'rolled-back' : 'active' }))
+    const failedFiles = [
+      { fileChangeId: 'c', relativeLocation: '甲/材料.txt', reasonMessage: '文件正在使用中' },
+      { fileChangeId: 'd', relativeLocation: '乙/材料.txt', reasonMessage: '没有权限' },
+    ]
+    const rollbackHistory = [
+      { rollbackRecordId: 'old', affectedFileChangeIds: ['a'], canUndoRollback: true, failedFiles: [] },
+      { rollbackRecordId: 'new', affectedFileChangeIds: ['b'], canUndoRollback: true, failedFiles, undoFailedFiles: [] },
+    ]
+    const team = toTeamwork(snapshot(), { files, rollbackHistory } as unknown as TaskRollbackSnapshot)
+    expect(team.restoreCount).toBe(1)
+    expect(team.undoFailures).toEqual([
+      { id: 'c', name: '甲/材料.txt', reason: '文件正在使用中' },
+      { id: 'd', name: '乙/材料.txt', reason: '没有权限' },
+    ])
+  })
+
   it('finds its place in the history', () => {
     const item = { teamworkId: 't', conversationId: 'c', title: '周报', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: '经营数据', updatedAt: '' } as const
     expect(toTeamworkHistoryEntry(item)).toMatchObject({ id: 'teamwork:c', status: { kind: 'waiting', label: '待处理' }, provider: { name: 'Claude Code' }, menu: false })

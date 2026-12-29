@@ -101,12 +101,18 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
 }
 
 export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
-  const undone = describeUndone(teamwork.changes)
+  const undone = onRestore ? describeUndone(teamwork.changes, teamwork.restoreCount) : null
   const save = undone === null ? onSaveAsBot : undefined
   const undo = teamwork.changes.some((change) => !change.undone) ? onUndo : undefined
   return (
     <>
-      {undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span>{onRestore && <Button onClick={onRestore}>恢复</Button>}</div>}
+      {teamwork.undoFailures && teamwork.undoFailures.length > 0 && (
+        <section className="teamwork-request error teamwork-undo-failures" role="status">
+          <b>以下文件未能撤销</b>
+          <ul>{teamwork.undoFailures.map(({ id, name, reason }) => <li key={id}><bdi>{name}</bdi>　{reason}</li>)}</ul>
+        </section>
+      )}
+      {undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span><Button onClick={onRestore}>恢复</Button></div>}
       {(save || undo) && (
         <div className="teamwork-summary-actions">
           {save && <Button variant="primary" onClick={save}><Icon name="calendar-sync" size={16} />设为 Bot</Button>}

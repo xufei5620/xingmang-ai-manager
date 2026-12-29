@@ -1,6 +1,7 @@
-import type { TaskRollbackFileItem, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackFileItem, TaskRollbackRecordSummary, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkApproval, TeamworkApprovalChoice, TeamworkArtifactKind, TeamworkEntry as StoredEntry, TeamworkListItem, TeamworkSnapshot, TeamworkTask as StoredTask, TeamworkTaskAction } from '../../../../core/teamwork-contract'
 import type { HistoryEntry, HistoryStatus } from '../../../pages/history/history-list'
+import { findLast } from '../../../pages/conversation/find-last'
 import type { Teamwork, TeamworkEntry, TeamworkFileChange, TeamworkPhase, TeamworkRequest, TeamworkRequestAction, TeamworkTask } from '../../../pages/teamwork/types'
 import type { IconName } from '../../../ui/Icon'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
@@ -185,9 +186,20 @@ function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRoll
   }
 }
 
+type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus'>>
+
+/** 历史按写入顺序追加。只跳过已经恢复的记录，遇到全失败或已失效的一次，不能替客户往前找。 */
+function restorableRecord(rollback: RollbackView | null): TaskRollbackRecordSummary | undefined {
+  if (!rollback?.rollbackHistory || rollback.taskStatus === 'running') return undefined
+  const record = findLast(rollback.rollbackHistory, (item) => !item.undone)
+  return record?.canUndoRollback && record.outcome !== 'all-failed' ? record : undefined
+}
+
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
-export function toTeamwork(snapshot: TeamworkSnapshot, rollback: Pick<TaskRollbackSnapshot, 'files'> | null): Teamwork {
+export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | null): Teamwork {
   const files = rollback?.files ?? []
+  const restore = restorableRecord(rollback)
+  const failures = rollback?.rollbackHistory?.at(-1)?.failedFiles
   const failed = snapshot.status === 'plan-failed'
   // 仅能当主 AI 的也能列清单，领子任务时才不能选。
   const providers = snapshot.providers.map(({ providerId, displayName, available, unavailableLabel }) => ({
@@ -220,6 +232,8 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: Pick<TaskRollba
     summary: snapshot.summary,
     primaryTaskId: snapshot.primaryTaskId ?? undefined,
     changes: files.map(toFileChange),
+    restoreCount: restore && (restore.undoFailedFiles.length || restore.affectedFileChangeIds.length),
+    undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: file.relativeLocation || file.displayName, reason: file.reasonMessage })),
   }
 }
 
@@ -227,10 +241,8 @@ export function findArtifactLocation(snapshot: TeamworkSnapshot, taskId: string)
   return snapshot.tasks.find((task) => task.taskId === taskId)?.artifact?.location ?? null
 }
 
-/** 最近一次还能恢复的撤销。 */
 export function findRestorable(rollback: TaskRollbackSnapshot | null): string | undefined {
-  return rollback?.rollbackHistory.filter(({ canUndoRollback, undone }) => canUndoRollback && !undone)
-    .reduce<{ id: string; at: string } | undefined>((latest, { rollbackRecordId, createdAt }) => latest && latest.at >= createdAt ? latest : { id: rollbackRecordId, at: createdAt }, undefined)?.id
+  return restorableRecord(rollback)?.rollbackRecordId
 }
 
 const historyStatuses: Readonly<Record<TeamworkSnapshot['status'], HistoryStatus | undefined>> = {

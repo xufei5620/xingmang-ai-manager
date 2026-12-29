@@ -337,6 +337,24 @@ describe('teamwork page', () => {
     expect(html).not.toContain('撤销本次修改</button>')
   })
 
+  it('keeps failure details visible without making older changes restorable or hiding save as bot', () => {
+    const { finished, undone } = teamworkSamples
+    const team = { ...finished, changes: [undone.changes[0], finished.changes[1]], undoFailures: [
+      { id: 'a', name: '甲/材料.txt', reason: '文件正在使用中' },
+      { id: 'b', name: '乙/材料.txt', reason: '没有权限' },
+    ] }
+    const html = render(team, { onRestore: undefined })
+    expect(html).toContain('甲/材料.txt')
+    expect(html).toContain('文件正在使用中')
+    expect(html).toContain('乙/材料.txt')
+    expect(html).toContain('没有权限')
+    expect(html).not.toContain('teamwork-undone')
+    expect(html).not.toContain('恢复</button>')
+    expect(html).toContain('设为 Bot')
+    expect(html).toContain('撤销本次修改</button>')
+    expect(render({ ...team, changes: undone.changes, restoreCount: 1 })).toContain('已撤销 1 项修改')
+  })
+
   it('never shows the text of a secret answer', () => {
     const html = render({ ...teamworkSamples.answered, entries: [{ id: 'secret', kind: 'question-answered', skipped: false, answers: [{ question: '平台密码', answer: 'hunter2', secret: true }] }] })
     expect(html).toContain('已填写')

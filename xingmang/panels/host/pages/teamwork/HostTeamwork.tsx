@@ -104,12 +104,22 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   async function undo(ids: ReadonlyArray<string>): Promise<void> {
-    const notice = await session?.undo(ids)
-    if (notice !== undefined) showToast({ text: notice, actionLabel: '恢复', onAction: () => void session?.restore() })
+    if (!session) return
+    const notice = await session.undo(ids)
+    if (!notice) return
+    const { text, rollbackRecordId } = notice
+    if (rollbackRecordId === undefined) return showToast({ text })
+    showToast({
+      text,
+      actionLabel: '恢复',
+      onAction: () => void session.restore(rollbackRecordId),
+      until: (remove) => session.subscribe(() => { if (!session.canRestore(rollbackRecordId)) remove() }),
+    })
   }
 
   const stop = () => void session.act('stop', (_, api) => api.stop({ teamworkId }))
   const { preview, rollback } = state
+  const restoreId = findRestorable(rollback)
   const teamwork = toTeamwork(snapshot, rollback)
   return (
     <>
@@ -148,7 +158,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         onRespond={respond}
         onOpenFolder={() => void session.showInFolder(null)}
         onUndo={() => void session.openUndo()}
-        onRestore={findRestorable(rollback) === undefined ? undefined : () => void session.restore()}
+        onRestore={restoreId === undefined ? undefined : () => void session.restore(restoreId)}
       />
       {preview && (
         <UndoDialog
