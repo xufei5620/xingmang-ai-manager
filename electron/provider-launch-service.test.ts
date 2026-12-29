@@ -63,6 +63,69 @@ function createService(options: SystemServiceOptions = {}, inspectCodexDesktop: 
 }
 
 describe('provider launch service', () => {
+  it('checks the clicked project after queueing, before trusting or preparing its folder', async () => {
+    const { context, service, workspace, inspectCliTool } = createService()
+    let release!: () => void
+    const installing = context.installationQueue.enqueue('cli:install:claude', () => new Promise<void>(resolve => { release = resolve }))
+    const verify = vi.fn(async () => { throw new Error('项目文件夹已更换') })
+    const launch = service.launchProvider('claude', workspace, 'new', null, undefined, verify)
+    expect(verify).not.toHaveBeenCalled()
+    release()
+    await installing
+    await expect(launch).rejects.toThrow('项目文件夹已更换')
+    expect(context.toolLaunchedAt.has('claude')).toBe(false)
+    expect(inspectCliTool).not.toHaveBeenCalled()
+  })
+
+  it('does not reuse an ordinary launch as a verified launch of the same path', async () => {
+    const { service, workspace } = createService()
+    const ordinary = service.launchProvider('codex', workspace)
+    const guarded = service.launchProvider('codex', workspace, 'new', null, undefined, async () => {
+      throw new Error('项目文件夹已更换')
+    })
+    await Promise.all([
+      expect(ordinary).rejects.toThrow('请先安装'),
+      expect(guarded).rejects.toThrow('项目文件夹已更换'),
+    ])
+  })
+
+  it('does not trust a replacement folder after a write check changed the project', async () => {
+    let changed = false
+    const { service, workspace, root, inspectCliTool } = createService({
+      probeWorkspaceWritable: async () => { changed = true },
+    })
+    await expect(service.launchProvider('claude', workspace, 'new', null, undefined, async () => {
+      if (changed) throw new Error('项目文件夹已更换')
+    })).rejects.toThrow('项目文件夹已更换')
+    expect(fs.existsSync(path.join(root, 'home', '.claude.json'))).toBe(false)
+    expect(inspectCliTool).not.toHaveBeenCalled()
+  })
+
+  it('refuses a project changed while resolving the command just before opening the terminal', async () => {
+    let changed = false
+    const terminal = vi.fn<NonNullable<SystemServiceOptions['launchLinuxTerminal']>>(async () => ({
+      terminal: { id: 'gnome-terminal', label: 'GNOME 终端', executable: '/usr/bin/gnome-terminal' }, attempts: [],
+    }))
+    const { service, workspace, inspectCliTool } = createService({
+      platform: 'linux',
+      launchLinuxTerminal: terminal,
+      resolveCliCommand: async () => {
+        changed = true
+        return { executable: '/opt/xm/claude', argv: [] }
+      },
+    })
+    inspectCliTool.mockResolvedValue({
+      status: { ...absent, installed: true },
+      installation: {
+        commandPath: '/opt/xm/claude', installDirectory: '/opt/xm', packageRoot: null, npmPrefix: null, source: 'native',
+      },
+    })
+    await expect(service.launchProvider('claude', workspace, 'new', null, undefined, async () => {
+      if (changed) throw new Error('项目文件夹已更换')
+    })).rejects.toThrow('项目文件夹已更换')
+    expect(terminal).not.toHaveBeenCalled()
+  })
+
   it('refuses a workspace that is gone before touching anything', async () => {
     const { context, service, root, inspectCliTool } = createService()
 

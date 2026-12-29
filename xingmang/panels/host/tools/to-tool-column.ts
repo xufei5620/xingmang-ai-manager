@@ -79,19 +79,22 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
   const recent = conversations.filter(({ pinned }) => !pinned)
   const draw = (summary: ChatConversationSummary) => toToolConversation(summary, projectOf.get(summary.conversationId), statuses)
   const groupIdOf = (summary: ChatConversationSummary) => projectOf.get(summary.conversationId)?.projectId ?? spareGroupId(projects, summary)
+  // 置顶只把对话移到最上面，原项目的菜单还要留着。未选择文件夹、临时归组和已移除的项目不留空行。
+  const members = conversations.filter(({ conversationId, pinned }) => !pinned || (!list.removedIds.has(conversationId) && projectOf.get(conversationId)?.isDefaultWorkspace === false))
   const groups = new Map<string, { id: string; name: string; loose: boolean; pinned: boolean; conversations: ToolConversation[] }>()
-  for (const summary of recent) {
+  for (const summary of members) {
     const { projectFolder } = summary
     const project = projectOf.get(summary.conversationId)
     const id = groupIdOf(summary)
-    const group = groups.get(id)
-    if (group) group.conversations.push(draw(summary))
-    else {
+    let group = groups.get(id)
+    if (!group) {
       const loose = project?.isDefaultWorkspace ?? projectFolder.isDefaultWorkspace
-      groups.set(id, { id, name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName, loose, pinned: project?.pinned ?? false, conversations: [draw(summary)] })
+      group = { id, name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName, loose, pinned: project?.pinned ?? false, conversations: [] }
+      groups.set(id, group)
     }
+    if (!summary.pinned) group.conversations.push(draw(summary))
   }
-  const missingIds = new Set(recent.filter(({ conversationId, projectFolder }) => strandedIds.has(conversationId) && !projectFolder.isDefaultWorkspace).flatMap((stranded) => {
+  const missingIds = new Set(members.filter(({ conversationId, projectFolder }) => strandedIds.has(conversationId) && !projectFolder.isDefaultWorkspace).flatMap((stranded) => {
     const id = groupIdOf(stranded)
     return isLeftBehind(stranded, conversations.filter((summary) => groupIdOf(summary) === id)) ? [] : [id]
   }))

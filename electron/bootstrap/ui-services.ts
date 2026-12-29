@@ -610,6 +610,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
         ? projects?.openProjectFolder(input) ?? unsupportedResult()
         : chat.service.openProjectFolder(input),
       getProjectFolderStatus: projects?.getProjectFolderStatus ?? (() => unsupportedResult()),
+      forkConversationToCli: input => input.replacementId !== undefined
+        ? projects?.forkProjectConversation({ conversationId: input.conversationId, replacementId: input.replacementId }) ?? unsupportedResult()
+        : chat.service.forkConversationToCli(input),
       getToolColumnPreferences: projects?.getToolColumnPreferences ?? (() => unsupportedResult()),
       updateToolColumnPreferences: projects?.updateToolColumnPreferences ?? (() => unsupportedResult()),
       listProjects: projects?.listProjects ?? (() => unsupportedResult()),
@@ -627,6 +630,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   const domains = options.domains
     ? (options.createDomains ?? createUiDomainsHost)({
         ...options.domains,
+        resolveConversationWorkspace: projects?.resolveConversationWorkspace,
         accountClient: options.accountClient,
         billing: billingAdapter,
         urlPolicy: options.urlPolicy,

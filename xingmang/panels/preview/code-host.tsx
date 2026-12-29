@@ -1,12 +1,14 @@
 import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
+import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../core/agents-contract'
 import type { CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchTask } from '../../core/code-workbench-contract'
 import type { ChatConversationDetail, ChatDomainEvent, ChatInteractiveRequest } from '../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 import type { CodingApi } from '../host/code/code-session'
+import { blankSnapshot } from '../host/pages/agents-view'
 
 // 用真的 HostApp 和智能编程页，主程序那一边是假的：项目和窗口怎么摆记在 sessionStorage 里，
 // 刷新网页就当作关掉软件再打开——项目还在，正在做的断了，对话内容给不出来。
@@ -28,6 +30,8 @@ declare global {
       /** 答过的每一条批准。 */
       answers: Array<{ readonly requestId: string; readonly decision: string }>
       removed: string[]
+      installs: AgentToolId[]
+      finishInstall(success: boolean): void
       /** 打开以后，存不进东西。 */
       failSaves: boolean
       failAssignment: boolean
@@ -107,9 +111,35 @@ function create(projectId: string, providerId: CodeWorkbenchConversation['provid
   return conversationId
 }
 
+const installListeners = new Set<(event: AgentsDomainEvent) => void>()
+let deepseek: AgentToolStatus = { kind: 'not-installed' }
+
+function toolSnapshot() {
+  const blank = blankSnapshot('checking')
+  return { ...blank, tools: blank.tools.map((tool) => tool.id === 'deepseek' ? { ...tool, status: deepseek } : tool) }
+}
+
+function reportInstall(status: AgentToolStatus) {
+  deepseek = status
+  for (const listener of installListeners) listener({ type: 'snapshot-changed', sessionRevision: 1, snapshot: toolSnapshot() })
+}
+
+const agents = {
+  getSnapshot: async () => ok(toolSnapshot()),
+  install: async ({ toolIds }: { toolIds: readonly AgentToolId[] }) => {
+    window.codeHost.installs.push(...toolIds)
+    reportInstall({ kind: 'running', task: 'install', step: 'install', cancellable: true, percent: null })
+    return ok({ accepted: true })
+  },
+  subscribe(listener: (event: AgentsDomainEvent) => void) {
+    installListeners.add(listener)
+    return () => { installListeners.delete(listener) }
+  },
+}
+
 const fake = createFakeBridge({
   chat: {
-    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude', claudeDown ? { availability: 'not-configured' } : {}), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: 'not-installed' })])),
+    listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude', claudeDown ? { availability: 'not-configured' } : {}), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: deepseek.kind === 'installed' ? 'ready' : 'not-installed' })])),
     listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }),
     listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200_000, drafts: [] }),
     saveDraft: async () => ok({ kept: true }),
@@ -257,6 +287,12 @@ window.codeHost = {
   folders: [],
   answers: [],
   removed: [],
+  installs: [],
+  finishInstall(success) {
+    reportInstall(success
+      ? { kind: 'installed', version: '1', updateVersion: null }
+      : { kind: 'failed', task: 'install', shortLabel: '安装失败', title: '安装失败', detail: '请检查网络' })
+  },
   failSaves: false,
   failAssignment: false,
   release: () => release(),
@@ -286,7 +322,7 @@ window.codeHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['coding'], failed: [] }), forSession: () => ({ coding }) },
+  domains: { list: async () => ok({ ready: ['coding', 'agents'], failed: [] }), forSession: () => ({ coding, agents }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

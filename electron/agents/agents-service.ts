@@ -60,7 +60,8 @@ export interface AgentsServiceDependencies {
   /** 保存前后和检查是否要重开共用同一次读取，原文和摘要都不交给界面。 */
   macCodexSettings(started?: number | 'stopped' | null, reading?: ToolSettingsReading | null): Promise<'current' | 'outdated' | 'unknown'>
   readonly homeDirectory: string
-  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount'>
+  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject'>
+  resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude'): Promise<string | null>
   readonly system: {
     scan(force: boolean): Promise<Pick<SystemSnapshot, 'clis' | 'desktopApps'>>
     /** 只读这一家的本机安装状态，不能执行 CLI、修复或写入配置。 */
@@ -198,10 +199,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const sharedRuns = new Map<AgentToolId, ToolInstallRun>()
   /** 首页在装的，和刚装完、这一页还没看清楚装没装上的。 */
   const installingAtHome = new Map<AgentToolId, AgentToolProgress>()
-  const opening = new Map<AgentToolId, number>()
+  const opening = new Map<AgentToolId, { sessionRevision: number; conversationId?: string }>()
   const changing = new Set<string>()
   let elevatedInstallAccepted = false
-  let askingElevatedInstall = false
+  let askingElevatedInstall: { readonly toolIds: readonly AgentToolId[]; readonly sessionRevision: number } | undefined
   /** 到期以后客户选了「直接打开」的，这次登录里不再问。 */
   const keptExpiredKeys = new Set<ActiveProviderId>()
   const needsRestart = new Set<AgentToolId>()
@@ -273,7 +274,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (account && JSON.stringify([account.lease.sessionRevision, snapshot()]) !== lastPublished) publish()
   }
 
-  function notify(toolId: AgentToolId, tone: 'success' | 'problem', message: string, origin?: { action: 'launch' | 'change'; sessionRevision: number; restartHint?: string }): void {
+  function notify(toolId: AgentToolId, tone: 'success' | 'problem', message: string, origin?: { action: 'launch' | 'change'; sessionRevision: number; conversationId?: string; restartHint?: string }): void {
     // 旧启动的失败也属于发起人。按原来的代次交给桥，换人后由桥丢弃。
     emit((sessionRevision) => ({ type: 'notice', sessionRevision, toolId, tone, message, ...origin }))
   }
@@ -785,9 +786,34 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return mayUseAnotherAccount(id, { config }) ? '。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」' : ''
   }
 
+  /** 只有核实过是默认工作区才沿用原来的打开方式。排队、弹框以后要重新核对，目录变了不能替客户换一个。 */
+  async function resolveLaunchProject(id: AgentToolId, conversationId: string, window: RendererMessageTarget, assertSameAccount: () => void) {
+    const resolve = deps.resolveConversationWorkspace
+    if (!resolve || (id !== 'claude' && id !== 'codex' && id !== 'codex-desktop')) {
+      throw new Error('暂时无法确认这段对话的项目文件夹，请稍后重试。')
+    }
+    const provider = id === 'codex-desktop' ? 'codex' : id
+    const workspace = await resolve(conversationId, provider)
+    const verify = async () => {
+      assertSameAccount()
+      const current = await resolve(conversationId, provider)
+      assertSameAccount()
+      if (current !== workspace) throw new Error('这段对话的项目文件夹已更改，请重新打开。')
+    }
+    if (workspace === null) return { workspace, verify, launch: null }
+    const launch = deps.operations.launchProject
+    if (!workspace?.trim() || !launch) throw new Error('暂时无法打开这段对话的项目文件夹，请稍后重试。')
+    return {
+      workspace,
+      verify,
+      launch: (mode: 'open' | 'restart') => launch(id, mode, window, { workspace, verify }),
+    }
+  }
+
   /** 真打开了回一句要说的话；客户自己选了不打开回 null。需要手动退出不算启动异常。 */
   async function openTool(
     id: AgentToolId, window: RendererMessageTarget, account: NonNullable<ReturnType<AgentsServiceDependencies['captureAccount']>>,
+    conversationId?: string,
   ): Promise<string | { problem: string } | null> {
     const { target } = agentTools[id]
     const done = `已打开 ${agentTools[id].name}`
@@ -796,23 +822,28 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     function assertSameAccount(): void {
       if (!account.isCurrent()) throw new Error('账号已更换，请重新打开。')
     }
+    // 确认密钥时客户也可能重新选项目。先记下点「打开原版」时的目标，交给工具前再核对。
+    const project = conversationId === undefined ? null : await resolveLaunchProject(id, conversationId, window, assertSameAccount)
+    if (project) assertSameAccount()
     const choice = provider ? await prepareAccount(provider, agentTools[id].name, assertSameAccount) : 'ready'
     if (choice === 'cancel') return null
     if (provider) assertSameAccount()
-    function rememberSuccessfulOpen(): void {
+    function launched(result: CliLaunchResult | undefined, hint: string): string | null {
+      if (result?.declined) return null
       if (provider && choice === 'keep' && account.isCurrent()) keptExpiredKeys.add(provider)
+      return (result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done) + hint
     }
     switch (target.kind) {
       case 'cli': {
-        const workspace = await chooseWorkspace(window)
+        const workspace = project?.workspace ?? await chooseWorkspace(window)
         if (!workspace) return null
         assertSameAccount()
         const hint = await launchAccountHint(id)
+        if (project?.workspace === null) await project.verify()
         assertSameAccount()
-        const result = await deps.operations.run('cli:launch', [target.provider, workspace, 'new'], window) as CliLaunchResult | undefined
-        if (result?.declined) return null
-        rememberSuccessfulOpen()
-        return (result?.workspaceReadOnly ? `${done}，所选文件夹为只读，AI 无法修改其中的文件` : done) + hint
+        const result = project?.launch ? await project.launch('open')
+          : await deps.operations.run('cli:launch', [target.provider, workspace, 'new'], window) as CliLaunchResult | undefined
+        return launched(result, hint)
       }
       case 'codex-desktop': {
         const started = deps.platform === 'darwin' ? await deps.macCodexLaunchTime().catch(() => null) : undefined
@@ -825,9 +856,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           if (settings === 'outdated') return { problem: `Codex 桌面端仍在运行。${quitMacCodex}` }
           if (settings === 'unknown') hint += `。${macRestartHint}`
         }
-        await deps.operations.run('desktop:launch-codex', [needsRestart.has(id) ? 'restart' : 'open'], window)
-        rememberSuccessfulOpen()
-        return done + hint
+        const mode = needsRestart.has(id) ? 'restart' : 'open'
+        if (project?.launch) return launched(await project.launch(mode), hint)
+        if (project) {
+          await project.verify()
+          assertSameAccount()
+        }
+        await deps.operations.run('desktop:launch-codex', [mode], window)
+        return launched(undefined, hint)
       }
       case 'external':
         await deps.operations.run('external-clients:launch', [target.tool], window)
@@ -935,17 +971,27 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       // 桌面软件装在哪跟管理员身份无关，不跟着等。
       for (const id of missing) if (!waiting.includes(id)) startInstall(id, 'install')
       if (!confirm || waiting.length === 0) return accepted
-      // 弹框开着又点一次，不再弹第二个。
-      if (askingElevatedInstall) return accepted
-      askingElevatedInstall = true
+      const account = deps.captureAccount()
+      if (!account) return refused('TOOL_BUSY', '正在切换账号，请稍后重试。', true)
+      const { sessionRevision } = account.lease
+      // 同一次确认只会安装弹框前点过的工具。其余请求不能回“已受理”，否则编程页会一直等。
+      const pending = askingElevatedInstall
+      if (pending) return pending.sessionRevision === sessionRevision && waiting.every((id) => pending.toolIds.includes(id))
+        ? accepted
+        : refused('TOOL_BUSY', '请先完成上一次安装确认。', true)
+      askingElevatedInstall = { toolIds: waiting, sessionRevision }
       void confirm().then((confirmed) => {
-        if (!confirmed || disposed) return
+        if (disposed || !account.isCurrent()) return
+        if (!confirmed) {
+          for (const id of waiting) notify(id, 'problem', '已取消安装')
+          return
+        }
         elevatedInstallAccepted = true
         for (const id of waiting) if (!isBusy(id)) startInstall(id, 'install')
       }).catch((error) => {
         deps.runtimeLog.exception('maintenance', 'agents.elevated-install-prompt-failed', error)
-        notify(waiting[0], 'problem', '安装未开始，请重试。')
-      }).finally(() => { askingElevatedInstall = false })
+        if (account.isCurrent()) for (const id of waiting) notify(id, 'problem', '安装未开始，请重试。')
+      }).finally(() => { askingElevatedInstall = undefined })
       return accepted
     },
     async cancelInstall({ toolId }) {
@@ -994,25 +1040,27 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       })
       return accepted
     },
-    async launch({ toolId }) {
+    async launch({ toolId, conversationId }) {
       if (toolId === 'deepseek') return refused('NOT_SUPPORTED', 'DeepSeek 在对话中使用。')
       const account = deps.captureAccount()
       if (!account) return refused('READ_FAILED', '请先登录账号。')
       const revision = account.lease.sessionRevision
-      const origin = { action: 'launch', sessionRevision: revision } as const
-      // 同一登录的连点共用一次结果，换了登录不能让后来的人接走上一份。
-      if (isBusy(toolId) || (opening.has(toolId) && opening.get(toolId) !== revision)) {
+      const conversation = conversationId === undefined ? {} : { conversationId }
+      const origin = { action: 'launch', sessionRevision: revision, ...conversation } as const
+      // 同一登录、同一对话的连点共用一次结果，不能让另一段对话接走上一份。
+      const pending = opening.get(toolId)
+      if (isBusy(toolId) || (pending && (pending.sessionRevision !== revision || pending.conversationId !== conversationId))) {
         return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
       }
-      if (opening.has(toolId)) return accepted
+      if (pending) return accepted
       const window = deps.windowTarget()
       if (!window) return refused('READ_FAILED', '窗口尚未就绪，请重试。', true)
-      opening.set(toolId, revision)
+      opening.set(toolId, origin)
       void (async () => {
         try {
-          const message = await openTool(toolId, window, account)
+          const message = await openTool(toolId, window, account, conversationId)
           if (!account.isCurrent()) return
-          if (message === null) return emit(() => ({ type: 'launch-cancelled', toolId, sessionRevision: revision }))
+          if (message === null) return emit(() => ({ type: 'launch-cancelled', toolId, sessionRevision: revision, ...conversation }))
           if (typeof message !== 'string') return notify(toolId, 'problem', message.problem, origin)
           needsRestart.delete(toolId)
           publishChange()

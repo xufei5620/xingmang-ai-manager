@@ -1487,6 +1487,8 @@ export interface ChatDomainService {
   }): Promise<UiResult<ChatOpenInNativeAppResult, ChatErrorCode>>
   forkConversationToCli(input: {
     readonly conversationId: string
+    /** 仅在原项目目录失效后使用，必须和主程序刚核实过的新位置一致。 */
+    readonly replacementId?: string
   }): Promise<UiResult<ChatForkToCliResult, ChatErrorCode>>
   compactContext(input: ChatCompactContextInput): Promise<UiResult<ChatCompactContextResult, ChatErrorCode>>
   getVoiceInputState(): Promise<UiResult<ChatVoiceInputSnapshot, ChatErrorCode>>
@@ -1592,7 +1594,8 @@ export interface ChatBridgeService extends ChatDomainService {
   listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
   openProjectFolder(input: ChatOpenProjectFolderInput): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
   /** 展开时按需查一次，结果不代替真正使用时的核对。 */
-  getProjectFolderStatus(input: { readonly projectId: string }): Promise<UiResult<{ readonly available: boolean }, ChatErrorCode>>
+  /** 用旧对话查询时只查能否接续到已重选的目录。只带回标识，不公开磁盘位置。 */
+  getProjectFolderStatus(input: { readonly projectId: string } | { readonly conversationId: string }): Promise<UiResult<{ readonly available: boolean; readonly replacementId?: string }, ChatErrorCode>>
   getToolColumnPreferences(input: { readonly providerId: string }): Promise<UiResult<ChatToolColumnPreferences, ChatErrorCode>>
   updateToolColumnPreferences(input: ChatUpdateToolColumnPreferencesInput): Promise<UiResult<ChatToolColumnPreferences, ChatErrorCode>>
   getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>

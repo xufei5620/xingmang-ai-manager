@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { AGENT_TOOL_IDS } from '../core/agents-contract'
 import { agentsDomain } from './agents'
@@ -14,6 +15,25 @@ describe('agents domain input', () => {
         expect(() => input(value), `${name} ${JSON.stringify(value)}`).toThrow()
       }
     }
+  })
+
+  it('only accepts a conversation id for opening a matching native tool', () => {
+    for (const toolId of AGENT_TOOL_IDS) {
+      const request = { toolId, conversationId: 'talk-123' }
+      if (['codex', 'claude', 'codex-desktop'].includes(toolId)) expect(methods.launch.input(request)).toEqual(request)
+      else expect(() => methods.launch.input(request)).toThrow()
+      for (const name of toolMethods) {
+        if (name !== 'launch') expect(() => methods[name].input(request)).toThrow()
+      }
+    }
+    for (const conversationId of [undefined, null, '', ' ', '/work/a', '..', 'talk/other', 'a'.repeat(129), 1, ['talk']]) {
+      expect(() => methods.launch.input({ toolId: 'codex', conversationId })).toThrow()
+    }
+    fc.assert(fc.property(fc.string(), (workspace) => {
+      const request = { toolId: 'claude', conversationId: 'talk-1' }
+      expect(() => methods.launch.input({ ...request, workspace })).toThrow()
+      expect(() => methods.launch.input({ ...request, conversationId: 'folder/' + workspace })).toThrow()
+    }))
   })
 
   it('refuses empty, repeated, unknown, and oversized install lists', () => {

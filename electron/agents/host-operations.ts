@@ -12,11 +12,17 @@ import { registerExternalClientHandlers } from '../ipc/handlers/external-clients
 import { registerLaunchHandlers } from '../ipc/handlers/launch'
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { TrustedIpcHandler } from '../ipc/trusted-handler'
-import type { RendererMessageTarget } from '../system-service'
+import type { CliLaunchResult, CodexDesktopLaunchMode, RendererMessageTarget, VerifiedLaunchProject } from '../system-service'
 
 export interface HostOperations {
   /** `target` 收进度；要弹系统对话框的给主窗口的，对话框才有归属。 */
   run(channel: IpcInvokeChannel, args: readonly unknown[], target: RendererMessageTarget): Promise<unknown>
+  launchProject?(
+    toolId: 'codex' | 'claude' | 'codex-desktop',
+    mode: CodexDesktopLaunchMode,
+    target: RendererMessageTarget,
+    project: VerifiedLaunchProject,
+  ): Promise<CliLaunchResult | undefined>
   assertInstallAccount(target: string): Promise<void>
   dispose(): void
 }
@@ -35,7 +41,8 @@ export function createHostOperations(options: IpcRegistrationOptions, accountSes
   // 换线路要的备份和密钥核对、自动写密钥、Antigravity 跟账号，也是在这几个登记的时候接上的。
   const disposers = [registerConfigHandlers(context)]
   registerExternalClientHandlers(context)
-  disposers.push(registerAntigravityHandlers(context, registerLaunchHandlers(context)))
+  const launches = registerLaunchHandlers(context)
+  disposers.push(registerAntigravityHandlers(context, launches))
   registerToolHandlers(context)
   disposers.push(registerAccountKeyHandlers(context))
 
@@ -50,6 +57,12 @@ export function createHostOperations(options: IpcRegistrationOptions, accountSes
       // scoped-queued 的处理器自己排队、自己核对账号，跟 ipc.ts 一样不再包一层。
       if (account === 'none' || account === 'scoped-queued' || !options.accountWork) return invoke()
       return options.accountWork.run(invoke, { checkRevision: account !== 'scoped-may-end-session' })
+    },
+    async launchProject(toolId, mode, target, project) {
+      await accountSessionReady
+      if (!handlers.size) throw new Error('窗口已关闭，请重新打开。')
+      const event = { sender: target as WebContents } as IpcMainInvokeEvent
+      return launches.launchProject(event, toolId, mode, project)
     },
     assertInstallAccount: context.assertInstallAccount,
     dispose() {

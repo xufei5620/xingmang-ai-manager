@@ -314,6 +314,12 @@ export interface CodexDesktopLaunchResult {
   chineseLocale?: { status: 'verified' | 'failed' | 'restart-required'; message?: string }
 }
 
+/** 主进程为这一次点击核对的项目，排队、弹窗后仍须是同一份。绝不接受界面传入的路径。 */
+export interface VerifiedLaunchProject {
+  readonly workspace: string
+  verify(): Promise<void>
+}
+
 export interface CliLaunchResult {
   /**
    * 项目文件夹里（或这台电脑上公司统一下发）的设置会盖过当前账号时，给用户的一句
@@ -598,7 +604,7 @@ export interface SystemService {
   inspectCodexDesktopUpdate(forceRefresh?: boolean): Promise<DesktopAppStatus>
   /** resumeSessionId 只在按记录续接（Codex、Claude Code、Grok CLI）时由 ipc.ts 核对过后传入，见 cliLaunchArgv。 */
   /** accountWork：排在安装后面的这段不算账号工作，轮到它执行时才算（#1085）。 */
-  launchProvider(provider: ProviderId, workspace: string, mode?: CliLaunchMode, resumeSessionId?: string | null, accountWork?: QueuedAccountWork): Promise<CliLaunchResult>
+  launchProvider(provider: ProviderId, workspace: string, mode?: CliLaunchMode, resumeSessionId?: string | null, accountWork?: QueuedAccountWork, verifyProject?: () => Promise<void>): Promise<CliLaunchResult>
   inspectCodexDesktop(): Promise<DesktopAppStatus>
   inspectCodexDesktopLocale(): Promise<CodexDesktopLocaleStatus>
   inspectCodexWorkspacePermissions(): CodexWorkspacePermissionStatus
@@ -610,7 +616,7 @@ export interface SystemService {
   launchCodexDesktop(
     mode: CodexDesktopLaunchMode,
     target: RendererMessageTarget,
-    launchOptions?: { injectChinese?: boolean; accountWork?: QueuedAccountWork },
+    launchOptions?: { injectChinese?: boolean; accountWork?: QueuedAccountWork; project?: VerifiedLaunchProject },
   ): Promise<CodexDesktopLaunchResult>
   /** 换账号之后看哪些工具还开着（Codex 连同桌面端）；可选 = 旧实现不提供，调用方退回无条件提醒。 */
   inspectRunningTools?(providers: readonly ProviderId[]): Promise<RunningToolsReport>

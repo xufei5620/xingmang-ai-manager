@@ -44,11 +44,38 @@ describe('one AI tool as its own column', () => {
     ])
   })
 
-  it('lists a pinned conversation once, on top, and drops a project that has nothing else in it', () => {
+  it('keeps a project when its only conversation is pinned and lists the conversation just once', () => {
     const drawn = draw(ready([inFolder('a', '网店', { pinned: true }), talk('b')], [project('p1', '网店', ['a']), project('p0', '', ['b'], true)]))
     expect(drawn.pinned).toMatchObject([{ id: 'a', projectName: '网店' }])
-    expect(drawn.projects.map(({ name }) => name)).toEqual(['未选择文件夹'])
+    expect(drawn.projects).toMatchObject([
+      { id: 'p1', name: '网店', total: 0, conversations: [] },
+      { id: 'p0', name: '未选择文件夹', total: 1, conversations: [{ id: 'b' }] },
+    ])
     expect(drawn.recent.map(({ id }) => id)).toEqual(['b'])
+  })
+
+  it('keeps the project pin and missing folder state when all its conversations are pinned', () => {
+    const list = ready(
+      [inFolder('a', '账本'), inFolder('b', '网店', { pinned: true }), inFolder('c', '网店', { pinned: true })],
+      [project('p1', '账本', ['a']), { ...project('p2', '陶艺课', ['b', 'c']), pinned: true }],
+    )
+    const drawn = toToolConversations(list, 1, new Set(['b']))
+    expect(drawn).toMatchObject({
+      pinned: [{ id: 'b' }, { id: 'c' }],
+      projects: [
+        { id: 'p2', name: '陶艺课', pinned: true, missing: true, total: 0, conversations: [] },
+        { id: 'p1', total: 1, conversations: [{ id: 'a' }] },
+      ],
+      recent: [{ id: 'a' }],
+      hasMoreRecent: false,
+    })
+  })
+
+  it('does not create empty placeholder groups for pinned conversations without a project', () => {
+    const drawn = draw(ready([talk('a', { pinned: true }), inFolder('b', '网店', { pinned: true })], [project('p0', '', ['a'], true)]))
+    expect(drawn.pinned.map(({ id }) => id)).toEqual(['a', 'b'])
+    expect(drawn.projects).toEqual([])
+    expect(drawn.recent).toEqual([])
   })
 
   it('never loses a conversation that no project claims', () => {
@@ -71,6 +98,7 @@ describe('one AI tool as its own column', () => {
     const list = ready([inFolder('a', '账本'), inFolder('b', '网店'), inFolder('c', '网店', { pinned: true })], [project('p1', '账本', ['a']), { ...project('p2', '陶艺课', ['b', 'c']), pinned: true }])
     const drawn = draw(list)
     expect(drawn.projects.map(({ name, pinned }) => [name, pinned])).toEqual([['陶艺课', true], ['账本', false]])
+    expect(drawn.projects[0]).toMatchObject({ total: 1, conversations: [{ id: 'b' }] })
     expect([...drawn.pinned, ...drawn.recent].map(({ projectName }) => projectName)).toEqual(['陶艺课', '账本', '陶艺课'])
     expect(searchConversations(list, '陶艺')).toHaveLength(2)
     expect(findProject({ codex: list }, 'c')?.projectId).toBe('p2')

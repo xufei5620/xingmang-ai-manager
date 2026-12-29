@@ -1,16 +1,19 @@
+import type { AgentsDomainService, AgentsSnapshot, AgentToolId, AgentToolStatus } from '../../../core/agents-contract'
 import type { CodeWorkbenchDomainService, CodeWorkbenchProject, CodeWorkbenchProviderId, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
 import type { UiResult } from '../../../core/index'
 import type { ChangesState } from '../../pages/code/ChangesPanel'
 import { openProject, openWindow, type CodeWorkspaceState } from '../../pages/code/workspace-state'
-import { createHostActionRunner } from '../../pages/shared/host-action'
+import { createHostActionRunner, type HostActionResult } from '../../pages/shared/host-action'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
+import { findAgentToolId } from '../pages/agents-view'
 import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
 import { decideTakeUp } from './take-up'
 
 export type CodingApi = UiDomainApi<CodeWorkbenchDomainService>
+type Installer = Pick<UiDomainApi<AgentsDomainService>, 'getSnapshot' | 'install' | 'subscribe'>
 
 export type OpenedConversation =
   | { readonly status: 'opening' }
@@ -27,10 +30,11 @@ export interface CodeSessionState {
   readonly changes: Readonly<Record<string, ChangesState>>
   readonly opened: Readonly<Record<string, OpenedConversation>>
   readonly assigning: ReadonlySet<string>
+  readonly installing?: CodeWorkbenchProviderId
 }
 
 export interface CodeSessionOptions {
-  readonly chat: Pick<ChatSession, 'open' | 'reload' | 'say' | 'retry' | 'resend' | 'setText' | 'getState'>
+  readonly chat: Pick<ChatSession, 'open' | 'reload' | 'reloadCatalog' | 'say' | 'retry' | 'resend' | 'setText' | 'getState'>
   now(): Date
   notify(text: string): void
   /** 等一会再做，返回取消用的函数。 */
@@ -47,6 +51,75 @@ const unfinishedMessage = '操作未完成，请重试'
 const saveDelayMs = 600
 /** 从别的页面点开一段对话时还不知道能摆几个，先按最多的算；放不下的，画面自己会把它换到看得见的地方。 */
 const mostSlots = 4
+
+/** “已受理”还可能在等系统确认。只认选中工具装好的状态，别处已经在装的直接等它。 */
+function waitForInstall(agents: Installer, toolId: AgentToolId, signal: AbortSignal): Promise<HostActionResult> {
+  return new Promise((resolve) => {
+    let phase: 'reading' | 'requested' | 'retrying' | 'installing' | 'finished' = 'reading'
+    let latest: AgentToolStatus | undefined
+    let awaitingReply = false
+
+    function finish(result: HostActionResult) {
+      if (phase === 'finished') return
+      phase = 'finished'
+      signal.removeEventListener('abort', cancel)
+      unsubscribe()
+      resolve(result)
+    }
+
+    function cancel() { finish({ ok: false, canceled: true }) }
+    function fail(message = unfinishedMessage) { finish({ ok: false, message }) }
+
+    async function install(retry: boolean) {
+      phase = retry ? 'retrying' : 'requested'
+      awaitingReply = true
+      try {
+        const reply = await agents.install({ toolIds: [toolId] })
+        if (!reply.ok) return reply.error.code === 'ACCOUNT_SWITCHED' ? cancel() : fail(reply.error.customerMessage)
+        awaitingReply = false
+        if (latest?.kind === 'installed') finish({ ok: true })
+      } catch {
+        fail()
+      }
+    }
+
+    function inspect(snapshot: AgentsSnapshot) {
+      if (phase === 'finished') return
+      const status = snapshot.tools.find((tool) => tool.id === toolId)?.status
+      latest = status
+      if (!status || status.kind === 'unknown') return fail('未能确认工具的安装状态，请稍后重试')
+      if (status.kind === 'checking') return
+      if (status.kind === 'installed') {
+        if (!awaitingReply) finish({ ok: true })
+        return
+      }
+      if (status.kind === 'waiting' || status.kind === 'running') {
+        if (status.task !== 'install') return fail('工具正在进行其他操作，请稍后重试')
+        phase = 'installing'
+        return
+      }
+      if (status.kind === 'failed') {
+        // 重试还没开始前，别家进度带来的整份清单里仍会有上一次的失败。
+        const retryable = status.task === 'install' && !status.installed && status.reason !== 'needs-restart'
+        if (!retryable || phase === 'installing' || phase === 'requested') return fail(`${status.title}。${status.detail}`)
+      }
+      if (phase === 'installing') return cancel()
+      if (phase === 'reading') void install(status.kind === 'failed')
+    }
+
+    const unsubscribe = agents.subscribe((event) => {
+      if (event.type === 'snapshot-changed') inspect(event.snapshot)
+      else if (event.type === 'notice' && !event.action && event.toolId === toolId && event.tone === 'problem') fail(event.message)
+    })
+    signal.addEventListener('abort', cancel)
+    void agents.getSnapshot().then((reply) => {
+      if (latest || phase === 'finished') return
+      if (reply.ok) inspect(reply.data)
+      else if (reply.error.code === 'ACCOUNT_SWITCHED') cancel()
+      else fail(reply.error.customerMessage)
+    }, () => { if (!latest) fail() })
+  })
+}
 
 export type CodeSession = ReturnType<typeof createCodeSession>
 
@@ -67,6 +140,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
   let reads = 0
   let choosing = false
   let starting = false
+  let pendingInstall: { providerId: CodeWorkbenchProviderId; projectId?: string; controller: AbortController } | undefined
 
   function update(change: Partial<CodeSessionState>) {
     store.setState((current) => ({ ...current, ...change }))
@@ -172,6 +246,73 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     else if (store.getState().changes[projectId]?.status !== 'ready') put({ status: 'failed' })
   }
 
+  async function addProject(signal?: AbortSignal): Promise<string | undefined> {
+    if (choosing) return undefined
+    choosing = true
+    const result = await ask((coding) => coding.addProject())
+    choosing = false
+    if (signal?.aborted) return undefined
+    const project = take(result)?.project
+    if (!project) return undefined
+    // 主程序会再发一份完整的；它还没到时，先让新加的这个出来。
+    if (!findProject(project.projectId)) store.setState((current) => ({ ...current, snapshot: { ...current.snapshot, projects: [project, ...current.snapshot.projects] } }))
+    return project.projectId
+  }
+
+  async function startConversation(projectId: string, providerId: CodeWorkbenchProviderId, signal?: AbortSignal): Promise<string | undefined> {
+    // 连点两下只开一格。
+    if (starting) return undefined
+    starting = true
+    const result = await ask((coding) => coding.createConversation({ projectId, providerId }))
+    starting = false
+    if (signal?.aborted) return undefined
+    const conversationId = take(result)?.conversationId
+    if (conversationId !== undefined) show(projectId, conversationId)
+    return conversationId
+  }
+
+  /** 只撤掉“装好后打开”，已经交给主程序的安装照常继续。 */
+  function cancelInstallOpen() {
+    if (!pendingInstall) return
+    pendingInstall.controller.abort()
+    pendingInstall = undefined
+    update({ installing: undefined })
+  }
+
+  async function installAndOpen(projectId: string | undefined, providerId: CodeWorkbenchProviderId, agents: Installer): Promise<string | undefined> {
+    const toolId = findAgentToolId(providerId)
+    if (!api || !toolId || (pendingInstall?.providerId === providerId && pendingInstall.projectId === projectId)) return undefined
+    cancelInstallOpen()
+    const controller = new AbortController()
+    const { signal } = controller
+    pendingInstall = { providerId, projectId, controller }
+    update({ installing: providerId })
+    try {
+      const result = await waitForInstall(agents, toolId, signal)
+      if (signal.aborted) return undefined
+      if (!result.ok) {
+        if (!result.canceled) notify(result.message ?? unfinishedMessage)
+        return undefined
+      }
+      // 装好程序不等于账号、型号也能用了。沿用对话名单，不能拿安装前的选项开新窗口。
+      await chat.reloadCatalog()
+      if (signal.aborted) return undefined
+      if (!chat.getState().options.some((option) => option.id === providerId && option.availability === 'ready')) {
+        notify('工具暂不可用，请稍后重试')
+        return undefined
+      }
+      const id = projectId ?? await addProject(signal)
+      if (!id || signal.aborted || !findProject(id)) return undefined
+      const conversation = await startConversation(id, providerId, signal)
+      return !signal.aborted && conversation !== undefined ? id : undefined
+    } catch {
+      if (!signal.aborted) notify(unfinishedMessage)
+      return undefined
+    } finally {
+      if (!signal.aborted) cancelInstallOpen()
+    }
+  }
+
   return {
     getState: store.getState,
     subscribe: store.subscribe,
@@ -181,6 +322,10 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     prepare,
     reload,
     loadChanges,
+    addProject,
+    startConversation,
+    installAndOpen,
+    cancelInstallOpen,
 
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
@@ -197,6 +342,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         for (const projectId of [...pendingSaves.keys()]) void save(projectId)
         reads += 1
         if (api === next) {
+          cancelInstallOpen()
           for (const id of drafts.keys()) opening.delete(id)
           drafts.clear()
           additions.reset()
@@ -207,18 +353,6 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       }
     },
 
-    async addProject(): Promise<string | undefined> {
-      if (choosing) return undefined
-      choosing = true
-      const result = await ask((coding) => coding.addProject())
-      choosing = false
-      const project = take(result)?.project
-      if (!project) return undefined
-      // 主程序会再发一份完整的；它还没到时，先让新加的这个出来。
-      if (!findProject(project.projectId)) store.setState((current) => ({ ...current, snapshot: { ...current.snapshot, projects: [project, ...current.snapshot.projects] } }))
-      return project.projectId
-    },
-
     /** 移除成了就给一个撤销用的函数。客户离开这一页以后再点撤销也要管用，所以记着当时的接口。 */
     async removeProject(projectId: string): Promise<(() => Promise<void>) | undefined> {
       const coding = api
@@ -226,16 +360,6 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       if (pendingSaves.has(projectId)) await save(projectId)
       if (!take(await ask((current) => current.removeProject({ projectId })))) return undefined
       return async () => { take(await ask((current) => current.restoreProject({ projectId }), coding)) }
-    },
-
-    async startConversation(projectId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
-      // 连点两下只开一格。
-      if (starting) return undefined
-      starting = true
-      const conversationId = take(await ask((coding) => coding.createConversation({ projectId, providerId })))?.conversationId
-      starting = false
-      if (conversationId !== undefined) show(projectId, conversationId)
-      return conversationId
     },
 
     /** 先打开再核对，读不到本轮的结果就让客户自己看。正在接的时候再点不算。 */

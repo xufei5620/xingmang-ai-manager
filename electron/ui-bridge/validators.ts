@@ -737,6 +737,17 @@ function validateConversationIdOnly(args: readonly unknown[]): { readonly conver
   return { conversationId: requireIdentifier(obj.conversationId, '对话标识') }
 }
 
+function validateFolderStatus(args: readonly unknown[]) {
+  const raw = requireSingleArg(args)
+  return isRecord(raw) && 'conversationId' in raw ? validateConversationIdOnly(args) : validateProjectIdOnly(args)
+}
+
+function validateConversationFork(args: readonly unknown[]) {
+  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'replacementId'], '接续对话参数')
+  const conversationId = requireIdentifier(obj.conversationId, '对话标识')
+  return 'replacementId' in obj ? { conversationId, replacementId: requireChatProjectId(obj.replacementId) } : { conversationId }
+}
+
 function validateGetConversation(args: readonly unknown[]): ChatGetConversationInput {
   const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'beforeMessageId', 'limit'], '对话查询参数')
   const beforeMessageId = obj.beforeMessageId === undefined ? undefined : requireIdentifier(obj.beforeMessageId, '消息标识')
@@ -1115,7 +1126,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.removeAttachment': validateRemoveAttachment,
   'xingmang-ui:chat.selectProjectFolder': validateSelectProjectFolder,
   'xingmang-ui:chat.openProjectFolder': validateOpenProjectFolder,
-  'xingmang-ui:chat.getProjectFolderStatus': validateProjectIdOnly,
+  'xingmang-ui:chat.getProjectFolderStatus': validateFolderStatus,
   'xingmang-ui:chat.getToolColumnPreferences': validateGetToolColumnPreferences,
   'xingmang-ui:chat.updateToolColumnPreferences': validateUpdateToolColumnPreferences,
   'xingmang-ui:chat.listDrafts': assertNoArgs,
@@ -1140,7 +1151,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.resetConversationRecords': assertNoArgs,
   'xingmang-ui:chat.respondInteractiveRequest': validateRespondInteractiveRequest,
   'xingmang-ui:chat.openInNativeApp': validateConversationIdOnly,
-  'xingmang-ui:chat.forkConversationToCli': validateConversationIdOnly,
+  'xingmang-ui:chat.forkConversationToCli': validateConversationFork,
   'xingmang-ui:chat.compactContext': validateCompactContext,
   'xingmang-ui:chat.getVoiceInputState': assertNoArgs,
   'xingmang-ui:chat.downloadVoiceModel': assertNoArgs,

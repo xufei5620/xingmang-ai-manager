@@ -30,6 +30,8 @@ export type ConversationState =
 /** 点了发送、工具还没有接下来的那一句。接下来以后就在对话里了，这一份要清掉。 */
 export interface OutgoingMessage {
   text: string
+  hasReplacement?: boolean
+  checkingFolder?: boolean
   attachments: ReadonlyArray<BubbleAttachment>
   status:
     | { kind: 'sending' }
@@ -182,7 +184,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>

@@ -17,6 +17,7 @@ import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-co
 import { createInstallFailureObserver } from '../usage-stats'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
+import type { HostOperations } from './host-operations'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -31,7 +32,7 @@ function cli(installed: boolean, extra: object = {}) {
 
 type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unknown
 
-function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}) {
+function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}, launchProject?: HostOperations['launchProject']) {
   const installed = new Set<string>(['claude'])
   const cliInstalled = vi.fn(async (provider: ActiveProviderId) => installed.has(provider))
   const scan = vi.fn(async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(installed.has('codex-desktop')) } }) as never)
@@ -69,7 +70,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     macCodexLaunchTime: async () => 'stopped',
     macCodexSettings: async () => 'unknown',
     homeDirectory: '/home/x',
-    operations: { run: run as never, assertInstallAccount: vi.fn(async () => undefined) },
+    operations: { run: run as never, assertInstallAccount: vi.fn(async () => undefined), launchProject },
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
@@ -437,6 +438,133 @@ describe('agents service', () => {
     expect(await noWindow.service.launch({ toolId: 'claude' })).toMatchObject({ ok: false })
   })
 
+  describe('conversation launch', () => {
+    const request = { toolId: 'claude', conversationId: 'talk-1' } as const
+    type LaunchProject = NonNullable<HostOperations['launchProject']>
+
+    it.each(['codex', 'claude', 'codex-desktop'] as const)('opens %s with the verified project and still checks the account', async (toolId) => {
+      const resolveConversationWorkspace = vi.fn(async () => '/project/talk')
+      const launch = vi.fn<LaunchProject>(async (_tool, _mode, _window, project) => {
+        await project.verify()
+        return { workspaceReadOnly: true }
+      })
+      const app = createFixture({}, undefined, { resolveConversationWorkspace }, launch)
+      app.installed.add(toolId)
+      const provider = toolId === 'codex-desktop' ? 'codex' : toolId
+      app.config.providers[provider].configurationOwnership = 'unknown'
+      await app.ready()
+      await app.service.launch({ ...request, toolId })
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      expect(app.whenReady).toHaveBeenCalledWith(provider)
+      expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', provider], ['talk-1', provider]])
+      expect(launch).toHaveBeenCalledWith(toolId, 'open', expect.anything(), expect.objectContaining({ workspace: '/project/talk' }))
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('workspace:choose')
+      expect(app.events).toContainEqual(expect.objectContaining({ action: 'launch', tone: 'success', toolId, conversationId: 'talk-1' }))
+      expect(app.notices()[0]).toContain('只读')
+      expect(app.notices()[0]).toContain('可能未使用当前账号')
+      expect(app.notices()[0]).not.toContain('/project/talk')
+    })
+
+    it('uses the ordinary opener only for a confirmed default workspace', async () => {
+      const launch = vi.fn<LaunchProject>()
+      const resolveConversationWorkspace = vi.fn(async () => null)
+      const app = createFixture({}, undefined, { resolveConversationWorkspace }, launch)
+      await app.ready()
+      await app.service.launch(request)
+      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 Claude Code']))
+      expect(resolveConversationWorkspace).toHaveBeenCalledWith('talk-1', 'claude')
+      expect(app.run).toHaveBeenCalledWith('cli:launch', ['claude', '/work/project', 'new'], expect.anything())
+      expect(launch).not.toHaveBeenCalled()
+    })
+
+    it.each(['missing', 'empty', 'unwired', 'no-opener', 'moved', 'became-default', 'account'])('never falls back to another project when the target is %s', async (reason) => {
+      let reads = 0
+      async function resolveConversationWorkspace() {
+        if (reason === 'missing') throw new Error('未找到项目。')
+        if (reason === 'empty') return ''
+        if (++reads > 1) {
+          if (reason === 'moved') return '/different/project'
+          if (reason === 'became-default') return null
+          if (reason === 'account') app.switchUser()
+        }
+        return '/project/talk'
+      }
+      const opened = vi.fn()
+      const launch = vi.fn<LaunchProject>(async (_tool, _mode, _window, project) => {
+        await project.verify()
+        opened()
+        return undefined
+      })
+      const app = createFixture({}, undefined, reason === 'unwired' ? {} : { resolveConversationWorkspace }, reason === 'no-opener' ? undefined : launch)
+      await app.ready()
+      await app.service.launch(request)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      expect(app.events).toContainEqual(expect.objectContaining({ action: 'launch', sessionRevision: 1, tone: 'problem', ...request }))
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('workspace:choose')
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+      expect(opened).not.toHaveBeenCalled()
+    })
+
+    it('pins the clicked project before asking about an expired key', async () => {
+      let workspace = '/project/first'
+      const opened = vi.fn()
+      const launch = vi.fn<LaunchProject>(async (_tool, _mode, _window, project) => {
+        await project.verify()
+        opened()
+        return undefined
+      })
+      const app = createFixture({}, undefined, { resolveConversationWorkspace: async () => workspace }, launch)
+      await app.ready()
+      app.whenReady.mockResolvedValueOnce({ status: 'needs-attention', reason: '原密钥已到期。', action: 'confirm-key' })
+      app.confirmExpiredKey.mockImplementationOnce(async () => {
+        workspace = '/project/other'
+        return 'keep'
+      })
+      await app.service.launch(request)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      expect(app.confirmExpiredKey).toHaveBeenCalledOnce()
+      expect(opened).not.toHaveBeenCalled()
+      expect(app.notices()[0]).toContain('项目文件夹已更改')
+    })
+
+    it('stops when the default conversation disappears while the ordinary picker is open', async () => {
+      let exists = true
+      const app = createFixture({
+        'workspace:choose': () => {
+          exists = false
+          return '/work/remembered'
+        },
+      }, undefined, {
+        async resolveConversationWorkspace() {
+          if (!exists) throw new Error('这段对话已移除。')
+          return null
+        },
+      })
+      await app.ready()
+      await app.service.launch(request)
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:launch')
+      expect(app.notices()).toEqual(['这段对话已移除。'])
+    })
+
+    it('only shares an unfinished launch with the very same conversation', async () => {
+      const ready = deferred<{ status: 'ready' }>()
+      const launch = vi.fn<LaunchProject>(async () => ({ declined: true }))
+      const app = createFixture({}, undefined, { resolveConversationWorkspace: async () => '/project/talk' }, launch)
+      await app.ready()
+      app.whenReady.mockReturnValueOnce(ready.promise)
+      expect(await app.service.launch(request)).toMatchObject({ ok: true })
+      expect(await app.service.launch(request)).toMatchObject({ ok: true })
+      const busy = { ok: false, error: { code: 'TOOL_BUSY' } }
+      expect(await app.service.launch({ ...request, conversationId: 'talk-2' })).toMatchObject(busy)
+      expect(await app.service.launch({ toolId: request.toolId })).toMatchObject(busy)
+      ready.resolve({ status: 'ready' })
+      await vi.waitFor(() => expect(app.events).toContainEqual({ type: 'launch-cancelled', sessionRevision: 1, ...request }))
+      expect(launch).toHaveBeenCalledOnce()
+      expect(app.notices()).toEqual([])
+    })
+  })
+
   it('distinguishes the launch result from other notices for the same tool', async () => {
     const app = createFixture({ 'cli:launch': () => { throw new Error('请检查安装位置。') } })
     await app.ready()
@@ -605,6 +733,39 @@ describe('agents service', () => {
     fixture.setupStates.grok = { kind: 'not-installed' }
     await fixture.service.recheck()
     await vi.waitFor(() => expect(fixture.retry.mock.calls.flat().sort()).toEqual(['claude', 'grok']))
+  })
+
+  it('does not promise to install another tool while an earlier confirmation is pending', async () => {
+    const answer = deferred<boolean>()
+    const fixture = createFixture({}, undefined, { confirmElevatedInstall: () => answer.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex'] })
+    expect(await fixture.service.install({ toolIds: ['grok'] })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    answer.resolve(false)
+  })
+
+  it('ends the wait for every requested CLI when the administrator prompt is declined', async () => {
+    const answer = deferred<boolean>()
+    const fixture = createFixture({}, undefined, { confirmElevatedInstall: () => answer.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex', 'grok'] })
+    answer.resolve(false)
+    await Promise.resolve()
+    expect(fixture.events.filter((event) => event.type === 'notice')).toEqual(['codex', 'grok'].map((toolId) =>
+      expect.objectContaining({ toolId, tone: 'problem', message: '已取消安装' })))
+    expect(fixture.run.mock.calls.some(([channel]) => channel === 'cli:install')).toBe(false)
+  })
+
+  it('never starts a CLI install for a different account after the administrator prompt', async () => {
+    const answer = deferred<boolean>()
+    const fixture = createFixture({}, undefined, { confirmElevatedInstall: () => answer.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex'] })
+    fixture.switchUser()
+    answer.resolve(true)
+    await Promise.resolve()
+    expect(fixture.run.mock.calls.some(([channel]) => channel === 'cli:install')).toBe(false)
+    expect(fixture.notices()).toEqual([])
   })
 
   it('asks once before installing command line tools with administrator rights, and installs nothing when refused', async () => {

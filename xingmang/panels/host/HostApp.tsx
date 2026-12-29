@@ -519,7 +519,9 @@ export function HostApp(props: HostAppProps) {
     if (talk) lastOpened.current[talk.providerId] = talk.conversationId
   })
 
-  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
+  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) =>
+    outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND' && !outgoing.replacementId,
+  ).map(([id]) => id).join('\n')
   /** 项目换到新文件夹以前就有的那几条。它们的文件夹不在了，不等于这个项目现在的文件夹也不在了。 */
   const [movedIds, setMovedIds] = useState<ReadonlySet<string>>(() => new Set())
   const strandedIds = useMemo(() => new Set(strandedKey.split('\n').filter((id) => id !== '' && !movedIds.has(id))), [strandedKey, movedIds])

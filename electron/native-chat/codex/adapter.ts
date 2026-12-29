@@ -2281,7 +2281,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               // The reply is one line. With every picture of a long
               // conversation in it, it no longer fits and nothing opens.
               excludeTurns: true,
-              ...(isFork ? { deferGoalContinuation: true } : {}),
+              // A fork can inherit the old thread's directory even if the server
+              // was started in the new one. Resume still verifies the saved cwd.
+              ...(isFork ? { cwd: params.input.projectFolder, deferGoalContinuation: true } : {}),
             },
             { timeoutMs: params.input.timeoutMs ?? requestTimeoutMs, signal: params.input.signal },
           )

@@ -2042,6 +2042,101 @@ describe('codexDesktopChineseLocaleAfterPlainFallback', () => {
   })
 })
 
+describe('Codex Desktop Windows project launches', () => {
+  function setup(prepareStartupRoute?: CodexDesktopServiceOptions['prepareStartupRoute']) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-project-'))
+    temporaryDirectories.push(directory)
+    const workspace = path.join(directory, '项目 & tools')
+    fs.mkdirSync(workspace)
+    const project = { workspace, verify: vi.fn(async () => undefined) }
+    const target = { isDestroyed: () => false, send: vi.fn() }
+    const activate = vi.fn(async (_appId: string, _args = '') => null)
+    const patch = vi.fn(async () => 24)
+    const inject = vi.fn(async () => ({ injectedTargets: 1, attempts: 1 }))
+    const explorer = vi.fn(async () => undefined)
+    const sessions = vi.fn(async () => [24])
+    const wait = vi.fn(async () => [24])
+    const service = createCodexDesktopService({
+      platform: 'win32',
+      installationQueue: new InstallationQueue(),
+      createInstallTemporaryDirectory: async () => { throw new Error('未使用') },
+      detectMacosCodexApp: async () => { throw new Error('未使用') },
+      executeCommand: async () => { throw new Error('未使用') },
+      codexEnv: {},
+      store: new AppSettingsStore(path.join(directory, 'settings.json'), directory),
+      inspectNativeProviderConfig: () => relayCodexConfig(directory),
+      spawnDetached: explorer,
+      downloadFetch: async () => { throw new Error('未使用') },
+      activateCodexDesktop: activate,
+      prepareStartupRoute,
+      getAvailableLoopbackPort: async () => 43210,
+      activateCodexDesktopWithCdp: patch,
+      injectCodexDesktopChineseLocale: inject,
+      windowsLaunchProbes: {
+        inspect: async () => ({
+          installed: true, running: true, path: 'OpenAI.Codex_stable!App', version: null,
+          appVersion: null, installDirectory: null, mirrorVersion: null, mirrorError: null, mirrorUpdateAvailable: null,
+        }),
+        sessions, wait,
+      },
+    })
+    return { project, service, target, activate, patch, inject, explorer, sessions, wait }
+  }
+
+  it('passes the exact fixed project to the running Windows app', async () => {
+    const { project, service, target, activate, explorer } = setup()
+    await service.launchCodexDesktop('open', target, { project })
+    expect(activate).toHaveBeenCalledExactlyOnceWith('OpenAI.Codex_stable!App', buildCodexDesktopWorkspaceUrl(project.workspace))
+    expect(explorer).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('refuses Explorer fallback when project activation fails (running %s)', async running => {
+    const { project, service, target, activate, explorer, sessions } = setup()
+    sessions.mockResolvedValue(running ? [24] : [])
+    activate.mockRejectedValue(new Error('activation failed'))
+    await expect(service.launchCodexDesktop('open', target, { project })).rejects.toThrow('项目文件夹')
+    expect(explorer).not.toHaveBeenCalled()
+  })
+
+  it('does not retry through Explorer after a project launch times out', async () => {
+    const { project, service, target, wait, explorer } = setup()
+    wait.mockResolvedValue([])
+    await expect(service.launchCodexDesktop('open', target, { project })).rejects.toThrow('Codex')
+    expect(wait).toHaveBeenCalledOnce()
+    expect(explorer).not.toHaveBeenCalled()
+  })
+
+  it('delivers the project separately after the Chinese startup and retains the patch owner', async () => {
+    const { project, service, target, patch, activate, inject, sessions, explorer } = setup()
+    sessions.mockResolvedValue([])
+    await expect(service.launchCodexDesktop('open', target, { project, injectChinese: true }))
+      .resolves.toMatchObject({ chineseLocale: { status: 'verified' } })
+    expect(patch).toHaveBeenCalledOnce()
+    expect(activate).toHaveBeenCalledExactlyOnceWith('OpenAI.Codex_stable!App', buildCodexDesktopWorkspaceUrl(project.workspace))
+    expect(inject).toHaveBeenCalledWith(43210, { expectedProcessId: 24 })
+    expect(explorer).not.toHaveBeenCalled()
+  })
+
+  it('releases a prepared tunnel if the project changed before any Windows activation', async () => {
+    const release = vi.fn()
+    let changed = false
+    const { project, service, target, patch, activate, sessions, explorer } = setup(async () => {
+      changed = true
+      return { kind: 'tunnel', hostResolverRules: 'MAP ab.chatgpt.com 127.0.0.1:43210', release, fallback: vi.fn() }
+    })
+    sessions.mockResolvedValue([])
+    project.verify.mockImplementation(async () => {
+      if (changed) throw new Error('项目文件夹已更换')
+      return undefined
+    })
+    await expect(service.launchCodexDesktop('open', target, { project, injectChinese: true })).rejects.toThrow('项目文件夹已更换')
+    expect(release).toHaveBeenCalledOnce()
+    expect(patch).not.toHaveBeenCalled()
+    expect(activate).not.toHaveBeenCalled()
+    expect(explorer).not.toHaveBeenCalled()
+  })
+})
+
 describe('Codex Desktop launch acceleration', () => {
   function darwinLaunchFixture(
     prepareAcceleration?: () => Promise<void>,
@@ -2085,8 +2180,46 @@ describe('Codex Desktop launch acceleration', () => {
         : {}),
       ...(startup.prepareStartupRoute ? { prepareStartupRoute: startup.prepareStartupRoute } : {}),
     })
-    return { service, order, launches, target: { isDestroyed: () => false, send: vi.fn() } }
+    return { service, directory, order, launches, target: { isDestroyed: () => false, send: vi.fn() } }
   }
+
+  it('delivers each fixed project to the verified Mac app without sharing an ordinary launch', async () => {
+    const fixture = darwinLaunchFixture(undefined, { running: true })
+    const projects = ['项目 A #1', 'project & B'].map(name => {
+      const workspace = path.join(fixture.directory, name)
+      fs.mkdirSync(workspace)
+      return { workspace, verify: vi.fn(async () => undefined) }
+    })
+    await Promise.all([
+      fixture.service.launchCodexDesktop('open', fixture.target),
+      ...projects.map(project => fixture.service.launchCodexDesktop('open', fixture.target, { project })),
+    ])
+    expect(fixture.launches).toHaveLength(3)
+    for (const [index, project] of projects.entries()) {
+      const args = fixture.launches[index + 1]
+      expect(args.slice(0, 2)).toEqual(['-a', '/Applications/Codex.app'])
+      expect(new URL(args[2]).searchParams.get('path')).toBe(project.workspace)
+      expect(project.verify).toHaveBeenCalled()
+    }
+  })
+
+  it('never opens the previous Mac project if the requested folder is missing', async () => {
+    const fixture = darwinLaunchFixture()
+    const project = { workspace: path.join(fixture.directory, 'missing'), verify: vi.fn(async () => undefined) }
+    await expect(fixture.service.launchCodexDesktop('open', fixture.target, { project })).rejects.toThrow('项目文件夹')
+    expect(fixture.launches).toEqual([])
+  })
+
+  it('rechecks the Mac project after preparing the startup route', async () => {
+    let changed = false
+    const fixture = darwinLaunchFixture(async () => { changed = true })
+    const project = {
+      workspace: fixture.directory,
+      async verify() { if (changed) throw new Error('项目文件夹已更换') },
+    }
+    await expect(fixture.service.launchCodexDesktop('open', fixture.target, { project })).rejects.toThrow('项目文件夹已更换')
+    expect(fixture.launches).toEqual([])
+  })
 
   it('connects acceleration before the desktop app is started', async () => {
     const fixture = darwinLaunchFixture(async () => undefined)

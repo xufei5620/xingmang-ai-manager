@@ -1,5 +1,5 @@
 import { AGENT_TOOL_IDS, type AgentsDomainService, type AgentSetSourceInput, type AgentToolId } from '../core/agents-contract'
-import { fail, requireNonEmptyString, requirePlainObject } from '../validators'
+import { fail, requireIdentifier, requireNonEmptyString, requirePlainObject } from '../validators'
 import { defineUiDomain } from './define'
 
 const toolIds = new Set<unknown>(AGENT_TOOL_IDS)
@@ -44,7 +44,16 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
     update: toolAction,
     reinstall: toolAction,
     uninstall: toolAction,
-    launch: toolAction,
+    launch: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['toolId', 'conversationId'], '打开工具')
+        const toolId = requireToolId(input.toolId)
+        if (!('conversationId' in input)) return { toolId }
+        if (toolId !== 'codex' && toolId !== 'claude' && toolId !== 'codex-desktop') fail('该工具不支持从对话打开')
+        return { toolId, conversationId: requireIdentifier(input.conversationId, '对话标识') }
+      },
+    },
     setSource: {
       log: 'normal',
       input(value) {

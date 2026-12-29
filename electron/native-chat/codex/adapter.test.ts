@@ -544,7 +544,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
         expect(calls[1]?.params).toEqual({
           threadId: source, model: settings.modelId, approvalPolicy: 'on-request', approvalsReviewer: 'user',
           sandbox: 'workspace-write', config: expect.objectContaining({ 'features.goals': false }),
-          excludeTurns: true, deferGoalContinuation: true,
+          cwd: projectFolder, excludeTurns: true, deferGoalContinuation: true,
         })
         await adapter.close()
         writeFakeCodexCliScript(path.dirname(logFile), logFile, {})

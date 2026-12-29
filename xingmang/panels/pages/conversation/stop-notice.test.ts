@@ -134,6 +134,10 @@ describe('why an answer stopped', () => {
   it('offers another folder when the project folder is gone, and only a retry where none can be chosen', () => {
     const gone = { code: 'PROJECT_FOLDER_NOT_FOUND', hasProgress: false, unsent: true, providerName: 'Codex' } as const
     expect(describeStop({ ...gone, canChooseFolder: true })).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'choose-folder', label: '重新选择文件夹', primary: true }, { id: 'retry' }] })
+    expect(describeStop({ ...gone, unsent: true, canChooseFolder: true, hasReplacement: true })).toMatchObject({
+      title: '项目已换到新文件夹', actions: [{ id: 'fork', label: '在新文件夹里接着聊', primary: true }],
+    })
+    expect(describeStop({ ...gone, canChooseFolder: true, checkingFolder: true })).toMatchObject({ tone: 'busy', actions: [] })
     expect(describeStop(gone)).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'retry', primary: true }] })
     // 正在换的时候没有别的可点，不能同时又重试。
     expect(describeStop({ ...gone, canChooseFolder: true, movingFolder: true })).toMatchObject({ tone: 'busy', title: '正在换到新文件夹', actions: [] })

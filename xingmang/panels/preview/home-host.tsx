@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
-import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
+import type { AgentsDomainEvent, AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
 import type { UiAccessChangedEvent } from '../../core/access-contract'
 import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
@@ -141,6 +141,13 @@ function chooseFolder(displayName: string) {
   return { folderId: `folder-${displayName}`, displayName, isDefaultWorkspace: false }
 }
 
+function movedFolder(id: string) {
+  const source = conversations.get(id)
+  if (!source || source.projectFolder.displayName !== window.homeHost.goneFolder) return
+  const linked = readProjectSettings()[projectIdOf(source)]?.linked
+  return linked && chooseFolder(linked.displayName)
+}
+
 function keepConversation(detail: ChatConversationDetail) {
   conversations.set(detail.conversationId, detail)
   writeStored(`conversations:${person}`, [...conversations])
@@ -230,6 +237,23 @@ const fake = createFakeBridge({
       writeStored(`projects:${person}`, settings)
       return ok({ updated: true as const })
     },
+    async getProjectFolderStatus({ conversationId }: { conversationId: string }) {
+      const folder = movedFolder(conversationId)
+      return ok(folder ? { available: true, replacementId: folder.folderId } : { available: false })
+    },
+    async forkConversationToCli(input: { conversationId: string; replacementId: string }) {
+      calls.push(['fork', input])
+      const source = conversations.get(input.conversationId)
+      const folder = movedFolder(input.conversationId)
+      if (!source || !folder || folder.folderId !== input.replacementId) return refused('PROJECT_FOLDER_NOT_FOUND', '请重新选择文件夹')
+      const detail = {
+        ...source, conversationId: `copy-${source.conversationId}`, title: '接续 · ' + source.title, projectFolder: folder,
+        updatedAt: new Date().toISOString(), pinned: false,
+      }
+      keepConversation(detail)
+      fake.emit.chat({ type: 'conversation-created', sessionRevision: revision, conversation: detail })
+      return ok({ forked: true, originalConversationId: source.conversationId, forkedSessionRef: detail.conversationId, originalUnchanged: true })
+    },
     async reselectProjectFolder(input: { readonly projectId: string }) {
       calls.push(['reselect', input])
       const settings = readProjectSettings()
@@ -312,13 +336,18 @@ const skills = {
 
 /** 这台电脑上装着 Codex 桌面端，别的原版都没装。 */
 const agentsSnapshot = { accountLabel: '当前账号', tools: [{ id: 'codex-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null } }] } as unknown as AgentsSnapshot
+const agentListeners = new Set<(event: AgentsDomainEvent) => void>()
 const agents = {
   getSnapshot: async () => ok(agentsSnapshot),
-  async launch(input: { readonly toolId: AgentToolId }) {
+  async launch(input: { readonly toolId: AgentToolId; readonly conversationId?: string }) {
     calls.push(['launch', input])
+    for (const listener of agentListeners) listener({ type: 'notice', action: 'launch', sessionRevision: revision, ...input, tone: 'success', message: '已打开原版' })
     return ok({ accepted: true })
   },
-  subscribe: () => () => undefined,
+  subscribe(listener: (event: AgentsDomainEvent) => void) {
+    agentListeners.add(listener)
+    return () => { agentListeners.delete(listener) }
+  },
 }
 
 /** 只看走没走到那一页，不搬整页过来。 */
