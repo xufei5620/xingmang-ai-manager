@@ -163,6 +163,19 @@ describe('question card', () => {
     expect(html).toContain('停止')
   })
 
+  it('keeps submission feedback on an answer being sent', () => {
+    const html = renderToStaticMarkup(<QuestionCard questions={[single]} providerName="Codex" initialAnswers={chooseOption({}, single, 1)} busy onSubmit={vi.fn()} onStop={vi.fn()} />)
+    expect(html).toMatch(/<button[^>]*aria-disabled="true"[^>]*>正在提交</)
+    expect(html).not.toContain('正在停止')
+  })
+
+  it('prevents submitting a selected answer when a stop overtakes submission', () => {
+    const html = renderToStaticMarkup(<QuestionCard questions={[single]} providerName="Codex" initialAnswers={chooseOption({}, single, 1)} busy stopping resumes onSubmit={vi.fn()} onStop={vi.fn()} />)
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*>回答并继续</)
+    expect(html).toContain('正在停止')
+    expect(html).not.toContain('正在提交')
+  })
+
   it('masks a secret and says who receives it', () => {
     const html = card([secret])
     expect(html).toContain('type="password"')

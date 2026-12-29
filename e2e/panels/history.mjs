@@ -1,8 +1,87 @@
 import assert from 'node:assert/strict'
+import { actionTimeoutMs } from '../harness.mjs'
 
-export default function register({ check, open }) {
+function installPagedHistory() {
+  const setup = import('/xingmang/panels/host/fake-bridge.ts')
+  const ok = data => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '尚未接入' } })
+  const partial = known => new Proxy(known, { get: (target, name) => target[name] ?? unsupported })
+  window.pagesRead = []
+  window.xingmangUi = {
+    account: partial({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
+    window: partial({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
+    billing: partial({ subscribe: quiet }), recovery: partial({}),
+    domains: { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
+    chat: partial({
+      subscribe: quiet,
+      async listProviders() {
+        const { createFakeCatalog, createFakeProvider } = await setup
+        return ok(createFakeCatalog([createFakeProvider('codex')]))
+      },
+      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
+      async listConversations({ cursor, providerId }) {
+        // 工具一栏也读各家的列表，只有历史对话在读全部。
+        if (providerId) return ok({ items: [], nextCursor: null, hasMore: false })
+        const { createFakeConversation } = await setup
+        const page = (id, title, nextCursor) => ok({ items: [createFakeConversation(id, { title })], nextCursor, hasMore: nextCursor !== null })
+        if (!cursor) return page('one', '本月订单', 'one')
+        const attempt = window.pagesRead.push(cursor)
+        if (attempt === 2) await new Promise(resolve => { window.finishRetry = resolve })
+        if (attempt <= 2) return { ok: false, error: { code: 'NO_ANSWER', customerMessage: '暂时无法读取' } }
+        return cursor === 'one' ? page('two', '上月订单', 'two') : page('three', '更早的订单', null)
+      },
+    }),
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openHistory = (scenario = '历史对话') => open(scenario, '.history-card')
   const row = (page, title) => page.locator('li.history-row', { hasText: title })
+
+  check('a visible history footer waits for a manual retry after a page fails and resumes paging after success', async (shared) => {
+    await openHistory()
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      const origin = new URL(shared.url()).origin
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installPagedHistory)
+      await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+      const pages = page.getByRole('navigation', { name: '页面' })
+      const history = pages.getByRole('button', { name: '历史对话' })
+      await history.click()
+      const retry = page.locator('.history').getByRole('button', { name: '重试', exact: true })
+      const calls = () => page.evaluate(() => window.pagesRead)
+      await page.waitForFunction(() => window.pagesRead.length > 1 || document.querySelector('.history')?.innerText.includes('读取失败'))
+      assert.deepEqual(await calls(), ['one'])
+      await row(page, '本月订单').waitFor()
+      await pages.getByRole('button', { name: '首页', exact: true }).click()
+      await page.locator('.history').waitFor({ state: 'detached' })
+      await history.click()
+      await retry.waitFor()
+      await page.getByLabel('搜索对话').fill('更早')
+      await retry.waitFor()
+      assert.equal(await page.getByText('未找到相关对话').count(), 0)
+      await retry.click()
+      await page.getByText('正在读取更早的对话').waitFor()
+      assert.equal(await retry.count(), 0)
+      await page.evaluate(() => window.finishRetry())
+      await retry.waitFor()
+      await page.getByLabel('搜索对话').fill('')
+      assert.deepEqual(await calls(), ['one', 'one'])
+      await retry.click()
+      await row(page, '更早的订单').waitFor()
+      assert.deepEqual(await calls(), ['one', 'one', 'one', 'two'])
+      assert.equal(await page.locator('li.history-row').count(), 3)
+      assert.equal(await retry.count(), 0)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('history rows open from the whole row and from the keyboard, while the menu does not open the conversation', async (page) => {
     await openHistory()

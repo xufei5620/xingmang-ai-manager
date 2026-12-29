@@ -29,6 +29,7 @@ import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledg
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
+import { createLatestRequest } from '../latest-request'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { deliversReply } from '../tools/reply-visibility'
@@ -119,7 +120,7 @@ export interface ChatSessionState {
   suspendedProject?: StartProject
   /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
   folderMove: { readonly from?: string } | null
-  list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; unreadable?: boolean }
+  list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; loadMoreFailed?: boolean; unreadable?: boolean }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
   wordsAtRisk: boolean
@@ -408,6 +409,7 @@ export function createChatSession(options: ChatSessionOptions) {
   let catalogRead = 0
   const heardWhileListing = new Map<string, ChatConversationSummary>()
   let listRead = 0
+  const pageRead = createLatestRequest()
   let lastBalance: number | undefined
   /** 客户自己点过首页的 AI。点过以后，不再跟着默认的那一家走。 */
   let providerChosen = false
@@ -2084,18 +2086,24 @@ export function createChatSession(options: ChatSessionOptions) {
       })
     },
 
-    async loadMore() {
+    async loadMore(source: 'auto' | 'retry' = 'auto') {
       const { list } = store.getState()
       if (list.status !== 'ready' || list.nextCursor === null || list.loadingMore) return
+      // 观察器的通知可能已经排队。失败后只认手动重试，旧的重试也不能翻到下一页。
+      if (source !== (list.loadMoreFailed ? 'retry' : 'auto')) return
       const started = generation
       const read = listRead
+      const currentPage = pageRead.begin()
       const cursor = list.nextCursor
-      update({ list: { ...list, loadingMore: true } })
+      update({ list: { ...list, loadingMore: true, loadMoreFailed: false } })
       const result = await ask(() => chat.listConversations({ limit: 50, cursor }))
-      if (started !== generation) return
+      // 列表重读后可能已经在翻新的一页，旧请求不能清掉它的读取状态。
+      if (started !== generation || !currentPage()) return
       store.setState((current) => {
+        if (!current.list.loadingMore) return current
         // 读的这段时间里移除过对话，或者整份重读过：这一页可能还带着移除了的那段，不要。
-        if (!result.ok || read !== listRead) return { ...current, list: { ...current.list, loadingMore: false } }
+        if (read !== listRead) return { ...current, list: { ...current.list, loadingMore: false } }
+        if (!result.ok) return { ...current, list: { ...current.list, loadingMore: false, loadMoreFailed: true } }
         const known = new Set(current.list.items.map(({ conversationId }) => conversationId))
         const items = [...current.list.items, ...result.data.items.filter(({ conversationId }) => !known.has(conversationId))]
         return { ...current, list: { status: 'ready', items, nextCursor: result.data.nextCursor, loadingMore: false } }

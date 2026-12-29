@@ -10,7 +10,14 @@ import { FileRow } from './FileChanges'
 import { flattenStatement, formatFileSize, revealHidden } from './format'
 import { PromptOwner, usePromptGuard } from './prompt'
 
-interface PromptCardProps {
+interface PromptActions {
+  /** 正在把客户的回答交上去，再点不算。 */
+  busy?: boolean
+  stopping?: boolean
+  onStop(): void
+}
+
+interface PromptCardProps extends PromptActions {
   icon: IconName
   title: string
   statement?: ReactNode
@@ -23,11 +30,8 @@ interface PromptCardProps {
   allowLabel: string
   /** 不能批准时不画这个按钮，不是画成灰的。 */
   canAllow: boolean
-  /** 正在把客户的回答交上去，再点不算。 */
-  busy?: boolean
   leading?: ReactNode
   children?: ReactNode
-  onStop(): void
   onDeny(): void
   onAllow(): void
 }
@@ -36,13 +40,13 @@ interface PromptCardProps {
  * 装在输入框的位置、等客户决定的那张卡片。换一条请求时要换 key，半秒的保护才会重新算。
  * 光标落在卡片本身：客户正在打字时按的回车、空格都不会变成批准。
  */
-export function PromptCard({ icon, title, statement, statementTitle, danger, incomplete, heading, folder, denyLabel, allowLabel, canAllow, busy, leading, children, onStop, onDeny, onAllow }: PromptCardProps) {
+export function PromptCard({ icon, title, statement, statementTitle, danger, incomplete, heading, folder, denyLabel, allowLabel, canAllow, busy, stopping, leading, children, onStop, onDeny, onAllow }: PromptCardProps) {
   const { card, isReady } = usePromptGuard()
   const titleId = useId()
 
   // 卡片换上来的地方原来是“停止”，客户想点停止时会正好点在“允许一次”上。
   function decide(action: () => void) {
-    if (!busy && isReady()) action()
+    if (!busy && !stopping && isReady()) action()
   }
 
   return (
@@ -57,23 +61,21 @@ export function PromptCard({ icon, title, statement, statementTitle, danger, inc
       </div>
       {children}
       <div className="conversation-prompt-actions">
-        <Button variant="quiet" onClick={onStop}><i className="conversation-stop-mark" />停止</Button>
+        <Button variant="quiet" disabled={stopping} onClick={onStop}><i className="conversation-stop-mark" />{stopping ? '正在停止' : '停止'}</Button>
         {leading}
         <span className="xm-spacer" />
-        <Button aria-disabled={busy || undefined} onClick={() => decide(onDeny)}>{denyLabel}</Button>
-        {canAllow && <Button variant="primary" aria-disabled={busy || undefined} onClick={() => decide(onAllow)}>{allowLabel}</Button>}
+        <Button disabled={stopping} aria-disabled={busy || undefined} onClick={() => decide(onDeny)}>{denyLabel}</Button>
+        {canAllow && <Button variant="primary" disabled={stopping} aria-disabled={busy || undefined} onClick={() => decide(onAllow)}>{allowLabel}</Button>}
       </div>
     </div>
   )
 }
 
-interface ApprovalCardProps {
+interface ApprovalCardProps extends PromptActions {
   approval: ChatApprovalDetails
   providerName: string
   providerLogo: ProviderLogoName
-  busy?: boolean
   onOpenFolder?(): void
-  onStop(): void
   onDeny(): void
   onAllow(): void
 }
@@ -99,7 +101,7 @@ function ApprovalFile({ file, deleting }: { file: ChatApprovalFileItem; deleting
   )
 }
 
-export function ApprovalCard({ approval, providerName, providerLogo, busy, onOpenFolder, onStop, onDeny, onAllow }: ApprovalCardProps) {
+export function ApprovalCard({ approval, providerName, providerLogo, busy, stopping, onOpenFolder, onStop, onDeny, onAllow }: ApprovalCardProps) {
   const [commandOpen, setCommandOpen] = useState(false)
   const view = useMemo(() => describeApproval(approval), [approval])
   const { command, statement } = view
@@ -119,6 +121,7 @@ export function ApprovalCard({ approval, providerName, providerLogo, busy, onOpe
       allowLabel="允许一次"
       canAllow={view.canAllow}
       busy={busy}
+      stopping={stopping}
       leading={command !== undefined && !view.commandForced && <Button variant="quiet" aria-expanded={commandOpen} onClick={() => setCommandOpen(!commandOpen)}>{commandOpen ? '收起命令' : '查看命令'}</Button>}
       onStop={onStop}
       onDeny={onDeny}
@@ -135,14 +138,12 @@ export function ApprovalCard({ approval, providerName, providerLogo, busy, onOpe
   )
 }
 
-interface PlanCardProps {
+interface PlanCardProps extends PromptActions {
   folder?: { name: string; onOpen?(): void }
-  busy?: boolean
-  onStop(): void
   onRefine(): void
   onExecute(): void
 }
 
-export function PlanCard({ folder, busy, onStop, onRefine, onExecute }: PlanCardProps) {
-  return <PromptCard icon="list-checks" title="计划已制定" statement="确认后开始执行" folder={folder} denyLabel="继续完善" allowLabel="开始执行" canAllow busy={busy} onStop={onStop} onDeny={onRefine} onAllow={onExecute} />
+export function PlanCard({ folder, onRefine, onExecute, ...actions }: PlanCardProps) {
+  return <PromptCard icon="list-checks" title="计划已制定" statement="确认后开始执行" folder={folder} denyLabel="继续完善" allowLabel="开始执行" canAllow {...actions} onDeny={onRefine} onAllow={onExecute} />
 }
