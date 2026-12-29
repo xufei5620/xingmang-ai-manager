@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { readTransferIndex } from '../app-settings'
 import {
+  createUnchangedFileCheck,
   ensureSafeDataDirectory,
   readSafeUtf8FileSync,
   writeAtomicSafeUtf8File,
@@ -120,6 +122,15 @@ export class PlatformSettingsStore implements PlatformPreferenceStore {
     try {
       const record = JSON.parse(source)
       const preferences = parsePlatformPreferences(record)
+      // Until settings.json switches to this batch, every reader (including
+      // another process after a crash) must continue to see the old theme.
+      const staged = record.transferTheme
+      if (staged !== undefined) {
+        if (!staged || typeof staged.batch !== 'string' || !batchPattern.test(staged.batch)
+          || !isPlatformTheme(staged.value)) throw new Error('无法读取迁移的主题')
+        const settings = path.join(path.dirname(this.filename), 'settings.json')
+        if (readTransferIndex(settings).themeBatch === staged.batch) preferences.themePreference = staged.value
+      }
       if (record.usageBatch === undefined) return { preferences }
       const usageBatch = record.privacy?.anonymousUsage === true &&
         typeof record.usageBatch === 'string' && batchPattern.test(record.usageBatch)
@@ -138,6 +149,38 @@ export class PlatformSettingsStore implements PlatformPreferenceStore {
 
   update(patch: Partial<Omit<PlatformPreferences, 'version'>>) {
     return this.save(patch)
+  }
+
+  /** Keep concurrent platform saves behind the import until its single commit point. */
+  async commitTransferTheme(
+    expected: PlatformThemePreference,
+    value: PlatformThemePreference,
+    commit: (batch: string, verify: () => void) => Promise<void>,
+  ): Promise<void> {
+    const file = path.resolve(this.filename)
+    const task = (pendingWrites.get(file) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        const { preferences, usageBatch } = this.readStored()
+        if (preferences.themePreference !== expected) throw new Error('本机主题已改变，请重新选择文件')
+        const batch = randomUUID()
+        ensureSafeDataDirectory(path.dirname(file), '系统界面设置目录')
+        const content = JSON.stringify({
+          ...preferences, usageBatch, transferTheme: { batch, value },
+        }, null, 2) + '\n'
+        await writeAtomicSafeUtf8File(file, content, '系统界面设置')
+        const unchanged = createUnchangedFileCheck(file, '系统界面设置')
+        if (!unchanged() || readSafeUtf8FileSync(file, '系统界面设置', 16 * 1024) !== content) throw new Error('本机主题已改变')
+        await commit(batch, () => {
+          if (!unchanged()) throw new Error('本机主题已改变')
+        })
+        return { ...preferences, themePreference: value }
+      })
+      .finally(() => {
+        if (pendingWrites.get(file) === task) pendingWrites.delete(file)
+      })
+    pendingWrites.set(file, task)
+    await task
   }
 
   // 新装和旧版默认开启的电脑也要先存下批次号，不能把历史计数归到这一批。

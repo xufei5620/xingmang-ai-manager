@@ -1092,6 +1092,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   deviceData: {
     methods: [
       'getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses',
+      'exportTransfer', 'chooseTransfer', 'importTransfer', 'cancelTransfer', 'listTransferred', 'readTransferred',
       'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },

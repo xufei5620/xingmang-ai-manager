@@ -1,0 +1,5 @@
+.settings-transferred { overflow-wrap: anywhere; }
+.settings-transferred h2 { padding-right: 42px; }
+.settings-transferred section { padding: 14px 0; border-top: 1px solid var(--line); }
+.settings-transferred section > b { color: var(--ink-2); font-size: 14px; }
+.settings-transferred section > p { margin-top: 6px; line-height: 1.7; white-space: pre-wrap; user-select: text; }

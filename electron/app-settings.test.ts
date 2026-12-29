@@ -5,6 +5,8 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AppSettingsStore,
+  commitDataTransfer,
+  readTransferIndex,
   defaultAppSettings,
   mergeAppSettings,
   normalizeAppSettings,
@@ -43,6 +45,29 @@ afterEach(() => {
 })
 
 describe('application settings persistence', () => {
+  it('commits the transfer index with settings, keeps it private across ordinary saves and rejects stale imports', async () => {
+    const filePath = temporarySettingsPath()
+    const owner = 'a'.repeat(64)
+    const archive = 'b'.repeat(64)
+    const update = { version: 2, uiScale: '110' } as const
+    const transfer = { owner, archive, previous: undefined, update, check: vi.fn() }
+    await writeAppSettings(filePath, settings({ uiScale: '90' }))
+    const before = fs.readFileSync(filePath)
+    await expect(commitDataTransfer(filePath, { ...transfer, check() { throw new Error('canceled') } })).rejects.toThrow()
+    expect(fs.readFileSync(filePath)).toEqual(before)
+    await commitDataTransfer(filePath, transfer)
+    expect(fs.readFileSync(filePath + '.bak')).toEqual(before)
+    expect(readTransferIndex(filePath).archives[owner]).toBe(archive)
+    const stored = readAppSettings(filePath)
+    expect(stored.uiScale).toBe('110')
+    expect(JSON.stringify(stored)).not.toContain(archive)
+    await updateAppSettings(filePath, { version: 2, largeText: true })
+    await writeAppSettings(filePath, readAppSettings(filePath))
+    await normalizeAppSettings(filePath)
+    expect(readTransferIndex(filePath).archives[owner]).toBe(archive)
+    await expect(commitDataTransfer(filePath, transfer)).rejects.toThrow()
+  })
+
   it('remembers only the API key group expansion flags across unrelated settings writes', async () => {
     const filePath = temporarySettingsPath()
     const accessKeyGroups = { local: false, other: true, stopped: true }

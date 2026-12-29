@@ -6,12 +6,15 @@ import { DataPage, PrivacyPage, type PrivacyProps, type StorageSegment, type Sto
 import { useConfirmProblemNotice } from '../../../app/ProblemReportingNotice'
 import { settingsSections } from '../../../app/settings'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
+import { readResult } from '../../../pages/shared/read-result'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { Dialog } from '../../../ui/Dialog'
 import { resolveProviderLogo } from '../../chat/provider-options'
+import { useLatestRequest } from '../../latest-request'
 import { HostLogsPage } from '../../pages/HelpHostPage'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
+import { useDeviceTransfer } from './DeviceTransferPanel'
 import { SettingsState } from './SettingsState'
 import { useSettings } from './use-settings'
 
@@ -69,7 +72,7 @@ type DataDomains = 'deviceData' | 'settings' | 'storage' | 'diagnostics'
 type DataSettingsProps = HostSettingsProps<DataDomains>
 
 function DataSettings(props: DataSettingsProps) {
-  const { data, retry, change, savingPrivacy } = useSettings(props.domains.settings, props.showToast)
+  const { data, retry, change, savingPrivacy, adopt } = useSettings(props.domains.settings, props.showToast)
   const snapshot = data.status === 'ready' ? data.value : null
   const reportsUnavailable = snapshot?.unavailable.includes('sendErrorReports')
   const usageUnavailable = snapshot?.unavailable.includes('shareUsageStatistics')
@@ -79,10 +82,10 @@ function DataSettings(props: DataSettingsProps) {
   const privacy = { sendErrorReports, shareUsageStatistics, savingPrivacy, reportsUnavailable, usageUnavailable, onPrivacyChange: change }
   // 登录前连读取、订阅备份的组件也不挂载。
   if (!props.readyDomains.includes('deviceData')) return <PrivacyPage {...privacy} onOpenPolicy={props.openPrivacyPolicy} />
-  return <DeviceDataSettings {...props} privacy={privacy} />
+  return <DeviceDataSettings {...props} privacy={privacy} adoptSettings={adopt} />
 }
 
-function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast, privacy }: DataSettingsProps & { privacy: PrivacyProps }) {
+function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast, privacy, adoptSettings }: DataSettingsProps & { privacy: PrivacyProps; adoptSettings: ReturnType<typeof useSettings>['adopt'] }) {
   const { deviceData } = domains
   const [showingLogs, setShowingLogs] = useState(false)
   const logsReady = readyDomains.includes('diagnostics') && openFeatures.has('help')
@@ -91,8 +94,26 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
   const backups = useLoaded<UiToolBackupList, string>(loadBackups)
   const { refresh: refreshBackups } = backups
+  const refreshSettings = useLatestRequest()
+  const transfer = useDeviceTransfer(deviceData, () => {
+    usage.refresh()
+    // 重读不卸载完成弹窗。平台有更新的快照时，沿用 useSettings 接到的那份。
+    const current = refreshSettings.begin()
+    void readResult(() => domains.settings.getSettings()).then((result) => {
+      if (!current()) return
+      if (result.ok) adoptSettings(result.data)
+      else showToast({ text: '导入已完成，请重新打开设置核对结果。' })
+    })
+  })
 
   useEffect(() => deviceData.subscribe(() => refreshBackups()), [deviceData, refreshBackups])
+  useEffect(() => {
+    const unsubscribe = domains.settings.subscribe(refreshSettings.invalidate)
+    return () => {
+      refreshSettings.invalidate()
+      unsubscribe()
+    }
+  }, [domains.settings, refreshSettings])
 
   const now = new Date()
   const listed = backups.data.status === 'ready' ? backups.data.value : null
@@ -127,6 +148,7 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
 
   const page = (
     <DataPage
+      transfer={transfer}
       storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
       storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
       onRetryStorage={usage.retry}
