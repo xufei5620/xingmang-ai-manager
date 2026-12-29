@@ -259,6 +259,45 @@ describe('collecting alternative mail bodies', () => {
     expect(received.map(({ fullText }) => fullText)).toEqual(['Meet at 10.', text])
   })
 
+  const notice = '明天上午十点在三号会议室开会，请带上季度报表。'
+  it.each([
+    ['the plain text', notice, '<p>查看通知</p>', notice],
+    ['the page', '查看通知', `<p>${notice}</p>`, notice],
+    ['the plain text when both mention a page', `${notice}网页版见链接。`, '<p>点击查看通知</p>', `${notice}网页版见链接。`],
+    ['the page when the plain text only points to it', '本邮件为网页格式，请点击查看。', '<p>点击领取，编号 1234</p>', '点击领取，编号 1234'],
+    ['the page when both say something', '备选正文写在这里', '<p>首选正文写在这里</p>', '首选正文写在这里'],
+  ])('keeps %s, whichever version holds the content, and only once', async (_name, text, html, expected) => {
+    const { received } = await collect([mail(1, 1, text, { html })])
+    expect(received).toMatchObject([{ fullText: expected, truncated: false }])
+  })
+
+  it.each([
+    ['下载工资条请用网页版查看', '<p>会议改到周五下午三点，地点不变。</p>'],
+    ['会议改到周五下午三点，地点不变。', '<p>查看工资条</p>'],
+  ])('keeps the whole mail back when the version not used says something filtered: %s', async (text, html) => {
+    const { received } = await collect([mail(1, 1, text, { html })])
+    expect(received[0]).toMatchObject({ fullText: '会议改到周五下午三点，地点不变。' })
+    expect(screenMail(mailbox, received[0]!, { ...rules, blockedKeywords: ['工资条'] }, () => false)).toMatchObject({ reason: expect.any(String) })
+  })
+
+  it('shares one reading limit between both versions and says when it was not enough', async () => {
+    const plain = `${' '.repeat(limit - 1_000)}Open the HTML page`
+    const html = `<p>${'a'.repeat(4_000)}</p>`
+    const structure = `(${part('PLAIN', Buffer.byteLength(plain))}${part('HTML', html.length)} "ALTERNATIVE")`
+    const { received, server } = await collect([mail(1, 1)], undefined, (command, parameters) => {
+      if (command !== 'UID FETCH') return
+      if (parameters.includes('BODYSTRUCTURE')) return `* 1 FETCH (UID 1 BODYSTRUCTURE ${structure} BODY[HEADER.FIELDS (FROM SUBJECT)]<0> "Subject: Mail")\r\nOK done`
+      const match = /BODY\.PEEK\[(\d)\]<0\.(\d+)>/.exec(parameters)
+      if (!match) return
+      const bytes = Buffer.from(match[1] === '1' ? plain : html).subarray(0, Number(match[2]))
+      return `* 1 FETCH (UID 1 BODY[${match[1]}]<0> {${bytes.length}}\r\n${bytes.toString()})\r\nOK done`
+    })
+    const asked = server.commands.flatMap((line) => /BODY\.PEEK\[\d\]<0\.(\d+)>/.exec(line)?.[1] ?? []).map(Number)
+    expect(asked).toHaveLength(2)
+    expect(asked[1]).toBeLessThanOrEqual(limit - Buffer.byteLength(plain))
+    expect(received).toMatchObject([{ truncated: true }])
+  })
+
   it('leaves room for one nested alternative next to a banner and never appends both views', async () => {
     const banner = 'External'
     const plain = 'Please read this message in a mail client that supports HTML display.'.repeat(2)

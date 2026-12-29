@@ -1455,6 +1455,55 @@ describe('every day at the same time', () => {
     expect(await bench.latest()).toMatchObject({ status: 'insufficient-balance', failedMailboxIds: [], rerun: { kind: 'same-model' } })
   })
 
+  it.each([
+    ['insufficient-balance', { kind: 'rejected', reason: 'insufficient-balance' }, { kind: 'same-model', mayHaveCharged: false }],
+    ['result-unknown', { kind: 'unknown', reason: 'other' }, { kind: 'any-model', mayHaveCharged: true }],
+  ] as const)('analyses only what was missed after a reconnection and leaves the %s batch and its model to the customer', async (status, answer, rerun) => {
+    for (const other of [false, true]) {
+      const bench = await createConnected(1)
+      if (other) await bench.connect('netease')
+      bench.model.answer = () => answer
+      await bench.accept()
+      const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+      const lost = other ? 'netease' : 'qq'
+      const lostId = other ? unwrap(await bench.service.getState()).mailboxes[1]!.mailboxId : mailboxId
+      // 同一天里授权码失效，客户又把默认模型换成了别的。
+      bench.servers[lost].options.credential = 'changedchangedxx'
+      await bench.runNow()
+      const { settings } = unwrap(await bench.service.getState())
+      unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, aiFamily: 'claude' }))
+      bench.servers[lost].options.mails.push(mailFrom(9, bench.clock))
+      bench.model.answer = answerNormally
+      const before = bench.model.calls.length
+      unwrap(await bench.service.connectMailbox({ providerId: lost, address: addressOf[lost], credential: 'changedchangedxx', mailboxId: lostId }))
+      await bench.settle()
+      expect(bench.model.calls.slice(before)).toMatchObject([{ family: 'claude', mails: [{ subject: '茶杯 9' }] }])
+      const report = await bench.latest()
+      expect(report).toMatchObject({ status, aiFamily: 'deepseek', rerun })
+      expect(report.items.map(({ subject, summary }) => [subject, summary !== null])).toEqual([['茶杯 9', true], ['茶杯 1', false]])
+    }
+  })
+
+  it('keeps the first model for the retry when the missed mail could not be analysed either', async () => {
+    const bench = await createConnected(1)
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    await bench.accept()
+    const { mailboxes: [{ mailboxId }], settings } = unwrap(await bench.service.getState())
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.runNow()
+    unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, aiFamily: 'claude' }))
+    arrive(bench, 9)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    const report = await bench.latest()
+    expect(report).toMatchObject({ status: 'insufficient-balance', aiFamily: 'deepseek', rerun: { kind: 'same-model' } })
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId: report.reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+    await bench.settle()
+    expect(bench.model.calls.at(-1)).toMatchObject({ family: 'deepseek', mails: [{ subject: '茶杯 9' }, { subject: '茶杯 1' }] })
+    expect((await bench.latest()).status).toBe('ready')
+  })
+
   it('runs once a day and waits its turn', async () => {
     const bench = await createConnected()
     await bench.accept()
