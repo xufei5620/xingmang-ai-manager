@@ -38,6 +38,13 @@ const UPDATE_MANIFESTS = Object.freeze({
 })
 const UPDATE_MANIFEST_NAMES = Object.freeze(Object.values(UPDATE_MANIFESTS).flat())
 
+// LaunchServices reads the product version from Info.plist. Older clients
+// compare the feed with os.release(), so publish the matching Darwin version.
+function macosMinimumVersions(version) {
+  if (Number.parseInt(version, 10) >= 1) return { product: '13.4', darwin: '22.5.0' }
+  return { product: '13.0', darwin: version === '0.2.28' ? '22.0.0' : undefined }
+}
+
 class ReleaseValidationError extends Error {
   constructor(code, message) {
     super(message)
@@ -1100,6 +1107,7 @@ module.exports = {
   assertReleaseManifestPlatform,
   assertRemoteReleaseIsOlder,
   compareReleaseVersions,
+  macosMinimumVersions,
   normalizeUpdateBaseUrl,
   parseLatestMetadata,
   readRemoteManifest,

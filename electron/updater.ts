@@ -837,6 +837,12 @@ export function resolveGatedRequiredVersion(input: {
  */
 export const rollbackFloorVersion = '0.2.22'
 
+// 1.0 写下的任务回执要由 0.2.28 起的经典版接管。更严格的限制仍然生效。
+function isBelowRollbackFloor(version: string, currentVersion: string, floor = rollbackFloorVersion): boolean {
+  return isOlderVersion(version, floor)
+    || ((parseUpdateVersion(currentVersion)?.[0] ?? 0) >= 1 && isOlderVersion(version, '0.2.28'))
+}
+
 export type UpdateOfferDecision =
   | { offer: false }
   | { offer: true; stagingPercentage?: number }
@@ -861,7 +867,7 @@ export function decideUpdateOffer(input: {
   if (bad.has(version)) return { offer: false }
   if (
     isOlderVersion(version, input.currentVersion)
-    && (!parseUpdateVersion(version) || isOlderVersion(version, input.rollbackFloor ?? rollbackFloorVersion))
+    && (!parseUpdateVersion(version) || isBelowRollbackFloor(version, input.currentVersion, input.rollbackFloor))
   ) return { offer: false }
   const currentWithdrawn = bad.has(input.currentVersion)
   if (input.rollout && input.rollout.version === version && !input.manual && !currentWithdrawn) {
@@ -1346,7 +1352,7 @@ export function createUpdaterService(
     if (isWithdrawn(version)) return true
     // 回退许可跟着本机版本的撤回状态走，不能沿用查更新时的 allowDowngrade。
     return checkRollback && isOlderVersion(version, runtime.currentVersion)
-      && (!isWithdrawn(runtime.currentVersion) || isOlderVersion(version, rollbackFloorVersion))
+      && (!isWithdrawn(runtime.currentVersion) || isBelowRollbackFloor(version, runtime.currentVersion))
   }
 
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：

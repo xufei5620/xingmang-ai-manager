@@ -1,4 +1,5 @@
 const {
+  macosMinimumVersions,
   resolvePackageSite,
   resolvePackageUpdateUrl,
 } = require('./scripts/update-release-utils.cjs')
@@ -462,7 +463,7 @@ module.exports = {
     ],
     artifactName: 'XingMang-AI-Manager-${version}-${arch}.${ext}',
     category: 'public.app-category.developer-tools',
-    minimumSystemVersion: '13.0',
+    minimumSystemVersion: macosMinimumVersions(packageVersion).product,
     hardenedRuntime: true,
     entitlements: `${macEntitlementsPrefix}.plist`,
     entitlementsInherit: `${macEntitlementsPrefix}.inherit.plist`,

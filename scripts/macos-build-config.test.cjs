@@ -35,6 +35,7 @@ function entitlementKeys(relativePath) {
 }
 
 function loadConfig({
+  version = packageJson.version,
   releaseMode = false,
   freeReleaseMode = false,
   localBuildMode = false,
@@ -51,6 +52,7 @@ function loadConfig({
   updateUrl,
 } = {}) {
   const result = spawnSync(process.execPath, ['-e', `
+    require('./package.json').version = ${JSON.stringify(version)}
     const config = require(${JSON.stringify(configPath)})
     process.stdout.write(JSON.stringify({
       forceCodeSigning: config.forceCodeSigning,
@@ -130,7 +132,7 @@ function runBeforePack({ electronPlatformName, releaseMode = false, freeReleaseM
 }
 
 test('macOS targets produce per-architecture DMG and ZIP candidates', () => {
-  const config = loadConfig()
+  const config = loadConfig({ version: '0.2.28' })
 
   assert.deepEqual(config.mac.target, [
     { target: 'dmg', arch: ['arm64', 'x64'] },
@@ -142,6 +144,13 @@ test('macOS targets produce per-architecture DMG and ZIP candidates', () => {
   assert.equal(config.mac.minimumSystemVersion, '13.0')
   assert.equal(config.mac.hardenedRuntime, true)
   assert.deepEqual(config.win.target, [{ target: 'nsis', arch: ['x64'] }])
+})
+
+test('uses the package version, not the selected UI, for the Mac launch requirement', () => {
+  assert.equal(loadConfig({ version: '0.2.27', packageUi: '1.0' }).mac.minimumSystemVersion, '13.0')
+  for (const version of ['1.0.0', '1.2.3', '2.0.0']) {
+    assert.equal(loadConfig({ version }).mac.minimumSystemVersion, '13.4')
+  }
 })
 
 const everyMacBuildMode = [
