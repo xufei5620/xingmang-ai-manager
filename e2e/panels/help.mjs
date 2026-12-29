@@ -77,6 +77,23 @@ function installSupportHost({ restoring, accountKind, guides }) {
   if (guides) {
     diagnostics.getCheckState = async () => ok({ revision: 1, run: { status: 'done', total: 1, finishedAt: new Date().toISOString() }, issues: [], fixed: [{ id: 'node', label: '已安装', undoable: false }], optional: [], healthy: [] })
     diagnostics.startCheck = async () => ok({})
+    const checks = new Set()
+    diagnostics.subscribe = (listener) => { checks.add(listener); return () => checks.delete(listener) }
+    window.showProxyIssue = () => {
+      const issues = ['proxy', 'node'].map((id) => ({
+        id, title: id === 'proxy' ? '另行设置的本机代理无法连接' : '未安装 Node.js', remedy: '需要确认', fixable: true, fixedLabel: '处理完成', keywords: [],
+      }))
+      const state = { revision: 2, run: { status: 'done', total: 2, finishedAt: new Date().toISOString() }, issues, fixed: [], optional: [], healthy: [] }
+      for (const listener of checks) listener({ type: 'check-changed', state })
+    }
+    window.repairs = []
+    diagnostics.fixIssue = async ({ issueId }) => {
+      const actionId = String(window.repairs.push(issueId))
+      window.cancelRepair = () => {
+        for (const listener of checks) listener({ type: 'action-settled', actionId, ok: false, canceled: true })
+      }
+      return ok({ actionId })
+    }
   }
   window.xingmangUi = {
     window: service({ subscribe: (listener) => { windowListeners.add(listener); return () => windowListeners.delete(listener) }, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
@@ -189,6 +206,30 @@ export default function register({ check, open, visit }) {
   const button = (page, name) => page.getByRole('button', { name, exact: true })
   const description = (page) => page.getByRole('textbox', { name: '问题描述' })
   const screenshot = (page) => page.getByRole('img', { name: '已附上的截图' })
+
+  checkHelp('canceling proxy cleanup keeps the issue in help and stops fix all before the next repair', async (page) => {
+    await page.evaluate(() => window.showProxyIssue())
+    await button(page, '查看并修复').waitFor()
+    await button(page, '无法连接网络').click()
+    const repair = button(page, '立即修复')
+    await repair.click()
+    await page.getByText('正在修复').waitFor()
+    await page.evaluate(() => window.cancelRepair())
+    await repair.waitFor()
+    await button(page, '返回帮助与客服').click()
+    await button(page, '查看并修复').click()
+    const single = button(page, '修复：另行设置的本机代理无法连接')
+    for (const action of [single, button(page, '全部修复')]) {
+      await action.click()
+      await page.getByText('正在修复').waitFor()
+      await page.evaluate(() => window.cancelRepair())
+      await single.waitFor()
+      assert.equal(await button(page, '全部修复').isEnabled(), true)
+      assert.equal(await page.getByRole('alert').count(), 0)
+      assert.equal(await page.getByText(/已全部修复|处理完成/).count(), 0)
+    }
+    assert.deepEqual(await page.evaluate(() => window.repairs), ['proxy', 'proxy', 'proxy'])
+  })
 
   checkHelp('opens network and update settings at their own sections', async (page) => {
     for (const [title, target] of [
@@ -831,7 +872,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '返回帮助与客服' }).click()
     assert.equal(await search.inputValue(), '连不上网')
     await page.getByRole('button', { name: '立即修复' }).click()
-    await page.getByRole('status').filter({ hasText: '已清除失效的代理设置' }).waitFor()
+    await page.getByRole('status').filter({ hasText: '已清除当前用户失效的代理设置' }).waitFor()
     await page.getByRole('button', { name: '清空' }).click()
     assert.equal(await search.evaluate((element) => element === document.activeElement && element.value === ''), true)
   })

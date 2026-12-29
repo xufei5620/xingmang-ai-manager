@@ -35,7 +35,7 @@ describe('describeFixes', () => {
   it('claims everything is fixed only when nothing is left', () => {
     expect(describeFixes(diagnosisIssues, diagnosisIssues, none)).toBe('已全部修复')
     expect(describeFixes([first], [first], none)).toBe('已全部修复')
-    expect(describeFixes(diagnosisIssues, [first], none)).toBe('已清除失效的代理设置')
+    expect(describeFixes(diagnosisIssues, [first], none)).toBe('已清除当前用户失效的代理设置')
     expect(describeFixes([...diagnosisIssues, { ...first, id: 'manual', fixable: false }], diagnosisIssues, none)).toBe('已修复 2 项')
   })
 

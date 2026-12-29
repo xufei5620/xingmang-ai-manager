@@ -245,12 +245,23 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     return result.items.find((item) => item.code === code) ?? null
   }
 
-  async function applyFix(kind: CheckFixKind, onMoved: (move: SetAsideMove) => void): Promise<{ canceled?: true; machineRemaining?: boolean }> {
+  async function applyFix(kind: CheckFixKind, onMoved: (move: SetAsideMove) => void): Promise<{ canceled?: true; machineRemaining?: boolean; cleared?: readonly string[] }> {
     if (kind === 'install-node') {
       await systemService.installNodeRuntime(silentTarget())
       return {}
     }
-    if (kind === 'clear-user-proxy') return support.clearStaleProxy()
+    if (kind === 'clear-user-proxy') {
+      const owner = person
+      return support.clearStaleProxy(async (entries) => {
+        if (disposed || person !== owner) return false
+        const agreed = await support.confirm(
+          '是否清除以下失效的代理设置？',
+          `只清除当前 Windows 用户的以下设置，清除后不能撤销。若还要使用代理，请取消并打开代理软件。\n\n${entries}`,
+          '清除',
+        )
+        return agreed && !disposed && person === owner
+      })
+    }
     // 删掉就找不回来，“全部修复”里也单独再问一次。
     if (kind === 'clear-user-overrides' && !await support.confirm(
       '是否删除另行设置的工具地址和密钥？',
@@ -351,6 +362,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
           if (applied.canceled) return { ok: false, canceled: true }
           const after = await recheck(item.code, startedBy, kind === 'install-node' ? ['RUNTIME_NPM'] : [])
           if (startedBy !== person) return { ok: true }
+          if (applied.cleared?.length === 0 && !applied.machineRemaining) return { ok: false, customerMessage: '代理设置或连接状态已变化，本次未清除，请重新检测' }
           if (after && after.state !== 'pass' && resolveCheckFix(after) !== null) return { ok: false, customerMessage: '处理后问题仍然存在，请联系客服' }
           if (applied.machineRemaining) return { ok: false, customerMessage: '还有一份作用于整台电脑的设置，需管理员权限才能修改，请联系客服' }
           // 文件已经挪走了，剩下的提醒是另一回事（比如“信任整个个人文件夹”）：算修好、能撤销，提醒照样留着。
