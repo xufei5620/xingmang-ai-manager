@@ -11,6 +11,7 @@ import {
   DamagedJournalError,
   emptyLedger,
   planAdoption,
+  previewUndoAdoption,
   inspectTarget,
   keepAdoptionAsIs,
   readJournal,
@@ -68,6 +69,7 @@ import {
   type GroupChatResult,
   type GroupChatRoundAnswers,
   type GroupChatStopResult,
+  type GroupChatUndoPreview,
   type GroupChatUndoResult,
   type GroupChatVersionDetail,
   type GroupChatVersionRef,
@@ -142,6 +144,7 @@ export interface GroupChatService {
   locate(input: unknown): Promise<GroupChatResult<{ readonly path: string; readonly kind: 'folder' | 'file' }>>
   previewAdoption(input: unknown): Promise<GroupChatResult<GroupChatAdoptionPreview>>
   adopt(input: unknown): Promise<GroupChatResult<GroupChatView>>
+  previewUndo(input: unknown): Promise<GroupChatResult<GroupChatUndoPreview>>
   undoAdoption(input: unknown): Promise<GroupChatResult<GroupChatUndoResult>>
   previewDeletion(input: unknown): Promise<GroupChatResult<GroupChatDeletionPreview>>
   deleteGroup(input: unknown): Promise<GroupChatResult<{ readonly groupId: string }>>
@@ -213,6 +216,8 @@ interface LiveGroup {
   readonly unseen: Set<string>
   /** 最近一次撤销、改回时留着没动的文件，和它们所在的文件夹。那以后群聊可能已经换到别的文件夹了。 */
   lastUndo: { readonly kept: readonly string[]; readonly folderId: string; readonly journal: AdoptionJournal } | null
+  /** 每个群聊只认最后一次看到的清单，切换登录或确认一次就失效。 */
+  undoPreview?: { readonly previewId: string; readonly lease: GroupChatLease; readonly adoptionId: string; readonly fingerprint: string }
   /** 删除窗口里给客户看过的：这些文件没恢复，删了群聊备份也没了。没看过的不许跟着删。 */
   lossShown: ReadonlySet<string>
   /** 离开过的文件夹里还没恢复的，按写入编号记。只记那个位置上有文件夹、要客户处理的。 */
@@ -2411,8 +2416,31 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       return viewGroup(group)
     }),
 
+    previewUndo: (value) => answer('preview-undo', async () => {
+      const { groupId } = parseGroupInput(value)
+      const scope = await openScope()
+      const lease = assertCurrent(scope)
+      const group = findGroup(scope, groupId)
+      return exclusively(group, async () => {
+        findGroup(scope, groupId)
+        delete group.undoPreview
+        const { record } = group
+        if (record.pendingAdoption || findNotice(group, false)) {
+          throw new GroupChatError('ADOPTION_NOT_FOUND', '上次写入未完成，请先处理页面上方的提示')
+        }
+        const latest = record.adoptions.at(-1)
+        if (!latest) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        const plan = await previewUndoAdoption(scope.store.adoptionRoot(groupId, latest.adoptionId))
+        if (plan.journal.phase !== 'applied' || plan.journal.adoptionId !== latest.adoptionId) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        assertSameLogin(lease)
+        const previewId = shortId()
+        group.undoPreview = { previewId, lease, adoptionId: latest.adoptionId, fingerprint: digestOf(plan) }
+        return { groupId, previewId, folderName: record.folderName ?? record.title, ...plan.files }
+      })
+    }),
+
     undoAdoption: (value) => answer('undo-adoption', async () => {
-      const { groupId, earlierFolder, keepNoticeId, notice } = parseUndoInput(value)
+      const { groupId, previewId, earlierFolder, keepNoticeId, notice } = parseUndoInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
       const { restored, changed, blocked } = await exclusively(group, async () => {
@@ -2421,25 +2449,36 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         // 客户点的是他看到的那一条。连点两下时第二下到这里，情况已经换了，什么都不做，把最新的还给他看。
         const shown = findNotice(group, earlierFolder === true)
         if (keepNoticeId === undefined && (shown || notice) && (shown?.noticeId !== notice?.noticeId || shown?.reason !== notice?.reason)) return { restored: 0, changed: [], blocked: [] }
-        const source = await describeUndoSource(scope, group, earlierFolder === true)
         if (keepNoticeId !== undefined) {
           await keepAsIs(scope, group, keepNoticeId)
           return { restored: 0, changed: [], blocked: [] }
         }
-        if (earlierFolder) return rememberKept(group, source, await restoreEarlier(scope, group))
-        // 欠着没退干净的，客户点「重试」就走到这里：这次只退那一笔，不连着撤销更早的。
-        const reverted = await settlePending(scope, group, true)
-        if (reverted) return rememberKept(group, source, { ...reverted, blocked: [] })
+        // 横条只处理欠着没退干净的那一笔，不能顺手撤销更早的写入。
+        if (earlierFolder || notice) {
+          const source = await describeUndoSource(scope, group, earlierFolder === true)
+          if (earlierFolder) return rememberKept(group, source, await restoreEarlier(scope, group))
+          const reverted = await settlePending(scope, group, true)
+          return reverted ? rememberKept(group, source, { ...reverted, blocked: [] }) : { restored: 0, changed: [], blocked: [] }
+        }
+        const preview = group.undoPreview
+        if (!preview || preview.previewId !== previewId) throw new GroupChatError('PREVIEW_EXPIRED')
+        delete group.undoPreview
         const latest = record.adoptions.at(-1)
-        if (!latest) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        if (!latest || record.pendingAdoption || latest.adoptionId !== preview.adoptionId || !isSameLease(preview.lease, options.currentLease())) {
+          throw new GroupChatError('PREVIEW_EXPIRED')
+        }
         const adoptionRoot = scope.store.adoptionRoot(groupId, latest.adoptionId)
-        const journal = await readJournal(adoptionRoot)
-        if (!journal) throw new GroupChatError('ADOPTION_NOT_FOUND')
-        const result = await folders.withExclusiveWrite(journal.targetRoot, () => undoAdoption(adoptionRoot))
+        const source = await describeUndoSource(scope, group, false)
+        if (!source) throw new GroupChatError('ADOPTION_NOT_FOUND')
+        // 同一项目也可能由另一个群聊写入。等到我们拿到文件夹之后再核对，不占着写锁等客户看清单。
+        const result = await folders.withExclusiveWrite(source.journal.targetRoot, () => undoAdoption(adoptionRoot, (plan) => {
+          assertSameLogin(preview.lease)
+          if (plan.journal.targetRoot !== source.journal.targetRoot || digestOf(plan) !== preview.fingerprint) throw new GroupChatError('PREVIEW_EXPIRED')
+        }))
         rememberKept(group, source, result)
         if (result.blocked.length > 0) return result
         record.adoptions.pop()
-        record.ledger = journal.ledgerBefore
+        record.ledger = result.journal.ledgerBefore
         await save(scope, group).catch((error: unknown) => log('save', error))
         // 接着能撤销的可能在原来那个文件夹里。文件已经撤销好了，这一步没成不能说成撤销失败。
         await visitEarlier(scope, group).catch((error: unknown) => log('earlier-folder', error))
@@ -2500,6 +2539,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       dropPictures()
       const key = currentKey()
       for (const [id, preview] of previews) if (preview.scopeKey !== key) previews.delete(id)
+      for (const scope of scopes.values()) {
+        for (const group of scope.groups.values()) {
+          if (group.undoPreview && !isSameLease(group.undoPreview.lease, options.currentLease())) delete group.undoPreview
+        }
+      }
       await Promise.all(runningMembers().filter(({ scope }) => scope.key !== key)
         .map(({ scope, group, member }) => stopMember(scope, group, member)))
     },

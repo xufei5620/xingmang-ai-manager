@@ -203,6 +203,13 @@
 .group-chat-dialog-paths b { display: block; font-weight: 500; color: var(--ink-3); }
 .group-chat-dialog-paths span { display: block; overflow-wrap: anywhere; }
 .group-chat-dialog-paths span + b { margin-top: 7px; }
+.group-chat-confirm-undo, .group-chat-delete { display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.group-chat-confirm-undo .group-chat-dialog-paths, .group-chat-delete .group-chat-dialog-paths { min-height: 66px; }
+.group-chat-confirm-undo .group-chat-dialog-paths { max-height: min(340px, 46cqb); }
+.group-chat-confirm-undo .group-chat-dialog-paths > div + div { margin-top: 10px; }
+.group-chat-confirm-undo .group-chat-dialog-paths span { white-space: pre-wrap; unicode-bidi: isolate; }
+.group-chat-confirm-undo .group-chat-dialog-paths b { color: var(--ink-2); }
+.group-chat-confirm-undo .group-chat-dialog-paths b.danger, .group-chat-confirm-undo strong { color: var(--danger); font-weight: 600; }
 .group-chat-dialog h3 { margin: 22px 2px 9px; font-size: 14px; font-weight: 500; color: var(--ink-2); }
 .group-chat-dialog-files { border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); overflow: hidden; }
 .group-chat-dialog-files.first { margin-top: 18px; }

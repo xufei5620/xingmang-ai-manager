@@ -66,6 +66,11 @@ function data<TData>(result: GroupChatResult<TData>): TData {
 async function undoAsShown(groupId: string, earlier = false): ReturnType<GroupChatService['undoAdoption']> {
   const { unrestoredNoticeId, unrestoredReason, earlierFolder } = await view(groupId)
   const [noticeId, reason] = earlier ? [earlierFolder?.noticeId, earlierFolder?.reason] : [unrestoredNoticeId, unrestoredReason]
+  if (!earlier && !noticeId) {
+    const preview = await service.previewUndo({ groupId })
+    if (!preview.ok) return preview
+    return service.undoAdoption({ groupId, previewId: preview.data.previewId })
+  }
   return service.undoAdoption({ groupId, ...(earlier ? { earlierFolder: true } : {}), ...(noticeId && reason ? { notice: { noticeId, reason } } : {}) })
 }
 

@@ -502,6 +502,7 @@ describe('what the interface may send', () => {
     getPagePicture: { ...version, device: 'phone' },
     previewAdoption: version,
     adopt: { previewId: groupId },
+    previewUndo: { groupId },
     undoAdoption: { groupId, earlierFolder: true, keepNoticeId: groupId, notice: { noticeId: groupId, reason: 'busy' } },
     previewDeletion: { groupId },
     deleteGroup: { groupId },
@@ -515,6 +516,15 @@ describe('what the interface may send', () => {
       expect(() => read(good), name).not.toThrow()
       expect(() => read({ ...good, extra: 1 }), name).toThrow()
       expect(() => read(Object.fromEntries(Object.entries(good).slice(1))), name).toThrow()
+    }
+  })
+
+  it('accepts only the undo preview id, never a path or a simultaneous recovery choice', () => {
+    const { undoAdoption } = groupChatDomain.methods
+    const confirmed = { groupId, previewId: 'abcdef012345' }
+    expect(undoAdoption.input(confirmed)).toEqual(confirmed)
+    for (const other of [{ previewId: '../other' }, { earlierFolder: true }, { notice: { noticeId: groupId, reason: 'busy' } }, { keepNoticeId: groupId }, { remove: ['index.html'] }]) {
+      expect(() => undoAdoption.input({ ...confirmed, ...other })).toThrow()
     }
   })
 

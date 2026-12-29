@@ -148,7 +148,7 @@ const uiDomainMethods = {
   groupChat: [
     'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
     'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
-    'undoAdoption', 'previewDeletion', 'deleteGroup',
+    'previewUndo', 'undoAdoption', 'previewDeletion', 'deleteGroup',
   ],
 
   // 机器人（bots）

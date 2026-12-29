@@ -1,10 +1,11 @@
 import { useId, useState, type ReactNode } from 'react'
-import type { GroupChatAdoptInput, GroupChatAdoptionPreview, GroupChatConflict, GroupChatConflictChoice, GroupChatDeletionPreview, GroupChatMemberOption } from '../../../core/group-chat-contract'
+import type { GroupChatAdoptInput, GroupChatAdoptionPreview, GroupChatConflict, GroupChatConflictChoice, GroupChatDeletionPreview, GroupChatMemberOption, GroupChatUndoPreview } from '../../../core/group-chat-contract'
 import { classNames } from '../../ui/class-names'
-import { Button, Segmented } from '../../ui/controls'
+import { Button, Segmented, SettlingButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { formatClock, formatFileSize, iconForFile, revealHidden } from '../conversation/format'
 import { logoOf } from './group-chat-state'
 
@@ -132,6 +133,61 @@ export function AdoptDialog({ preview, writePercent = null, replacesMissingFolde
   )
 }
 
+interface ConfirmUndoProps {
+  title: string
+  preview: GroupChatUndoPreview
+  busy?: boolean
+  onConfirm(previewId: string): void
+  onClose(): void
+}
+
+export function ConfirmUndoDialog(props: ConfirmUndoProps) {
+  const [sent, setSent] = useState(false)
+  // 刚收到清单时，等主进程的那一笔可能还没结束，取消仍要能聚焦。真正开始改文件后才不能关。
+  const writing = sent && props.busy === true
+  const close = () => { if (!writing) props.onClose() }
+  return (
+    <Dialog label={`撤销“${revealHidden(props.title)}”的上次写入`} width={600} className="group-chat-dialog group-chat-confirm-undo" onClose={close}>
+      <UndoConfirmation {...props} writing={writing} onClose={close} onConfirm={(id) => { setSent(true); props.onConfirm(id) }} />
+    </Dialog>
+  )
+}
+
+export function UndoConfirmation({ title, preview, busy, writing, onConfirm, onClose }: ConfirmUndoProps & { writing?: boolean }) {
+  const { folderName, restore, remove, kept, blocked } = preview
+  const guard = useSubmitOnceShown({ submitting: busy })
+  const groups = [
+    { action: '改回写入前', names: restore },
+    { action: '永久删除', names: remove, danger: true },
+    { action: '保留当前版本', names: kept },
+    { action: '暂时无法处理', names: blocked },
+  ].filter(({ names }) => names.length > 0)
+  return (
+    <>
+      <h2>撤销“{revealHidden(title)}”的上次写入？</h2>
+      <p>
+        {restore.length + remove.length === 0 ? `不会改动“${revealHidden(folderName)}”中的文件。` : `将按以下清单处理“${revealHidden(folderName)}”中的文件。`}
+        {remove.length > 0 && <strong>其中 {remove.length} 个文件将永久删除，不进回收站。</strong>}
+      </p>
+      {groups.length > 0 && (
+        <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="撤销涉及的文件">
+          {groups.map(({ action, names, danger }) => (
+            <div key={action} role="group" aria-label={action}>
+              <b className={danger ? 'danger' : undefined}>{action}（{names.length} 个）</b>
+              {names.map((name) => <span key={name}>{revealHidden(name).replaceAll('\n', '\\n').replaceAll('\t', '\\t')}</span>)}
+            </div>
+          ))}
+        </div>
+      )}
+      <p>{blocked.length > 0 ? '有文件暂时无法处理。将保留备份和“已采用”状态，可稍后重试。' : '确认后，这个版本将不再标为“已采用”。'}</p>
+      <div className="group-chat-dialog-actions">
+        <Button data-autofocus disabled={writing} onClick={onClose}>取消</Button>
+        <SettlingButton variant={remove.length > 0 ? 'danger' : 'primary'} guard={guard} disabled={busy} onSubmit={() => onConfirm(preview.previewId)}>{writing ? '正在撤销' : '确认撤销'}</SettlingButton>
+      </div>
+    </>
+  )
+}
+
 interface UndoDialogProps {
   restored: number
   kept: ReadonlyArray<string>
@@ -190,9 +246,10 @@ export function KeepDialog({ fileCount, busy, onKeep, onClose }: { fileCount: nu
 export function DeleteDialog({ title, preview, members, busy, onDelete, onClose }: { title: string; preview: GroupChatDeletionPreview; members: ReadonlyArray<GroupChatMemberOption>; busy?: boolean; onDelete(): void; onClose(): void }) {
   const unused = preview.unusedVersions.map(({ providerId, version }) => `${members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'} 版本 ${version}`)
   return (
-    <Dialog label={`删除“${title}”`} width={480} className="group-chat-dialog" onClose={onClose}>
+    <Dialog label={`删除“${title}”`} width={480} className="group-chat-dialog group-chat-delete" onClose={onClose}>
       <h2>删除“{title}”？</h2>
       <p>将删除对话和全部版本，释放 {formatFileSize(preview.totalBytes)}。已采用到项目的文件不受影响。</p>
+      <p>删除后无法恢复。如有写入前的备份，也会一并删除，之后不能再撤销写入。</p>
       {unused.length > 0 && <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="还没采用的版本"><b>尚未采用，将一并删除</b>{unused.map((name) => <span key={name}>{name}</span>)}</div>}
       {preview.unrestoredFiles.length > 0 && <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="还没恢复的文件"><b>以下文件尚未改回，写入前的备份将一并删除</b>{preview.unrestoredFiles.map((name) => <span key={name}>{revealHidden(name)}</span>)}</div>}
       <div className="group-chat-dialog-actions">

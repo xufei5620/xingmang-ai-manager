@@ -128,7 +128,11 @@ export function parseRoundInput(value: unknown): GroupChatRoundInput {
 const unrestoredReasons: ReadonlyArray<GroupChatNoticeRef['reason']> = ['missing', 'unsure', 'changed', 'busy']
 
 export function parseUndoInput(value: unknown): GroupChatUndoInput {
-  const { earlierFolder, keepNoticeId, notice } = record(value)
+  const { previewId, earlierFolder, keepNoticeId, notice } = record(value)
+  if (previewId !== undefined) {
+    if (!isGroupId(previewId) || earlierFolder !== undefined || keepNoticeId !== undefined || notice !== undefined) return fail()
+    return { ...parseGroupInput(value), previewId }
+  }
   if (earlierFolder !== undefined && earlierFolder !== true) return fail()
   if (keepNoticeId !== undefined && !isGroupId(keepNoticeId)) return fail()
   return { ...parseGroupInput(value), ...(earlierFolder ? { earlierFolder } : {}), ...(keepNoticeId === undefined ? {} : { keepNoticeId }), ...(notice === undefined ? {} : { notice: parseNoticeRef(notice) }) }
