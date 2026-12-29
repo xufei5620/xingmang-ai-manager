@@ -114,7 +114,7 @@ export interface TeamworkInterruption {
   readonly switchChoices: readonly TeamworkProviderChoice[]
 }
 
-export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'review-denied' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit'
+export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'review-denied' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit' | 'text-missing'
 
 export interface TeamworkTask {
   readonly taskId: string

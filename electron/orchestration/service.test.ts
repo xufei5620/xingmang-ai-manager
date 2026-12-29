@@ -152,6 +152,12 @@ async function start(world: World, permissionMode: 'ask' | 'auto' = 'ask'): Prom
   return unwrap(await world.domain.start({ teamworkId, revision }))
 }
 
+async function startWithChecks(world: World, reviewEnabled: boolean): Promise<TeamworkSnapshot> {
+  const { teamworkId, revision } = await prepare(world)
+  const ready = unwrap(await world.domain.changePlan({ teamworkId, revision, reviewEnabled }))
+  return unwrap(await world.domain.start({ teamworkId, revision: ready.revision }))
+}
+
 function task(snapshot: TeamworkSnapshot, title: string): TeamworkTask {
   const found = snapshot.tasks.find((item) => item.title === title)
   if (!found) throw new Error(`no task ${title}`)
@@ -1142,6 +1148,68 @@ describe('teamwork text results', () => {
     expect(rounds(after, 'work')[0].prompt).toContain('成品全文')
     expect(rounds(after, 'work')[0].prompt).not.toMatch(/不要从头再来|不要重复做过的/)
     expect(rounds(after, 'review')[0].prompt).toContain('    第一段\n第二段')
+  })
+
+  it.each([true, false])('never hands over a half-written draft when the continuation brings no text (checked: %s)', async (reviewEnabled) => {
+    const paused = gate()
+    const world = create(behaveWell(plan({ title: '写短文' }, { title: '润色', after: [1] }), {
+      async work(turn) {
+        if (titleOf(turn) === '润色') return turn.finish({ summary: '已润色' }, '[XM正文]\n润色稿')
+        const round = rounds(world, 'work').length
+        if (round === 1) {
+          turn.say('[XM正文]\n开头：风从海上来，')
+          await paused.pass()
+        } else if (round === 2) turn.finish({ summary: '已回复' }, '')
+        else if (round === 3) turn.finish({ summary: '已回复' }, '[XM步骤 1]')
+        else turn.finish({ summary: '已续写' }, '[XM正文]\n开头：风从海上来，结尾：灯还亮着。')
+      },
+    }))
+    const { teamworkId } = await startWithChecks(world, reviewEnabled)
+    await paused.reached
+    unwrap(await world.domain.stop({ teamworkId }))
+    paused.open()
+    unwrap(await world.domain.resume({ teamworkId, revision: (await current(world)).revision }))
+    const asking = await until(world, ({ tasks }) => tasks[0].decision?.kind === 'text-missing')
+    expect(asking.tasks[0]).toMatchObject({ status: 'needs-decision', phase: 'work', decision: { customerMessage: expect.stringContaining('草稿已保留') } })
+    expect(asking.tasks[0].resultText).toBeUndefined()
+    // 接着做、换人做都一样：没有新正文就停在原处，草稿照样带给下一个。
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: asking.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'grok' } }))
+    await happens(() => rounds(world, 'work').length === 3)
+    const again = await until(world, ({ tasks }) => tasks[0].decision?.kind === 'text-missing')
+    expect(rounds(world, 'work')[2].prompt).toContain('开头：风从海上来，')
+    expect(world.turns.filter(({ purpose }) => purpose === 'review' || purpose === 'summary')).toEqual([])
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: again.revision, taskId: 't1', action: { kind: 'resume' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultText).toBe('开头：风从海上来，结尾：灯还亮着。')
+    expect(rounds(world, 'work').at(-1)?.prompt).toContain('结尾：灯还亮着。')
+  })
+
+  it('keeps a note waiting when the writer who should apply it hands in no text', async () => {
+    const paused = gate()
+    const world = create(behaveWell(plan({}), {
+      async work(turn) {
+        const round = rounds(world, 'work').length
+        if (round === 1) {
+          turn.say('[XM正文]\n开头')
+          await paused.pass()
+        } else if (round === 2) turn.finish({ summary: '已回复' }, '')
+        else turn.finish({ summary: '写完了' }, '[XM正文]\n开头和收尾')
+      },
+      message: (turn) => turn.finish({ reply: '好的', tasks: [1] }),
+    }))
+    const { teamworkId } = await startWithChecks(world, false)
+    await paused.reached
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'note', text: '补上收尾' }))
+    await until(world, ({ tasks }) => tasks[0].hasPendingNote === true)
+    unwrap(await world.domain.stop({ teamworkId }))
+    paused.open()
+    unwrap(await world.domain.resume({ teamworkId, revision: (await current(world)).revision }))
+    const asking = await until(world, ({ tasks }) => tasks[0].decision?.kind === 'text-missing')
+    expect(asking.tasks[0].hasPendingNote).toBe(true)
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: asking.revision, taskId: 't1', action: { kind: 'resume' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work')[2].prompt).toContain('补上收尾')
+    expect(done.tasks[0].resultText).toBe('开头和收尾')
   })
 
   it('passes the original and partial revision to a replacement writer without leaking either to a stopped check', async () => {
