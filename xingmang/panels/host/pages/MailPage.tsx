@@ -25,7 +25,7 @@ function memoryOf(accountScope: object): MailPageMemory {
   return memory
 }
 
-function MailHostPage({ domains, accountScope, signedIn, platform, back, showToast, navigate }: HostPageProps<'mail'>) {
+function MailHostPage({ domains, accountScope, signedIn, back, showToast, navigate }: HostPageProps<'mail'>) {
   const memory = memoryOf(accountScope)
   const leave = useLeaveGuard()
   const [now, setNow] = useState(() => new Date())
@@ -34,12 +34,10 @@ function MailHostPage({ domains, accountScope, signedIn, platform, back, showToa
   useEffect(() => { go.current = navigate }, [navigate])
   const controller = useMemo(() => createMailController({
     api: domains.mail, memory, leave,
-    pasteKeys: platform === 'macos' ? '⌘V' : 'Ctrl+V',
-    readClipboard: () => navigator.clipboard.readText(),
     writeClipboard: (text) => navigator.clipboard.writeText(text),
     notify: showToast,
     openRecharge: () => { go.current('recharge') },
-  }), [domains, memory, leave, platform, showToast])
+  }), [domains, memory, leave, showToast])
 
   // 旧页离开前收回全局提示里的邮件摘要，登录失效时也不等下一次绘制。
   useLayoutEffect(() => {

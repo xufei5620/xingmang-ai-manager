@@ -1,5 +1,5 @@
 import type {
-  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailRef, MailReplyDraft, MailReport, MailTranslation,
+  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailRef, MailReplyDraft, MailReport, MailTranslation, MailWebPage,
 } from '../../../core/mail-contract'
 
 /** 失败时带一句能直接给客户看的话。 */
@@ -22,9 +22,8 @@ export interface MailActions {
   clearConnectionFailure?(): void
   connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ConnectResult>
   disconnect(mailboxId: string): Promise<ActionResult>
-  readClipboard(): Promise<string>
   /** 打开这家邮箱的网页，地址写死在主进程。 */
-  openWebmail(providerId: MailProviderId, page: 'inbox' | 'credential'): void
+  openWebmail(providerId: MailProviderId, page: MailWebPage): void
   copy(text: string): Promise<boolean>
   setDailyTime(time: string): Promise<unknown>
   setAiFamily(family: MailAiFamily): void

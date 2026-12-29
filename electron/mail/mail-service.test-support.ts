@@ -156,6 +156,8 @@ export interface MailBenchOptions {
 const hostOf: Readonly<Record<string, MailProviderId>> = { 'imap.qq.com': 'qq', 'imap.163.com': 'netease', 'imap.mail.me.com': 'icloud', 'imap.gmail.com': 'gmail' }
 export const addressOf: Readonly<Record<MailProviderId, string>> = { qq: 'lin@qq.com', netease: 'lin@163.com', icloud: 'lin@icloud.com', gmail: 'lin@gmail.com' }
 export const credential = 'abcdefghijklmnop'
+/** 苹果那边只认自己给出的样子，中间带横线。 */
+const appleCredential = 'abcd-efgh-ijkl-mnop'
 
 export interface MailBench {
   readonly service: MailService
@@ -208,7 +210,7 @@ export function nextRequestId(): string {
 export async function createMailBench(options: MailBenchOptions = {}): Promise<MailBench> {
   const model = createFakeModel()
   const disk = options.disk ?? createFakeDisk()
-  const servers = Object.fromEntries((['qq', 'netease', 'icloud', 'gmail'] as const).map((id) => [id, options.servers?.[id] ?? createFakeMailbox({ mails: [], credential })])) as Record<MailProviderId, FakeMailbox>
+  const servers = Object.fromEntries((['qq', 'netease', 'icloud', 'gmail'] as const).map((id) => [id, options.servers?.[id] ?? createFakeMailbox({ mails: [], credential: id === 'icloud' ? appleCredential : credential })])) as Record<MailProviderId, FakeMailbox>
   const timers = new Set<FakeTimer>()
   const events: MailEvent[] = []
   const notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[] = []

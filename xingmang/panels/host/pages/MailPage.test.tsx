@@ -57,16 +57,15 @@ function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } =
   const toasts: ToastMessage[] = []
   let visible: ToastLine['shown']
   const queue = createToastQueue((message) => { visible = message })
-  const readClipboard = vi.fn(async () => 'abcdefghijklmnop')
   const openRecharge = vi.fn()
   const leave = vi.fn((open: () => void) => open())
   const controller = createMailController({
-    api: { ...api, subscribe } as unknown as MailApi, memory, leave, pasteKeys: 'Ctrl+V', readClipboard, writeClipboard: async () => undefined,
+    api: { ...api, subscribe } as unknown as MailApi, memory, leave, writeClipboard: async () => undefined,
     notify: (message) => { toasts.push(message); queue.show(message) }, openRecharge,
   })
   const stop = controller.start()
   return {
-    controller, memory, toasts, readClipboard, stop, leave,
+    controller, memory, toasts, stop, leave,
     dismiss() {
       const message = visible
       if (message) queue.dismiss(message.key)
@@ -601,12 +600,14 @@ describe('mail controller', () => {
     expect(fixture.controller.getSnapshot().body?.translation).toEqual(miaTranslation)
   })
 
-  it('points to the keyboard when the clipboard cannot be read', async () => {
-    const fixture = createFixture()
-    expect(await fixture.controller.actions.readClipboard()).toBe('abcdefghijklmnop')
-    fixture.readClipboard.mockRejectedValueOnce(new Error('denied'))
-    expect(await fixture.controller.actions.readClipboard()).toBe('')
-    expect(fixture.toasts).toEqual([{ text: '请按 Ctrl+V 粘贴' }])
+  it('offers no clipboard reader and forwards only the requested site and page', async () => {
+    const openWebmail = vi.fn(async () => ok(null))
+    const fixture = createFixture({ openWebmail })
+    await fixture.settle()
+    expect(fixture.controller.actions).not.toHaveProperty('readClipboard')
+    fixture.controller.actions.openWebmail('netease', 'credential-yeah')
+    expect(openWebmail.mock.calls).toEqual([[{ providerId: 'netease', page: 'credential-yeah' }]])
+    expect(fixture.toasts).toEqual([])
   })
 
   it('tells about a reminder once, also one that came while the page was closed', async () => {

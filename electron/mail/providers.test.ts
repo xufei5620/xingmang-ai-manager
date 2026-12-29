@@ -48,12 +48,16 @@ describe('fixed mail servers', () => {
 describe('what the customer typed', () => {
   it('normalizes addresses and refuses anything that could break out of a command', () => {
     expect(normalizeMailAddress('  Lin@QQ.com ')).toBe('lin@qq.com')
+    expect(normalizeMailAddress(' \u200bLin\u200c@QQ.co\u200dm\ufeff ')).toBe('lin@qq.com')
     for (const value of ['', 'lin', 'lin@qq', 'a b@qq.com', 'a@qq.com\r\nX', '"a"@qq.com', `${'a'.repeat(250)}@qq.com`]) expect(normalizeMailAddress(value), value).toBeNull()
   })
 
   it('takes app passwords the way the providers show them', () => {
     expect(normalizeMailCredential('abcd efgh ijkl mnop')).toBe('abcdefghijklmnop')
-    expect(normalizeMailCredential(' abcd-efgh-ijkl-mnop ')).toBe('abcd-efgh-ijkl-mnop')
+    expect(normalizeMailCredential(' abcd-efgh-ijkl-mnop ')).toBe('abcdefghijklmnop')
+    for (const typed of ['abcd-efgh-ijkl-mnop', 'abcdefghijklmnop', 'abcd efgh ijkl mnop']) expect(normalizeMailCredential(typed, 'icloud')).toBe('abcd-efgh-ijkl-mnop')
+    expect(normalizeMailCredential('abcd-efgh-ijkl-mnop', 'gmail')).toBe('abcdefghijklmnop')
+    expect(normalizeMailCredential('---abc---')).toBeNull()
     for (const value of ['', 'abc', 'abc de', '授权码授权码', 'abcdef\r\n', 'a'.repeat(65)].slice(0, 4)) expect(normalizeMailCredential(value)).toBeNull()
     expect(normalizeMailCredential('a'.repeat(65))).toBeNull()
   })
@@ -64,7 +68,10 @@ describe('what the customer typed', () => {
       const copied = `${extra}abcd${extra}efgh${extra}ijkl${extra}mnop${extra}`
       expect(normalizeMailCredential(copied), JSON.stringify(extra)).toBe('abcdefghijklmnop')
     }
-    expect(normalizeMailCredential('abcd-efgh\u3000-ijkl -mnop\n')).toBe('abcd-efgh-ijkl-mnop')
+    expect(normalizeMailCredential('abcd-efgh\u3000-ijkl -mnop\n')).toBe('abcdefghijklmnop')
+    fc.assert(fc.property(fc.array(fc.constantFrom(' ', '-', '\u3000', '\u200b', '\n')), (separators) => {
+      expect(normalizeMailCredential(['abcd', 'efgh', 'ijkl', 'mnop'].join(separators.join('')))).toBe('abcdefghijklmnop')
+    }))
   })
 
   it('tries the short iCloud name first', () => {

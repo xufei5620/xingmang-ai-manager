@@ -7,7 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import { useLeaveGuard } from '../shared/unsaved-text'
-import { mailProviderIds, mailProviderNames, showTime, stepDailyTime } from './mail-view'
+import { credentialGuides, mailboxName, mailProviderIds, mailProviderNames, outlookNotice, showTime, stepDailyTime, supportedMailSuffixes } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
@@ -23,12 +23,12 @@ interface MailSettingsProps {
 
 /** 断开就找不回来了，先问一句，停在“取消”上。 */
 export function DisconnectDialog({ mailbox, last, onCancel, onConfirm }: { mailbox: MailboxSummary; last: boolean; onCancel(): void; onConfirm(): void }) {
-  const name = mailProviderNames[mailbox.providerId]
+  const name = mailboxName(mailbox.providerId, mailbox.maskedAddress)
   const gap = /^[A-Za-z]/.test(name) ? ' ' : ''
   return (
     <Dialog label={`断开${gap}${name}`} width={420} className="mail-confirm" onClose={onCancel}>
       <h2>断开{gap}{name}？</h2>
-      <p>将删除 {mailbox.maskedAddress} 的授权码，以及本机保存的邮件、汇报内容和提醒，无法恢复。邮箱里的邮件不受影响。{last && '这是最后一个邮箱，断开后每日汇报将关闭。'}</p>
+      <p>将删除 {mailbox.maskedAddress} 的{credentialGuides[mailbox.providerId].credentialName}，以及本机保存的邮件、汇报内容和提醒，无法恢复。邮箱里的邮件不受影响。{last && '这是最后一个邮箱，断开后每日汇报将关闭。'}</p>
       <div><Button data-autofocus onClick={onCancel}>取消</Button><Button variant="danger" onClick={onConfirm}>断开</Button></div>
     </Dialog>
   )
@@ -43,13 +43,13 @@ export function MailSettings({ data, actions, onView, notify }: MailSettingsProp
   const unconnected = mailProviderIds.filter((id) => !mailboxes.some(({ providerId }) => providerId === id))
   const model = aiOptions.find(({ family }) => family === settings.aiFamily)
   const asked = mailboxes.find(({ mailboxId }) => mailboxId === leaving)
-  async function disconnect({ mailboxId, providerId }: MailboxSummary) {
+  async function disconnect({ mailboxId, providerId, maskedAddress }: MailboxSummary) {
     setLeaving(undefined)
     setDisconnecting(mailboxId)
-    const name = mailProviderNames[providerId]
+    const name = mailboxName(providerId, maskedAddress)
     const result = await actions.disconnect(mailboxId)
     setDisconnecting(undefined)
-    notify({ text: result.error ?? `已断开${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}，授权码和本地邮件已删除` })
+    notify({ text: result.error ?? `已断开${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}，${credentialGuides[providerId].credentialName}和本地邮件已删除` })
   }
   return (
     <>
@@ -64,7 +64,11 @@ export function MailSettings({ data, actions, onView, notify }: MailSettingsProp
                 {mailboxes.map(({ mailboxId, providerId, maskedAddress, health }) => (
                   <div key={mailboxId}>
                     <MailLogo providerId={providerId} size={28} />
-                    <span className="mail-row-text"><b>{mailProviderNames[providerId]}</b><small className={health === 'ok' ? undefined : 'failed'}>{health === 'ok' ? maskedAddress : health === 'credential-invalid' ? '授权码已失效' : '暂时无法连接'}</small></span>
+                    <span className="mail-row-text">
+                      <b>{mailboxName(providerId, maskedAddress)}</b>
+                      <small>{maskedAddress}</small>
+                      {health !== 'ok' && <small className="failed">{health === 'credential-invalid' ? `${credentialGuides[providerId].credentialName}已失效` : '暂时无法连接'}</small>}
+                    </span>
                     {health === 'credential-invalid' && <Button onClick={() => onView({ screen: 'setup', step: 'credential', providerId, mailboxId, from: 'settings' })}>重新连接</Button>}
                     <Button variant="quiet" disabled={disconnecting !== undefined} onClick={() => mailboxes.length === 1 ? leave(() => setLeaving(mailboxId)) : setLeaving(mailboxId)}>断开</Button>
                   </div>
@@ -72,7 +76,8 @@ export function MailSettings({ data, actions, onView, notify }: MailSettingsProp
                 {unconnected.length > 0 && (
                   <div className="mail-add">
                     <span>添加邮箱</span>
-                    {unconnected.map((providerId) => <Button key={providerId} onClick={() => onView({ screen: 'setup', step: 'credential', providerId, from: 'settings' })}><MailLogo providerId={providerId} size={18} />{mailProviderNames[providerId]}</Button>)}
+                    {unconnected.map((providerId) => <Button key={providerId} title={supportedMailSuffixes(providerId)} onClick={() => onView({ screen: 'setup', step: 'credential', providerId, from: 'settings' })}><MailLogo providerId={providerId} size={18} />{mailProviderNames[providerId]}{providerId === 'netease' && ' / 126 / yeah'}</Button>)}
+                    <small>{outlookNotice}</small>
                   </div>
                 )}
               </div>

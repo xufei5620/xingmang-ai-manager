@@ -339,6 +339,25 @@ describe('mail runtime', () => {
     expect(fixture.events.at(-1)?.sessionRevision).toBe(9)
   })
 
+  it.each([
+    ['163.com', 'credential', 'https://mail.163.com/'],
+    ['126.com', 'credential-126', 'https://mail.126.com/'],
+    ['yeah.net', 'credential-yeah', 'https://mail.yeah.net/'],
+  ] as const)('opens the matching setup and connected inbox for %s', async (suffix, page, url) => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    unwrap(await service.openWebmail({ providerId: 'netease', page }))
+    unwrap(await service.connectMailbox({ providerId: 'netease', address: `lin@${suffix.toUpperCase()}`, credential }))
+    unwrap(await service.openWebmail({ providerId: 'netease', page: 'inbox' }))
+    expect(fixture.openExternal.mock.calls).toEqual([[url], [url]])
+  })
+
+  it('opens Google account security separately from creating an app password', async () => {
+    const fixture = await createFixture()
+    for (const page of ['two-step', 'credential'] as const) unwrap(await fixture.runtime.service.openWebmail({ providerId: 'gmail', page }))
+    expect(fixture.openExternal.mock.calls).toEqual([['https://myaccount.google.com/security'], ['https://myaccount.google.com/apppasswords']])
+  })
+
   it('opens only the pages on its own list', async () => {
     const fixture = await createFixture()
     unwrap(await fixture.runtime.service.openWebmail({ providerId: 'qq', page: 'credential' }))

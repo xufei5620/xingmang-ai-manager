@@ -8,6 +8,18 @@ import {
 const today = localDate(mailNow)
 
 describe('credentialGuides', () => {
+  it('explains existing access and the prerequisites for app passwords in order', () => {
+    const words = (id: keyof typeof credentialGuides) => credentialGuides[id].steps.map(({ title, note }) => title + (note ?? '')).join()
+    expect(words('qq')).toContain('生成授权码')
+    expect(words('netease')).toContain('新增授权密码')
+    expect(credentialGuides.gmail.steps[0]?.title).toContain('两步验证')
+    expect(words('gmail')).toContain('16 位应用专用密码')
+    expect(words('gmail')).not.toContain('授权码')
+    expect(credentialGuides.icloud.steps[0]?.title).toContain('双重认证')
+    expect(words('icloud')).toContain('@icloud.com')
+    expect(words('icloud')).toContain('登录和安全')
+  })
+
   it('says in words everything the picture shows, because small windows leave the picture out', () => {
     for (const providerId of mailProviderIds) {
       const { steps, picture } = credentialGuides[providerId]
