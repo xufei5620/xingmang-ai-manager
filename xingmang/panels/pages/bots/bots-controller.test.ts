@@ -611,6 +611,16 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: null })
   })
 
+  it('updates the open draft when the same revision gains an available AI after reconnecting', async () => {
+    const unavailable = { ...allowedDraft, aiOptions: allowedDraft.aiOptions.map((option) => ({ ...option, available: false })) }
+    const { controller, emit, calls } = setUp({}, unavailable, [])
+    await settle()
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: unavailable })
+    emit({ type: 'overview-changed', sessionRevision: 2, overview: { ...overview, companions: [], draft: allowedDraft } })
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: allowedDraft })
+    expect(calls).toEqual([])
+  })
+
   it('shows an unfinished draft right away only when there is no other way to reach it', async () => {
     const first = setUp({}, allowedDraft, [])
     await settle()

@@ -66,7 +66,7 @@ function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[
   return [material('前面几项的结果', lines.join('\n')), ...answerMaterials(earlier)]
 }
 
-function describeTask(team: StoredTeamwork, task: StoredTask): string {
+function describeTask(team: StoredTeamwork, task: StoredTask, includeEarlier = true): string {
   const { plan } = task
   return [
     `任务：${plan.title}`,
@@ -75,7 +75,7 @@ function describeTask(team: StoredTeamwork, task: StoredTask): string {
     ...plan.reads.length > 0 ? [`会用到的文件：${plan.reads.join('、')}`] : [],
     plan.writes.length > 0 ? `要新建或修改的文件：${plan.writes.map(({ relative }) => relative).join('、')}` : '',
     ...task.notes.length > 0 ? [material('客户后来补充的', task.notes.join('\n'))] : [],
-    ...describeEarlierResults(team, task),
+    ...includeEarlier ? describeEarlierResults(team, task) : [],
     material('整件事的由来', team.request),
   ].filter(Boolean).join('\n\n')
 }
@@ -107,15 +107,20 @@ export interface WorkPrompt {
 }
 
 /** fresh：新开的对话，前面聊过什么都不知道，要把来龙去脉带全。 */
-export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean): WorkPrompt {
+export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean, includeAssignment: boolean): WorkPrompt {
   const started = purpose !== 'work'
   // 退回或追问要改的是上一版成品；中断续做才用还没写完的片段。
   const previous = fresh && (purpose === 'rework' || purpose === 'note') && task.resultText
   const carried = fresh && started && !previous ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
-  if (fresh || purpose === 'work') parts.push(describeTask(team, task), workRules)
-  // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
-  else parts.push(...describeEarlierResults(team, task))
+  if (fresh || includeAssignment || purpose === 'work') {
+    // 原对话已经有回答时，续做只补本项要求。换人、重开或不确定有没有收到原任务时仍交齐前置结果。
+    const hasContext = !fresh && purpose === 'continue' && !!task.lastText
+    parts.push(describeTask(team, task, !hasContext), workRules)
+  } else {
+    // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
+    parts.push(...describeEarlierResults(team, task))
+  }
   if (fresh && started) {
     parts.push(task.changed.length > 0
       ? `这一项之前已经做过一部分，改过这些文件：${task.changed.join('、')}。先看它们现在什么样，接着做，不要从头再来。`
@@ -124,7 +129,7 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   if (previous) parts.push(...answerMaterials([task]))
   if (carried?.text) parts.push(material('之前做到哪里', carried.text))
   if (purpose === 'continue' && !fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
-  if (purpose === 'continue' && fresh && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
+  if (purpose === 'continue' && (fresh || includeAssignment) && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
   if (purpose === 'note') parts.push(material('客户后来补充的', task.notes.join('\n')), '请按客户补充的调整，其余的不要动。')
   parts.push(describeResultFormat(task, blockId))
