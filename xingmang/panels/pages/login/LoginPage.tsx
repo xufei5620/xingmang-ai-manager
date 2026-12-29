@@ -137,7 +137,7 @@ export function LoginPage(props: LoginPageProps) {
   const signInDraftRef = useRef<{ readonly identifier: string; readonly savedPassword: boolean; readonly savedPasswordCleared: boolean } | null>(null)
   const submittingForm = Boolean(props.submitting || busyAction === 'submit')
   const verifyingOtp = step === 'code' && Boolean(props.verifyingCode || busyAction === 'verify')
-  const canRetryCode = step === 'code' && code.length === 6 && error?.action?.kind === 'network-settings'
+  const canRetryCode = step === 'code' && code.length === 6 && keepVerificationCode(error)
   const resendingCode = busyAction === 'resend'
   const skippingSetPassword = busyAction === 'skip'
   const busy = Boolean(submittingForm || verifyingOtp || busyAction !== null)
@@ -145,6 +145,10 @@ export function LoginPage(props: LoginPageProps) {
   const signingIn = busyAction === 'saved-account'
     || (verifyingOtp && codePurpose === '2fa')
     || (submittingForm && ((step === 'in' && mode === 'pwd') || step === 'bak' || step === 'new' || step === 'lnk' || step === 'npw'))
+
+  function keepVerificationCode(failure: LoginErrorState | null | undefined) {
+    return failure?.action?.kind === 'network-settings' || (codePurpose === '2fa' && failure?.highlightBox === false)
+  }
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
@@ -531,14 +535,14 @@ export function LoginPage(props: LoginPageProps) {
     readonly action: LoginBusyAction
     readonly field?: Exclude<LoginFieldId, 'iv'>
     readonly clearErrorBefore?: boolean
-    readonly clearCodeOnFailure?: boolean
     readonly clearCodeWhenNoError?: boolean
     readonly focusOnFailure?: LoginFieldId
     readonly run?: () => LoginActionResult | Promise<LoginActionResult | 'cancelled'>
   }) {
     if (inFlightGenerationRef.current !== null || busy) return
+    const clearUnconfirmedCode = options.action === 'verify' && codePurpose !== '2fa'
     if (!options.run) {
-      if (options.clearCodeOnFailure) setCode('')
+      if (clearUnconfirmedCode) setCode('')
       surfaceCallbackFailure(resolveCallbackFailureMessage(), options.field)
       if (options.focusOnFailure) focusField(options.focusOnFailure)
       return
@@ -552,19 +556,19 @@ export function LoginPage(props: LoginPageProps) {
       if (generation !== requestGenerationRef.current || hostResult === 'cancelled') return
       if (isEmptyActionResult(hostResult)) {
         if (hostResult?.clearSavedPassword) clearSavedPasswordState(true)
-        if (options.clearCodeOnFailure) setCode('')
+        if (clearUnconfirmedCode) setCode('')
         surfaceCallbackFailure(requestFailureMessage, options.field)
         if (options.focusOnFailure) focusField(options.focusOnFailure)
         return
       }
       if (options.clearCodeWhenNoError && !hostResult.error) setCode('')
-      // 网络失败不等于验错了。保留这次输入，等客户自己决定是否重新提交。
-      if (options.clearCodeOnFailure && hostResult.error && hostResult.error.action?.kind !== 'network-settings') setCode('')
+      // 只有输入本身有错才清空。服务忙或没收到答复时等客户决定是否重试。
+      if (options.action === 'verify' && hostResult.error && !keepVerificationCode(hostResult.error)) setCode('')
       applyResult(hostResult)
     } catch {
       if (generation !== requestGenerationRef.current) return
       const message = resolveCallbackFailureMessage()
-      if (options.clearCodeOnFailure && message !== offlineFailureMessage) setCode('')
+      if (clearUnconfirmedCode && message !== offlineFailureMessage) setCode('')
       surfaceCallbackFailure(message, options.field)
       if (options.focusOnFailure) focusField(options.focusOnFailure)
     } finally {
@@ -623,7 +627,6 @@ export function LoginPage(props: LoginPageProps) {
       action: 'verify',
       field: 'c6',
       clearErrorBefore: true,
-      clearCodeOnFailure: true,
       focusOnFailure: 'c6',
       run: onVerifyCode ? () => onVerifyCode(nextCode, purpose) : undefined,
     })
@@ -706,7 +709,7 @@ export function LoginPage(props: LoginPageProps) {
 
   function handleFormKeyDown(event: KeyboardEvent<HTMLFormElement>) {
     updateCapsFromEvent(event)
-    // 网络失败可能在松开回车前就返回，不能把长按产生的重复按键当作又一次重试。
+    // 失败可能在松开回车前就返回，不能把长按产生的重复按键当作又一次重试。
     if (event.key === 'Enter' && (isImeComposing(event) || event.repeat)) {
       event.preventDefault()
     }

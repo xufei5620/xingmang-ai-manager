@@ -57,7 +57,12 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
       nextStep: 'in', nextMode: 'pwd', codePurpose: '', focusField: 'pwd',
       error: { message: result.error.customerMessage, field: 'pwd', highlightBox: false, problemCode: result.error.problemCode },
     }
-    return describeFailure(result.error, field)
+    const failure = describeFailure(result.error, field)
+    // 登录或账号不匹配也可能在最后一步才被拒绝，不能当成这六位数填错。
+    if (field === 'c6' && result.error.code !== 'TWO_FACTOR_INVALID_CODE' && failure.error) {
+      return { error: { ...failure.error, highlightBox: false } }
+    }
+    return failure
   }
 
   async function sendCode(email: string, purpose: 'register' | 'reset') {
