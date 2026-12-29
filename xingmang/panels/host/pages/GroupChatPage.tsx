@@ -77,6 +77,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onRespond={(groupId, providerId, response) => void store.respond(groupId, providerId, response)}
       onSelectVersion={(groupId, version) => void store.selectVersion(groupId, version)}
       onPreviewAdoption={(groupId, version, destination) => void store.previewAdoption(groupId, version, destination)}
+      onDropAdoptionPreview={store.dropAdoptionPreview}
       onBrowseDestination={(groupId, version) => void store.browseDestination(groupId, version)}
       onAdopt={(input) => void store.adopt(input)}
       onUndo={(groupId, notice) => void store.undo(groupId, notice)}

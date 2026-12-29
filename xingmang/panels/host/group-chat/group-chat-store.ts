@@ -14,7 +14,7 @@ import type { ChatInteractiveResponseInput, ChatMessageAttachmentInput } from '.
 import type { UiAccountLease, UiResult } from '../../../core/common'
 import type { ComposerAttachment } from '../../pages/home/types'
 import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts, UndoNotice } from '../../pages/group-chat/types'
-import { listUnrestored, needsRoundRead, toUndoNotice } from '../../pages/group-chat/group-chat-state'
+import { listUnrestored, needsRoundRead, toUndoNotice, versionLabel } from '../../pages/group-chat/group-chat-state'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
 import { createObservable, type Observable } from '../observable'
@@ -97,6 +97,8 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   respond(groupId: string, providerId: string, response: ChatInteractiveResponseInput): Promise<void>
   selectVersion(groupId: string, version: GroupChatVersionRef): Promise<void>
   previewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Destination): Promise<void>
+  /** 清单还没读出来就切到了这一家的别的版本：刚才点的采用不算了。 */
+  dropAdoptionPreview(groupId: string, providerId: string): void
   browseDestination(groupId: string, version: GroupChatVersionRef): Promise<void>
   adopt(input: GroupChatAdoptInput): Promise<void>
   /** 菜单和通知只打开清单。有横条的重试只处理上次没完成的那一笔。 */
@@ -180,6 +182,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   let blocking = 0
   /** 弹窗里那份预览要写到哪里。过期了重看一遍时还写那里。 */
   let previewDestination: Parameters<GroupChatStore['previewAdoption']>[2]
+  /** 每个群聊最后点的是采用哪一版。清单还在读时又点了别的一版，要以后点的为准。 */
+  const wantedPreviews = new Map<string, { readonly version: GroupChatVersionRef; readonly destination?: Destination }>()
   /** 这次打开以后要过的预览、文件清单和回复，一样只要一次。 */
   const asked = new Set<string>()
   let visit = 0
@@ -619,17 +623,41 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (result) place(result.data)
     }),
 
-    selectVersion: (groupId, version) => once(`select/${groupId}`, async () => {
-      const result = await ask(() => domain.selectVersion({ groupId, ...version }), '切换失败，请重试')
-      if (result) place(result.data)
-    }),
+    selectVersion: (groupId, version) => {
+      api.dropAdoptionPreview(groupId, version.providerId)
+      return once(`select/${groupId}`, async () => {
+        const result = await ask(() => domain.selectVersion({ groupId, ...version }), '切换失败，请重试')
+        if (result) place(result.data)
+      })
+    },
 
-    previewAdoption: (groupId, version, destination) => once(`preview/${groupId}`, async () => {
-      const result = await ask(() => domain.previewAdoption({ groupId, ...version, ...(destination ? { destination } : {}) }), '文件读取失败，请重试')
-      if (!result) return
-      previewDestination = destination
-      set({ dialog: { kind: 'adopt', preview: result.data } })
-    }),
+    async previewAdoption(groupId, version, destination) {
+      if (disposed) return
+      const waiting = wantedPreviews.get(groupId)
+      // 同一版连点几下只读一次。
+      if (waiting && JSON.stringify(waiting) === JSON.stringify({ version, destination })) return
+      wantedPreviews.set(groupId, { version, destination })
+      await once(`preview/${groupId}`, async () => {
+        for (let wanted = wantedPreviews.get(groupId); wanted && !disposed; wanted = wantedPreviews.get(groupId)) {
+          const asking = wanted
+          const result = await ask(
+            () => domain.previewAdoption({ groupId, ...asking.version, ...(asking.destination ? { destination: asking.destination } : {}) }),
+            '文件读取失败，请重试',
+            () => wantedPreviews.get(groupId) !== asking,
+          )
+          // 读的时候又点了别的一版：这份清单不给看，接着读后点的那一版。
+          if (wantedPreviews.get(groupId) !== asking) continue
+          wantedPreviews.delete(groupId)
+          if (!result) return
+          previewDestination = asking.destination
+          set({ dialog: { kind: 'adopt', preview: result.data } })
+        }
+      })
+    },
+
+    dropAdoptionPreview(groupId, providerId) {
+      if (wantedPreviews.get(groupId)?.version.providerId === providerId) wantedPreviews.delete(groupId)
+    },
 
     browseDestination: (groupId, version) => once('choose-folder', async () => {
       const folderId = await chooseFolder()
@@ -657,7 +685,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       place(result.data)
       set({ dialog: null })
       const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
-      const text = `已将 ${name} 的版本保存到“${folderName}”`
+      const text = `已将 ${name} 的${versionLabel(result.data, { providerId, version })}保存到“${folderName}”`
       const afterAdoption = result.data.adoption?.stopOthersId
       const undo = () => void api.undo(groupId)
       if (afterAdoption) {

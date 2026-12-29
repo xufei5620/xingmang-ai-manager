@@ -329,6 +329,12 @@ export function adoptLabel(group: GroupChatView, member: GroupChatMemberView): s
   return group.adoption?.providerId === member.providerId ? '采用新版本' : '采用此版本'
 }
 
+/** 确认写入时说的是哪一版。这一家只做过一版的不写第几版。 */
+export function versionLabel(group: Pick<GroupChatView, 'members'> | undefined, { providerId, version }: GroupChatVersionRef): string {
+  const versions = group?.members.find((member) => member.providerId === providerId)?.versions ?? []
+  return versions.length > 1 ? `第 ${version} 版` : '版本'
+}
+
 export function isAdopted({ adoption }: GroupChatView, { providerId, currentVersion }: GroupChatMemberView): boolean {
   return adoption?.providerId === providerId && adoption.version === currentVersion
 }

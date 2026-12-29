@@ -737,6 +737,83 @@ describe('the group chat page on real data', () => {
     expect(live.getState().dialog).toBeNull()
   })
 
+  describe('when the list of files is still being read', () => {
+    const second = { providerId: 'codex', version: 2 }
+    type Asked = { readonly input: { providerId: string; version: number }; answer(result: unknown): void }
+    async function openReading() {
+      const asked: Asked[] = []
+      const previewAdoption = vi.fn((input: Asked['input']) => new Promise((resolve) => asked.push({ input, answer: resolve })))
+      const listOf = ({ providerId, version }: Asked['input']) => ok({ ...mockGroupChatAdoptionPreview, groupId: group.groupId, providerId, version, previewId: `${providerId}-${version}` })
+      const live = await open(createDomain({ previewAdoption, selectVersion: async () => ok(group) }).domain)
+      return { live, asked, previewAdoption, listOf }
+    }
+
+    it.each([[ref, second], [second, ref]])('shows the version adopted last, not the one still being read: %o then %o', async (first, last) => {
+      const { live, asked, listOf } = await openReading()
+      const reading = live.previewAdoption(group.groupId, first)
+      void live.previewAdoption(group.groupId, last)
+      void live.previewAdoption(group.groupId, last)
+      asked[0]?.answer(listOf(first))
+      await nextTask()
+      expect(live.getState().dialog).toBeNull()
+      expect(asked.map(({ input }) => input.version)).toEqual([first.version, last.version])
+      asked[1]?.answer(listOf(last))
+      await reading
+      expect(live.getState().dialog).toMatchObject({ kind: 'adopt', preview: last })
+      expect(asked).toHaveLength(2)
+    })
+
+    it('says nothing about a list that could not be read once another version was adopted', async () => {
+      const { live, asked, listOf } = await openReading()
+      const reading = live.previewAdoption(group.groupId, second)
+      void live.previewAdoption(group.groupId, ref)
+      asked[0]?.answer(failed('FOLDER_UNAVAILABLE'))
+      await nextTask()
+      asked[1]?.answer(listOf(ref))
+      await reading
+      expect(toasts).toEqual([])
+      expect(live.getState().dialog).toMatchObject({ kind: 'adopt', preview: ref })
+    })
+
+    it('drops the list when the customer switches to another version of the same AI', async () => {
+      const { live, asked, listOf, previewAdoption } = await openReading()
+      const reading = live.previewAdoption(group.groupId, second)
+      live.dropAdoptionPreview(group.groupId, 'claude')
+      await live.selectVersion(group.groupId, ref)
+      asked[0]?.answer(listOf(second))
+      await reading
+      expect(live.getState()).toMatchObject({ dialog: null, busy: false })
+      // 再点采用照常重新读。
+      const again = live.previewAdoption(group.groupId, second)
+      asked[1]?.answer(listOf(second))
+      await again
+      expect(previewAdoption).toHaveBeenCalledTimes(2)
+      expect(live.getState().dialog).toMatchObject({ kind: 'adopt', preview: second })
+    })
+
+    it('reads a version only once however often it is clicked', async () => {
+      const { live, asked, listOf } = await openReading()
+      const reading = live.previewAdoption(group.groupId, ref)
+      await Promise.all([live.previewAdoption(group.groupId, ref), live.previewAdoption(group.groupId, ref)])
+      asked[0]?.answer(listOf(ref))
+      await reading
+      expect(asked).toHaveLength(1)
+    })
+  })
+
+  it('names the version in the notice when that AI made several', async () => {
+    const codex = createMockGroupChatMember('codex')
+    const [made] = codex.versions
+    if (!made) throw new Error('the sample has no version')
+    const several = { ...codex, versions: [{ ...made, number: 1 }, { ...made, number: 2 }] }
+    const live = await open(createDomain({
+      previewAdoption: async () => ok({ ...mockGroupChatAdoptionPreview, groupId: group.groupId, ...ref }), adopt: async () => ok(later({ adoption: ref, members: [several] })),
+    }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    expect(toasts.at(-1)?.text).toBe('已将 Codex 的第 1 版保存到“花店”')
+  })
+
   it('gives the next continue a new number even when the page was left before the last answer', async () => {
     let accept: (result: unknown) => void = () => undefined
     const resume = vi.fn((_input: { clientRequestId: string }) => new Promise((resolve) => { accept = resolve }))
