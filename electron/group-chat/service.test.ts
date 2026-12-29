@@ -10,9 +10,12 @@ import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
+import { resolvePageFile } from './page-picture'
 import { createGroupChatService, listPreviewPages, memberRequestId, type GroupChatService, type GroupChatServiceOptions } from './service'
 import { GroupChatStore, type StoredGroup } from './store'
 import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
+
+vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
 
 let root: string
 let port: FakeGroupChatPort
@@ -1925,6 +1928,19 @@ describe('page pictures', () => {
     expect(second).toEqual(first)
     expect(draw).toHaveBeenCalledTimes(1)
     expect((await service.getPagePicture({ ...input, device: 'tv' })).ok).toBe(false)
+  })
+
+  it('resolves mixed-case references to the actual names in the base and version before reading', async () => {
+    const loaded: Array<[string | null, string | null]> = []
+    const input = await drawing({ 'index.html': '<img src="img/logo.png">', 'Img/Logo.PNG': 'logo' }, async (request) => {
+      for (const path of ['img/logo.png', 'OLD.CSS', 'other/logo.png']) {
+        const name = resolvePageFile(`https://version.invalid/${path}`, request.hasFile, request.resolveFile)
+        loaded.push([name, name === null ? null : String(await request.readFile(name))])
+      }
+      return { bytes: Buffer.from('ok'), mimeType: 'image/webp', width: 1120, height: 800 }
+    })
+    data(await service.getPagePicture(input))
+    expect(loaded).toEqual([['Img/Logo.PNG', 'logo'], ['old.css', 'body{}'], [null, null]])
   })
 
   it('has no picture for results that are not a page, and tries again after a failure', async () => {

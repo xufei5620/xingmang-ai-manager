@@ -15,6 +15,10 @@ function installSupportHost(restoring) {
     restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang', supportsSavedAccountSwitch: true },
   }
   const listeners = new Set()
+  const windowListeners = new Set()
+  window.requestPage = (page) => {
+    for (const listener of windowListeners) listener({ type: 'page-requested', page, source: 'notification' })
+  }
   window.switchSupportAccount = (userId) => {
     const sessionRevision = session.sessionRevision + 1
     session = { ...session, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { ...session.account, userId, displayName: '示例' + userId } }
@@ -69,7 +73,7 @@ function installSupportHost(restoring) {
     openLink: async (link) => { window.outgoing.push(link); return ok({ opened: true }) },
   })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({ subscribe: (listener) => { windowListeners.add(listener); return () => windowListeners.delete(listener) }, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({
       getSession: async () => ok(restoring ? {
         ...session, authenticated: false, account: null, lease: null,
@@ -163,6 +167,56 @@ export default function register({ check, open, visit }) {
     await page.waitForFunction(() => window.accountCalls.length > 0)
     assert.deepEqual(await page.evaluate(() => window.accountCalls), ['logout'])
   }, { restoring: true })
+
+  checkDraft('a system notification only opens diagnosis after leaving and keeps the support draft', async ({ page, dialog, text, shot, reopen }) => {
+    await text.fill('保留这次说明')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.requestPage('home'))
+    await page.locator('.composer').waitFor()
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.waitFor()
+    await page.evaluate(() => window.requestPage('help'))
+    assert.equal(await page.locator('.composer').count(), 1)
+    await page.evaluate(() => window.switchSupportAccount(7))
+    await relogin.waitFor({ state: 'detached' })
+    await page.keyboard.press('F1')
+    await reopen()
+    assert.equal(await text.inputValue(), '保留这次说明')
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.requestPage('help'))
+    await page.getByRole('button', { name: '返回帮助与客服' }).waitFor()
+    await page.evaluate(() => window.requestPage('home'))
+    await page.locator('.composer').waitFor()
+    await page.keyboard.press('F1')
+    await page.getByRole('button', { name: '提交问题' }).waitFor()
+  })
+
+  checkDraft('a diagnosis notification closes support without discarding the unfinished report', async ({ page, dialog, text, reopen }) => {
+    await text.fill('还要补一步')
+    await page.evaluate(() => window.requestPage('help'))
+    await page.getByRole('button', { name: '返回帮助与客服' }).waitFor()
+    await page.locator('.xm-main').getByText('检测修复', { exact: true }).first().waitFor()
+    assert.equal(await dialog.count(), 0)
+    await page.getByRole('button', { name: '返回帮助与客服' }).click()
+    await reopen()
+    assert.equal(await text.inputValue(), '还要补一步')
+  })
+
+  checkDraft('a superseded notification cannot turn a later help visit into diagnosis', async ({ page, dialog }) => {
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.requestPage('home'))
+    await page.locator('.composer').waitFor()
+    await page.evaluate(() => { window.requestPage('help'); window.requestPage('home') })
+    await page.keyboard.press('F1')
+    const home = page.getByRole('button', { name: '提交问题' })
+    await home.or(page.getByRole('button', { name: '返回帮助与客服' })).first().waitFor()
+    assert.equal(await home.count(), 1)
+  })
 
   checkDraft('support guards a screenshot across pages and stops asking after removal', async ({ page, dialog, text, shot, reopen }) => {
     await text.fill('保存好的文字')

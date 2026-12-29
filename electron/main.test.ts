@@ -10,6 +10,7 @@ import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } f
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
+import { captureNotificationAccount, setNotificationAccount } from './platform/renderer-delivery-bridge'
 import { isRollbackInstall } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
 import { selectQuitUpdate } from './update-install-prompt'
@@ -22,6 +23,54 @@ function mainSource() {
 }
 
 describe('main process window events', () => {
+  it('binds restored accounts and drops balance and spend callbacks that outlive their owner', () => {
+    // 从真正的启动代码取回调，避免引入 main.ts 启动 Electron。
+    const { source } = mainSource()
+    const lifecycle: string[] = []
+    let sync = ''
+    let notify = ''
+    function visit(node: ts.Node): void {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'syncNotificationAccount') sync = node.getText(source)
+      if (ts.isPropertyAssignment(node) && ts.isCallExpression(node.parent.parent)) {
+        const owner = node.parent.parent.expression.getText(source)
+        const name = node.name.getText(source)
+        if (owner === 'createRealmAccountService' && node.initializer.getText(source).includes('syncNotificationAccount()')) lifecycle.push(name)
+        if (owner === 'createBalanceAlerts' && name === 'notify') notify = node.initializer.getText(source)
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(startupCallback(source))
+    let owner: string | null = 'xm:1'
+    let busy = false
+    const publish = vm.runInNewContext(ts.transpileModule(`${sync}\nsyncNotificationAccount`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, {
+      readExternalClientAccountId: () => owner,
+      setNotificationAccount,
+      accounts: { assertReady() { if (busy) throw new Error('busy') } },
+    }) as () => void
+    try {
+      publish()
+      const account = captureNotificationAccount()
+      expect(account).not.toBeNull()
+      const show = vi.fn()
+      const send = vm.runInNewContext(`(${notify})`, { account, hostNotifier: () => show }) as (kind: string, key: string) => void
+      send('balance', 'before')
+      busy = true
+      send('balance', 'switching')
+      expect(captureNotificationAccount()).toBeNull()
+      busy = false
+      publish()
+      expect(captureNotificationAccount()).toBe(account)
+      owner = 'api:1'
+      publish()
+      send('spend', 'late')
+      expect(show.mock.calls).toEqual([[{ activity: 'balance', eventKey: 'before' }]])
+      expect(captureNotificationAccount()?.isCurrent()).toBe(true)
+      expect(lifecycle.sort()).toEqual(['onChanged', 'onTransitionSettled'])
+    } finally {
+      setNotificationAccount(null)
+    }
+  })
+
   it('never sends an IPC event to every open window', () => {
     // 画布跑第三方前端代码，支付窗口是支付商的网页：挨个窗口发，订单号、账号就送到了它们手边（#1069）。
     const broadcasts: string[] = []
@@ -1306,6 +1355,15 @@ describe('main process orca workbench wiring', () => {
 })
 
 describe('main process 1.0 UI shell wiring', () => {
+  it('includes current accessibility settings in the independent crash page URL', () => {
+    const { source } = mainSource()
+    expect(moduleFunction(source, 'resolveUiCrashPageUrl').getText(source)).toContain('setWindowAppearanceQuery(url, initial)')
+    const appearance = moduleFunction(source, 'setWindowAppearanceQuery').getText(source)
+    for (const [setting, flag] of [['largeText', 'largeText'], ['highContrast', 'hc'], ['reducedMotion', 'reducedMotion']]) {
+      expect(appearance).toContain(`if (initial.${setting}) url.searchParams.set('${flag}', '1')`)
+    }
+  })
+
   it('isolates classic IPC handlers, suppresses native titleBarOverlay, and forwards billing lifecycle hooks before payment suspend/resume', () => {
     const sourceText = readMainWiringSource()
     expect(sourceText).toContain("uiShell.activeUi === 'classic'\n      ? registerIpcHandlers(")

@@ -448,16 +448,33 @@ export function appendSafeUtf8FileSync(
   }
 }
 
+// A retry must not delete or move another writer's replacement, even if it
+// too is a single-link regular file. False means there is no longer a file.
+export function createUnchangedFileCheck(filePath: string, label: string): () => boolean {
+  let original: fs.BigIntStats | undefined
+  return () => {
+    if (!assertSafeDataFile(filePath, label)) return false
+    const current = fs.lstatSync(filePath, { bigint: true })
+    if (original && !sameFileSnapshot(original, current)) throw new Error(`${label}在重试前发生变化`)
+    original = current
+    return true
+  }
+}
+
 export async function removeSafeDataFile(requestedPath: string, label: string): Promise<void> {
   const filePath = resolveRelocatedPath(requestedPath)
-  if (!assertSafeDataFile(filePath, label)) return
-  await fs.promises.rm(filePath)
+  const canRemove = createUnchangedFileCheck(filePath, label)
+  await withTransientFileRetry(async () => {
+    if (canRemove()) await fs.promises.rm(filePath)
+  })
 }
 
 export function removeSafeDataFileSync(requestedPath: string, label: string): void {
   const filePath = resolveRelocatedPath(requestedPath)
-  if (!assertSafeDataFile(filePath, label)) return
-  fs.rmSync(filePath)
+  const canRemove = createUnchangedFileCheck(filePath, label)
+  withTransientRetrySync(() => {
+    if (canRemove()) fs.rmSync(filePath)
+  })
 }
 
 export async function writeAtomicSafeUtf8File(
@@ -537,10 +554,19 @@ export async function renameWithTransientRetry(
   targetPath: string,
   beforeAttempt?: () => void | Promise<void>,
 ): Promise<void> {
+  await withTransientFileRetry(() => fs.promises.rename(sourcePath, targetPath), beforeAttempt)
+}
+
+/** Retry a single filesystem operation only. Each attempt must check its paths anew. */
+export async function withTransientFileRetry(
+  action: () => Promise<void>,
+  beforeAttempt?: () => void | Promise<void>,
+): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
-    if (beforeAttempt) await beforeAttempt()
+    const check = beforeAttempt?.()
+    if (check) await check
     try {
-      await fs.promises.rename(sourcePath, targetPath)
+      await action()
       return
     } catch (error) {
       if (!isTransientReplaceError(error) || attempt === replaceAttempts - 1) throw error

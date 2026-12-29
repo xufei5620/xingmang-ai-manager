@@ -2,6 +2,7 @@ import type { BrowserWindow, BrowserWindowConstructorOptions, Session } from 'el
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import { isolatedWindowArguments, isolatedWindowPreload } from '../isolated-window'
+import { createWebFileResolver } from '../work-package'
 import { buildPageAddress, clampPageHeight, createPagePictureMaker, describePageFile, isAllowedPageRequest, resolvePageFile, type PagePictureRequest } from './page-picture'
 
 vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
@@ -36,8 +37,9 @@ function createFakes(measure: () => Promise<unknown> = async () => 900) {
 const request: PagePictureRequest = { page: 'index.html', device: 'desktop', hasFile: (name) => name === 'index.html', readFile: async () => Buffer.from('<p>') }
 
 describe('page addresses', () => {
-  const files = new Set(['index.html', '图片/a b.png', 'shop/index.html', '%2e.txt'])
-  const find = (address: string) => resolvePageFile(address, (name) => files.has(name))
+  const files = new Map(['index.html', '图片/a b.png', 'shop/index.html', '%2e.txt'].map((name) => [name, true] as const))
+  const resolve = createWebFileResolver(files)
+  const find = (address: string) => resolvePageFile(address, (name) => files.has(name), resolve)
 
   it('finds only the files of the version', () => {
     expect(find(buildPageAddress('图片/a b.png'))).toBe('图片/a b.png')
@@ -50,7 +52,17 @@ describe('page addresses', () => {
   })
 
   it('never asks for a name outside the version even when the list would say yes', () => {
-    expect(resolvePageFile('https://version.invalid/..%2f..%2fgroup.json', () => true)).toBeNull()
+    const lookup = vi.fn((name: string) => name)
+    expect(resolvePageFile('https://version.invalid/..%2f..%2fgroup.json', () => true, lookup)).toBeNull()
+    expect(lookup).not.toHaveBeenCalled()
+    expect(resolvePageFile('https://version.invalid/a.png', () => false, () => '../group.json')).toBeNull()
+  })
+
+  it('prefers an exact directory index over a different case variant', () => {
+    const listing = new Map([['Shop/Index.HTML', true], ['shop/index.htm', true]])
+    const lookup = createWebFileResolver(listing)
+    expect(resolvePageFile('https://version.invalid/shop/', (name) => listing.has(name), lookup)).toBe('shop/index.htm')
+    expect(resolvePageFile('https://version.invalid/SHOP/', (name) => listing.has(name), lookup)).toBe('Shop/Index.HTML')
   })
 
   it('lets nothing but the version itself be requested', () => {
@@ -69,6 +81,33 @@ describe('page addresses', () => {
 })
 
 describe('createPagePictureMaker', () => {
+  it('keeps exact snapshot lookups and reports missing scripts for a teamwork preview', async () => {
+    const { maker, handlers } = createFakes()
+    const hasFile = vi.fn((name: string) => name === 'index.html' || name === 'app.js')
+    const readFile = vi.fn(async (name: string) => Buffer.from(name))
+    await maker.draw({ page: 'index.html', device: 'desktop', hasFile, readFile })
+    const get = (name: string) => handlers.get('https')!(new Request(`https://version.invalid/${name}`))
+    expect(await (await get('app.js')).text()).toBe('app.js')
+    expect((await get('APP.js')).status).toBe(404)
+    expect(hasFile).toHaveBeenCalledWith('APP.js')
+    expect(readFile.mock.calls.flat()).toEqual(['index.html', 'app.js'])
+  })
+
+  it('reads only the listed spelling of a unique match and never guesses between case variants', async () => {
+    const { maker, handlers } = createFakes()
+    const files = new Map([['index.html', 'home'], ['Img/Logo.PNG', 'logo'], ['A.js', 'first'], ['a.js', 'second']])
+    const readFile = vi.fn(async (name: string) => Buffer.from(files.get(name)!))
+    await maker.draw({ ...request, hasFile: (name) => files.has(name), resolveFile: createWebFileResolver(files), readFile })
+    const get = (path: string) => handlers.get('https')!(new Request(`https://version.invalid/${path}`))
+    const image = await get('img/logo.png?v=1')
+    expect([image.status, await image.text(), image.headers.get('content-type')]).toEqual([200, 'logo', 'image/png'])
+    expect(await (await get('A.js')).text()).toBe('first')
+    expect(await (await get('a.js')).text()).toBe('second')
+    expect((await get('a.JS')).status).toBe(404)
+    expect((await get('other/logo.png')).status).toBe(404)
+    expect(readFile.mock.calls.flat()).toEqual(['index.html', 'Img/Logo.PNG', 'A.js', 'a.js'])
+  })
+
   it('opens a hidden sandboxed window that gives the page nothing, in a throwaway partition, and closes it', async () => {
     const { maker, session, contents, window, partitions, windowOptions } = createFakes()
     expect(await maker.draw(request)).toMatchObject({ bytes: Buffer.from('picture'), width: 1120, height: 900 })

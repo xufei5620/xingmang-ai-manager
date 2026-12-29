@@ -676,6 +676,20 @@ describe('RuntimeLogStore', () => {
       expect((await store.snapshot()).entries[0].message).toContain('entry-11-')
     })
 
+    it('waits out a locked archive rename before returning from the final write', () => {
+      const store = createStore({ maxFileBytes: 1, archiveCount: 1 })
+      store.writeSynchronouslyFromNowOn()
+      store.log('info', 'test', 'rotation', 'before')
+      const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('busy'), { code: 'EPERM' })
+      })
+      vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out')
+      store.log('info', 'test', 'rotation', 'last')
+      expect(rename).toHaveBeenCalledTimes(2)
+      expect(fs.readFileSync(`${store.filePath}.1`, 'utf8')).toContain('before')
+      expect(fs.readFileSync(store.filePath, 'utf8')).toContain('last')
+    })
+
     it('still refuses a hard-linked log file and keeps the entry for the log page', async () => {
       const store = createStore()
       const victim = path.join(store.directory, 'victim.txt')
@@ -761,6 +775,38 @@ describe('RuntimeLogStore', () => {
     expect(snapshot.total).toBeGreaterThan(1)
     expect(fs.existsSync(`${store.filePath}.1`)).toBe(true)
     expect(fs.existsSync(`${store.filePath}.2`)).toBe(true)
+  })
+
+  it('retries only the blocked rotation step and appends each entry exactly once', async () => {
+    const store = createStore({ maxFileBytes: 1, archiveCount: 2 })
+    writeArchive(store, 1, 'oldest')
+    store.log('info', 'test', 'rotation', 'before')
+    await store.idle()
+    const original = fs.promises.rename.bind(fs.promises)
+    const rename = vi.spyOn(fs.promises, 'rename')
+      .mockImplementationOnce(original)
+      .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    store.log('info', 'test', 'rotation', 'after')
+    const snapshot = await store.snapshot()
+    expect(snapshot.writeFailure).toBeUndefined()
+    expect(snapshot.entries.map((entry) => entry.message)).toEqual(['after', 'before', 'oldest'])
+    expect(rename.mock.calls.map(([from]) => from)).toEqual([`${store.filePath}.1`, store.filePath, store.filePath])
+  })
+
+  it.each(['source', 'destination'])('refuses to overwrite a changed rotation %s during backoff', async (changed) => {
+    const store = createStore({ maxFileBytes: 1, archiveCount: 1 })
+    store.log('info', 'test', 'rotation', 'before')
+    await store.idle()
+    const target = changed === 'source' ? store.filePath : `${store.filePath}.1`
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async () => {
+      if (changed === 'source') fs.renameSync(target, target + '.old')
+      fs.writeFileSync(target, 'keep')
+      throw Object.assign(new Error('busy'), { code: 'EPERM' })
+    })
+    store.log('info', 'test', 'rotation', 'after')
+    expect((await store.snapshot()).writeFailure?.lostEntries).toBe(1)
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(target, 'utf8')).toBe('keep')
   })
 
   it('builds a sanitized feedback report and clears all retained logs', async () => {

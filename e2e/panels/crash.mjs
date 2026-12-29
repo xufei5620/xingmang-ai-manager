@@ -1,10 +1,72 @@
 import assert from 'node:assert/strict'
+import { extname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
+import { createPageErrorCollector } from '../page-errors.mjs'
 
 function focusIsInside(locator) {
   return locator.evaluate((element) => element.contains(document.activeElement))
 }
 
-export default function register({ check, open }) {
+// 预览和正式故障页使用不同的构建配置。只在内存里打包这一页，不能读到主界面或上一次构建的样式。
+async function serveCrashBundle(page) {
+  const { output } = await build({
+    configFile: fileURLToPath(new URL('../../xingmang/panels/vite.crash.config.ts', import.meta.url)),
+    build: { write: false },
+    logLevel: 'error',
+  })
+  const files = new Map(output.map((file) => ['/' + file.fileName, file]))
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' }
+  await page.route('**/*', (route) => {
+    const file = files.get(new URL(route.request().url()).pathname)
+    if (!file) return route.abort()
+    const body = file.type === 'chunk' ? file.code : Buffer.from(file.source)
+    return route.fulfill({ body, contentType: types[extname(file.fileName)] })
+  })
+  // 让“重新加载”一直停在转圈那一步，直接量真实按钮和图标的样式。
+  await page.addInitScript(() => {
+    const ok = async () => ({ ok: true, data: {} })
+    window.xingmangUi = {
+      window: { getState: ok, subscribe() {}, reportReady: ok },
+      recovery: { getInfo: ok, reload: () => new Promise(() => {}) },
+    }
+  })
+}
+
+export default function register({ check, open, visit }) {
+  check('the standalone crash bundle enlarges small text and respects both app and system motion settings', async (shared) => {
+    const errors = createPageErrorCollector()
+    const page = errors.watch(await shared.context().browser().newPage())
+    try {
+      await serveCrashBundle(page)
+      async function read(query, reducedMotion) {
+        await page.emulateMedia({ reducedMotion })
+        await visit(page, '/crash.html?again=1&classic=1' + query, '.xm-crash p')
+        await page.getByRole('button', { name: '重新加载' }).click()
+        return page.locator('.xm-crash .turning').evaluate((spinner) => {
+          const button = getComputedStyle(spinner.closest('button'))
+          return {
+            detail: getComputedStyle(document.querySelector('.xm-crash p')).fontSize,
+            button: button.fontSize,
+            heading: getComputedStyle(document.querySelector('.xm-crash h1')).fontSize,
+            transition: button.transitionProperty,
+            animation: getComputedStyle(spinner).animationName,
+          }
+        })
+      }
+      const normal = await read('', 'no-preference')
+      assert.deepEqual(normal, { detail: '15px', button: '14px', heading: '24px', transition: 'all', animation: 'xm-spin' })
+      const still = { ...normal, transition: 'none', animation: 'none' }
+      assert.deepEqual(await read('', 'reduce'), still)
+      assert.deepEqual(await read('&reducedMotion=1', 'no-preference'), still)
+      assert.deepEqual(await read('&largeText=1', 'no-preference'), { ...normal, detail: '17px', button: '16px' })
+      assert.deepEqual(await read('&largeText=1&reducedMotion=1', 'no-preference'), { ...still, detail: '17px', button: '16px' })
+      errors.assertNone()
+    } finally {
+      await page.close()
+    }
+  })
+
   // 整个界面打不开时换上的那一页，按钮点完就换成别的，用键盘的人不能丢了位置。
   check('the crash page keeps the keyboard where the customer is, through export, asking and going back', async (page) => {
     await open('界面出错4_试用包', '.xm-crash')

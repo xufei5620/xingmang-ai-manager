@@ -12,6 +12,8 @@ import {
   localPathPresentSync,
   readSafeUtf8File,
   readSafeUtf8FileSync,
+  removeSafeDataFile,
+  removeSafeDataFileSync,
   renameWithTransientRetry,
   renameWithTransientRetrySync,
   writeAtomicSafeUtf8File,
@@ -404,6 +406,71 @@ describe('local path presence', () => {
     }) as typeof fs.lstatSync)
     expect(localPathPresentSync(path.join(directory, 'file', 'child', 'grandchild'))).toBe(true)
     expect(localPathPresentSync(path.join(directory, 'missing', 'child'))).toBe(false)
+  })
+})
+
+describe('safe removal under a transient lock', () => {
+  function removalTarget(): string {
+    const target = path.join(temporaryDirectory(), 'state.json')
+    fs.writeFileSync(target, 'old')
+    return target
+  }
+
+  function locked(code: string): NodeJS.ErrnoException {
+    return Object.assign(new Error(code), { code })
+  }
+
+  it('retries just the locked removal and leaves a missing file alone', async () => {
+    const target = removalTarget()
+    const remove = vi.spyOn(fs.promises, 'rm')
+      .mockRejectedValueOnce(locked('EPERM'))
+      .mockRejectedValueOnce(locked('EBUSY'))
+    await removeSafeDataFile(target, '测试文件')
+    expect(fs.existsSync(target)).toBe(false)
+    await removeSafeDataFile(target, '测试文件')
+    expect(remove).toHaveBeenCalledTimes(3)
+  })
+
+  it('rejects a second link added while waiting instead of retrying with stale checks', async () => {
+    const target = removalTarget()
+    const remove = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => {
+      fs.linkSync(target, target + '.link')
+      throw locked('EPERM')
+    })
+    await expect(removeSafeDataFile(target, '测试文件')).rejects.toThrow('单链接普通文件')
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(target, 'utf8')).toBe('old')
+  })
+
+  it('does not remove a different regular file saved during the wait', async () => {
+    const target = removalTarget()
+    const remove = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => {
+      fs.renameSync(target, target + '.old')
+      fs.writeFileSync(target, 'new')
+      throw locked('EBUSY')
+    })
+    await expect(removeSafeDataFile(target, '测试文件')).rejects.toThrow('发生变化')
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(target, 'utf8')).toBe('new')
+  })
+
+  it('propagates a non-transient removal error immediately', async () => {
+    const target = removalTarget()
+    const error = locked('EIO')
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValue(error)
+    await expect(removeSafeDataFile(target, '测试文件')).rejects.toBe(error)
+    expect(remove).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds synchronous removal retries and preserves the final error', () => {
+    const target = removalTarget()
+    const wait = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out')
+    const error = locked('EBUSY')
+    const remove = vi.spyOn(fs, 'rmSync').mockImplementation(() => { throw error })
+    expect(() => removeSafeDataFileSync(target, '测试文件')).toThrow(error)
+    expect(remove).toHaveBeenCalledTimes(5)
+    expect(wait.mock.calls.map((call) => call[3])).toEqual([20, 40, 80, 160])
+    expect(fs.readFileSync(target, 'utf8')).toBe('old')
   })
 })
 

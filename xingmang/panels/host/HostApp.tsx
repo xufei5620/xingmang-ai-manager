@@ -42,12 +42,12 @@ import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
-import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
-import { settingsRequest } from './page-request'
+import { diagnosisRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -74,7 +74,7 @@ import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
-import { hasOpenDialog, runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
+import { hasOpenDialog, runWorkShortcut, useHostShortcuts, watchDialogs, type ShortcutPage } from './shortcuts'
 import { saveBeforeLeaving } from './unsaved-work'
 import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
@@ -133,6 +133,11 @@ function noSubscription() {
   return () => undefined
 }
 
+/** 搜索可以收起，发票和客服有自己的草稿保护。其他弹窗必须先由客户处理。 */
+function pageNoticeBlocked(): boolean {
+  return document.querySelector('.xm-overlay-root [role="alertdialog"], .xm-overlay-root [role="dialog"]:not(.xm-settings, .xm-search, .invoice-dialog, .support-dialog)') !== null
+}
+
 function readEmptyChat() {
   return emptyChatState
 }
@@ -158,6 +163,7 @@ export function HostApp(props: HostAppProps) {
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const [editingSettings, setEditingSettings] = useState(false)
   const settingsKey = useRef(0)
+  const [settingsVisit, setSettingsVisit] = useState(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
@@ -173,7 +179,10 @@ export function HostApp(props: HostAppProps) {
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
-  const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
+  const requestPage = useRef<NonNullable<MountHostSessionOptions['onPageRequested']>>(() => undefined)
+  const [pendingPage, setPendingPage] = useState<{ page: UiRequestedPage; onOpened?: () => void; current: () => boolean } | null>(null)
+  const notification = useLatestRequest()
+  const afterHelpOpens = useRef<(() => void) | undefined>(undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -265,13 +274,18 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     if (!activeBridge || !chat) return
-    const mounted = mountHostSession(activeBridge, { updateState: setHostState, chat, onPageRequested: (page) => requestPage.current(page) })
+    const mounted = mountHostSession(activeBridge, {
+      updateState: setHostState,
+      chat,
+      onPageRequested: (...args) => requestPage.current(...args),
+      onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
+    })
     session.current = mounted
     return () => {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat])
+  }, [activeBridge, chat, notify])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -403,9 +417,12 @@ export function HostApp(props: HostAppProps) {
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
 
-  /** 自定义指令写了一半的，关设置前先问一句。 */
-  function leaveSettings(then?: () => void): void {
+  /** 设置里有没写完的，关设置前先问一句。 */
+  function leaveSettings(then?: () => void, current?: () => boolean): void {
     settingsText.tracker.guard(() => {
+      if (current && !current()) return
+      // 通知可能在同一次渲染里关掉设置再打开另一项，不能带回刚选了「不保存」的草稿。
+      if (openSettings) setSettingsVisit(openSettings.key + 1)
       setOpenSettings(null)
       then?.()
     })
@@ -427,16 +444,65 @@ export function HostApp(props: HostAppProps) {
   }
 
   const navigationPaused = switchingAccount || signingInTo !== null || editingSettings
+  const noticeScope = useMemo(() => ({}), [place.scope, hostState.authenticated])
+  // 确认框还在时可能已经换人或过期，旧的「不保存」不能接着替新账号跳页。
+  useLayoutEffect(() => notification.invalidate, [notification, noticeScope, hostState.phase, hostState.sessionRevision, switchingAccount, signingInTo])
+
+  // 同一帧里可能又点了一条。只在帮助页真正显示后才交给它，没到这一页就作废。
+  useLayoutEffect(() => {
+    const opened = afterHelpOpens.current
+    afterHelpOpens.current = undefined
+    if (place.trail.current === 'help' && hostState.authenticated && workingFeatures.has('help')) opened?.()
+  }, [place])
+
+  function followNotice(target: 'settings' | 'page', open: () => void): void {
+    setPanel(null)
+    const current = notification.begin()
+    leaveSettings(() => {
+      if (target === 'page') pageText.tracker.guard(() => { if (current()) open() })
+      else open()
+    }, current)
+  }
+
   useEffect(() => {
-    requestPage.current = (page) => {
-      if (hostState.phase === 'starting' || navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
-      openPage(page, 'page')
+    requestPage.current = (page, onOpened, source) => {
+      if (signingInTo || switchingAccount || hostState.phase === 'expired' || leftRelogin) return notify('请先完成登录或切换账号')
+      if (hostState.phase === 'starting') return notify('星芒正在启动，请稍后再试')
+      // 托盘在登录前也能打开本机设置和版本更新。
+      if (!hostState.authenticated && page !== 'settings' && page !== 'updates') return notify('请先登录')
+      if (pageText.question || settingsText.question || leaving) return notify('请先处理当前提示')
+      if (source !== 'notification') {
+        // 菜单可以再点，切到版本更新时复用当前窗口，不打断编辑或二级弹窗。
+        if (navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
+        notification.invalidate()
+        return openPage(page, 'page')
+      }
+      setPendingPage({ page, onOpened, current: notification.begin() })
     }
   })
 
-  useRequestedMessages(messagesApi, place.scope, navigationPaused, (target) => {
-    setPanel(null)
-    leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
+  // 关窗确认可能跟通知同时到，等这一帧里的弹窗都挂上后再判断。确认取消时外壳不一定重画。
+  const blocked = useSyncExternalStore(pendingPage ? watchDialogs : noSubscription, () => !!pendingPage && pageNoticeBlocked(), () => false)
+  useLayoutEffect(() => {
+    if (!pendingPage) return
+    if (!pendingPage.current()) return setPendingPage(null)
+    if (blocked || pageNoticeBlocked()) return
+    setPendingPage(null)
+    const { page, onOpened } = pendingPage
+    followNotice(isReady(page) ? 'page' : 'settings', () => {
+      if (page === 'help' && onOpened && workingFeatures.has('help')) {
+        const current = notification.capture()
+        afterHelpOpens.current = () => { if (current()) onOpened() }
+      }
+      openPage(page, 'sidebar')
+    })
+  })
+
+  useRequestedMessages(messagesApi, noticeScope, navigationPaused || !!pendingPage, (target) => {
+    if (target.kind === 'diagnosis') return requestPage.current('help', () => diagnosisRequest.ask(true), 'notification')
+    followNotice(target.kind === 'settings' ? 'settings' : 'page', () => {
+      openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation })
+    })
   })
 
   const webWorkOpen = findOpenWork(works, place.trail.current)?.kind === 'web'
@@ -450,6 +516,8 @@ export function HostApp(props: HostAppProps) {
 
   useHostShortcuts({ platform: hostState.platform, phase: hostState.phase, signingIn: signingInTo !== null, webWorkOpen }, openFromKeyboard)
   function openFromKeyboard(id: ShortcutPage): void {
+    // 快捷键在通知之后按下，不能让还在等弹窗的旧跳转盖住它。
+    notification.invalidate()
     setPanel(null)
     openPage(id, 'sidebar')
   }
@@ -578,6 +646,7 @@ export function HostApp(props: HostAppProps) {
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
     <KnownPricesContext value={accountPrices}><UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
+      key={settingsVisit}
       pages={settingsPages}
       open={openSettings}
       authenticated={hostState.authenticated}
