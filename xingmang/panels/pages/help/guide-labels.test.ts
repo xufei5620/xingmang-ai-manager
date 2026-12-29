@@ -40,7 +40,7 @@ const guides: Record<string, Record<string, string[]>> = {
     'bots/BotCreate.tsx': ['试运行', '确认并启用', '停止'],
     'bots/ResultCard.tsx': ['打开表格'],
     'bots/TidyBoard.tsx': ['确认整理'],
-    'bots/BotDetail.tsx': ['暂停', '继续', '放弃本次'],
+    'bots/BotDetail.tsx': ['停止', '暂停计划', '继续', '放弃本次'],
   },
   'mail-report': {
     [navigation]: ['应用中心'],
