@@ -5,6 +5,19 @@ import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './
 type Words = Omit<ChatDraft, 'conversationId'> & { readonly homeFolderId?: string }
 type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
 
+interface DraftMoveResult {
+  ok: boolean
+  reason?: string
+}
+
+function failedMove(result: Awaited<ReturnType<ChatDomainService['saveDraft']>>): DraftMoveResult {
+  if (!result.ok) return { ok: false, reason: result.error.customerMessage }
+  if (result.data.problem === 'no-room') return { ok: false, reason: '草稿空间不足，请先清理不需要的草稿再试。' }
+  if (result.data.cause === 'disk-full') return { ok: false, reason: '磁盘已满，请腾出空间再试。' }
+  if (result.data.cause === 'in-use') return { ok: false, reason: '文件可能被其他程序占用，请关闭占用它的程序再试。' }
+  return { ok: false, reason: '草稿未能写入电脑，请检查磁盘空间后重试。' }
+}
+
 interface Handed {
   readonly words: Words
   /** 恢复时要接回两段的首页。保留原稿的分界和末尾排版，直到能存成一段。 */
@@ -248,39 +261,43 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   }
 
   /** 旧稿先记下要送去的对话和交接后留下的内容。新稿回执之前，任一处失败都能从旧稿找回。 */
-  async function move(from: string, to: string, split: SplitDrafts): Promise<boolean> {
+  async function move(from: string, to: string, split: SplitDrafts): Promise<DraftMoveResult> {
     const source = getState().conversations[from]
     const target = getState().conversations[to]
-    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return false
+    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return { ok: false }
     const { owner, maxTextLength } = kept
     const { left, next } = split(source, target)
     // 只有明确没发出的原句才可以搬。交接记录只带正文和名称，不携带旧对话的重试指令。
     const original = wordsOf(source.retryChoice && source.outgoing?.status.kind === 'blocked' ? { ...source, retryChoice: undefined } : source)
     const remainder = wordsOf(left)
     const destination = wordsOf(next)
-    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return false
+    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return { ok: false, reason: '草稿过长，请缩短后再试。' }
     const transfer = { from, to }
     moving = transfer
     reportRisk()
-    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words) {
+    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words): Promise<DraftMoveResult> {
       const prepared = await chat.saveDraft({
         owner, conversationId: sender, ...before,
         folderMove: { to: receiver, text: stay.text, ...(stay.extras && { extras: stay.extras }) },
       })
-      if (moving !== transfer || !prepared.ok || !prepared.data.kept) return false
+      if (moving !== transfer) return { ok: false }
+      if (!prepared.ok || !prepared.data.kept) return failedMove(prepared)
       // 记录实际写下的版本。接收失败时，follow 会恢复原来单独保存的重试选项。
       handed.set(sender, { words: before, tooLong: false, pending: false, lost: false })
-      if (!getState().conversations[from] || !getState().conversations[to]) return false
+      if (!getState().conversations[from] || !getState().conversations[to]) return { ok: false }
       const saved = await chat.saveDraft({ owner, conversationId: receiver, ...arrive, folderMove: { from: sender } })
-      if (moving !== transfer || !saved.ok || !saved.data.kept) return false
+      if (moving !== transfer) return { ok: false }
+      if (!saved.ok || !saved.data.kept) return failedMove(saved)
       handed.set(receiver, { words: arrive, tooLong: false, pending: false, lost: false })
-      return true
+      return { ok: true }
     }
     try {
-      if (!await transferWords(from, to, original, remainder, destination) || moving !== transfer) return false
+      const saved = await transferWords(from, to, original, remainder, destination)
+      if (!saved.ok) return saved
+      if (moving !== transfer) return { ok: false }
       const current = getState().conversations[from]
       const received = getState().conversations[to]
-      if (!current || !received || current.outgoing !== source.outgoing) return false
+      if (!current || !received || current.outgoing !== source.outgoing) return { ok: false }
       const latest = split(current, received)
       const keptHere = wordsOf(latest.left)
       const moved = wordsOf(latest.next)
@@ -289,15 +306,15 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       // 等回执时才改了下一句，它已经跟原话到了新处。用同样的两笔交接把它送回去，
       // 否则写完原处、还没从新处撤下就退出，重开时同一份字和附件会出现两次。
       if (changedHere && changedThere && keptHere.text.trim() && keptHere.text.length <= maxTextLength) {
-        if (await transferWords(to, from, destination, moved, keptHere)) return moving === transfer
-        if (moving !== transfer) return false
+        const returned = await transferWords(to, from, destination, moved, keptHere)
+        if (returned.ok || moving !== transfer) return { ok: moving === transfer }
       }
       if (changedHere) await hand(from, keptHere, transfer)
-      if (moving !== transfer) return false
+      if (moving !== transfer) return { ok: false }
       if (changedThere) await hand(to, moved, transfer)
-      return moving === transfer
+      return { ok: moving === transfer }
     } catch {
-      return false
+      return { ok: false }
     } finally {
       if (moving === transfer) moving = undefined
     }

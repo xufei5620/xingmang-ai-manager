@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AccountDomainService, AccountErrorCode, AccountSessionSnapshot } from '../../../../core/account-contract'
 import type { UiResult } from '../../../../core/common'
-import { AccountPage } from '../../../pages/account/AccountPage'
+import { AccountPage, type AccountPageProps } from '../../../pages/account/AccountPage'
 import { AvatarDialog } from '../../../pages/account/AvatarDialog'
 import { PasswordDialog } from '../../../pages/account/PasswordDialog'
 import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import { useSupportWarning } from '../../../pages/account/SupportDraftWarning'
-import type { AccountDevices } from '../../../pages/account/types'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import { useSettingsAction, type SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { useLatestRequest } from '../../latest-request'
@@ -46,11 +45,11 @@ async function toAction(call: () => Promise<UiResult<unknown, string>>, field?: 
   return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage, field: field?.(result.error.code) }
 }
 
-function useLoginDevices(account: AccountDomainService, supported: boolean, systemLabel: string): { devices?: AccountDevices; reload(): void; refresh(): void } {
+function useLoginDevices(account: AccountDomainService, supported: boolean, systemLabel: string): { devices?: AccountPageProps['devices']; reload(): void; refresh(): void } {
   const load = useCallback(async () => supported ? account.listLoginDevices() : { ok: true as const, data: [] }, [account, supported])
   const { data, retry, refresh } = useLoaded(load, { retryOnReconnect: supported })
   if (!supported) return { reload: retry, refresh }
-  if (data.status !== 'ready') return { devices: { status: data.status }, reload: retry, refresh }
+  if (data.status !== 'ready') return { devices: data, reload: retry, refresh }
   const now = new Date()
   const others = data.value.filter(({ current }) => !current).map(({ deviceSessionId, userAgent, lastActiveAt }) => ({
     id: deviceSessionId,

@@ -428,6 +428,25 @@ describe('canvas controller, boards that could not be stored', () => {
     controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', id, { x: 0, y: 0 }, { text: id })], []) }))
   }
 
+  it('explains the failed save before renaming and keeps the edits for a retry', async () => {
+    const { fake, controller, texts } = await open()
+    const projectId = fake.addProject('原名')
+    controller.board.open(projectId)
+    await settleWork()
+    write(controller, 'note')
+    const reason = '画布没有存上，备份正被占用，请关闭使用它的程序后重试。'
+    fake.service.saveProject.mockResolvedValueOnce(uiErr('WRITE_FAILED', reason))
+    await controller.board.rename('海报')
+    expect(texts()).toEqual(['名字没有改。' + reason])
+    expect(fake.service.renameProject).not.toHaveBeenCalled()
+    expect(controller.getState().board).toMatchObject({ name: '原名', saveProblem: 'failed' })
+    expect(controller.countUnsaved()).toBe(1)
+    await controller.board.rename('海报')
+    expect(fake.service.renameProject).toHaveBeenCalledOnce()
+    expect(fake.snapshot(projectId)).toMatchObject({ name: '海报', document: { nodes: [{ id: 'note' }] } })
+    expect(controller.countUnsaved()).toBe(0)
+  })
+
   it('keeps every one of them at hand, however many there are, until each is stored', async () => {
     const { fake, controller, texts, nodes } = await open()
     fake.service.createProject.mockImplementation(async () => full())

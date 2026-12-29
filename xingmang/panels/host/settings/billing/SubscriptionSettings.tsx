@@ -54,7 +54,13 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
       if (current()) setChecked(before)
     }
   }, [latest, load, purchases])
-  const { data: loaded, refresh, refreshAfterWrite, retry, refreshFailure } = useLoaded<SubscriptionSource, string>(read, { retryOnReconnect: true })
+  const [checking, setChecking] = useState(false)
+  const checkingNow = useRef(false)
+  const onRefreshingChange = useCallback((busy: boolean) => {
+    checkingNow.current = busy
+    setChecking(busy)
+  }, [])
+  const { data: loaded, refresh, refreshFailure, refreshAfterWrite, retry } = useLoaded<SubscriptionSource, string>(read, { retryOnReconnect: true, onRefreshingChange })
   const { balance, read: readBalance, refresh: refreshBalance, failure: balanceFailure } = useBalance(billing)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
   const { data: orders, refresh: refreshOrders, refreshFailure: ordersFailure } = useLoaded(loadOrders, { retryOnReconnect: true })
@@ -175,7 +181,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         plans,
         subscriptions,
         preference: value.capabilities.supportsSubscriptionPreference ? pendingPreference ?? value.self?.billingPreference ?? null : null,
-        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? 'unverified' : undefined,
+        preferenceStatus: pendingPreference ? 'saving' : value.preferenceUnverified ? (checking ? 'checking' : 'unverified') : undefined,
+        preferenceFailure: value.preferenceUnverified ? refreshFailure : undefined,
         recentOrders: orders.status === 'ready' && !orderFailure ? toOrderRecords(orders.value, value.capabilities.siteId, flow.openTradeNos).filter(({ kind }) => kind === 'subscription') : [],
       }
   return (
@@ -201,7 +208,8 @@ function SubscriptionSettings(props: HostSettingsProps<'payments'>) {
         onContinuePayment={flow.resume}
         onRetry={() => {
           if (value) {
-            if (value.preferenceUnverified || refreshFailure) void refresh()
+            // 只挡住客户连点。扣费顺序写入后的核对仍然要取代在途的旧查询。
+            if (!checkingNow.current && (value.preferenceUnverified || refreshFailure)) void refresh()
             if (balanceFailure) void refreshBalance()
             if (orderFailure) void refreshOrders()
             return

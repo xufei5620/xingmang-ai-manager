@@ -5,10 +5,12 @@ import { SubscriptionPage, type SubscriptionPageProps } from './SubscriptionPage
 
 function doNothing() {}
 
-function draw(subscriptions: Extract<SubscriptionPageProps['data'], { status: 'ready' }>['subscriptions'] = [], preferenceStatus?: 'saving' | 'unverified'): string {
+type Ready = Extract<SubscriptionPageProps['data'], { status: 'ready' }>
+
+function draw(subscriptions: Ready['subscriptions'] = [], preferenceStatus?: Ready['preferenceStatus'], preferenceFailure?: string): string {
   return renderToStaticMarkup(
     <SubscriptionPage
-      data={{ status: 'ready', plans: [], subscriptions, preference: preferenceStatus ? 'subscription_only' : null, preferenceStatus, recentOrders: [] }}
+      data={{ status: 'ready', plans: [], subscriptions, preference: preferenceStatus ? 'subscription_only' : null, preferenceStatus, preferenceFailure, recentOrders: [] }}
       today="2026-12-23"
       quotaCurrency="USD"
       balance={0}
@@ -40,7 +42,7 @@ describe('subscription page without plans', () => {
     expect(draw([activeSubscription])).not.toContain('没有套餐也能使用')
   })
 
-  it.each(['saving', 'unverified'] as const)('makes no promise about the wallet on an exhausted plan while the preference is %s', (status) => {
+  it.each(['saving', 'checking', 'unverified'] as const)('makes no promise about the wallet on an exhausted plan while the preference is %s', (status) => {
     const html = draw([{ ...activeSubscription, usedAmount: 140 }], status)
     expect(html).toContain('额度已用完')
     expect(html).not.toContain('当前不从余额扣费')
@@ -50,5 +52,14 @@ describe('subscription page without plans', () => {
       expect(html).toContain('还没核实')
       expect(html).toContain('重新核对')
     }
+  })
+
+  it('only shows the readback failure while the last preference is unverified', () => {
+    const message = '暂时读不到扣费顺序，请稍后重试。'
+    expect(draw([activeSubscription], 'unverified', message)).toContain(message)
+    const checking = draw([activeSubscription], 'checking', message)
+    expect(checking).toMatch(/<button[^>]*disabled[^>]*>正在核对<\/button>/)
+    expect(checking).not.toContain(message)
+    expect(draw([activeSubscription], 'saving', message)).not.toContain(message)
   })
 })

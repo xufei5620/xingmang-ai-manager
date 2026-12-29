@@ -3,6 +3,7 @@ import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../../c
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
 import { createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
+import type { ChatSession } from '../chat/chat-session'
 import { blankSnapshot } from '../pages/agents-view'
 import { createCodeSession, type CodingApi } from './code-session'
 
@@ -53,7 +54,7 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
   const conversations: Record<string, { status: string; detail?: ReturnType<typeof createFakeConversation>; outgoing?: OutgoingMessage }> = {}
   const chat = {
     open: vi.fn((id: string) => { conversations[id] = { status: 'ready', detail: createFakeConversation(id) } }),
-    reload: vi.fn(async (): Promise<void> => undefined),
+    reload: vi.fn<ChatSession['reload']>(async () => ({ ok: true })),
     reloadCatalog: vi.fn(async (): Promise<void> => undefined),
     say: vi.fn(),
     retry: vi.fn(),
@@ -220,6 +221,15 @@ describe('install and open a coding tool', () => {
     expect(notify).toHaveBeenCalledTimes(1)
   })
 
+  it('explains why the freshly installed tool cannot open a conversation', async () => {
+    const { session, agents, api, chat, notify } = createInstallFixture(installed)
+    const unavailableReason = '当前账号与这个工具没有共同可用的模型。'
+    chat.getState.mockReturnValue({ options: [createFakeProvider('claude', { availability: 'not-configured', unavailableReason })] } as never)
+    expect(await session.installAndOpen('shop', 'claude', agents)).toBeUndefined()
+    expect(notify).toHaveBeenCalledExactlyOnceWith(unavailableReason)
+    expect(api.createConversation).not.toHaveBeenCalled()
+  })
+
   it('drops late events after leaving the tools page or changing accounts', async () => {
     const { session, agents, api, change, stop, unsubscribe, notify } = createInstallFixture()
     const first = session.installAndOpen('shop', 'dsh', agents)
@@ -362,6 +372,7 @@ describe('coding page session', () => {
     chat.reload.mockImplementationOnce(async () => {
       emit({ projects: [project('shop', [conversation('a', { state: 'failed' })])], tasks: [] })
       conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+      return { ok: true }
     })
     await session.resume('shop', 'a')
     expect(chat.open).toHaveBeenCalledWith('a')
@@ -383,6 +394,7 @@ describe('coding page session', () => {
     ]
     chat.reload.mockImplementationOnce(async () => {
       conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopHasProgress: true }) }
+      return { ok: true }
     })
     await session.resume('shop', 'a')
     expect(layout().focusedId).toBe('a')
@@ -399,7 +411,10 @@ describe('coding page session', () => {
     const detail = createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true })
     const outgoing: OutgoingMessage = { text: '改首页', attachments: [], status: { kind: 'blocked', code } }
     chat.open.mockImplementationOnce((id) => { conversations[id] = { status: 'ready', detail, outgoing } })
-    chat.reload.mockImplementationOnce(async () => { conversations.a = { status: 'ready', detail: { ...detail } } })
+    chat.reload.mockImplementationOnce(async () => {
+      conversations.a = { status: 'ready', detail: { ...detail } }
+      return { ok: true }
+    })
     await session.resume('shop', 'a')
     expect(chat.say).not.toHaveBeenCalled()
     expect(chat.retry).not.toHaveBeenCalled()
@@ -414,7 +429,10 @@ describe('coding page session', () => {
     const detail = createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true })
     const outgoing: OutgoingMessage = { text: '改首页', attachments: [], status: { kind: 'blocked', code: 'SEND_UNCONFIRMED' } }
     chat.open.mockImplementationOnce((id) => { conversations[id] = { status: 'ready', detail, outgoing } })
-    chat.reload.mockImplementationOnce(async () => { conversations.a = { status: 'ready', detail: { ...detail } } })
+    chat.reload.mockImplementationOnce(async () => {
+      conversations.a = { status: 'ready', detail: { ...detail } }
+      return { ok: true }
+    })
     await session.resume('shop', 'a')
     expect(chat.say).not.toHaveBeenCalled()
     expect(chat.retry).not.toHaveBeenCalled()
@@ -432,6 +450,40 @@ describe('coding page session', () => {
     await session.resume('shop', 'a')
     expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')
     expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('explains a failed progress check without sending anything (cached: %s)', async cached => {
+    const { session, api, chat, conversations, notify } = createFixture()
+    session.connect(api)
+    await settle()
+    if (cached) await session.prepare('shop', 'a')
+    const customerMessage = '登录已过期，请重新登录。'
+    chat.reload.mockImplementationOnce(async () => {
+      if (!cached) conversations.a = { status: 'failed' }
+      return { ok: false, customerMessage } as const
+    })
+    await session.resume('shop', 'a')
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(customerMessage))
+    expect(notify.mock.calls[0][0]).toContain('没有发送')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
+  it('does not use another read to resume a superseded request', async () => {
+    const { session, api, chat, conversations, notify } = createFixture()
+    session.connect(api)
+    await session.prepare('shop', 'a')
+    chat.reload.mockImplementationOnce(async () => {
+      const messages = [createFakeMessage('m1', 't1', 'user', '查看'), createFakeMessage('m2', 't1', 'assistant', '已打开')]
+      conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+      return undefined
+    })
+    await session.resume('shop', 'a')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
   })
 
   it('says continue exactly once per click, and nothing when the conversation cannot be read', async () => {
@@ -576,7 +628,14 @@ describe('coding page session', () => {
     refresh()
     const reply = holdReply()
     // 每次重新读取都换成新的一份，跟真的对话服务一样。
-    chat.reload.mockImplementationOnce(async () => { await reply.waiting; refresh() }).mockImplementation(async () => refresh())
+    chat.reload.mockImplementationOnce(async () => {
+      await reply.waiting
+      refresh()
+      return { ok: true }
+    }).mockImplementation(async () => {
+      refresh()
+      return { ok: true }
+    })
     const old = session.resume('shop', 'a')
     await settle()
     expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')

@@ -88,6 +88,7 @@ export interface OpenConversation {
   /** 交出去之前，客户最后连着说过几遍一样的话。关掉再打开，消息的编号会变，只能靠它认出这一句到没到。 */
   outgoingRepeats?: number
   earlier: 'idle' | 'loading' | 'failed'
+  earlierFailure?: { customerMessage: string; retryable: boolean }
   answeringRequestId?: string
   diffs: Readonly<Record<string, FileDiff>>
   questionLog: ReadonlyArray<QuestionLogEntry>
@@ -130,6 +131,7 @@ export interface ChatSessionState {
     loadingMore: boolean
     loadMoreFailed?: boolean
     unreadable?: boolean
+    failedMessage?: string
   }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
@@ -430,6 +432,7 @@ export function createChatSession(options: ChatSessionOptions) {
     ledger?: SendLedger & { choice: ChatChoice }
   }>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
+  const earlierReads = new Map<string, symbol>()
   /** 新对话读好前还不在 conversations 里，仍要听它被移除、被别处用上的事件。 */
   const pendingForks = new Set<{ source: string; target?: string }>()
   let openCopy: ((id: string) => void) | undefined
@@ -582,7 +585,10 @@ export function createChatSession(options: ChatSessionOptions) {
       const items = [...heard, ...unchanged].sort(byUpdatedAt)
       update({ list: { status: 'ready', items, nextCursor: resolveHistoryCursor(result.data, items), loadingMore: false } })
     } else if (result.error.code !== 'ACCOUNT_SWITCHED') {
-      store.setState((current) => current.list.status === 'ready' ? current : { ...current, list: { ...current.list, status: 'failed', unreadable: result.error.code === 'CONVERSATION_RECORDS_UNREADABLE' } })
+      const unreadable = result.error.code === 'CONVERSATION_RECORDS_UNREADABLE'
+      store.setState((current) => current.list.status === 'ready' ? current : {
+        ...current, list: { ...current.list, status: 'failed', unreadable, failedMessage: unreadable ? undefined : result.error.customerMessage },
+      })
     }
   }
 
@@ -608,6 +614,7 @@ export function createChatSession(options: ChatSessionOptions) {
     buffers.get(id)?.clear()
     buffers.delete(id)
     loads.delete(id)
+    earlierReads.delete(id)
     ledgers.delete(id)
     askedBefore.delete(id)
     drafts.forget(id)
@@ -692,7 +699,8 @@ export function createChatSession(options: ChatSessionOptions) {
     else bufferOf(id).push(event)
   }
 
-  async function readConversation(id: string): Promise<void> {
+  // 旧正文还在、甚至有新事件，都不能说明这次重读成功。被换人或后一次读取取代时不给结果。
+  async function readConversation(id: string): Promise<{ ok: true } | { ok: false; customerMessage: string } | undefined> {
     const started = generation
     const load = { events: [] }
     // 先把已经收到的都画上，才知道这次开始读的时候到了哪一个字。
@@ -714,20 +722,24 @@ export function createChatSession(options: ChatSessionOptions) {
         return { ...current, status: 'failed', failedMessage: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage }
       })
       if (conversation(id)?.detail) applyEvents(id, load.events)
-      return
+      return { ok: false, customerMessage: result.error.customerMessage }
     }
     const detail = replayEvents(result.data, load.events, now, shown)
+    // 重读正文后可能从同一条消息重新翻页，旧请求的失败不能挡住新的那次。
+    earlierReads.delete(id)
     patch(id, (current) => {
       const outgoing = settleOutgoing(current, detail, id)
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
         ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
         : view, current)
       return {
-        ...current, status: 'ready', detail, detailStale: false, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion,
+        ...current, status: 'ready', detail, detailStale: false, failedMessage: undefined, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion,
+        earlier: 'idle', earlierFailure: undefined,
         rechargedBalanceLabel: current.outgoing && !outgoing ? undefined : current.rechargedBalanceLabel,
       }
     })
     void loadResumedProvider(id, detail)
+    return { ok: true }
   }
 
   async function loadResumedProvider(id: string, detail: ChatConversationDetail) {
@@ -1392,12 +1404,17 @@ export function createChatSession(options: ChatSessionOptions) {
     try {
       // 超限另开对话沿用普通草稿保存。只有换目录才需要先写交接记录，再撤下原稿。
       const overLimit = before.outgoing.status.kind === 'blocked' && before.outgoing.status.code === 'ATTACHMENT_LIMIT_EXCEEDED'
-      const saved = overLimit || await drafts.move(from, conversationId, split)
+      const saved = overLimit ? { ok: true } as const : await drafts.move(from, conversationId, split)
       if (started !== generation) return undefined
       const source = conversation(from)
       const destination = conversation(conversationId)
-      if (!saved || !source || !destination || source.outgoing !== before.outgoing) {
-        notify('草稿没能移到新对话，请回原对话查看')
+      if (!source || !destination || source.outgoing !== before.outgoing) {
+        notify('草稿没能移到新对话，请查看原对话。')
+        return undefined
+      }
+      if (!saved.ok) {
+        // 新对话已写入主程序，等待期间客户也可能在里面打了字，不能直接删。
+        notify(`草稿仍在原对话，新对话已保留。${saved.reason || '暂时无法移动草稿，请稍后重试。'}`)
         return undefined
       }
       // 一起换，避免订阅者把交接一半的画面又交给主程序。
@@ -1513,6 +1530,7 @@ export function createChatSession(options: ChatSessionOptions) {
     for (const buffer of buffers.values()) buffer.clear()
     buffers.clear()
     loads.clear()
+    earlierReads.clear()
     pendingForks.clear()
     ledgers.clear()
     askedBefore.clear()
@@ -2078,12 +2096,19 @@ export function createChatSession(options: ChatSessionOptions) {
     async loadEarlier(id: string) {
       const view = conversation(id)
       const beforeMessageId = view?.detail?.historyPagination?.nextBeforeMessageId
-      if (!view || !beforeMessageId || view.earlier === 'loading') return
-      const started = generation
-      patch(id, (current) => ({ ...current, earlier: 'loading' }))
+      if (!view || !beforeMessageId || view.earlier === 'loading' || view.earlierFailure?.retryable === false) return
+      const read = Symbol()
+      earlierReads.set(id, read)
+      patch(id, (current) => ({ ...current, earlier: 'loading', earlierFailure: undefined }))
       const result = await ask(() => chat.getConversation({ conversationId: id, beforeMessageId }))
-      if (started !== generation) return
-      patch(id, (current) => result.ok && current.detail ? { ...current, earlier: 'idle', detail: prependEarlier(current.detail, result.data) } : { ...current, earlier: 'failed' })
+      if (earlierReads.get(id) !== read) return
+      earlierReads.delete(id)
+      patch(id, current => {
+        if (!current.detail) return current
+        if (result.ok) return { ...current, earlier: 'idle', detail: prependEarlier(current.detail, result.data) }
+        const { customerMessage, retryable } = result.error
+        return { ...current, earlier: 'failed', earlierFailure: { customerMessage, retryable } }
+      })
     },
 
     respondToApproval(id: string, requestId: string, decision: 'allow-once' | 'deny') {

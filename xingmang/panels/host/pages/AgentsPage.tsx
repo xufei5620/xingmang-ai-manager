@@ -23,6 +23,8 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const [openToolId, setOpenToolId] = useState<string>()
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
+  const [modelsAttempt, setModelsAttempt] = useState(0)
+  const [modelsError, setModelsError] = useState<{ toolId: AgentToolId; message: string }>()
   const [ownKeyToolId, setOwnKeyToolId] = useState<AgentToolId>()
   const toast = useRef(showToast)
   useEffect(() => { toast.current = showToast })
@@ -67,15 +69,29 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   }, [agents, signedIn])
 
   const opened = snapshot.tools.find(({ id }) => id === openToolId)
-  const modelsToolId = opened?.modelId ? opened.id : undefined
+  const modelsToolId = signedIn && opened?.modelId ? opened.id : undefined
   useEffect(() => {
+    setModelsError(undefined)
     if (!modelsToolId) return undefined
     let current = true
-    void agents.listModels({ toolId: modelsToolId }).then((result) => {
-      if (current && result.ok) setModels((known) => ({ ...known, [modelsToolId]: result.data }))
-    }, doNothing)
-    return () => { current = false }
-  }, [agents, modelsToolId])
+    const stop = untilLoginEnds(() => { current = false })
+    async function readModels(toolId: AgentToolId) {
+      const fallback = '暂时无法读取模型列表，请重试'
+      try {
+        const result = await agents.listModels({ toolId })
+        if (!current) return
+        if (result.ok) setModels((known) => ({ ...known, [toolId]: result.data }))
+        else if (result.error.code !== 'ACCOUNT_SWITCHED') setModelsError({ toolId, message: result.error.customerMessage || fallback })
+      } catch {
+        if (current) setModelsError({ toolId, message: fallback })
+      }
+    }
+    void readModels(modelsToolId)
+    return () => {
+      current = false
+      stop()
+    }
+  }, [agents, modelsToolId, modelsAttempt])
 
   function send(request: Promise<UiResult<unknown>>): void {
     void request.then(
@@ -138,6 +154,10 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         tools={toAgentTools(snapshot, models, platform, installAccount?.credited)}
         moreTools={[]}
         openToolId={openToolId}
+        modelListError={modelsError && modelsError.toolId === modelsToolId ? {
+          message: modelsError.message,
+          retry: () => setModelsAttempt((attempt) => attempt + 1),
+        } : undefined}
         arrivedToolId={openedId !== null && isAgentToolId(openedId) ? openedId : undefined}
         onOpenTool={setOpenToolId}
         onInstall={install}

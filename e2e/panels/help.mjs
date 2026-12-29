@@ -81,7 +81,12 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
       if (message.screenshotId && !window.shotAvailable) return ok({ screenshotIncluded: false, screenshotMissing: true })
       return window.copyFails ? { ok: false, error: { customerMessage: '复制失败' } } : ok({ screenshotIncluded: !!message.screenshotId })
     },
-    openLink: async (link) => { window.outgoing.push(link); return ok({ opened: true }) },
+    openLink: async (link) => {
+      window.outgoing.push(link)
+      if (window.linkFailure === 'rejected') throw new Error('browser unavailable')
+      if (window.linkFailure) return { ok: false, error: { code: 'OPEN_FAILED', customerMessage: window.linkFailure } }
+      return ok({ opened: true })
+    },
   })
   const extra = guides ? { settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }) } : {}
   if (guides) {
@@ -268,6 +273,16 @@ export default function register({ check, open, visit }) {
       assert.equal(await page.getByText(/已全部修复|处理完成/).count(), 0)
     }
     assert.deepEqual(await page.evaluate(() => window.repairs), ['proxy', 'proxy', 'proxy'])
+  })
+
+  checkHelp('reports browser failures for both legal links in the footer', async (page) => {
+    await page.evaluate(() => { window.linkFailure = '请先设置默认浏览器' })
+    await button(page, '用户协议').click()
+    await page.getByRole('status').filter({ hasText: '请先设置默认浏览器' }).waitFor()
+    await page.evaluate(() => { window.linkFailure = 'rejected' })
+    await button(page, '隐私政策').click()
+    await page.getByRole('status').filter({ hasText: '网页未能打开，请重试' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [{ link: 'terms' }, { link: 'privacy' }])
   })
 
   checkHelp('opens network and update settings at their own sections', async (page) => {

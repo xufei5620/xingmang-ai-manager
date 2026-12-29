@@ -141,6 +141,7 @@ function ConversationVisit(props: HostConversationProps) {
       forking={view?.forking}
       movingFolder={movingFolder || Boolean(stranded && view?.forking)}
       earlier={view?.earlier ?? 'idle'}
+      earlierFailure={view?.earlierFailure}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
       rechargedBalanceLabel={view?.rechargedBalanceLabel}
