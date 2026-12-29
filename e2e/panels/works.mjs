@@ -116,7 +116,7 @@ export default function register({ check, open, visit }) {
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'detached' })
     }
-    await history.getByText('这一件读不出来，原文件还在').waitFor()
+    await history.getByText('这一件现在读不出来').waitFor()
     await select('图片和视频')
     for (const title of ['春日海报', '去看海']) {
       await history.getByRole('button', { name: '查看' + title }).click()

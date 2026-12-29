@@ -134,6 +134,35 @@ describe('read-only vault output roots', () => {
     expect(snapshot(home)).toEqual(before)
   })
 
+  it('lists a library copied as a whole once, and opens it only while every copy holds the same bytes', async () => {
+    const { context, documents, fallback, project, home } = fixture()
+    const id = project()
+    for (const root of [documents, fallback]) media(root)
+    const before = snapshot(home)
+    for (const roots of [[documents, fallback], [fallback, documents]]) {
+      const options = { ...context, legacyOutputRoot: roots[0], legacyOutputRoots: roots }
+      expect(await inspectVaultAssets(options)).toEqual([expect.objectContaining({ id: image, state: 'ready' })])
+      expect(await inspectVaultProjects(options)).toEqual([expect.objectContaining({ id, state: 'ready' })])
+      expect((await readVaultAsset(options, 'image', image)).bytes).toEqual(png)
+    }
+    expect(snapshot(home)).toEqual(before)
+    // Same size and same first bytes, so only the full comparison can tell.
+    const padding = Buffer.alloc(100)
+    media(documents, image, Buffer.concat([png, padding, Buffer.from('a')]))
+    media(fallback, image, Buffer.concat([png, padding, Buffer.from('b')]))
+    await expect(readVaultAsset(context, 'image', image)).rejects.toThrow()
+    await expect(readVaultProject(context, id)).rejects.toThrow()
+    // A deletion recorded beside either copy still covers both.
+    media(fallback, image, Buffer.concat([png, padding, Buffer.from('a')]))
+    put(path.join(fallback, 'user-7', 'asset-metadata.json'), {
+      version: 4, userId: 7, items: [{ assetId: image, updatedAt: timestamp, deletedAt: timestamp }],
+    })
+    expect(await inspectVaultAssets(context)).toEqual([])
+    await expect(readVaultAsset(context, 'image', image)).rejects.toThrow()
+    put(path.join(fallback, 'user-7', 'asset-metadata.json'), { version: 4, userId: 9, items: [] })
+    expect(await inspectVaultAssets(context)).toEqual([expect.objectContaining({ id: image, state: 'damaged' })])
+  })
+
   it('does not resurrect a deleted id when its metadata and its only remaining file are in different roots', async () => {
     const { context, fallback, documents } = fixture()
     media(documents)

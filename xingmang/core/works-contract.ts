@@ -11,7 +11,8 @@ export interface WorkHistoryItem {
   readonly kind: 'conversation' | 'image' | 'video' | 'canvas' | 'studio'
   readonly title: string
   readonly preview: string
-  readonly state: 'ready' | 'missing' | 'damaged'
+  /** offline 是素材文件夹那块硬盘没有接上，原件在不在说不准。 */
+  readonly state: 'ready' | 'missing' | 'damaged' | 'offline'
 }
 
 export interface WorkHistoryQuery {

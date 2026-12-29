@@ -7,6 +7,7 @@ import { assetThumbnailUrl } from '../../asset-thumbnail'
 import type { ByteRange } from '../../byte-range'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { RecentWork, WorksDomainEvent, WorksDomainService, WorksErrorCode } from '../../ui-bridge/core/works-contract'
+import { recoveredFailureState } from '../../vault-recovered'
 import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, usesOnlineContent, WorkPackageRejected } from '../../work-package'
 import { buildWorkStorageKey, clearWorkStorage, deleteWorkStorage } from '../../work-storage'
 import { openWorkView, type WorkContent, type WorkView, type WorkViewOptions } from '../../work-view'
@@ -25,6 +26,12 @@ export interface WorksDependencies extends HistorySources {
   deleteStorage(storageKey: string): Promise<void>
   choose(from: 'file' | 'folder'): Promise<string | null>
   openView(options: WorkViewOptions): WorkView
+}
+
+const historyFailures = {
+  offline: '素材文件夹的硬盘没有接上，接好后再打开',
+  missing: '找不到原文件，可能移走或删除了',
+  damaged: '这一件现在读不出来，请重新读取',
 }
 
 const maximumWorks = 60
@@ -246,7 +253,7 @@ export function createWorksRuntime(
       }
     } catch (error) {
       if (work) fail(error, '这个作品的文件找不到了')
-      else fail('history', '这一件现在读不出来，请重新读取')
+      else fail('history', historyFailures[recoveredFailureState(error)])
       return
     }
     if (!isMine()) return

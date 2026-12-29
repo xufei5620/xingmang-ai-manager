@@ -11,7 +11,7 @@ import { isRecord } from './input-guards'
 import { accountRealms, realmForExplicitSite, requireRealmUserId } from './realm-account'
 import { redactSecretPatterns } from './redaction-patterns'
 import { findReparseComponent, readSafeUtf8File } from './safe-local-data'
-import type { VaultContext, VaultEntry } from './vault-context'
+import { embedsLocationOrMarkup, type VaultContext, type VaultEntry } from './vault-context'
 import { videoStudioPlanLimits } from './video-studio-plan'
 import {
   MAX_VIDEO_STUDIO_PROJECT_FILE_BYTES, MAX_VIDEO_STUDIO_PROJECTS, MAX_VIDEO_STUDIO_PROJECTS_TOTAL_BYTES,
@@ -164,7 +164,7 @@ function displayText(value: unknown, maximum: number): string {
   // Drop the entire field when it can embed a path, markup or a runtime payload.
   // Cutting a credential first would defeat the existing shape and field redactors.
   const line = value.slice(0, 4096).replace(/\s+/g, ' ').trim()
-  if (/[<>\\/\x00-\x1F\x7F\u202a-\u202e\u2066-\u2069]|&(?:lt|gt|#\d+|#x[0-9a-f]+);|(?:file|data|blob|javascript):/i.test(line)) return ''
+  if (embedsLocationOrMarkup(line)) return ''
   if (/sk-|bearer\s|(?:token|secret|password|key|密码|密钥)["']?\s*[:=：]/i.test(line)) return ''
   return redactSecretPatterns(line).slice(0, maximum)
 }

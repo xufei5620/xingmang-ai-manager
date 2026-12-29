@@ -247,7 +247,7 @@ describe('works domain', () => {
     expect(files.map((file) => [fs.readFileSync(file), fs.statSync(file).mtimeMs])).toEqual(before)
   })
 
-  it('offers a newly delivered image from the current inbox without disclosing its receipt or touching the file', async () => {
+  async function recoverImage() {
     const data = path.join(root, 'data')
     const identities = createActiveIdentityReader({ siteId: 'solov', realmId: 'xm-account', accountOrigin: 'https://unit.test' }, {
       getSessionRevision: () => 1, getSessionState: () => ({ authenticated: true, account: { userId: 7 } }),
@@ -270,7 +270,11 @@ describe('works domain', () => {
     expect(await recovery.images.flush(7)).toBe('complete')
     const location = path.join(media, 'xm-account', 'user-7', 'recovered', 'v1')
     const [deliveryId] = fs.readdirSync(location)
-    const file = path.join(location, deliveryId, 'asset.png')
+    return { fixture, ready, png, data, deliveryId, file: path.join(location, deliveryId, 'asset.png') }
+  }
+
+  it('offers a newly delivered image from the current inbox without disclosing its receipt or touching the file', async () => {
+    const { fixture, ready, png, deliveryId, file } = await recoverImage()
     const before = fs.statSync(file).mtimeMs
     const page = await historyPage(fixture)
     expect(page.items).toMatchObject([{ kind: 'image', state: 'ready', title: expect.stringContaining('找回') }])
@@ -287,6 +291,33 @@ describe('works domain', () => {
     fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
     await expect(content.read(() => null)).rejects.toThrow()
     expect((await historyPage(fixture)).total).toBe(0)
+  })
+
+  it('tells a moved file, a disconnected disk and an unreadable one apart, and never claims the original is still there', async () => {
+    const { fixture, data, file } = await recoverImage()
+    const listed = (await historyPage(fixture)).items[0]
+    const aside = path.join(root, 'aside.png')
+    fs.renameSync(file, aside)
+    async function openFailure(id: string) {
+      const seen = fixture.viewEvents().length
+      await fixture.call('openWork', { workId: id, ...place })
+      await vi.waitFor(() => expect(fixture.viewEvents().length).toBeGreaterThan(seen))
+      return fixture.viewEvents().at(-1)
+    }
+    expect(await openFailure(listed.id)).toMatchObject({ state: 'failed', message: '找不到原文件，可能移走或删除了' })
+    expect((await historyPage(fixture)).items).toMatchObject([{ kind: 'image', title: listed.title, state: 'missing' }])
+
+    fs.renameSync(aside, file)
+    const [table] = fs.readdirSync(path.join(data, 'media-roots'), { recursive: true, encoding: 'utf8' }).filter((name) => name.endsWith('roots.json'))
+    const roots = path.join(data, 'media-roots', table)
+    const connected = fs.readFileSync(roots, 'utf8')
+    const parsed = JSON.parse(connected) as { locations: Array<{ volumeId: string }> }
+    fs.writeFileSync(roots, JSON.stringify({ ...parsed, locations: parsed.locations.map((location) => ({ ...location, volumeId: '1' })) }))
+    expect((await historyPage(fixture)).items).toMatchObject([{ kind: 'image', title: listed.title, state: 'offline' }])
+    fs.writeFileSync(roots, connected)
+    expect((await historyPage(fixture)).items).toMatchObject([{ title: listed.title, state: 'ready' }])
+    fs.writeFileSync(file, 'changed')
+    expect((await historyPage(fixture)).items).toMatchObject([{ title: listed.title, state: 'damaged' }])
   })
 
   it('only offers an original media copy from the visible selection and revokes the preview on switch', async () => {

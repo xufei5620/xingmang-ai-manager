@@ -22,7 +22,12 @@ const kinds: Record<WorkHistoryItem['kind'], { icon: IconName; label: string }> 
   studio: { icon: 'clapperboard', label: '剪辑' },
 }
 
-const damagedMessage = '这一件读不出来，原文件还在'
+// 三种都不替客户保证原件还在：这里只看得见读没读到。
+const problems: Record<Exclude<WorkHistoryItem['state'], 'ready'>, string> = {
+  offline: '素材文件夹的硬盘没有接上，接好后再来看',
+  missing: '找不到原文件，可能移走或删除了',
+  damaged: '这一件现在读不出来',
+}
 
 function stepSection(event: KeyboardEvent<HTMLDivElement>) {
   if (!(event.target instanceof HTMLButtonElement) || event.altKey || event.ctrlKey || event.metaKey) return
@@ -39,7 +44,7 @@ function stepSection(event: KeyboardEvent<HTMLDivElement>) {
 
 function HistoryEntry({ item, onOpen }: { item: WorkHistoryItem; onOpen: WorkHistoryProps['onOpen'] }) {
   const { icon, label } = kinds[item.kind]
-  const problem = item.state === 'damaged' ? damagedMessage : item.state === 'missing' ? '找不到原文件' : undefined
+  const problem = item.state === 'ready' ? undefined : problems[item.state]
   const content = (
     <>
       <span className="app-history-icon"><Icon name={problem ? 'triangle-alert' : icon} size={20} /></span>

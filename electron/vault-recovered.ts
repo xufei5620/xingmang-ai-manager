@@ -8,7 +8,9 @@ import { readBoundedFile } from './bounded-file'
 import { readCurrentRecord, readRecoveryState, requireEvidence, type RecoverySession } from './recovery-account'
 import { recoveryRoot } from './recovery-delivery'
 import { isRecoveryUuid, type RecoveryRecord } from './recovery-inbox-v1'
-import { assertRecoveryRoot, guardRecoveryFile, resolveRecoveryAsset, type RecoveryRoot } from './recovery-media-root'
+import {
+  assertRecoveryRoot, guardRecoveryFile, RecoveryDiskOfflineError, RecoveryFileMissingError, resolveRecoveryAsset, type RecoveryRoot,
+} from './recovery-media-root'
 import { scanRecoveryDirectory } from './recovery-record-index'
 import type { VaultAsset } from './vault-assets'
 import type { VaultContext, VaultEntry } from './vault-context'
@@ -17,6 +19,10 @@ type Delivered = Extract<RecoveryRecord, { phase: 'delivered' }>
 
 export interface RecoveredWork extends VaultEntry {
   readRecovered(guard: VaultContext): Promise<VaultAsset>
+}
+
+export function recoveredFailureState(error: unknown): 'offline' | 'missing' | 'damaged' {
+  return error instanceof RecoveryDiskOfflineError ? 'offline' : error instanceof RecoveryFileMissingError ? 'missing' : 'damaged'
 }
 
 // The receipt and the current media index must still agree when opening a
@@ -74,27 +80,29 @@ export async function inspectRecoveredWorks(
         if (works.length >= MAXIMUM_INDEXED_ASSETS || !entry.isFile() || !entry.name.endsWith('.json')) return
         const id = entry.name.slice(0, -5)
         if (!isRecoveryUuid(id) || !id.startsWith(shard.name)) return
+        let work: VaultEntry = { kind: 'image', id, title: '找回的作品', state: 'damaged', preview: '' }
         try {
           const { record } = await readCurrentRecord(session, id)
           if (record.phase !== 'delivered' || record.reason || record.asset.origin !== 'media') return
-          const root = await (folder ??= recoveryRoot(session))
-          await resolveRecoveryAsset(root, id, record.asset)
-          check()
           const kind = record.source === 'stashed-image' ? 'image' : 'video'
           const title = (kind === 'image' ? '找回的图片' : '找回的视频') + ' · ' + record.updatedAt.slice(0, 10)
           const format = path.extname(record.asset.relativePath).slice(1).toUpperCase()
-          works.push({
-            kind, id, title, state: 'ready', recordedAt: Date.parse(record.updatedAt),
-            preview: format + ' · ' + Math.ceil(record.asset.bytes / 1024) + ' KB',
-            readRecovered: (guard) => openRecovered(guard, session, root, record),
-          })
-        } catch {
+          const preview = format + ' · ' + Math.ceil(record.asset.bytes / 1024) + ' KB'
+          work = { kind, id, title, state: 'damaged', recordedAt: Date.parse(record.updatedAt), preview }
+          const root = await (folder ??= recoveryRoot(session))
+          await resolveRecoveryAsset(root, id, record.asset)
           check()
-          works.push({ kind: 'image', id, title: '找回的作品', state: 'damaged', preview: '无法读取原作品' })
+          works.push({ ...work, state: 'ready', readRecovered: (guard) => openRecovered(guard, session, root, record) })
+        } catch (error) {
+          check()
+          // The receipt is still here, so say which work it is and what is known about its file.
+          works.push({ ...work, state: recoveredFailureState(error) })
         }
       })
     })
-    if (folder) await assertRecoveryRoot(await folder)
+    // A folder that could not be opened has already marked its works above.
+    const root = await folder?.catch(() => undefined)
+    if (root) await assertRecoveryRoot(root)
     check()
   } catch {
     context.assertCurrent()

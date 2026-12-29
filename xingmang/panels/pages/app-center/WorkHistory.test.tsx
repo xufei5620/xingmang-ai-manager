@@ -107,13 +107,15 @@ describe('work history in the app center', () => {
       { ...conversation, id: '2', kind: 'video', title: '片头' },
       { ...conversation, id: '3', kind: 'image', title: '损坏的图', state: 'damaged' },
       { ...conversation, id: '4', kind: 'video', title: '丢失的视频', state: 'missing' },
+      { ...conversation, id: '5', kind: 'image', title: '没接上的图', state: 'offline' },
     ]
     const html = render({ page: { ...page, section: 'media', items, offset: 0, total: items.length } })
     expect(html).toContain('查看封面')
     expect(html).toContain('查看片头')
-    expect(html).toContain('这一件读不出来，原文件还在')
-    expect(html).toContain('找不到原文件')
-    expect(html).not.toMatch(/查看损坏的图|查看丢失的视频|<img |<video /)
+    expect(html).toContain('这一件现在读不出来')
+    expect(html).toContain('找不到原文件，可能移走或删除了')
+    expect(html).toContain('素材文件夹的硬盘没有接上，接好后再来看')
+    expect(html).not.toMatch(/原文件还在|查看损坏的图|查看丢失的视频|查看没接上的图|<img |<video /)
   })
 
   it('displays the full conversation as plain text and explains what continuing does', () => {

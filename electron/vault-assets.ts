@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { MAXIMUM_INDEXED_ASSETS, type AiAssetMediaType } from './ai-asset-index'
@@ -9,7 +10,7 @@ import { DEFAULT_MAXIMUM_IMAGE_BYTES, inspectAiImage } from './ai-asset-store'
 import { DEFAULT_MAXIMUM_AUDIO_BYTES, inspectAudio } from './ai-audio-asset-store'
 import { DEFAULT_MAXIMUM_VIDEO_BYTES, inspectMp4Video } from './ai-video-asset-store'
 import { readDirectoryEntries } from './bounded-directory'
-import { readBoundedFile, readBoundedFilePrefix, readBoundedUtf8File } from './bounded-file'
+import { readBoundedFile, readBoundedFileDigest, readBoundedFilePrefix, readBoundedUtf8File } from './bounded-file'
 import { parseCanvasProjectWorkflow } from './canvas-project-package'
 import { isRecord } from './input-guards'
 import { accountRealms, realmForExplicitSite, requireRealmUserId } from './realm-account'
@@ -17,7 +18,7 @@ import { resolveRealmDataRoots } from './realm-data-roots'
 import { redactSecretPatterns } from './redaction-patterns'
 import { findReparseComponent } from './safe-local-data'
 import { isInsideOneDrive } from './starter-workspace'
-import type { VaultContext, VaultEntry } from './vault-context'
+import { embedsLocationOrMarkup, type VaultContext, type VaultEntry } from './vault-context'
 
 const projectIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const assetIdPattern = /^[A-Za-z0-9_-]{43}$/
@@ -43,6 +44,8 @@ interface IndexedFile {
   date: string
   damaged?: boolean
   deleted?: boolean
+  /** The same id in another root. Only usable once every copy is shown to hold the same bytes. */
+  copies?: IndexedFile[]
   name?: string
   updatedAt?: number
 }
@@ -56,7 +59,7 @@ export function vaultFailureState(error: unknown): 'missing' | 'damaged' {
 export function vaultLabel(value: unknown, fallback: string): string {
   if (typeof value !== 'string' || !value.trim()) return fallback
   const line = value.replace(/\s+/g, ' ').trim()
-  if (/[\\/<>]|(?:file|data|blob|javascript|https?):|[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/i.test(line)
+  if (embedsLocationOrMarkup(line)
     || /sk-|bearer\s|(?:token|secret|password|key|密码|密钥)["']?\s*[:=：]/i.test(line)) return fallback
   return redactSecretPatterns(line).slice(0, 128) || fallback
 }
@@ -148,7 +151,7 @@ async function applyMetadata(context: VaultContext, directory: string, files: Ma
     context.assertCurrent()
     if (vaultFailureState(error) !== 'missing') {
       for (const row of files.values()) {
-        if (row.directory === directory && (shard === undefined || aiAssetMetadataShardOf(row.id) === shard)) row.damaged = true
+        if ([row, ...(row.copies ?? [])].some((copy) => copy.directory === directory) && (shard === undefined || aiAssetMetadataShardOf(row.id) === shard)) row.damaged = true
       }
     }
   }
@@ -193,10 +196,13 @@ async function indexFiles(context: VaultContext, directories: readonly string[],
     readable.push(directory)
     for (const [id, row] of rows) {
       // The old index orders dates within a root, but a second root has
-      // no precedence. Never guess which copy a saved reference meant.
+      // no precedence. Never guess which copy a saved reference meant: a
+      // library copied as a whole is fine, as long as the bytes agree.
       const previous = files.get(id)
-      if (previous) previous.damaged = true
-      else if (files.size < MAXIMUM_INDEXED_ASSETS) files.set(id, row)
+      if (previous) {
+        if (row.damaged || row.extension !== previous.extension) previous.damaged = true
+        ;(previous.copies ??= []).push(row)
+      } else if (files.size < MAXIMUM_INDEXED_ASSETS) files.set(id, row)
     }
   }
   // A previous interrupted move may have separated a recycle-bin record
@@ -247,6 +253,12 @@ function mediaFolder(context: VaultContext, directories: readonly string[], want
     const { bytes, size, complete } = await checkedRead(context, row.file, () => readBoundedFilePrefix(row.file, 64, '历史素材'))
     if (size > byteLimits[row.kind]) throw new Error('历史素材超过安全上限')
     checkHeader(row, bytes, complete)
+    // Listing compares sizes and the first bytes. A whole library can exist
+    // twice, so the full comparison waits until one work is opened.
+    for (const { file } of row.copies ?? []) {
+      const copy = await checkedRead(context, file, () => readBoundedFilePrefix(file, 64, '历史素材'))
+      if (copy.size !== size || !copy.bytes.equals(bytes)) throw new Error('历史素材有两份，内容不同')
+    }
     context.assertCurrent()
     return size
   }
@@ -258,6 +270,14 @@ function mediaFolder(context: VaultContext, directories: readonly string[], want
       { originalPath: true, assertCurrent: () => context.assertCurrent() },
     ))
     checkHeader(row, bytes, true)
+    if (row.copies) {
+      const guard = { originalPath: true as const, assertCurrent: () => context.assertCurrent() }
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      for (const { file } of row.copies) {
+        const copy = await checkedRead(context, file, () => readBoundedFileDigest(file, bytes.length, '历史素材', 0, guard))
+        if (copy.sha256 !== sha256) throw new Error('历史素材有两份，内容不同')
+      }
+    }
     context.assertCurrent()
     return { id, kind: row.kind, extension: row.extension, bytes }
   }
