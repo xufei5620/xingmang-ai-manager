@@ -624,8 +624,8 @@ export default function register({ check, open, visit }) {
       await closing.waitFor({ state: 'detached' })
       await settings(page).getByRole('heading', { name: '通用设置' }).waitFor()
       await updates()
-      await settle(page)
-      assert.equal(await settings(page).getByRole('button', { name: '检查更新' }).count(), 1)
+      // 换到这一页以后还要读两份状态才画出按钮，数两帧不够，慢机器上会抢在前面。
+      await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
       assert.equal(await page.getByRole('dialog').count(), 1)
       assert.equal(await original.evaluate(element => element.isConnected), true)
     }

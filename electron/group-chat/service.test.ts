@@ -35,7 +35,8 @@ function createService(options: Partial<GroupChatServiceOptions> = {}): GroupCha
 }
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-')))
+  // The Windows runner's temp folder is an 8.3 alias, which the real chat service refuses as a project path.
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-')))
   port = new FakeGroupChatPort()
   folders = new FakeFolders(path.join(root, 'projects'))
   lease = { siteId: 'xm', userId: 7, sessionRevision: 1 }

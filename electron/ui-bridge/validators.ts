@@ -618,7 +618,7 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
   if (typeof text !== 'string' || text.length > 200_000) fail('未发送文字格式错误')
   if (homeOverflow !== undefined && (obj.conversationId !== null || typeof homeOverflow !== 'string' || homeOverflow.length > 200_000
     || !text.trim() || !homeOverflow.trim() || text.trimEnd().length + 1 + homeOverflow.length <= 200_000
-    || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) fail('首页草稿格式错误')
+    || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) fail('未发送文字格式错误')
   if (unconfirmedText !== undefined && (typeof unconfirmedText !== 'string' || unconfirmedText.length > 200_000)) fail('未发送文字格式错误')
   const continuation = obj.continuation === undefined ? undefined : parseDraftContinuation(requirePlainObject(obj.continuation, continuationFields, '接续选项'))
   if (continuation && (obj.conversationId === null || (continuation.retryText && unconfirmedText !== undefined))) fail('接续选项格式错误')
