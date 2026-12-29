@@ -19,7 +19,8 @@ import { registerExternalClientHandlers } from '../ipc/handlers/external-clients
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import { createToolInstallBoard } from '../tool-install-board'
-import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
+import type { AgentsDomainEvent, AgentToolId, ConversationToolId } from '../ui-bridge/core/agents-contract'
+import { agentsDomain } from '../ui-bridge/domains/agents'
 import { createInstallFailureObserver } from '../usage-stats'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
@@ -440,7 +441,7 @@ describe('agents service', () => {
     const request = { toolId: 'deepseek' } as const
     expect((await f.service.launch(request)).ok).toBe(true)
     await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek'))
-    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function))
+    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function), undefined)
     await f.service.launch(request)
     await vi.waitFor(() => expect(f.events.some(event => event.type === 'launch-cancelled')).toBe(true))
     await f.service.launch(request)
@@ -988,17 +989,19 @@ describe('agents service', () => {
     })
 
     it('opens the DeepSeek CLI in the verified project and only brings the desktop app forward', async () => {
+      // 页面点下去先经过正式入口的核对，再到这里。入口不收的，这里做得再对客户也打不开。
+      const fromPage = (toolId: ConversationToolId) => agentsDomain.methods.launch.input({ ...request, toolId })
       const resolveConversationWorkspace = vi.fn().mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/talk')
         .mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/other')
       const openDeepSeekTerminal = vi.fn(async () => {})
       const choose = vi.fn()
       const app = createFixture({ 'workspace:choose': choose }, undefined, { resolveConversationWorkspace, openDeepSeekTerminal })
-      await app.service.launch({ ...request, toolId: 'deepseek' })
+      await app.service.launch(fromPage('deepseek'))
       await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek']))
       expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', 'dsh'], ['talk-1', 'dsh']])
-      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function))
+      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function), expect.any(Function))
       // 打开前项目换了位置，不能悄悄开到旧文件夹。
-      await app.service.launch({ ...request, toolId: 'deepseek' })
+      await app.service.launch(fromPage('deepseek'))
       await vi.waitFor(() => expect(app.notices()).toContain('这段对话的工作文件夹已更改，请重新打开。'))
       expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
       expect(choose).not.toHaveBeenCalled()
@@ -1009,7 +1012,7 @@ describe('agents service', () => {
         resolveConversationWorkspace: resolve,
         deepSeekDesktop: { inspect: vi.fn(async () => ({ supported: true, installed: true, version: null })), launch: launchDesktop } as never,
       })
-      await desktop.service.launch({ ...request, toolId: 'deepseek-desktop' })
+      await desktop.service.launch(fromPage('deepseek-desktop'))
       await vi.waitFor(() => expect(launchDesktop).toHaveBeenCalledTimes(1))
       expect(resolve).not.toHaveBeenCalled()
     })

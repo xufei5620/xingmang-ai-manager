@@ -83,6 +83,8 @@ export interface StoredTask {
     previous?: boolean
   }
   lastText: string
+  /** 这条对话已经收到的前几项成品是哪一稿。前面改过稿，接着做时要再交一次。 */
+  earlierSeen?: string
   contextOmitted: boolean
   unchecked: boolean
   interruption: { readonly kind: AgentFailureKind | 'app-restarted'; readonly hasProgress: boolean; readonly unconfirmed: boolean } | null

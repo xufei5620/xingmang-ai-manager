@@ -43,6 +43,7 @@ function isPlannedTask(value: unknown): boolean {
 function isStoredTask(value: unknown): boolean {
   return isRecord(value) && isPlannedTask(value.plan) && hasTexts(value, ['providerId', 'suggestedProviderId', 'lastText'])
     && (value.resultText === undefined || (typeof value.resultText === 'string' && value.resultText.length <= maximumResultLength))
+    && (value.earlierSeen === undefined || typeof value.earlierSeen === 'string')
     && (value.partialText === undefined || (typeof value.partialText === 'string' && value.partialText.length <= maximumResultLength))
     && taskStatuses.includes(String(value.status)) && ['work', 'review'].includes(String(value.phase)) && ['work', 'continue', 'rework', 'note'].includes(String(value.next))
     && ['blockedBy', 'consented', 'notes', 'changed'].every((name) => isTextList(value[name])) && Array.isArray(value.reviews) && value.reviews.every(isRecord)

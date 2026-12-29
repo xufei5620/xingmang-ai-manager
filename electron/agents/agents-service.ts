@@ -69,7 +69,8 @@ export interface AgentsServiceDependencies {
   readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace'>
   resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude' | 'dsh'): Promise<string | null>
   readonly deepSeekDesktop?: DeepSeekDesktop
-  openDeepSeekTerminal?(workspace: string, isCurrent: () => boolean): Promise<void>
+  /** verify：排队等前面的装完以后、真交给终端以前，再核对一次文件夹还是这段对话的。 */
+  openDeepSeekTerminal?(workspace: string, isCurrent: () => boolean, verify?: () => Promise<void>): Promise<void>
   readonly system: {
     scan(force: boolean): Promise<Pick<SystemSnapshot, 'clis' | 'desktopApps'>>
     /** 只读这一家的本机安装状态，不能执行 CLI、修复或写入配置。 */
@@ -1076,7 +1077,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (!workspace) return null
         if (project) await project.verify()
         assertSameAccount()
-        await deps.openDeepSeekTerminal(workspace, () => !disposed && account.isCurrent())
+        await deps.openDeepSeekTerminal(workspace, () => !disposed && account.isCurrent(), project?.verify)
         return done
       }
     }

@@ -17,7 +17,7 @@ import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, MAX_RETRY_
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
 import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
-  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, isEmptyReport, isUncheckable, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, type KnownMail, type MailboxOutcome,
+  adoptOutcomes, applyConclusions, applyModelFailure, canReuseFiltered, canReuseMail, finishReport, isEmptyReport, isUncheckable, listMailboxIds, listRerunMails, markSent, mergeReceived, prepareRerun, recoverReport, removeMailbox, reviewMail, selectBatch, setAsideNew, type KnownMail, type MailboxOutcome,
 } from './mail-run'
 import { buildNotices, type MailNotices } from './mail-notices'
 import { MailStoreError, type MailStore, type StoredMailData } from './mail-store'
@@ -68,7 +68,8 @@ interface Run {
   /** 只补收这几家，其他邮箱等原来的时间。 */
   readonly only?: ReadonlySet<string>
   /** 客户刚重新连上了哪一家，不是网络自己恢复的。 */
-  readonly isReconnect: boolean
+  /** 这次由客户手动重新连上的几家。补到的信只有它们的才接着分析。 */
+  readonly reconnected: ReadonlySet<string>
   /** 客户重新连上后补到的那几封。只分析这几封，以前没分析成的等客户自己点。 */
   catchUp?: {
     readonly mailIds: ReadonlySet<string>
@@ -741,8 +742,8 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   /** 占住。一次只整理一份，占住到做完之间再点都是“正在整理”。 */
-  function claimRun(session: Session, reportId: string, phase: MailRunPhase, isScheduled: boolean, only?: ReadonlySet<string>, isReconnect = false): Run {
-    const run: Run = { reportId, controller: new AbortController(), isScheduled, phase, only, isReconnect }
+  function claimRun(session: Session, reportId: string, phase: MailRunPhase, isScheduled: boolean, only?: ReadonlySet<string>, reconnected: ReadonlySet<string> = new Set()): Run {
+    const run: Run = { reportId, controller: new AbortController(), isScheduled, phase, only, reconnected }
     session.run = run
     session.lastAttemptAt = now().getTime()
     return run
@@ -790,9 +791,9 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
     // 收到信以前只在内存里：这时候退出，什么都没花，也没有可丢的。
     session.reports.set(report.reportId, report)
-    const isReconnect = session.reconnected.size > 0
+    const reconnected = new Set(session.reconnected.keys())
     session.reconnected.clear()
-    const run = claimRun(session, report.reportId, 'receiving', isScheduled, only, isReconnect)
+    const run = claimRun(session, report.reportId, 'receiving', isScheduled, only, reconnected)
     launchRun(session, run, () => receiveAndAnalyze(session, run, started))
     return report
   }
@@ -894,19 +895,22 @@ export function createMailService(options: MailServiceOptions): MailService {
       const mode = run.isScheduled ? 'automatic' : pausedForHistory(session, started) ? 'warned' : 'manual'
       let restored = restoreHistory(merged, session.history, mode)
       for (const other of session.reports.values()) if (other !== report) restored = adoptOutcomes(restored, other)
-      if (run.only && !run.isReconnect && previous && resolveRerun(previous).kind !== 'none') {
+      const isPending = previous !== null && resolveRerun(previous).kind !== 'none'
+      if (run.only && previous && isPending && !run.reconnected.size) {
         // 网络自己恢复后的补收不能替客户点「重新分析」。保留原汇报和提醒编号，尤其不能重发上一次结果不明的信。
         const { reportId, createdAt, rerunAt, status, aiFamily } = previous
-        await writeReport(session, { ...restored, reportId, createdAt, rerunAt, status, aiFamily })
+        await writeReport(session, { ...setAsideNew(restored, previous), reportId, createdAt, rerunAt, status, aiFamily })
         session.reports.delete(run.reportId)
         emitReport(session, reportId)
       } else {
         // 客户自己重新连上的那一家，补到的信接着分析。以前没分析成的（不管哪一家）不能跟着补发，也不能因此失去原来的重试入口。
         if (run.only) {
-          const pending = previous && resolveRerun(previous).kind !== 'none' ? { status: previous.status, aiFamily: previous.aiFamily } : null
-          run.catchUp = { mailIds: new Set(outcomes.flatMap(({ received }) => received.map(({ mailId }) => mailId))), aiFamily: restored.aiFamily, pending }
+          const pending = previous && isPending ? { status: previous.status, aiFamily: previous.aiFamily } : null
+          // 还有一批在等客户点重试时，同一趟顺带补到的别家的信也只收不发。
+          const analyzable = pending ? outcomes.filter(({ mailboxId }) => run.reconnected.has(mailboxId)) : outcomes
+          run.catchUp = { mailIds: new Set(analyzable.flatMap(({ received }) => received.map(({ mailId }) => mailId))), aiFamily: restored.aiFamily, pending }
           // 中途退出时，重试入口也要跟着原来那一批的模型。
-          if (pending) restored = { ...restored, aiFamily: pending.aiFamily }
+          if (previous && pending) restored = { ...setAsideNew(restored, previous, run.catchUp.mailIds), aiFamily: pending.aiFamily }
         }
         await writeReport(session, restored)
         for (const { reportId } of sameDay) await dropReport(session, reportId)

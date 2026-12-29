@@ -18,6 +18,10 @@ export const AGENT_TOOL_IDS = [
 
 export type AgentToolId = (typeof AGENT_TOOL_IDS)[number]
 
+/** 能从一条对话里打开的原版。页面按这张表挑，入口按这张表收，两边不会对不上。 */
+export const CONVERSATION_TOOL_IDS = ['codex-desktop', 'codex', 'claude', 'deepseek-desktop', 'deepseek'] as const satisfies readonly AgentToolId[]
+export type ConversationToolId = (typeof CONVERSATION_TOOL_IDS)[number]
+
 export type AgentInstallStep = 'runtime' | 'download' | 'install' | 'configure' | 'cancelling' | 'official-download'
 
 export interface AgentToolProgress {

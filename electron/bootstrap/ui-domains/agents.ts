@@ -43,13 +43,16 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       enqueue: launch => systemService.enqueueDeepSeekDesktopLaunch(launch),
       enqueueChange: systemService.enqueueDeepSeekDesktopChange,
     }),
-    async openDeepSeekTerminal(workspace, isCurrent) {
+    async openDeepSeekTerminal(workspace, isCurrent, verify) {
       const work = environment.accountWork.queue()
       try {
-        await systemService.harnessRuntime.launch(work, runtime => launchDeepSeekTerminal(runtime, {
-          platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode ?? 'trusted-only',
-          workspace, isCurrent: () => isCurrent() && work.isCurrent(),
-        }))
+        await systemService.harnessRuntime.launch(work, async (runtime) => {
+          await verify?.()
+          await launchDeepSeekTerminal(runtime, {
+            platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode ?? 'trusted-only',
+            workspace, isCurrent: () => isCurrent() && work.isCurrent(),
+          })
+        })
       } finally {
         work.release()
       }

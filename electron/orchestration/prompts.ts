@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { createBlockId, describeBlockFormat } from './answer-block'
 import { TEAMWORK_LIMITS } from '../ui-bridge/core/teamwork-contract'
 import { activeTasks, type StoredTask, type StoredTeamwork } from './state'
@@ -54,11 +55,21 @@ function answerMaterials(tasks: readonly StoredTask[]): string[] {
     : [])
 }
 
-function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[] {
-  const earlier = task.blockedBy.flatMap((id) => {
+function earlierTasks(team: StoredTeamwork, task: StoredTask): StoredTask[] {
+  return task.blockedBy.flatMap((id) => {
     const item = team.tasks.find(({ plan }) => plan.taskId === id)
     return item && !item.removed ? [item] : []
   })
+}
+
+/** 前面几项现在是哪一稿。两稿的一句话说明可能一样，正文也要算进去。 */
+export function digestEarlierResults(team: StoredTeamwork, task: StoredTask): string {
+  const drafts = earlierTasks(team, task).map(({ plan, status, resultSummary, resultText, changed }) => [plan.taskId, status === 'skipped', resultSummary, resultText ?? null, changed])
+  return createHash('sha256').update(JSON.stringify(drafts)).digest('hex')
+}
+
+function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[] {
+  const earlier = earlierTasks(team, task)
   if (!earlier.length) return []
   const lines = earlier.map((item) => item.status === 'skipped'
     ? `「${item.plan.title}」已跳过，没有结果。`
@@ -121,9 +132,10 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   const partial = purpose === 'continue' && task.partialText
   const carried = fresh && started && !partial && (!previous || purpose === 'continue') ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
-  if (fresh || includeAssignment || purpose === 'work') {
-    // 原对话已经有回答时，续做只补本项要求。换人、重开或不确定有没有收到原任务时仍交齐前置结果。
-    const hasContext = !fresh && purpose === 'continue' && !!task.lastText
+  const isAssigned = fresh || includeAssignment || purpose === 'work'
+  if (isAssigned) {
+    // 原对话已经有回答、前面几项又没改过稿时，续做只补本项要求。换人、重开、换了稿或不确定有没有收到时仍交齐前置结果。
+    const hasContext = !fresh && purpose === 'continue' && !!task.lastText && task.earlierSeen === digestEarlierResults(team, task)
     parts.push(describeTask(team, task, !hasContext), workRules)
   } else {
     // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
@@ -144,8 +156,8 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   if (purpose === 'continue' && (fresh || includeAssignment) && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
   if (purpose === 'note' || task.noteWaiting) {
-    // 新对话和从头重试时，describeTask 已把补充原文带上。
-    if (!fresh && purpose !== 'work') parts.push(material('客户后来补充的', standingNotes(task).join('\n')))
+    // 带了整份要求的，describeTask 已把补充原文带上。
+    if (!isAssigned) parts.push(material('客户后来补充的', standingNotes(task).join('\n')))
     parts.push('请一并落实客户的补充要求，其余的不要动。')
   }
   parts.push(describeResultFormat(task, blockId))
