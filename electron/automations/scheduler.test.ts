@@ -104,6 +104,19 @@ describe('task scheduler', () => {
     expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00', late: true }])
   })
 
+  it('waits when the route listener reports online just before the resume listener', async () => {
+    const fixture = createFixture(new Date(2026, 11, 26, 8, 59))
+    fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 59, 58))
+    fixture.sleepUntil(new Date(2026, 11, 26, 9, 0, 1))
+    fixture.scheduler.wake()
+    fixture.scheduler.resumed()
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0, 30))
+    expect(fixture.due).toHaveLength(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 0, 31))
+    expect(fixture.due).toMatchObject([{ slot: '2026-12-26 09:00' }])
+  })
+
   it('waits after a nap too short for the timer to notice', async () => {
     const fixture = createFixture(new Date(2026, 11, 26, 8, 59))
     fixture.scheduler.arm('a', { schedule: daily, after: localSlot(fixture.now()) })

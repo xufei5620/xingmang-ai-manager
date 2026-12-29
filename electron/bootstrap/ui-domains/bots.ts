@@ -101,7 +101,8 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
     service,
     accountChanged: () => { for (const listener of [...accountListeners]) listener() },
     transitionSettled: () => { void service.start() },
-    resumed: () => service.wake(),
+    online: () => service.wake(),
+    resumed: () => service.resumed(),
     messages: {
       read: async () => buildBotMessages(unwrapMessages(await service.getOverview())),
       subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview)) }),

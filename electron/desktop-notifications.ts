@@ -36,6 +36,7 @@ export function getDesktopNotificationCapability(
 
 export interface DesktopNotificationControllerOptions {
   readEnabled(): boolean
+  readUpdatesEnabled?(): boolean
   focusMainWindow(): unknown | Promise<unknown>
   onOpenUpdates?(): unknown | Promise<unknown>
   onError(error: unknown): void
@@ -202,6 +203,10 @@ export function createDesktopNotificationController(
       if (!options.readEnabled()) { closeAll(); return 'ignored' }
       const update = updateDesktopNotification(snapshot, readAutoUpdate())
       if (!update) return 'ignored'
+      if (options.readUpdatesEnabled?.() === false) {
+        for (const key of active.keys()) close(key)
+        return 'ignored'
+      }
       if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
       if (seen.has(update.key)) return 'duplicate'
       // 前一条「正在后台下载」在量完盘之前就弹了，这时它已经不对，收掉。

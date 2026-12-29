@@ -145,6 +145,21 @@ describe('notifications a feature writes itself', () => {
 })
 
 describe('desktop notification lifecycle', () => {
+  it('mutes ordinary updates independently of other tasks and the imminent install announcement', () => {
+    let enabled = false
+    const { controller, notifications } = fixture({ readUpdatesEnabled: () => enabled })
+    const task = { key: 't1', title: '任务', body: '已完成' }
+    expect(controller.notifyCustomer(task)).toBe('requested')
+    expect(controller.handleUpdate(update())).toBe('ignored')
+    expect(controller.announce({ title: '即将安装', body: '星芒即将关闭' })).toBe('requested')
+    enabled = true
+    expect(controller.refresh()).toBe('requested')
+    enabled = false
+    expect(controller.handleUpdate(update({ phase: 'downloaded' }))).toBe('ignored')
+    expect(notifications[2].close).toHaveBeenCalledOnce()
+    expect(notifications[0].close).not.toHaveBeenCalled()
+  })
+
   it('does not create system notifications before the preference is enabled', () => {
     const { controller, runtime } = fixture({ readEnabled: () => false })
     expect(controller.handleUpdate(update())).toBe('ignored')

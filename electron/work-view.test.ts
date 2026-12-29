@@ -37,6 +37,32 @@ describe('work responder', () => {
     expect((await respond(get('/js/%E5%BA%94%E7%94%A8.js', { 'service-worker': 'script' }))).status).toBe(404)
   })
 
+  it('serves a uniquely named resource even when the page differs in case', async () => {
+    const files = new Map([
+      ['Index.HTML', Buffer.from('<link rel="stylesheet" href="styles/主题.css">')],
+      ['Styles/主题.CSS', Buffer.from('body{}')],
+      ['Images/Logo.PNG', Buffer.from('logo')],
+      ['Help/Index.HTML', Buffer.from('help')],
+    ])
+    const respond = createWorkResponder(host, { ...page, work: { entry: 'Index.HTML', files } })
+    const style = await respond(get('/styles/%E4%B8%BB%E9%A2%98.css?v=1'))
+    expect([style.status, await style.text(), style.headers.get('content-type')]).toEqual([200, 'body{}', 'text/css; charset=utf-8'])
+    expect(await (await respond(get('/images/logo.png'))).text()).toBe('logo')
+    expect(await (await respond(get('/HELP/'))).text()).toBe('help')
+    for (const path of ['/logo.png', '/elsewhere/logo.png', '/..%2fimages/logo.png', 'https://other.invalid/images/logo.png']) {
+      expect((await respond(get(path))).status, path).toBe(404)
+    }
+    expect((await respond(get('/images/logo.png', { 'service-worker': 'script' }))).status).toBe(404)
+  })
+
+  it('prefers exact names and refuses to guess between case variants in a work', async () => {
+    const files = new Map([['index.html', Buffer.from('home')], ['A.js', Buffer.from('first')], ['a.js', Buffer.from('second')]])
+    const respond = createWorkResponder(host, { ...page, work: { entry: 'index.html', files } })
+    expect(await (await respond(get('/A.js'))).text()).toBe('first')
+    expect(await (await respond(get('/a.js'))).text()).toBe('second')
+    expect((await respond(get('/a.JS'))).status).toBe(404)
+  })
+
   it('leaves the encoding of an old page to the page, byte for byte as it was picked', async () => {
     const old = Buffer.from([0x3c, 0x70, 0x3e, 0xbc, 0xc7, 0xd5, 0xcb])
     const respond = createWorkResponder(host, { ...page, work: { entry: 'index.html', files: new Map([['index.html', old]]) } } as WorkContent)
@@ -86,7 +112,7 @@ function createFakes(load: () => Promise<void> = async () => undefined, content:
   const view = { webContents: contents, setBounds: vi.fn(), setVisible: vi.fn(), setBorderRadius: vi.fn(), setBackgroundColor: vi.fn() }
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
-    webContents: Object.assign(new EventEmitter(), { getZoomFactor: () => 1.25, focus: vi.fn() }),
+    webContents: Object.assign(new EventEmitter(), { getZoomFactor: (): number => 1.25, focus: vi.fn() }),
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
   })
   const created: WebContentsViewConstructorOptions[] = []
@@ -362,6 +388,24 @@ describe('isolated work view', () => {
     const late = work.capture()
     work.close()
     expect(await late).toBeNull()
+  })
+
+  it('keeps the work content and its bounds at the same scale when the host zoom changes', async () => {
+    const { window, view, contents, onOpen, open } = createFakes()
+    const work = open()
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
+    expect(contents.setZoomFactor).toHaveBeenLastCalledWith(1.25)
+    const bounds = { x: 4, y: 6, width: 400, height: 200 }
+    window.webContents.getZoomFactor = () => 1.5
+    work.place({ bounds, visible: true })
+    expect(view.setBounds).toHaveBeenLastCalledWith({ x: 6, y: 9, width: 600, height: 300 })
+    expect(contents.setZoomFactor).toHaveBeenLastCalledWith(1.5)
+    work.place({ bounds, visible: false })
+    window.webContents.getZoomFactor = () => 1
+    work.place({ bounds, visible: true })
+    work.close()
+    work.place({ bounds, visible: true })
+    expect(contents.setZoomFactor.mock.calls).toEqual([[1.25], [1.5], [1]])
   })
 
   it('shows itself only once loaded, follows the zoomed page, and steps aside for dialogs', async () => {

@@ -9,6 +9,7 @@ import type {
 } from 'electron'
 import { AppSettingsStore } from '../app-settings'
 import { ipcEventChannels, type RendererNavigationTarget } from '../ipc-contract'
+import type { UiRequestedPage } from '../ui-bridge/contract'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import { revealMainWindow } from '../window-recovery'
 import { platformChannels } from './contract'
@@ -24,13 +25,19 @@ import {
 import { notifyPrivacyChanged } from './privacy-change-bridge'
 import { notifyAppearanceChanged } from './appearance-change-bridge'
 import { proxyBypassActive, proxySiteDirectActive } from './proxy-bypass-bridge'
-import { deliverToMainRenderer } from './renderer-delivery-bridge'
+import { deliverToMainRenderer, requestUiPage } from './renderer-delivery-bridge'
 import { trayAvailability } from './tray-availability-bridge'
 import { createLinuxAutostart } from '../linux-autostart'
 import {
   createPlatformNotifications,
   type PlatformNotificationRuntime,
+  type PlatformNotificationTarget,
 } from './notifications'
+
+const notificationPages: Record<PlatformNotificationTarget, UiRequestedPage> = {
+  home: 'home', chat: 'home', tasks: 'messages', topup: 'recharge',
+  announcement: 'messages', usage: 'usage', health: 'help',
+}
 
 export interface InstallPlatformApiOptions {
   app: App
@@ -175,9 +182,10 @@ export function installPlatformSystemApi(
             // 主进程只能认主窗口的页面：窗口被换成别处的地址时不发，同状态推送的口径。
             // 界面缩在托盘里被关掉的，先存着，重新加载好了再发（renderer-delivery-bridge.ts）；
             // 地址到发的那一刻再看。
+            openTools: renderer ? undefined : () => requestUiPage('agents'),
             openPage: (target) => {
+              if (!renderer) return requestUiPage(notificationPages[target])
               const page: RendererNavigationTarget = target
-              if (!renderer) return
               deliverToMainRenderer('onNavigate', () => {
                 if (isTrustedOwner(owner)) owner.send(ipcEventChannels.onNavigate, page)
               })

@@ -387,6 +387,8 @@ export function createPlatformNotifications(
     focusMainWindow: () => void
     /** 缺省时点通知只把窗口叫出来（旧行为）。 */
     openPage?: (target: PlatformNotificationTarget) => void
+    /** 经典界面的工具和活动都在首页，1.0 的工具另有一页。 */
+    openTools?: () => void
     onError: (error: unknown) => void
   },
   runtime: PlatformNotificationRuntime,
@@ -466,11 +468,12 @@ export function createPlatformNotifications(
     ) => {
       const target = resolveNotificationTarget(kind, eventKey)
       const openPage = options.openPage
+      const tools = kind === 'install' || kind === 'cliUpdate' ? options.openTools : undefined
       return present(
         kind,
         `${kind}:${eventKey}`,
         buildActivityNotificationMessage(kind, eventKey, detail),
-        target && openPage ? () => openPage(target) : undefined,
+        tools ?? (target && openPage ? () => openPage(target) : undefined),
       )
     },
     notifyHost: (

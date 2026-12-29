@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UI_DOMAIN_CAPABILITY_MATRIX } from '../../../xingmang/core/capability-matrix'
 import { createFakeMailbox } from '../../mail/mailbox-server.test-support'
 import { createMailStore } from '../../mail/mail-store'
-import { createFakeModel, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
+import * as mail from '../../mail/mail-service'
+import type { CustomerNotification } from '../../desktop-notifications'
+import { attachRendererDelivery, detachRendererDelivery } from '../../platform/renderer-delivery-bridge'
+import { createFakeModel, createMailBench, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import type { RealmAccountOwner } from '../../realm-account'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -47,14 +50,17 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
   const sockets: Duplex[] = []
   const model = createFakeModel()
   const log = vi.fn()
-  const notifyCustomer = vi.fn(() => 'requested' as const)
+  const notifyCustomer = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   let rejectSession: ((owner: RealmAccountOwner) => void) | null = null
   const openExternal = vi.fn(async () => undefined)
   const runtime = createMailRuntime({
     userDataDirectory,
     runtimeLog: { log, exception: vi.fn() },
     accountSessionReady: Promise.resolve(),
-    captureAccount: () => (lease && !isSwitching ? { lease, isCurrent: () => true } : null),
+    captureAccount: () => {
+      const captured = lease
+      return captured && !isSwitching ? { lease: captured, isCurrent: () => !isSwitching && lease === captured } : null
+    },
     notifyCustomer,
     hostOptions: {
       realmAccounts: {
@@ -135,6 +141,58 @@ afterEach(async () => {
 })
 
 describe('mail runtime', () => {
+  it('respects task preferences for reminders and opens mail only for the original account', async () => {
+    const factory = vi.spyOn(mail, 'createMailService')
+    const open = vi.fn()
+    const sendNow = (_key: string, send: () => void) => send()
+    attachRendererDelivery(sendNow, open)
+    const fixture = await createFixture()
+    try {
+      factory.mock.calls[0][0].notifyReminder({ reminderId: 'm1', dueDate: '2027-01-02' })
+      const [notice] = fixture.notifyCustomer.mock.calls[0]
+      expect(notice).toMatchObject({ kind: 'task', title: '邮件提醒', body: '有一封邮件将于 1 月 2 日到期' })
+      notice.onClick?.()
+      await fixture.switchTo(bob)
+      notice.onClick?.()
+      expect(open.mock.calls).toEqual([['mail']])
+    } finally {
+      detachRendererDelivery(sendNow)
+      factory.mockRestore()
+      await fixture.runtime.dispose?.()
+    }
+  })
+
+  it('waits a full half minute after a short nap even when the route listener reports online first', async () => {
+    const bench = await createMailBench({ now: new Date(2026, 11, 27, 7, 59) })
+    const mailbox = bench.servers.qq
+    mailbox.options.mails.push(mailFrom(1, new Date(bench.clock.getTime() - 3_600_000)))
+    await bench.connect()
+    await bench.accept()
+    const factory = vi.spyOn(mail, 'createMailService').mockReturnValue(bench.service)
+    try {
+      const runtime = createMailRuntime({
+        userDataDirectory: '', runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(),
+        captureAccount: () => ({ lease: alice, isCurrent: () => true }), notifyCustomer: () => 'requested', hostOptions: {},
+      }, { model: bench.model, limiter: { acquire: async () => undefined } })
+      const visits = mailbox.hosts.length
+      mailbox.options.mails.push(mailFrom(2, bench.clock))
+      await bench.advance(59_000)
+      bench.clock = new Date(bench.clock.getTime() + 2_000)
+      runtime.online?.()
+      runtime.resumed?.()
+      await bench.advance(20_000)
+      runtime.online?.()
+      await bench.advance(9_999)
+      expect(mailbox.hosts).toHaveLength(visits)
+      await bench.advance(1)
+      expect(bench.model.calls).toHaveLength(2)
+      expect(mailbox.hosts).toHaveLength(visits + 1)
+      runtime.dispose?.()
+    } finally {
+      factory.mockRestore()
+    }
+  })
+
   it('sorts the mail out, keeps it over a restart and writes nothing readable to disk or log', async () => {
     const fixture = await createFixture()
     const { service } = fixture.runtime

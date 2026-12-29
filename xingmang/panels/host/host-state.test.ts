@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, type UiResult } from '../../core/index'
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
 import { createInitialHostState, mountHostSession, type HostUiState } from './host-state'
+import { diagnosisRequest } from './page-request'
 
 const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', reason: 'sessionExpired', customerMessage: '登录已过期' } as const
 
@@ -14,6 +15,19 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
 }
 
 describe('host session', () => {
+  it('opens diagnostics inside help once for a system notification', async () => {
+    const fake = createFakeBridge()
+    const { pages, session } = mount(fake)
+    await settle()
+    fake.emit.window({ type: 'page-requested', page: 'agents' })
+    expect(diagnosisRequest.take()).toBeNull()
+    fake.emit.window({ type: 'page-requested', page: 'help' })
+    expect(pages).toEqual(['agents', 'help'])
+    expect(diagnosisRequest.take()).toBe(true)
+    expect(diagnosisRequest.take()).toBeNull()
+    session.dispose()
+  })
+
   it('says it is ready only after the window, the sign-in and the AI list are settled, without waiting for the balance', async () => {
     let answerSession!: (result: UiResult<AccountSessionSnapshot, never>) => void
     let settleCatalog!: () => void
