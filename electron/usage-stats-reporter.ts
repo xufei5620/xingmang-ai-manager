@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { createPackagedProblemReports, type ProblemReports } from './bootstrap/problem-reports'
 import { readBoundedResponseText } from './bounded-response'
+import { observeAppxDeployments } from './codex-desktop-appx'
 import type { ReportBudget } from './crash-reporter'
 import { isProxyConnectionFailure } from './network-failure'
 import { definitelyUnsent } from './problem-reports/sender'
@@ -22,6 +23,7 @@ import {
   usageStatsDay,
   usageStatsOrigins,
   withoutExpiredCounters,
+  type UsageCounterEvent,
   type UsageStatsEvent,
   type UsageStatsSnapshot,
   type UsageStatsState,
@@ -199,6 +201,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   let queue: Promise<unknown> = Promise.resolve()
   let timer: NodeJS.Timeout | null = null
   let running = false
+  let stopObservingAppx: (() => void) | undefined
   let stopped = false
 
   function serial<T>(task: () => Promise<T>): Promise<T> {
@@ -256,11 +259,11 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     return Promise.all([clearing, problems?.discard()]).then(() => undefined)
   }
 
-  function record(event: UsageStatsEvent): void {
+  function record(event: UsageCounterEvent): void {
     if (stopped) return
     const batch = options.readBatch()
     if (!batch) return
-    problems?.record(event)
+    if (event.kind !== 'appx') problems?.record(event)
     const { signal } = consent
     void serial(async () => {
       if (signal.aborted) return
@@ -355,6 +358,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     start() {
       if (running || stopped) return
       running = true
+      stopObservingAppx = observeAppxDeployments((target, outcome) => record({ kind: 'appx', target, outcome }))
       problems?.start()
       const batch = options.readBatch()
       if (!batch) void discard()
@@ -367,6 +371,8 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     stop() {
       running = false
       stopped = true
+      stopObservingAppx?.()
+      stopObservingAppx = undefined
       problems?.stop()
       if (timer) clearTimeout(timer)
       timer = null
