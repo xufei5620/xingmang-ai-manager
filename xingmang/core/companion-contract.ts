@@ -274,8 +274,6 @@ export interface CompanionDraft {
   readonly progress: CompanionProgress | null
   readonly result: CompanionCustomResult | null
   readonly failureMessage: string | null
-  /** 最近一次生成配置或试运行停下的原因，供界面选择下一步。 */
-  readonly stopReason?: CompanionStopReason | null
 }
 
 export type CompanionErrorCode =

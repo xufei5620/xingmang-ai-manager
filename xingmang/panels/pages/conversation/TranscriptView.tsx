@@ -41,10 +41,7 @@ interface StopCardProps extends StopProgress {
 }
 
 function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
-  if (rechargedBalanceLabel !== undefined && (cause.code === 'INSUFFICIENT_BALANCE' || cause.reason === 'insufficient-balance')) {
-    const notice = describeRecharged(rechargedBalanceLabel, cause.hasProgress)
-    return cause.requestSent && !cause.hasProgress ? { ...notice, detail: '重试可能再次扣费' } : notice
-  }
+  if (rechargedBalanceLabel !== undefined && (cause.code === 'INSUFFICIENT_BALANCE' || cause.reason === 'insufficient-balance')) return describeRecharged(rechargedBalanceLabel, cause.hasProgress)
   if (installPercent !== undefined && cause.code === 'TOOL_NOT_INSTALLED') return describeInstalling(cause.providerName)
   return describeStop({ ...cause, inConversation: true })
 }
@@ -170,7 +167,7 @@ function TurnContent(props: TurnViewProps) {
           {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
-              ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
+              ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
               : <div className="conversation-stopped"><span>{describeStop({ ...stop, providerName, modelName: props.modelName }).title}</span></div>)}
           {turn.finishedAt && (
             <div className="conversation-reply-footer">

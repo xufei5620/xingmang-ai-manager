@@ -31,8 +31,6 @@ export interface StoredRound {
   /** 单独再找一家检查时，对应退回那边的检查编号。 */
   readonly reviewId: string | null
   sessionId: string | null
-  /** 以交给工具时的扣费方式为准，客户后来换了来源也不改变这一次的提示。 */
-  billingSource?: AgentProvider['billingSource']
   /** prepared 还没发；sending 正在发，断在这里就是说不准；accepted 对方收下了。 */
   state: 'prepared' | 'sending' | 'accepted' | 'completed' | 'failed' | 'stopped' | 'unconfirmed'
   /** 开始发送后，只有明确的未发回执能排除扣费。旧记录没有回执。 */
@@ -148,20 +146,18 @@ export function isCoordinatorBusy(team: StoredTeamwork): boolean {
 /** 重开软件时没做完的一律停着等客户点，不发任何请求；发到一半的那一轮记成说不准。 */
 export function settleAfterRestart(team: StoredTeamwork): boolean {
   let changed = false
-  const sent = new Map<string | null, boolean>()
+  const accepted = new Set<string | null>()
   for (const round of team.rounds) {
     if (round.state !== 'prepared' && round.state !== 'sending' && round.state !== 'accepted') continue
-    sent.set(round.taskId, round.state !== 'prepared')
+    accepted.add(round.taskId)
     round.state = round.state === 'prepared' ? 'stopped' : 'unconfirmed'
     changed = true
   }
   for (const task of team.tasks) {
     if (task.removed || finishedStatuses.has(task.status) || task.status === 'waiting' || stuckStatuses.has(task.status)) continue
-    // 只有还在开工具的那一轮能确认没发，之前已经动过的也要接着做。
-    const dispatched = sent.get(task.plan.taskId)
-    const hasProgress = dispatched !== false || task.next === 'continue'
-    if (hasProgress && task.phase === 'work') task.next = 'continue'
-    task.interruption = { kind: 'app-restarted', hasProgress, unconfirmed: dispatched === true }
+    // 断电那一刻有没有动过，只能当作动过。
+    if (task.phase === 'work') task.next = 'continue'
+    task.interruption = { kind: 'app-restarted', hasProgress: true, unconfirmed: accepted.has(task.plan.taskId) }
     task.status = 'stopped'
     changed = true
   }

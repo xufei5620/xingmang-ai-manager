@@ -1430,196 +1430,20 @@ describe('teamwork interruptions', () => {
     expect(read('甲.md')).toBe('grok 写的')
   })
 
-  it.each(['official-account', 'customer-own-credential'] as const)('keeps a balance refusal from %s local to that task', async (billingSource) => {
-    const world = create(behaveWell(plan(
-      { title: '甲', provider: 'grok' }, { title: '乙' }, { title: '丙', after: [2] },
-    ), { work: () => undefined }))
-    world.control.providers = providers.map((provider) => provider.providerId === 'grok' ? { ...provider, billingSource } : provider)
-    const { teamworkId, revision } = await prepare(world)
-    const ready = unwrap(await world.domain.changePlan({ teamworkId, revision, reviewEnabled: false }))
-    unwrap(await world.domain.start({ teamworkId, revision: ready.revision }))
-    await happens(() => rounds(world, 'work').length === 2)
-    const [first, second] = rounds(world, 'work')
-    first.fail('insufficient-balance', false)
-    const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    expect(broken.tasks[0].interruption).toMatchObject({
-      kind: 'insufficient-balance', allowTopup: false, hasProgress: false, customerMessage: '所选 AI 的余额不足，请检查扣费方式或换一个 AI。',
-    })
-    expect(broken.tasks[0].interruption?.switchChoices.map(({ providerId }) => providerId)).toEqual(['claude', 'deepseek'])
-    second.finish({ summary: '好了' })
-    await happens(() => rounds(world, 'work').length === 3)
-    expect(rounds(world, 'work').map(titleOf)).toEqual(['甲', '乙', '丙'])
-    expect(world.stops).toEqual([])
-  })
-
-  it('does not suggest a top-up for a coordinator using its own account', async () => {
-    const world = create(behaveWell(plan({ title: '甲' })))
-    world.control.providers = providers.map((provider) => ({ ...provider, billingSource: 'official-account' }))
-    world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
-    const failed = await prepare(world)
-    expect(failed.startBlockedReason).toBe('所选 AI 的余额不足，请检查扣费方式后重新生成任务清单。')
-    world.control.send = null
-    const { teamworkId } = failed
-    unwrap(await world.domain.regeneratePlan({ teamworkId, revision: failed.revision }))
-    const ready = await until(world, ({ status }) => status === 'awaiting-start')
-    unwrap(await world.domain.start({ teamworkId, revision: ready.revision }))
-    await until(world, ({ status }) => status === 'completed')
-    world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
-    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'again', text: '能说明一下吗' }))
-    const blocked = await until(world, ({ coordinatorBusy }) => !coordinatorBusy)
-    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: '主 AI 的余额不足，请检查扣费方式后重新发送。' })
-  })
-
-  it('keeps accepted work and holds only new rounds paid from the depleted balance', async () => {
-    const world = create(behaveWell(plan(
-      { title: '甲', writes: ['甲.md'], provider: 'claude' },
-      { title: '乙', writes: ['乙.md'], provider: 'deepseek' },
-      { title: '丙', writes: ['丙.md'], provider: 'grok' },
-      { title: '丁', writes: ['丁.md'], after: [2], provider: 'claude' },
-    ), { work: () => undefined }))
-    const { teamworkId } = await start(world)
-    await happens(() => rounds(world, 'work').length === 3)
-    const [first, second, third] = rounds(world, 'work')
-    first.fail('insufficient-balance', false)
-    const broken = await until(world, (snapshot) => task(snapshot, '甲').status === 'interrupted')
-    expect(broken.tasks.map(({ status }) => status)).toEqual(['interrupted', 'running', 'running', 'waiting'])
-    expect(task(broken, '甲').interruption).toMatchObject({ allowTopup: true, hasProgress: false, switchChoices: [{ providerId: 'grok' }] })
-    expect(world.stops).toEqual([])
-
-    second.finish({ summary: '乙已写好' })
-    third.finish({ summary: '丙已写好' })
-    const held = await until(world, ({ tasks }) => tasks[1].status === 'completed' && tasks[2].status === 'interrupted')
-    expect(task(held, '乙').resultSummary).toBe('乙已写好')
-    expect(task(held, '丙')).toMatchObject({ resultSummary: '丙已写好', phase: 'review', interruption: { allowTopup: true } })
-    expect(task(held, '丁').status).toBe('waiting')
-    expect(rounds(world, 'review').map(({ providerId }) => providerId)).toEqual(['grok'])
-    expect(rounds(world, 'work').map(titleOf)).toEqual(['甲', '乙', '丙'])
-    world.control.behave = behaveWell(null)
-    unwrap(await world.domain.resume({ teamworkId, revision: held.revision }))
-    await until(world, ({ status }) => status === 'completed')
-    expect(rounds(world, 'work').map(titleOf)).toEqual(['甲', '乙', '丙', '甲', '丁'])
-    expect(world.stops).toEqual([])
-  })
-
-  it.each(['unknown', 'not-sent', 'accepted'] as const)('honours a pending %s receipt after another task runs out of balance', async (outcome) => {
-    const world = create(behaveWell(plan({ title: '甲' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), { work: () => undefined }))
-    const { teamworkId, revision } = await prepare(world)
-    const receipt = gate()
-    const sendRound = world.port.send
-    world.port.send = vi.fn<typeof world.port.send>(async (input) => {
-      if (input.text.startsWith('任务：乙')) {
-        await receipt.pass()
-        if (outcome === 'not-sent') return { outcome, failure: 'insufficient-balance' } as const
-        if (outcome === 'unknown') return { outcome } as const
-      }
-      return sendRound(input)
-    })
-    unwrap(await world.domain.start({ teamworkId, revision }))
-    await receipt.reached
-    rounds(world, 'work')[0].fail('insufficient-balance', false)
-    const held = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    receipt.open()
-    expect(held.tasks[1]).toMatchObject({ status: 'running', interruption: null })
-    if (outcome === 'accepted') {
-      await happens(() => rounds(world, 'work').length === 2)
-      rounds(world, 'work')[1].finish({ summary: '收到了' })
-      const done = await until(world, ({ tasks }) => tasks[1].status === 'completed')
-      expect(done.tasks[1].resultSummary).toBe('收到了')
-      expect(world.stops).toEqual([])
-      return
-    }
-    const broken = await until(world, ({ tasks }) => tasks[1].status === 'interrupted')
-    expect(broken.tasks[1].interruption).toMatchObject(outcome === 'unknown'
-      ? { kind: 'unknown-error', hasProgress: true, customerMessage: expect.stringMatching(/未能确认.*可能已扣费.*没有自动重新发送/) }
-      : { kind: 'insufficient-balance', hasProgress: false, allowTopup: true, customerMessage: '余额不足，请充值后继续。' })
-    expect(world.port.send).toHaveBeenCalledTimes(2)
-    expect(world.stops).toEqual(outcome === 'unknown' ? [vi.mocked(world.port.send).mock.calls[1][0].sessionId] : [])
-
-    world.port.send = sendRound
-    world.control.behave = behaveWell(null)
-    unwrap(await world.domain.resume({ teamworkId, revision: broken.revision }))
-    await until(world, ({ status }) => status === 'completed')
-    const resumed = rounds(world, 'work').at(-1)!
-    expect(resumed.prompt).toContain('任务：乙')
-    expect(resumed.prompt).toContain('目标：得到结果')
-    expect(resumed.prompt).toContain('写清楚')
-    expect(resumed.prompt).toContain('要新建或修改的文件：乙.md')
-    expect(resumed.prompt).toContain('每周一生成经营周报')
-    if (outcome === 'unknown') expect(resumed.prompt).toContain('接着做')
-  })
-
-  it('keeps an unknown receipt that follows a balance failure on the same task', async () => {
-    const world = create(behaveWell(plan({ title: '甲' })))
-    const { teamworkId, revision } = await prepare(world)
-    const receipt = gate()
-    world.port.send = vi.fn<typeof world.port.send>(async ({ sessionId, roundId }) => {
-      world.emit({ type: 'round-failed', sessionId, roundId, failure: 'insufficient-balance', hasProgress: false, toolClosed: true })
-      await receipt.pass()
-      return { outcome: 'unknown' as const }
-    })
-    unwrap(await world.domain.start({ teamworkId, revision }))
-    await receipt.reached
-    await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    receipt.open()
-    await new Promise<void>((resolve) => setImmediate(resolve))
-    await world.service.dispose()
-    const reopened = create(behaveWell(null))
-    const restored = await current(reopened)
-    expect(restored.tasks[0].interruption).toMatchObject({
-      kind: 'insufficient-balance', allowTopup: true, hasProgress: true, customerMessage: expect.stringMatching(/余额不足.*未能确认.*可能已扣费.*没有自动重新发送.*充值/),
-    })
-    expect(restored.status).toBe('stopped')
-    expect(restored.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('「甲」' + restored.tasks[0].interruption?.customerMessage) })
-    expect(world.port.send).toHaveBeenCalledTimes(1)
-    expect(reopened.opens).toEqual([])
-    unwrap(await reopened.domain.resume({ teamworkId, revision: restored.revision }))
-    const done = await until(reopened, ({ status }) => status === 'completed')
-    expect(rounds(reopened, 'work').map(titleOf)).toEqual(['甲'])
-    expect(done.entries).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining('可能已扣费') }))
-  })
-
-  it('does not confuse a stale unknown receipt with the failure of a newer task round', async () => {
-    const world = create(behaveWell(plan({ title: '甲' })))
-    const { teamworkId, revision } = await prepare(world)
-    const receipt = gate()
-    const sendRound = world.port.send
-    world.port.send = async ({ sessionId, roundId }) => {
-      world.emit({ type: 'round-failed', sessionId, roundId, failure: 'insufficient-balance', hasProgress: false, toolClosed: true })
-      await receipt.pass()
-      return { outcome: 'unknown' }
-    }
-    unwrap(await world.domain.start({ teamworkId, revision }))
-    await receipt.reached
-    const held = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    world.port.send = sendRound
-    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
-    unwrap(await world.domain.resume({ teamworkId, revision: held.revision }))
-    const failed = await until(world, ({ tasks }) => tasks[0].interruption?.kind === 'model-unavailable')
-    receipt.open()
-    await new Promise<void>((resolve) => setImmediate(resolve))
-    await world.service.dispose()
-    expect((await current(world)).tasks[0].interruption).toEqual(failed.tasks[0].interruption)
-  })
-
-  it('carries the assignment and the work already done when the customer continues after topping up', async () => {
-    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+  it('stops every provider that is paid from the balance when it runs out, and only those', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'], provider: 'claude' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }, { title: '丙', writes: ['丙.md'], provider: 'grok' }), {
       work: async (turn) => {
-        await writeFile(turn, '甲.md', '已有结果')
-        turn.fail('insufficient-balance', true)
+        if (turn.providerId === 'claude') {
+          await until(world, () => rounds(world, 'work').length === 3)
+          turn.fail('insufficient-balance', false)
+        }
       },
     }))
-    const { teamworkId } = await start(world)
-    const held = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    expect(held.tasks[0].interruption).toMatchObject({ allowTopup: true, hasProgress: true })
-    world.control.behave = behaveWell(null, { work: (turn) => turn.finish({ summary: '已接着完成' }) })
-    unwrap(await world.domain.actOnTask({ teamworkId, revision: held.revision, taskId: 't1', action: { kind: 'resume' } }))
-    await until(world, ({ status }) => status === 'completed')
-    const [first, resumed] = rounds(world, 'work')
-    expect(resumed.sessionId).toBe(first.sessionId)
-    expect(resumed.prompt).toContain('接着做')
-    expect(resumed.prompt).toContain('任务：甲')
-    expect(resumed.prompt).toContain('要新建或修改的文件：甲.md')
-    expect(read('甲.md')).toBe('已有结果')
+    await start(world)
+    const broken = await until(world, (snapshot) => task(snapshot, '甲').status === 'interrupted')
+    expect(broken.tasks.map(({ status }) => status)).toEqual(['interrupted', 'interrupted', 'running'])
+    expect(task(broken, '甲').interruption).toMatchObject({ allowTopup: true, hasProgress: false, switchChoices: [{ providerId: 'grok' }] })
+    expect(world.stops).toHaveLength(1)
   })
 
   it('does not send a round whose tool was still opening when the balance ran out', async () => {
@@ -1641,29 +1465,6 @@ describe('teamwork interruptions', () => {
     await settle()
     expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude'])
     expect(task(broken, '乙').interruption).toMatchObject({ allowTopup: true, hasProgress: false })
-    expect(task(broken, '乙').interruption?.customerMessage).not.toContain('可能已扣费')
-  })
-
-  it('does not report an uncertain send when restarted before a tool opened', async () => {
-    const before = create(behaveWell(plan({ title: '甲' })))
-    const ready = await prepare(before)
-    const opening = gate()
-    const open = before.port.openSession
-    before.port.openSession = async (input) => {
-      await opening.pass()
-      return open(input)
-    }
-    unwrap(await before.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
-    await opening.reached
-    const after = create(behaveWell(null))
-    const restored = await current(after)
-    await before.service.dispose()
-    opening.open()
-    expect(restored).toMatchObject({ status: 'stopped', tasks: [{ interruption: {
-      kind: 'app-restarted', hasProgress: false, customerMessage: '软件已退出过，未完成的部分需要继续。',
-    } }] })
-    expect(restored.entries).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining('可能已扣费') }))
-    expect(after.opens).toEqual([])
   })
 
   it('never sends again by itself when it cannot tell whether the message arrived', async () => {
@@ -1672,40 +1473,9 @@ describe('teamwork interruptions', () => {
     world.control.send = () => ({ outcome: 'unknown' })
     unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
     const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    expect(broken.tasks[0].interruption).toMatchObject({ hasProgress: true, customerMessage: '未能确认上一次的结果，可能已扣费，没有自动重新发送。请核对用量后继续。' })
+    expect(broken.tasks[0].interruption).toMatchObject({ hasProgress: true, customerMessage: '未能确认上一次的结果，没有自动重新发送。请查看后继续。' })
     await settle()
     expect(rounds(world, 'work')).toHaveLength(1)
-  })
-
-  it('uses the saved provider for an older or unrecognised billing source without rejecting the task', async () => {
-    const world = create(behaveWell(plan({ title: '甲' })))
-    const { teamworkId, revision } = await prepare(world)
-    world.control.send = () => ({ outcome: 'unknown' })
-    unwrap(await world.domain.start({ teamworkId, revision }))
-    await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    await world.service.dispose()
-    const file = path.join(base, 'data', 'teamwork', 'xm-7', `${teamworkId}.json`)
-    const saved: { rounds: { billingSource?: string }[] } = JSON.parse(fs.readFileSync(file, 'utf8'))
-    for (const source of [undefined, 'unrecognised']) {
-      saved.rounds.at(-1)!.billingSource = source
-      fs.writeFileSync(file, JSON.stringify(saved))
-      const reopened = create(behaveWell(null))
-      expect((await current(reopened)).tasks[0].interruption?.customerMessage).toContain('可能已扣费')
-      expect(reopened.opens).toEqual([])
-    }
-  })
-
-  it.each(['official-account', 'customer-own-credential'] as const)('does not warn about a balance charge for an unconfirmed %s send', async (billingSource) => {
-    const world = create(behaveWell(plan({ title: '甲', provider: 'grok' })))
-    world.control.providers = providers.map((provider) => provider.providerId === 'grok' ? { ...provider, billingSource } : provider)
-    const ready = await prepare(world)
-    world.control.send = () => ({ outcome: 'unknown' })
-    unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
-    const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    expect(broken.tasks[0].interruption).toMatchObject({ hasProgress: true, allowTopup: false, customerMessage: '未能确认上一次的结果，没有自动重新发送。请查看后继续。' })
-    await world.service.dispose()
-    const restored = await current(create(behaveWell(null)))
-    expect(JSON.stringify(restored)).not.toContain('可能已扣费')
   })
 
   it('does not send when the round cannot be recorded first', async () => {
@@ -1909,7 +1679,6 @@ describe('teamwork stop, restart and account change', () => {
     const after = create(behaveWell(null))
     const restored = await current(after)
     expect(restored).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped', interruption: { kind: 'app-restarted', hasProgress: true } }] })
-    expect(restored.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringMatching(/「甲」.*可能已扣费.*没有自动重新发送/) })
     await settle()
     expect(after.turns).toHaveLength(0)
     unwrap(await after.domain.resume({ teamworkId: restored.teamworkId, revision: restored.revision }))
