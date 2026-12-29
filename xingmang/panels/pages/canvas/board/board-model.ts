@@ -22,7 +22,9 @@ export interface BoardNode {
   durationLabel?: string
   /** 所在的分组。 */
   groupId?: string
-  state?: 'planned' | 'running' | 'failed' | 'unconfirmed'
+  state?: 'planned' | 'queued' | 'running' | 'cancelled' | 'failed' | 'unconfirmed'
+  /** 存档把排队和已提交都记作 running，读到生成记录后才能分清。 */
+  awaitingTurn?: true
   /** 没做成时扣没扣费。只拿来显示，不存进工程。 */
   charge?: ChargeState
   /** 图已经做好、扣过费，只是没存进素材文件夹。跟着生成记录走，不存进工程。 */
@@ -110,7 +112,7 @@ export interface SavedBoardNode {
   assetId?: string
   durationLabel?: string
   groupId?: string
-  state?: NonNullable<BoardNode['state']>
+  state?: Exclude<BoardNode['state'], 'queued' | 'cancelled'>
   operationId?: string
 }
 
@@ -119,12 +121,19 @@ export interface SavedBoardDocument {
   edges: BoardEdge[]
 }
 
+/** 旧版也要能打开。是否仍能取消只认这次读到的生成记录，不沿用上次关窗时的排队状态。 */
+export function savedNodeState(state: BoardNode['state']): SavedBoardNode['state'] {
+  if (state === 'queued') return 'running'
+  if (state === 'cancelled') return 'failed'
+  return state
+}
+
 /** 交给主程序存盘的样子。图片地址、扣没扣费只拿来显示，带上了主程序整份不收。 */
 export function savedDocument({ nodes, edges }: BoardDocument): SavedBoardDocument {
   return {
     nodes: nodes.map(({ id, kind, title, x, y, width, height, text, assetId, durationLabel, groupId, state, operationId }) => ({
       id, kind, title: limitText(title, maximumTitle), x, y, width, height,
-      ...(text !== undefined && { text: limitText(text) }), ...(assetId && { assetId }), ...(durationLabel && { durationLabel }), ...(groupId && { groupId }), ...(state && { state }), ...(operationId && { operationId }),
+      ...(text !== undefined && { text: limitText(text) }), ...(assetId && { assetId }), ...(durationLabel && { durationLabel }), ...(groupId && { groupId }), ...(state && { state: savedNodeState(state) }), ...(operationId && { operationId }),
     })),
     edges: edges.map(({ id, from, to }) => ({ id, from, to })),
   }
@@ -354,6 +363,7 @@ export function pasteNodes(document: BoardDocument, clip: BoardDocument, offset:
     groupId: node.groupId === undefined ? undefined : renamed.get(node.groupId) ?? (groups.has(node.groupId) ? node.groupId : undefined),
     // 复制出来的只是图，那次还没查清的生成仍归原来那一格。
     state: undefined,
+    awaitingTurn: undefined,
     charge: undefined,
     operationId: undefined,
   }))
@@ -408,7 +418,7 @@ function isEmptyPicture(node: BoardNode | undefined): boolean {
 
 /** 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。 */
 function canFill(node: BoardNode | undefined): boolean {
-  return isEmptyPicture(node) && node?.state !== 'running' && node?.state !== 'unconfirmed'
+  return isEmptyPicture(node) && node?.state !== 'queued' && node?.state !== 'running' && node?.state !== 'unconfirmed'
 }
 
 /** 前面几张放得下。放进选中的空格子的那一张不多占地方。 */

@@ -148,6 +148,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
           setHistory((current) => addGenerated(current, { pictures, targetId, fromIds, center }, () => crypto.randomUUID()))
           window.setTimeout(() => setHistory((current) => pictures.reduce((history, { id }, index) => applyResult(history, index === 0 && filled && targetId ? targetId : id, { state: undefined, assetId: `asset-${id}`, previewUrl: sampleEditable.url }), current)), 1200)
         }}
+        onCancelNode={(id) => setHistory((current) => applyResult(current, id, { state: 'cancelled', charge: 'not-charged' }))}
         onRetryNode={(id) => setHistory((current) => applyResult(current, id, { state: 'running', charge: undefined }))}
         onCheckNode={(id) => setHistory((current) => applyResult(current, id, { state: undefined, assetId: `asset-${id}`, previewUrl: sampleEditable.url }))}
         onImport={(files, center) => {
@@ -220,6 +221,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       <ProductKitPage
         {...sampleKit}
         items={kitItems}
+        onCancel={(id) => setKitItems((current) => current.map((item) => item.output?.id === id && item.output.status === 'queued' ? { ...item, output: { id, status: 'cancelled' } } : item))}
         options={options}
         onPickPicture={notYet}
         onGenerate={(ids) => setKitItems((current) => [...current.filter(({ id }) => !ids.includes(id)), ...ids.map((id) => ({ id, output: { id: `kit-${id}`, status: 'running' as const } }))])}

@@ -210,7 +210,7 @@ function installFakeBridge() {
     // 主进程已经记下结果。窗口在等回话时关掉，重开只能靠盘上的记录找回这次生成。
     for (const output of turn.outputs) Object.assign(output, (board === 'fail-first' || board === 'interrupt-retry') && !input.retryOutputId
       ? { status: 'failed', charge: 'not-charged' }
-      : { status: 'done', assetId: crypto.randomUUID() })
+      : board === 'queue-retry' ? { status: 'queued' } : { status: 'done', assetId: crypto.randomUUID() })
     change({ paid: { ...disk.paid, turns: [...disk.paid.turns, turn] } })
     if (board === 'miss-once') {
       change({ paid: { ...disk.paid, missRead: true } })
@@ -237,6 +237,17 @@ function installFakeBridge() {
     ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+    stopTurn: record('stopTurn', async ({ turnId, projectId, outputId }) => {
+      const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
+      if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
+      const outputs = target.outputs.map((output) => output.outputId === outputId && output.status === 'queued'
+        ? { ...output, status: 'failed', charge: 'not-charged', cancelled: true }
+        : output)
+      const updated = { ...target, outputs }
+      change({ paid: { ...disk.paid, turns: disk.paid.turns.map((turn) => turn === target ? updated : turn) } })
+      emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn: updated })
+      return ok(updated)
+    }),
   }
   if (disk.paid) {
     const { forSession } = window.xingmangUi.domains
@@ -981,6 +992,143 @@ export default function register({ check, open, visit }) {
       if (performance.now() - began < 1000) return
     }
     throw new Error('the machine was never quick enough to click within a second')
+  }
+
+  function queuedWork() {
+    const disk = unclearWork()
+    for (const node of disk.projects[0].document.nodes) node.state = 'running'
+    const [board, kit] = disk.paid.turns
+    board.outputs = [{ outputId: 'o1', status: 'queued' }, { outputId: 'o2', status: 'running' }]
+    kit.outputs = [{ outputId: 'o3', status: 'queued', kitItem: 'main' }, { outputId: 'o6', status: 'running', kitItem: 'banner' }]
+    return disk
+  }
+
+  for (const place of ['board', 'kit']) {
+    check(`cancelling a queued ${place} picture never resubmits it or stops the running one`, async (page) => {
+      await openHost(page, queuedWork())
+      await openCanvas(page)
+      if (place === 'board') await cards(page).first().click()
+      else await page.locator('.xm-column').getByRole('button', { name: '商品套图' }).click()
+      const cancel = page.getByRole('button', { name: '取消排队' })
+      await cancel.waitFor()
+      const submitted = page.getByText('已提交，做好后扣费')
+      await submitted.waitFor()
+      await cancel.click()
+      await page.getByText('已取消，未扣费').waitFor()
+      const again = page.getByRole('button', { name: '重新生成', exact: true })
+      assert.equal(await again.getAttribute('aria-disabled'), 'true')
+      await page.mouse.click(...await centerOf(again))
+      assert.deepEqual(await called(page, 'stopTurn'), [[place === 'board' ? { projectId: 'b1', turnId: 't1', outputId: 'o1' } : { turnId: 't2', outputId: 'o3' }]])
+      assert.equal(await cancel.count(), 0)
+      assert.equal(await submitted.count(), 1)
+      assert.equal((await called(page, place === 'board' ? 'generateImages' : 'generateKit')).length, 0)
+    })
+  }
+
+  check('the first cancel right after a board retry stops only that new picture once', async (page) => {
+    const disk = queuedWork()
+    disk.paid.board = 'queue-retry'
+    disk.projects[0].document.nodes[0].state = 'failed'
+    disk.paid.turns[0].outputs[0] = { outputId: 'o1', status: 'failed', charge: 'not-charged' }
+    disk.hold = 'stopTurn'
+    const left = page.locator('[data-node="n1"]')
+    const cancel = left.getByRole('button', { name: '取消排队' })
+    let first
+    await withinOneSecond(async () => {
+      await openHost(page, disk)
+      await openCanvas(page)
+      await cards(page).first().click()
+      await retryOf(page, '左').waitFor()
+    }, async () => {
+      await retryOf(page, '左').click()
+      await cancel.click()
+      first = await called(page, 'stopTurn')
+      // 还没收到回话就又点了一次。
+      await cancel.click()
+    })
+    const retry = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).paid.turns.at(-1))
+    assert.deepEqual(first, [[{ projectId: 'b1', turnId: retry.turnId, outputId: retry.outputs[0].outputId }]])
+    assert.deepEqual(await called(page, 'stopTurn'), first)
+    await page.evaluate(() => window.fakeHost.release())
+    await left.getByText('已取消，未扣费').waitFor()
+    await page.locator('[data-node="n2"]').getByText('已提交，做好后扣费').waitFor()
+    const requests = await called(page, 'generateImages')
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0][0].retryOutputId, 'o1')
+  })
+
+  check('deleting a queued board node cancels its picture and undo never queues it again', async (page) => {
+    await openHost(page, queuedWork())
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    await left.getByText('排队中').click()
+    await page.keyboard.press('Delete')
+    await left.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'stopTurn'), [[{ projectId: 'b1', turnId: 't1', outputId: 'o1' }]])
+    await page.keyboard.press('Control+z')
+    await left.getByText('已取消，未扣费').waitFor()
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  check('cutting a queued board node explains cancellation and how to move it instead', async (page) => {
+    await openHost(page, queuedWork())
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    await left.getByText('排队中').click()
+    await page.keyboard.press('Control+x')
+    await left.waitFor({ state: 'detached' })
+    const notice = page.locator('.xm-toast')
+    assert.match(await notice.innerText(), /剪切.*取消排队.*拖动/)
+    await notice.getByRole('button', { name: '撤销' }).click()
+    await left.getByText('已取消，未扣费').waitFor()
+    assert.deepEqual(await called(page, 'stopTurn'), [[{ projectId: 'b1', turnId: 't1', outputId: 'o1' }]])
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  for (const count of [2, 3]) {
+    check(`undoing deletion keeps all ${count} cancelled board pictures in place after reopening`, async (page) => {
+      const disk = queuedWork()
+      const [turn] = disk.paid.turns
+      turn.outputs[1].status = 'queued'
+      if (count === 3) {
+        const { nodes } = disk.projects[0].document
+        nodes.push({ ...nodes[0], id: 'n3', title: '下', y: 280, operationId: 'third' })
+        turn.outputs.push({ outputId: 'third', status: 'queued' })
+      }
+      await openHost(page, disk)
+      await openCanvas(page)
+      await cards(page).first().click()
+      const nodes = page.locator('[data-node]')
+      const positions = () => nodes.evaluateAll((items) => items.map(({ dataset, style }) => [dataset.node, style.left, style.top]))
+      const label = nodes.first().getByText('排队中')
+      await label.click()
+      await page.keyboard.press('Control+a')
+      const before = await positions()
+      if (count === 2) {
+        await label.click({ button: 'right' })
+        await page.getByRole('menuitem', { name: '删除' }).click()
+      } else await page.keyboard.press('Delete')
+      await nodes.first().waitFor({ state: 'detached' })
+      if (count === 2) await page.locator('.xm-toast').getByRole('button', { name: '撤销' }).click()
+      else await page.keyboard.press('Control+z')
+      const restored = nodes.getByText('已取消，未扣费').nth(count - 1)
+      await restored.waitFor()
+      assert.deepEqual(await positions(), before)
+      assert.deepEqual(await called(page, 'stopTurn'), turn.outputs.map(({ outputId }) => [{ projectId: 'b1', turnId: 't1', outputId }]))
+      assert.equal((await called(page, 'generateImages')).length, 0)
+      await page.waitForFunction((count) => {
+        const { nodes } = JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document
+        return nodes.length === count && nodes.every(({ state }) => state === 'failed')
+      }, count)
+      await reopen(page)
+      await cards(page).first().click()
+      await restored.waitFor()
+      assert.deepEqual(await positions(), before)
+      assert.equal((await called(page, 'generateImages')).length, 0)
+      assert.equal((await called(page, 'stopTurn')).length, 0)
+    })
   }
 
   check('double clicking a retry on the board never pays, even with the paid button right under the mouse', async (page) => {
