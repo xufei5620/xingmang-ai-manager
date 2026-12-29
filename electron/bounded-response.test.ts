@@ -50,6 +50,30 @@ describe('bounded HTTP response reader', () => {
     await expect(readBoundedResponseText(response, 64, '测试接口')).resolves.toBe('中文内容')
   })
 
+  it.each([undefined, 'identity', 'IDENTITY'])('rejects a short body after a clean EOF with encoding %s', async (encoding) => {
+    const headers = new Headers({ 'content-length': '7' })
+    if (encoding) headers.set('content-encoding', encoding)
+    const response = new Response('中文', { headers })
+    await expect(readBoundedResponseBytes(response, 64, '测试接口')).rejects.toThrow('测试接口响应不完整')
+    expect(response.body?.locked).toBe(false)
+  })
+
+  it('does not compare decoded bytes to a compressed length or guess a missing length', async () => {
+    const decoded = new Response('ok', { headers: { 'content-length': '22', 'content-encoding': 'gzip' } })
+    await expect(readBoundedResponseText(decoded, 64, '测试接口')).resolves.toBe('ok')
+    await expect(readBoundedResponseText(new Response('ok'), 64, '测试接口')).resolves.toBe('ok')
+  })
+
+  it('keeps the missing-body contract for HEAD and 304 responses with a representation length', async () => {
+    for (const status of [200, 304]) {
+      const response = new Response(null, { status, headers: { 'content-length': '7' } })
+      await expect(readBoundedResponseBytes(response, 64, '测试接口')).resolves.toHaveLength(0)
+      await expect(readBoundedResponseBytes(response, 64, '测试接口', {
+        requireNonEmpty: { missingBodyMessage: '测试接口没有内容', emptyMessage: '测试接口为空' },
+      })).rejects.toThrow('测试接口没有内容')
+    }
+  })
+
   it('rejects an oversized declared content length before consuming the body', async () => {
     const response = new Response('small', { headers: { 'content-length': '4097' } })
 

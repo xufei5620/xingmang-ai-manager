@@ -66,8 +66,8 @@ export type GenerationReply =
   | { kind: 'content'; files: GenerationContent[] }
   /** Accepted by the server and fetched later by its task id. */
   | { kind: 'task' }
-  /** The server answered with a short-lived address and the download did not finish. */
-  | { kind: 'link'; url: string }
+  /** A single reply can contain both finished pictures and short-lived addresses that did not download. */
+  | { kind: 'link'; url: string; moreUrls?: readonly string[]; files?: Buffer[] }
   | { kind: 'failed'; reason: string }
 
 export interface GenerationResult {
@@ -96,7 +96,9 @@ export interface GenerationDeskOptions {
 /** Known in memory and not on disk. While it is here it counts, whatever the record says. */
 interface Volatile {
   files?: GenerationContent[]
-  url?: string
+  urls?: string[]
+  /** At least one address expired. Saving its siblings cannot close the whole request. */
+  expired?: boolean
   gatewayRequestId?: string | null
   taskId?: string | null
 }
@@ -203,9 +205,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
    */
   function hold(desk: Desk, id: string, reply: GenerationReply, ids: { gatewayRequestId?: string; taskId?: string }): void {
     if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) return setAside(desk, id, ids)
-    const files = reply.kind === 'content' && reply.files.every((content) => Buffer.isBuffer(content)) ? reply.files : undefined
-    const url = reply.kind === 'link' ? reply.url : undefined
-    if (files || url || ids.taskId) desk.volatile.set(id, { ...desk.volatile.get(id), ...ids, files, url })
+    const files = reply.kind === 'content' || reply.kind === 'link' ? reply.files : undefined
+    const held = desk.volatile.get(id)
+    const urls = reply.kind === 'link' ? [reply.url, ...(reply.moreUrls ?? [])] : held?.urls
+    const buffers = files?.length && files.every((content) => Buffer.isBuffer(content)) ? files : undefined
+    if (buffers || urls || ids.taskId) desk.volatile.set(id, { ...held, ...ids, files: buffers, urls })
   }
 
   /** Root lock, inbox lock, same generation and no move under way, for one short step. */
@@ -487,7 +491,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       const known = withHeldIds(desk, request)
       const saved = await saveRequest(desk, store, request, { ...known, ...change(known) })
       const held = desk.volatile.get(keyOf(key))
-      if (held && !held.files && !held.url) desk.volatile.delete(keyOf(key))
+      if (held && !held.files && !held.urls) desk.volatile.delete(keyOf(key))
       await after?.(store)
       return saved
     })
@@ -515,20 +519,27 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
 
   /** Stash, then record, then publish. Each step can be repeated on its own after an interruption. */
   async function keep(desk: Desk, base: GenerationRequest, files: GenerationContent[]): Promise<GenerationRequest> {
-    requireEvidence(files.length > 0 && files.length <= 64)
+    // A later download adds to the pictures already published from this reply.
+    const published = base.recovery === 'memory' || base.recovery === 'temp-url'
+      ? base.assets.filter((asset) => asset.relativePath.startsWith('assets/')) : []
+    requireEvidence(files.length > 0 && files.length + published.length <= 64)
     const key = { projectId: base.projectId, requestId: base.requestId }
     const assertCurrent = desk.session.assertCurrent
-    const assets: GenerationAsset[] = []
+    const assets = [...published]
+    const held = desk.volatile.get(keyOf(key))
     try {
       const root = await locked(desk, async (_store, current) => current)
       // Kept in memory although some of it was already written: use that copy instead of leaving it behind.
-      const written = desk.volatile.get(keyOf(key))?.files ? await findStashedResults(desk.session, root, key, []) : []
+      const written = held?.files ? await findStashedResults(desk.session, root, key, []) : []
       for (const content of files) {
         const sha256 = Buffer.isBuffer(content) ? createHash('sha256').update(content).digest('hex') : null
         const at = written.findIndex((asset) => asset.sha256 === sha256)
         assets.push(at >= 0 ? written.splice(at, 1)[0] : await stashGenerationResult(root, key, content, assertCurrent))
       }
-      await update(desk, key, () => ({ phase: 'save_failed_after_charge', recovery: 'disk', assets }))
+      // A restart between staging and publication loses the addresses. Do not mistake the staged subset for a complete order.
+      await update(desk, key, () => ({
+        phase: held?.urls || held?.expired ? 'pending_reconcile' : 'save_failed_after_charge', recovery: 'disk', assets,
+      }))
     } catch {
       // The server has already done the work. These bytes may be the only copy.
       try { assertCurrent() } catch (gone) {
@@ -536,12 +547,13 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         throw gone
       }
       const buffers = files.every((content) => Buffer.isBuffer(content))
-      if (buffers) desk.volatile.set(keyOf(key), { ...desk.volatile.get(keyOf(key)), files, url: undefined })
+      if (buffers) desk.volatile.set(keyOf(key), { ...desk.volatile.get(keyOf(key)), files })
       return record(desk, base, (request) => ({
-        phase: 'save_failed_after_charge', assets: [], recovery: buffers ? 'memory' : request.taskId ? 'task' : null,
+        phase: 'save_failed_after_charge', assets: published, recovery: buffers ? 'memory' : request.taskId ? 'task' : null,
       }))
     }
-    desk.volatile.delete(keyOf(key))
+    if (held?.urls) desk.volatile.set(keyOf(key), { urls: held.urls, expired: held.expired })
+    else desk.volatile.delete(keyOf(key))
     return publish(desk, key).catch(async () => {
       assertCurrent()
       return locked(desk, async (store) => {
@@ -561,9 +573,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       for (const asset of request.assets) assets.push(await publishGenerationResult(session, root, key, asset))
       // Found after an interruption, and fewer than ordered: these are kept, the rest still has to be checked.
       const partial = request.phase === 'pending_reconcile'
-      const saved = await saveRequest(desk, store, request, partial
-        ? { ...request, recovery: request.taskId ? 'task' : null, assets }
-        : { ...request, phase: 'saved', recovery: null, assets })
+      const pending = desk.volatile.get(keyOf(key))?.urls
+      const saved = await saveRequest(desk, store, request, pending
+        ? { ...request, phase: 'save_failed_after_charge', recovery: 'temp-url', assets }
+        : partial ? { ...request, recovery: request.taskId ? 'task' : null, assets }
+          : { ...request, phase: 'saved', recovery: null, assets })
       // The works are safe. A leftover copy costs space, not a result.
       for (const asset of assets) {
         try { discardGenerationStash(session, root, key, asset) } catch { session.assertCurrent() }
@@ -680,8 +694,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       } else if (reply.kind === 'task') {
         request = await noted((before) => ({ ...withIds(before), phase: 'pending_reconcile', recovery: 'task' }))
       } else if (reply.kind === 'link') {
-        desk.volatile.set(id, { ...desk.volatile.get(id), url: reply.url })
-        request = await noted((before) => ({
+        desk.volatile.set(id, { ...desk.volatile.get(id), ...ids, urls: [reply.url, ...(reply.moreUrls ?? [])] })
+        request = reply.files?.length ? await keep(desk, known, reply.files) : await noted((before) => ({
           ...withIds(before), phase: 'save_failed_after_charge', recovery: 'temp-url',
         }))
       } else {
@@ -702,8 +716,9 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const request = withHeldIds(desk, saved)
     if (request.phase === 'saved' || desk.active.has(keyOf(saved))) return request
     const held = desk.volatile.get(keyOf(saved))
-    if (held?.files || held?.url) {
-      return { ...request, phase: 'save_failed_after_charge', recovery: held.files ? 'memory' : 'temp-url' }
+    if (held?.files || held?.urls) {
+      const recovery = held.files ? 'memory' : request.recovery === 'disk' ? 'disk' : 'temp-url'
+      return { ...request, phase: 'save_failed_after_charge', recovery }
     }
     const open = request.phase === 'unconfirmed'
     const lost = open || request.recovery === null || request.recovery === 'memory' || request.recovery === 'temp-url'
@@ -721,6 +736,19 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   async function reenter(desk: Desk, store: GenerationStore, key: GenerationKey, remembered: GenerationRequest | undefined): Promise<GenerationRequest> {
     const saved = await store.readRequest(key)
     if (saved && (saved.taskId || !remembered?.taskId || !OPEN_PHASES.has(saved.phase))) return saved
+    // The replacement drive has no request file. A picture has no server task
+    // number either. Only this account's live bytes or links plus its original
+    // armed ledger entry can establish that there is something to recover.
+    if (!saved && remembered && !remembered.taskId) {
+      const held = desk.volatile.get(keyOf(key))
+      requireEvidence(remembered.siteId === store.owner.siteId && remembered.userId === store.owner.userId
+        && keyOf(remembered) === keyOf(key) && remembered.phase === 'save_failed_after_charge'
+        && ((remembered.recovery === 'memory' && held?.files?.length) || (remembered.recovery === 'temp-url' && held?.urls?.length)))
+      const entry = await store.readEntry(key)
+      requireEvidence((entry?.phase === 'armed' || entry?.phase === 'settled') && entry.registeredAt === remembered.createdAt)
+      desk.settled = undefined
+      return saveRequest(desk, store, null, { ...remembered, assets: [] })
+    }
     requireEvidence(remembered?.taskId && keyOf(remembered) === keyOf(key))
     if (saved) {
       return saveRequest(desk, store, saved, {
@@ -761,21 +789,34 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       requireEvidence(!desk.active.has(id))
       const saved = await locked(desk, (store) => reenter(desk, store, key, remembered))
       if (saved.phase === 'saved') return saved
-      const request = effective(desk, saved)
-      const held = desk.volatile.get(id)
+      let request = effective(desk, saved)
       const signal = AbortSignal.timeout(30 * 60_000)
-      if (request.recovery === 'disk') return publish(desk, key)
-      if (request.recovery === 'memory' && held?.files) return keep(desk, request, held.files)
-      if (request.recovery === 'temp-url' && held?.url && sources.download) {
-        const reply = await sources.download(held.url, signal)
-        desk.session.assertCurrent()
-        if ([403, 404, 410].includes(reply.status)) {
-          desk.volatile.set(id, { ...held, url: undefined })
-          await record(desk, request, (before) => ({ recovery: before.taskId ? 'task' : null }))
-          throw new Error(generationLostMessage)
+      if (request.recovery === 'disk' || request.recovery === 'memory') {
+        const files = desk.volatile.get(id)?.files
+        if (files) request = await keep(desk, request, files)
+        else request = await publish(desk, key)
+        if (request.recovery !== 'temp-url' || !sources.download) return request
+      }
+      const held = desk.volatile.get(id)
+      if (request.recovery === 'temp-url' && held?.urls && sources.download) {
+        const files: GenerationContent[] = []
+        const retry: string[] = []
+        let expired = held.expired
+        for (const url of held.urls) {
+          desk.session.assertCurrent()
+          const reply = signal.aborted ? null : await sources.download(url, signal).catch(() => null)
+          desk.session.assertCurrent()
+          if (reply?.status === 200 && reply.files.length) files.push(...reply.files)
+          else if (reply && [403, 404, 410].includes(reply.status)) expired = true
+          else retry.push(url)
         }
-        if (reply.status !== 200) throw new Error('下载没有完成，请稍后再试。')
-        return keep(desk, request, reply.files)
+        desk.volatile.set(id, { ...held, urls: retry.length ? retry : undefined, expired })
+        if (files.length) return keep(desk, request, files)
+        if (retry.length) throw new Error('下载没有完成，请稍后再试。')
+        await record(desk, request, (before) => ({
+          phase: before.assets.length ? 'pending_reconcile' : before.phase, recovery: before.taskId ? 'task' : null,
+        }))
+        throw new Error(generationLostMessage)
       }
       if (request.recovery === 'task' && request.taskId && sources.task) {
         const open = request.phase === 'pending_reconcile'
@@ -817,7 +858,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           && request.settlement.refundQuota === settlement.refundQuota)))
       // An unclear order that brought nothing is over once it is proven to have cost nothing.
       const held = desk.volatile.get(keyOf(key))
-      const empty = request.phase === 'pending_reconcile' && !request.assets.length && !held?.files && !held?.url
+      const empty = request.phase === 'pending_reconcile' && !request.assets.length && !held?.files && !held?.urls
       const ended = request.phase.startsWith('failed_') || empty
       return {
         settlement: request.settlement ?? settlement, chargeSource: charge.source, nextCheckAt: null,
@@ -845,7 +886,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (known.taskId === request.taskId || desk.active.has(keyOf(request))) continue
       await saveRequest(desk, store, request, known)
       const held = desk.volatile.get(keyOf(request))
-      if (held && !held.files && !held.url) desk.volatile.delete(keyOf(request))
+      if (held && !held.files && !held.urls) desk.volatile.delete(keyOf(request))
     }
   }
 

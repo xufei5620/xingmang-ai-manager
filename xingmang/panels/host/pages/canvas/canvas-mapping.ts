@@ -169,7 +169,8 @@ export function toGenerationOutput(output: CanvasOutput, picture: PictureUrl, si
       if (output.kitItem && output.cancelled && charge === 'not-charged') return { id, status: 'cancelled' }
       return { id, status, charge, message: shortMessage(customerMessage) }
     case 'insufficient-balance': return { id, status, charge }
-    default: return { id, status }
+    case 'unconfirmed': case 'unsaved':
+      return assetId && customerMessage ? { id, status, message: customerMessage } : { id, status }
   }
 }
 

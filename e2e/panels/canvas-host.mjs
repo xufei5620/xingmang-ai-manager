@@ -207,7 +207,7 @@ function installFakeBridge() {
       change({ paid: { ...disk.paid, board: 'fail-first' } })
       return fail('ACCOUNT_SWITCHED', '请先核对结果。')
     }
-    if (!board && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+    if (!board && !disk.paid.acceptImmediately && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
     const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
     const turn = { turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) }
     if (!board) return ok(turn)
@@ -241,6 +241,14 @@ function installFakeBridge() {
     ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+    checkOutput: record('checkOutput', async ({ turnId, outputId, projectId }) => {
+      const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
+      if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
+      const outputs = target.outputs.map((output) => output.outputId === outputId ? { outputId, status: 'done', assetId: 'recovered' } : output)
+      const updated = { ...target, outputs }
+      change({ paid: { ...disk.paid, turns: disk.paid.turns.map((turn) => turn === target ? updated : turn) } })
+      return ok(updated)
+    }),
     stopTurn: record('stopTurn', async ({ turnId, projectId, outputId }) => {
       const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
       if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
@@ -1451,6 +1459,66 @@ export default function register({ check, open, visit }) {
     // 一变亮就能点，不用再等一秒。
     await startNew(page).click()
     assert.equal(await paidFor(page), 1)
+  })
+
+  check('a deleted running picture can be saved from generation history without sending it again', async (page) => {
+    const disk = unclearWork()
+    const turn = disk.paid.turns[0]
+    disk.paid.board = 'success'
+    disk.projects[0].document.nodes[0].state = 'running'
+    turn.outputs[0] = { outputId: 'o1', status: 'running' }
+    await openHost(page, disk)
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    await left.getByText('已提交', { exact: false }).click()
+    await page.keyboard.press('Delete')
+    await left.waitFor({ state: 'detached' })
+    assert.equal(await page.getByText(/已删除.*生成记录/).count(), 1)
+    await page.getByRole('button', { name: '生成记录' }).click()
+    const history = page.getByRole('dialog', { name: '生成记录' })
+    await history.getByText('正在生成').waitFor()
+    turn.outputs[0].status = 'unsaved'
+    await page.evaluate((changed) => window.fakeHost.turnChanged(changed), turn)
+    await history.getByRole('button', { name: '重新保存' }).click()
+    await history.getByRole('button', { name: '添加到画布' }).click()
+    await history.waitFor({ state: 'detached' })
+    await page.locator('[data-node] img').first().waitFor()
+    assert.deepEqual(await called(page, 'checkOutput'), [[{ turnId: 't1', outputId: 'o1', projectId: 'b1' }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+  })
+
+  check('edit generation history keeps recovery available without the source drive', async (page) => {
+    const disk = unclearWork()
+    const turn = { ...disk.paid.turns[2], place: 'edit', referenceAssetIds: ['source'], outputs: [{ outputId: 'o6', status: 'unsaved' }] }
+    disk.paid.turns = [turn]
+    await openHost(page, disk)
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '修改图片' }).click()
+    await page.getByText('选择要修改的图片').waitFor()
+    assert.equal(await page.getByRole('button', { name: '生成记录' }).count(), 1)
+    await page.getByRole('button', { name: '生成记录' }).click()
+    const history = page.getByRole('dialog', { name: '生成记录' })
+    await history.getByRole('button', { name: '重新保存' }).click()
+    await history.getByRole('button', { name: '下载' }).waitFor()
+    assert.deepEqual(await called(page, 'checkOutput'), [[{ turnId: 't3', outputId: 'o6' }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+  })
+
+  check('two quick image retries only retire the accepted output even with identical prompts', async (page) => {
+    const disk = unclearWork()
+    disk.hold = 'generateImages'
+    disk.paid.acceptImmediately = true
+    await openHost(page, disk)
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+    const retry = (index) => page.locator('.canvas-output').nth(index).getByRole('button', { name: '重试' })
+    await retry(0).click()
+    await retry(1).evaluate((button) => button.click())
+    await page.evaluate(() => window.fakeHost.release())
+    await page.locator('.canvas-output', { hasText: '正在生成' }).waitFor()
+    assert.deepEqual((await called(page, 'generateImages')).map(([input]) => input.retryOutputId), ['o4'])
+    assert.deepEqual([await retry(0).count(), await retry(1).count()], [0, 1])
   })
 
   check('a picture that is being made again keeps no old retry behind the question', async (page) => {

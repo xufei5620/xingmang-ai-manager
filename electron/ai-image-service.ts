@@ -60,6 +60,8 @@ export interface AiImageAssetWriter {
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
   storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
+  /** 1.0 由原单保留下载地址。同包其余图片仍要逐一接收，不能把没下完的算进成功列表。 */
+  deferRemoteDownload?(url: string): void
   readOwned(userId: number, assetId: string, projectId?: string): Promise<{ asset: GeneratedAiAsset; bytes: Buffer }>
   /** 给刚存好的图追加一个标签，客户自己加的不动。只有画布那份实现。 */
   addTag?(userId: number, assetIds: readonly string[], tag: string, projectId?: string): Promise<void>
@@ -528,6 +530,10 @@ export function createAiImageService(options: {
               : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata))
           } catch (error) {
             if (signal.aborted) throw signal.reason
+            if (entry.url && !entry.b64Json && options.assets.deferRemoteDownload) {
+              options.assets.deferRemoteDownload(entry.url)
+              continue
+            }
             if (!entry.b64Json && isAssetDownloadError(error)) {
               const logEntry = buildImageDownloadFailureLog(error, requestId, readRelayRequestId(response.headers))
               try { if (logEntry) options.onRemoteDownloadFailed?.(logEntry) } catch { /* logging is best effort */ }

@@ -264,7 +264,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     const before = fresh ? state.turns[place] : []
     await load((current) => current.listTurns({ place }), (loaded) => {
       // 读的这会儿到的事件更新，不能被读回来的旧样子盖掉。
-      const turns = state.turns[place].filter((turn) => !before.includes(turn)).reduce(putTurn, loaded as readonly CanvasTurn[])
+      const turns = state.turns[place].filter((turn) => {
+        if (!before.includes(turn)) return true
+        // 换盘时新目录可能还没有这轮。主进程手里的改图仍可补存，不能把入口一起清掉。
+        return place === 'edit' && turn.outputs.some(({ status }) => status === 'unsaved' || status === 'unconfirmed')
+          && !loaded.some(({ turnId }) => turnId === turn.turnId)
+      }).reduce(putTurn, loaded as readonly CanvasTurn[])
       set({ turns: { ...state.turns, [place]: turns } })
       if (place === 'kit' && !state.kit.productId) {
         const [productId, styleId] = turns.at(-1)?.referenceAssetIds ?? []
@@ -406,6 +411,17 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return (turn: CanvasTurn) => {
       // 出图可能比这句回话先到，先到的更新。
       if (!state.turns[place].some(({ turnId }) => turnId === turn.turnId)) set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })
+    }
+  }
+
+  // 同一段描述可以发很多次。只认主进程登记的点击编号，事件先到或丢了回话也能对上。
+  const retryTargets = new Map<string, string>()
+  function trackRetry(outputId: string | undefined, run: (current: CanvasApi, ticket: PaidTicket) => PaidResult) {
+    return async (current: CanvasApi, ticket: PaidTicket): PaidResult => {
+      if (outputId) retryTargets.set(ticket.clientRequestId, outputId)
+      const result = await run(current, ticket)
+      if (!result.ok && result.error.code !== 'NO_ANSWER') retryTargets.delete(ticket.clientRequestId)
+      return result
     }
   }
 
@@ -908,6 +924,18 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         current.acceptTurn,
       )
     },
+    async checkRecord(turnId: string, outputId: string) {
+      const current = session
+      const projectId = current?.read().projectId
+      const record = current?.turns().find((item) => item.turnId === turnId)
+      const output = record?.outputs.find((item) => item.outputId === outputId)
+      if (!current || !projectId || !output || (output.status !== 'unsaved' && output.status !== 'unconfirmed')) return
+      await load((latest) => latest.checkOutput({ turnId, outputId, projectId }), (turn) => {
+        if (current.read().projectId !== projectId || turn.turnId !== turnId) return
+        current.applyTurn(turn)
+        if (session === current) tellIfUnresolved(turn, outputId)
+      })
+    },
     async checkNode(nodeId: string) {
       const current = session
       const projectId = current?.read().projectId
@@ -919,10 +947,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       }
       const found = current?.findTurn(nodeId)
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
-      await load((latest) => latest.checkOutput({ turnId: found.turn.turnId, outputId: found.outputId, projectId }), (turn) => {
-        current.applyTurn(turn)
-        tellIfUnresolved(turn, found.outputId)
-      })
+      if (current === session) await board.checkRecord(found.turn.turnId, found.outputId)
     },
     async importPictures(files: readonly File[] | undefined, center: Point) {
       // 拖放时文件已经到手，等这次点击的画布接住它。读失败或中途改选都不能落到别的画布。
@@ -989,6 +1014,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   function turnActions(place: TurnPlace) {
     return {
+      redone: () => new Set(state.turns[place].flatMap(({ turnId }) => retryTargets.get(turnId) ?? [])),
       stop: (turnId: string) => load((current) => current.stopTurn({ turnId }), (turn) => set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })),
       check: (turnId: string, outputId: string) => load((current) => current.checkOutput({ turnId, outputId }), (turn) => {
         set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })
@@ -1026,7 +1052,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     async retry(turnId: string, outputId: string) {
       const turn = state.turns.image.find((item) => item.turnId === turnId)
-      if (turn) await pay(repeat(turn, 1, outputId), acceptTurn('image'))
+      if (turn) await pay(trackRetry(outputId, repeat(turn, 1, outputId)), acceptTurn('image'))
     },
     addToBoard: (outputId: string) => addToBoard(only(assetOf('image', outputId))),
     edit: (outputId: string, tool: EditTool) => editAsset(assetOf('image', outputId), tool),
@@ -1098,7 +1124,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   function payVideo(input: Omit<CanvasGenerateVideoInput, 'clientRequestId' | 'startNew'>, accept?: () => void, earlier?: true | 'failed'): Promise<void> {
-    return pay((current, ticket) => current.generateVideo({ ...ticket, ...input }), (turn) => {
+    return pay(trackRetry(input.retryOutputId, (current, ticket) => current.generateVideo({ ...ticket, ...input })), (turn) => {
       acceptTurn('video')(turn)
       accept?.()
     }, false, earlier)

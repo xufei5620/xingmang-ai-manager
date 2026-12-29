@@ -1,4 +1,9 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { AiAssetStore } from './ai-asset-store'
+import { encodePng } from './image-upscale'
 import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, buildImageDownloadHeldNotice, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
@@ -298,6 +303,37 @@ describe('AI image service', () => {
       code: 'AI_IMAGE_DOWNLOAD_FAILED', attempts: 5, host: 'download.example', ...(status ? { httpStatus: status } : {}),
     })
   }
+
+  it('holds a repeatedly truncated JPEG for manual recovery without another generation', async () => {
+    const url = 'https://download.example/paid?token=signed'
+    const generate = vi.fn(async () => response({ data: [{ url }] }))
+    const { service, assets } = setup(generate)
+    const partial = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8])
+    const download = vi.fn(async () => new Response(partial))
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-download-'))
+    try {
+      const store = new AiAssetStore({ outputRoot, fetchImpl: download, dnsLookup: async () => ['93.184.216.34'], downloadRetryDelaysMs: [0] })
+      vi.mocked(assets.storeRemoteUrl).mockImplementation(store.storeRemoteUrl.bind(store))
+      await expect(service.generate(4, {
+        requestId: 'short-jpeg', group: '图片模型', model: 'gpt-image-2', prompt: '一只猫',
+      })).rejects.toThrow(aiImageDownloadMessages.failed)
+      expect(download).toHaveBeenCalledTimes(2)
+      expect(service.hasHeldDownload(7, 'short-jpeg')).toBe(true)
+
+      await expect(service.retryDownload(7, 'short-jpeg')).rejects.toThrow(aiImageDownloadMessages.retryFailed)
+      expect(download).toHaveBeenCalledTimes(3)
+      expect(service.hasHeldDownload(7, 'short-jpeg')).toBe(true)
+      expect(fs.readdirSync(outputRoot)).toEqual([])
+
+      download.mockResolvedValueOnce(new Response(encodePng({ width: 2, height: 3, channels: 3, pixels: Buffer.alloc(18) })))
+      await expect(service.retryDownload(7, 'short-jpeg')).resolves.toEqual([expect.objectContaining({ width: 2, height: 3 })])
+      expect(service.hasHeldDownload(7, 'short-jpeg')).toBe(false)
+      expect(download).toHaveBeenCalledTimes(4)
+      expect(generate).toHaveBeenCalledOnce()
+    } finally {
+      fs.rmSync(outputRoot, { recursive: true, force: true })
+    }
+  })
 
   it('keeps a paid link that did not download and downloads it again without a new paid request', async () => {
     const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png?token=signed', revised_prompt: '改写' }] })) as unknown as typeof fetch

@@ -31,6 +31,8 @@ export interface BoardSnapshot {
   readonly projectId?: string
   readonly name: string
   readonly history: BoardHistory
+  /** 格子删掉以后，仍可按这张画布的生成记录取回结果。 */
+  readonly turns: readonly CanvasTurn[]
   readonly prompt: string
   readonly saveProblem?: SaveProblem
 }
@@ -100,7 +102,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   const placements = new Map<string, Placement>()
   let snapshot: BoardSnapshot = {
     key: crypto.randomUUID(), projectId: opened?.projectId, name: opened?.name ?? draftName, prompt: promptDraft?.text ?? '',
-    history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard),
+    history: startHistory(opened ? toBoardDocument(opened.document) : emptyBoard), turns: [],
   }
   let revision = opened?.revision ?? 0
   /** 盘上那份应该是什么样：上次读到、或者上次存成的。 */
@@ -114,7 +116,6 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
   let closed = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let queue: Promise<unknown> = Promise.resolve()
-  let turns: readonly CanvasTurn[] = []
 
   function isEmpty(): boolean {
     return snapshot.projectId === undefined && snapshot.history.present.nodes.length === 0 && !promptDraft && !pending.length
@@ -347,8 +348,9 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     return pending.some((item) => item.retryOutputId === outputId)
   }
 
-  function applyTurn(turn: CanvasTurn): void {
-    turns = putTurn(turns, turn)
+  function applyTurn(turn: CanvasTurn, batch = false): void {
+    // 读整份记录时只在最后通知一次。没有对应格子时也得刷新「生成记录」。
+    snapshot = { ...snapshot, turns: putTurn(snapshot.turns, turn) }
     const registered = pending.find((item) => item.turnId === turn.turnId)
     if (registered && turn.outputs.length > 0) placeRegistered(turn, registered)
     for (const output of turn.outputs) {
@@ -357,6 +359,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
     }
     settlePrompt(turn)
     if (registered) void save()
+    if (!batch) options.changed()
   }
 
   return {
@@ -424,7 +427,7 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
       if (pending.some((item) => item.turnId === turn.turnId)) applyTurn(turn)
     },
     applyTurn,
-    turns: () => turns,
+    turns: () => snapshot.turns,
     applyTurns(loaded, before, checked = []) {
       // 先核对重试，再回放原格。只认查询前已交出去、原记录还在而重试没有登记的那一笔。
       // 读失败、整份记录找不到、查询期间才发出的重试都不能据此断定没扣费。
@@ -442,26 +445,28 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
           promptDraft = { text: promptDraft.text, turnId: original.turn.turnId }
         }
       }
+      const previous = snapshot.turns
       for (const turn of loaded) {
-        const held = turns.find(({ turnId }) => turnId === turn.turnId)
-        if (!held || before.includes(held)) applyTurn(turn)
+        const held = snapshot.turns.find(({ turnId }) => turnId === turn.turnId)
+        if (!held || before.includes(held)) applyTurn(turn, true)
       }
       // 早就登记过、现在读不到的：结果不会再来了，按没查清算，不能让它一直转圈。其实还在做的，做好了照样收。
       for (const turn of before) {
-        if (!turns.includes(turn) || loaded.some(({ turnId }) => turnId === turn.turnId)) continue
-        if (turn.outputs.some(isWaiting)) applyTurn({ ...turn, outputs: turn.outputs.map((output) => isWaiting(output) ? { outputId: output.outputId, status: 'unconfirmed' } : output) })
+        if (!snapshot.turns.includes(turn) || loaded.some(({ turnId }) => turnId === turn.turnId)) continue
+        if (turn.outputs.some(isWaiting)) applyTurn({ ...turn, outputs: turn.outputs.map((output) => isWaiting(output) ? { outputId: output.outputId, status: 'unconfirmed' } : output) }, true)
       }
+      if (snapshot.turns !== previous) options.changed()
       // 写着正在做、记录里却没有的：不知道扣没扣，不能让它一直转圈。也按没查清算，再做之前会先问客户。
       for (const node of snapshot.history.present.nodes) {
         const retrying = node.operationId && waitingForRetry(node.operationId)
-        if (retrying || (savedNodeState(node.state) === 'running' && (node.operationId === undefined || !findOutput(turns, node.operationId)))) {
+        if (retrying || (savedNodeState(node.state) === 'running' && (node.operationId === undefined || !findOutput(snapshot.turns, node.operationId)))) {
           applyTo(node, { state: 'unconfirmed', charge: undefined, unsaved: undefined })
         }
       }
     },
     findTurn(nodeId) {
       const operationId = snapshot.history.present.nodes.find(({ id }) => id === nodeId)?.operationId
-      const found = operationId === undefined || waitingForRetry(operationId) ? undefined : findOutput(turns, operationId)
+      const found = operationId === undefined || waitingForRetry(operationId) ? undefined : findOutput(snapshot.turns, operationId)
       // 另存过的换了编号，正在做的那几轮发回来的还是原来的编号：查、重做都用现在这张的。
       return found ? { turn: { ...found.turn, projectId: snapshot.projectId }, outputId: found.output.outputId } : null
     },

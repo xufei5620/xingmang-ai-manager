@@ -19,6 +19,8 @@ export interface KeptJsonFormat<T> {
   readonly label: string
   readonly maximumBytes: number
   read(text: string): KeptReading<T>
+  /** 只在旧文件未通过校验时尝试修复已知的显示字段。写入新内容始终走严格校验。 */
+  recoverMetadata?(text: string): T | null
   /** 仅用于正文损坏但结构、编号仍完整的生成记录。其他文件不能把替代字符当成原文。 */
   canRecoverText?(value: T): boolean
   /** 正文因错误解码而超长时，原始字节可用于核对损坏位置。 */
@@ -82,9 +84,17 @@ function readable<T>(source: KeptReading<T> | Exclude<Source<T>, string>): KeptF
   return source
 }
 
+function inspectSource<T>(source: Source<T>, format: KeptJsonFormat<T>): KeptReading<T> | Exclude<Source<T>, string> {
+  if (typeof source !== 'string') return source
+  const reading = format.read(source)
+  if (reading.state !== 'damaged' || !format.recoverMetadata) return reading
+  const value = format.recoverMetadata(source)
+  return value === null ? reading : { state: 'damaged', recoverable: { value, bytes: Buffer.from(source) } }
+}
+
 async function readOne<T>(file: string, format: KeptJsonFormat<T>): Promise<KeptFile<T>> {
   const source = await readSource(file, format)
-  return typeof source === 'string' ? format.read(source) : readable(source)
+  return readable(inspectSource(source, format))
 }
 
 /**
@@ -95,7 +105,7 @@ export async function readKeptJson<T>(file: string, format: KeptJsonFormat<T>): 
   const latest = await readOne(file, format)
   if (latest.state === 'ready' || latest.state === 'newer-version') return latest
   const source = await readSource(backupPath(file), format)
-  const previous = typeof source === 'string' ? format.read(source) : readable(source)
+  const previous = readable(inspectSource(source, format))
   if (previous.state === 'newer-version' && typeof source === 'string') {
     return { ...previous, fromBackup: true, newerBackupText: source }
   }
@@ -148,12 +158,14 @@ export async function writeKeptJson<T>(
 ): Promise<void> {
   const text = JSON.stringify(value)
   if (Buffer.byteLength(text) > format.maximumBytes) throw new Error(`${format.label}超过了能存的大小`)
+  // 序列化会丢掉 undefined 等内容。用下次打开时的规则查完实际要写的文本，再碰原件和备份。
+  if (format.read(text).state !== 'ready') throw new CanvasFailure('WRITE_FAILED', `${format.label}内容有误，这次没有存上。`)
   assertCurrent()
   ensureRecoveryDirectory(path.dirname(file))
   const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
   const present = await readSource(file, format)
   if (present === text && backupVersion === 'previous') return
-  const reading = typeof present === 'string' ? format.read(present) : present
+  const reading = inspectSource(present, format)
   if (reading.state === 'newer-version') throw new Error(`${format.label}是更新的版本存的`)
 
   // 先查完两份再动手。备份改名不成时，主文件还在原处。
@@ -195,10 +207,10 @@ export async function writeKeptJson<T>(
   if (backupVersion === 'previous' && reading.state === 'ready' && typeof present === 'string') {
     await replace(backup, present, previous.state === 'ready', backupBefore)
   }
-  if (typeof present !== 'string' && present.state === 'damaged' && present.recoverable) {
-    // 不能先移走唯一记着点击编号的文件。先另存原字节，原位替换失败时仍能凭它查回结果。
+  if (reading.state === 'damaged' && 'recoverable' in reading && reading.recoverable) {
+    // 不能先移走唯一记着点击或素材编号的文件。先另存原字节，原位替换失败时仍能凭它查回结果。
     const target = asidePath(file, 'damaged')
-    await writeAtomicSafeBinaryFile(target, present.recoverable.bytes, format.label, {
+    await writeAtomicSafeBinaryFile(target, reading.recoverable.bytes, format.label, {
       beforeReplace() {
         assertCurrent()
         assertRecoveryPath(file)

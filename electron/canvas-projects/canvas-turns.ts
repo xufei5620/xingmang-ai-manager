@@ -202,6 +202,11 @@ function isProvenFree({ phase }: GenerationRequest): boolean {
   return phase === 'not_submitted' || phase === 'failed_confirmed_zero' || phase === 'failed_refunded_zero'
 }
 
+/** 一格只下一单，但服务端可能多给几张。暂存件还不能从素材库读取。 */
+export function publishedPictureIds(request: GenerationRequest | undefined): string[] {
+  return request?.assets.filter(({ relativePath }) => relativePath.startsWith('assets/')).map(({ objectId }) => objectId) ?? []
+}
+
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
 export function describeOutput(
   stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, place: CanvasTurnPlace,
@@ -224,6 +229,15 @@ export function describeOutput(
       ...base, status: 'failed', charge: 'not-charged',
       ...(stored.ending === 'stopped' ? { cancelled: true } : {}),
       customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
+    }
+  }
+  if (!video && (request.phase === 'save_failed_after_charge' || request.phase === 'pending_reconcile')) {
+    const saved = publishedPictureIds(request)
+    if (saved.length) {
+      const message = `已保存 ${saved.length} 张图片，可在「我的素材」查看。`
+      return request.recovery
+        ? { ...base, status: 'unsaved', assetId: saved[0], customerMessage: message + '请先别退出，点「重新保存」取回其余图片，不会再扣费。' }
+        : { ...base, status: 'unconfirmed', assetId: saved[0], customerMessage: message + '其余图片暂时无法取回，请先核对用量明细，不要急着重做。' }
     }
   }
   switch (request.phase) {

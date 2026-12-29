@@ -59,9 +59,18 @@ export function addGenerated(history: BoardHistory, placement: PicturePlacement,
   const placed = placePictures(history.present, placement, createId)
   const nodes = placed.nodes.filter(({ id }) => !before.has(id))
   const edges = placed.edges.filter(({ id }) => !known.has(id))
-  const filled = placed.nodes.find((node) => node.id === placement.targetId && !history.present.nodes.includes(node))
+  const filled = placed.nodes.find((node) => node.id === placement.targetId && before.has(node.id) && !history.present.nodes.includes(node))
   const next = filled ? applyResult(history, filled.id, { state: filled.state, charge: undefined, operationId: filled.operationId, assetId: filled.assetId, previewUrl: filled.previewUrl }) : history
-  return applyEverywhere(next, (document) => addNodes(document, nodes, edges))
+  // 原地生成复用了空框的编号。只在提交时补齐缺框的旧步骤，后续结果不能复活客户后来删掉的图。
+  // 用框最初的位置，免得撤销了拖动、再撤销新建，图却又跳回拖动后的位置。
+  const initial = filled && (next.past.map((step) => step.nodes.find(({ id }) => id === filled.id)).find(Boolean) ?? filled)
+  return applyEverywhere(next, (document) => {
+    if (!initial || document.nodes.some(({ id }) => id === initial.id)) return addNodes(document, nodes, edges)
+    const frame = initial.groupId && !document.nodes.some(({ id }) => id === initial.groupId)
+      ? { ...initial, groupId: undefined }
+      : initial
+    return addNodes(document, [frame, ...nodes], edges)
+  })
 }
 
 /** 删掉以后点了提示里的“撤销”：中间又做了别的也只拿回这几格。 */
