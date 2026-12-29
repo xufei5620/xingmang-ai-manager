@@ -362,8 +362,8 @@ jobs:
             case "$platforms" in *latest.yml*) npm run update:verify-feed -- --platform=windows --site="$site" ;; esac
             for manifest in $platforms; do
               case "$manifest" in
-                latest-mac.yml) options=() ;;
-                developer-id/latest-mac.yml) options=(--developer-id) ;;
+                latest-mac.yml) options=(--platform=macos --site="$site") ;;
+                developer-id/latest-mac.yml) options=(--platform=macos --site="$site" --developer-id) ;;
                 *) continue ;;
               esac
               # 只看包和版本不能排除读到另一条线路或同版本的异件，必须和预检过的原件逐字节相同。
@@ -372,7 +372,7 @@ jobs:
                 echo "::error::$site 的 $manifest 读回结果与回退原件不一致，请检查更新目录"
                 exit 1
               fi
-              npm run update:verify-feed -- --platform=macos --site="$site" "${options[@]}"
+              npm run update:verify-feed -- "${options[@]}"
             done
             # latest-linux.yml 与 latest-linux-arm64.yml 都不含「latest.yml」，不会被上面那行误认成 Windows。
             case "$platforms" in *latest-linux*) npm run update:verify-feed -- --platform=linux --site="$site" ;; esac
