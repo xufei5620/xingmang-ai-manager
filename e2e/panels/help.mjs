@@ -169,6 +169,36 @@ export default function register({ check, open, visit }) {
   })
 
   for (const kind of ['xingmang', 'legacy']) {
+    checkHelp('finds and opens the short guides for ' + kind, async (page) => {
+      const search = page.getByRole('textbox', { name: '搜索问题' })
+      const guides = [
+        ['添加内容', '怎么发送图片和文件，怎么选工作文件夹？', '输入文字'],
+        ['查看命令', 'AI 询问是否允许操作，该怎么选？', '已展开'],
+        ['回答失败', '回答失败或中途断了怎么办？', '重新添加附件'],
+        ['移除', '怎么给对话改名、导出或移除？', '提问记录'],
+        ['继续支付', '怎么充值？付款没完成怎么办？', '不要重复付款'],
+        ['开票', '怎么开发票？', '修改并重新提交'],
+        ['登录已过期', '登录已过期或需要重新登录', '重新选择'],
+        ['官方账号', 'AI 工具用的是哪个账号？怎么更换？', '首页对话仍从当前登录账号的余额或订阅额度中扣费'],
+        ['命令行工具始终安装最新版本', '怎么更新或卸载 AI 工具？', '安装或更新'],
+        ['卸载星芒', '怎么卸载星芒？作品和对话还在吗？', '密钥'],
+        ['导出画布', '怎么修改、放大和导出图片？', '取消选择'],
+        ['移动硬盘', '画布没存上，或素材文件夹找不到', '重新检查'],
+        ['诊断包', '怎么把日志和诊断报告发给客服？', '打开客服对话'],
+      ]
+      for (const [query, title, advice] of guides) {
+        await search.fill(query)
+        await button(page, title).click()
+        const article = page.locator('article')
+        assert.equal(await article.locator('h1').innerText(), title)
+        const body = await article.innerText()
+        assert.ok(body.includes(advice), title)
+        if (query === '登录已过期') assert.equal(body.includes('使用备用码'), kind === 'xingmang')
+        await button(page, '返回帮助与客服').click()
+        assert.equal(await search.inputValue(), query)
+      }
+    }, kind)
+
     checkHelp('shows only the current password recovery route for ' + kind, async (page) => {
       await button(page, '忘记密码或无法登录').click()
       const text = await page.locator('article').innerText()

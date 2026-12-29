@@ -85,7 +85,8 @@ const guides: Record<string, Record<string, string[]>> = {
 // 查一件事怎么办的短文章。按钮名照样逐个核对，不要求每一篇都讲扣费和文件。
 const references: Record<string, Record<string, string[]>> = {
   attach: {
-    'home/Composer.tsx': ['添加内容'],
+    'home/Composer.tsx': ['添加内容', '开始'],
+    'conversation/ConversationComposer.tsx': ['发送'],
     'home/ComposerMenus.tsx': ['上传图片和文件', '上传文件', '工作文件夹'],
   },
   approval: {
@@ -95,25 +96,28 @@ const references: Record<string, Record<string, string[]>> = {
   },
   interrupted: {
     'conversation/stop-notice.ts': ['继续', '重试', '发送结果未确认'],
+    'conversation/ConversationComposer.tsx': ['发送'],
     [navigation]: ['历史对话'],
   },
   'history-manage': {
     [navigation]: ['历史对话'],
     'history/HistoryPage.tsx': ['更多', '重命名', '置顶', '导出对话', '从列表移除'],
+    'history/RemoveConversationDialog.tsx': ['移除'],
   },
   recharge: {
     '../app/AccountMenu.tsx': ['余额充值', '订单发票'],
     'settings/purchase/PaymentDialog.tsx': ['重新打开支付窗口', '重新查询'],
     'settings/purchase/payment-view.ts': ['暂未确认到账'],
     'settings/orders/OrderRow.tsx': ['继续支付'],
-    'settings/orders/orders-view.ts': ['待确认'],
+    'settings/orders/orders-view.ts': ['待支付', '待确认'],
     'settings/recharge/RechargeCodeDialog.tsx': ['使用充值码'],
   },
   invoice: {
     '../app/AccountMenu.tsx': ['订单发票'],
     'settings/orders/OrdersPage.tsx': ['发票'],
-    'settings/invoices/InvoicesPage.tsx': ['发票抬头', '管理', '开发票', '开票记录', '下载 PDF', '撤回申请'],
-    'settings/invoices/InvoiceDialogs.tsx': ['提交申请'],
+    'settings/invoices/InvoicesPage.tsx': ['发票抬头', '管理', '开发票', '开票记录', '下载 PDF', '撤回申请', '修改并重新提交'],
+    'settings/invoices/InvoiceDialogs.tsx': ['新增抬头', '保存', '提交申请'],
+    'settings/invoices/invoice-view.ts': ['待审核', '已通过', '需修改', '已开具'],
   },
   'sign-in-expired': {
     '../app/ReloginDialog.tsx': ['登录已过期', '登录'],
@@ -121,7 +125,7 @@ const references: Record<string, Record<string, string[]>> = {
   },
   'tool-account': {
     [navigation]: ['AI 智能体'],
-    'agents/AgentDialog.tsx': ['账号来源', '重新打开'],
+    'agents/AgentDialog.tsx': ['账号来源', '在星芒里用', '打开原版', '在终端中打开', '重新打开'],
     '../host/pages/agents-view.ts': ['官方账号', '自有 API Key'],
   },
   'tool-manage': {
@@ -133,22 +137,24 @@ const references: Record<string, Record<string, string[]>> = {
   },
   'uninstall-app': {
     '../../../build/installer.nsh': ['同时清除登录记录'],
+    '../app/settings.ts': ['账号资料'],
+    'account/AccountPage.tsx': ['记住密码', '清除'],
   },
   'edit-image': {
     [navigation]: ['无限画布'],
     'canvas/CanvasColumn.tsx': ['修改图片', '高清放大'],
     'canvas/EditImagePage.tsx': ['抠图', '裁剪'],
-    'canvas/UpscalePage.tsx': ['放大并下载'],
+    'canvas/UpscalePage.tsx': ['选择图片', '放大并下载'],
     'canvas/board/BoardHeader.tsx': ['导出'],
   },
   'canvas-save': {
     'canvas/board/BoardHeader.tsx': ['未能保存，点此重试', '文件夹里有另一份，点此另存这份'],
     '../host/pages/canvas/CanvasFolderGate.tsx': ['素材文件夹找不到了'],
-    'storage/StorageFolderSection.tsx': ['找回原文件夹', '换新位置'],
+    'storage/StorageFolderSection.tsx': ['重新检查', '找回原文件夹', '换新位置'],
   },
   'send-logs': {
     'diagnosis/DiagnosisPage.tsx': ['检测修复', '导出诊断包', '运行日志'],
-    'help/SupportDialog.tsx': ['联系客服', '附带诊断报告', '预览', '复制并联系客服'],
+    'help/SupportDialog.tsx': ['联系客服', '附带诊断报告', '预览', '复制并联系客服', '打开客服对话', '已发送，清空草稿'],
   },
 }
 
@@ -173,6 +179,79 @@ function guide(id: string) {
   if (!article) throw new Error(`missing guide ${id}`)
   return article
 }
+
+describe('short help articles', () => {
+  function text(id: string) {
+    return guide(id).steps.map((step) => step.text).join(' ')
+  }
+
+  it('requires text with an attachment and distinguishes the two send buttons', () => {
+    expect(text('attach')).toMatch(/附件.*输入.*文字.*首页.*“开始”.*对话.*“发送”/)
+  })
+
+  it('only suggests expanding or approving when the card permits it', () => {
+    expect(text('approval')).toMatch(/已展开.*看到“查看命令”.*有“允许一次”.*拿不准.*“拒绝”/)
+  })
+
+  it('distinguishes a retry waiting for attachments from a new billable request', () => {
+    const advice = text('interrupted')
+    expect(advice).toMatch(/“重试”.*附件.*不会直接发送.*重新添加附件.*“发送”/)
+    expect(advice).toMatch(/“继续”.*“重试”.*新请求.*可能再次扣费/)
+    expect(advice).not.toContain('两种都会发出新请求')
+  })
+
+  it('warns about local draft loss before removing a conversation', () => {
+    const advice = text('history-manage')
+    expect(advice).toMatch(/先.*另存.*未发送.*“从列表移除”.*“移除”.*清理.*草稿.*提问记录/)
+    expect(advice).toMatch(/不会删除.*工具.*保存的记录/)
+  })
+
+  it('offers payment recovery only when available and warns against paying twice', () => {
+    const advice = text('recharge')
+    expect(advice).toMatch(/确认没付.*看到“重新打开支付窗口”时.*点/)
+    expect(advice).toMatch(/“待支付”.*有“继续支付”按钮.*才/)
+    expect(advice).toMatch(/没有.*按钮.*核对.*已扣款.*不确定.*联系客服.*不要重复付款/)
+  })
+
+  it('matches invoice actions to the expanded record and its document', () => {
+    const advice = text('invoice')
+    expect(advice).toMatch(/展开.*只有“待审核”和“已通过”.*“撤回申请”.*“需修改”.*“修改并重新提交”/)
+    expect(advice).toMatch(/“已开具”.*有.*文件.*才.*“下载 PDF”/)
+  })
+
+  it('distinguishes keeping draft text from renewing folder access', () => {
+    expect(text('sign-in-expired')).toMatch(/同一账号.*文字.*工作文件夹.*重新选择/)
+  })
+
+  it('separates home billing from the account used in an external tool', () => {
+    const advice = text('tool-account')
+    expect(advice).toMatch(/“在星芒里用”.*首页对话.*当前登录.*余额或订阅/)
+    expect(advice).toMatch(/“打开原版”.*“在终端中打开”.*“官方账号”.*工具里登录.*服务商.*不扣星芒余额/)
+    expect(advice).toMatch(/Mac.*Codex.*⌘Q.*“打开原版”/)
+  })
+
+  it('limits the latest version preference to installation and updates', () => {
+    expect(text('tool-manage')).toMatch(/安装或更新.*不会自动.*退回/)
+  })
+
+  it('separates clearing saved logins from preparing a computer for handover', () => {
+    const advice = text('uninstall-app')
+    expect(advice).toMatch(/“同时清除登录记录”.*保存的账号.*密码.*不会.*密钥/)
+    expect(advice).toMatch(/交给别人.*备份.*密钥.*“账号资料”.*“记住密码”.*“清除”.*退出/)
+  })
+
+  it('distinguishes selected assets from a full board and limits each batch', () => {
+    expect(text('edit-image')).toMatch(/只导出选中.*整张画布.*取消选择.*同一素材.*一次.*最多 100.*分批/)
+  })
+
+  it('offers to recheck a reconnected drive before replacing the folder', () => {
+    expect(text('canvas-save')).toMatch(/接好.*硬盘.*“重新检查”.*“找回原文件夹”.*“换新位置”/)
+  })
+
+  it('distinguishes copying a support message from sending it and clearing the draft', () => {
+    expect(text('send-logs')).toMatch(/“复制并联系客服”.*“打开客服对话”.*粘贴发送.*“已发送，清空草稿”/)
+  })
+})
 
 describe('help guides', () => {
   it('describes icon-only buttons by appearance and visible controls by their text', () => {
@@ -245,7 +324,6 @@ describe('help guides', () => {
   it('does not promise what the current pages cannot do', () => {
     const text = (id: string) => guide(id).steps.map((step) => step.text).join(' ')
     expect(text('attach')).toMatch(/开始后.*新建对话/)
-    expect(text('interrupted')).toMatch(/两种都会.*可能再次扣费/)
     expect(text('interrupted')).not.toContain('“模型暂不可用”')
     expect(text('tool-manage')).toMatch(/始终安装最新版本.*还没经星芒验证/)
     expect(text('recharge')).toMatch(/以页面显示为准/)
