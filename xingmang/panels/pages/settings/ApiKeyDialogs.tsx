@@ -89,34 +89,95 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
 type QuotaMode = 'limited' | 'unlimited'
 export type KeyQuota = { unlimited: false; remainingAmount: number } | { unlimited: true; remainingAmount: null }
 
-export function readKeyQuota(mode: QuotaMode, text: string): KeyQuota | null {
+export interface KeyQuotaRules {
+  readonly unit: number | null
+  readonly historical: boolean
+}
+
+const amountRequired = '请输入大于 0 的美元金额'
+const amountTooPrecise = '金额无法准确保存，请减少小数位数'
+
+// 界面不能引用主进程的换算模块。只拆解已经通过范围校验的数字，
+// 既能识别 0.00000001 转成的 1e-8，也不会把任意长度的输入交给 BigInt。
+function quotaDecimal(value: number) {
+  const [mantissa, exponent] = String(value).split('e-')
+  const [whole, fraction = ''] = exponent
+    ? ['0', '0'.repeat(Number(exponent) - 1) + mantissa.replace('.', '')]
+    : mantissa.split('.')
+  return { whole, fraction, digits: BigInt(whole + fraction) }
+}
+
+function historicalUnits(value: number | null | undefined): bigint | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1e12) return null
+  const { digits, fraction } = quotaDecimal(value)
+  return fraction.length > 8 ? null : digits * 10n ** BigInt(8 - fraction.length)
+}
+
+function inspectKeyQuota(mode: QuotaMode, text: string, rules?: KeyQuotaRules, usedAmount?: number | null): KeyQuota | string {
   if (mode === 'unlimited') return { unlimited: true, remainingAmount: null }
+  const used = rules?.historical ? historicalUnits(usedAmount) : null
+  if (rules?.historical && used === null) return '未读到已用金额，请刷新列表后重试'
+  const unit = rules?.unit ?? 0
+  if (rules && (!Number.isFinite(unit) || unit <= 0 || unit > Number.MAX_SAFE_INTEGER)) return '未读到换算比例，请刷新列表后重试'
   const amount = text.trim()
-  if (!/^(?:\d+\.?\d*|\.\d+)$/.test(amount)) return null
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(amount)) return amountRequired
   const remainingAmount = Number(amount)
-  return Number.isFinite(remainingAmount) && remainingAmount > 0 ? { unlimited: false, remainingAmount } : null
+  if (!Number.isFinite(remainingAmount) || remainingAmount <= 0) return amountRequired
+  if (!rules) return { unlimited: false, remainingAmount }
+  if (!rules.historical && remainingAmount > 1_000_000_000) return '剩余额度不能超过 10 亿美元'
+  if (remainingAmount > Number.MAX_SAFE_INTEGER) return '金额过大，请降低额度'
+
+  // 传给主进程的是数字，不能让 Number() 悄悄改掉客户填的有效数字。
+  const [whole, fraction = ''] = amount.split('.')
+  if (rules.historical && /[1-9]/.test(fraction.slice(8))) return '金额最多支持 8 位小数'
+  const dollars = quotaDecimal(remainingAmount)
+  if ((whole.replace(/^0+/, '') || '0') !== dollars.whole || !fraction.startsWith(dollars.fraction)
+    || /[1-9]/.test(fraction.slice(dollars.fraction.length))) return amountTooPrecise
+
+  if (used !== null) {
+    const remaining = historicalUnits(remainingAmount)
+    if (remaining === null || remaining + used >= 10n ** 20n) return '已用金额与剩余额度之和须小于 1 万亿美元'
+    const total = remaining + used
+    if (historicalUnits(Number(`${total}e-8`)) !== total) return amountTooPrecise
+  } else {
+    const ratio = quotaDecimal(unit)
+    const divisor = 10n ** BigInt(dollars.fraction.length + ratio.fraction.length)
+    const quota = (dollars.digits * ratio.digits + divisor / 2n) / divisor
+    if (quota === 0n) return '金额过小，换算后为 0，请提高额度'
+    if (quota > BigInt(Number.MAX_SAFE_INTEGER)) return '换算后金额过大，请降低额度'
+  }
+  return { unlimited: false, remainingAmount }
+}
+
+export function readKeyQuota(mode: QuotaMode, text: string, rules?: KeyQuotaRules, usedAmount?: number | null): KeyQuota | null {
+  const result = inspectKeyQuota(mode, text, rules, usedAmount)
+  return typeof result === 'string' ? null : result
 }
 
 interface KeyQuotaDialogProps {
   name: string
   current: string
+  rules?: KeyQuotaRules
+  usedAmount?: number | null
   onSave(quota: KeyQuota): Promise<SettingsActionResult>
   onClose(): void
 }
 
-export function KeyQuotaDialog({ name, current, onSave, onClose }: KeyQuotaDialogProps) {
+export function KeyQuotaDialog({ name, current, rules, usedAmount, onSave, onClose }: KeyQuotaDialogProps) {
   // 当前不限额也从空金额开始，只有客户主动选择才提交不限额。
   const [mode, setMode] = useState<QuotaMode>('limited')
   const [amount, setAmount] = useState('')
-  const [error, setError] = useState<string>()
+  const [submitted, setSubmitted] = useState(false)
   const [failure, setFailure] = useState<string>()
   const { pending, run } = useSettingsAction()
+  const quota = inspectKeyQuota(mode, amount, rules, usedAmount)
+  const error = typeof quota === 'string' && (amount || submitted || quota !== amountRequired) ? quota : undefined
+  const hint = rules?.historical ? '最多 8 位小数，已用金额与剩余额度之和须小于 1 万亿美元' : '按当前比例换算后四舍五入到整数额度'
 
   async function save() {
-    const quota = readKeyQuota(mode, amount)
     setFailure(undefined)
-    if (!quota) {
-      setError('请输入大于 0 的美元金额')
+    if (typeof quota === 'string') {
+      setSubmitted(true)
       return
     }
     const result = await run(() => onSave(quota))
@@ -141,14 +202,27 @@ export function KeyQuotaDialog({ name, current, onSave, onClose }: KeyQuotaDialo
         <Segmented<QuotaMode> label="额度方式" options={[{ value: 'limited', label: '指定金额' }, { value: 'unlimited', label: '不限额' }]} value={mode} onChange={(value) => {
           if (pending) return
           setMode(value)
-          setError(undefined)
+          setSubmitted(false)
+          setFailure(undefined)
         }} />
       </div>
       {mode === 'limited'
-        ? <Field data-autofocus icon="wallet" label="新的剩余额度（美元）" inputMode="decimal" autoComplete="off" placeholder="例如 2.50" value={amount} disabled={pending} error={error} onValueChange={(value) => {
-          setAmount(value)
-          setError(undefined)
-        }} />
+        ? <Field
+            data-autofocus
+            icon="wallet"
+            label="新的剩余额度（美元）"
+            inputMode="decimal"
+            autoComplete="off"
+            placeholder="例如 2.50"
+            value={amount}
+            disabled={pending}
+            error={error}
+            feedback={rules ? { kind: 'info', content: hint } : undefined}
+            onValueChange={(value) => {
+              setAmount(value)
+              setFailure(undefined)
+            }}
+          />
         : <p className="settings-faint">这把 API Key 将不再单独限制额度。</p>}
       <FailureLine message={failure} />
     </SettingsSubdialog>

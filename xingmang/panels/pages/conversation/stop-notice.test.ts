@@ -7,6 +7,18 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it('offers the key list for a disabled chat key without offering an automatic replacement', () => {
+    const customerMessage = '对话用的 API Key 被你停用了'
+    const cause = { code: 'TOOL_NOT_CONFIGURED', providerName: 'Codex', hasProgress: false, unsent: true } as const
+    const notice = describeStop({ ...cause, customerMessage })
+    expect(notice.title).toBe(customerMessage)
+    expect(notice.actions).toEqual([
+      { id: 'enable-key', label: '去启用', primary: true },
+      { id: 'retry', label: '重试', primary: false },
+    ])
+    expect(describeStop({ ...cause, customerMessage: customerMessage + ' private' }).actions.map(action => action.id)).toEqual(['configure'])
+  })
+
   it('distinguishes an invalid chat key from other missing configuration', () => {
     const cause = { providerName: 'Codex', code: 'TOOL_NOT_CONFIGURED', requestSent: true, hasProgress: false } as const
     const customerMessage = '当前账号的密钥已失效，重新发送后将自动更换新密钥'

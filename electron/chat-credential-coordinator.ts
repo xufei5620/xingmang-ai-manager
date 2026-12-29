@@ -1,4 +1,4 @@
-import { buildCliKeyName, isChatKeyName } from './new-api-client'
+import { buildCliKeyName, ChatKeyDisabledError, isChatKeyName } from './new-api-client'
 import { chatKeyQuotaExhaustedMessage, findAccountKeyById, isKeyQuotaExhaustedMessage } from './account-key-quota'
 import { isCappedKeyUsedUp } from './connection-check'
 import { selectAiChatModelsForGroup } from './ai-chat-protocol'
@@ -166,16 +166,22 @@ export function createChatCredentialCoordinator(options: {
         if (isKeyQuotaExhaustedMessage(error instanceof Error ? error.message : String(error))) {
           throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
         }
-        if (!isCredentialFailure(error)) throw error
+        const invalid = isCredentialFailure(error)
+        const message = error instanceof Error ? error.message : String(error)
+        // 403 也可能只是权限不够。只认账号里同一把的状态，不能靠报错原文决定停用或补签。
+        if (!invalid && !/(?:服务返回|返回)\s*403\b|停用|禁用|disabled/i.test(message)) throw error
         // new-api 用到 0 之后回的 401 和 Key 被删一样，只能去密钥列表里认一下。
         // 列表查不了就分不清是用完还是被删：不能当成「没用完」去换新的（#475），
         // 保留本机这把，让用户稍后再试。
-        const capUsedUp = await findAccountKeyById((query) => accountService.listKeys(query), cached.keyId)
-          .then((key) => key !== null && isCappedKeyUsedUp(key), () => {
+        const record = await findAccountKeyById((query) => accountService.listKeys(query), cached.keyId)
+          .catch(() => {
+            if (!invalid) throw error
             throw new Error(chatKeyStatusUnknownMessage)
           })
         assertSameSession(accountService, userId, revision)
-        if (capUsedUp) throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
+        if (record?.status === 2) throw new ChatKeyDisabledError()
+        if (!invalid) throw error
+        if (record && isCappedKeyUsedUp(record)) throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
         // A revoked/expired server key must not poison the local cache. The
         // normal provision flow below reuses another usable key or creates a
         // replacement, and the new secret is encrypted back into the store.

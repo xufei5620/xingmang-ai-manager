@@ -13,6 +13,7 @@ export type SettingsIntent =
   | { readonly kind: 'show-order'; readonly tradeNo: string }
   | { readonly kind: 'invoice-order'; readonly tradeNo: string }
   | { readonly kind: 'show-invoices' }
+  | { readonly kind: 'show-disabled-keys' }
 
 export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> extends Pick<HostPageProps, 'dark' | 'platform' | 'openFeatures' | 'showToast' | 'navigate'> {
   /** 绑在这一次登录上的领域接口，规矩同 `HostPageProps.domains`。 */

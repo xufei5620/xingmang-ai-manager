@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
 import { BillingRejection } from './billing-rejection'
+import { KeyQuotaReadError } from './relay-backend'
 import {
   buildCliKeyName,
   computeBalanceDisplay,
@@ -3468,8 +3470,133 @@ describe('changeKeyQuota', () => {
     const client = await authenticatedClient(fetchImpl)
     const writes = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'PUT')
       .map(([url, init]) => [new URL(String(url)).search, JSON.parse(String(init?.body))])
-    return { fetchImpl, change: client.changeKeyQuota!, writes }
+    return { fetchImpl, client, change: client.changeKeyQuota!, writes }
   }
+
+  it('keeps pre-write network failures distinguishable from an uncertain PUT, with the cause for diagnostics', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    const failure = new Error('read failed')
+    fetchImpl.mockRejectedValueOnce(failure).mockResolvedValueOnce(failureResponse('unavailable', 503))
+    const error = await change(input, vi.fn()).catch((cause: unknown) => cause)
+    expect(error).toHaveProperty('cause', failure)
+    expect(error).toBeInstanceOf(KeyQuotaReadError)
+    await expect(change(input, vi.fn())).rejects.toMatchObject({ cause: { reason: 'serviceUnavailable' } })
+    expect(writes()).toEqual([])
+  })
+
+  it('allows the pre-write GET to refresh once while never retrying a PUT', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockResolvedValueOnce(reply(record)).mockResolvedValueOnce(refreshRejectedResponse())
+    await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'GET', 'PUT'])
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('reports a read failure without signing out if the quota GET is refused again after refresh', async () => {
+    const { fetchImpl, client, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockResolvedValueOnce(refreshRejectedResponse())
+    const error = await change(input, vi.fn()).catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(KeyQuotaReadError)
+    expect(error).toMatchObject({
+      message: '暂时无法读取额度，尚未修改，请稍后重试',
+      cause: { message: readRefusedAfterRefreshMessage },
+    })
+    expect(requestDiagnosticsOf(error instanceof KeyQuotaReadError ? error.cause : null)).toMatchObject({ status: 401 })
+    expect(client.isAuthenticated()).toBe(true)
+    expect(fetchImpl.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+      ['GET', '/api/token/42'], ['POST', '/api/user/auth/refresh'], ['GET', '/api/token/42'],
+    ])
+    expect(writes()).toEqual([])
+  })
+
+  it('keeps a rejected refresh and a changed session distinct from quota read failures', async () => {
+    const { fetchImpl, client, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(refreshRejectedResponse())
+    await expect(change(input, vi.fn())).rejects.toBeInstanceOf(NewApiAuthenticationError)
+    expect(client.isAuthenticated()).toBe(false)
+    expect(writes()).toEqual([])
+
+    const switched = await prepare()
+    switched.fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockImplementationOnce(async () => {
+        switched.client.logout()
+        return refreshRejectedResponse()
+      })
+    await expect(switched.change(input, vi.fn())).rejects.toBeInstanceOf(NewApiSessionChangedError)
+    expect(switched.writes()).toEqual([])
+  })
+
+  it('preserves the network failure when a pre-write 401 needs a refresh but cannot reach the service', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    const failure = new NewApiNetworkError('offline')
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockRejectedValueOnce(failure)
+    await expect(change(input, vi.fn())).rejects.toMatchObject({ name: 'KeyQuotaReadError', cause: failure })
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST'])
+    expect(writes()).toEqual([])
+  })
+
+  it('refuses a missing success flag or an explicit rejection before writing', async () => {
+    const { fetchImpl, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ data: record })).mockResolvedValueOnce(failureResponse('refused'))
+    await expect(change(input, vi.fn())).resolves.toBe('refused')
+    await expect(change(input, vi.fn())).resolves.toBe('refused')
+    expect(writes()).toEqual([])
+  })
+
+  it.each([1, 125])('confirms an exact concurrent spend of %i units without sending the usage counter back', async (spent) => {
+    const { fetchImpl, change, writes } = await prepare()
+    const before = { ...record, status: 1, used_quota: 500 }
+    for (const data of [before, {}, { ...before, remain_quota: 125 - spent, used_quota: 500 + spent }]) {
+      fetchImpl.mockResolvedValueOnce(reply(data))
+    }
+    await expect(change(input, vi.fn())).resolves.toBe('saved')
+    expect(writes()).toEqual([['', { ...fields, id: 42, remain_quota: 125, unlimited_quota: false }]])
+  })
+
+  it('never enables or reports recovery when verified concurrent usage leaves no quota', async () => {
+    for (const status of [1, 4]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 0 }, {}, { ...record, status, used_quota: 125 }]) fetchImpl.mockResolvedValueOnce(reply(data))
+      await expect(change(input, vi.fn())).resolves.toBe('saved')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('requires matching units, owner, overwrite fields and valid counters before accepting a reduced balance', async () => {
+    for (const patch of [{ used_quota: undefined }, { used_quota: '105' }, { used_quota: 104 }, { used_quota: 106 },
+      { used_quota: 95 }, { remain_quota: 130 }, { remain_quota: -1, used_quota: 226 }, { unlimited_quota: true },
+      { user_id: 99 }, { id: 99 }, { group: 'different' }, { status: 9 }, { model_limits: null }]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 100 }, {}, { ...record, remain_quota: 120, used_quota: 105, ...patch }]) {
+        fetchImpl.mockResolvedValueOnce(reply(data))
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('does not invent the initial usage counter or round an unsafe counter into an exact spend', async () => {
+    for (const used_quota of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota }, {}, { ...record, remain_quota: 124, used_quota: (used_quota ?? 0) + 1 }]) {
+        fetchImpl.mockResolvedValueOnce(reply(data))
+      }
+      await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
+      expect(writes()).toHaveLength(1)
+    }
+  })
+
+  it('requires proof of additional spending between the quota and enable readbacks', async () => {
+    for (const used_quota of [102, 103]) {
+      const { fetchImpl, change, writes } = await prepare()
+      for (const data of [{ ...record, used_quota: 100 }, {}, { ...updated, used_quota: 102 }, {},
+        { ...updated, status: 1, used_quota, remain_quota: 124 }]) fetchImpl.mockResolvedValueOnce(reply(data))
+      await expect(change(input, vi.fn())).resolves.toBe(used_quota === 103 ? 'enabled' : 'needs-enable')
+      expect(writes()).toHaveLength(2)
+    }
+  })
 
   it('preserves the latest overwrite fields verbatim and verifies each write before reporting recovery', async () => {
     const { fetchImpl, change, writes } = await prepare()
@@ -3748,6 +3875,36 @@ describe('updateKey', () => {
   })
 })
 
+describe('disableKey', () => {
+  it('sends one status-only request after checking the current login and never repeats a lost write', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const current = vi.fn()
+    fetchImpl.mockClear()
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, message: '' }))
+    await client.disableKey!(42, current)
+    expect(current).toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    const [url, init] = fetchImpl.mock.calls[0]
+    expect(String(url)).toBe(`${testBaseUrl}/api/token/?status_only=true`)
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ id: 42, status: 2 })
+    fetchImpl.mockClear()
+    fetchImpl.mockRejectedValueOnce(new Error('offline'))
+    await expect(client.disableKey!(42, current)).rejects.toThrow()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('does not send a disable request with a stale login or invalid id', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockClear()
+    await expect(client.disableKey!(42, () => { throw new Error('stale') })).rejects.toThrow('stale')
+    for (const invalid of [0, 1.1, Number.MAX_SAFE_INTEGER + 1]) await expect(client.disableKey!(invalid, vi.fn())).rejects.toThrow()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+})
+
 describe('enableKey', () => {
   // GET /api/token/:id's record (controller/token.go GetToken), trimmed to the
   // fields enableKey reads plus the masked key it must never resend.
@@ -3811,7 +3968,7 @@ describe('enableKey', () => {
   it('stops with what to change first when the key is past its expiry, whatever its status says', async () => {
     // The server only refuses status 3; a disabled (status 2) key past its
     // expiry would be switched on and flipped straight back on first use.
-    for (const status of [2, 3]) {
+    for (const status of [1, 2, 3]) {
       const fetchImpl = vi.fn<NewApiFetch>()
       const client = await authenticatedClient(fetchImpl)
       fetchImpl.mockClear()
@@ -3824,7 +3981,7 @@ describe('enableKey', () => {
   })
 
   it('stops with what to change first when a capped key has no quota left, whatever its status says', async () => {
-    for (const status of [2, 4]) {
+    for (const status of [1, 2, 4]) {
       const fetchImpl = vi.fn<NewApiFetch>()
       const client = await authenticatedClient(fetchImpl)
       fetchImpl.mockClear()
@@ -3834,6 +3991,14 @@ describe('enableKey', () => {
       expect(fetchImpl.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
     }
     expect(accountKeyEnableUsedUpMessage).toBe('该密钥的额度已用完。请先点击该行右侧的「⋯」，选择「编辑」调高额度或改为「不限额度」，再点击「启用」。')
+  })
+
+  it('rejects negative remaining quota even if the key is still marked enabled', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(tokenDetail({ status: 1, unlimited_quota: false, remain_quota: -1 }))
+    await expect(client.enableKey(42)).rejects.toThrow(accountKeyEnableUsedUpMessage)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('leaves an already enabled key alone', async () => {
@@ -4460,10 +4625,10 @@ describe('provisionCliKey with a tool key stopped on the web', () => {
     })).resolves.toEqual({ id: 12, name: 'tester-codex-pro', key: 'sk-revoked-replacement' })
   })
 
-  it('leaves AI chat keys to the chat side', async () => {
+  it('still issues a chat key when only another group has a disabled chat key', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
-    const stoppedChat = { ...disabled, id: 6, name: 'tester-codex-pro-对话' }
+    const stoppedChat = { ...disabled, id: 6, name: 'tester-codex-pro-对话', group: 'vip' }
     fetchImpl
       .mockResolvedValueOnce(usableGroupsResponse())
       .mockResolvedValueOnce(listing([stoppedChat]))
@@ -4473,6 +4638,52 @@ describe('provisionCliKey with a tool key stopped on the web', () => {
 
     await expect(client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' }))
       .resolves.toEqual({ id: 10, name: 'tester-codex-pro-对话', key: 'sk-chat-value' })
+  })
+
+  it.each(['tester-codex-pro-对话', 'xingmang-chat-older', 'xingmang-chat'])(
+    'does not create an unlimited replacement for disabled chat key %s with no local cache', async (keyName) => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([
+        { ...disabled, name: keyName, unlimited_quota: false, remain_quota: 20 },
+        { ...enabled, id: 10 },
+      ])).mockResolvedValueOnce(failureResponse('Unexpected key creation'))
+      const result = await client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' })
+        .catch((error: unknown) => error)
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+      expect(result).toMatchObject({ name: 'ChatKeyDisabledError', message: '对话用的 API Key 被你停用了' })
+    },
+  )
+
+  it('never falls back past a newer disabled chat key, with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1_000_000 }), fc.boolean(), fc.boolean(),
+      async (id, legacy, reversed) => {
+        const fetchImpl = vi.fn<NewApiFetch>()
+        const client = await authenticatedClient(fetchImpl)
+        const names = ['tester-codex-pro-对话', 'xingmang-chat-older']
+        if (legacy) names.reverse()
+        const items = [{ ...enabled, id, name: names[0] }, { ...disabled, id: id + 1, name: names[1] }]
+        fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing(reversed ? items.reverse() : items))
+          .mockResolvedValueOnce(failureResponse('Unexpected key reveal'))
+        const result = await client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' })
+          .catch((error: unknown) => error)
+        expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+        expect(result).toMatchObject({ name: 'ChatKeyDisabledError', message: '对话用的 API Key 被你停用了' })
+      }))
+  })
+
+  it('reuses a newer chat key despite older disabled chat keys and unrelated disabled keys', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const active = { ...enabled, id: 8, name: 'tester-codex-pro-对话' }
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([
+      { ...disabled, name: 'xingmang-chat-old' }, active,
+      { ...disabled, id: 9 }, { ...disabled, id: 10, name: 'xingmang-chat-other', group: 'vip' },
+      { ...disabled, id: 11, name: 'xingmang-chatter' },
+    ])).mockResolvedValueOnce(jsonResponse({ success: true, data: { key: 'sk-chat-value' } }))
+    await expect(client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' }))
+      .resolves.toEqual({ id: 8, name: active.name, key: 'sk-chat-value' })
+    expect(String(fetchImpl.mock.calls[2][0])).toBe(`${testBaseUrl}/api/token/8/key`)
   })
 })
 

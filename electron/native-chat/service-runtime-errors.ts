@@ -1,3 +1,4 @@
+import { ChatKeyDisabledError, chatKeyDisabledMessage } from '../new-api-client'
 import { modelProbeFailurePrefix } from '../relay-quota-failure'
 import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -34,6 +35,11 @@ function isOffline(error: unknown): boolean {
 // No raw backend message, cause, status payload, group name or storage warning
 // may survive this boundary, even on an explicitly customerSafe error.
 export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaContext): NativeChatAdapterError {
+  if (error instanceof ChatKeyDisabledError) {
+    return new NativeChatAdapterError('TOOL_NOT_CONFIGURED', chatKeyDisabledMessage, {
+      customerMessage: chatKeyDisabledMessage, retryable: false, actionHint: 'configure-tool',
+    })
+  }
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
   if (code === 'STALE' || code === 'BUSY' || /账号(?:刚刚|已)切换/.test(message)) return runtimeError('ACCOUNT_SWITCHED')

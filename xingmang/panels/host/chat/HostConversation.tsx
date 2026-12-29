@@ -27,6 +27,7 @@ export interface HostConversationProps {
   onChooseFolder?(): Promise<void>
   onNewConversation(): void
   onRecharge(): void
+  onOpenDisabledKeys(): void
   onSignIn(): void
   /** 去安装、配置 AI 的那一页。 */
   onOpenAgents(): void
@@ -162,6 +163,7 @@ function ConversationVisit(props: HostConversationProps) {
               if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
               return chat.resend(id)
             case 'recharge': return props.onRecharge()
+            case 'enable-key': return props.onOpenDisabledKeys()
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()

@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
+import type { UiAccessChangedEvent } from '../../core/access-contract'
 import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
 import type { FeatureId } from '../app/features'
@@ -25,6 +26,7 @@ declare global {
       refuseSkills: boolean
       /** 发送时主程序说没发出去。 */
       refuseSend: boolean
+      disabledChatKey: boolean
       /** 新建对话时主程序先不回话，叫它才回。 */
       holdCreate: boolean
       releaseCreate(): void
@@ -290,6 +292,7 @@ const fake = createFakeBridge({
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
       const { goneFolder, refuseSend } = window.homeHost
+      if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
       if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
@@ -345,6 +348,7 @@ window.homeHost = {
   folderProblem: null,
   refuseSkills: false,
   refuseSend: false,
+  disabledChatKey: false,
   holdCreate: false,
   releaseCreate: () => undefined,
   holdSend: false,
@@ -378,9 +382,37 @@ window.homeHost = {
   },
 }
 
+const accessListeners = new Set<(event: UiAccessChangedEvent) => void>()
+const access = {
+  async list() {
+    return ok({
+      entries: [{
+        entryId: '3', name: '我的对话', tail: 'X123', usedAmount: 0, remainingAmount: 3, unlimited: false, expiresAt: null,
+        status: window.homeHost.disabledChatKey ? 'disabled' : 'enabled', usage: { consumers: ['首页对话（GPT 模型）'], automatic: true },
+      }],
+      incomplete: false, canEnable: true, sessionRevision: revision,
+      expandedGroups: { local: true, other: true, stopped: false },
+    })
+  },
+  async enable(input: { readonly entryId: string }) {
+    calls.push(['enable', input])
+    window.homeHost.disabledChatKey = false
+    for (const listener of accessListeners) listener({ type: 'access-changed', sessionRevision: revision })
+    return ok({ enabled: true })
+  },
+  async saveGroups() {
+    calls.push(['saveGroups'])
+    return ok({ saved: true })
+  },
+  subscribe(listener: (event: UiAccessChangedEvent) => void) {
+    accessListeners.add(listener)
+    return () => { accessListeners.delete(listener) }
+  },
+}
+
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['skills', 'agents'], failed: [] }), forSession: () => ({ skills, agents }) },
+  domains: { list: async () => ok({ ready: ['skills', 'agents', 'access'], failed: [] }), forSession: () => ({ skills, agents, access }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={examplePages} />)

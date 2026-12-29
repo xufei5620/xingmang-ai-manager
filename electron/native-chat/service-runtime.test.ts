@@ -5,7 +5,7 @@ import { ChatKeyQuotaExhaustedError, type ResolvedChatCredential } from '../chat
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { networkFailureMessages } from '../network-failure'
-import { NewApiNetworkError } from '../new-api-client'
+import { ChatKeyDisabledError, NewApiNetworkError } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
@@ -96,6 +96,20 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
+  it.each(['codex', 'claude', 'dsh'] as const)('returns the disabled key hint before starting %s without leaking the account error', async provider => {
+    const f = fixture(provider)
+    const error = new ChatKeyDisabledError()
+    error.message += ' private'
+    f.resolveCredential.mockRejectedValueOnce(error)
+    const blocked = await f.runtime.beginTurn(f.turn).catch(mapErrorToNativeChatError)
+    expect(blocked).toMatchObject({
+      code: 'TOOL_NOT_CONFIGURED', customerMessage: '对话用的 API Key 被你停用了', retryable: false,
+    })
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+    expect(f.resolveCredential).toHaveBeenCalledTimes(1)
+    await expect(f.runtime.beginTurn(f.turn)).resolves.toBeUndefined()
+  })
+
   it.each(['codex', 'claude', 'dsh'] as const)('uses only the current account and a recent balance for %s failures', async provider => {
     for (const owner of [xm, legacy]) {
       const f = fixture(provider, owner)

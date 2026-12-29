@@ -74,6 +74,8 @@ export interface ManagedSkillKeys {
   image?: StoredManagedSkillKey
 }
 
+export type ManagedSkillUsage = Partial<Record<keyof ManagedSkillKeys, { id: number; group: string; digest: string }>>
+
 const managedSkillKeyRoles = ['codex', 'image'] as const
 
 export interface ManagedCliGroupCheck {
@@ -328,6 +330,30 @@ export class ManagedCliKeyStore {
     const record = await this.readQueuedRecord()
     const account = record?.accounts.find((entry) => entry.userId === userId)
     return account ? this.accountKeys(account) : []
+  }
+
+  /** 列表只解密一次。工具配置摘要需要比对当前那把，技能只用指纹，不带出旧密钥记录或其他账号。 */
+  async readUsage(userId: number, listed: ReadonlyMap<number, { name: string; group: string }>) {
+    const tools: StoredManagedCliKey[] = []
+    const skills: ManagedSkillUsage = {}
+    if (!listed.size) return { tools, skills }
+    const record = await this.readQueuedRecord()
+    const account = record?.accounts.find((entry) => entry.userId === userId)
+    if (!account) return { tools, skills }
+    const listedGroup = (entry: StoredManagedSkillKey) => {
+      const row = listed.get(entry.id)
+      const group = this.siteId === 'solov' ? currentAccountGroupName(entry.group) : entry.group
+      return row && row.name === entry.name && row.group === group ? group : undefined
+    }
+    for (const entry of account.keys) {
+      const group = listedGroup(entry)
+      if (group) tools.push({ id: entry.id, provider: entry.provider, group, name: entry.name, key: entry.key })
+    }
+    for (const role of managedSkillKeyRoles) {
+      const entry = readManagedSkillKey(account.skillKeys?.[role])
+      if (entry && listedGroup(entry)) skills[role] = { id: entry.id, group: entry.group, digest: managedKeyDigest(entry.key) }
+    }
+    return { tools, skills }
   }
 
   /**
