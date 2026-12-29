@@ -24,6 +24,7 @@ import {
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
 import {
+  antigravityConfigGatewayValues,
   clearAntigravityConfigFile,
   isExternalAntigravityConfig,
   readAntigravityConfigBlocks,
@@ -31,8 +32,10 @@ import {
   readAntigravityGatewayBackup,
   removeAntigravityGatewayBackup,
   restoreAntigravityConfigBlocks,
+  sameJsonValue,
   writeAntigravityConfigFile,
   writeAntigravityGatewayBackup,
+  type AntigravityConfigBlocks,
 } from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
@@ -70,11 +73,13 @@ import {
 } from './antigravity-windows-environment'
 import { raceAbort } from './bounded-response'
 import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
+import { installedPackageSite } from './installed-package-site'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { installMacosDesktopApp } from './macos-desktop-app-installer'
+import { accountSiteFor, type PackageSite } from './package-site'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
-import { relayRouteSiteIds, relaySiteEndpointIdForBaseUrl, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
+import { relayEndpointForUrl, relayRouteSiteIds, relaySiteEndpointIdForBaseUrl, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
 import { verifyOfficialNativeCliFile } from './trusted-native-cli'
 import { encodeWindowsPowerShellCommand, launchCliPowerShell, powerShellLiteral, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode, type WindowsCliLaunchRequest } from './windows-elevation'
 import { assertWorkspaceDirectory } from './workspace-access'
@@ -144,17 +149,19 @@ export interface AntigravityGatewayLine {
  * - keep：不动。不是星芒写的（not-managed）、已经是当前账号当前线路的（current）、只差线路但线路还没定下来
  *   （route-unsettled）、看不出当前账号的密钥又不在同一个站（unknown-account）。
  * - move-route：密钥就是当前账号那把，只是地址在同一个站的另一条线路上：密钥和菜单原样，只换地址，不联网。
- * - switch-account：密钥不是当前账号的（换了账号、换了站）：照点「打开」那样按当前账号取一把重写。
+ * - switch-account：同站换了账号，照点「打开」那样按当前账号取一把重写。
  */
 export type AntigravityFollowPlan =
   | { action: 'keep', reason: 'not-managed' | 'current' | 'route-unsettled' | 'unknown-account' }
   | { action: 'move-route', environment: AntigravityGatewayEnvironment, from: AntigravityGatewayLine, to: AntigravityGatewayLine }
-  | { action: 'switch-account', from: AntigravityGatewayLine, to: AntigravityGatewayLine | null }
+  | { action: 'switch-account', from: AntigravityGatewayLine, to: AntigravityGatewayLine }
 
 /** 写一次设置时的讲究，缺省是旧行为（不另外核账号）。 */
 export interface AntigravityEnvironmentWriteOptions {
   /** 轮到这一笔、动手之前调，抛错就不写。 */
   assertBeforeWrite?: () => void
+  /** 后台等账号、等排队期间，客户可能已换掉或停用原来的网关。 */
+  followFrom?: AntigravityEnvironmentValues
 }
 
 export class AntigravityElevatedSessionError extends Error {
@@ -176,6 +183,8 @@ export interface AntigravityServiceLog {
 
 export interface AntigravityServiceDependencies {
   platform: NodeJS.Platform
+  /** 测试可指定安装包。启动时即使尚未恢复账号，也只认包里写的站。 */
+  packageSite?: PackageSite
   architecture: NodeJS.Architecture
   env: NodeJS.ProcessEnv
   userHome: string
@@ -344,9 +353,8 @@ export function isAntigravityEnvironmentCurrent(values: AntigravityEnvironmentVa
 }
 
 /**
- * 读回来的设置是不是星芒写的那种、写的是哪个站哪条线路：四个都在、接口是 genai，地址是某个站 Gemini 那一项
- * 登记过的地址（退役的别名也认）。Antigravity 的网关模式文档里没写，这四个变量又只有星芒写，地址认得出是
- * 中转的就是星芒写的；认不出（客户自己接的别的网关、没写过）回 null，跟账号、跟线路都不碰它。
+ * 辨认站点和线路：四个都在、接口是 genai，地址是某个站 Gemini 那一项登记过的地址（退役的别名也认）。
+ * 这里只认地址。判断本安装包能不能接管这份设置还要由 isManagedSettings 核对站点。
  */
 export function antigravityEnvironmentLine(values: AntigravityEnvironmentValues): AntigravityGatewayLine | null {
   for (const name of antigravityGatewayVariableNames) {
@@ -382,10 +390,9 @@ export function planAntigravityFollow(values: AntigravityEnvironmentValues, inpu
   const to = antigravityEnvironmentLine({ ...values, AGY_LLM_GATEWAY_URL: expected })
   const key = values.AGY_LLM_GATEWAY_API_KEY ?? ''
   const accountKey = input.accountKeys === undefined ? null : input.accountKeys.includes(key)
+  if (!to || to.site !== from.site) return { action: 'keep', reason: accountKey === null ? 'unknown-account' : 'not-managed' }
   if (accountKey === false) return { action: 'switch-account', from, to }
   if (values.AGY_LLM_GATEWAY_URL === expected) return { action: 'keep', reason: 'current' }
-  // 密钥对得上（或看不出）、地址不是这条线路的：同一个站只换地址；别的站的地址配不上这个站的密钥。
-  if (!to || to.site !== from.site) return accountKey === null ? { action: 'keep', reason: 'unknown-account' } : { action: 'switch-account', from, to }
   if (!input.routeSettled) return { action: 'keep', reason: 'route-unsettled' }
   try {
     const environment = buildAntigravityGatewayEnvironment({ baseUrl: expected, apiKey: key, models: (values.AGY_LLM_GATEWAY_MODELS ?? '').split(',') })
@@ -560,6 +567,7 @@ function refusedByCodesign(error: unknown): boolean {
 
 export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const { platform, architecture, env, userHome } = deps
+  const site = accountSiteFor(deps.packageSite ?? installedPackageSite)
   const execute = deps.runCommand ?? runCommand
   const isPlainFile = deps.isPlainFile ?? defaultIsPlainFile
   const isPlainDirectory = deps.isPlainDirectory ?? defaultIsPlainDirectory
@@ -651,6 +659,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return (deps.readSettingsFile ?? readAntigravityConfigFile)({ homeDirectory: userHome, platform })
   }
 
+  function readSettingsBlocks(): Promise<AntigravityConfigBlocks> {
+    return (deps.readSettingsBlocks ?? readAntigravityConfigBlocks)({ homeDirectory: userHome, platform })
+  }
+
   /**
    * 以前的版本写下的那份：Windows 先用 reg.exe 问地址那一个值在不在，不在就不起 PowerShell（大多数电脑上没有）；
    * reg.exe 看不准时照旧用 PowerShell 读全四个。Mac 读 gateway.sh，只是读一个小文件。
@@ -676,7 +688,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   /**
    * 撤掉以前的版本写的那份设置（0.2.25、0.2.26：Windows 写在当前用户的环境变量，Mac 写在终端启动文件读的 gateway.sh）。
    * 那四个变量逐项盖过设置文件（12-06 实测），留着的话从开始菜单、自己开的终端打开的 Antigravity 还用旧的那份。
-   * 只撤认得出是星芒写的（antigravityEnvironmentLine：地址是中转的），客户自己接的别的网关不碰。用当前账号、设置文件里
+   * 只撤本安装包所属站点写的，客户自己接的别的网关不碰。用当前账号、设置文件里
    * 还没有网关时先把它搬进设置文件（密钥、地址、菜单照旧，菜单按现在的规矩收一遍），升级后不点「打开」、直接从开始菜单
    * 打开的照样能用；搬了就叫界面重读两张卡。撤成了（或者本来就没有）这次运行里不再看；没撤成记一笔再抛出去。
    * 自己排进写设置那一队，所以不能在那一队里面调。
@@ -691,18 +703,22 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     legacyTried = true
     try {
       const values = await readLegacySettings()
-      if (!antigravityEnvironmentLine(values)) {
+      if (!isManagedSettings(values)) {
         legacyRetired = true
         return
       }
       const { moved, outcome } = await deps.serializeSettingsWrite(async () => {
         let moved = false
-        if (!officialSelected() && Object.keys(await readSettings()).length === 0) {
-          const environment = legacyEnvironment(values)
+        if (!officialSelected()) {
+          // 停用的网关在 readSettings() 里也是空的。只有原文件根本没有 gateway 才能迁入。
+          const blocks = await readSettingsBlocks()
+          const environment = 'gateway' in blocks ? null : legacyEnvironment(values)
           if (environment) {
-            // 设置文件里没有能用的网关，可能还留着客户的型号清单或停用的网关：同写设置，先存一份。
-            await backUpExternalSettings()
-            moved = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform }) === 'written'
+            await backUpExternalSettings(blocks)
+            moved = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, {
+              homeDirectory: userHome, platform,
+              canReplace: (current) => !officialSelected() && sameJsonValue(current, blocks),
+            }) === 'written'
           }
         }
         return { moved, outcome: await clearLegacySettings(values) }
@@ -768,7 +784,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       if (!antigravityGatewayVariableNames.some((name) => values[name] !== undefined)) {
         return officialSelected() ? 'official' : 'missing'
       }
-      if (!antigravityEnvironmentLine(values)) return 'custom'
+      if (!isManagedSettings(values)) return 'custom'
       if (!owner || officialSelected() || !deps.cachedAccountKeys || deps.gatewayRouteSettled?.() === false) return 'unknown'
       // 密钥列表已读过当前账号的缓存。换了人就放弃这次比对，不能再去取新账号的那一把。
       if (cachedAccountKey && cachedAccountKey.owner !== owner) return 'unknown'
@@ -829,7 +845,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       const values = await readSettings()
       const baseUrl = deps.gatewayBaseUrl()
       // 地址对上了才去读账号缓存：没写过、写的是别的线路的，用不着解一遍缓存。
-      configured = isAntigravityEnvironmentCurrent(values, baseUrl) && isAntigravityEnvironmentCurrent(values, baseUrl, await accountKeys())
+      configured = isManagedSettings(values) && isAntigravityEnvironmentCurrent(values, baseUrl)
+        && isAntigravityEnvironmentCurrent(values, baseUrl, await accountKeys())
     } catch (error) {
       // 读不出来只当没写过：打开时会重新写一遍，不为一次读失败挡住检测。
       log('warn', 'antigravity.settings.read-failed', '没读出 Antigravity 的设置', { error: errorText(error) })
@@ -848,8 +865,20 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       // 排队时客户切回了官方账号（打开、装好、后台跟各自要先签密钥）：他刚选的算数，这一笔不写。
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
-      await backUpExternalSettings()
-      const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform })
+      // 主动打开只覆盖刚核对、已按需备份的两项。后台跟随只更新最初读到的本站网关。
+      const { followFrom } = options
+      const before = !followFrom && deps.externalGatewayBackupPath ? await readSettingsBlocks() : undefined
+      if (before) await backUpExternalSettings(before)
+      const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, {
+        homeDirectory: userHome, platform,
+        canReplace: (current) => {
+          if (officialSelected()) throw new Error(officialSelectedMessage)
+          options.assertBeforeWrite?.()
+          return followFrom
+            ? sameJsonValue(antigravityConfigGatewayValues({ ...current }), followFrom)
+            : !before || sameJsonValue(current, before)
+        },
+      })
       // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
       if (outcome === 'written') noteWindowsSettingsWritten()
       return outcome
@@ -857,7 +886,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /**
-   * 撤掉星芒写的那份设置，和写设置排同一队。只撤认得出是星芒写的那份（antigravityEnvironmentLine：地址是中转的），
+   * 撤掉星芒写的那份设置，和写设置排同一队。只撤本包所属站点写的那份，
    * 客户自己接的别的网关、没写过的都不碰，答 unchanged；设置文件里别的键原样留着。以前的版本写的那份一并撤掉，
    * 撤不掉报错（不然从开始菜单打开的还连着中转）。Windows 上撤了也记一笔改写时刻：开着的那一份还连着中转，
    * 点「打开」时请客户先关掉（同写设置）。
@@ -877,7 +906,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   function isManagedSettings(values: AntigravityEnvironmentValues): boolean {
-    return antigravityEnvironmentLine(values) !== null
+    return antigravityEnvironmentLine(values)?.site === site
   }
 
   /**
@@ -885,10 +914,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 原样存一份，切回官方账号时放回去（yoyo 12-15「外部网关备份」）。已经是星芒那份的、什么都没有的不存，以前存的照旧留着。
    * 存不下就不写：宁可这次打开失败，也不把客户的配置盖掉没处找。没给备份放在哪（旧行为、测试）就不存。
    */
-  async function backUpExternalSettings(): Promise<void> {
+  async function backUpExternalSettings(blocks: AntigravityConfigBlocks): Promise<void> {
     const backupPath = deps.externalGatewayBackupPath
     if (!backupPath) return
-    const blocks = await (deps.readSettingsBlocks ?? readAntigravityConfigBlocks)({ homeDirectory: userHome, platform })
     if (!isExternalAntigravityConfig(blocks, isManagedSettings)) return
     await (deps.writeGatewayBackup ?? writeAntigravityGatewayBackup)(backupPath, blocks)
     // 只记有哪两项，不记地址、不记密钥（I13）。
@@ -923,6 +951,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     options: AntigravityEnvironmentWriteOptions = {},
   ): Promise<{ environment: AntigravityGatewayEnvironment, outcome: AntigravityEnvironmentWriteOutcome }> {
     const baseUrl = deps.gatewayBaseUrl()
+    if (relayEndpointForUrl(baseUrl)?.siteId !== site) throw new Error('当前连接线路不可用，未修改 Antigravity 的设置')
     const key = await resolveKey()
     const environment = buildAntigravityGatewayEnvironment({ baseUrl, apiKey: key.key, models: key.models })
     const outcome = await writeSettings(environment, options)
@@ -1304,8 +1333,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 以前的版本写的那份先搬进设置文件、撤掉，下面照设置文件算；撤不掉（已记日志）照样往下跟设置文件。
     await retireLegacySettings().catch(() => undefined)
     let plan: AntigravityFollowPlan
+    let values: AntigravityEnvironmentValues
     try {
-      const values = await readSettings()
+      values = await readSettings()
+      if (!isManagedSettings(values)) return
       plan = planAntigravityFollow(values, {
         gatewayBaseUrl: deps.gatewayBaseUrl(),
         routeSettled: deps.gatewayRouteSettled?.() ?? true,
@@ -1325,7 +1356,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     try {
       assertOwner()
       let outcome: AntigravityEnvironmentWriteOutcome
-      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner }
+      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner, followFrom: values }
       if (plan.action === 'move-route') outcome = await writeSettings(plan.environment, write)
       // 还没接上账号（通道还没注册、或者已经撤了）：要签密钥的这次不做，下次换账号、换线路再看。
       else if (resolveKey) outcome = (await configureNow(resolveKey, write)).outcome

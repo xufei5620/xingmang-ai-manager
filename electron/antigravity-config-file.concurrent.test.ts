@@ -130,4 +130,33 @@ describe('Antigravity saving its settings file while ours are written', () => {
     expect(readConfig(home)).toEqual({ userSettings: { theme: 'light' }, ...buildAntigravityConfigBlocks(environment) })
     expect(saveDuringWrite.writes).toBe(1)
   })
+
+  it('rechecks the gateway on each attempt when migrating old settings', async () => {
+    const home = homeDirectory()
+    const disabled = { gateway: { enabled: false }, userSettings: { theme: 'dark' } }
+    writeConfig(home, { userSettings: disabled.userSettings })
+    saveDuringWrite.turns.push(() => writeConfig(home, disabled))
+
+    await expect(writeAntigravityConfigFile(environment, {
+      homeDirectory: home, canReplace: (blocks) => !('gateway' in blocks),
+    })).rejects.toThrow('设置已变化')
+    expect(readConfig(home)).toEqual(disabled)
+    expect(saveDuringWrite.writes).toBe(1)
+  })
+
+  it.each(['write', 'clear', 'restore'])('keeps another gateway saved during the final %s attempt', async (operation) => {
+    const home = homeDirectory()
+    const own = buildAntigravityConfigBlocks(environment)
+    const other = { ...own, gateway: { ...own.gateway, url: 'https://api.solov.cc' } }
+    writeConfig(home, operation === 'clear' ? own : {})
+    saveDuringWrite.turns.push(antigravitySaves('first'), antigravitySaves('second'), () => writeConfig(home, other))
+
+    const options = { homeDirectory: home }
+    const attempt = operation === 'clear' ? clearAntigravityConfigFile(options, (values) => values.AGY_LLM_GATEWAY_URL === own.gateway.url)
+      : operation === 'restore' ? restoreAntigravityConfigBlocks(options, own)
+      : writeAntigravityConfigFile(environment, { ...options, canReplace: (blocks) => !('gateway' in blocks) })
+    await expect(attempt).rejects.toThrow('设置已变化')
+    expect(readConfig(home)).toEqual(other)
+    expect(saveDuringWrite.writes).toBe(3)
+  })
 })
