@@ -14,6 +14,7 @@
  * and only the category is counted.
  */
 import { isInstallCancelledError } from './install-cancellation'
+import { installReasonCodes, installTargetCodes, type AppxInstallOutcome, type AppxInstallTarget } from './install-failure-codes'
 import { classifyNetworkFailure } from './network-failure'
 import { npmFailureReasonFor, type NpmFailureKind } from './npm-failure-reasons'
 import type { RelayEndpointRoutingSnapshot } from './relay-sites'
@@ -34,6 +35,7 @@ export type UsageHangKind = 'unresponsive' | 'stall' | 'paymentSlow' | 'paymentF
 
 export type UsageStatsEvent =
   | { kind: 'install'; target: UsageInstallTarget; category: UsageFailureCategory }
+  | { kind: 'appx'; target: AppxInstallTarget; outcome: AppxInstallOutcome }
   | { kind: 'update'; step: UsageUpdateStep; category: UsageFailureCategory }
   | { kind: 'hang'; hang: UsageHangKind }
 
@@ -76,6 +78,10 @@ const externalTargets: ReadonlySet<string> = new Set(['claudeDesktop', 'workbudd
 const paymentChannels: ReadonlySet<string> = new Set(['account:create-topup-payment', 'account:create-subscription-payment'])
 
 export function usageEventKey(event: UsageStatsEvent): string {
+  if (event.kind === 'appx') {
+    const outcome = event.outcome === 'ok' ? 'ok' : installReasonCodes[event.outcome]
+    return `a~${installTargetCodes[event.target]}~${outcome}`
+  }
   if (event.kind === 'install') return `i~${targetCodes[event.target]}~${categoryCodes[event.category]}`
   if (event.kind === 'update') return `f~${stepCodes[event.step]}~${categoryCodes[event.category]}`
   return `h~${hangCodes[event.hang]}`
@@ -83,6 +89,11 @@ export function usageEventKey(event: UsageStatsEvent): string {
 
 function buildAllowedCounterKeys(): ReadonlySet<string> {
   const keys = new Set<string>()
+  for (const target of ['codexDesktop', 'claudeDesktop'] as const) {
+    for (const outcome of ['ok', 'busy', 'permission', 'blocked', 'disk-full', 'integrity', 'unsupported-os', 'timeout', 'unreachable', 'interrupted', 'unknown'] as const) {
+      keys.add(usageEventKey({ kind: 'appx', target, outcome }))
+    }
+  }
   const categories = Object.keys(categoryCodes) as UsageFailureCategory[]
   for (const target of Object.keys(targetCodes) as UsageInstallTarget[]) {
     for (const category of categories) keys.add(usageEventKey({ kind: 'install', target, category }))
@@ -102,6 +113,7 @@ function validCount(value: unknown): value is number {
 
 export function addUsageEvent(counters: UsageStatsCounters, event: UsageStatsEvent): UsageStatsCounters {
   const key = usageEventKey(event)
+  if (!allowedCounterKeys.has(key)) return counters
   return { ...counters, [key]: Math.min(usageCounterCap, (counters[key] ?? 0) + 1) }
 }
 
@@ -357,7 +369,7 @@ function toolsToken(tools: UsageToolInventory): string {
   ].join('_')
 }
 
-function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h'): string {
+function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h' | 'a'): string {
   const items = Object.entries(counters)
     .filter(([key, count]) => key.startsWith(`${prefix}~`) && allowedCounterKeys.has(key) && validCount(count))
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
@@ -405,7 +417,11 @@ export function buildUsageStatsPath(day: string, snapshot: UsageStatsSnapshot, c
   const path = `${usageStatsPathPrefix}${segments.join('/')}`
   // Belt and braces: every token above is already drawn from a closed set,
   // so this only fails if a future edit lets free text in.
-  return path.length <= maxPathLength && /^[A-Za-z0-9/._~-]+$/.test(path) ? path : null
+  if (path.length > maxPathLength || !/^[A-Za-z0-9/._~-]+$/.test(path)) return null
+  // a 只数实际走到 Appx 的部署，成功和各类失败之和是分母。旧版日报只认原路径。
+  const appx = countersToken(counters, 'a')
+  if (appx === '0' || path.length + 3 + appx.length > maxPathLength || !/^[a-z0-9_~]+$/.test(appx)) return path
+  return path + '?a=' + appx
 }
 
 function failureText(error: unknown): string {

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { addWindowsDesktopAppxPackage, claudeAppxProduct, codexAppxProduct } from './codex-desktop-appx'
 import { usageMaxAttemptsPerDay, type UsageStatsSnapshot } from './usage-stats'
 import { createMainStallMonitor, createUsageStatsReporter, type UsageStatsReporterOptions } from './usage-stats-reporter'
 
@@ -72,6 +73,70 @@ function readState(filePath: string): Record<string, unknown> {
 }
 
 describe('usage stats reporter', () => {
+  it('counts one final Appx result per deployment, across UAC, restarts and both products', async () => {
+    const fetch = fakeFetch()
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl })
+    const run = vi.fn<(executable: string, argv: string[]) => Promise<void>>()
+    const dependencies = {
+      resolvePowerShell: () => 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      run, inspectElevationCapability: async () => 'unknown' as const,
+    }
+    const options = { product: codexAppxProduct, sha256Base64: Buffer.alloc(32, 1).toString('base64') }
+    const file = 'C:\\private-folder\\example.msix'
+    const elevation = { stderr: 'HRESULT: 0x80073D28' }
+    reporter.start()
+    reporter.start()
+    try {
+      await addWindowsDesktopAppxPackage(file, options, dependencies)
+      run.mockRejectedValueOnce(elevation).mockResolvedValueOnce(undefined)
+      await addWindowsDesktopAppxPackage(file, options, dependencies)
+      run.mockRejectedValueOnce(elevation).mockRejectedValueOnce({ code: 0x80073d02 | 0 })
+      await expect(addWindowsDesktopAppxPackage(file, options, dependencies)).rejects.toThrow()
+      run.mockRejectedValueOnce({ stderr: 'private-message 0x80073CF4' })
+      await expect(addWindowsDesktopAppxPackage(file, { ...options, product: claudeAppxProduct }, dependencies)).rejects.toThrow()
+      run.mockRejectedValueOnce(elevation).mockRejectedValueOnce({ code: 1223 })
+      await expect(addWindowsDesktopAppxPackage(file, options, dependencies)).rejects.toThrow('取消')
+      run.mockRejectedValueOnce(elevation)
+      await expect(addWindowsDesktopAppxPackage(file, {
+        ...options, beforeElevation: () => { throw new Error('stopped') },
+      }, dependencies)).rejects.toThrow('stopped')
+      await expect(addWindowsDesktopAppxPackage('bad-path', options, dependencies)).rejects.toThrow()
+      await reporter.idle()
+      expect(readState(filePath).counters).toEqual({ 'a~cdx~ok': 2, 'a~cdx~busy': 1, 'a~cd~disk': 1 })
+      expect(fs.readFileSync(filePath, 'utf8')).not.toMatch(/private-|80073|example/)
+      expect(fetch.calls).toHaveLength(0)
+    } finally {
+      reporter.stop()
+    }
+    const next = reporterWith({ fetchImpl: fetch.fetchImpl }).reporter
+    await expect(next.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls).toHaveLength(1)
+    expect(new URL(fetch.calls[0].url).search).toBe('?a=cdx~busy~1_cdx~ok~2_cd~disk~1')
+    expect(readState(filePath).counters).toEqual({})
+  })
+
+  it('ignores Appx completions while disabled and after stop, even when reading consent throws', async () => {
+    const fetch = fakeFetch()
+    const enabled = vi.fn(() => false)
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: enabled })
+    const deploy = () => addWindowsDesktopAppxPackage('C:\\Temp\\test.msix', {
+      product: claudeAppxProduct, sha256Base64: Buffer.alloc(32, 1).toString('base64'),
+    }, { resolvePowerShell: () => 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', run: async () => {} })
+    reporter.start()
+    try {
+      await deploy()
+      enabled.mockImplementationOnce(() => { throw new Error('unreadable') })
+      await deploy()
+    } finally {
+      reporter.stop()
+    }
+    enabled.mockReturnValue(true)
+    await deploy()
+    await reporter.idle()
+    expect(fs.existsSync(filePath)).toBe(false)
+    expect(fetch.calls).toHaveLength(0)
+  })
+
   it('sends one plain GET a day to the primary origin, without cookies, cache or redirects', async () => {
     const fetch = fakeFetch()
     const { reporter, setNow } = reporterWith({ fetchImpl: fetch.fetchImpl })

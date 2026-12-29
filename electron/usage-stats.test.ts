@@ -69,6 +69,28 @@ const sampleCounters = countersOf(
 )
 
 describe('usage stats path', () => {
+  it('counts completed Appx deployments separately from overall install failures', () => {
+    const results = countersOf(
+      { kind: 'appx', target: 'codexDesktop', outcome: 'ok' },
+      { kind: 'appx', target: 'codexDesktop', outcome: 'busy' },
+      { kind: 'appx', target: 'codexDesktop', outcome: 'ok' },
+      { kind: 'appx', target: 'claudeDesktop', outcome: 'disk-full' },
+    )
+    expect(results).toEqual({ 'a~cdx~ok': 2, 'a~cdx~busy': 1, 'a~cd~disk': 1 })
+    expect(buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...results }))
+      .toBe(sharedSample + '?a=cdx~busy~1_cdx~ok~2_cd~disk~1')
+  })
+
+  it('admits only Appx target and outcome codes, including when reading local counters', () => {
+    const counters = {
+      'a~cd~perm': 500, 'a~cd~ok': 0, 'a~cc~ok': 1, 'a~cdx~node': 2, 'a~cd~cancel': 3,
+      'a~cdx~busy': 2.5, 'a~cdx~0x80073D02': 1, 'a~cd~ok&other=value': 1,
+    }
+    expect(parseUsageCounters(counters)).toEqual({ 'a~cd~perm': 99 })
+    expect(buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...counters }))
+      .toBe(sharedSample + '?a=cd~perm~99')
+  })
+
   it('builds the shared sample the workflow decodes', () => {
     expect(buildUsageStatsPath('20261027', snapshot(), sampleCounters)).toBe(sharedSample)
   })

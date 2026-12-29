@@ -58,6 +58,12 @@ const USAGE_INSTALL_TARGETS = [
   ['cc', 'Claude Code'], ['cx', 'Codex'], ['gk', 'Grok'], ['cdx', 'Codex 桌面端'], ['cd', 'Claude 桌面端'],
   ['wb', 'WorkBuddy'], ['oc', 'OpenCode'], ['nd', 'Node.js'], ['gt', 'Git'], ['py', 'Python'],
 ]
+const APPX_TOOLS = ['cdx', 'cd']
+const APPX_REASONS = new Map([
+  ['net', '连不上下载地址'], ['cut', '下载中断'], ['perm', '没有权限'], ['blk', '被安全软件或系统策略拦截'],
+  ['disk', '磁盘空间不足'], ['hash', '核对未通过'], ['os', '系统版本不支持'],
+  ['time', '超时'], ['busy', '正在安装或文件被占用'], ['unk', '原因不明'],
+])
 const USAGE_UPDATE_STEPS = [['chk', '星芒更新：检查失败'], ['dl', '星芒更新：下载失败'], ['ins', '星芒更新：安装失败']]
 const USAGE_HANGS = [
   ['w', '窗口没响应'], ['s', '整个界面卡住 2 秒以上'], ['ps', '付款页 10 秒以上才打开'], ['pf', '付款页没打开'], ['e', '上次意外退出（闪退）'],
@@ -252,6 +258,7 @@ async function readDatasetLimits(client, zoneTag) {
     withIp: !fields || hasField(fields, 'clientIP'),
     withHour: !fields || hasField(fields, 'datetimeHour'),
     withPath: !fields || hasField(fields, 'clientRequestPath'),
+    withQuery: Boolean(fields && hasField(fields, 'clientRequestQuery')),
     withStatus: !fields || hasField(fields, 'edgeResponseStatus'),
   }
 }
@@ -294,6 +301,7 @@ function buildGroupsQuery(pageSize, dimensions) {
 
 // 状态码 Cloudflare 给的是数字，别的维度都是字符串。
 function validDimension(name, value) {
+  if (name === 'clientRequestQuery' && value == null) return true
   return name === 'edgeResponseStatus' ? Number.isSafeInteger(value) && value >= 100 && value <= 599 : typeof value === 'string'
 }
 
@@ -314,6 +322,7 @@ function parseGroupRows(zone, dimensionNames) {
       userAgent: dimensions.userAgent ?? null,
       clientIP: dimensions.clientIP ?? null,
       path: dimensions.clientRequestPath ?? null,
+      ...(dimensionNames.includes('clientRequestQuery') ? { appxResults: parseAppxResults(dimensions.clientRequestPath, dimensions.clientRequestQuery) } : {}),
       status: dimensions.edgeResponseStatus ?? null,
       time,
     }
@@ -362,13 +371,13 @@ function failedRequestQuery(feed = SITE_FEEDS.xm) {
   }
 }
 
-// 每天打卡只按地址分：内容整个在地址里，一台电脑一天一条，不用 IP 也不用小时。
-function usageQuery(limits) {
+// 只有日报在套餐支持时多读可选的部署结果。打卡始终不查 IP 和小时。
+function usageQuery(limits, withDetails = false) {
   if (!limits.withPath) return null
   return {
     label: '每天打卡',
     filter: { clientRequestPath_like: USAGE_PATH_PATTERN },
-    dimensions: ['clientRequestPath'],
+    dimensions: withDetails && limits.withQuery ? ['clientRequestPath', 'clientRequestQuery'] : ['clientRequestPath'],
   }
 }
 
@@ -734,6 +743,28 @@ const USAGE_STEP_CODES = codesOf(USAGE_UPDATE_STEPS)
 const USAGE_HANG_CODES = codesOf(USAGE_HANGS)
 const USAGE_CATEGORY_CODES = codesOf(USAGE_CATEGORIES)
 
+// 参数可能带任意文字，只留下白名单内的计数。坏参数不影响原路径的打卡和台数。
+function parseAppxResults(path, query) {
+  if (typeof query !== 'string' || path.length + query.length + (query.startsWith('?') ? 0 : 1) > 1500) return []
+  const match = /^\??a=([a-z0-9~_]+)$/.exec(query)
+  return match ? parseAppxTokens(match[1]) : []
+}
+
+function parseAppxTokens(value) {
+  const items = []
+  const seen = new Set()
+  for (const token of value.split('_')) {
+    const parts = token.split('~')
+    const [tool, result, count] = parts
+    const key = `${tool}~${result}`
+    if (parts.length !== 3 || !APPX_TOOLS.includes(tool) || (result !== 'ok' && !APPX_REASONS.has(result))
+      || !/^[1-9]\d?$/.test(count) || seen.has(key)) return []
+    seen.add(key)
+    items.push({ tool, result, count: Number(count) })
+  }
+  return items
+}
+
 // 日期按 UTC：客户端按 UTC 分天，Cloudflare 也是。
 function parseUsageDay(value) {
   const match = /^(\d{4})(\d{2})(\d{2})$/.exec(value)
@@ -863,6 +894,7 @@ function summarizeUsage(usagePieces, window) {
       const weight = row.count * row.sampleInterval
       sampleInterval = Math.max(sampleInterval, row.sampleInterval)
       const record = parseUsagePath(row.path)
+      if (record?.platform === 'windows' && row.appxResults?.length) record.appxResults = row.appxResults
       if (record) records.push({ ...record, weight })
       else unrecognized += weight
     }
@@ -1350,6 +1382,43 @@ function renderUsageRates(usage) {
   return lines
 }
 
+function renderAppxRates(usage) {
+  const windows = usage.records.filter((record) => record.platform === 'windows')
+  const machineDays = sumWeights(windows)
+  const rows = []
+  for (const tool of APPX_TOOLS) {
+    let successes = 0
+    let failures = 0
+    const reasons = new Map()
+    for (const record of windows) {
+      for (const item of record.appxResults ?? []) {
+        if (item.tool !== tool) continue
+        const weight = item.count * record.weight
+        if (item.result === 'ok') successes += weight
+        else {
+          failures += weight
+          const label = APPX_REASONS.get(item.result)
+          reasons.set(label, (reasons.get(label) || 0) + weight)
+        }
+      }
+    }
+    const attempts = successes + failures
+    if (attempts) rows.push(`| ${labelFrom(USAGE_INSTALL_TARGETS, tool)} | ${formatShare(successes, attempts)} | ${formatRate(attempts, machineDays)} | ${shareList(reasons, failures, 2)} |`)
+  }
+  if (!rows.length) return []
+  return [
+    '',
+    '### Appx 部署成功率',
+    '',
+    '只算这段时间上报的 Windows Appx 部署结果。成功率 = 成功次数 ÷（成功次数 + 失败次数），取消不计。上面的安装失败不参与计算。',
+    '尝试次数按全部 Windows 打卡折算，旧版没有上报部署结果，折算值会偏低。失败原因按该工具的部署失败次数算占比。',
+    '',
+    '| 工具 | 成功率 | 每 100 个 Windows 台·天的尝试次数 | 最多的失败原因 |',
+    '|---|---:|---:|---|',
+    ...rows,
+  ]
+}
+
 // 每版健康数（商业级差距报告 G06）：最新的几版各算各的，早上的日汇总拿新版和上一版比。比的三样和放量体检
 // （rollout-health.cjs）一样出自每天打卡；那边只在放量期间看，这里天天有。
 const HEALTH_VERSIONS = 3
@@ -1581,7 +1650,7 @@ function renderUsageSection(usage, stats = null, counts = null, feed = null) {
   if (counts && stats && counts.daily.days.length) {
     lines.push(...renderUsageCounts(counts.daily), ...renderUsageCoverage(counts.daily, counts.coverage, stats))
   }
-  if (usage.records.length) lines.push(...renderUsageDay(usage), ...renderUsageRates(usage), ...renderUsageVersions(usage))
+  if (usage.records.length) lines.push(...renderUsageDay(usage), ...renderUsageRates(usage), ...renderAppxRates(usage), ...renderUsageVersions(usage))
   else lines.push('', '这段时间没有认得出的打卡记录：0.2.23 还没发出去，或者装了的都关了这一项。')
   lines.push(...renderUsageScope(usage))
   return lines
@@ -1649,7 +1718,16 @@ async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl
     : null
   if (feed && feed.site !== 'xm') return renderReport(aggregateStats(pieces, limits.withIp), window, limits, days, downloads, undefined, null, feed)
   const usageSpec = usageQuery(limits)
-  const usagePieces = usageSpec ? await queryWindow(client, zoneTag, limits, window, usageSpec) : null
+  let usagePieces = null
+  // 套餐列了字段却不让查时，整段退回只按路径查，避免混用两次结果重复计数。
+  if (usageSpec && limits.withQuery) {
+    try {
+      usagePieces = await queryWindow(client, zoneTag, limits, window, usageQuery(limits, true))
+    } catch (error) {
+      if (!(error instanceof StatsError)) throw error
+    }
+  }
+  if (usageSpec && !usagePieces) usagePieces = await queryWindow(client, zoneTag, limits, window, usageSpec)
   const usage = usagePieces ? summarizeUsage(usagePieces, window) : null
   const stats = aggregateStats(pieces, limits.withIp)
   let counts = null

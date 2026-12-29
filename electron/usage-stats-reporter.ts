@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { readBoundedResponseText } from './bounded-response'
+import { observeAppxDeployments } from './codex-desktop-appx'
 import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 import {
   addUsageEvent,
@@ -134,6 +135,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   let queue: Promise<unknown> = Promise.resolve()
   let timer: NodeJS.Timeout | null = null
   let running = false
+  let stopObservingAppx: (() => void) | undefined
   // 退出时停下以后不再记：退出过程中各处收尾报的错不算客户碰到的。
   let stopped = false
 
@@ -234,11 +236,14 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     start() {
       if (running || stopped) return
       running = true
+      stopObservingAppx = observeAppxDeployments((target, outcome) => record({ kind: 'appx', target, outcome }))
       schedule(options.initialDelayMs ?? defaultInitialDelayMs)
     },
     stop() {
       running = false
       stopped = true
+      stopObservingAppx?.()
+      stopObservingAppx = undefined
       if (timer) clearTimeout(timer)
       timer = null
     },
