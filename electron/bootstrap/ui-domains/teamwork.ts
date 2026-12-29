@@ -41,6 +41,7 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
   const rollback: TaskRollbackService = createTaskRollbackService({
     rootDirectory: path.join(environment.userDataDirectory, 'task-rollback'),
     getLease,
+    onRecordSkipped: (message) => environment.runtimeLog.log('warn', 'main', 'task-rollback.record-skipped', message),
     trashItem: (file) => shell.trashItem(file),
     // 两边互相要用：真的有人点「由其他 AI 检查」时，分工那份早就建好了。
     reviewRunner: {

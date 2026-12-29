@@ -30,6 +30,41 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('explains an unreadable undo record but stays quiet before any writes', async () => {
+    const empty = await fixture()
+    expect(empty.notify).not.toHaveBeenCalled()
+    empty.stop()
+    const customerMessage = '请用新版星芒打开这份撤销记录。'
+    const f = await fixture({}, {
+      getTaskSnapshot: async () => ({ ok: false, error: { code: 'TASK_NOT_FOUND', retryable: false, actionHint: 'restart-app', customerMessage } }),
+    })
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(customerMessage)
+    f.stop()
+  })
+
+  it('discards an old warning after the account or task changes, a new snapshot, or closing', async () => {
+    for (const step of ['account', 'task', 'snapshot', 'close']) {
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => { release = resolve })
+      const f = await fixture({}, {
+        async getTaskSnapshot() {
+          await pending
+          return { ok: false, error: { code: 'TASK_NOT_FOUND', retryable: false, actionHint: 'restart-app', customerMessage: '旧提示' } }
+        },
+      })
+      if (step === 'close') f.stop()
+      if (step === 'task') f.emit(snapshot(1, { teamworkId: 'other' }))
+      for (const receive of f.undoListeners) {
+        if (step === 'account') receive({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+        if (step === 'snapshot') receive({ type: 'task-updated', sessionRevision: 1, snapshot: { taskId: 't' } as TaskRollbackSnapshot })
+      }
+      release()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(f.notify).not.toHaveBeenCalled()
+      f.stop()
+    }
+  })
+
   it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
     const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
     const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
