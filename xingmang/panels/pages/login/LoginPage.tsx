@@ -3,6 +3,7 @@ import pinkBirdAvatar from '../../assets/bots/yz_pink_rest.webp'
 import { Avatar } from '../../ui/Avatar'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Field, type FieldFeedback } from '../../ui/Field'
 import { Icon } from '../../ui/Icon'
@@ -701,7 +702,8 @@ export function LoginPage(props: LoginPageProps) {
 
   function handleFormKeyDown(event: KeyboardEvent<HTMLFormElement>) {
     updateCapsFromEvent(event)
-    if (event.key === 'Enter' && isImeComposing(event)) {
+    // 网络失败可能在松开回车前就返回，不能把长按产生的重复按键当作又一次重试。
+    if (event.key === 'Enter' && (isImeComposing(event) || event.repeat)) {
       event.preventDefault()
     }
   }
@@ -840,7 +842,9 @@ export function LoginPage(props: LoginPageProps) {
         className={classNames('login-submit', submittingForm && 'busy')}
         aria-disabled={submittingForm || undefined}
         aria-busy={submittingForm || undefined}
-        onClick={busy ? (event) => event.preventDefault() : undefined}
+        onClick={(event) => {
+          if (busy || (canRetryCode && isRepeatedClick(event))) event.preventDefault()
+        }}
       >
         {submittingForm ? busyLabel : idleLabel}
       </Button>
@@ -1406,6 +1410,7 @@ export function LoginPage(props: LoginPageProps) {
           <ScrollArea flashOnOverflow flashKey={`${site}:${step}:${mode}:${showSavedAccounts}`}>
             <form ref={formRef} className="login-form" noValidate onSubmit={handleFormSubmit} onKeyDown={handleFormKeyDown}>
               {renderStepBody()}
+              {props.networkNotice}
             </form>
           </ScrollArea>
         </div>

@@ -24,10 +24,11 @@ export async function settle<T, TCode extends string>(call: () => Promise<UiResu
  * `refresh` 是后台重读：读到之前照旧显示原来的，读不到另给 `refreshFailure`，不换掉原来的数据。`retry` 从转圈开始。
  * `refreshAfterWrite` 先把已确认写入的部分更新到当前值，再后台核对，避免慢查询或失败让旧操作重新可用。
  * 只有可安全重读的远端查询才开启 retryOnReconnect，且仅重试允许重试的网络错误。
+ * 分页查询自己对每次请求调用 readResult，不能再给所有页合计限时。翻页前用 current 检查是否仍需读取。
  */
 export function useLoaded<T, TCode extends string>(
-  load: () => Promise<UiResult<T, TCode>>,
-  { retryOnReconnect = false }: { readonly retryOnReconnect?: boolean } = {},
+  load: (current: () => boolean) => Promise<UiResult<T, TCode>>,
+  { retryOnReconnect = false, timeout = 'whole' }: { readonly retryOnReconnect?: boolean; readonly timeout?: 'whole' | 'per-page' } = {},
 ): { readonly data: Loaded<T>; readonly refreshFailure?: string; refresh(): void; refreshAfterWrite(update: (value: T) => T): void; retry(): void } {
   const [data, setData] = useState<Loaded<T>>({ status: 'loading' })
   const [refreshFailure, setRefreshFailure] = useState<string>()
@@ -35,10 +36,15 @@ export function useLoaded<T, TCode extends string>(
   const reconnect = useRef<'idle' | 'reading' | 'reconnected' | 'failed'>('idle')
   const read = useCallback(function read(quiet: boolean, afterReconnect = false) {
     const current = latest.begin()
-    setRefreshFailure(undefined)
     reconnect.current = retryOnReconnect && !afterReconnect ? 'reading' : 'idle'
-    if (!quiet) setData({ status: 'loading' })
-    void readResult(load).then((result) => {
+    // 后台重读开始时旧数据还没有核实，不能提前撤掉上一次的失败提示。
+    if (!quiet) {
+      setRefreshFailure(undefined)
+      setData({ status: 'loading' })
+    }
+    const query = () => load(current)
+    const response = timeout === 'per-page' ? settle(query) : readResult(query)
+    void response.then((result) => {
       if (!current()) return
       const networkFailure = retryOnReconnect && !result.ok && result.error.code === 'NETWORK_ERROR' && result.error.retryable
       // 联网通知可能比上一次的失败先到。等结果确定再补读，避免两个请求并发。
@@ -47,13 +53,15 @@ export function useLoaded<T, TCode extends string>(
         return
       }
       reconnect.current = networkFailure ? 'failed' : 'idle'
-      if (result.ok) setData({ status: 'ready', value: result.data })
-      else {
+      if (result.ok) {
+        setRefreshFailure(undefined)
+        setData({ status: 'ready', value: result.data })
+      } else {
         if (quiet) setRefreshFailure(result.error.customerMessage)
         setData((shown) => (quiet && shown.status === 'ready' ? shown : { status: 'failed', message: result.error.customerMessage, actionHint: result.error.actionHint }))
       }
     })
-  }, [latest, load, retryOnReconnect])
+  }, [latest, load, retryOnReconnect, timeout])
   useEffect(() => {
     function online() {
       if (reconnect.current === 'failed') read(true, true)

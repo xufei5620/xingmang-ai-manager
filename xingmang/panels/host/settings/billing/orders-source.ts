@@ -3,6 +3,7 @@ import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { BillingCapabilities, BillingDomainService, BillingErrorCode, TopupOrder } from '../../../../core/billing-contract'
 import type { UiResult } from '../../../../core/common'
 import { uiOk } from '../result'
+import { readResult } from '../../../pages/shared/read-result'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import { toOrderRecord } from './mapping'
 
@@ -16,11 +17,12 @@ export interface AllOrders {
 }
 
 /** 站点只能按订单号搜，日期、类型、状态的筛选和合计要全部读到才算得准。最多读 2000 笔。 */
-export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>): Promise<UiResult<AllOrders, BillingErrorCode>> {
+export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>, current: () => boolean = () => true): Promise<UiResult<AllOrders>> {
   const orders = new Map<number, TopupOrder>()
   let partial = true
   for (let page = 1; page <= mostPages; page += 1) {
-    const result = await billing.topup.listTopupOrders({ page, pageSize })
+    if (!current()) return { ok: false, error: { code: 'STALE', customerMessage: '订单已重新读取。', retryable: false } }
+    const result = await readResult(() => billing.topup.listTopupOrders({ page, pageSize }))
     if (!result.ok) return result
     for (const order of result.data.orders) orders.set(order.id, order)
     if (result.data.orders.length === 0 || page * result.data.pageSize >= result.data.total) {

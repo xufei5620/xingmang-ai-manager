@@ -4,7 +4,7 @@ import { LoginPage } from '../../pages/login/LoginPage'
 import type { LoginInitialState, LoginSavedAccount } from '../../pages/login/types'
 import type { UiWindowLinkTarget, XingmangUiBridgeApi } from '../bridge'
 import type { HostUiState } from '../host-state'
-import { LoginNetworkDialog } from './LoginNetworkDialog'
+import { useLoginNetworkDialog } from './LoginNetworkDialog'
 import { createLoginActions, describeFailure } from './login-actions'
 
 export interface HostLoginProps {
@@ -62,7 +62,7 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
 
 export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink, onRestartApp }: HostLoginProps) {
   const [start, setStart] = useState<LoginStart>()
-  const [networkOpen, setNetworkOpen] = useState(false)
+  const network = useLoginNetworkDialog(bridge.domains)
   const { capabilities } = host
   const site = capabilities?.accountKind ?? 'xingmang'
   const codeLoginEnabled = capabilities?.supportsVerificationCodeLogin ?? false
@@ -116,7 +116,8 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
         if (result?.ok && !result.data.restarting) return 'cancelled'
         return { toast: result?.ok ? '正在切回经典界面' : '未切回经典界面，请重试' }
       } : undefined}
-      onOpenNetworkSettings={() => setNetworkOpen(true)}
+      onOpenNetworkSettings={network.show}
+      networkNotice={network.notice}
       onContactSupport={() => onOpenLink('support')}
       onOpenWebsite={(purpose) => {
         if (purpose !== 'mailbox') onOpenLink(purpose === 'terms' || purpose === 'privacy' ? purpose : 'account-website')
@@ -126,7 +127,7 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
   return (
     <>
       {login}
-      {networkOpen && <LoginNetworkDialog domains={bridge.domains} onClose={() => setNetworkOpen(false)} />}
+      {network.dialog}
     </>
   )
 }

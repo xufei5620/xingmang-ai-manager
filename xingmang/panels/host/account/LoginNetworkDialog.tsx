@@ -3,19 +3,25 @@ import type { UiRouteChoice } from '../../../core/settings-contract'
 import { SettingsCard, SettingsRow } from '../../pages/settings/SettingsLayout'
 import { SettingsSubdialog } from '../../pages/settings/SettingsSubdialog'
 import { Button, Segmented } from '../../ui/controls'
-import type { UiDomainAccess } from '../bridge'
+import type { UiDomainAccess, UiDomainApis } from '../bridge'
 import { useSettings } from '../settings/local/use-settings'
 
-interface LoginNetworkDialogProps {
-  readonly domains: UiDomainAccess | undefined
-  onClose(): void
-}
-
-/** 过期时完整设置不能打开。这里只用不依赖登录的设备设置，只展示和修改线路。 */
-export function LoginNetworkDialog({ domains, onClose }: LoginNetworkDialogProps) {
-  const [service] = useState(() => domains?.forSession(null).settings ?? null)
+/** 线路可能在关窗后才写完。由登录页接收结果，保留原来的登录诊断和输入。 */
+export function useLoginNetworkDialog(domains: UiDomainAccess | undefined) {
+  const [open, setOpen] = useState(false)
+  const [service, setService] = useState<UiDomainApis['settings'] | null>(null)
   const [failure, setFailure] = useState('')
-  const { data, retry, change } = useSettings(service, ({ text }) => setFailure(text))
+  const { data, retry, change } = useSettings(service, ({ text }) => setFailure(text.includes('线路') ? text : `线路未能保存。${text}`))
+
+  function show() {
+    // 直到客户打开网络设置才读，只使用不依赖登录的设备设置。
+    if (!service) setService(domains?.forSession(null).settings ?? null)
+    setOpen(true)
+  }
+
+  function onClose() {
+    setOpen(false)
+  }
 
   function renderRoute() {
     if (!service || (data.status === 'ready' && data.value.unavailable.includes('route'))) {
@@ -42,12 +48,19 @@ export function LoginNetworkDialog({ domains, onClose }: LoginNetworkDialogProps
     )
   }
 
-  return (
+  const notice = failure && (
+    <div role="alert" className="xm-field-error">
+      {failure}
+      {!open && <button type="button" className="xm-link" onClick={show}>重选线路</button>}
+    </div>
+  )
+  const dialog = open && (
     <SettingsSubdialog label="网络设置" width={460} top={270} className="small" onClose={onClose} footer={<Button variant="primary" onClick={onClose}>返回登录</Button>}>
       <h2>网络设置</h2>
       <p className="settings-lead">更改线路需要重启星芒。返回登录页会保留已填写的内容。</p>
       <SettingsCard>{renderRoute()}</SettingsCard>
-      {failure && <div role="alert" className="xm-field-error">{failure}</div>}
+      {notice}
     </SettingsSubdialog>
   )
+  return { show, dialog, notice: !open && notice }
 }

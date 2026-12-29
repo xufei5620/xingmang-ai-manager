@@ -69,7 +69,7 @@ interface ElementProps {
   value?: string
   label?: string
   disabled?: boolean
-  onClick?(event?: { preventDefault(): void }): void
+  onClick?(event?: { detail?: number; preventDefault(): void }): void
   onSubmit?(event: { preventDefault(): void }): void
   onKeyDown?(event: {
     key: string
@@ -531,6 +531,23 @@ describe('LoginPage', () => {
     tree = renderWithHooks(props, false)
     expect(input(tree)?.props.value).toBe('')
     expect(renderToStaticMarkup(tree)).not.toContain('重试验证')
+  })
+
+  it('ignores the second click of a retry even if the first network failure returned immediately', async () => {
+    const error = buildLoginNetworkError('暂时无法连接，请检查网络。', 'c6')
+    const onVerifyCode = vi.fn(async () => ({ error }))
+    const props: LoginPageProps = { initialState: { step: 'code', codePurpose: '2fa', code: '123456', error }, onVerifyCode }
+    let tree = renderWithHooks(props)
+    for (const detail of [1, 2, 1]) {
+      const retry = findElement(tree, (element) => element.type === 'button' && element.props.type === 'submit')
+      expect(retry).not.toBeNull()
+      const preventDefault = vi.fn()
+      retry?.props.onClick?.({ detail, preventDefault })
+      if (!preventDefault.mock.calls.length) findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+      await Promise.resolve()
+      tree = renderWithHooks(props, false)
+    }
+    expect(onVerifyCode).toHaveBeenCalledTimes(2)
   })
 
   it('keeps back button clickable during in-flight requests, keeps new request lock across late stale completions, and rejects empty host returns', async () => {

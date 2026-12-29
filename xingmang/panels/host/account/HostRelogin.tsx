@@ -7,7 +7,7 @@ import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/acco
 import { buildLoginNetworkError } from '../../pages/login/login-state'
 import type { LoginErrorState } from '../../pages/login/types'
 import { readXingmangUiBridge } from '../bridge'
-import { LoginNetworkDialog } from './LoginNetworkDialog'
+import { useLoginNetworkDialog } from './LoginNetworkDialog'
 import { describeFailure } from './login-actions'
 
 export interface HostReloginProps {
@@ -25,7 +25,7 @@ export interface HostReloginProps {
 export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFactor, onForgotPassword, onSwitchAccount, onRestartApp }: HostReloginProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<LoginErrorState | null>()
-  const [networkOpen, setNetworkOpen] = useState(false)
+  const network = useLoginNetworkDialog(readXingmangUiBridge()?.domains)
   const { pending } = useSupportWarning()
   const { guard, question } = useAccountLeave('none')
   const [leaving, setLeaving] = useState<{ proceed(): void; switching: boolean }>()
@@ -60,7 +60,7 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
   const action = error?.action
   const errorAction = action?.kind === 'restart-app'
     ? { label: action.label, onSelect: onRestartApp }
-    : action?.kind === 'network-settings' ? { label: action.label, onSelect: () => setNetworkOpen(true) } : undefined
+    : action?.kind === 'network-settings' ? { label: action.label, onSelect: network.show } : undefined
 
   return (
     <>
@@ -78,7 +78,8 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
         onSwitchAccount={() => leave(onSwitchAccount, true)}
       >
         {/* 用重登弹窗自己的嵌套层，外壳的提示条不能改变两个弹窗的先后顺序。 */}
-        {networkOpen && <LoginNetworkDialog domains={readXingmangUiBridge()?.domains} onClose={() => setNetworkOpen(false)} />}
+        {network.notice}
+        {network.dialog}
       </ReloginDialog>
       {leaving && pending && (
         <LeaveUnsavedDialog

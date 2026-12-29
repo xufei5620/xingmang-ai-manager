@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { DesktopPlatform } from '../../app/types'
 
 export type LoginSite = 'xingmang' | 'legacy'
@@ -125,6 +126,7 @@ export interface LoginPageProps {
   onContactSupport?(): void
   onReturnToClassic?(): Promise<LoginActionResult | 'cancelled'>
   onOpenNetworkSettings?(): void
+  readonly networkNotice?: ReactNode
   /** 点了「重新打开星芒」。 */
   onRestartApp?(): void
   onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox' | 'terms' | 'privacy', email?: string): void

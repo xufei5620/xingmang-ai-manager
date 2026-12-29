@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 // 只在本机假主程序里读报价和用量。每次点“重新获取金额”只允许再问一次价格。
-function installBillingReads(stallQuote) {
+function installBillingReads({ stallQuote, siteId }) {
   // 档位在充值页打开时就预取，不能等选好金额后才挂起第一笔报价。
   if (stallQuote) {
     const schedule = window.setTimeout.bind(window)
@@ -12,6 +12,14 @@ function installBillingReads(stallQuote) {
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('暂不可用')) })
   const reads = window.billingReads = { quotes: 0, orders: 0, records: 0 }
+  const listeners = new Set()
+  window.orderHistory = {
+    pages: [],
+    changed(mode) {
+      this.mode = mode
+      for (const listen of listeners) listen({ type: 'balance-changed', sessionRevision: 1, balance: { siteId, displayAmount: 30 } })
+    },
+  }
   const domains = {
     payments: { subscribe: quiet, getCurrent: async () => ok(null) },
     usage: {
@@ -25,16 +33,34 @@ function installBillingReads(stallQuote) {
   }
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
-    account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
-    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
+    account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession({ lease: { siteId, userId: 7, sessionRevision: 1 } })) }),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId, userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
     domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
     billing: service({
-      subscribe: quiet,
-      getCapabilities: async () => ok({ siteId: 'xm', supportsTopup: true }),
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
+      getCapabilities: async () => ok({ siteId, supportsTopup: true }),
       getBalance: async () => ok({ displayAmount: 10 }),
       topup: {
         getTopupInfo: async () => ok({ amountOptions: [20], discounts: {}, minTopup: 1, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 1 }] }),
-        listTopupOrders: async () => ok({ orders: [] }),
+        listTopupOrders: async ({ page, pageSize }) => {
+          const history = window.orderHistory
+          const mode = history.mode
+          if (!mode || mode === 'empty') return ok({ orders: [], page, pageSize, total: 0 })
+          history.pages.push(page)
+          if (mode === 'slow') await new Promise((resolve) => setTimeout(resolve, 1050))
+          if (mode === 'stall' && page === 2) await new Promise((resolve) => { history.release = resolve })
+          if (mode === 'failed' && page === 1) return fail('未能连接到订单服务。')
+          const total = mode === 'slow' || mode === 'stall' ? 2000 : 1
+          const orders = Array.from({ length: Math.min(pageSize, total) }, (_, offset) => {
+            const id = total - (page - 1) * pageSize - offset
+            const first = id === total
+            const status = first ? (mode === 'pending' || mode === 'stall' ? 'pending' : 'success') : 'expired'
+            const createdAt = '2026-12-28T03:00:00Z'
+            return { id, tradeNo: 'USR' + id, amount: 20, paidAmount: 18, paidCurrency: 'CNY', paymentMethod: 'alipay',
+              paymentProvider: 'epay', status, createdAt, completedAt: status === 'success' ? createdAt : null }
+          })
+          return ok({ orders, page, pageSize, total })
+        },
         quoteTopupAmount: async ({ amount }) => {
           reads.quotes += 1
           if (stallQuote) {
@@ -54,21 +80,91 @@ function installBillingReads(stallQuote) {
 }
 
 export default function register({ check, open, visit }) {
-  function checkBilling(name, run, { stallQuote = false } = {}) {
+  function checkBilling(name, run, { stallQuote = false, orderSite } = {}) {
     check(name, async (shared) => {
       await open('首页')
       const origin = new URL(shared.url()).origin
       const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
       try {
         await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-        await page.addInitScript(installBillingReads, stallQuote)
+        if (orderSite) await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
+        await page.addInitScript(installBillingReads, { stallQuote, siteId: orderSite ?? 'xm' })
         await visit(page, '/xingmang/panels/host/index.html', '.composer')
         await page.getByRole('button', { name: /充值/ }).first().click()
+        if (orderSite) await page.clock.pauseAt(new Date('2026-12-29T01:00:00Z'))
         await run(page, page.getByRole('dialog', { name: '设置' }))
       } finally {
         await page.close()
       }
     })
+  }
+
+  async function openOrders(page, settings, mode) {
+    await page.evaluate((next) => { window.orderHistory.mode = next }, mode)
+    await settings.getByRole('button', { name: '订单发票' }).click()
+  }
+
+  for (const site of ['xm', 'api']) {
+    for (const action of ['opening', 'settling']) {
+      checkBilling(`order history completes twenty healthy pages when ${action} on ${site}`, async (page, settings) => {
+        await openOrders(page, settings, action === 'opening' ? 'slow' : 'pending')
+        if (action === 'settling') {
+          await settings.getByText('待支付', { exact: true }).waitFor()
+          assert.match(await settings.innerText(), /已支付 0 笔/)
+          await page.evaluate(() => window.orderHistory.changed('slow'))
+        }
+        await page.waitForFunction((count) => window.orderHistory.pages.length === count, action === 'opening' ? 1 : 2)
+        for (let i = 0; i < 20; i += 1) await page.clock.fastForward(1050)
+        await settings.getByText('已支付', { exact: true }).first().waitFor({ timeout: 3000 })
+        const summary = await settings.locator('.rec-summary').innerText()
+        assert.match(summary, /已支付 1 笔，共 2000 笔订单/)
+        assert.match(summary, /¥18\.00/)
+        assert.doesNotMatch(await settings.innerText(), /待支付|超时|暂无订单/)
+        assert.deepEqual(await page.evaluate(() => window.orderHistory.pages.slice(-20)), Array.from({ length: 20 }, (_, i) => i + 1))
+        assert.equal(await page.evaluate(() => window.billingReads.orders), 0)
+      }, { orderSite: site })
+    }
+  }
+
+  checkBilling('order history keeps an unverified result hidden until a newer refresh succeeds', async (page, settings) => {
+    await openOrders(page, settings, 'pending')
+    await settings.getByText('待支付', { exact: true }).waitFor()
+    await page.evaluate(() => window.orderHistory.changed('failed'))
+    await settings.getByText(/未能连接到订单服务/).waitFor()
+    await page.evaluate(() => window.orderHistory.changed('stall'))
+    await page.waitForFunction(() => window.orderHistory.release !== undefined)
+    await page.clock.fastForward(1000)
+    assert.doesNotMatch(await settings.innerText(), /待支付|已支付 0 笔/)
+    await page.evaluate(() => window.orderHistory.changed('paid'))
+    await settings.getByText('已支付', { exact: true }).first().waitFor()
+    await page.evaluate(() => window.orderHistory.release())
+    await page.clock.fastForward(1000)
+    assert.deepEqual(await page.evaluate(() => window.orderHistory.pages), [1, 1, 1, 2, 1])
+    assert.match(await settings.innerText(), /已支付 1 笔，共 1 笔订单/)
+    assert.doesNotMatch(await settings.innerText(), /尚未核实|待支付|暂无订单/)
+    assert.equal(await page.evaluate(() => window.billingReads.orders), 0)
+  }, { orderSite: 'api' })
+
+  for (const mode of ['pending', 'empty']) {
+    checkBilling(`order history marks a stale ${mode} result and retries only the read`, async (page, settings) => {
+      await openOrders(page, settings, mode)
+      await settings.getByText(mode === 'empty' ? '暂无订单' : '待支付', { exact: true }).waitFor()
+      await page.evaluate(() => window.orderHistory.changed('stall'))
+      await page.waitForFunction(() => window.orderHistory.release !== undefined)
+      await page.clock.fastForward(15_000)
+      await settings.getByText(/尚未核实/).waitFor({ timeout: 3000 })
+      assert.match(await settings.innerText(), /读取超时/)
+      assert.doesNotMatch(await settings.innerText(), /待支付|暂无订单|已支付 0 笔/)
+      await page.evaluate(() => { window.orderHistory.mode = 'paid' })
+      await settings.getByRole('button', { name: '重试', exact: true }).click()
+      await settings.getByText('已支付', { exact: true }).first().waitFor()
+      await page.evaluate(() => window.orderHistory.release())
+      await page.clock.fastForward(1000)
+      assert.match(await settings.innerText(), /已支付 1 笔，共 1 笔订单/)
+      assert.doesNotMatch(await settings.innerText(), /尚未核实|待支付|暂无订单/)
+      assert.deepEqual(await page.evaluate(() => window.orderHistory.pages.slice(-3)), [1, 2, 1])
+      assert.equal(await page.evaluate(() => window.billingReads.orders), 0)
+    }, { orderSite: 'xm' })
   }
 
   checkBilling('billing reads keep quote guidance and retries never place an order', async (page, settings) => {

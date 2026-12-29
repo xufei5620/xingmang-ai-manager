@@ -81,8 +81,13 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
 
   async function cleanUp(): Promise<SettingsActionResult> {
     const result = await settle(() => deviceData.cleanUp())
-    if (result.ok) showToast({ text: `已清理 ${formatSize(result.data.freedBytes)}` })
-    usage.refresh()
+    if (result.ok) {
+      showToast({ text: `已清理 ${formatSize(result.data.freedBytes)}` })
+      // 释放量不能推算剩余量。重新计算前收起旧按钮，读不到时只重试计算。
+      usage.retry()
+    } else {
+      usage.refresh()
+    }
     return toActionResult(result)
   }
 

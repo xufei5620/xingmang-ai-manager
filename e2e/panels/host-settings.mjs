@@ -182,8 +182,17 @@ function installFakeBridge() {
       list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         deviceData: {
-          getStorageUsage: async () => setup.usageFails ? fail('UNAVAILABLE', '暂时无法计算占用空间') : ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] }),
-          cleanUp: record('cleanUp', async () => { const freedBytes = reclaimable; reclaimable = 0; return ok({ freedBytes }) }),
+          getStorageUsage: record('getStorageUsage', async () => {
+            if (setup.usageFails) return fail('UNAVAILABLE', '暂时无法计算占用空间')
+            if (reclaimable === 0 && setup.stalledRead === 'usageAfterClean') await new Promise((resolve) => { release = resolve })
+            return ok({ parts: [{ part: 'works', bytes: 1717986918 }, { part: 'conversations', bytes: 536870912 }, { part: 'reclaimable', bytes: reclaimable }] })
+          }),
+          cleanUp: record('cleanUp', async () => {
+            const freedBytes = reclaimable
+            reclaimable = 0
+            if (setup.usageFailsAfterClean) setup.usageFails = true
+            return ok({ freedBytes })
+          }),
           listBackups: async () => setup.backupsFail ? fail('UNAVAILABLE', '暂时无法读取备份，请稍后重试') : ok({ backups, limit: 200 }),
           createBackup: record('createBackup', async () => { backups = [{ backupId: 'b2', providerId: 'claude', reason: 'manual', createdAt: new Date().toISOString(), owner: 'current', ownerName: null }, ...backups]; emit('deviceData', { type: 'backups-changed' }); return ok({ created: 1 }) }),
           restoreBackup: record('restoreBackup', async () => ok({ providerId: 'codex' })),
@@ -1643,6 +1652,37 @@ export default function register({ check, open, visit }) {
     await page.getByText('Codex 的配置已还原').waitFor()
     assert.deepEqual(await called(page, 'restoreBackup'), [[{ backupId: 'b1', acceptOtherOwner: true }]])
   })
+
+  for (const [problem, setup, message] of [
+    ['times out', { stalledRead: 'usageAfterClean' }, '读取超时'],
+    ['fails', { usageFailsAfterClean: true }, '暂时无法计算占用空间'],
+  ]) {
+    check(`storage cleanup hides the old amount when the next read ${problem} and retry only reads`, async (page) => {
+      await openSettings(page, setup, '数据隐私')
+      const storage = settings(page).locator('.settings-storage')
+      const clean = storage.getByRole('button', { name: /^清理 / })
+      await clean.click()
+      await page.getByText('已清理 1.1 GB').waitFor()
+      assert.equal(await clean.count(), 0)
+      assert.doesNotMatch(await storage.innerText(), /1\.1 GB|可清理\s*0 MB/)
+      const failure = storage.getByRole('alert').filter({ hasText: message })
+      await failure.waitFor()
+      // 清理后那次计算超时才返回 0，不能再拿它替换重试入口。
+      await page.evaluate(() => {
+        window.fakeHost.reconnect()
+        window.fakeHost.release()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await failure.isVisible(), true)
+      assert.equal(await clean.count(), 0)
+      const reads = (await called(page, 'getStorageUsage')).length
+      await storage.getByRole('button', { name: '重试' }).click()
+      await storage.getByText(/^可清理\s*0 MB$/).waitFor()
+      assert.equal((await called(page, 'getStorageUsage')).length, reads + 1)
+      assert.equal(await clean.count(), 0)
+      assert.deepEqual(await called(page, 'cleanUp'), [[]])
+    })
+  }
 
   check('a slow second click on restore still stops at the question', async (page) => {
     await openSettings(page, {}, '数据隐私')

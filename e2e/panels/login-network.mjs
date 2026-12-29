@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
 /** 正式登录入口只接假服务。切换线路只记下改了哪一项，不碰本机的设置。 */
-function installLoginNetworkBridge({ expired, diagnosis, withToast }) {
+function installLoginNetworkBridge({ expired, diagnosis, withToast, twoFactor, delaySave }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用', retryable: false } })
@@ -10,6 +10,7 @@ function installLoginNetworkBridge({ expired, diagnosis, withToast }) {
   const state = window.loginNetwork = {
     attempts: 0,
     updates: [],
+    verifications: [],
     expire: () => {
       for (const notify of accountListeners) notify({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
     },
@@ -25,6 +26,7 @@ function installLoginNetworkBridge({ expired, diagnosis, withToast }) {
     getSettings: async () => ok(snapshot),
     updateSettings: async (input) => {
       state.updates.push(input)
+      if (delaySave && input.route === 'route-2') await new Promise((resolve) => { state.finishSave = resolve })
       if (input.route === 'route-2') return { ok: false, error: { code: 'SAVE_FAILED', customerMessage: '线路未能保存，请稍后重试。', retryable: false } }
       snapshot = { ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: ['route'] }
       return ok(snapshot)
@@ -38,12 +40,18 @@ function installLoginNetworkBridge({ expired, diagnosis, withToast }) {
         sessionRevision: 1,
         account: expired ? { userId: 7, username: 'demo' } : null,
         capabilities: { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true },
-        pendingTwoFactor: null,
+        pendingTwoFactor: twoFactor ? { identifierHint: 'demo' } : null,
       }),
       getRememberedLogin: async () => ok({ identifier: null, hasStoredCredential: false }),
       getProfile: unsupported,
       login,
       reauthenticate: login,
+      submitTwoFactorCode: async ({ twoFactorCode }) => {
+        state.verifications.push(twoFactorCode)
+        return twoFactorCode === '123456'
+          ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: diagnosis, retryable: true } }
+          : { ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE', customerMessage: '验证码不正确', retryable: false } }
+      },
       sendPasswordResetCode: async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' }),
       resetPassword: () => failAfterNetworkError('EMAIL_CODE_INVALID', '重置链接已过期'),
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
@@ -80,7 +88,58 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  checkLogin('one held Enter or double click retries two-factor verification only once after a fast network failure', { twoFactor: true }, async (page, diagnosis) => {
+    const input = page.getByRole('textbox', { name: '6 位验证码' })
+    const retry = page.getByRole('button', { name: '重试验证' })
+    const attempts = () => page.evaluate(() => window.loginNetwork.verifications)
+    await input.fill('123456')
+    await page.getByRole('alert').filter({ hasText: diagnosis }).waitFor()
+    await input.focus()
+    await page.keyboard.down('Enter')
+    await retry.waitFor()
+    await page.keyboard.down('Enter')
+    await page.keyboard.up('Enter')
+    assert.deepEqual(await attempts(), ['123456', '123456'])
+    await retry.dblclick()
+    await retry.waitFor()
+    assert.deepEqual(await attempts(), ['123456', '123456', '123456'])
+    await input.fill('654321')
+    await page.getByRole('alert').filter({ hasText: '验证码不正确' }).waitFor()
+    assert.deepEqual(await attempts(), ['123456', '123456', '123456', '654321'])
+    assert.equal(await input.inputValue(), '')
+    assert.equal(await retry.count(), 0)
+  })
+
   for (const expired of [false, true]) {
+    checkLogin(`a late route failure stays visible after closing network settings during ${expired ? 'reauthentication' : 'sign-in'}`, { expired, delaySave: true }, async (page, diagnosis) => {
+      const form = expired ? page.getByRole('dialog', { name: '重新登录' }) : page.locator('.login-form')
+      if (!expired) await form.locator('[data-login-field="u"]').fill('member@example.com')
+      const password = form.locator('input[type="password"]')
+      await password.fill('example-password')
+      await password.press('Enter')
+      const settings = form.getByRole('button', { name: '网络设置' })
+      await settings.click()
+      const network = page.getByRole('dialog', { name: '网络设置' })
+      await network.getByRole('radio', { name: '线路 2' }).click()
+      if (expired) await network.getByRole('button', { name: '返回登录' }).click()
+      else await page.keyboard.press('Escape')
+      await network.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.loginNetwork.finishSave())
+      const failure = form.getByRole('alert').filter({ hasText: '线路未能保存，请稍后重试。' })
+      await failure.waitFor()
+      assert.equal(await form.getByRole('alert').filter({ hasText: diagnosis }).isVisible(), true)
+      assert.equal(await password.inputValue(), 'example-password')
+      await failure.getByRole('button', { name: '重选线路' }).click()
+      assert.equal(await network.getByRole('radio', { name: '线路 1' }).isChecked(), true)
+      await network.getByRole('radio', { name: '自动' }).click()
+      await network.getByText('重启星芒后生效').waitFor()
+      await network.getByRole('button', { name: '返回登录' }).click()
+      await network.waitFor({ state: 'detached' })
+      assert.equal(await failure.count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.loginNetwork.updates), [{ route: 'route-2' }, { route: 'auto' }])
+      assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+    })
+
     checkLogin(`login network settings keep the diagnosis and typed password during ${expired ? 'reauthentication' : 'sign-in'}`, { expired }, async (page, diagnosis) => {
       const form = expired ? page.getByRole('dialog', { name: '重新登录' }) : page.locator('.login-form')
       if (!expired) await form.locator('[data-login-field="u"]').fill('member@example.com')
