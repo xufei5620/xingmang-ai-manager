@@ -13,6 +13,16 @@ export interface WorkPackage {
   readonly files: ReadonlyMap<string, Buffer>
 }
 
+/** 网页写的大小写可能跟文件夹里不同。只在这份清单里找，重名时只认原样写出的那个。 */
+export function createWebFileResolver(files: ReadonlyMap<string, unknown>): (name: string) => string | null {
+  const names = new Map<string, string | null>()
+  for (const name of files.keys()) {
+    const key = name.toLowerCase()
+    names.set(key, names.has(key) ? null : name)
+  }
+  return (name) => files.has(name) ? name : names.get(name.toLowerCase()) ?? null
+}
+
 /** 挑错了、太大、里面有链接：这些话直接给客户看。 */
 export class WorkPackageRejected extends Error {}
 

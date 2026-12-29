@@ -79,6 +79,7 @@ function OtherMails({ report, others, onOpen, onImportant, onFilters }: { report
 const stoppedCopy: Partial<Record<MailReport['status'], { title: (model: string) => string; text: string }>> = {
   'model-busy': { title: (model) => `${model} 服务繁忙`, text: '邮件已收取，请更换模型或稍后重试。' },
   'model-unavailable': { title: (model) => `${model} 暂时无法使用`, text: '邮件已收取，请更换模型。' },
+  'subscription-limit': { title: () => '订阅额度暂不可用', text: '邮件已收取，请检查订阅或调整扣费方式。' },
   'insufficient-balance': { title: () => '余额不足', text: '邮件已收取，充值后可继续分析。' },
   'result-unknown': { title: () => '未收到分析结果', text: '邮件已收取，请重新分析。' },
   'analysis-failed': { title: () => '分析未完成', text: '邮件已收取，请重新分析。' },

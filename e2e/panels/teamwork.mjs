@@ -1,5 +1,62 @@
 import assert from 'node:assert/strict'
 
+/** 让真分工页收到一次没列出清单的回复。所有发送都只记在本页。 */
+function installFailedPlanHost(refuseFirst = false) {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
+  const setup = import('/xingmang/panels/host/fake-bridge.ts')
+  const failed = {
+    teamworkId: 'team', conversationId: 'old', revision: 7, status: 'plan-failed', title: '整理旅行照片', request: '把照片按日期分类', folderName: '照片',
+    coordinatorProviderId: 'codex', coordinatorRejected: true, startBlockedReason: '这个模型暂时用不了，换一个模型试试', planMayHaveCharged: true, updatedAt: '2026-12-28T00:00:00.000Z',
+    providers: [
+      { providerId: 'codex', displayName: 'Codex', available: true, unavailableLabel: null },
+      { providerId: 'grok', displayName: 'Grok', available: true, unavailableLabel: '仅限主 AI' },
+      { providerId: 'claude', displayName: 'Claude Code', available: false, unavailableLabel: '未安装' },
+    ],
+    tasks: [], approvals: [], questions: [], entries: [], summary: [],
+  }
+  window.planCalls = []
+  window.readsAfterRefusal = 0
+  const teamwork = {
+    subscribe: quiet,
+    // 真桥返回的是副本。不能让服务端改名单时，页面没重读也能看见新选项。
+    list: async () => ok([structuredClone(failed)]),
+    getByConversation: async () => {
+      if (refuseFirst && window.planCalls.length === 1) window.readsAfterRefusal++
+      return ok(structuredClone(failed))
+    },
+    async sendMessage(input) {
+      window.planCalls.push(input)
+      return ok(structuredClone(failed))
+    },
+    async regeneratePlan(input) {
+      window.planCalls.push(input)
+      if (refuseFirst && window.planCalls.length === 1) {
+        failed.providers = [{ providerId: 'claude', displayName: 'Claude Code', available: true, unavailableLabel: null }]
+        return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '所选 AI 暂不可用，请更换。' } }
+      }
+      await new Promise((resolve) => { window.finishPlan = resolve })
+      return ok({ ...structuredClone(failed), revision: 8, status: 'planning', coordinatorProviderId: input.coordinatorProviderId })
+    },
+  }
+  window.xingmangUi = {
+    account: service({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
+    window: service({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
+    billing: service({ subscribe: quiet }), recovery: service({}),
+    chat: service({
+      subscribe: quiet,
+      async listProviders() {
+        const { createFakeProvider, createFakeCatalog } = await setup
+        return ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude')]))
+      },
+      listConversations: async () => ok({ items: [], nextCursor: null }),
+      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
+    }),
+    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback: service({ subscribe: quiet }) }) },
+  }
+}
+
 export default function register({ check, open, visit }) {
   const openTeamwork = (scenario) => open(scenario, '.teamwork')
 
@@ -164,6 +221,86 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.evaluate(() => window.appsHost.openedTeamwork), undefined)
   })
 
+  async function visitFailedPlan(page, shared, refuseFirst = false) {
+    const origin = new URL(shared.url()).origin
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+    await page.addInitScript(installFailedPlanHost, refuseFirst)
+    await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+  }
+
+  check('changing a failed plan coordinator sends nothing until an explicit retry and keeps the draft', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared)
+      const home = page.getByRole('button', { name: '切换 AI，当前：Codex' })
+      await home.click()
+      const mode = page.getByRole('switch', { name: '多 AI 分工' })
+      await mode.click()
+      await page.getByRole('button', { name: '切换 AI，当前：Claude Code' }).waitFor()
+      await mode.click()
+      await home.waitFor()
+      await page.keyboard.press('Escape')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const card = page.getByRole('region', { name: '任务清单生成失败' })
+      await card.getByText('Codex 未能生成任务清单').waitFor()
+      await card.getByText('这个模型暂时用不了，换一个模型试试').waitFor()
+      await card.getByText(/可能已扣费/).waitFor()
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('这句还没发')
+      assert.equal(await card.getByRole('button', { name: '重新生成', exact: true }).isDisabled(), true)
+      await card.getByRole('button', { name: '选择 AI' }).click()
+      assert.equal(await page.getByRole('menuitemradio', { name: /Claude Code/ }).isDisabled(), true)
+      await page.getByRole('menuitemradio', { name: 'Grok' }).click()
+      const retry = card.getByRole('button', { name: '用 Grok 重新生成' })
+      await retry.waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      assert.equal(await draft.inputValue(), '这句还没发')
+      await retry.dblclick()
+      await card.getByRole('button', { name: '正在重新生成' }).waitFor()
+      assert.equal(await card.getByRole('button', { name: '更换 AI，当前：Grok' }).isDisabled(), true)
+      await page.evaluate(() => window.finishPlan())
+      await page.getByText('正在拆分任务').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [{ teamworkId: 'team', revision: 7, coordinatorProviderId: 'grok' }])
+      assert.equal(await draft.inputValue(), '这句还没发')
+      assert.equal(await draft.getAttribute('placeholder'), '向 Grok 发送消息')
+      assert.equal(await page.getByText(/可能已扣费/).count(), 0)
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('a refused plan retry offers the newly available AI and waits for another click', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared, true)
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const card = page.getByRole('region', { name: '任务清单生成失败' })
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('再加一列')
+      await card.getByRole('button', { name: '选择 AI' }).click()
+      await page.getByRole('menuitemradio', { name: 'Grok' }).click()
+      await card.getByRole('button', { name: '用 Grok 重新生成' }).click()
+      await card.getByRole('button', { name: '选择 AI' }).click()
+      await page.getByRole('menuitemradio', { name: 'Claude Code' }).click()
+      assert.equal(await page.evaluate(() => window.readsAfterRefusal), 1)
+      const first = { teamworkId: 'team', revision: 7, coordinatorProviderId: 'grok' }
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [first])
+      assert.equal(await draft.inputValue(), '再加一列')
+      await card.getByRole('button', { name: '用 Claude Code 重新生成' }).click()
+      await card.getByRole('button', { name: '正在重新生成' }).waitFor()
+      await page.evaluate(() => window.finishPlan())
+      await page.getByText('正在拆分任务').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [first, { ...first, coordinatorProviderId: 'claude' }])
+      assert.equal(await draft.inputValue(), '再加一列')
+    } finally {
+      await page.close()
+    }
+  })
+
   check('teamwork fits the smallest window without scrolling sideways or covering its buttons', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     for (const scenario of ['多AI分工02_任务清单', '多AI分工06_进行中', '多AI分工11_完成', '多AI分工12_任务详情', '多AI分工15_撤销本次修改', '多AI分工17_设为Bot']) {
@@ -262,6 +399,25 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '撤销', exact: true }).click()
     await page.locator('.teamwork-undone').getByRole('button', { name: '恢复' }).click()
     await page.getByRole('button', { name: '撤销本次修改' }).waitFor()
+  })
+
+  check('a completed teamwork can undo the remaining file without first restoring the others', async (page) => {
+    await openTeamwork('多AI分工11_完成')
+    const openUndo = page.getByRole('button', { name: '撤销本次修改', exact: true })
+    const confirm = page.getByRole('button', { name: '撤销', exact: true })
+    await openUndo.click()
+    const report = page.getByRole('checkbox', { name: /经营周报\.docx/ })
+    await report.click()
+    await confirm.click()
+    const summary = page.locator('.teamwork-undone')
+    await summary.getByText('已撤销 7 项修改').waitFor()
+    assert.equal(await openUndo.count(), 1)
+    await openUndo.click()
+    assert.equal(await page.getByRole('checkbox').count(), 1)
+    assert.equal(await report.isChecked(), true)
+    await confirm.click()
+    await summary.getByText('已撤销本次修改').waitFor()
+    assert.equal(await openUndo.count(), 0)
   })
 
   check('a Bot needs a name, and its menus open above the dialog', async (page) => {

@@ -12,6 +12,7 @@ import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, relaySiteEndpoint
 import { rewriteJsonStrings } from './tool-route-rewrite'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
+import type { AccountSwitchWrite } from './config-files'
 import {
   assertNoReparseComponents,
   assertSafeDataFile,
@@ -434,7 +435,7 @@ const CODEX_CHATGPT_CONFIG_SNAPSHOT_LABEL = '已保存的 ChatGPT Codex 配置'
  * 文件夹改名后，Codex 里改名前写的开关条目跟着换到新位置（正在用的和存着的两份都换，切换时会整份换回来）：
  * 不然客户在 Codex 里关掉的、星芒替 ChatGPT 账号关的，改名后都悄悄变回开着。读不懂的不替它改。
  */
-function moveLegacyCodexSkillEntriesInFiles(codexHome: string, configPath: string, skillPath: string): void {
+function moveLegacyCodexSkillEntriesInFiles(codexHome: string, configPath: string, skillPath: string, switchWrite?: AccountSwitchWrite): void {
   if (!legacyCodexSkillPath(skillPath)) return
   const files: Array<[string, string]> = [
     [configPath, 'Codex config.toml'],
@@ -443,6 +444,7 @@ function moveLegacyCodexSkillEntriesInFiles(codexHome: string, configPath: strin
   ]
   for (const [filePath, label] of files) {
     mutateCodexConfigToml(filePath, {
+      switchWrite: filePath === configPath ? switchWrite : undefined,
       label,
       unreadable: 'skip',
       mutate: (config) => moveLegacyXingmangAiSkillCodexEntries(config, skillPath),
@@ -486,8 +488,9 @@ async function writeXingmangAiSkillOffRecord(statePath: string, offByXingmang: b
 // 读、改、写、备份交给 codex-config-toml.ts（#1068）：从读到写是同步的，这段时间里别处（保存配置、
 // 扩展页、桌面端语言）刚写进去的改动不会被这里整份盖掉；只动 [[skills.config]] 那几行，客户写的
 // 注释留着。
-function setCodexSkillEnabled(configPath: string, skillPath: string, enabled: boolean): boolean {
+function setCodexSkillEnabled(configPath: string, skillPath: string, enabled: boolean, switchWrite?: AccountSwitchWrite): boolean {
   return mutateCodexConfigToml(configPath, {
+    switchWrite,
     label: 'Codex config.toml',
     unreadable: 'Codex config.toml 无法解析，未修改星芒AI Skill 开关',
     createIfMissing: true,
@@ -540,10 +543,11 @@ export async function syncXingmangAiSkillCodexAvailability(options: {
   userHome: string
   officialCodex: boolean
   configPath?: string
+  switchWrite?: AccountSwitchWrite
 }): Promise<{ changed: boolean; enabled: boolean }> {
   const skillPath = resolveXingmangAiCodexSkillPath(options.userHome)
   const configPath = path.resolve(options.configPath ?? path.join(options.userHome, '.codex', 'config.toml'))
-  moveLegacyCodexSkillEntriesInFiles(path.dirname(configPath), configPath, skillPath)
+  moveLegacyCodexSkillEntriesInFiles(path.dirname(configPath), configPath, skillPath, options.switchWrite)
   const existing = await readSafeUtf8File(configPath, 'Codex config.toml', MAX_CODEX_CONFIG_BYTES)
   if (existing === null && !options.officialCodex) return { changed: false, enabled: true }
 
@@ -575,7 +579,7 @@ export async function syncXingmangAiSkillCodexAvailability(options: {
     // 上面等着读记录、读存着的星芒配置那一会儿，别处可能刚改过 config.toml。
     applyXingmangAiSkillEnabledFlag(parsed, skillPath, false)
     await writeXingmangAiSkillOffRecord(statePath, reopenOnReturn)
-    const changed = setCodexSkillEnabled(configPath, skillPath, false)
+    const changed = setCodexSkillEnabled(configPath, skillPath, false, options.switchWrite)
     return { changed, enabled: false }
   }
 
@@ -584,7 +588,7 @@ export async function syncXingmangAiSkillCodexAvailability(options: {
     // 先开存着的那份、再开 config.toml、最后改记录：中途失败时 config.toml 还关着、记录还在，
     // 下次照样两份都开。
     turnOnSkillInRelaySnapshot(codexHome, skillPath)
-    const changed = setCodexSkillEnabled(configPath, skillPath, true)
+    const changed = setCodexSkillEnabled(configPath, skillPath, true, options.switchWrite)
     await writeXingmangAiSkillOffRecord(statePath, false)
     return { changed, enabled: true }
   }

@@ -8,6 +8,7 @@ import type {
 import {
   KeyRewriteSkippedError,
   accountBootstrapPlan,
+  shouldShowAccountBootstrap,
   accountKeyChangeInProgress,
   accountKeyChangePending,
   bootstrapAccountTools,
@@ -88,6 +89,19 @@ const config = (): AppConfigSummary => ({
 const settings: AppSettingsV2 = { version: 2, workspace: 'C:\\work', theme: 'light', checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false }
 
 describe('account managed Key bootstrap', () => {
+  it('never treats an unreadable Grok as a new installation, including on an explicit rewrite', () => {
+    const current = config()
+    current.providers.grok = { ...current.providers.grok, configReadFailed: true, configurationOwnership: 'unknown' }
+    for (const mode of ['login', 'restore', 'rewrite'] as const) {
+      const plan = accountBootstrapPlan(system(['grok', 'codex', 'claude']), current, settings, mode, null)
+      expect(plan.targets.sort()).toEqual(['claude', 'codex'])
+      expect(plan.skipped).toMatchObject([{ provider: 'grok', message: expect.stringContaining('读取') }])
+    }
+    current.providers.claude = { ...current.providers.claude, exists: true }
+    current.providers.codex = { ...current.providers.codex, exists: true }
+    expect(shouldShowAccountBootstrap(current)).toBe(false)
+  })
+
   it('includes Codex when only Desktop is installed and preserves official and third-party sources', () => {
     const snapshot = system(['claude', 'gemini', 'grok'])
     snapshot.desktopApps.codex = { ...snapshot.desktopApps.codex, installed: true, appVersion: '1.0.0' }

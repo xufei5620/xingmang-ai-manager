@@ -29,6 +29,19 @@ describe('bot status', () => {
 })
 
 describe('notices', () => {
+  it('keeps the subscription reason visible without a recharge button', () => {
+    const notice = resolveNotice({ ...salesNoBalanceBot, stopReason: 'subscription-limit', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    expect(notice).toMatchObject({ title: '订阅额度暂不可用，已暂停', actions: ['continue'] })
+    expect(notice?.detail).toContain('请检查订阅')
+    expect(notice?.actions).not.toContain('recharge')
+  })
+
+  it('suggests changing the model first while keeping completed work', () => {
+    expect(resolveNotice({ ...salesFailedBot, stopReason: 'ai-unavailable' })).toMatchObject({
+      title: '这个模型暂时用不了，换一个模型试试', detail: expect.stringContaining('已完成的结果保留'), actions: ['change-ai', 'continue'],
+    })
+  })
+
   it('says why the bot stopped and what can be done', () => {
     expect(resolveNotice(salesNoBalanceBot)).toMatchObject({ title: '余额不足，已暂停', actions: ['recharge', 'continue'] })
     expect(resolveNotice(salesTooLongBot)).toMatchObject({ detail: '已核对 5 张表中的 3 张，已完成的结果保留。', actions: ['continue', 'stop'] })

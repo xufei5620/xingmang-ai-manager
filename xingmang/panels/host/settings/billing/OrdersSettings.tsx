@@ -112,13 +112,13 @@ function OrdersSettings(props: HostSettingsProps) {
   const search = filter.search.trim()
   // 手上只有最近的那些，搜的单号又不在里面，才去站点找。历史账号的站点不认单号搜索，问了也没用。
   const wanted = value?.partial && value.siteId === 'xm' && search !== '' && !orders.some(({ number }) => number.toUpperCase().includes(search.toUpperCase())) ? search : null
-  const older = useOlderOrders(billing, wanted, (text) => showToast({ text }))
-  const filtered = wanted !== null && value ? filterOrders(toOrderRecords(older.orders, value.siteId, resumable, overview?.orders), filter, today) : nearby
+  const { data: older, retry: retrySearch } = useOlderOrders(billing, wanted)
+  const olderOrders = older.status === 'ready' ? older.value : []
+  const filtered = wanted !== null && value ? filterOrders(toOrderRecords(olderOrders, value.siteId, resumable, overview?.orders), filter, today) : nearby
   // 重新读过以后可能少了几笔，停在没有的那一页会是空的，退到最后一页。
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
-  const data: OrdersData = value && !older.searching
-    ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: value.partial ? value.orders.length : undefined }
-    : { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+  const data: OrdersData = loaded.status !== 'ready' ? loaded : older.status !== 'ready' ? older
+    : { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: loaded.value.partial ? loaded.value.orders.length : undefined }
 
   // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。
   const paidTradeNo = intent?.kind === 'invoice-order' ? intent.tradeNo : null
@@ -137,7 +137,7 @@ function OrdersSettings(props: HostSettingsProps) {
   }
 
   function openOrderInvoice(order: OrderRecord) {
-    const original = [...(value?.orders ?? []), ...older.orders].find(({ id, tradeNo }) => (tradeNo || String(id)) === order.id)
+    const original = [...(value?.orders ?? []), ...olderOrders].find(({ id, tradeNo }) => (tradeNo || String(id)) === order.id)
     const match = original && overview ? findInvoiceOrder(original, overview.orders) : undefined
     if (match) showInvoices(match.state === 'available' ? { ...noTarget, startOrderRef: match.orderRef } : { ...noTarget, showOrderRef: match.orderRef })
   }
@@ -187,7 +187,7 @@ function OrdersSettings(props: HostSettingsProps) {
       onContinuePayment={(order) => void continuePayment(order)}
       onOpenInvoice={openOrderInvoice}
       onCopy={(text) => copyText(text, showToast)}
-      onRetry={retry}
+      onRetry={older.status === 'failed' ? retrySearch : retry}
     />
   )
 }

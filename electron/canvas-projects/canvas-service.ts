@@ -136,7 +136,11 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const importing = new Map<string, Promise<CanvasClassicImportResult>>()
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
   const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
-  const generation = createCanvasGeneration({ library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs })
+  const generation = createCanvasGeneration({
+    library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs,
+    pendingBoardTurns: async (folder, projectId) => (await boards.open(folder, projectId)).project.document.pendingTurns,
+    boardIds: async (root) => (await boards.listAt(root)).flatMap((board) => board.state === 'ready' ? [board.project.projectId] : []),
+  })
   const registering = new Set<{ account: Account; projectId: string; result: Promise<CanvasTurn> }>()
 
   interface Account extends CanvasAccount {
@@ -243,6 +247,12 @@ export function createCanvasService(options: CanvasServiceOptions) {
         registering.delete(entry)
       }
     })
+  }
+
+  /** 查记录、另存副本都只等这张画布已经开始的登记，不等出图。登记失败也要读回原来的格子。 */
+  async function waitForRegistrations(account: Account, projectId: string): Promise<void> {
+    const earlier = [...registering].filter((entry) => entry.projectId === projectId && isSameUser(entry.account, account))
+    await Promise.allSettled(earlier.map((entry) => entry.result))
   }
 
   function summarize(board: ListedBoard): CanvasProjectSummary {
@@ -480,6 +490,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       .filter((board) => board.state !== 'ready' || !board.project.deletedAt).map(summarize)
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))),
     createProject: ({ name, turnsFrom }) => write('project-create', async (account) => {
+      if (turnsFrom) await waitForRegistrations(account, turnsFrom)
       const project = await boards.create(account.folder, name, { nodes: [], edges: [] })
       if (turnsFrom) {
         try {
@@ -629,11 +640,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return { ...buildGenerationOptions(image), ...video }
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
-      if (place === 'board' && !projectId) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
       if (place === 'board') {
-        // 只等查询前已经开始的登记，不等出图。登记失败也要读回原来那一格。
-        const earlier = [...registering].filter((entry) => entry.projectId === projectId && isSameUser(entry.account, account))
-        await Promise.allSettled(earlier.map((entry) => entry.result))
+        if (!projectId) throw new CanvasFailure('NOT_FOUND', canvasMessages.projectMissing)
+        await waitForRegistrations(account, projectId)
       }
       return generation.list(account, place, place === 'board' ? projectId! : null)
     }),

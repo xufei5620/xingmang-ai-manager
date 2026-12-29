@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ProviderId } from './catalog'
 import type { ConnectionCheckLayer, ConnectionCheckResult } from './connection-check'
-import { AccountSourceServiceUnavailableError, accountSourcePreferredModel, shouldRollBackAfterCheck, switchAccountSource, type AccountSourceSwitchDependencies } from './account-source-switch'
+import { AccountSourceRollbackError, AccountSourceServiceUnavailableError, accountSourcePreferredModel, shouldRollBackAfterCheck, switchAccountSource, type AccountSourceSwitchDependencies } from './account-source-switch'
 import type { RunningToolsReport } from './running-tools'
 
 function check(
@@ -34,6 +34,68 @@ function dependencies(overrides: Partial<AccountSourceSwitchDependencies> = {}) 
 }
 
 describe('switchAccountSource', () => {
+  it('signals incomplete recovery to the agents page without logging a successful rollback', async () => {
+    const log = vi.fn()
+    const { deps } = dependencies({
+      checkConnection: async () => check(false, 'credential'),
+      restoreBackup: () => { throw new Error('文件被占用') },
+      log,
+    })
+    await expect(switchAccountSource(deps, 'claude', 'account')).rejects.toBeInstanceOf(AccountSourceRollbackError)
+    expect(log.mock.calls.map(([, event]) => event)).toEqual(['account-source.rollback-failed'])
+  })
+
+  it.each([
+    ['account', 'readOnly', /改用当前账号未完成.*只读.*原配置未改动.*取消只读/],
+    ['official', 'adminOwned', /切回官方账号未完成.*管理员所有.*原配置未改动.*写入权限/],
+  ] as const)('stops before any write or restore when preflight blocks switching to %s', async (target, blocker, message) => {
+    const configWriteBlocker = vi.fn(() => blocker)
+    const { deps, steps } = dependencies({ configWriteBlocker })
+    await expect(switchAccountSource(deps, 'codex', target)).rejects.toThrow(message)
+    expect(configWriteBlocker).toHaveBeenCalledWith('codex', target)
+    expect(steps).toEqual([])
+  })
+
+  it('reports an unsafe path detected before switching as untouched without running recovery', async () => {
+    const { deps, steps } = dependencies({ configWriteBlocker: () => { throw new Error('配置路径无法验证') } })
+    await expect(switchAccountSource(deps, 'claude', 'official')).rejects.toThrow(/切回官方账号未完成.*配置路径无法验证.*原配置未改动/)
+    expect(steps).toEqual([])
+  })
+
+  it('restores all three parts if a write fails with the same wording as a preflight refusal', async () => {
+    const { deps, steps } = dependencies({
+      configWriteBlocker: () => null,
+      writeAccountConfig: async () => { throw new Error('该文件已被设为只读，原配置未改动。') },
+    })
+    await expect(switchAccountSource(deps, 'claude', 'account')).rejects.toThrow('已恢复到切换前的配置')
+    expect(steps).toEqual(['backup:claude', 'restore:backup-1', 'credentials:restore', 'preference:true'])
+  })
+
+  it.each(['restoreBackup', 'restoreOfficialCredentials', 'setOfficialPreference'] as const)(
+    'never claims success for an empty rejection from %s and still attempts every restore', async (failedStep) => {
+      const log = vi.fn()
+      const { deps } = dependencies({ checkConnection: async () => check(false, 'model'), log })
+      const restores = ['restoreBackup', 'restoreOfficialCredentials', 'setOfficialPreference'] as const
+      for (const step of restores) {
+        deps[step] = vi.fn(async () => { if (step === failedStep) throw '' })
+      }
+      await expect(switchAccountSource(deps, 'claude', 'account')).rejects.toThrow(/自动恢复也未完成（.+）.*恢复切换前的备份/)
+      for (const step of restores) expect(deps[step]).toHaveBeenCalledOnce()
+      expect(log.mock.calls.map(([, event]) => event)).toEqual(['account-source.rollback-failed'])
+    },
+  )
+
+  it('logs rollback only after the last recovery step has completed', async () => {
+    const events: string[] = []
+    const { deps } = dependencies({
+      checkConnection: async () => check(false, 'model'),
+      setOfficialPreference: async () => { await Promise.resolve(); events.push('preference restored') },
+      log: (_level, event) => { events.push(event) },
+    })
+    await expect(switchAccountSource(deps, 'claude', 'account')).rejects.toThrow('已恢复到切换前的配置')
+    expect(events).toEqual(['preference restored', 'account-source.rolled-back'])
+  })
+
   it('backs up before writing the account config and reports a verified switch', async () => {
     const { deps, steps } = dependencies()
     const result = await switchAccountSource(deps, 'claude', 'account')

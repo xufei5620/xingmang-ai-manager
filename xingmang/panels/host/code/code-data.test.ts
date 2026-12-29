@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CodeWorkbenchConversation, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
-import { toChangesState, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from './code-data'
+import { shouldReloadChanges, toChangesState, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from './code-data'
 
 const now = new Date('2026-12-26T12:00:00.000Z')
 
@@ -63,5 +63,37 @@ describe('coding page data', () => {
     const state = toChangesState({ status: 'ready', truncated: true, files: [{ ...file, hidden: 'binary' }, { ...file, changeId: 'c2', truncated: true }] })
     expect(state).toMatchObject({ status: 'ready', truncated: true, files: [{ id: 'c1', viewed: true, notice: '该文件不是文本，无法显示改动' }, { id: 'c2', truncated: true }] })
     expect(toChangesState({ status: 'unsupported', reason: 'git-missing' })).toEqual({ status: 'unsupported', reason: 'git-missing' })
+  })
+
+  it('reloads when a conversation pauses or ends, even if its timestamp stays the same, but not while it runs', () => {
+    const running = conversation('a', 'running')
+    const waiting = conversation('a', 'awaiting-approval', undefined, { approval: { requestId: 'r1', runsCommand: true } })
+    const done = conversation('other', 'done', now.toISOString())
+    for (const state of ['done', 'failed', 'stopped', 'awaiting-answer', 'awaiting-approval'] as const) {
+      expect(shouldReloadChanges([done, running], [done, conversation('a', state)])).toBe(true)
+    }
+    expect(shouldReloadChanges([waiting], [{ ...waiting, approval: { requestId: 'r2', runsCommand: true } }])).toBe(true)
+    expect(shouldReloadChanges([waiting], [{ ...waiting, title: '改名了' }])).toBe(false)
+    expect(shouldReloadChanges([waiting], [running])).toBe(false)
+    expect(shouldReloadChanges([done], [running])).toBe(false)
+    expect(shouldReloadChanges([running], [{ ...running, detail: '正在读文件' }])).toBe(false)
+  })
+
+  it('explains a full new file preview separately from a single oversized file', () => {
+    const file = { changeId: 'c1', name: 'last.txt', kind: 'added', added: 0, removed: 0, lines: [], viewed: false, hidden: 'preview-limit' } as const
+    const state = toChangesState({ status: 'ready', truncated: false, files: [file] })
+    expect(state).toMatchObject({ status: 'ready', files: [{ previewLimited: true, notice: '新文件合计超过预览上限，本次未显示这个文件的改动' }] })
+    if (state.status === 'ready') expect(state.files[0]).not.toHaveProperty('tooLarge')
+  })
+
+  it('flags only the oversized file and keeps the neighbouring diff readable', () => {
+    const file = { changeId: 'c1', name: 'large.txt', kind: 'modified', added: 0, removed: 0, lines: [], viewed: false } as const
+    const lines = [{ kind: 'added', number: 1, text: 'hello' }] as const
+    const state = toChangesState({ status: 'ready', truncated: false, files: [{ ...file, hidden: 'too-large' }, { ...file, changeId: 'c2', name: 'small.txt', added: 1, lines }] })
+    expect(state).toMatchObject({ status: 'ready', truncated: false, files: [{ id: 'c1', notice: '文件过大，无法显示改动', tooLarge: true }, { id: 'c2', lines }] })
+    if (state.status === 'ready') {
+      expect(state.files[1]).not.toHaveProperty('notice')
+      expect(state.files[1]).not.toHaveProperty('tooLarge')
+    }
   })
 })

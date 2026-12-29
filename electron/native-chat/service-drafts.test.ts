@@ -459,10 +459,10 @@ describe('the files with unsent words', () => {
       expect(await restart()).toEqual([sent, second])
     })
 
-    it('keeps the held questions, attachment names and repeat count with an unconfirmed send on a full shelf', async () => {
+    it.each([false, true])('keeps the held questions, attachment names and repeat count with an unconfirmed send on a full shelf (earlier send unconfirmed: %s)', async unconfirmed => {
       const drafts = createNativeChatDrafts(root)
       const extras = [{ kind: 'attachment', name: '文档.pdf' }, { kind: 'skill', name: '审阅' }] as const
-      const heldQuestions = [{ modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '前一句', retryExtras: extras }]
+      const heldQuestions = [{ modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, retryText: '前一句', retryExtras: extras, ...(unconfirmed && { unconfirmed }) }]
       const first = { conversationId: 'talk-1', text: '这句没确认', extras, heldQuestions }
       const sent = { conversationId: first.conversationId, text: '', unconfirmedText: first.text, unconfirmedExtras: extras, heldQuestions, unconfirmedRepeats: Number.MAX_SAFE_INTEGER }
       await drafts.save(owner, first)
@@ -470,6 +470,10 @@ describe('the files with unsent words', () => {
       const second = fillRemainingBytes(8 * 1024 * 1024 - available)
       expect(await drafts.save(owner, second)).toEqual({ kept: true })
       expect(await drafts.save(owner, sent)).toEqual({ kept: true })
+      if (unconfirmed) {
+        const stored = JSON.parse(readFileSync(path.join(folderOf(owner), 'talk-talk-1.json'), 'utf8'))
+        expect(stored.draft[3].heldQuestions[0]).toEqual({ ...heldQuestions[0], unconfirmed: undefined, dismissed: true })
+      }
       expect(await restart()).toEqual([sent, second])
     })
 
@@ -1231,6 +1235,88 @@ describe('unsent words in the chat service', () => {
     expect(take(await chat.listDrafts()).drafts.map(({ conversationId }) => conversationId)).toEqual([null, second])
   })
 
+  it('keeps the old drafts and attachment names across a fresh start, a site switch and a restart', async () => {
+    const { chat, build, root: base, switchTo } = fixture()
+    const extras = [{ kind: 'attachment', name: '订单.pdf' }] as const
+    const saved = [
+      { conversationId: null, text: '首页的' },
+      { conversationId: 'old-1', text: '还没写完', extras, unconfirmedText: '没收到回执', unconfirmedExtras: extras },
+      { conversationId: 'old-2', text: '', extras },
+    ]
+    await Promise.all(saved.map(async draft => expect(take(await chat.saveDraft({ owner, ...draft }))).toEqual({ kept: true })))
+    writeFileSync(path.join(path.dirname(folderOf(owner, base)), 'index.json'), '坏了')
+    expect(take(await chat.resetConversationRecords())).toEqual({ reset: true })
+    expect(take(await chat.listConversations()).items).toEqual([])
+    expect(take(await chat.listDrafts()).drafts).toEqual(expect.arrayContaining(saved))
+
+    expect(await chat.getConversation({ conversationId: 'old-1' })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+    await switchTo({ ...account, siteId: 'api', sessionRevision: 7 })
+    expect(take(await chat.listDrafts()).drafts).toEqual([])
+    await switchTo({ ...account, sessionRevision: 8 })
+    await chat.dispose()
+    const again = build()
+    const drafts = take(await again.listDrafts()).drafts
+    expect(drafts).toHaveLength(saved.length)
+    expect(drafts).toEqual(expect.arrayContaining(saved))
+    await again.dispose()
+    expect(readSaved(owner, base)).toEqual(expect.arrayContaining(saved))
+    expect(readSaved(owner, base)).toHaveLength(saved.length)
+  })
+
+  it('keeps the old drafts without reviving later deletions, even after interrupted cleanup', async () => {
+    const { chat, create, build, root: base } = fixture()
+    const saved = { conversationId: 'old-1', text: '', unconfirmedText: '没收到回执' }
+    expect(take(await chat.saveDraft({ owner, ...saved }))).toEqual({ kept: true })
+    writeFileSync(path.join(path.dirname(folderOf(owner, base)), 'index.json'), '坏了')
+    expect(take(await chat.resetConversationRecords())).toEqual({ reset: true })
+    const conversationId = await create()
+    expect(take(await chat.saveDraft({ owner, conversationId, text: '', unconfirmedText: '后来删的' }))).toEqual({ kept: true })
+    const file = path.join(folderOf(owner, base), 'talk-' + conversationId + '.json')
+    const beforeRemoval = readFileSync(file)
+    take(await chat.removeConversation({ conversationId }))
+    await chat.dispose()
+    expect(existsSync(file)).toBe(false)
+    // A crash between updating the index and erasing the draft leaves exactly this file.
+    writeFileSync(file, beforeRemoval)
+    const again = build()
+    expect(take(await again.listDrafts()).drafts).toEqual([saved])
+    await again.dispose()
+    expect(readSaved(owner, base)).toEqual([saved])
+  })
+
+  it('leaves the broken index in place if the list of old drafts cannot be saved, and retries before reading them', async () => {
+    const { chat, create, build, root: base } = fixture()
+    const draft = { conversationId: await create(), text: '未发送的消息' }
+    expect(take(await chat.saveDraft({ owner, ...draft }))).toEqual({ kept: true })
+    await chat.dispose()
+    const index = path.join(path.dirname(folderOf(owner, base)), 'index.json')
+    writeFileSync(index, '坏了')
+    const again = build()
+    vi.mocked(safeLocalData.writeAtomicSafeUtf8File).mockRejectedValueOnce(new Error('disk full'))
+    expect(await again.resetConversationRecords()).toMatchObject({ ok: false })
+    expect(readFileSync(index, 'utf8')).toBe('坏了')
+    expect(take(await again.resetConversationRecords())).toEqual({ reset: true })
+    await again.dispose()
+    expect(take(await build().listDrafts()).drafts).toEqual([draft])
+  })
+
+  it('does not discard old words or block home drafts while their reset list is unreadable', async () => {
+    const { chat, root: base } = fixture()
+    const home = { conversationId: null, text: '首页的内容' }
+    const saved = { conversationId: 'old-1', text: '上次的内容' }
+    await Promise.all([home, saved].map(draft => chat.saveDraft({ owner, ...draft })))
+    const folder = folderOf(owner, base)
+    writeFileSync(path.join(path.dirname(folder), 'index.json'), '坏了')
+    take(await chat.resetConversationRecords())
+    const list = path.join(folder, 'before-reset')
+    const content = readFileSync(list, 'utf8')
+    expect(JSON.parse(content)).toEqual([saved.conversationId])
+    writeFileSync(list, '{')
+    expect(take(await chat.listDrafts())).toMatchObject({ drafts: [home], unread: [saved.conversationId] })
+    writeFileSync(list, content)
+    expect(take(await chat.listDrafts()).drafts).toEqual([home, saved])
+  })
+
   it('throws away words of a conversation that is no longer in the records, and nothing while those cannot be read', async () => {
     const { create, build, root: base } = fixture()
     const known = await create()
@@ -1295,6 +1381,47 @@ describe('unsent words in the chat service', () => {
     expect(await restart(colleague, base)).toEqual([])
   })
 
+  it('restores the fork draft choice separately from both a pending send and a blocked retry', async () => {
+    const { chat, create, build, root: base } = fixture()
+    const conversationId = await create()
+    const forkDraftChoice = { modelId: null, reasoningEffort: 'high', permissionMode: 'ask', interactionMode: 'plan', fastMode: false } as const
+    const draft = { conversationId, text: '  编辑中\n', forkDraftChoice }
+    const continuation = { ...forkDraftChoice, modelId: 'codex-large', fastMode: true }
+    const sending = { ...draft, continuation, unconfirmedText: '等待确认' }
+    expect(take(await chat.saveDraft({ owner, ...sending }))).toEqual({ kept: true })
+    expect(await restart(owner, base)).toEqual([sending])
+    const retry = { ...draft, continuation: { ...continuation, retryText: '等待重试' } }
+    expect(take(await chat.saveDraft({ owner, ...retry }))).toEqual({ kept: true })
+    await chat.dispose()
+    expect(readSaved(owner, base)).toEqual([retry])
+    const again = build()
+    expect(take(await again.listDrafts()).drafts).toEqual([retry])
+    await again.dispose()
+  })
+
+  it('rejects malformed fork choices and conflicting held statuses on save and on disk', async () => {
+    const { chat, root: base } = fixture()
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false } as const
+    const draft = { conversationId: 'talk-1', text: '原草稿' }
+    const held = { ...choice, retryText: '不知道是否送达', unconfirmed: true }
+    expect(take(await chat.saveDraft({ owner, ...draft }))).toEqual({ kept: true })
+    mkdirSync(folderOf(owner), { recursive: true })
+    for (const change of [
+      { conversationId: null, forkDraftChoice: choice }, { text: ' \n', forkDraftChoice: choice }, { forkDraftChoice: {} }, { forkDraftChoice: null },
+      ...[{ modelId: '../other' }, { reasoningEffort: 3 }, { permissionMode: 'admin' }, { interactionMode: 1 }, { fastMode: 'yes' },
+        { path: 'x' }, { retryText: '夹带' }, { retryExtras: [] },
+      ].map(invalid => ({ forkDraftChoice: { ...choice, ...invalid } })),
+      { heldQuestions: [{ ...held, unconfirmed: 1 }] }, { heldQuestions: [{ ...held, dismissed: true }] }, { continuation: held },
+    ]) {
+      const invalid = { ...draft, ...change }
+      expect(await chat.saveDraft({ owner, ...invalid } as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+      const file = invalid.conversationId === null ? 'home.json' : 'talk-talk-1.json'
+      writeFileSync(path.join(folderOf(owner), file), JSON.stringify({ version: 1, draft: invalid }))
+      expect(await restart()).toEqual([])
+    }
+    expect(await restart(owner, base)).toEqual([draft])
+  })
+
   it('keeps every held question with its own choices and names even when nothing else is left', async () => {
     const { chat, root: base } = fixture()
     const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false } as const
@@ -1305,6 +1432,14 @@ describe('unsent words in the chat service', () => {
     expect(take(await chat.saveDraft({ owner, ...held }))).toEqual({ kept: true })
     expect(readSaved(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
     expect(await restart(owner, base)).toEqual([{ ...held, heldQuestions: [clean, second] }])
+
+    const waiting = { ...held, heldQuestions: [{ ...first, unconfirmed: true }, second] }
+    expect(take(await chat.saveDraft({ owner, ...waiting }))).toEqual({ kept: true })
+    const expected = { ...held, heldQuestions: [{ ...clean, unconfirmed: true }, second] }
+    // The previous reader rejects unknown fields inside a held question. It must
+    // still show the text for copying, without ever offering a retry.
+    expect(readSaved(owner, base)).toEqual([{ ...held, heldQuestions: [{ ...clean, dismissed: true }, second] }])
+    expect(await restart(owner, base)).toEqual([expected])
 
     const another = { ...held, text: '新草稿', continuation: { ...choice, retryText: '正在处理' }, heldQuestions: [{ ...first, dismissed: true }, second] }
     expect(take(await chat.saveDraft({ owner, ...another }))).toEqual({ kept: true })

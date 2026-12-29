@@ -49,6 +49,7 @@ export type CompanionState =
 export type CompanionStopReason =
   | 'customer'
   | 'insufficient-balance'
+  | 'subscription-limit'
   | 'failed-repeatedly'
   | 'ran-too-long'
   | 'ai-unavailable'

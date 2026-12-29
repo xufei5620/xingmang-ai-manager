@@ -21,7 +21,7 @@ async function installFakeHost(platform) {
   }
   const names = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
   const installed = { dsh: true, codex: false, claude: false }
-  const world = window.world = { calls: [] }
+  const world = window.world = { calls: [], catalogReads: 0 }
   const defaultTool = { customerKind: 'new', effectiveProviderId: 'dsh', billingSourceKind: 'xingmang-account', resolutionTier: 'new-builtin-dsh', autoInstallAllowed: false, showInstallAction: false, notice: null }
   const pendingSend = { pendingSendId: null, phase: 'none', draft: null, dispatchedConversationId: null, dispatchedTurnId: null, canEdit: false, canWithdraw: false, canRetryInstall: false, canRetryDispatch: false, failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '' }
   const upgradeNotice = { visible: false, previousVersion: null, upgradedForMajor: '1.0', seen: true, seenAt: null, relocationLinks: [], rollbackWindowDays: 7, rollbackTargetVersion: null, customerMessage: '' }
@@ -49,6 +49,7 @@ async function installFakeHost(platform) {
     const { createFakeCatalog, createFakeProvider } = await catalogModule
     return createFakeCatalog(Object.entries(names).map(([id, displayName]) => createFakeProvider(id, {
       displayName, ...(installed[id] && reachable ? {} : { availability: reachable ? 'not-installed' : 'unavailable', models: [], permissionSupport: { supported: false } }),
+      ...(!reachable && { unavailableReason: '设备当前未连接网络，请先连接网络后重试。' }),
     })), 'dsh')
   }
   function record(name, run = async () => ok({})) {
@@ -64,8 +65,8 @@ async function installFakeHost(platform) {
     port2.postMessage(null)
   })
   /** 首页那一条现在该是什么样。 */
-  world.showInstall = (providerId, phase, extra) => {
-    firstRun = { ...firstRun, defaultTool: { ...defaultTool, effectiveProviderId: providerId, showInstallAction: extra?.interrupted === true }, installState: installState(providerId, phase, extra) }
+  world.showInstall = (providerId, phase, extra, notice = null) => {
+    firstRun = { ...firstRun, defaultTool: { ...defaultTool, effectiveProviderId: providerId, showInstallAction: extra?.interrupted === true, notice }, installState: installState(providerId, phase, extra) }
     firstRunEvents.emit({ type: 'default-tool-changed', sessionRevision: 1, defaultTool: firstRun.defaultTool })
     firstRunEvents.emit({ type: 'install-state-changed', sessionRevision: 1, installState: firstRun.installState })
     return inOwnTask()
@@ -117,10 +118,16 @@ async function installFakeHost(platform) {
     await inOwnTask()
   }
   world.missing = (providerId) => { installed[providerId] = false }
+  world.reconnect = () => { reachable = true }
+  const existing = async () => {
+    const { createFakeConversation } = await import('/xingmang/panels/host/fake-bridge.ts')
+    return createFakeConversation('existing', { providerId: 'dsh', modelId: 'dsh-large' })
+  }
   const domains = {
     firstRun: service({
       subscribe: firstRunEvents.subscribe,
       getState: async () => ok(firstRun),
+      enqueuePendingSend: record('enqueue'),
       retryDefaultToolInstall: record('install', async (input) => {
         world.showInstall(input?.providerId ?? firstRun.defaultTool.effectiveProviderId, 'installing-runtime', { step: 'runtime' })
         return ok(firstRun.installState)
@@ -156,11 +163,13 @@ async function installFakeHost(platform) {
     window: service({ subscribe: quiet, getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({ subscribe: quiet }), recovery: service({}),
-    chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => ok(await catalog()), setDefaultProvider: record('setDefaultProvider'),
+    chat: service({ subscribe: chatEvents.subscribe, listProviders: async () => { world.catalogReads += 1; return ok(await catalog()) }, setDefaultProvider: record('setDefaultProvider'),
       // 跟主程序一样：从没选过型号时给空的，页面自己定下在售的默认那一款。
       getDefaults: async ({ providerId }) => ok({ providerId, modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null, missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }),
-      listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }), listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }) }),
+      listConversations: async () => ok({ items: [await existing()], nextCursor: null, hasMore: false }), getConversation: async () => ok(await existing()),
+      createConversation: record('create'), sendMessage: record('send'),
+      listProjects: async () => ok({ items: [], nextCursor: null, hasMore: false }) }),
     domains: {
       list: async () => ok({ ready: Object.keys(domains), failed: [] }),
       // 和正式的 preload 一样，每次登录只把自己这轮的结果交给页面。
@@ -315,14 +324,89 @@ export default function register({ check, open, visit }) {
     const send = page.getByRole('button', { name: '开始', exact: true })
     await box.fill('帮我整理订单')
     await page.evaluate(() => window.world.readListAgain(false))
-    await page.getByText('DeepSeek 暂无可用模型').waitFor()
+    const failure = page.getByText(/DeepSeek 模型读取失败.*未连接网络/)
+    await failure.waitFor()
+    assert.equal(await page.getByText('DeepSeek 暂无可用模型').count(), 0)
     assert.equal(await send.isDisabled(), true)
     await shoot(page, '5-断网时名单没读到')
     await page.evaluate(() => window.world.readListAgain(true))
-    await page.getByText('DeepSeek 暂无可用模型').waitFor({ state: 'detached' })
+    await failure.waitFor({ state: 'detached' })
     assert.equal(await send.isEnabled(), true)
     assert.equal(await box.inputValue(), '帮我整理订单')
     await shoot(page, '5-恢复以后')
+  }))
+
+  for (const [id, name] of Object.entries({ dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' })) {
+    check(`re-reading models clears only the old connection notice for ${name}`, shared => withHost(shared, async page => {
+      const notice = `${name} 暂时无法连接，请稍后重试。`
+      await page.evaluate(async ({ id, notice }) => {
+        await window.world.finish(id)
+        await window.world.readListAgain(false)
+        await window.world.showInstall(id, 'idle', { retryable: true, actionHint: 'retry', customerMessage: notice }, notice)
+      }, { id, notice })
+      await page.getByRole('button', { name: `切换 AI，当前：${name}` }).waitFor()
+      const box = page.getByRole('textbox').first()
+      await box.fill('保留这句话')
+      const reload = page.locator('.composer').getByRole('button', { name: '重新读取', exact: true })
+      await reload.waitFor()
+      await page.evaluate(() => window.world.reconnect())
+      await reload.click()
+      await reload.waitFor({ state: 'detached' })
+      assert.equal(await page.getByRole('button', { name: '开始', exact: true }).isEnabled(), true)
+      assert.equal(await page.getByText(notice, { exact: true }).count(), 0)
+      // 同一工具的其他提醒仍然要看得到，不能因为读到了型号就一律过滤。
+      const fallback = `所选工具暂时无法使用，已改用 ${name}。`
+      await page.evaluate(({ id, fallback }) => window.world.showInstall(id, 'ready', {}, fallback), { id, fallback })
+      await page.getByText(fallback, { exact: true }).waitFor()
+      assert.equal(await box.inputValue(), '保留这句话')
+      assert.deepEqual(await calls(page), [])
+    }))
+  }
+
+  check('an unreachable default tool only re-reads models and never queues the draft', (shared) => withHost(shared, async (page) => {
+    const box = page.getByRole('textbox').first()
+    const send = page.getByRole('button', { name: '开始', exact: true })
+    await box.fill('保留这句话')
+    await page.evaluate(() => window.world.showInstall('dsh', 'idle', { retryable: true }))
+    await page.evaluate(() => window.world.readListAgain(false))
+    await page.getByText(/DeepSeek 模型读取失败.*未连接网络/).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await box.press('Enter')
+    const reload = page.locator('.composer').getByRole('button', { name: '重新读取', exact: true })
+    await reload.click()
+    await reload.waitFor()
+    assert.equal(await send.isDisabled(), true)
+    assert.equal(await page.getByText(/DeepSeek 模型读取失败.*未连接网络/).count(), 1)
+    const reads = await page.evaluate(() => { window.world.reconnect(); return window.world.catalogReads })
+    await reload.click()
+    await reload.waitFor({ state: 'detached' })
+    assert.equal(await page.evaluate(() => window.world.catalogReads), reads + 1)
+    // 首页不能发送时，回车照常换行。重读不能删掉客户刚输入的换行。
+    assert.equal(await box.inputValue(), '保留这句话\n')
+    assert.equal(await send.isEnabled(), true)
+    assert.equal(await page.getByText('DeepSeek 暂时无法连接').count(), 0)
+    assert.deepEqual(await calls(page), [])
+  }))
+
+  check('an open conversation can re-read its models without sending the next message', (shared) => withHost(shared, async (page) => {
+    await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+    await page.getByRole('button', { name: '整理订单', exact: true }).click()
+    const composer = page.locator('.conversation-composer')
+    const box = composer.locator('textarea')
+    const send = composer.getByRole('button', { name: '发送', exact: true })
+    await box.fill('下一句')
+    await page.evaluate(() => window.world.readListAgain(false))
+    await composer.getByText(/DeepSeek 模型读取失败.*未连接网络/).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    await box.press('Enter')
+    const reads = await page.evaluate(() => { window.world.reconnect(); return window.world.catalogReads })
+    const reload = composer.getByRole('button', { name: '重新读取', exact: true })
+    await reload.click()
+    await reload.waitFor({ state: 'detached' })
+    assert.equal(await page.evaluate(() => window.world.catalogReads), reads + 1)
+    assert.equal(await box.inputValue(), '下一句')
+    assert.equal(await send.isEnabled(), true)
+    assert.deepEqual(await calls(page), [])
   }))
 
   check('the permission notice says why it is needed and what happens otherwise, and fits every window size', (shared) => withHost(shared, async (page) => {
@@ -818,7 +902,16 @@ export default function register({ check, open, visit }) {
     const message = '已改用当前账号，但账号余额不足。请先检查账号和用量，确认可用后再试。Codex 还在运行。已经打开的窗口仍会使用先前的设置，请退出后重新打开。如果桌面端还在运行，也请退出再重新打开，以便让刚设置的账号生效。没有保存的内容请先保存。' + restartHint
     await page.evaluate((text) => window.world.sourceChanged('codex', text), message)
     const notice = page.getByText(message, { exact: true })
-    await notice.waitFor({ timeout: 3000 })
+    // 12-29 在 Windows 上等不到过一次，慢放三十倍也没重现。再红时带上当时的画面，才知道是没弹、排在后面还是页面卡住了。
+    await notice.waitFor({ timeout: 3000 }).catch(async (error) => {
+      const seen = page.evaluate(() => JSON.stringify({
+        toasts: [...document.querySelectorAll('.xm-toast')].map((node) => node.innerText),
+        listeners: window.world.agentListeners(),
+        articles: document.querySelectorAll('article').length,
+      })).catch(String)
+      error.message += `\n当时的画面：${await Promise.race([seen, new Promise((resolve) => setTimeout(resolve, 3000, '页面没有回应'))])}`
+      throw error
+    })
     const size = await notice.evaluate((node) => ({ shown: node.clientHeight, full: node.scrollHeight, bottom: node.getBoundingClientRect().bottom }))
     assert.ok(size.full <= size.shown + 1 && size.bottom < 560, JSON.stringify(size))
   }, 'macos'))

@@ -427,6 +427,8 @@ export function createBoardSession(options: BoardSessionOptions, draftName: stri
         if (!item.retryOutputId || !pending.includes(item) || loaded.some((turn) => turn.turnId === item.turnId)) continue
         const original = findOutput(loaded, item.retryOutputId)
         if (!original) continue
+        const incomplete = original.turn.historyIncomplete
+        if (incomplete === true || incomplete?.includes(item.retryOutputId)) continue
         cancelTurn(item.turnId)
         const waiting = promptDraft?.remainingOutputIds
         if (promptDraft && waiting?.includes(item.retryOutputId)

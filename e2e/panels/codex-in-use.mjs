@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { openFixturePage } from '../fixture-readiness.mjs'
+import { actionTimeoutMs, withBrowserFixture } from '../harness.mjs'
 
 /** Use the production entry point with a local, account-scoped history and no real tool. */
 function installChat(mode) {
@@ -7,7 +9,7 @@ function installChat(mode) {
   const quiet = () => () => undefined
   const partial = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '尚未接入')) })
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
-  const original = setup.then(({ createFakeConversation, createFakeMessage }) => createFakeConversation('original', {
+  const original = mode === 'model-retry' ? window.readRetryConversation() : setup.then(({ createFakeConversation, createFakeMessage }) => createFakeConversation('original', {
     title: '当前记录', reasoningEffort: 'high', permissionMode: 'auto',
     ...(mode === 'question' ? {
       runState: 'awaiting-answer', activeTurnId: 'previous', hasPendingRequest: true,
@@ -20,7 +22,7 @@ function installChat(mode) {
   }))
   const state = window.busyChat = { sends: [], copies: [], next: null }
   const listeners = new Set()
-  const keepOriginal = ['late-draft', 'reopen-file', 'coding', 'screenshot', 'two-images', 'same-prefix', 'identical-names'].includes(mode)
+  const keepOriginal = ['late-draft', 'late-receipt', 'reopen-file', 'coding', 'screenshot', 'two-images', 'same-prefix', 'identical-names'].includes(mode)
   const savedOriginal = keepOriginal && sessionStorage.getItem('originalDraft')
   let fileNumber = 0
   if (mode === 'retry-image') {
@@ -41,6 +43,11 @@ function installChat(mode) {
       return ok(createFakeCatalog([createFakeProvider('codex')]))
     },
     async listDrafts() {
+      if (mode === 'late-receipt' && !savedOriginal) {
+        await new Promise(resolve => { window.finishDrafts = resolve })
+        const draft = { conversationId: 'original', text: '', unconfirmedText: '上次的问题', unconfirmedExtras: [{ kind: 'attachment', name: '上次.txt' }] }
+        return ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [draft] })
+      }
       if (savedOriginal && mode === 'late-draft') await new Promise(resolve => { window.finishDrafts = resolve })
       const saved = savedOriginal || (savedCopy() && sessionStorage.getItem('draft'))
       return ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: saved ? [JSON.parse(saved)] : [] })
@@ -52,6 +59,7 @@ function installChat(mode) {
     },
     listConversations: async () => ok({ items: [await original, state.next].filter(Boolean), nextCursor: null }),
     async getConversation({ conversationId }) {
+      if (mode === 'model-retry') return ok(await window.readRetryConversation())
       if (conversationId === 'original') return ok(await original)
       if (mode === 'model' || mode === 'reopen') {
         const snapshot = await replacement()
@@ -91,13 +99,15 @@ function installChat(mode) {
     },
     async sendMessage(input) {
       state.sends.push(input)
+      if (mode === 'model-retry') return window.sendRetryMessage(input)
       if (mode === 'screenshot' && savedOriginal) return fail('SEND_UNCONFIRMED', '请先核对对话内容')
+      if (mode === 'retry-switch' && state.sends.length === 2) return fail('MODEL_TEMPORARILY_UNAVAILABLE', '模型暂不可用')
       if ((mode === 'retry-model' || mode === 'retry-image') && state.sends.length === 1) {
         const snapshot = await replacement()
         for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
       }
       const released = (['reopen-file', 'coding', 'two-images', 'same-prefix', 'identical-names'].includes(mode) && savedOriginal)
-        || (['retry', 'retry-model', 'retry-image'].includes(mode) && state.sends.length > 1)
+        || (['retry', 'retry-model', 'retry-image', 'retry-switch'].includes(mode) && state.sends.length > 1)
       if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
       const { createFakeMessage } = await setup
       const detail = input.conversationId === 'original' ? await original : state.next
@@ -134,6 +144,42 @@ function installChat(mode) {
       ? { list: async () => ok({ ready: ['coding'], failed: [] }), forSession: () => ({ coding }) }
       : { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
   }
+}
+
+// The native chat test owns the service and checks what reached the simulated tool.
+export async function retryFromConversation(read, send) {
+  return withBrowserFixture({ sameOriginOnly: true, actionTimeoutMs }, async fixture => {
+    const page = await fixture.newPage()
+    await page.exposeFunction('readRetryConversation', read)
+    await page.exposeFunction('sendRetryMessage', send)
+    await page.addInitScript(installChat, 'model-retry')
+    await openFixturePage(page, fixture.baseUrl + '/xingmang/panels/host/index.html',
+      timeout => page.locator('.composer-model-bar .model').waitFor({ timeout }), { label: 'model retry' })
+    const button = name => page.getByRole('button', { name, exact: true })
+    await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+    await button('当前记录').click()
+    const editor = page.getByRole('textbox', { name: '向 Codex 发送消息' })
+    await button('Large').click()
+    await page.getByRole('menuitemradio', { name: /Small/ }).click()
+    await editor.fill('先看报告')
+    await editor.press('Enter')
+    const retry = button('重试')
+    await retry.waitFor()
+    const refused = await page.getByText(/暂不可用$/).textContent()
+    await editor.fill('下一句')
+    await button('请求审批').click()
+    await page.getByRole('menuitemradio', { name: /替我审批/ }).click()
+    await button('更换模型').click()
+    await page.getByRole('menuitemradio', { name: /Large/ }).click()
+    await retry.evaluate(target => { target.click(); target.click() })
+    await retry.waitFor({ state: 'detached' })
+    await page.getByText('模拟回复', { exact: true }).waitFor()
+    return {
+      refused, draft: await editor.inputValue(),
+      permission: await page.locator('.conversation-composer-toolbar .composer-permission').textContent(),
+      model: await page.locator('.conversation-composer-toolbar .model').textContent(),
+    }
+  })
 }
 
 export default function register({ check, visit }) {
@@ -220,7 +266,7 @@ export default function register({ check, visit }) {
         } else if (mode !== 'late-draft') await upload()
         await blocked('请整理原始材料')
         await editor.fill('另一份草稿')
-        if (mode !== 'retry-image') {
+        if (!['retry-image', 'retry-switch', 'late-receipt'].includes(mode)) {
           await page.reload()
           await open()
         }
@@ -239,8 +285,10 @@ export default function register({ check, visit }) {
     await button('重新发送').waitFor()
     assert.equal(await button('移除 截图').count(), 0)
     await button('不重试了').click()
+    await page.getByRole('dialog', { name: '放弃重试' }).getByRole('button', { name: '放弃重试', exact: true }).click()
     await button('复制').waitFor()
     await button('移除').click()
+    await page.getByRole('dialog', { name: '移除未发送的消息' }).getByRole('button', { name: '移除', exact: true }).click()
     assert.equal(await page.getByText('请整理原始材料', { exact: true }).count(), 0)
     assert.equal(await editor.inputValue(), '另一份草稿')
     assert.deepEqual(await sends(), [])
@@ -326,6 +374,50 @@ export default function register({ check, visit }) {
     assert.deepEqual((await sends()).map(input => input.text), ['再列一份提纲'])
   })
 
+  recovery('late-receipt', 'keeps a late unconfirmed question copy-only across a restart', async ({ page, editor, sends, open }) => {
+    await page.evaluate(() => window.finishDrafts())
+    const previous = page.locator('.conversation-turn', { hasText: '上次的问题' })
+    const checkReceipt = async () => {
+      await previous.getByText(/发送结果未确认/).waitFor()
+      assert.ok(await previous.getByText(/上次\.txt/).isVisible())
+      assert.deepEqual(await previous.getByRole('button').allTextContents(), ['复制', '移除'])
+      assert.ok(await page.getByText('请整理原始材料', { exact: true }).isVisible())
+      assert.equal(await editor.inputValue(), '另一份草稿')
+    }
+    await checkReceipt()
+    assert.equal((await sends()).length, 1)
+    await page.reload()
+    await open()
+    await checkReceipt()
+    await previous.getByRole('button', { name: '移除' }).click()
+    await page.getByRole('dialog', { name: '移除消息' }).getByRole('button', { name: '移除', exact: true }).click()
+    await previous.waitFor({ state: 'detached' })
+    assert.deepEqual(await sends(), [])
+    assert.equal(await editor.inputValue(), '另一份草稿')
+  })
+
+  recovery('retry-switch', 'retries the original question once with the replacement model and keeps the next draft', async ({ page, editor, sends }) => {
+    const question = page.locator('.conversation-turn', { hasText: '请整理原始材料' })
+    const retry = question.getByRole('button', { name: '重试', exact: true })
+    await retry.click()
+    await question.getByRole('button', { name: '更换模型', exact: true }).click()
+    await page.getByRole('menuitemradio', { name: /Small/ }).click()
+    // 同一张卡片上的第二次主动重试，等上一次点击的一秒防连点结束。
+    await page.waitForTimeout(1050)
+    const attempts = await sends()
+    assert.equal(attempts.length, 2)
+    assert.deepEqual(attempts[1], attempts[0])
+    assert.equal(attempts[0].modelId, 'codex-large')
+    await retry.evaluate(target => { target.click(); target.click() })
+    await page.getByText('已经收到').waitFor()
+    const after = await sends()
+    assert.equal(after.length, 3)
+    assert.equal(after[2].modelId, 'codex-small')
+    assert.equal(after[2].text, '请整理原始材料')
+    assert.deepEqual(after[2].attachments, attempts[0].attachments)
+    assert.equal(await editor.inputValue(), '另一份草稿')
+  })
+
   recovery('retry-image', 'can leave an incompatible model retry, copy the question and send the next draft alone', async ({ page, button, editor, sends }) => {
     // 首发刚把“停止”换回“发送”，先等这次防连点结束，取消重试后就能立即核对和发送下一句。
     await page.getByRole('button', { name: '发送', exact: true, disabled: false }).waitFor()
@@ -334,6 +426,8 @@ export default function register({ check, visit }) {
     await page.getByText('Another', { exact: true }).click()
     const question = page.locator('.conversation-turn', { hasText: '请整理原始材料' })
     await question.getByText('这个模型看不了图片').waitFor()
+    assert.ok(await question.getByText('这段对话正在 Codex 里打开着', { exact: true }).isVisible())
+    assert.ok(await question.getByRole('button', { name: '新开一条接着聊', exact: true }).isVisible())
     await question.getByRole('button', { name: '换一个模型', exact: true }).click()
     const menu = page.getByRole('menu', { name: '模型', exact: true })
     await menu.getByRole('menuitemradio', { name: /Another/ }).waitFor()
@@ -341,6 +435,7 @@ export default function register({ check, visit }) {
     await menu.waitFor({ state: 'hidden' })
     assert.ok(await question.getByText('示意图.png').isVisible())
     await question.getByRole('button', { name: '不重试了', exact: true }).click()
+    await page.getByRole('dialog', { name: '放弃重试' }).getByRole('button', { name: '放弃重试', exact: true }).click()
     await question.getByRole('button', { name: '复制', exact: true }).click()
     assert.equal(await page.evaluate(() => window.busyChat.clipboard), '请整理原始材料')
     assert.equal(await editor.inputValue(), '另一份草稿')

@@ -6,7 +6,7 @@ import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
 import { canHoldQuestion, isMissingImage, retryImageConflict, retryProvider, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
-import { unfinishedComposerProps, usedPercentOf } from './composer-props'
+import { modelReadStatus, unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
 import { buildSkillProps } from './skill-props'
@@ -64,6 +64,7 @@ function ConversationVisit(props: HostConversationProps) {
   const known = detail ?? state.list.items.find(({ conversationId }) => conversationId === id) ?? props.summary
   const providerId = known?.providerId ?? state.providerId
   const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
+  const models = modelReadStatus(state.catalog, provider, chat)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
@@ -86,7 +87,9 @@ function ConversationVisit(props: HostConversationProps) {
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
       onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
       replacement: item ? undefined : replacement,
-      onChangeModel: !item && (imageConflict || replacement === 'choose') ? () => chat.selectRetryModel(id) : undefined,
+      imageConflict: !item && imageConflict,
+      modelName: !item ? provider.models.find(model => model.id === view?.retryChoice?.modelId)?.name : undefined,
+      onChangeModel: !item ? (selecting: boolean) => chat.selectRetryModel(id, selecting) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
   }
@@ -118,13 +121,11 @@ function ConversationVisit(props: HostConversationProps) {
       header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: props.projectName ?? known.projectFolder.displayName } : undefined }}
       outgoing={view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
-      heldQuestions={view?.heldQuestions?.map(item => ({
-        text: item.retryText,
-        attachments: chat.heldAttachments(item),
-        retry: item.dismissed ? undefined : retryControls(item),
-        onRemove: item.dismissed ? () => chat.removeDismissed(id, item) : undefined,
-        onResend: () => submitOnce(() => chat.retryHeld(id, item)),
-      }))}
+      heldQuestions={view?.heldQuestions?.map(item => {
+        const message = { text: item.retryText, attachments: chat.heldAttachments(item) }
+        if (item.dismissed || item.unconfirmed) return { ...message, unconfirmed: item.unconfirmed, onRemove: () => chat.removeDismissed(id, item) }
+        return { ...message, retry: retryControls(item), onResend: () => submitOnce(() => chat.retryHeld(id, item)) }
+      })}
       forking={view?.forking}
       movingFolder={movingFolder}
       earlier={view?.earlier ?? 'idle'}
@@ -136,7 +137,8 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : retryHint || (missing ? missingChoiceHint : skillBlock),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : models.block || retryHint || (missing ? missingChoiceHint : skillBlock),
+        onReloadModels: view?.forking || movingFolder ? undefined : models.reload,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',

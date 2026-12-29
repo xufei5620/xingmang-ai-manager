@@ -8,6 +8,7 @@ import type {
   AutomationTaskDraft,
   AutomationTaskView,
 } from '../../../core/automation-contract'
+import type { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../../../core/chat-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
@@ -69,14 +70,30 @@ function startOfDay(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
 }
 
+function calendarDate(date: Date, now: Date): string {
+  const day = `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
+}
+
+function localTime(date: Date): string {
+  return `${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+/** 月末、夏令时和补执行由主进程安排，页面只显示这次计划，不承诺一定在这一分钟开始。 */
+export function describeNextRun(task: AutomationTaskView, now: Date): string {
+  if (!task.enabled) return '已停用'
+  const date = task.nextRunAt && new Date(task.nextRunAt)
+  if (!date || Number.isNaN(date.getTime())) return '下次时间待确认'
+  return `下次计划 ${calendarDate(date, now)} ${localTime(date)}`
+}
+
 /** 今天、昨天写到几点，再早只写日期。 */
 export function describeMoment(iso: string, now: Date): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000)
-  if (days === 0 || days === 1) return `${days === 0 ? '今天' : '昨天'} ${date.getHours()}:${String(date.getMinutes()).padStart(2, '0')}`
-  const day = `${date.getMonth() + 1} 月 ${date.getDate()} 日`
-  return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
+  if (days === 0 || days === 1) return `${days === 0 ? '今天' : '昨天'} ${localTime(date)}`
+  return calendarDate(date, now)
 }
 
 export type RunTone = 'success' | 'running' | 'attention' | 'failed' | 'idle'
@@ -104,6 +121,7 @@ function describePending({ pendingChange, declineOnly }: AutomationRunView): str
 const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
   network: '网络中断',
   'insufficient-balance': '余额不足',
+  'model-unavailable': '这个模型暂时用不了，换一个模型试试' satisfies typeof CHAT_MODEL_UNAVAILABLE_MESSAGE,
   'ai-unavailable': '所选 AI 暂不可用',
   'ai-busy': '所选 AI 繁忙',
   'conversation-in-use': '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。',
@@ -215,7 +233,7 @@ export function resolveTaskLook({ title, content }: Pick<AutomationTaskView, 'ti
   return found ? { icon: found.icon, background: found.background } : { icon: 'calendar-clock', background: '#e4ecf6' }
 }
 
-/** 名单里没有的不顶替成别家，返回 undefined，界面上写“选择 AI”。 */
+/** 名单里没有的工具不顶替成别家。 */
 export function findAi(options: ReadonlyArray<AutomationAiOption>, providerId: string): AutomationAiOption | undefined {
   return options.find((option) => option.providerId === providerId)
 }
@@ -281,9 +299,36 @@ export function describeWaiting(platform: DesktopPlatform | undefined, providerI
   return `在 Windows 上，${providerId === 'codex' ? '读取文件' : '修改文件'}、运行命令前会先询问，无人确认时会停下等待。`
 }
 
+// 自动任务只收到主进程给客户的提示。只有明确说要安装或重装的工具才引导安装。
+function describeUnavailableAi({ displayName, unavailableReason }: AutomationAiOption) {
+  const reason = unavailableReason?.trim().replace(/。$/, '') || '暂不可用'
+  if (reason === '未安装' || reason.includes('尚未安装')) {
+    const detail = reason.includes('缺少运行文件') ? '未安装或缺少运行文件' : '未安装'
+    return { action: 'install', text: `${displayName} ${detail}` }
+  }
+  if (reason.startsWith('请在星芒里重新安装')) {
+    return { action: 'reinstall', text: `${displayName} 需要重新安装` }
+  }
+  const noModel = reason === '当前账号没有可供这个工具使用的模型' || reason === '当前账号与这个工具没有共同可用的模型'
+  return { action: null, text: `${displayName} ${noModel ? '在当前账号下没有可用模型' : reason}` }
+}
+
 /** 不能保存、不能试运行时，提示客户缺什么。 */
-export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai'; text: string } | null {
+export function findDraftProblem(draft: AutomationTaskDraft, options: ReadonlyArray<AutomationAiOption>): { field: 'content' | 'ai' | 'install' | 'tools'; text: string } | null {
   if (!draft.content.trim()) return { field: 'content', text: '请输入任务内容' }
+  if (!options.length) return { field: 'ai', text: '暂时没有可用的 AI，请稍后重试' }
+  if (!options.some(({ available }) => available)) {
+    const problems = options.map(describeUnavailableAi)
+    if (problems.every(({ action }) => action === 'install')) {
+      const names = options.map(({ displayName }) => displayName)
+      const tools = names.length === 1 ? names[0] : `${names.slice(0, -1).join('、')} 或 ${names.at(-1)} 中的一个`
+      return { field: 'install', text: `请先安装 ${tools}` }
+    }
+    return {
+      field: problems.some(({ action }) => action !== null) ? 'install' : 'tools',
+      text: problems.map(({ text }) => text).join('\n'),
+    }
+  }
   const ai = findAi(options, draft.providerId)
   if (!ai) return { field: 'ai', text: '请选择 AI' }
   if (!ai.available) return { field: 'ai', text: ai.unavailableReason ?? `${ai.displayName} 暂不可用` }

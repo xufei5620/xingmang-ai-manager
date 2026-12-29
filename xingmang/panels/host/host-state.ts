@@ -12,6 +12,7 @@ import type {
   UiSiteId,
 } from '../../core/index'
 import type { UiDomainApis, UiRequestedPage, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
+import { diagnosisRequest } from './page-request'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -207,8 +208,9 @@ export interface HostSessionFollower {
 export interface MountHostSessionOptions {
   readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
   readonly chat?: HostSessionFollower
-  /** 托盘、系统通知点了要打开某一页。 */
-  readonly onPageRequested?: (page: UiRequestedPage) => void
+  /** 托盘、系统通知点了要打开某一页。需要确认离开的，等真的打开才调用第二个参数。 */
+  readonly onPageRequested?: (page: UiRequestedPage, onOpened?: () => void, source?: 'notification') => void
+  readonly onNotificationAccountMismatch?: () => void
   readonly scheduleReadyFrame?: (callback: () => void) => () => void
 }
 
@@ -362,7 +364,12 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
   const unsubscribes = [
     bridge.window.subscribe((event) => {
       if (event.type === 'page-requested') {
-        options.onPageRequested?.(event.page)
+        // 不能预先留下「查看原因」：可能还在登录，也可能客户要继续编辑。
+        options.onPageRequested?.(event.page, event.page === 'help' ? () => diagnosisRequest.ask(true) : undefined, event.source)
+        return
+      }
+      if (event.type === 'notification-account-mismatch') {
+        options.onNotificationAccountMismatch?.()
         return
       }
       windowUpdatedByEvent = true

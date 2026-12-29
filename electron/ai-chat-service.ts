@@ -11,7 +11,8 @@ import { chatKeyQuotaExhaustedMessage } from './account-key-quota'
 import { ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from './chat-credential-coordinator'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
-import { classifyRelayQuotaFailure, classifySub2apiBillingFailure, extractRelayErrorDetail, relayQuotaFailureMessages, type RelayQuotaFailure } from './relay-quota-failure'
+import { extractRelayErrorDetail } from './relay-quota-failure'
+import { resolveAiRequestQuota, type AiRequestQuota } from './ai-request-quota'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import type { AiRelayBillingObserver } from './ai-operation-progress'
@@ -158,11 +159,11 @@ export interface CompleteAiChatOnceInput {
 export class AiChatOnceError extends Error {
   readonly code: AiChatStreamErrorCode
   readonly answered: boolean
-  readonly quota: RelayQuotaFailure | null
+  readonly quota: AiRequestQuota | null
   /** 对方说这把密钥、这个分组用不了这个型号：再发一次还是一样，要换一家或重读名单。 */
   readonly modelRefused: boolean
 
-  constructor(message: string, code: AiChatStreamErrorCode, answered: boolean, quota: RelayQuotaFailure | null, modelRefused = false) {
+  constructor(message: string, code: AiChatStreamErrorCode, answered: boolean, quota: AiRequestQuota | null, modelRefused = false) {
     super(message)
     this.name = 'AiChatOnceError'
     this.code = code
@@ -234,9 +235,9 @@ type ActiveRequest = {
 
 class StreamFailure extends Error {
   readonly code: AiChatStreamErrorCode
-  readonly quota: RelayQuotaFailure | null
+  readonly quota: AiRequestQuota | null
 
-  constructor(code: AiChatStreamErrorCode, message: string, quota: RelayQuotaFailure | null = null) {
+  constructor(code: AiChatStreamErrorCode, message: string, quota: AiRequestQuota | null = null) {
     super(message)
     this.name = 'StreamFailure'
     this.code = code
@@ -443,10 +444,8 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   if (isServiceUnavailableResponse({ status, json, headers })) {
     return new StreamFailure('service-unavailable', SAFE_ERROR_MESSAGES['service-unavailable'])
   }
-  // 历史账号站开流之前计费复查没过也是 403，原话那套认不出（#1240）。
-  const quota = classifyRelayQuotaFailure(status, detail)
-    ?? (backend === 'sub2api' && status === 403 ? classifySub2apiBillingFailure(payload) : null)
-  if (quota) return new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota], quota)
+  const quota = resolveAiRequestQuota(status, payload, backend)
+  if (quota) return new StreamFailure('upstream-http-error', quota.message, quota.kind)
   if (status === 401 || status === 403) {
     return new StreamFailure('upstream-http-error', '当前密钥无权使用所选模型或分组')
   }
@@ -609,9 +608,9 @@ class BoundedSseParser {
  * 结果一样（#1240 第2条）。只在历史账号站认，只认余额不足那一句，其余照旧。
  */
 function streamClosedFailure(parser: BoundedSseParser, backend: AiChatServiceOptions['backend']): StreamFailure {
-  const quota = backend === 'sub2api' ? classifySub2apiBillingFailure(parser.bareJson()) : null
+  const quota = backend === 'sub2api' ? resolveAiRequestQuota(200, parser.bareJson(), backend) : null
   return quota
-    ? new StreamFailure('upstream-http-error', relayQuotaFailureMessages[quota], quota)
+    ? new StreamFailure('upstream-http-error', quota.message, quota.kind)
     : new StreamFailure('stream-closed', SAFE_ERROR_MESSAGES['stream-closed'])
 }
 
@@ -635,8 +634,8 @@ function parsedDelta(data: string, backend: AiChatServiceOptions['backend']): Pa
   }
   const record = payload as Record<string, unknown>
   if (record.error !== undefined || record.type === 'error' || record.type === 'upstream_error') {
-    const quota = backend === 'sub2api' ? classifySub2apiBillingFailure(record) : null
-    throw new StreamFailure('upstream-http-error', quota ? relayQuotaFailureMessages[quota] : SAFE_ERROR_MESSAGES['upstream-http-error'], quota)
+    const quota = backend === 'sub2api' ? resolveAiRequestQuota(200, record, backend) : null
+    throw new StreamFailure('upstream-http-error', quota?.message ?? SAFE_ERROR_MESSAGES['upstream-http-error'], quota?.kind)
   }
   const choices = record.choices
   if (!Array.isArray(choices) || choices.length === 0) return { content: '', reasoning: '', finished: false, cutOff: null }

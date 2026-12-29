@@ -49,6 +49,7 @@ import {
   inspectProviderConfig,
   saveProviderConfig,
   switchProviderToOfficialAccount,
+  type AccountSwitchWrite,
   type CodexWorkspacePermissionStatus,
   type CodexWorkspacePermissionWriteResult,
   type NativeConfigSaveMode,
@@ -149,7 +150,7 @@ import {
   scanReuseMs,
 } from './system-service-context'
 import { createCliInstallService } from './cli-install-service'
-import { createConfigSaveService } from './config-save-service'
+import { createConfigSaveService, type AccountSave } from './config-save-service'
 import type { StandingInstructionsSaveResult } from './standing-instructions'
 import { createOfficialCredentialService, type RestoreConfigBackupInput } from './official-credential-service'
 import { createToolRouteFollowService } from './tool-route-follow-service'
@@ -487,9 +488,13 @@ export interface SystemService {
     payload: ConfigSavePayload,
     previewOnboarding: boolean,
     assertBeforeWrite?: () => void,
-    ownership?: { source: 'account'; automatic: boolean },
+    ownership?: AccountSave,
   ): Promise<ReturnType<typeof saveProviderConfig>>
-  switchToOfficialAccount(provider: ProviderId, mode?: ConfigSavePayload['mode']): ReturnType<typeof switchProviderToOfficialAccount> | Promise<ReturnType<typeof switchProviderToOfficialAccount>>
+  switchToOfficialAccount(
+    provider: ProviderId,
+    mode?: ConfigSavePayload['mode'],
+    switchWrite?: AccountSwitchWrite,
+  ): ReturnType<typeof switchProviderToOfficialAccount> | Promise<ReturnType<typeof switchProviderToOfficialAccount>>
   /** 「验证密钥」：替客户问一次 DeepSeek 这把密钥能不能用（deepseek-key-check.ts）。可选 = 旧实现不提供。 */
   checkCodexDeepSeekKey?(apiKey: string): Promise<DeepSeekKeyCheckResult>
   /** Codex 改用 DeepSeek 开放平台来源（客户自带的 DeepSeek 密钥）。可选 = 旧实现不提供。 */
@@ -500,7 +505,7 @@ export interface SystemService {
    */
   relayModelBeforeOfficial?(provider: ProviderId): string | null
   /** 切换失败回滚时把「是否选了官方账号」这个记号恢复成切换前的值；可选 = 旧实现不提供。 */
-  setOfficialSourcePreference?(provider: ProviderId, official: boolean): Promise<void>
+  setOfficialSourcePreference?(provider: ProviderId, official: boolean, mode?: 'sync' | 'restore'): Promise<void>
   /** 把切到当前账号时挪开的官方凭据放回原处；可选 = 旧实现不提供。 */
   restoreOfficialCredentials?(provider: ProviderId): Promise<void>
   /** 这台电脑上是否已有这个 CLI 的官方登录，null = 看不出来；可选 = 旧实现不提供。 */
@@ -1622,7 +1627,7 @@ export function createSystemService(
     saveStandingInstructions,
     autoRepairStaleCliHooks,
     restoreCliHooksRemovedByUninstall,
-    switchToOfficialAccount: (provider, mode) => changingTools(switchToOfficialAccount(provider, mode)),
+    switchToOfficialAccount: (provider, mode, switchWrite) => changingTools(switchToOfficialAccount(provider, mode, switchWrite)),
     relayModelBeforeOfficial,
     setOfficialSourcePreference,
     restoreOfficialCredentials,

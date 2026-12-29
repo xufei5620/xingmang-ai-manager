@@ -34,6 +34,8 @@ function installFakeBridge() {
     { deviceSessionId: 'other', current: false, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', lastActiveAt: new Date().toISOString() },
   ]
   let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
+  // 跟主程序一样：等着验证码的时候退出才有话说，平常从登录页回来不弹这一句。
+  let waitingForCode = false
   let offline = setup.offline ?? false
   const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { userId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
   let signedOut = setup.signedOut ?? false
@@ -102,14 +104,19 @@ function installFakeBridge() {
       }),
       updateDisplayName: record('rename', async (input) => { displayName = input.displayName; return ok(profile()) }),
       sendPasswordResetCode: record('sendResetMail', async () => ok({ sent: true, cooldownSeconds: 60, customerMessage: '' })),
-      resetPassword: record('resetPassword', async () => ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' })),
+      resetPassword: record('resetPassword', async () => { waitingForCode = true; return ok({ status: 'needs-two-factor', expiresAt: new Date(Date.now() + 300000).toISOString(), customerMessage: '请输入验证器中的最新验证码。' }) }),
       submitTwoFactorCode: record('submitCode', async ({ twoFactorCode }) => {
         if (twoFactorCode !== '123456') return fail('TWO_FACTOR_INVALID_CODE', '验证码不正确')
+        waitingForCode = false
         if (!setup.newPasswordRefused) return ok(session())
         pendingNewPasswordSetup = true
         return fail('SERVER_ERROR', '已登录，但新密码没有设置成功。')
       }),
-      cancelTwoFactorLogin: record('cancelCode', async () => ok({ cancelled: true, customerMessage: '原密码已失效，新密码还没有设置成功。' })),
+      cancelTwoFactorLogin: record('cancelCode', async () => {
+        const left = waitingForCode
+        waitingForCode = false
+        return ok({ cancelled: true, ...(left && { customerMessage: '原密码已失效，新密码还没有设置成功。' }) })
+      }),
       copyResetTemporaryPassword: record('copyTemporary', async () => ok({ copied: true })),
       changePassword: record('changePassword', async ({ currentPassword, useResetTemporaryCredential }) => useResetTemporaryCredential || currentPassword === 'old-password' ? ok({ changed: true, requiresRelogin: false, sessionRevision: 1, customerMessage: '密码已修改。' }) : fail('INVALID_CREDENTIALS', '当前密码不正确。')),
       listSavedAccounts: async () => setup.keychainRefused && signedOut ? keychainRefused : ok(savedAccounts),
@@ -122,7 +129,7 @@ function installFakeBridge() {
         if (setup.loginProblem) return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '登录失败', problemCode: 'P05-app-net', retryable: true } }
         if (setup.keychainRefused) return keychainRefused
         if (setup.requireTwoFactor) return ok({ status: 'two-factor-required', expiresAt: '', customerMessage: '' })
-        if (!signedOut) return ok({ status: 'needs-two-factor' })
+        if (!signedOut) { waitingForCode = true; return ok({ status: 'needs-two-factor' }) }
         signedOut = false
         emit('account', { type: 'session-changed', sessionRevision: 1, session: session() })
         return ok({ status: 'authenticated', session: session() })
@@ -201,7 +208,13 @@ function installFakeBridge() {
             setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited, status: setup.exhaustedKey ? 'disabled' : item.status } : item))
             return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
           }),
-          listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
+          listModelScopes: record('listModelScopes', async () => {
+            if (setup.scopesOffline) {
+              setup.scopesOffline = false
+              return fail('UNAVAILABLE', '网络已断开，请检查网络连接。')
+            }
+            return ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }])
+          }),
           create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
           remove: record('removeAccess', async ({ entryId }) => {
@@ -1025,6 +1038,35 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '保存' }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 1e-8 }]])
+  })
+
+  check('a failed model scope lookup can be retried without submitting or clearing the form', async (page) => {
+    await openSettings(page, { scopesOffline: true }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    const name = dialog.getByRole('textbox', { name: '名称' })
+    await name.fill('翻译软件')
+    const period = dialog.getByRole('radio', { name: '90 天' })
+    await period.click()
+    const create = dialog.getByRole('button', { name: '创建' })
+    assert.equal(await create.isDisabled(), true)
+    assert.equal(await dialog.locator('.settings-key-choice').getByRole('alert').innerText(), '网络已断开，请检查网络连接。')
+    await dialog.getByRole('button', { name: '重新读取' }).click()
+    await dialog.getByRole('radio', { name: '全部模型' }).waitFor()
+    assert.equal(await name.inputValue(), '翻译软件')
+    assert.equal(await period.isChecked(), true)
+    assert.equal(await create.isEnabled(), true)
+    assert.equal((await called(page, 'listModelScopes')).length, 2)
+    assert.deepEqual(await called(page, 'createAccess'), [])
+  })
+
+  check('an empty scope list is a successful read and cannot be submitted', async (page) => {
+    await openSettings(page, { scopes: [] }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    await dialog.getByText('暂无可用模型').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '重新读取' }).count(), 0)
+    assert.equal(await dialog.getByRole('button', { name: '创建' }).isDisabled(), true)
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {
@@ -1993,6 +2035,135 @@ export default function register({ check, open, visit }) {
     await page.locator('.composer').waitFor()
     await page.mouse.click(...point)
     await page.waitForFunction(() => { const element = document.querySelector('.composer textarea, .composer [contenteditable]'); return (element.value ?? element.textContent) !== '' })
+  })
+
+  const requestPage = (page, target) => page.evaluate((wanted) => window.fakeHost.emit('window', { type: 'page-requested', page: wanted, source: 'notification' }), target)
+
+  check('a tray update leaves an unfinished nickname alone but an update notification waits for confirmation', async (page) => {
+    await openSettings(page, notificationSetup)
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    const name = settings(page).getByRole('textbox', { name: '昵称' })
+    await name.fill('先编辑')
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    await settle(page)
+    assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).count(), 0)
+    assert.equal(await name.inputValue(), '先编辑')
+    await settings(page).getByRole('button', { name: '取消', exact: true }).click()
+    await askToClose(page, 'before-system-update')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await requestPage(page, 'updates')
+    await settle(page)
+    const checkUpdates = settings(page).getByRole('button', { name: '检查更新' })
+    assert.equal(await checkUpdates.count(), 0)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+    await checkUpdates.waitFor({ timeout: 5000 })
+  })
+
+  check('a page notification waits for the close dialog before asking about an unfinished nickname', async (page) => {
+    await openSettings(page, notificationSetup)
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    const name = settings(page).getByRole('textbox', { name: '昵称' })
+    await name.fill('还没改完')
+    await askToClose(page, 'before-notification')
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    await closing.waitFor()
+    await requestPage(page, 'home')
+    await settle(page)
+    assert.equal(await question.count(), 0)
+    assert.equal(await closing.count(), 1)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+    await question.getByText('昵称还没保存，现在离开就没了。').waitFor({ timeout: 5000 })
+    await question.getByRole('button', { name: '继续编辑' }).click()
+    await settle(page)
+    assert.equal(await name.inputValue(), '还没改完')
+    assert.equal(await question.count(), 0)
+    await settings(page).getByRole('button', { name: '取消', exact: true }).click()
+    await name.waitFor({ state: 'detached' })
+  })
+
+  check('a system notification closes the search panel before showing the destination', async (page) => {
+    await openHost(page)
+    await page.getByRole('button', { name: '搜索' }).first().click()
+    const search = page.getByRole('dialog', { name: '搜索' })
+    await search.waitFor()
+    await requestPage(page, 'updates')
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    assert.equal(await search.count(), 0)
+  })
+
+  check('a page notification held by a simultaneous close question expires with the account', async (page) => {
+    await openHost(page, notificationSetup)
+    await page.evaluate(() => {
+      window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: 'together', runningTaskCount: 1 })
+      window.fakeHost.emit('window', { type: 'page-requested', page: 'updates', source: 'notification' })
+    })
+    const closing = page.getByRole('dialog', { name: '关闭窗口' })
+    await closing.waitFor()
+    await settle(page)
+    assert.equal(await settings(page).count(), 0)
+    await page.evaluate(async () => {
+      const session = (await window.xingmangUi.account.getSession()).data
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...session, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await settle(page)
+    await page.keyboard.press('Escape')
+    await closing.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    await settle(page)
+    assert.equal(await settings(page).count(), 0)
+  })
+
+  check('a system notification waits for the settings draft and cannot replace a pending question', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    const name = settings(page).getByRole('textbox', { name: '昵称' })
+    await name.fill('留在这里的名字')
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    await requestPage(page, 'updates')
+    await question.or(settings(page).getByRole('button', { name: '检查更新' })).first().waitFor()
+    assert.equal(await question.count(), 1)
+    await question.getByRole('button', { name: '继续编辑' }).click()
+    assert.equal(await name.inputValue(), '留在这里的名字')
+    await requestPage(page, 'updates')
+    await question.waitFor()
+    await requestPage(page, 'home')
+    await readTheQuestion(page)
+    await question.getByRole('button', { name: '不保存' }).click()
+    await settings(page).getByRole('button', { name: '检查更新' }).waitFor()
+    await settings(page).getByRole('button', { name: /账号资料/ }).click()
+    await settings(page).getByText('demo@example.com').waitFor()
+    assert.equal(await name.count(), 0)
+    await settings(page).getByRole('button', { name: '修改昵称' }).click()
+    await requestPage(page, 'home')
+    await question.or(settings(page)).first().waitFor({ state: 'detached' })
+    assert.equal(await question.count(), 0)
+  })
+
+  check('a system notification does not change the page behind the account login', async (page) => {
+    await openHost(page)
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /old/ }).click()
+    const back = page.getByRole('button', { name: '返回 示例' })
+    await back.waitFor()
+    await requestPage(page, 'updates')
+    await back.click()
+    await page.locator('.composer').waitFor()
+    assert.equal(await settings(page).count(), 0)
+  })
+
+  check('a system notification for another account only shows a notice', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'notification-account-mismatch' }))
+    await page.getByText('这是另一个账号的消息', { exact: true }).waitFor()
+    assert.equal(await settings(page).count(), 0)
+    assert.equal(await page.locator('.composer').count(), 1)
   })
 
   check('the tray opens the settings of this computer before anyone signs in', async (page) => {

@@ -54,6 +54,39 @@ export default function register({ check, open }) {
     assert.equal(await cell(page, 'chat-1').getByText('之前的内容暂时无法显示').count(), 0)
   })
 
+  check('coding: refresh populated changes on request, on approval and on returning to the window', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await say(page, 'chat-1', '修改首页')
+    await page.locator('.code-bar').getByRole('button', { name: '改动' }).click()
+    const panel = page.getByRole('region', { name: '改动' })
+    await panel.getByRole('option', { name: /首页\.tsx/ }).waitFor()
+    await page.evaluate(() => window.codeHost.setChanges(['手动刷新.txt']))
+    const reload = panel.getByRole('button', { name: '重新读取' })
+    assert.equal(await reload.count(), 1)
+    await reload.click()
+    await panel.getByRole('option', { name: /手动刷新/ }).waitFor()
+    assert.equal(await panel.getByRole('option', { name: /首页\.tsx/ }).count(), 0)
+    await page.evaluate(() => {
+      window.codeHost.setChanges(['确认前.txt'])
+      window.codeHost.ask('chat-1')
+    })
+    await panel.getByRole('option', { name: /确认前/ }).waitFor()
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.codeHost.setChanges(['外部保存.txt'])
+      window.dispatchEvent(new Event('focus'))
+    })
+    await panel.getByRole('option', { name: /外部保存/ }).waitFor()
+    await page.evaluate(() => {
+      window.codeHost.setChanges([])
+      window.codeHost.finish('chat-1')
+    })
+    await panel.getByText('暂无改动').waitFor()
+    assert.equal(await panel.getByRole('option').count(), 0)
+  })
+
   check('conversation: a second quick click never sends the words still being written, nor stops what was just sent', async (page) => {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()
@@ -62,8 +95,27 @@ export default function register({ check, open }) {
     const send = cell(page, 'chat-1').getByRole('button', { name: '发送', exact: true })
     const stop = cell(page, 'chat-1').getByRole('button', { name: '停止', exact: true })
     const sent = () => page.evaluate(() => window.codeHost.sent.map(({ text }) => text))
+    // 没点中、点中了没发、发了没记上，断言里看着都是空的。按到了哪儿、那一刻按钮什么样一起写进报错。
+    await page.evaluate(() => {
+      window.presses = []
+      for (const type of ['mousedown', 'mouseup', 'click']) {
+        window.addEventListener(type, ({ target, clientX, clientY }) => {
+          const button = document.querySelector('[data-window-id="chat-1"] .composer-send')
+          const { left, top, right, bottom } = button.getBoundingClientRect()
+          window.presses.push({
+            type, at: [clientX, clientY], hit: target.closest('button')?.getAttribute('aria-label') ?? target.className,
+            button: [left, top, right, bottom].map(Math.round), disabled: button.disabled,
+            text: document.querySelector('[data-window-id="chat-1"] textarea').value,
+          })
+        }, true)
+      }
+    })
+    const pressed = () => page.evaluate(() => JSON.stringify({ sent: window.codeHost.sent, presses: window.presses }))
     // 从头到尾鼠标不动：两个按钮就在同一个位置。
     async function clickTwice(button, gap) {
+      // 新开的那一格有一小段展开动画，按钮跟着挪十几个像素。等它停下再量，不照半路上的位置点。
+      await button.evaluate((element) => Promise.all(document.getAnimations()
+        .filter(({ effect }) => effect?.target?.contains(element)).map(({ finished }) => finished)))
       const box = await button.boundingBox()
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
       await page.mouse.down()
@@ -76,6 +128,7 @@ export default function register({ check, open }) {
 
     await input.fill('第一句')
     await clickTwice(send, 250)
+    if ((await sent()).length !== 1) assert.fail(`点了两下「发送」，应该正好发出一句：${await pressed()}`)
     assert.deepEqual(await sent(), ['第一句'])
     assert.equal(await stop.count(), 1, '刚发出去的被自己停掉了')
 

@@ -42,6 +42,11 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '编辑' }).click()
     assert.equal(await page.locator('.settings-sub textarea').inputValue(), '先给结论')
     await page.getByRole('button', { name: '取消' }).click()
+    assert.equal(await page.getByText('有未保存的修改').count(), 1)
+    await page.getByRole('button', { name: '编辑' }).click()
+    assert.equal(await page.locator('.settings-sub textarea').inputValue(), '先给结论')
+    await page.getByRole('dialog', { name: '自定义指令' }).getByRole('button', { name: '保存', exact: true }).click()
+    await page.locator('.settings-sub textarea').waitFor({ state: 'detached' })
     assert.equal(await page.getByText('有未保存的修改').count(), 0)
   })
 

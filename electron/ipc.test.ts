@@ -6,6 +6,7 @@ import type { SystemService, SystemSnapshot, ToolRouteAccountHooks } from './sys
 import type { UpdaterService } from './updater'
 import { mergeAppSettings, type AppSettings, type AppSettingsUpdate } from './app-settings'
 import type { NativeConfigSaveResult } from './config-files'
+import * as configFilesContext from './config-files-context'
 import type { ConnectionCheckResult } from './connection-check'
 import type { DiagnosticFixKind } from './diagnostic-fixes'
 import { createNewApiClient, NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
@@ -9672,6 +9673,85 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         trustedEvent(), 'codex', 'account',
       )
 
+      it.runIf(process.platform === 'win32').each([
+        ['config.toml', 'official'], ['auth.json', 'account'],
+      ] as const)('rejects read-only %s in the configured Codex home before switching to %s', async (name, target) => {
+        const userHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-switch-preflight-')))
+        const codexHome = path.join(userHome, 'custom-codex')
+        const file = path.join(codexHome, name)
+        try {
+          fs.mkdirSync(codexHome)
+          fs.writeFileSync(file, name === 'auth.json' ? '{}' : 'model = "custom"')
+          fs.chmodSync(file, 0o444)
+          const options = { ...sourceSwitchOptions(), providerRoots: { userHome, codexHome } }
+          const { service, accountService } = setup(accountKey({}), undefined, true, options)
+          const handler = electronMocks.handlers.get('config:switch-account-source')!
+
+          await expect(handler(trustedEvent(), 'codex', target)).rejects.toThrow(/该文件已被设为只读.*原配置未改动.*取消只读/)
+          expect(options.backupStore!.create).not.toHaveBeenCalled()
+          expect(options.backupStore!.restore).not.toHaveBeenCalled()
+          expect(service.saveConfig).not.toHaveBeenCalled()
+          expect(service.switchToOfficialAccount).not.toHaveBeenCalled()
+          expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+
+          fs.chmodSync(file, 0o600)
+          await expect(handler(trustedEvent(), 'codex', target)).resolves.toMatchObject({ target })
+          expect(options.backupStore!.create).toHaveBeenCalledOnce()
+        } finally {
+          if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
+          fs.rmSync(userHome, { recursive: true, force: true })
+        }
+      })
+
+      it('blocks an admin-owned directory only when the tool cannot replace files in it', async () => {
+        const userHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-switch-owner-')))
+        const codexHome = path.join(userHome, 'custom-codex')
+        const blocker = vi.spyOn(configFilesContext, 'resolveConfigWriteBlocker').mockReturnValue('adminOwned')
+        const access = vi.spyOn(fs, 'accessSync')
+        try {
+          fs.mkdirSync(codexHome)
+          const options = { ...sourceSwitchOptions(), providerRoots: { userHome, codexHome } }
+          setup(accountKey({}), undefined, true, options)
+          access.mockImplementationOnce(() => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) })
+          await expect(switchCodexToAccount()).rejects.toThrow(/管理员所有.*原配置未改动.*写入权限/)
+          expect(options.backupStore!.create).not.toHaveBeenCalled()
+          expect(access).toHaveBeenCalledWith(codexHome, fs.constants.W_OK | fs.constants.X_OK)
+
+          await expect(switchCodexToAccount()).resolves.toMatchObject({ target: 'account' })
+          expect(options.backupStore!.create).toHaveBeenCalledOnce()
+        } finally {
+          access.mockRestore()
+          blocker.mockRestore()
+          fs.rmSync(userHome, { recursive: true, force: true })
+        }
+      })
+
+      it.each(['fetchAvailableModels', 'saveConfig'] as const)(
+        'treats a service outage in %s as untouched only before entering the writer', async (step) => {
+          const options = sourceSwitchOptions()
+          const { service } = setup(accountKey({}), undefined, true, options)
+          service.restoreOfficialCredentials = vi.fn(async () => undefined)
+          service.setOfficialSourcePreference = vi.fn(async () => undefined)
+          vi.mocked(service[step]).mockRejectedValueOnce(new RealmAccountError('UNAVAILABLE'))
+          const saving = step === 'saveConfig'
+
+          await expect(switchCodexToAccount()).rejects.toThrow(saving ? '已恢复到切换前的配置' : '原配置未改动')
+          expect(service.saveConfig).toHaveBeenCalledTimes(saving ? 1 : 0)
+          expect(options.backupStore!.restore).toHaveBeenCalledTimes(saving ? 1 : 0)
+          expect(service.restoreOfficialCredentials).toHaveBeenCalledTimes(saving ? 1 : 0)
+          expect(service.setOfficialSourcePreference).toHaveBeenCalledTimes(saving ? 1 : 0)
+        },
+      )
+
+      it('does not restore over the original files when model selection failed before saving', async () => {
+        const options = sourceSwitchOptions()
+        const { service } = setup(accountKey({}), undefined, true, options)
+        vi.mocked(service.fetchAvailableModels).mockResolvedValue([])
+        await expect(switchCodexToAccount()).rejects.toThrow(/原配置未改动/)
+        expect(service.saveConfig).not.toHaveBeenCalled()
+        expect(options.backupStore!.restore).not.toHaveBeenCalled()
+      })
+
       it('inherits revoked key limits when switching the tool to the current account', async () => {
         const { accountService, service } = setup(accountKey({}), undefined, true, sourceSwitchOptions())
         await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
@@ -9707,6 +9787,19 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
             { source: 'account', automatic: false },
           )
         }
+      })
+
+      it.each([
+        ['codex', { codexAuthBroken: true }],
+        ['claude', { configBroken: true }],
+        ['grok', { grokModelIncomplete: true }],
+      ] as const)('backs up before repairing %s for an explicit switch to official', async (provider, config) => {
+        const options = sourceSwitchOptions()
+        const { service } = setup(accountKey({}), undefined, false, options)
+        vi.mocked(service.getConfig).mockReturnValue({ workspace: '', providers: { [provider]: config } } as never)
+        await electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), provider, 'official')
+        expect(service.switchToOfficialAccount).toHaveBeenCalledWith(provider, 'repair')
+        expect(vi.mocked(options.backupStore!.create).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(service.switchToOfficialAccount).mock.invocationCallOrder[0])
       })
 
       it.each(['account', 'official'] as const)('chooses repair only for a broken Grok config when switching to %s', async (target) => {

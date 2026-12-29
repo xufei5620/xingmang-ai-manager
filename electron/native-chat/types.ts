@@ -1085,7 +1085,7 @@ export function describeChatQuota(
   return quotaFailure({ code: 'MODEL_TEMPORARILY_UNAVAILABLE' })
 }
 
-function pointsUpstream(text: string, payload: unknown): boolean {
+export function pointsUpstream(text: string, payload: unknown): boolean {
   const marker = /上游|渠道|供应商|服务商|(?:^|[^a-z0-9])(?:upstream|provider|channel)s?(?:[^a-z0-9]|$)/i
   if (marker.test(text)) return true
   // The outer error type can contradict an otherwise exact nested refusal.

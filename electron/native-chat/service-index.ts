@@ -155,7 +155,7 @@ export function createNativeChatIndexStore(dataDirectory: string): NativeChatInd
   // Moving, never deleting: whatever is in there may still be of use to
   // somebody. A new list has new conversation numbers, so nothing that was
   // sent under an old one can be sent again by mistake.
-  function reset(lease: UiAccountLease): Promise<boolean> {
+  function reset(lease: UiAccountLease, beforeReset?: () => Promise<void>): Promise<boolean> {
     const { owner, file } = locate(lease)
     return enqueue(file, () => storage(async () => {
       try {
@@ -164,6 +164,8 @@ export function createNativeChatIndexStore(dataDirectory: string): NativeChatInd
       } catch (error) {
         if (!(error instanceof NativeChatIndexError) || (error.code !== 'invalid' && error.code !== 'limit')) throw error
       }
+      // A queued reader must never see an empty index before its old drafts are protected.
+      await beforeReset?.()
       assertPrivatePath(file)
       const suffix = '.unreadable-' + Date.now()
       // The backup goes first. Stopping halfway then leaves a file that still

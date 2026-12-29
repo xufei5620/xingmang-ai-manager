@@ -3,9 +3,9 @@ import { inspectAiImage, parseBase64Image } from '../ai-asset-store'
 import type { ImageResolution } from '../ai-chat-protocol'
 import type { AiOperationStartedObserver } from '../ai-operation-lifecycle'
 import { createAiImageService, type AiImageAssetWriter, type AiImageEditMask, type GeneratedAiAsset } from '../ai-image-service'
+import { AiRequestQuotaError } from '../ai-request-quota'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { GenerationNotSubmitted, type GenerationReply, type GenerationSendContext } from '../generation-desk'
-import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import { maximumPictureBytes } from './canvas-library'
 
 export interface CanvasPictureRequest {
@@ -52,9 +52,11 @@ export function sourceId(bytes: Buffer, index: number): string {
   return createHash('sha256').update(`${index}:`).update(bytes).digest('base64url')
 }
 
-/** 服务端明确说了不行的那一次，按它的话分成界面上的几种画面。 */
-export function buildRefusedOutcome(message: string): Required<CanvasPictureOutcome> {
-  const kind = matchRelayQuotaFailureMessage(message) === 'balance' ? 'insufficient-balance' : message.includes('安全审核') ? 'rejected' : 'other'
+/** 图片和视频共用。提示里出现充值字样，不能证明是本站的钱包拒单。 */
+export function buildRefusedOutcome(error: unknown): Required<CanvasPictureOutcome> {
+  const message = error instanceof Error ? error.message : String(error)
+  const kind = error instanceof AiRequestQuotaError && error.quota === 'balance'
+    ? 'insufficient-balance' : message.includes('安全审核') ? 'rejected' : 'other'
   return { reply: { kind: 'failed', reason: message }, failure: { kind, message } }
 }
 
@@ -131,13 +133,12 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
       } else await service.generate(senderId, input, progress)
       return { reply: { kind: 'content', files } }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (!dispatched) throw new GenerationNotSubmitted(message)
+      if (!dispatched) throw new GenerationNotSubmitted(error instanceof Error ? error.message : String(error))
       // 图已经拿到一部分、或者拿到了下载地址：钱已经扣了，先把有的收好。
       if (files.length) return { reply: { kind: 'content', files } }
       if (link) return { reply: { kind: 'link', url: link } }
       // 服务端明明白白说了不行。有没有扣费要看用量明细，这里不替它说。
-      if (status >= 400 && status < 500) return buildRefusedOutcome(message)
+      if (status >= 400 && status < 500) return buildRefusedOutcome(error)
       throw error
     } finally {
       context.signal.removeEventListener('abort', stop)

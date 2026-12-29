@@ -5,11 +5,12 @@ import type { UnattendedRateLimiter } from '../automations/unattended-rate-limit
 import { matchNetworkFailureMessage } from '../network-failure'
 import type { RealmAccountOwner } from '../realm-account'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { UnattendedModelError, type UnattendedModelClient } from '../unattended-model/client'
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { invalid } from './bot-input'
-import { archiveTidy, botLimits, pushHistory, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
+import { archiveTidy, botLimits, pushHistory, subscriptionStopDetail, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
 import type { BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
@@ -366,12 +367,15 @@ export function createBotSession(options: BotSessionOptions) {
     }
   }
 
-  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string } {
+  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string; detail?: string } {
     if (active.tooLong) return { stopReason: 'ran-too-long', step: '运行', summary: '运行满 1 小时' }
     if (error instanceof UnattendedModelError) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
       if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
-      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
+      if (error.reason === 'subscription-limit') {
+        return { stopReason: 'subscription-limit', step: '请求 AI', summary: '订阅额度暂不可用', detail: subscriptionStopDetail }
+      }
+      if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: CHAT_MODEL_UNAVAILABLE_MESSAGE }
       return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
     }
     if (error instanceof BotStepError) return { stopReason: error.reason === 'folder-unavailable' ? 'folder-unavailable' : null, step: error.step, summary: error.message }
@@ -382,7 +386,7 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   function recordFailure(entry: Entry, active: ActiveWork, error: unknown, handedOver: boolean): Promise<void> {
-    const { stopReason, step, summary } = classifyFailure(active, error, handedOver)
+    const { stopReason, step, summary, detail } = classifyFailure(active, error, handedOver)
     return update(entry, (bot) => {
       const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
       const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
@@ -390,10 +394,11 @@ export function createBotSession(options: BotSessionOptions) {
       if (bot.draft) return failDraft(bot, bot.draft, stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary)
       const rewound = stopReason === null ? rewindAnswer(bot) : null
       if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
-      // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
-      const keepsRun = reason === 'insufficient-balance' || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
+      // 额度恢复后点继续，仍用上次确认过的材料。
+      const keepsRun = reason === 'insufficient-balance' || reason === 'subscription-limit'
+        || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
       return {
-        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : null,
+        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : detail ?? null,
         failures: stopReason === null ? { step, count } : bot.failures,
         last: describeRun(bot, run, 'failed', summary),
         run: keepsRun ? run : null, question: null,
@@ -585,6 +590,7 @@ export function createBotSession(options: BotSessionOptions) {
       }
     },
     wake: (): void => scheduler.wake(),
+    resumed: (): void => scheduler.resumed(),
     list: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.removedAt === null && !bot.draft),
     drafts: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.draft !== null),
     peek: (botId: string): LiveBot | undefined => entries.get(botId),

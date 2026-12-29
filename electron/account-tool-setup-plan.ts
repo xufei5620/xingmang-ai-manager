@@ -15,6 +15,7 @@ export type ToolKeySource = 'account' | 'manual' | 'deepseek' | 'official' | 'un
  * 没有证据证明是星芒写的，一律当客户自己的，绝不自动改（M1-04e 第 1 条）。
  */
 export function resolveToolKeySource(config: NativeConfigSummary, provider: ProviderId): ToolKeySource {
+  if (config.configReadFailed || configRepairIssue(config)) return 'unknown'
   // Codex 用 ChatGPT 登录只改 auth.json。地址还指着当前账号的服务时是一份被改到一半的配置，不是官方账号。
   if (provider === 'codex' && config.codexAuthMode === 'chatgpt') {
     return config.actualBaseUrl && relayProviderBaseUrlMatches(provider, config.actualBaseUrl, config.baseUrl) ? 'changed' : 'official'
@@ -31,13 +32,16 @@ export function resolveToolKeySource(config: NativeConfigSummary, provider: Prov
   return 'missing'
 }
 
-function brokenConfig(config: NativeConfigSummary, provider: ProviderId): boolean {
-  return config.configBroken === true || (provider === 'codex' && (config.codexAuthBroken === true || config.codexProviderShadowed === true))
+/** 读不到不代表内容损坏，不能提供重建。缺一张模型表也不需要丢掉其他设置。 */
+export function configRepairIssue(config?: NativeConfigSummary): 'broken' | 'incomplete' | undefined {
+  if (!config || config.configReadFailed) return undefined
+  if (config.configBroken || config.codexAuthBroken) return 'broken'
+  return config.grokModelIncomplete ? 'incomplete' : undefined
 }
 
 /** 配置本身接得通：密钥、地址、型号都在，工具也读得了。不联网验证。 */
 export function toolConnectionConfigured(config: NativeConfigSummary, provider: ProviderId): boolean {
-  if (brokenConfig(config, provider)) return false
+  if (config.configReadFailed || configRepairIssue(config) || (provider === 'codex' && config.codexProviderShadowed)) return false
   const source = resolveToolKeySource(config, provider)
   if (source === 'official') return true
   if (source === 'deepseek') return Boolean(config.model.trim())
@@ -74,8 +78,9 @@ function planTool(input: ToolSetupPlanInput, provider: ActiveProviderId): ToolSe
   const install = input.installs[provider]
   if (install.detectionFailed) return 'detection-failed'
   if (!install.installed) return 'not-installed'
-  if (input.officialProviders.includes(provider)) return 'official'
   const config = input.configs[provider]
+  if (config.configReadFailed || configRepairIssue(config)) return 'unconfirmed'
+  if (input.officialProviders.includes(provider)) return 'official'
   const source = resolveToolKeySource(config, provider)
   switch (source) {
     case 'official': return 'official'
@@ -112,6 +117,8 @@ export function buildToolSetupPlan(input: ToolSetupPlanInput): ToolSetupPlan {
 }
 
 export interface ToolSetupAttention {
+  /** 客户自行配置的仍能打开；只有文件确实无法使用才阻止启动。 */
+  blockLaunch?: true
   /** 给客户看的一句话。 */
   reason: string
   /** retry：再试一次可能就好；confirm-key：要客户确认换新密钥；switch-source：要客户选账号来源；none：重试没用。 */
@@ -144,8 +151,20 @@ export function describeToolSetupFailure(message: string, provider: ActiveProvid
   return { reason: readableReason(safe) ? safe : genericFailure, action: 'retry' }
 }
 
+export const configReadFailure = { reason: '未能读取工具配置，请检查文件权限后重新检测。', action: 'retry', blockLaunch: true } as const
+
+export function configRepairAttention(config: NativeConfigSummary | undefined): ToolSetupAttention | null {
+  const issue = configRepairIssue(config)
+  if (!issue) return null
+  const problem = issue === 'broken' ? '配置文件已损坏' : '配置中缺少默认模型的设置'
+  return { reason: `${problem}，请在「管理」中重新选择「账号来源」，先备份再修复。`, action: 'switch-source', blockLaunch: true }
+}
+
 /** 一轮做完以后，没接好的要给客户一句原因；接好的返回 null。 */
 export function describeToolSetupSkip(skip: ToolSetupSkip, config: NativeConfigSummary, provider: ActiveProviderId): ToolSetupAttention | null {
+  if (config.configReadFailed) return configReadFailure
+  const repair = configRepairAttention(config)
+  if (repair) return repair
   switch (skip) {
     case 'detection-failed': return { reason: '未能检测安装状态，请重新检测。', action: 'retry' }
     case 'not-installed': return { reason: '工具尚未安装。', action: 'none' }
@@ -162,6 +181,7 @@ export function describeToolSetupSkip(skip: ToolSetupSkip, config: NativeConfigS
 }
 
 export function verifyToolSetup(config: NativeConfigSummary, provider: ActiveProviderId): ToolSetupAttention | null {
+  if (config.configReadFailed) return configReadFailure
   return config.configurationOwnership === 'account' && toolConnectionConfigured(config, provider) ? null
     : { reason: '密钥写入后核对未通过，请重试。', action: 'retry' }
 }

@@ -356,6 +356,10 @@ export function accountBootstrapPlan(
       continue
     }
 
+    if (current.configReadFailed) {
+      skipped.push({ provider, reason: 'unknown', message: `未能读取 ${nameOf(provider)} 的配置，请检查文件权限后重新检测` })
+      continue
+    }
     const source = sourceFor(current, provider, storage)
     const official =
       explicitOfficial.has(provider) ||

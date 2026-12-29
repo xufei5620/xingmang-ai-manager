@@ -77,6 +77,34 @@ describe('teamwork page', () => {
     expect(render(teamworkSamples.planning)).not.toContain('重新生成')
   })
 
+  it('names the failed AI, gives the reason and only warns of a possible charge when flagged', () => {
+    const failed = { ...teamworkSamples.planFailed, startBlockedReason: '网络已断开，请检查网络。' }
+    const html = render(failed)
+    expect(html).toContain('DeepSeek 未能生成任务清单')
+    expect(html).toContain('网络已断开，请检查网络。')
+    expect(html).toContain('用 DeepSeek 重新生成')
+    expect(html).not.toContain('可能已扣费')
+    expect(render({ ...failed, planMayHaveCharged: false })).not.toContain('可能已扣费')
+    expect(render({ ...failed, planMayHaveCharged: true })).toContain('可能已扣费')
+    expect(render({ ...failed, phase: 'planning', planMayHaveCharged: true })).not.toContain('可能已扣费')
+  })
+
+  it('does not silently pick another AI when the failed one is unavailable', () => {
+    const failed = { ...teamworkSamples.planFailed, coordinatorId: 'antigravity', startBlockedReason: '这个模型用不了。' }
+    const html = render(failed)
+    expect(html).toContain('Antigravity 未能生成任务清单')
+    expect(html).toContain('选择 AI')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>重新生成<\/button>/)
+    expect(render({ ...failed, providers: [] })).toContain('当前没有可用的 AI')
+  })
+
+  it('requires a choice after a refusal even if the catalog still says the coordinator is ready', () => {
+    const html = render({ ...teamworkSamples.planFailed, coordinatorRejected: true })
+    expect(html).toContain('选择 AI')
+    expect(html).not.toContain('用 DeepSeek 重新生成')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>重新生成<\/button>/)
+  })
+
   it('shows exactly the choices it was given for a request', () => {
     const html = render(teamworkSamples.interrupted)
     expect(html).toContain('由 DeepSeek 继续')
@@ -95,6 +123,34 @@ describe('teamwork page', () => {
   it('keeps the result closed until everything is done', () => {
     expect(render(teamworkSamples.running)).toContain('title="完成后可查看"')
     expect(render(teamworkSamples.finished)).not.toContain('title="完成后可查看"')
+  })
+
+  it('offers undo after stopping without resuming or claiming completion', () => {
+    const { stopped, running, finished } = teamworkSamples
+    const html = render({ ...stopped, changes: finished.changes })
+    expect(html).toContain('已停止')
+    expect(html).toContain('继续</button>')
+    expect(html).toContain('撤销本次修改</button>')
+    expect(html).toContain('title="完成后可查看"')
+    expect(html).not.toContain('已保存到')
+    expect(html).not.toContain('设为 Bot')
+    expect(render({ ...stopped, changes: [] })).not.toContain('撤销本次修改</button>')
+    expect(render({ ...running, changes: finished.changes })).not.toContain('撤销本次修改</button>')
+    expect(render({ ...stopped, changes: finished.changes }, { onUndo: undefined })).not.toContain('撤销本次修改</button>')
+  })
+
+  it.each(['stopped', 'finished'] as const)('keeps remaining changes reachable after a partial undo on a %s team', (sample) => {
+    const { finished, undone } = teamworkSamples
+    const team = teamworkSamples[sample]
+    const partial = render({ ...team, changes: [undone.changes[0], finished.changes[1]] })
+    expect(partial).toContain('已撤销 1 项修改')
+    expect(partial).toContain('恢复</button>')
+    expect(partial).toContain('撤销本次修改</button>')
+    expect(partial).not.toContain('设为 Bot')
+    const all = render({ ...team, changes: undone.changes })
+    expect(all).toContain('恢复</button>')
+    expect(all).not.toContain('撤销本次修改</button>')
+    expect(render({ ...team, changes: [] })).not.toContain('撤销本次修改</button>')
   })
 
   it('does not say every check passed when one task was never checked', () => {

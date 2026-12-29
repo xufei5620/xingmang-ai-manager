@@ -93,8 +93,9 @@ function wordsOf(view: OpenConversation): Words {
   const { text, attachments, skills, missing = noExtras, outgoing, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions } = view
   const extras = joinExtras(missing, toExtras(attachments, skills))
   const held = heldQuestions?.length ? { heldQuestions } : {}
-  const typed = { ...toWords(text, extras), ...held }
-  if (!outgoing) return forkDraft && choice && text.trim() ? { ...typed, continuation: choice } : typed
+  const forkDraftChoice = forkDraft && text.trim() ? choice : undefined
+  const typed = { ...toWords(text, extras), ...held, ...(outgoing && forkDraftChoice && { forkDraftChoice }) }
+  if (!outgoing) return forkDraftChoice ? { ...typed, continuation: forkDraftChoice } : typed
   const outgoingExtras = outgoingExtrasOf(view)
   const { kind } = outgoing.status
   if (kind === 'sending' || (kind === 'blocked' && outgoing.status.code === 'SEND_UNCONFIRMED')) {
@@ -111,7 +112,12 @@ function wordsOf(view: OpenConversation): Words {
     ...typed,
     continuation: { ...retryChoice, retryText: outgoing.text, ...(outgoingExtras.length > 0 && { retryExtras: outgoingExtras }) },
   }
-  return { ...toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras)), ...held }
+  return { ...toWords(joinWords(outgoing.text, text), joinExtras(outgoingExtras, extras)), ...held, ...(forkDraftChoice && { continuation: forkDraftChoice }) }
+}
+
+function sameChoice(a: Words['forkDraftChoice'], b: Words['forkDraftChoice']): boolean {
+  return a?.modelId === b?.modelId && a?.reasoningEffort === b?.reasoningEffort && a?.permissionMode === b?.permissionMode
+    && a?.interactionMode === b?.interactionMode && a?.fastMode === b?.fastMode
 }
 
 function sameWords(left: Words | undefined, right: Words): boolean {
@@ -120,8 +126,7 @@ function sameWords(left: Words | undefined, right: Words): boolean {
   return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
     && left?.heldQuestions === right.heldQuestions
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
-    && a?.modelId === b?.modelId && a?.reasoningEffort === b?.reasoningEffort && a?.permissionMode === b?.permissionMode
-    && a?.interactionMode === b?.interactionMode && a?.fastMode === b?.fastMode
+    && sameChoice(a, b) && sameChoice(left?.forkDraftChoice, right.forkDraftChoice)
     && a?.retryText === b?.retryText && sameExtras(a?.retryExtras, b?.retryExtras)
 }
 

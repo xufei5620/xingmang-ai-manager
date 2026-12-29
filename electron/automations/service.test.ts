@@ -908,6 +908,20 @@ describe('automation service', () => {
     expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'failed', failureReason: 'network', resume: 'continue' })
   })
 
+  it('explains a model failure and keeps progress across restarts without resending', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'failed', reason: 'model-unavailable', hasProgress: true, stillOpen: false })
+    await fixture.settle()
+    expect(fixture.notices.at(-1)).toMatchObject({ kind: 'failed', body: '这个模型暂时用不了，换一个模型试试' })
+    await fixture.crash()
+    expect((await fixture.overview()).runs[0]).toMatchObject({
+      status: 'failed', failureReason: 'model-unavailable', resume: 'continue', requestCount: 1, conversationId: 'conversation-1',
+    })
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect(fixture.conversations.opened).toHaveLength(1)
+  })
+
   it('explains a blocked Codex continuation without counting or resending it', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)

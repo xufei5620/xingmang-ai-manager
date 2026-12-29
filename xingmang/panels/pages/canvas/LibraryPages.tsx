@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import templateCover from '../../assets/canvas/template-ecommerce.webp'
 import { PageHeader } from '../../app/PageHeader'
+import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented, SettlingButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Picture } from './Picture'
-import { FavoriteButton, usePromptList, type PromptListProps } from './prompt-list'
+import { usePromptList, type PromptListProps } from './prompt-list'
 import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
 import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
 import { VideoPlayer } from './VideoPlayer'
@@ -166,6 +167,7 @@ interface AssetViewerProps extends Pick<AssetsPageProps, 'onFindVideo' | 'onAddT
 
 function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
   const [playingId, setPlayingId] = useState<string>()
+  const [confirmingId, setConfirmingId] = useState<string>()
   // 删掉这一张会换成下一张，「删除」还在原来的位置，手抖的第二下会把下一张也删了。
   const [deletedId, setDeletedId] = useState<string>()
   const deleteGuard = useSubmitOnceSettled(deletedId !== undefined && deletedId !== asset.id ? deletedId : '')
@@ -173,6 +175,14 @@ function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard,
   function play() {
     setPlayingId(asset.id)
     if (!asset.mediaUrl) onFindVideo(asset.id)
+  }
+  function cancelDelete() {
+    setConfirmingId(undefined)
+  }
+  function confirmDelete() {
+    setConfirmingId(undefined)
+    setDeletedId(asset.id)
+    onDelete(asset.id)
   }
   return (
     <Dialog label="查看素材" width={1440} bare closeOnScrim className="canvas-viewer" onClose={onClose}>
@@ -191,9 +201,23 @@ function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard,
           <Button data-autofocus onClick={() => onAddToBoard(asset.id)}><Icon name="workflow" size={16} />添加到画布</Button>
           {asset.kind === 'image' && <Button onClick={() => onEdit(asset.id)}><Icon name="brush" size={16} />修改</Button>}
           <Button onClick={() => onDownload(asset.id)}><Icon name="download" size={16} />下载</Button>
-          <SettlingButton guard={deleteGuard} className="canvas-viewer-delete" title="删除" aria-label="删除" onSubmit={() => { setDeletedId(asset.id); onDelete(asset.id) }}><Icon name="trash-2" size={16} /></SettlingButton>
+          <Button
+            className={classNames('canvas-viewer-delete', !deleteGuard.ready && 'settling')}
+            title="删除" aria-label="删除" aria-disabled={!deleteGuard.ready || undefined}
+            onClick={deleteGuard.ready ? () => setConfirmingId(asset.id) : undefined}
+          ><Icon name="trash-2" size={16} /></Button>
         </div>
       </div>
+      {confirmingId === asset.id && (
+        <Dialog label="删除素材" width={420} className="canvas-unresolved" onClose={cancelDelete}>
+          <h2 style={{ overflowWrap: 'anywhere' }}>删除“{asset.title}”？</h2>
+          <p>删除后，可在提示消失前点击“撤销”。</p>
+          <div>
+            <Button data-autofocus onClick={cancelDelete}>取消</Button>
+            <SettlingButton guard={deleteGuard} variant="danger" onSubmit={confirmDelete}>确认删除</SettlingButton>
+          </div>
+        </Dialog>
+      )}
     </Dialog>
   )
 }
@@ -205,7 +229,7 @@ interface PromptLibraryPageProps extends PromptListProps {
 }
 
 export function PromptLibraryPage({ onUse, onCopy, ...list }: PromptLibraryPageProps) {
-  const { options, category, setCategory, search, setSearch, shown, toggleFavorite, emptyText } = usePromptList(list)
+  const { options, category, setCategory, search, setSearch, shown, actionFor, emptyText } = usePromptList(list)
   const once = useSubmitOnce()
   return (
     <div className="canvas-section">
@@ -225,7 +249,7 @@ export function PromptLibraryPage({ onUse, onCopy, ...list }: PromptLibraryPageP
                       {prompt.url ? <i><img src={prompt.url} alt="" loading="lazy" /></i> : <i className="words" data-category={prompt.category}>{prompt.text}</i>}
                       <span><b>{prompt.title}</b><small>{prompt.url ? prompt.text : prompt.category}</small></span>
                     </button>
-                    <FavoriteButton prompt={prompt} onToggle={toggleFavorite} />
+                    {actionFor(prompt)}
                     <IconButton icon="copy" iconSize={16} label="复制提示词" onClick={() => onCopy(prompt)} />
                   </div>
                 ))}

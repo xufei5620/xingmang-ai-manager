@@ -177,6 +177,8 @@ export default function register({ check, visit }) {
     assert.deepEqual(await page.evaluate(() => window.renameTest.opened), [])
     await button(page, '编辑').click()
     assert.equal(await text.inputValue(), '指令还没写完')
+    // Cancel keeps the draft (X-261). Putting the text back is what leaves nothing unsaved.
+    await text.fill('')
     await dialog.getByRole('button', { name: '取消' }).click()
     await expectReply(page)
   })

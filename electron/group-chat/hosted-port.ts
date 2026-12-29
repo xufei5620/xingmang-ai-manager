@@ -1,5 +1,6 @@
 import type { HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult } from '../native-chat/internal/types'
 import { conversationTooLargeMessage } from '../native-chat/types'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { ChatActivityKind, ChatInteractiveResponseInput, ChatMessageAttachmentInput, ChatProviderAvailability } from '../ui-bridge/core/chat-contract'
 import { assertImageBytes } from './inputs'
 import type { GroupChatConversationInput, GroupChatPort, GroupChatSendOutcome, GroupChatTurnEvent } from './port'
@@ -42,11 +43,15 @@ function isProviderId(value: string): value is HostedChatProviderId {
 
 function toError(error: HostedChatError, fallback: GroupChatErrorCode): GroupChatError {
   const code = lostAccount.has(error.code) ? error.code as GroupChatErrorCode : fallback
-  return new GroupChatError(code, error.customerMessage)
+  return new GroupChatError(code, inGroup(error).customerMessage)
 }
 
-/** 对话服务说的是“新建对话”。群聊里没有这一步，要换成新建群聊。 */
-function inGroup(error: HostedChatError): HostedChatError {
+function inGroup(error: HostedChatError, mayHaveBeenCharged = false): HostedChatError {
+  if (error.code === 'MODEL_UNAVAILABLE' || error.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+    const customerMessage = mayHaveBeenCharged ? `${CHAT_MODEL_UNAVAILABLE_MESSAGE}。这次可能已扣费，请先核对用量` : CHAT_MODEL_UNAVAILABLE_MESSAGE
+    return { ...error, customerMessage }
+  }
+  // 对话服务说的是“新建对话”。群聊里没有这一步，要换成新建群聊。
   return error.customerMessage === conversationTooLargeMessage
     ? { ...error, customerMessage: '群聊里的图片或内容太多，该 AI 已无法继续回答。请新建群聊继续。' } : error
 }
@@ -162,7 +167,8 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       case 'stopped':
         return end({ ...turn, type: 'stopped', hasProgress: event.hasProgress }, event.toolClosed)
       case 'failed':
-        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: inGroup(event.error) }, event.toolClosed)
+        // 没有回字不代表请求没发出去。只有确认没发才省去扣费提醒。
+        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: inGroup(event.error, event.requestSent !== false) }, event.toolClosed)
     }
   }
 
@@ -218,7 +224,7 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
         const prepared = await Promise.race([prepareSend(input), abandoned])
         // 刚读完就被叫停的，也算停了。
         if (controller.signal.aborted) throw new GroupChatError('CANCELLED')
-        if (!prepared.ok) return { status: 'rejected', failure: prepared.error }
+        if (!prepared.ok) return { status: 'rejected', failure: inGroup(prepared.error) }
         images = prepared.data
       } catch (error) {
         const { code, message } = error instanceof GroupChatError ? error : new GroupChatError('INVALID_INPUT', '附件无法读取，请重新添加')

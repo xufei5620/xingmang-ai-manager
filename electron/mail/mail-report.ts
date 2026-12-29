@@ -63,6 +63,7 @@ export function resolveRerun({ status, mails }: Pick<StoredReport, 'status' | 'm
       return { kind: 'same-model', mayHaveCharged }
     case 'model-busy':
     case 'model-unavailable':
+    case 'subscription-limit':
     case 'analysis-failed':
       return { kind: 'any-model', mayHaveCharged }
     case 'result-unknown':

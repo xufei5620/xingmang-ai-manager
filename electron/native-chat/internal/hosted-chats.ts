@@ -102,11 +102,11 @@ function createTurnReporter(
         })
         return
       case 'turn-stopped':
-        last = toolClosed => ({ ...scope, type: 'stopped', toolClosed, reason: event.reason ?? null, hasProgress: event.hasProgress })
+        last = toolClosed => ({ ...scope, type: 'stopped', toolClosed, reason: event.reason ?? null, hasProgress: event.hasProgress, requestSent: event.requestSent })
         return
       case 'turn-failed':
         last = toolClosed => ({
-          ...scope, type: 'failed', toolClosed, error: event.error, reason: event.stopReason ?? null, hasProgress: event.hasProgress,
+          ...scope, type: 'failed', toolClosed, error: event.error, reason: event.stopReason ?? null, hasProgress: event.hasProgress, requestSent: event.requestSent,
         })
     }
   }

@@ -139,8 +139,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
       const message = error instanceof Error ? error.message : String(error)
       if (!dispatched) throw new GenerationNotSubmitted(describeUnsentVideo(message))
       if (unclear) throw error
-      // 分哪种画面、记哪句原因都认原话，换字只换给客户看的那一句。
-      const { reply, failure: { kind } } = buildRefusedOutcome(message)
+      const { reply, failure: { kind } } = buildRefusedOutcome(error)
       return { reply, failure: { kind, message: describeVideoRefusal(message, kind === 'rejected' ? '请改一下描述或首尾帧再生成。' : undefined) } }
     } finally {
       context.signal.removeEventListener('abort', stop)

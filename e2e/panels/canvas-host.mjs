@@ -76,7 +76,9 @@ function installFakeBridge() {
         { savedAccountId: 's8', username: 'lin', displayName: '小林', isCurrent: false, sessionExpired: false },
       ]),
       switchSavedAccount: record('switchAccount', async () => {
-        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
+        const lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+        emit('account', { type: 'account-scope-reset', sessionRevision: 2, lease })
+        emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ sessionRevision: 2, lease, account: { userId: 8, username: 'lin', displayName: '小林', group: null } }) })
         return ok({ switched: true })
       }),
       reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
@@ -104,7 +106,21 @@ function installFakeBridge() {
       list: async () => ok({ ready: ['canvas', 'closeWindow', 'storage'], failed: [] }),
       forSession: () => ({
         canvas: {
-          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: usable(), maximumNodes: 500 }),
+          getOverview: async () => ok({ features: { image: true, video: Boolean(disk.video), kit: false, upscale: false, cutout: false, prompts: Boolean(disk.prompts), templates: false, assistant: Boolean(disk.prompts), classicImport: false }, folderReady: usable(), maximumNodes: 500 }),
+          listPrompts: onDisk(async () => ok({ prompts: disk.prompts ?? [] })),
+          setPromptFavorite: record('setPromptFavorite', writing(async ({ promptId, favorite }) => {
+            change({ prompts: disk.prompts.map((item) => item.promptId === promptId ? { ...item, favorite } : item) })
+            return ok(null)
+          })),
+          deletePrompt: record('deletePrompt', writing(async ({ promptId }) => {
+            change({ prompts: disk.prompts.filter((item) => item.promptId !== promptId) })
+            return ok(null)
+          })),
+          savePrompt: record('savePrompt', writing(async (input) => {
+            const saved = { ...input, origin: 'mine', favorite: true, promptId: crypto.randomUUID() }
+            change({ prompts: [saved, ...disk.prompts] })
+            return ok(saved)
+          })),
           getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
           listProjects: onDisk(async () => ok(disk.projects.filter(({ place }) => place === disk.place).map(summary).reverse())),
           listClassicProjects: async () => ok([]),
@@ -629,6 +645,95 @@ export default function register({ check, open, visit }) {
     await page.locator('[data-node] .canvas-node-body > img').waitFor()
     assert.equal((await called(page, 'generateImages')).length, 1)
     assert.equal(await page.locator('[data-node]').count(), 1)
+  })
+
+  check('Generate points to the restored retry button instead of a vanished query after checking', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'interrupt-retry' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    const generate = page.locator('.canvas-prompt-tools > .xm-button')
+    await prompt.fill('咖啡')
+    await generate.click()
+    const node = page.locator('[data-node]')
+    const retry = node.getByRole('button', { name: '重试' })
+    await retry.click()
+    await node.getByRole('button', { name: '查询结果' }).waitFor()
+    await prompt.fill('改成茶')
+    await stopClicking(page)
+    await generate.click()
+    await page.getByText(/没有受理.*「重试」/).first().waitFor()
+    assert.equal(await retry.isVisible(), true)
+    assert.equal(await node.locator('small').textContent(), '未扣费')
+    assert.equal(await page.locator('.canvas-unresolved').count(), 0)
+    assert.equal(await prompt.inputValue(), '改成茶')
+    assert.equal((await called(page, 'generateImages')).length, 2)
+  })
+
+  check('a backup without the retry keeps its query button and retrieves only the exact picture', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'interrupt-retry' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    await page.getByRole('textbox', { name: '描述你想生成的图片' }).fill('咖啡')
+    await page.locator('.canvas-prompt-tools > .xm-button').click()
+    const node = page.locator('[data-node]')
+    await node.getByRole('button', { name: '重试' }).click()
+    const query = node.getByRole('button', { name: '查询结果' })
+    await query.waitFor()
+    const disk = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')))
+    const [original] = disk.paid.turns
+    const [pending] = disk.projects[0].document.pendingTurns
+    assert.equal(pending.retryOutputId, original.outputs[0].outputId)
+    await setDisk(page, { paid: { ...disk.paid, turns: [{ ...original, historyIncomplete: true }] } })
+    await reopen(page)
+    await cards(page).first().click()
+    await query.click()
+    await page.getByText('没有找到这一次的记录，请到用量明细里看有没有扣费。').first().waitFor()
+    assert.equal(await query.isVisible(), true)
+    assert.equal(await node.getByRole('button', { name: '重试' }).count(), 0)
+    assert.doesNotMatch(await node.textContent(), /未扣费/)
+    const paid = { ...original, turnId: pending.turnId, outputs: [{ outputId: 'retry', status: 'done', assetId: 'made' }] }
+    await setDisk(page, { paid: { ...disk.paid, turns: [original, paid] } })
+    await stopClicking(page)
+    await query.click()
+    await node.locator('.canvas-node-body > img').waitFor()
+    assert.equal(await node.count(), 1)
+    assert.equal((await called(page, 'generateImages')).length, 0)
+  })
+
+  check('a gap for the left picture does not trap a refused right retry behind the query button', async (page) => {
+    await openHost(page, { paid: { turns: [], board: 'interrupt-retry' } })
+    await openCanvas(page)
+    await newBoard(page).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('两杯咖啡')
+    await page.locator('.canvas-board-prompt .canvas-chip').first().click()
+    await page.getByRole('menu').getByRole('radio', { name: '2 张' }).click()
+    await page.keyboard.press('Escape')
+    const generate = page.locator('.canvas-prompt-tools > .xm-button')
+    await generate.click()
+    const right = page.locator('[data-node]').nth(1)
+    const retry = right.getByRole('button', { name: '重试' })
+    await retry.click()
+    await right.getByRole('button', { name: '查询结果' }).waitFor()
+    const disk = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')))
+    const [turn] = disk.paid.turns
+    assert.equal(disk.projects[0].document.pendingTurns[0].retryOutputId, turn.outputs[1].outputId)
+    // 中断重试后夹具会拒绝每一次新生成。模拟空间恢复，让换过描述的下一次请求能正常完成。
+    await setDisk(page, { paid: { ...disk.paid, board: 'success', turns: [{ ...turn, historyIncomplete: [turn.outputs[0].outputId] }] } })
+    await reopen(page)
+    await cards(page).first().click()
+    await retry.waitFor()
+    assert.equal(await right.locator('small').textContent(), '未扣费')
+    assert.equal((await called(page, 'generateImages')).length, 0)
+    await prompt.fill('换成茶')
+    await generate.click()
+    await page.locator('[data-node] .canvas-node-body > img').first().waitFor()
+    assert.equal(await page.locator('.canvas-unresolved').count(), 0)
+    const requests = await called(page, 'generateImages')
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0][0].prompt, '换成茶')
+    assert.equal(requests[0][0].retryOutputId, undefined)
   })
 
   check('retrying one of two failed pictures keeps the board prompt for the other one', async (page) => {
@@ -1163,6 +1268,121 @@ export default function register({ check, open, visit }) {
       await words(page).getByText('暖橙背景，橙子切片').last().waitFor()
       assert.equal((await called(page, 'generateImages')).length, 0)
     }
+  })
+
+  check('saved prompts have their own delete action and undo survives a list reload', async (page) => {
+    const mine = { promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title: '湖面', text: '湖面\n清晨的雾', favorite: true }
+    const preset = { promptId: 'food-cream-cake', origin: 'official', category: '食物', title: '蛋糕', text: '草莓', favorite: true }
+    await openHost(page, { prompts: [mine, preset] })
+    await openCanvas(page)
+    const library = page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+    await library.click()
+    const saved = page.locator('.canvas-prompts .canvas-card', { hasText: mine.title })
+    await saved.waitFor()
+    assert.equal(await saved.getByRole('button', { name: '取消收藏' }).count(), 0)
+    await page.getByRole('button', { name: '取消收藏' }).click()
+    assert.deepEqual(await called(page, 'setPromptFavorite'), [[{ promptId: preset.promptId, favorite: false }]])
+    assert.deepEqual(await called(page, 'deletePrompt'), [])
+    await saved.getByRole('button', { name: '删除提示词' }).click()
+    await saved.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'deletePrompt'), [[{ promptId: mine.promptId }]])
+    await allBoards(page).click()
+    await library.click()
+    await page.getByRole('button', { name: '添加到画布，蛋糕' }).waitFor()
+    assert.equal(await saved.count(), 0)
+    await page.locator('.xm-toast').getByRole('button', { name: '撤销' }).click()
+    await saved.waitFor()
+    assert.deepEqual(await called(page, 'savePrompt'), [[{ title: mine.title, text: mine.text, category: mine.category }]])
+    await reopen(page)
+    await library.click()
+    await saved.waitFor()
+    assert.equal(await page.getByRole('button', { name: '收藏', exact: true }).count(), 1)
+  })
+
+  for (const twice of [true, false]) {
+    check(`prompt undo after visiting home restores ${twice ? 'both deletions' : 'the first deletion'} in the current and reopened library`, async (page) => {
+      const prompts = ['雨巷', '山水'].map((title) => ({ promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title, text: `${title}\n水墨`, favorite: true }))
+      const library = page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+      const card = (title) => page.locator('.canvas-prompts .canvas-card', { hasText: title })
+      const undo = page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+      async function remove(title) {
+        await card(title).getByRole('button', { name: '删除提示词' }).click()
+        await card(title).waitFor({ state: 'detached' })
+        await undo.waitFor()
+      }
+      await openHost(page, { prompts })
+      await openCanvas(page)
+      await library.click()
+      await remove('雨巷')
+      await page.getByRole('button', { name: '首页' }).first().click()
+      await page.locator('.composer').waitFor()
+      await openCanvas(page)
+      await library.click()
+      await card('山水').waitFor()
+      assert.equal(await undo.isVisible(), true)
+      if (twice) {
+        await remove('山水')
+        assert.match(await page.locator('.xm-toast').innerText(), /已删除 2 条提示词/)
+      }
+      await undo.click()
+      await card('雨巷').waitFor()
+      await card('山水').waitFor()
+      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }) => [{ title, text, category }]))
+      await reopen(page)
+      await library.click()
+      for (const { title } of prompts) await card(title).waitFor()
+      assert.equal(await page.locator('.canvas-prompts .canvas-card').count(), 2)
+    })
+  }
+
+  for (const change of ['login expires', 'account changes']) {
+    check(`prompt undo disappears when the ${change} away from the canvas`, async (page) => {
+      const mine = { promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title: '湖面', text: '湖面', favorite: true }
+      await openHost(page, { prompts: [mine] })
+      await openCanvas(page)
+      await page.locator('.xm-column').getByRole('button', { name: '提示词库' }).click()
+      await page.getByRole('button', { name: '删除提示词' }).click()
+      const undo = page.locator('.xm-toast button').filter({ hasText: '撤销' })
+      await undo.waitFor()
+      await page.getByRole('button', { name: '首页' }).first().click()
+      await page.locator('.composer').waitFor()
+      if (change === 'login expires') {
+        await page.evaluate(() => window.fakeHost.expire())
+        await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+      } else {
+        await page.getByRole('button', { name: '示例' }).first().click()
+        await page.getByTitle('切换账号').click()
+        await page.getByRole('menuitemradio', { name: /小林/ }).click()
+        await page.getByRole('button', { name: '小林' }).first().waitFor()
+      }
+      assert.equal(await undo.count(), 0)
+      assert.deepEqual(await called(page, 'savePrompt'), [])
+    })
+  }
+
+  check('a double click in the creation assistant deletes just one saved prompt and reopening it keeps undo', async (page) => {
+    const prompts = ['橙香', '薄荷'].map((title) => ({ promptId: crypto.randomUUID(), origin: 'mine', category: '我的', title, text: title, favorite: true }))
+    await openHost(page, { prompts })
+    await openCanvas(page)
+    await allBoards(page).click()
+    await newBoard(page).click()
+    const show = page.getByRole('button', { name: '创作助手', exact: true })
+    await show.click()
+    const assistant = page.locator('.canvas-assistant')
+    const first = assistant.getByRole('button', { name: '添加到画布，橙香' })
+    const next = assistant.getByRole('button', { name: '添加到画布，薄荷' })
+    await first.waitFor()
+    assert.equal(await assistant.getByRole('button', { name: '取消收藏' }).count(), 0)
+    await assistant.getByRole('button', { name: '删除提示词' }).first().dblclick()
+    await first.waitFor({ state: 'detached' })
+    await assistant.getByRole('button', { name: '关闭创作助手' }).click()
+    await show.click()
+    await next.waitFor()
+    assert.deepEqual(await called(page, 'deletePrompt'), [[{ promptId: prompts[0].promptId }]])
+    await page.locator('.xm-toast').getByRole('button', { name: '撤销' }).click()
+    await first.waitFor()
+    assert.equal(await assistant.locator('.canvas-assistant-prompt').count(), 2)
+    assert.equal(await page.locator('[data-node]').count(), 0)
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {

@@ -7,12 +7,16 @@ import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-supp
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import { createChatDomain } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
+import { failure } from '../native-chat/service-scope'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
+import { resolvePageFile } from './page-picture'
 import { createGroupChatService, listPreviewPages, memberRequestId, type GroupChatService, type GroupChatServiceOptions } from './service'
 import { GroupChatStore, type StoredGroup } from './store'
 import { GroupChatError, type GroupChatLease, type GroupChatResult, type GroupChatView } from './types'
+
+vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
 
 let root: string
 let port: FakeGroupChatPort
@@ -150,6 +154,33 @@ describe('sending to several AIs at once', () => {
     expect(port.sends).toHaveLength(3)
   })
 
+  it.each(['open', 'send', 'reply'])('shows the model hint without retrying when the model is unavailable during %s', async (stage) => {
+    const chats = createFakeHostedChatPort({ origin: 'group', lease })
+    const open = vi.spyOn(chats.port, 'open')
+    const send = vi.spyOn(chats.port, 'send')
+    const unavailable = failure('MODEL_TEMPORARILY_UNAVAILABLE', '上游返回的原文')
+    if (stage === 'open') open.mockResolvedValue({ ok: false, error: failure('MODEL_UNAVAILABLE') })
+    if (stage === 'send') send.mockResolvedValue({ outcome: 'not-sent', error: unavailable })
+    const hosted = createHostedGroupChatPort({ port: chats.port, readImage: vi.fn() })
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'none' } })))
+    if (stage === 'reply') {
+      await until(() => expect(chats.turns).toHaveLength(1))
+      chats.turns[0].text('已经写下的部分')
+      chats.turns[0].fail(unavailable)
+    }
+    const [member] = (await untilStates(groupId, { codex: 'failed' })).members
+    expect(member.failure?.customerMessage).toContain('这个模型暂时用不了，换一个模型试试')
+    expect(member.failure?.customerMessage).not.toContain('上游返回的原文')
+    expect(member.failure?.customerMessage.includes('扣费')).toBe(stage === 'reply')
+    expect(member.hasProgress).toBe(stage === 'reply')
+    expect(member.answer).toBe(stage === 'reply' ? '已经写下的部分' : null)
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1)
+    hosted.dispose()
+  })
+
   it('counts a repeated click once and rejects a reused number with other content', async () => {
     const input = startInput()
     const [first, second] = await Promise.all([service.start(input), service.start(input)])
@@ -241,6 +272,7 @@ describe('sending to several AIs at once', () => {
     const group = data(await service.start(startInput({ providerIds: ['codex'] })))
     const stuck = await untilStates(group.groupId, { codex: 'interrupted' })
     expect(stuck.members[0]).toMatchObject({ hasProgress: true, failure: { code: 'SEND_UNCONFIRMED' } })
+    expect(stuck.members[0].failure?.customerMessage).toContain('可能已扣费')
     expect(port.sends).toHaveLength(1)
     expect(port.stops).toHaveLength(1)
   })
@@ -1925,6 +1957,19 @@ describe('page pictures', () => {
     expect(second).toEqual(first)
     expect(draw).toHaveBeenCalledTimes(1)
     expect((await service.getPagePicture({ ...input, device: 'tv' })).ok).toBe(false)
+  })
+
+  it('resolves mixed-case references to the actual names in the base and version before reading', async () => {
+    const loaded: Array<[string | null, string | null]> = []
+    const input = await drawing({ 'index.html': '<img src="img/logo.png">', 'Img/Logo.PNG': 'logo' }, async (request) => {
+      for (const path of ['img/logo.png', 'OLD.CSS', 'other/logo.png']) {
+        const name = resolvePageFile(`https://version.invalid/${path}`, request.hasFile, request.resolveFile)
+        loaded.push([name, name === null ? null : String(await request.readFile(name))])
+      }
+      return { bytes: Buffer.from('ok'), mimeType: 'image/webp', width: 1120, height: 800 }
+    })
+    data(await service.getPagePicture(input))
+    expect(loaded).toEqual([['Img/Logo.PNG', 'logo'], ['old.css', 'body{}'], [null, null]])
   })
 
   it('has no picture for results that are not a page, and tries again after a failure', async () => {

@@ -92,11 +92,14 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   // 从消息里点进来的直接看检测结果；这一页本来就开着时也要换过去。
   useEffect(() => {
     function openRequested(): void {
-      if (diagnosisRequest.take()) setTrail([homeScreen, { id: 'diagnosis' }])
+      if (!diagnosisRequest.take()) return
+      // 就在帮助页点通知时不会卸载页面，按客服窗口自己的关闭流程保留这次的文字和截图。
+      if (supportOpen || support.opening) void support.close()
+      setTrail([homeScreen, { id: 'diagnosis' }])
     }
     openRequested()
     return diagnosisRequest.watch(openRequested)
-  }, [])
+  }, [supportOpen, support.opening])
 
   const showingLogs = screen.id === 'logs'
   useEffect(() => {

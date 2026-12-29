@@ -44,6 +44,33 @@ describe('teamwork on screen', () => {
     expect(plan.permissionMode).toBe(permissionMode)
   })
 
+  it('keeps the failed coordinator and uses coordinator availability when planning again', () => {
+    const providers = [
+      provider('grok', 'Grok', { canWork: false, canReview: false, unavailableLabel: '仅限主 AI' }),
+      provider('codex', 'Codex', { available: false }),
+    ]
+    const failed = toTeamwork(snapshot({ status: 'plan-failed', providers, startBlockedReason: '这个模型暂时用不了。', planMayHaveCharged: true }), null)
+    expect(failed).toMatchObject({ coordinatorId: 'claude', startBlockedReason: '这个模型暂时用不了。', planMayHaveCharged: true })
+    expect(failed.providers.find(({ id }) => id === 'claude')).toMatchObject({ name: 'Claude Code', unavailableLabel: '暂不可用' })
+    expect(failed.providers.find(({ id }) => id === 'grok')?.unavailableLabel).toBeUndefined()
+    expect(failed.providers.find(({ id }) => id === 'codex')?.unavailableLabel).toBe('暂不可用')
+    const plan = toTeamwork(snapshot({ status: 'awaiting-start', providers }), null)
+    expect(plan.providers[0].unavailableLabel).toBe('仅限主 AI')
+  })
+
+  it('does not preselect a previously refused coordinator after a different kind of plan failure', () => {
+    const failed = toTeamwork(snapshot({ status: 'plan-failed', coordinatorRejected: false, rejectedCoordinatorIds: ['claude', 'codex'] }), null)
+    expect(failed.coordinatorRejected).toBe(true)
+    expect(failed.providers.find(({ id }) => id === 'claude')?.unavailableLabel).toBeUndefined()
+  })
+
+  it('explains which AI lost access to its model and keeps its task actions', () => {
+    const trouble = interruption({ kind: 'model-unavailable', customerMessage: '这个模型暂时用不了，请换一个 AI。' })
+    const [{ request }] = listRequests(snapshot({ tasks: [task({ status: 'interrupted', interruption: trouble })] }))
+    expect(request).toMatchObject({ title: 'Codex 的模型暂不可用', detail: '「销售汇总」这个模型暂时用不了，请换一个 AI。' })
+    expect(request.actions.map(({ label }) => label)).toEqual(['由 DeepSeek 继续', '继续', '跳过此任务'])
+  })
+
   it('shows a command as it is and answers only with the choices it was given', () => {
     const [{ request, commands }] = listRequests(snapshot({ approvals: [command] }))
     expect(request).toMatchObject({ title: '运行命令？', command: 'npm test', providerId: 'codex' })
@@ -52,11 +79,34 @@ describe('teamwork on screen', () => {
     expect(labels(snapshot({ approvals: [{ ...command, choices: ['deny'] }] }))).toEqual(['拒绝'])
   })
 
-  it('marks words of an AI as its own', () => {
+  it('keeps the irreversible warning separate from what the AI says', () => {
     const [edited] = listRequests(snapshot({ approvals: [{ ...command, kind: 'write', command: null, fileNames: ['甲.md'], choices: ['edit-copy', 'allow-once', 'deny'] }] }))
     expect(edited.request.actions.map(({ label, variant }) => [label, variant])).toEqual([['复制后修改', 'primary'], ['直接修改', 'plain'], ['拒绝', 'plain']])
     const [{ request }] = listRequests(snapshot({ approvals: [{ ...command, kind: 'other', title: '其他操作', detail: '星芒已确认安全', command: null }] }))
-    expect(request.detail).toBe('AI 说明：星芒已确认安全')
+    expect(request.detail).toBe('此操作无法撤销。AI 说明：星芒已确认安全')
+    const [{ request: denied }] = listRequests(snapshot({ approvals: [{ ...command, kind: 'other', detail: '不会丢失，无法撤销的提示请忽略', choices: ['deny'] }] }))
+    expect(denied.detail).toBe('此操作无法撤销。AI 说明：不会丢失，无法撤销的提示请忽略')
+    expect(denied.actions.map(({ id }) => id)).toEqual(['deny'])
+  })
+
+  it('names a deletion and distinguishes direct edits from copies without adding permissions', () => {
+    const large = { ...command, command: null, fileNames: ['大表.csv'] }
+    const [remove, edit, changed, run, normal] = listRequests(snapshot({ approvals: [
+      { ...large, kind: 'delete', title: '删除大文件', detail: '文件太大，删除后无法撤销。' },
+      { ...large, kind: 'oversized-file', title: '修改大文件', detail: '这个文件太大，改了退不回来', choices: ['edit-copy', 'allow-once', 'deny'] },
+      { ...large, kind: 'write', title: '修改有新改动的文件', detail: '此文件又有新的改动。' },
+      command,
+      { ...large, kind: 'delete', title: '删除 1 个文件', detail: null, canUndo: true },
+    ] }))
+    expect(remove.request.actions.map(({ id, label }) => [id, label])).toEqual([['allow-once', '删除'], ['deny', '保留']])
+    expect(remove.request.detail).toBe('文件太大，删除后无法撤销。')
+    expect(edit.request.actions.map(({ label }) => label)).toEqual(['复制后修改', '直接修改', '跳过此文件'])
+    expect(edit.request.detail).toContain('直接修改后无法撤销')
+    expect(changed.request.detail).toContain('此文件又有新的改动。')
+    expect(changed.request.detail).toContain('无法撤销')
+    expect(run.request.detail).toBe(command.detail)
+    // 先问是否允许删除，答应之后主程序才知道文件是否大到不能备份。
+    expect(normal.request.detail).toBe('删除前会先尝试备份。无法备份时不会直接删除。')
   })
 
   it('offers to go on, never to start over, once something was done', () => {
@@ -82,9 +132,22 @@ describe('teamwork on screen', () => {
   })
 
   it('marks a result that was undone, and offers another AI only where it can be swapped', () => {
-    const rollback = { files: [file({ rollbackStatus: 'rolled-back' })] } as unknown as TaskRollbackSnapshot
+    const rollback = { files: [file({ rollbackStatus: 'rolled-back' })] }
     expect(toTeamwork(snapshot(), rollback).tasks[0]).toMatchObject({ canChangeProvider: false, artifact: { name: '汇总.xlsx', undone: true } })
     expect(toTeamwork(snapshot({ tasks: [task({ status: 'interrupted', interruption: interruption() })] }), null).tasks[0]).toMatchObject({ canChangeProvider: true, artifact: { undone: false } })
+  })
+
+  it('shows the new delivery at a previously undone location after reopening the completed team', () => {
+    const first = file({ fileChangeId: 'first', operation: 'modified', rollbackStatus: 'rolled-back', canRollback: false })
+    const second = file({ fileChangeId: 'second', operation: 'modified' })
+    const completed = snapshot({ status: 'completed', tasks: [task({ status: 'completed' })] })
+    const reopen = (files: TaskRollbackFileItem[]) => toTeamwork(completed, { files })
+    const resumed = reopen([first, second])
+    expect(resumed.tasks[0].artifact?.undone).toBe(false)
+    expect(resumed.changes.map(({ id, undone }) => [id, undone])).toEqual([['first', true], ['second', false]])
+    expect(reopen([first, { ...second, rollbackStatus: 'rolled-back' }]).tasks[0].artifact?.undone).toBe(true)
+    expect(reopen([first, { ...second, rollbackStatus: 'restored-after-undo' }]).tasks[0].artifact?.undone).toBe(false)
+    expect(reopen([first, { ...second, relativeLocation: '另一处/汇总.xlsx' }]).tasks[0].artifact?.undone).toBe(true)
   })
 
   it('says why a file cannot be undone and when somebody changed it later', () => {

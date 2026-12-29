@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { AgentToolId } from '../../../core/agents-contract'
+import type { TeamworkListItem } from '../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../app/features'
 import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
@@ -12,12 +13,13 @@ import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
 import { findAgentToolId } from '../pages/agents-view'
 import { useTeamworkCreation, type TeamworkStarter } from '../pages/teamwork/start-teamwork'
+import { useTeamworkCoordinator } from '../pages/teamwork/teamwork-list'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { useLatestRequest } from '../latest-request'
 import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
-import { unfinishedComposerProps } from './composer-props'
+import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
@@ -33,7 +35,8 @@ export interface HostHomeProps {
   /** 上次的登录还没连上：AI 名单读不了，说清原因，给「重试」。连上了就没有。 */
   readonly offline?: { readonly title: string; readonly retrying: boolean; onRetry(): void }
   /** 没接上时没有「多 AI 分工」开关。 */
-  readonly startTeamwork?: () => Promise<string | undefined>
+  readonly teamworks?: readonly TeamworkListItem[]
+  readonly startTeamwork?: (coordinator: string) => Promise<string | undefined>
   readonly teamworkStarter?: TeamworkStarter
   readonly dark: boolean
   readonly hero: HeroPreferences
@@ -49,34 +52,34 @@ export interface HostHomeProps {
   onNotify(text: string): void
 }
 
-const blockedLabels: Readonly<Record<ChatSessionState['catalog'] | 'creating', string | undefined>> = {
-  creating: '正在新建对话',
-  loading: '正在读取可用的 AI',
-  failed: 'AI 列表读取失败',
-  ready: undefined,
-}
 const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
-  const { catalog, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
+  const { catalog, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
+  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
+  const { providerId, choose } = useTeamworkCoordinator(chat, { providerId: state.providerId, providers, catalog }, teamworks, teamworkEnabled)
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
+  const models = modelReadStatus(catalog, provider, chat)
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
   const defaultTool = firstRun?.snapshot.defaultTool
-  const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
-  const install = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  const picked = firstRun ? pickHomeInstall(firstRun, provider) : undefined
+  // 首次启动把同一句连接提示放在安装状态和默认工具里。重读只更新清单，两处旧提示一起收起，改用其他工具等提醒照留。
+  const unreachable = picked?.view.status === 'unreachable'
+  const install = unreachable && (models.block || !provider.unavailable) ? undefined : picked
+  const staleNotice = unreachable && !provider.unavailable && defaultTool?.notice === firstRun?.snapshot.installState.customerMessage
+  const defaultNotice = defaultTool?.effectiveProviderId === providerId && !staleNotice ? defaultTool.notice ?? undefined : undefined
   // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
   const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
   const [queueing, setQueueing] = useState(false)
 
   const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
-  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
   const visit = useLatestRequest()
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
@@ -87,13 +90,14 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
     // 菜单不关，换好以后直接就能选。
     switchTo: { label: (name) => `换用 ${name}`, onSelect: (id) => { chat.selectProvider(id); void chat.loadSkills(id) } },
   })
-  const blockedBy = startingTeamwork ? '正在创建分工' : offline?.title ?? blockedLabels[creating || queueing ? 'creating' : catalog] ?? (missing ? missingChoiceHint : undefined)
+  const busy = creating || queueing || startingTeamwork
+  const blockedBy = startingTeamwork ? '正在创建分工' : offline?.title ?? (busy ? '正在新建对话' : models.block) ?? (missing ? missingChoiceHint : undefined)
     ?? (homeAttachments.length > 0 ? attachmentBlock : undefined)
     ?? (teamworkEnabled && state.homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : skillBlock)
 
   async function send() {
     if (missing || startingTeamwork) return
-    if (startTeamwork && teamworkEnabled) return startTeamwork()
+    if (startTeamwork && teamworkEnabled) return startTeamwork(providerId)
     if (queues && firstRun) {
       setQueueing(true)
       await firstRun.control.send()
@@ -136,6 +140,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         folderId,
         // 正在「AI 智能体」那边装：底边写着装到哪了，这一句留给发送按钮的提示。
         sendBlockedBy: blockedBy ?? (installingElsewhere ? `${provider.name} 装好后可以发送` : undefined),
+        onReloadModels: offline || busy ? undefined : models.reload,
         installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,
@@ -143,15 +148,17 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
           <>
             {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
-            {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
             {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId) }} />}
           </>
         ),
         onTextChange: chat.setHomeText,
         // 没装成的只是先看一眼，不记成默认。
-        onProviderChange: (id) => chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
-        onSelectionChange: chat.changeHomeSelection,
+        onProviderChange: (id) => teamworkEnabled ? choose(id) : chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
+        onSelectionChange: (change) => {
+          if (teamworkEnabled) choose(providerId)
+          chat.changeHomeSelection(change, providerId)
+        },
         onSend: () => void send(),
         onFolderChange: chat.selectFolder,
         onBrowseFolder: () => void chat.browseFolder(),

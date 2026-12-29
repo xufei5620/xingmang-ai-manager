@@ -59,6 +59,8 @@ export interface AutomationsPageProps {
   onOpenConversation(conversationId: string): void
   /** 去设置的「版本更新」。没开放就不给，页面上只写要更新。 */
   onOpenUpdates?(): void
+  /** 工具页可用时，未安装的客户可以带着未完成的草稿离开。 */
+  onOpenAgents?(): void
   /** 「每日资讯」「文件整理」有现成的 Bot，开放了就去那边建。 */
   onOpenBotPreset?(templateId: string): void
   /** 不给就不显示「添加插件」。 */

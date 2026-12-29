@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createFakeMailbox, encodeWord } from './mailbox-server.test-support'
+import { buildMailMessages } from './mail-notices'
 import {
   addressOf, answerNormally, codeOf, createFakeDisk, createMailBench, credential, digestAnswer, leaseA, leaseB, mailFrom, nextRequestId, unwrap, type MailBench, type MailBenchOptions,
 } from './mail-service.test-support'
@@ -836,6 +837,33 @@ describe('what the model said', () => {
 })
 
 describe('when the model does not answer', () => {
+  it('retains a subscription refusal after reopening, without a top-up or a second request', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'subscription-limit' })
+    const { reportId } = await bench.accept()
+    expect(bench.model.calls).toHaveLength(1)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await reopened.service.getReport({ reportId }))).toMatchObject({
+      status: 'subscription-limit', receivedCount: 2, rerun: { kind: 'any-model', mayHaveCharged: false },
+    })
+    const messages = buildMailMessages(await reopened.service.readNotices())
+    expect(messages.some(({ detail }) => detail.includes('订阅额度'))).toBe(true)
+    expect(JSON.stringify(messages)).not.toMatch(/充值|余额不足/)
+    expect(reopened.model.calls).toHaveLength(0)
+  })
+
+  it('identifies the subscription refusal when drafting an answer without suggesting a top-up', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'subscription-limit' })
+    const result = await bench.service.draftReply({ ...ref, source: { instruction: '好的' } })
+    expect(result).toMatchObject({ ok: false, error: { code: 'SUBSCRIPTION_LIMIT', customerMessage: expect.stringContaining('订阅额度') } })
+    expect(JSON.stringify(result)).not.toMatch(/topup|充值/)
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
   it('stops after one request and asks the customer', async () => {
     for (const [answer, status, rerun] of [
       [{ kind: 'rejected', reason: 'insufficient-balance' }, 'insufficient-balance', { kind: 'same-model', mayHaveCharged: false }],
@@ -1197,6 +1225,45 @@ describe('every day at the same time', () => {
     expect(await reopened.latest()).toMatchObject({ date: '2026-12-26', lateGeneratedAt: expect.stringContaining('T') as string })
     expect(unwrap(await reopened.service.getState()).reports).toHaveLength(2)
     expect(reopened.model.calls).toHaveLength(1)
+  })
+
+  it('respects the wake grace for a previously failed collection, including a reconnect and a heartbeat', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(23 * HOUR + 29 * 60_000 + 59_000)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+    const visits = bench.servers.qq.hosts.length
+    bench.servers.qq.options.greeting = '* OK'
+    arrive(bench, 9)
+    bench.service.wake()
+    bench.service.resumed()
+    await bench.advance(20_000)
+    bench.service.wake()
+    await bench.advance(9_999)
+    expect(bench.servers.qq.hosts).toHaveLength(visits)
+    await bench.advance(1)
+    expect(bench.servers.qq.hosts).toHaveLength(visits + 1)
+    expect((await bench.latest()).status).toBe('ready')
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
+  it('cancels the pending wake retry when the account changes', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(23 * HOUR)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+    const visits = bench.servers.qq.hosts.length
+    bench.servers.qq.options.greeting = '* OK'
+    bench.service.resumed()
+    await bench.advance(1_000)
+    await bench.service.switchAccount(leaseB)
+    await bench.advance(30_000)
+    expect(bench.servers.qq.hosts).toHaveLength(visits)
+    expect(unwrap(await bench.service.getState()).reports).toEqual([])
+    await bench.service.dispose()
+    expect(bench.timers.size).toBe(0)
   })
 
   it('reads again later when the network was not up yet', async () => {

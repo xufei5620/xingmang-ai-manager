@@ -24,10 +24,12 @@ export type DueTaskOutcome = 'claimed' | 'retry'
 export interface TaskScheduler {
   arm(taskId: string, task: ArmedTask): void
   cancel(taskId: string): void
-  /** 马上核对一遍，不等下一次心跳。唤醒、联网、登录以后可以调，不调也会在一分钟内发现。刚睡醒时会等满半分钟再跑。 */
+  /** 联网、登录以后马上核对一遍，不等下一次心跳。刚睡醒时会等满半分钟再跑。 */
   wake(): void
   /** 系统说电脑刚醒来。睡得短的，光看定时器看不出来。 */
   resumed(): void
+  /** 已经领过号的补收也要等网络恢复，和定时任务共用同一段等待时间。 */
+  wakeGraceLeft(): number
   dispose(): void
 }
 
@@ -103,11 +105,9 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
     claiming.add(taskId)
     try {
       // 改正的时间点先存完再领号，不然它会晚一步写进硬盘，把刚领到的那一次盖回旧的，重启后又跑一遍。
-      const stored = storing.get(taskId)
-      if (stored) {
-        await stored
-        if (disposed || tasks.get(taskId) !== task) return
-      }
+      // 即使不用等写盘，也让这一轮的系统事件发完：线路监听可能先报联网，随后才报电脑唤醒。
+      await storing.get(taskId)
+      if (disposed || tasks.get(taskId) !== task || graceLeft(now().getTime()) > 0) return
       const outcome = await options.onDue({
         taskId,
         slot: found.slot,
@@ -178,6 +178,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
       if (tasks.size === 0) schedule(HEARTBEAT_MS)
     },
     wake: check,
+    wakeGraceLeft: () => graceLeft(now().getTime()),
     resumed() {
       const current = now().getTime()
       // 已经在等的接着等，不从头算。

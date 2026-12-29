@@ -1226,11 +1226,60 @@ function positiveInteger(value: number, name: string, allowZero = false): number
   return value
 }
 
+/**
+ * The changes panel parses a file format, not a command transcript. A redactor
+ * can eat the boundary between two patches. Keep those bytes in a private,
+ * bounded sink, never in CommandResult, progress events or a serialized error.
+ * An output limit is useful only as a prefix (complete file names, not hunks).
+ */
+export async function readGitChangesOutput(
+  spec: CommandSpec,
+  options: Pick<RunCommandOptions, 'cwd' | 'env' | 'timeoutMs' | 'maxOutputBytes' | 'signal'>,
+  dependencies: CommandRunnerDependencies = {},
+): Promise<{ text: string; truncated: boolean }> {
+  const { executable } = spec
+  const argv = [...spec.argv]
+  let index = 0
+  // Skip only the global options used by the project reader, including their
+  // values: a folder or a config value called "diff" is not the subcommand.
+  while (argv[index] === '--no-optional-locks' || argv[index] === '--no-pager') index++
+  while (argv[index] === '-C' || argv[index] === '-c') index += 2
+  if (!/^git(?:\.exe)?$/i.test(path.basename(executable)) || (argv[index] !== 'diff' && argv[index] !== 'ls-files')) {
+    throw immediateError('INVALID_COMMAND', spec, options)
+  }
+  const { cwd, env, timeoutMs, maxOutputBytes, signal } = options
+  const chunks: Buffer[] = []
+  let truncated = false
+  try {
+    await executeCommand({ executable, argv }, { cwd, env, timeoutMs, maxOutputBytes, signal }, dependencies, chunks)
+  } catch (error) {
+    if (!(error instanceof CommandRunnerError)) throw error
+    if (error.code !== 'OUTPUT_LIMIT') {
+      // A follow-up diff passes file names from the first response back to
+      // Git. Neither its arguments nor an echoed name belong in diagnostics.
+      throw new CommandRunnerError(error.message, {
+        ...error.toJSON(), argv: [argv[index]], stderr: error.stderr ? '[REDACTED]' : '',
+      })
+    }
+    truncated = true
+  }
+  return { text: Buffer.concat(chunks).toString('utf8'), truncated }
+}
+
 /** Runs a process with shell:false and a bounded, cancellable lifecycle. */
-export async function runCommand(
+export function runCommand(
   spec: CommandSpec,
   options: RunCommandOptions = {},
   dependencies: CommandRunnerDependencies = {},
+): Promise<CommandResult> {
+  return executeCommand(spec, options, dependencies)
+}
+
+async function executeCommand(
+  spec: CommandSpec,
+  options: RunCommandOptions,
+  dependencies: CommandRunnerDependencies,
+  gitChanges?: Buffer[],
 ): Promise<CommandResult> {
   validateSpec(spec)
   const timeoutMs = positiveInteger(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 'timeoutMs', true)
@@ -1370,7 +1419,7 @@ export async function runCommand(
     const trackedGroup = groupId !== null && groupSignal === signalProcessGroup
     if (trackedGroup) trackLiveCommandGroup(groupId)
 
-    const stdoutChunks: Buffer[] = []
+    const stdoutChunks: Buffer[] = gitChanges ?? []
     const stderrChunks: Buffer[] = []
     const stdoutDecoder = new StringDecoder('utf8')
     const stderrDecoder = new StringDecoder('utf8')
@@ -1389,7 +1438,7 @@ export async function runCommand(
     }
 
     const outputs = () => ({
-      stdout: redactCommandText(Buffer.concat(stdoutChunks).toString('utf8'), sensitiveValues),
+      stdout: gitChanges ? '' : redactCommandText(Buffer.concat(stdoutChunks).toString('utf8'), sensitiveValues),
       stderr: redactCommandText(Buffer.concat(stderrChunks).toString('utf8'), sensitiveValues),
     })
 

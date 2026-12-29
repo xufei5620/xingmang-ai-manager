@@ -74,7 +74,7 @@ import { createRendererRelease, type RendererRelease, type RendererReleaseLogEve
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
 import { createEmptyBalanceRecordStore } from './empty-balance-alert'
-import { attachRendererDelivery, detachRendererDelivery } from './platform/renderer-delivery-bridge'
+import { attachRendererDelivery, captureNotificationAccount, detachRendererDelivery, setNotificationAccount, type NotificationAccount } from './platform/renderer-delivery-bridge'
 import { resolveUsableSubscription } from './subscription-summary'
 import { createApplicationTray, resolveTrayUpdateEntry, trayKeepAwakeLabel, trayRemoteControlOpenFailedTitle, traySubscriptionLabel, type ApplicationTrayController } from './application-tray'
 import { createWindowsTaskbarThemeReader, WINDOWS_SETTING_CHANGE_MESSAGE } from './windows-taskbar-theme'
@@ -718,11 +718,18 @@ function isUiCrashPageUrl(address: string): boolean {
   return URL.canParse(address) && new URL(address).pathname.endsWith(`/${uiCrashPageFile}`)
 }
 
+function setWindowAppearanceQuery(url: URL, initial: ReturnType<typeof resolveInitialWindowAppearance>): void {
+  url.searchParams.set('theme', initial.theme)
+  if (initial.highContrast) url.searchParams.set('hc', '1')
+  if (initial.largeText) url.searchParams.set('largeText', '1')
+  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
+}
+
 // 整个界面画不出来时换上的那一页。只靠地址带这几样，不等它再来问。
-function resolveUiCrashPageUrl(theme: 'light' | 'dark', query: UiCrashPageQuery): string {
+function resolveUiCrashPageUrl(initial: ReturnType<typeof resolveInitialWindowAppearance>, query: UiCrashPageQuery): string {
   const devServerUrl = !app.isPackaged ? process.env.XINGMANG_PANELS_DEV_SERVER_URL?.trim() : undefined
   const url = new URL(uiCrashPageFile, devServerUrl || packagedApplicationBaseUrl)
-  url.searchParams.set('theme', theme)
+  setWindowAppearanceQuery(url, initial)
   url.searchParams.set('platform', process.platform === 'darwin' ? 'macos' : process.platform === 'linux' ? 'linux' : 'windows')
   if (query.failedAgain) url.searchParams.set('again', '1')
   if (query.canReturnToClassic) url.searchParams.set('classic', '1')
@@ -746,10 +753,7 @@ function resolveMainWindowUrl(theme: AppTheme, recovered: string | undefined, ui
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  url.searchParams.set('theme', initial.theme)
-  if (initial.highContrast) url.searchParams.set('hc', '1')
-  if (initial.largeText) url.searchParams.set('largeText', '1')
-  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
+  setWindowAppearanceQuery(url, initial)
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
   if (recovered) url.searchParams.set('recovered', recovered)
@@ -1944,13 +1948,13 @@ if (!hasSingleInstanceLock) {
     // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
     let lastRendererNotice: string | null = null
     // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
-    const requestedPages: Partial<Record<RendererNavigationTarget, UiRequestedPage>> = { topup: 'recharge', settings: 'settings', updates: 'updates' }
-    const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
+    const requestedPages: Partial<Record<RendererNavigationTarget, UiRequestedPage>> = { topup: 'recharge', settings: 'settings', updates: 'updates', health: 'help' }
+    const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>, source?: 'notification') => {
       const send = () => {
         if (uiShell.activeUi === 'classic') return sendToMainWindow(event, payload)
         // 1.0 界面收不到经典界面那套消息，能打开的页面走它自己那条。
         const page = event === 'onNavigate' ? requestedPages[payload as RendererNavigationTarget] : undefined
-        if (page) uiServices?.requestPage(page)
+        if (page) uiServices?.requestPage(page, source)
         return page !== undefined
       }
       if (mainRendererRelease) mainRendererRelease.deliver(event, send)
@@ -2004,10 +2008,16 @@ if (!hasSingleInstanceLock) {
     })
     const desktopNotifications = createDesktopNotificationController({
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
+      readUpdatesEnabled: () => {
+        if (uiShell.activeUi !== '1.0') return true
+        // 后台的首次检查可能早于主窗口，平台服务还没建好。
+        const { notifications } = new PlatformSettingsStore(platformPreferencesPath).read()
+        return notifications?.install !== false && notifications?.cliUpdate !== false
+      },
       focusMainWindow: () => {
         if (managedMainWindow) revealMainWindow(managedMainWindow)
       },
-      onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates') },
+      onOpenUpdates: () => { deliverToMainWindow('onNavigate', 'updates', 'notification') },
       onError: (error) => runtimeLog.exception('window', 'notification.failed', error),
       onCustomerLimited: () => runtimeLog.log('warn', 'window', 'notification.limited', '短时间内系统通知过多，后面的先不弹出'),
       iconPath: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
@@ -2347,6 +2357,7 @@ if (!hasSingleInstanceLock) {
       // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条），
       // 且工作台须按真实在用账号会话重新收敛（不能在 quiesce 后永久停在未登录态）。
       onTransitionSettled: () => {
+        syncNotificationAccount()
         toolRouteFollowing.setAccount(readRouteAccount())
         const currentSiteId = accounts.getSiteId()
         const currentSession = accounts.client.getSessionState()
@@ -2361,6 +2372,7 @@ if (!hasSingleInstanceLock) {
         openPendingCanvasProjectFile()
       },
       onChanged: (siteId, state) => {
+        syncNotificationAccount()
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
         relayRouteController.ensureWatching(siteId)
@@ -2464,27 +2476,43 @@ if (!hasSingleInstanceLock) {
       installation: app.isPackaged ? { home: os.homedir(), execPath: process.execPath } : undefined,
     }))
     // 余额跌破 5 美元、余额到了 $0、花费突然变多这几条提醒由主进程判断（balance-alerts.ts），界面关着时也照样提醒。
-    const balanceAlerts = createBalanceAlerts({
-      notify: (kind, eventKey, notice) => { hostNotifier()({ activity: kind, eventKey, ...(notice ? { detail: notice } : {}) }) },
-      readBaseline: () => readSpendBaseline({
-        dateOnly: accounts.getSiteId() === 'solov-api',
-        getUsage: (query) => accountService.getUsage(query),
-      }),
-      ...createSpendSpikeRecordStore(managerDataDirectory),
-      emptyRecord: createEmptyBalanceRecordStore(managerDataDirectory),
-      // 客户正看着星芒（新手引导、首页都在说余额为零，付款窗口开着也算）时余额用完那条先不弹，等窗口不在前台时读到余额再说。
-      holdEmptyNotice: () => BrowserWindow.getFocusedWindow() !== null,
-    })
+    const spendRecords = createSpendSpikeRecordStore(managerDataDirectory)
+    const emptyRecord = createEmptyBalanceRecordStore(managerDataDirectory)
+    // 同一个账号内共享余额样本。读写提醒记录期间可能换人，不能拿新账号核账或发旧提醒。
+    const alertsByAccount = new WeakMap<NotificationAccount, ReturnType<typeof createBalanceAlerts>>()
+    function balanceAlertsFor(account: NotificationAccount) {
+      const existing = alertsByAccount.get(account)
+      if (existing) return existing
+      const alerts = createBalanceAlerts({
+        notify: (kind, eventKey, notice) => {
+          if (account.isCurrent()) hostNotifier()({ activity: kind, eventKey, ...(notice ? { detail: notice } : {}) })
+        },
+        readBaseline: async () => {
+          if (!account.isCurrent()) throw new Error('账号已切换。')
+          return readSpendBaseline({
+            dateOnly: accounts.getSiteId() === 'solov-api',
+            getUsage: (query) => accountService.getUsage(query),
+          })
+        },
+        ...spendRecords,
+        emptyRecord,
+        // 客户正看着星芒（新手引导、首页都在说余额为零，付款窗口开着也算）时余额用完那条先不弹，等窗口不在前台时读到余额再说。
+        holdEmptyNotice: () => BrowserWindow.getFocusedWindow() !== null,
+      })
+      alertsByAccount.set(account, alerts)
+      return alerts
+    }
     // 托盘余额和几条余额提醒跟着同一份走：界面读到的（account:get-balance），和界面关着时主进程自己读的。
     const observeAccountBalance = (balance: AccountBalance) => {
       latestTrayBalance = balance
       latestTrayBalanceAt = Date.now()
       applicationTray?.updateSnapshot()
       const state = accountService.getSessionState()
-      if (!state.authenticated || !state.account) return
+      const account = captureNotificationAccount()
+      if (!state.authenticated || !state.account || !account) return
       const siteId = accounts.getSiteId()
       const at = Date.now()
-      void balanceAlerts.observe({
+      void balanceAlertsFor(account).observe({
         scope: `${siteId}:${state.account.userId}`,
         userId: state.account.userId,
         quota: balance.quota,
@@ -2513,6 +2541,14 @@ if (!hasSingleInstanceLock) {
     readExternalClientAccountId = () => {
       const state = accountService.getSessionState()
       return state.authenticated && state.account ? externalClientOwner(accounts.getSiteId(), state.account.userId) : null
+    }
+    // 按站点和用户区分，续期、输错密码不撤掉本人的通知。切换尚未结束时也不能跳页。
+    function syncNotificationAccount(): void {
+      const owner = readExternalClientAccountId()
+      setNotificationAccount(owner, () => {
+        try { accounts.assertReady() } catch { return false }
+        return owner === readExternalClientAccountId()
+      })
     }
     readAccountRevision = () => accountService.getSessionRevision!()
     readRouteAccount = () => {
@@ -2857,7 +2893,6 @@ if (!hasSingleInstanceLock) {
               hostNotifier()({
                 event: 'paymentSettled',
                 eventKey: event.tradeNo,
-                onClick: () => { deliverToMainWindow('onNavigate', 'topup') },
               })
             } catch (cause) {
               runtimeLog.exception('payment', 'settled.notify-failed', cause)
@@ -3483,7 +3518,7 @@ if (!hasSingleInstanceLock) {
     const uiRecovery = uiShell.activeUi === '1.0' ? createUiRecovery({
       runtimeLog,
       loadInterface: async () => { await managedMainWindow?.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, undefined, uiShell)) },
-      loadCrashPage: async (query) => { await managedMainWindow?.loadURL(resolveUiCrashPageUrl(readActiveTheme(), query)) },
+      loadCrashPage: async (query) => { await managedMainWindow?.loadURL(resolveUiCrashPageUrl(resolveInitialWindowAppearance(systemService.readStoredConfig().theme), query)) },
       isInterfaceEmpty: async () => {
         if (!managedMainWindow || managedMainWindow.isDestroyed() || managedMainWindow.webContents.isCrashed()) return false
         return await managedMainWindow.webContents.executeJavaScript(`!document.getElementById('xm-root')?.childElementCount`) === true
@@ -4295,7 +4330,11 @@ if (!hasSingleInstanceLock) {
     mainRendererRelease = rendererRelease
     rendererReleases.set(mainWindow.webContents, rendererRelease)
     const deliverWhenRendererReady = (key: string, send: () => void) => { rendererRelease.deliver(key, send) }
-    attachRendererDelivery(deliverWhenRendererReady)
+    attachRendererDelivery(
+      deliverWhenRendererReady,
+      uiShell.activeUi === '1.0' ? (page) => uiServices?.requestPage(page, 'notification') : undefined,
+      uiShell.activeUi === '1.0' ? () => uiServices?.notificationAccountMismatch() : undefined,
+    )
     mainWindow.on('hide', () => { rendererRelease.noteHidden() })
     // 托盘、第二个实例、系统通知、Dock 把窗口叫出来，最后都会走到其中一个。
     mainWindow.on('show', () => { rendererRelease.noteShown() })

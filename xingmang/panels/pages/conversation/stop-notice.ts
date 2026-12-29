@@ -26,6 +26,8 @@ export interface StopCause {
   inDefaultWorkspace?: boolean
   /** 正在换到新文件夹，换好以前没有别的可点。 */
   movingFolder?: boolean
+  /** 只有对话里的卡片能让客户先换模型，其他入口不能直接替客户重试。 */
+  inConversation?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -131,7 +133,11 @@ function describeCause(cause: StopCause): StopNotice {
         ? { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
         : { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }
     case 'MODEL_UNAVAILABLE':
-      return { tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用', detail: '更换模型后可重试', actions: actions('change-model') }
+      return {
+        tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用',
+        detail: hasProgress ? '更换模型后可继续' : '更换模型后可重试',
+        actions: cause.inConversation ? actions('change-model', resume) : actions('change-model'),
+      }
     case 'SEND_UNCONFIRMED':
       // 不知道上一次到底收没收到，给“重试”就可能发两遍，所以没有按钮。
       return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: cause.customerMessage ?? '请先核对对话内容', actions: [] }

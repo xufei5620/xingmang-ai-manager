@@ -3,7 +3,10 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { copyBoundedFileExclusive, readBoundedFileDigest } from '../bounded-file'
 import { readDirectoryEntries } from '../bounded-directory'
-import { assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from '../safe-local-data'
+import {
+  assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile,
+  withTransientFileRetry, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
 import {
   TASK_ROLLBACK_LIMITS,
   type TaskFileChangeSource,
@@ -289,10 +292,22 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
     }
   }
 
-  async function removeCopies(key: string): Promise<void> {
-    const directory = copiesDirectory(key)
-    assertNoReparseComponents(directory, label)
-    await fs.promises.rm(directory, { recursive: true, force: true })
+  async function removeSnapshotDirectory(key: string, directory: string, isProtected: (taskKey: string) => boolean): Promise<void> {
+    let original: fs.BigIntStats | undefined
+    await withTransientFileRetry(async () => {
+      if (isProtected(key)) throw new Error('任务正在使用，不能清理')
+      assertNoReparseComponents(directory, label)
+      const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false })
+      if (!current) return
+      // A partially completed recursive removal changes the directory's
+      // timestamps, but a replacement must never inherit the pending cleanup.
+      if (!current.isDirectory() || current.isSymbolicLink()
+        || (original && (current.dev !== original.dev || current.ino !== original.ino))) {
+        throw new Error('任务记录目录在清理前发生变化')
+      }
+      original = current
+      await fs.promises.rm(directory, { recursive: true, force: true })
+    })
     ;(await readUsage()).delete(key)
   }
 
@@ -310,7 +325,7 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
     removable.sort((left, right) => left.touched - right.touched)
     for (const { key, size } of removable) {
       if (total + bytes <= limits.maxTotalBackupBytes) return
-      await removeCopies(key)
+      await removeSnapshotDirectory(key, copiesDirectory(key), isProtected)
       total -= size
     }
   }
@@ -382,7 +397,7 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
       const key = taskKey(task.owner, task.taskId)
       const used = await readUsage()
       for (const copy of copies) {
-        await fs.promises.rm(copyPath(task, copy), { force: true })
+        await removeSafeDataFile(copyPath(task, copy), label)
         used.set(key, Math.max(0, (used.get(key) ?? 0) - copy.fingerprint.size))
       }
     },
@@ -392,9 +407,7 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
       const removed: string[] = []
       for (const key of await listTaskKeys()) {
         if (isProtected(key) || await lastTouched(key) >= oldest) continue
-        assertNoReparseComponents(taskDirectory(key), label)
-        await fs.promises.rm(taskDirectory(key), { recursive: true, force: true })
-        ;(await readUsage()).delete(key)
+        await removeSnapshotDirectory(key, taskDirectory(key), isProtected)
         removed.push(key)
       }
       return removed

@@ -1,13 +1,18 @@
-import { Button } from '../../ui/controls'
+import { useState } from 'react'
+import { Button, SettlingButton } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { ProviderMenu } from './ProviderMenu'
 import { StatusDot, type DotTone } from './StatusDot'
 import { findProvider, listReviewers } from './task-state'
-import type { Teamwork, TeamworkReview, TeamworkStep, TeamworkTask } from './types'
+import type { Teamwork, TeamworkProvider, TeamworkReview, TeamworkStep, TeamworkTask } from './types'
 
 export interface TaskActions {
+  /** 中断时主程序给的可选范围。空数组表示此时不能换，例如网络已断开。 */
+  switchProviderIds?: ReadonlyArray<string>
   onChangeProvider(taskId: string, providerId: string): void
   /** 没给的不显示，下面那个也是。 */
   onReviewAgain?(taskId: string, providerId: string): void
@@ -25,9 +30,43 @@ function findStepTone(step: TeamworkStep, task: TeamworkTask): DotTone {
   return 'waiting'
 }
 
-export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewAgain, onOpenArtifact, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
+function ChangeProvider({ task, providers, coordinatorId, onChangeProvider }: Pick<TaskActions, 'onChangeProvider'> & { task: TeamworkTask; providers: ReadonlyArray<TeamworkProvider>; coordinatorId: string }) {
+  const [chosenId, setChosenId] = useState<string>()
+  const chosen = findProvider(providers, chosenId)
+  const guard = useSubmitOnceShown({ replaces: chosen !== undefined, place: chosenId })
+  const cancel = () => setChosenId(undefined)
+
+  function start() {
+    if (!chosen || chosen.unavailableLabel !== undefined || chosen.id === task.providerId) return
+    cancel()
+    onChangeProvider(task.id, chosen.id)
+  }
+
+  return (
+    <>
+      <ProviderMenu className="xm-button" label="执行此任务的 AI" width={268} providers={providers} selectedId={task.providerId} coordinatorId={coordinatorId} suggestedId={task.suggestedProviderId} onSelect={setChosenId}>
+        更换 AI
+      </ProviderMenu>
+      {chosen && (
+        <Dialog label="更换 AI" width={420} className="teamwork-switch" onClose={cancel}>
+          <h2>改由 {chosen.name} 执行？</h2>
+          <p>点击“开始”后，{chosen.name} 会接手“{task.title}”，可能产生新的费用。</p>
+          <div className="xm-dialog-actions">
+            <Button data-autofocus onClick={cancel}>取消</Button>
+            <SettlingButton guard={guard} variant="primary" onSubmit={start}>开始</SettlingButton>
+          </div>
+        </Dialog>
+      )}
+    </>
+  )
+}
+
+export function TaskDetail({ teamwork, task, onBack, onChangeProvider, switchProviderIds, onReviewAgain, onOpenArtifact, onOpenConversation }: TaskActions & { teamwork: Teamwork; task: TeamworkTask; onBack(): void }) {
   const { providers } = teamwork
   const provider = findProvider(providers, task.providerId)
+  const choices = providers.filter(({ id }) => id === task.providerId || !switchProviderIds || switchProviderIds.includes(id))
+  const available = choices.filter(({ id, unavailableLabel }) => id !== task.providerId && unavailableLabel === undefined)
+  const stuck = task.status === 'interrupted' || task.status === 'needs-decision' || task.status === 'stopped'
   const completed = task.status === 'completed'
   const reviewer = findProvider(providers, task.reviewerId)
   const currentReview = task.reviews.some(({ verdict }) => verdict === 'passed' || verdict === 'running' || verdict === 'failed')
@@ -38,10 +77,14 @@ export function TaskDetail({ teamwork, task, onBack, onChangeProvider, onReviewA
         <header>
           {provider && <ProviderBadge name={provider.logo} />}
           <div className="teamwork-fill"><h2>{task.title}</h2><small>{provider?.name}</small></div>
-          {!completed && task.canChangeProvider !== false && (
-            <ProviderMenu className="xm-button" label="执行此任务的 AI" width={268} providers={providers} selectedId={task.providerId} coordinatorId={teamwork.coordinatorId} suggestedId={task.suggestedProviderId} onSelect={(id) => onChangeProvider(task.id, id)}>
-              更换 AI
-            </ProviderMenu>
+          {teamwork.phase === 'running' && stuck && task.canChangeProvider !== false && available.length > 0 && (
+            <ChangeProvider
+              key={JSON.stringify([task.status, task.providerId, available.map(({ id }) => id)])}
+              task={task}
+              providers={choices}
+              coordinatorId={teamwork.coordinatorId}
+              onChangeProvider={onChangeProvider}
+            />
           )}
         </header>
         <ol className="teamwork-card teamwork-steps">

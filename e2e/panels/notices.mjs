@@ -96,16 +96,15 @@ export default function register({ check, open }) {
     // 淡的那一下很短，隔着浏览器去问，慢机器上问到时已经收掉了。先在页面里守着，再移开鼠标。
     await page.evaluate(() => {
       const toast = document.querySelector('.xm-toast')
-      window.noticeFaded = new Promise((resolve) => {
-        new MutationObserver((_, observer) => {
-          if (!toast.dataset.leaving) return
-          observer.disconnect()
-          resolve()
-        }).observe(toast, { attributes: true })
-      })
+      window.noticeFaded = false
+      new MutationObserver((_, observer) => {
+        if (!toast.dataset.leaving) return
+        observer.disconnect()
+        window.noticeFaded = true
+      }).observe(toast, { attributes: true })
     })
     await page.mouse.move(700, 300)
-    await page.evaluate(() => window.noticeFaded)
+    await page.waitForFunction(() => window.noticeFaded)
     await toast.waitFor({ state: 'detached' })
   }))
 

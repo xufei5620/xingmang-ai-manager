@@ -88,9 +88,13 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   function changeProvider(taskId: string, providerId: string): void {
-    void session?.act(`provider:${taskId}`, ({ revision, status }, api) => status === 'awaiting-start'
-      ? api.changePlan({ teamworkId, revision, providerByTaskId: { [taskId]: providerId } })
-      : api.actOnTask({ teamworkId, revision, taskId, action: { kind: 'switch-provider', providerId } }))
+    // 清单里的选择永远只改清单，不能因为主程序刚好开始了就变成一次重跑。
+    if (snapshot?.status === 'awaiting-start') {
+      void session?.act(`provider:${taskId}`, (_, api) => api.changePlan({ teamworkId, revision: snapshot.revision, providerByTaskId: { [taskId]: providerId } }))
+      return
+    }
+    // 与左侧同一任务的「继续」共用防连点，等回复期间只派一次。
+    void session?.act(`task-${taskId}`, ({ revision }, api) => api.actOnTask({ teamworkId, revision, taskId, action: { kind: 'switch-provider', providerId } }))
   }
 
   function answer(questionId: string, { answers, freeTextAnswers, unanswered }: QuestionResponse): void {
@@ -107,13 +111,14 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   return (
     <>
       <TeamworkPage
+        key={teamworkId}
         teamwork={toTeamwork(snapshot, rollback)}
         tab={tab}
         result={<ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} />}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer {...composer} blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}
@@ -123,8 +128,11 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
           if (file) void session.showInFolder(file.relativeLocation)
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
-        onPlanAgain={() => void session.act('plan', ({ revision }, api) => api.regeneratePlan({ teamworkId, revision }))}
+        planAttempt={`${teamworkId}:${snapshot.revision}`}
+        planPending={state.planPending || snapshot.coordinatorBusy}
+        onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}
         onChangeProvider={changeProvider}
+        switchProviderIds={snapshot.tasks.find(({ taskId }) => taskId === selectedTaskId)?.interruption?.switchChoices.map(({ providerId }) => providerId)}
         onRemoveTask={(taskId) => void session.act(`remove:${taskId}`, ({ revision }, api) => api.changePlan({ teamworkId, revision, removeTaskIds: [taskId] }))}
         onReviewChange={(reviewEnabled) => void session.act('review', ({ revision }, api) => api.changePlan({ teamworkId, revision, reviewEnabled }))}
         // 用画面上这一份的编号：清单在眼皮底下换了，主程序会拒收，不会照客户没看过的开始。

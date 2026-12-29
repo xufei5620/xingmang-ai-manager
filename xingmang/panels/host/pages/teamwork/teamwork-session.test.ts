@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TaskRollbackDomainEvent, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
 function snapshot(revision: number, change: Partial<TeamworkSnapshot> = {}): TeamworkSnapshot {
   return { teamworkId: 't', conversationId: 'c', revision, status: 'running', ...change } as TeamworkSnapshot
+}
+
+function failedPlan(): TeamworkSnapshot {
+  return snapshot(3, {
+    status: 'plan-failed', coordinatorProviderId: 'codex',
+    providers: [{ providerId: 'codex', displayName: 'Codex', available: true, canWork: true, canReview: true, unavailableLabel: null, billingSource: 'xingmang-account', isCoordinator: true, recommended: false }],
+  })
 }
 
 async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}) {
@@ -75,6 +82,95 @@ describe('teamwork page session', () => {
     f.stop()
   })
 
+  it('sends the selected coordinator and displayed revision just once and rejects stale retries', async () => {
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: true as const, data: snapshot(4, { status: 'planning' }) }))
+    const f = await fixture({ regeneratePlan })
+    const failed = snapshot(3, { status: 'plan-failed', coordinatorProviderId: 'codex', providers: [
+      { providerId: 'grok', displayName: 'Grok', available: true, canWork: false, canReview: false, unavailableLabel: '仅限主 AI', billingSource: 'official-account', isCoordinator: false, recommended: false },
+    ] })
+    f.emit(failed)
+    await f.session.regeneratePlan(failed, 'missing')
+    await f.session.regeneratePlan(failed)
+    expect(regeneratePlan).not.toHaveBeenCalled()
+    const first = f.session.regeneratePlan(failed, 'grok')
+    expect(f.session.getState().planPending).toBe(true)
+    const again = f.session.regeneratePlan(failed, 'grok')
+    const send = vi.fn(async () => ({ ok: true as const, data: snapshot(4) }))
+    const message = f.session.act('message', send)
+    await Promise.all([first, again, message])
+    expect(send).not.toHaveBeenCalled()
+    expect(f.session.getState().planPending).toBe(false)
+    f.emit({ ...failed, revision: 5 })
+    await f.session.regeneratePlan(failed, 'grok')
+    await f.session.regeneratePlan({ ...failed, revision: 5, teamworkId: 'other' }, 'grok')
+    f.stop()
+    await f.session.regeneratePlan({ ...failed, revision: 5 }, 'grok')
+    expect(regeneratePlan).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3, coordinatorProviderId: 'grok' })
+  })
+
+  it('does not replace a newer teamwork with a late retry receipt', async () => {
+    let finish!: () => void
+    const f = await fixture({ regeneratePlan: async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true, data: snapshot(4, { status: 'planning' }) }
+    } })
+    const failed = failedPlan()
+    f.emit(failed)
+    const pending = f.session.regeneratePlan(failed)
+    f.emit(snapshot(1, { teamworkId: 'another' }))
+    finish()
+    await pending
+    expect(f.session.getState().snapshot?.teamworkId).toBe('another')
+    f.stop()
+  })
+
+  it('reads the current providers again after a refused retry without resending', async () => {
+    const failed = failedPlan()
+    const updated = { ...failed, providers: [{ ...failed.providers[0], providerId: 'claude', displayName: 'Claude Code' }] }
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: failed })
+      .mockResolvedValue({ ok: true, data: updated })
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: false as const, error: { code: 'PROVIDER_UNAVAILABLE' as const, customerMessage: '请更换', retryable: false } }))
+    const f = await fixture({ regeneratePlan, getByConversation })
+    await f.session.regeneratePlan(failed, 'codex')
+    expect(f.session.getState().snapshot?.providers).toEqual(updated.providers)
+    expect(regeneratePlan).toHaveBeenCalledTimes(1)
+    expect(getByConversation).toHaveBeenCalledTimes(2)
+    f.stop()
+  })
+
+  it('ignores an older provider lookup at the same failed revision', async () => {
+    const failed = failedPlan()
+    const updated = { ...failed, providers: [{ ...failed.providers[0], providerId: 'claude', displayName: 'Claude Code' }] }
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: snapshot(2) })
+      .mockImplementationOnce(async () => { await pending; return { ok: true as const, data: failed } })
+      .mockResolvedValue({ ok: true, data: updated })
+    const f = await fixture({ getByConversation })
+    f.emit(failed)
+    f.session.reload()
+    await vi.waitFor(() => expect(f.session.getState().snapshot?.providers).toEqual(updated.providers))
+    finish()
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(f.session.getState().snapshot?.providers).toEqual(updated.providers)
+    expect(getByConversation).toHaveBeenCalledTimes(3)
+    f.stop()
+  })
+
+  it('omits a coordinator change for a normal retry and releases the button after refusal', async () => {
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: false as const, error: { code: 'PROVIDER_UNAVAILABLE' as const, customerMessage: '暂不可用', retryable: false } }))
+    const f = await fixture({ regeneratePlan })
+    const failed = failedPlan()
+    f.emit(failed)
+    await f.session.regeneratePlan(failed, 'codex')
+    expect(regeneratePlan).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3 })
+    expect(f.session.getState().planPending).toBe(false)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('暂不可用')
+    f.stop()
+  })
+
   it('opens each teamwork location once while pending and allows a retry after rejection', async () => {
     const showInFolder = vi.fn<TeamworkDomains['teamwork']['showInFolder']>(async () => ({ ok: true as const, data: null }))
       .mockRejectedValueOnce(new Error('offline'))
@@ -131,6 +227,47 @@ describe('teamwork page session', () => {
     expect(await f.session.act('resume', async () => { revision = 5; throw new Error('gone') })).toBe(false)
     expect(f.notify).toHaveBeenCalledExactlyOnceWith('未能确认是否已完成，请以页面显示为准')
     expect(f.session.getState().snapshot?.revision).toBe(5)
+  })
+
+  it('keeps the stopped task changes when the initial read arrives after the stop event', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const f = await fixture({}, {
+      getTaskSnapshot: async () => {
+        await pending
+        return { ok: true, data: { taskId: 't', taskStatus: 'running', changedFileCount: 0 } as TaskRollbackSnapshot }
+      },
+    })
+    const stopped = { taskId: 't', taskStatus: 'interrupted', changedFileCount: 1 } as TaskRollbackSnapshot
+    for (const receive of f.undoListeners) receive({ type: 'task-updated', sessionRevision: 1, snapshot: stopped })
+    f.emit(snapshot(3, { status: 'stopped' }))
+    release()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(f.session.getState().rollback).toEqual(stopped)
+    f.stop()
+  })
+
+  it('does not open a late undo preview after the stopped team has resumed', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const previewRollback = vi.fn<TeamworkDomains['taskRollback']['previewRollback']>(async () => {
+      await pending
+      return { ok: true, data: { taskId: 't', previewId: 'p' } as TaskRollbackPreviewResult }
+    })
+    const f = await fixture({}, { previewRollback })
+    f.emit(snapshot(3, { status: 'stopped' }))
+    const opening = f.session.openUndo()
+    expect(previewRollback).toHaveBeenCalledExactlyOnceWith({ taskId: 't', scope: 'whole-task' })
+    f.emit(snapshot(4))
+    release()
+    await opening
+    expect(f.session.getState().preview).toBeNull()
+    f.emit(snapshot(5, { status: 'stopped' }))
+    await f.session.openUndo()
+    expect(f.session.getState().preview?.previewId).toBe('p')
+    f.emit(snapshot(6))
+    expect(f.session.getState().preview).toBeNull()
+    f.stop()
   })
 
   it('undoes exactly what was chosen from the list on screen', async () => {

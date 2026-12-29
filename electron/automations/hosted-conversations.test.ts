@@ -133,6 +133,21 @@ describe('hosted conversations for scheduled tasks', () => {
     expect(await send(await open())).toEqual({ outcome: 'not-sent', reason: 'conversation-in-use' })
   })
 
+  it.each([
+    ['MODEL_TEMPORARILY_UNAVAILABLE', 'model-unavailable'],
+    ['MODEL_UNAVAILABLE', 'model-unavailable'],
+    ['PROVIDER_UNAVAILABLE', 'ai-unavailable'],
+    ['INSUFFICIENT_BALANCE', 'insufficient-balance'],
+  ] as const)('keeps the cause and progress of a failed turn without resending: %s', async (code, reason) => {
+    const { chats, events, open, send } = createFixture()
+    const conversationId = await open()
+    await send(conversationId)
+    chats.turns[0].text('做到一半')
+    chats.turns[0].fail(failure(code, '上游返回的原文'))
+    expect(events.at(-1)).toEqual({ conversationId, clientRequestId: number, type: 'failed', reason, hasProgress: true, stillOpen: false })
+    expect(chats.turns).toHaveLength(1)
+  })
+
   it('keeps an unclear send unclear, and names why others failed', async () => {
     const { chats, events, open, send } = createFixture()
     chats.failNextSend('unknown')

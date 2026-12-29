@@ -182,6 +182,10 @@
 .canvas-prompts small { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .canvas-prompts .xm-icon-button { position: absolute; right: 10px; top: 10px; width: 34px; height: 34px; background: #fffffff2; color: #22375a; opacity: 0; box-shadow: 0 4px 12px #12294d2e; }
 .canvas-prompts .xm-icon-button.favorite { right: 50px; }
+.canvas-prompts .xm-icon-button.prompt-delete { top: auto; bottom: 12px; opacity: 1; color: var(--ink-3); background: var(--card); box-shadow: none; }
+.canvas-prompts .canvas-card:has(.prompt-delete) span { padding-right: 50px; overflow-wrap: anywhere; }
+.canvas-assistant-prompt .prompt-delete { position: absolute; right: 6px; bottom: 6px; width: 32px; height: 32px; color: var(--ink-3); }
+.canvas-prompts .xm-icon-button.prompt-delete:is(:hover, :focus-visible), .canvas-assistant-prompt .prompt-delete:is(:hover, :focus-visible) { color: var(--danger); background: var(--fill); }
 .canvas-prompts > div:is(:hover, :focus-within) .xm-icon-button { opacity: 1; }
 .canvas-prompts .favorite[aria-pressed='true'] svg { fill: #cf3f33; color: #cf3f33; }
 .canvas-templates { padding: 20px 24px 24px; }

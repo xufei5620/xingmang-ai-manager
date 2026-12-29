@@ -512,7 +512,7 @@ interface ConfigCommitGuard {
 function rollbackCommittedPlans(
   committed: PreparedFilePlan[],
   providerRoot: string,
-  guard?: ConfigCommitGuard,
+  assertRollbackTarget: (plan: FilePlan) => void,
 ): Error[] {
   const rollbackErrors: Error[] = []
   for (const plan of [...committed].reverse()) {
@@ -528,7 +528,7 @@ function rollbackCommittedPlans(
           plan.path,
           () => {
             assertSafeSourceAndTarget(rollbackPath, plan.path, providerRoot)
-            guard?.assertRollbackTarget(plan.path)
+            assertRollbackTarget(plan)
           },
         )
         rollbackCopyCreated = false
@@ -546,7 +546,7 @@ function rollbackCommittedPlans(
     } else {
       try {
         assertSafeConfigPath(plan.path, providerRoot, 'file')
-        guard?.assertRollbackTarget(plan.path)
+        assertRollbackTarget(plan)
         removeIfPresent(plan.path)
       } catch (error) {
         rollbackErrors.push(error instanceof Error ? error : new Error(String(error)))
@@ -620,11 +620,15 @@ export function executeFilePlans(
       // name, which can be reused immediately, even if a later step fails.
       plan.ownsTemporaryPath = isRemovePlan(plan)
       committed.push(plan)
+      hooks.onReplaced?.()
     }
     guard?.commit()
   } catch (error) {
     const recoveryErrors = [
-      ...rollbackCommittedPlans(committed, providerRoot, guard),
+      ...rollbackCommittedPlans(committed, providerRoot, (plan) => {
+        guard?.assertRollbackTarget(plan.path)
+        hooks.beforeRollback?.(plan)
+      }),
       ...cleanupPreparedPlans(prepared, providerRoot),
     ]
     if (recoveryErrors.length) {
@@ -637,6 +641,7 @@ export function executeFilePlans(
   }
 
   const cleanupErrors = cleanupPreparedPlans(prepared, providerRoot)
+  hooks.onCommitted?.(plans)
   if (cleanupErrors.length) {
     throw new AggregateError(cleanupErrors, '配置已写入，但临时文件无法安全清理')
   }

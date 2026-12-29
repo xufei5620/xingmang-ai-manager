@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as TOML from '@iarna/toml'
 import { staleConfigBackups, uniqueConfigBackupPath } from './config-file-backups'
+import type { AccountSwitchWrite } from './config-files'
 import { noteToolConfigWrite } from './config-read-cache'
 import { isRecord } from './input-guards'
 import { resolveRelocatedPath } from './relocated-folders'
@@ -26,6 +27,7 @@ import {
 export const MAX_CODEX_TOML_BYTES = 2 * 1024 * 1024
 
 export interface CodexTomlMutation {
+  switchWrite?: AccountSwitchWrite
   /** 报错里怎么称呼这个文件，例如「Codex config.toml」。 */
   label: string
   /**
@@ -55,6 +57,8 @@ export interface CodexTomlMutationResult {
 const unchanged: CodexTomlMutationResult = { changed: false, rewritten: false, backupPath: null }
 
 export function mutateCodexConfigToml(filePath: string, mutation: CodexTomlMutation): CodexTomlMutationResult {
+  const { switchWrite } = mutation
+  switchWrite?.assertOriginal()
   const target = resolveRelocatedPath(path.resolve(filePath))
   const existing = readSafeUtf8FileSync(target, mutation.label, MAX_CODEX_TOML_BYTES)
   if (existing === null && !mutation.createIfMissing) return unchanged
@@ -70,7 +74,10 @@ export function mutateCodexConfigToml(filePath: string, mutation: CodexTomlMutat
   }
   if (!mutation.mutate(after)) return unchanged
   const { content, rewritten } = renderTomlEdit(source, after, mutation.editText?.(source, before, after) ?? null)
-  const backupPath = replaceTomlFile(target, content, mutation.label)
+  // A follow-up edit belongs to the switch only if it replaced the expected
+  // version. Never adopt bytes read back after another editor could have saved.
+  const backupPath = replaceTomlFile(target, content, mutation.label, () => switchWrite?.beforeReplace?.(filePath, 0))
+  switchWrite?.onCommitted?.([{ path: filePath, content }])
   return { changed: true, rewritten, backupPath }
 }
 
@@ -95,7 +102,7 @@ export function renderTomlEdit(
 }
 
 /** 先写临时文件，再备份原来那份，最后换上去；只留最近 5 份备份。 */
-function replaceTomlFile(target: string, content: string, label: string): string | null {
+function replaceTomlFile(target: string, content: string, label: string, beforeReplace: () => void): string | null {
   // 同 executeFilePlans：同步写，开头记一笔，config:get 先前读下的那份就不再接着用（config-read-cache.ts）。
   noteToolConfigWrite()
   const directory = path.dirname(target)
@@ -117,6 +124,7 @@ function replaceTomlFile(target: string, content: string, label: string): string
     // Windows 上安全软件正扫着 config.toml 时换不过去（EPERM / EBUSY），等一下再试。每次试之前
     // 再查一遍：等的那一下，路径可能被换成联接，文件也可能多了硬链接。
     renameWithTransientRetrySync(temporaryPath, target, () => {
+      beforeReplace()
       assertNoReparseComponents(directory, label)
       assertSafeDataFile(target, label)
     })

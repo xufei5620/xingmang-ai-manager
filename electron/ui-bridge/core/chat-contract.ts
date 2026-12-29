@@ -716,6 +716,7 @@ export interface ChatMessageAttachmentInput {
 }
 
 export const CHAT_CONVERSATION_IN_USE_MESSAGE = '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。'
+export const CHAT_MODEL_UNAVAILABLE_MESSAGE = '这个模型暂时用不了，换一个模型试试'
 
 export type ChatErrorCode =
   | 'UNAUTHENTICATED'
@@ -1372,10 +1373,12 @@ export interface ChatDraftContinuation extends Pick<ChatConversationDefaultsSnap
   readonly retryExtras?: readonly ChatDraftExtra[]
 }
 
-/** 较早被占用挡下的一句。放弃重试后仍保留原话，供客户复制。 */
+/** 较早被占用挡下或还没确认送达的一句。放弃重试后仍保留原话，供客户复制。 */
 export interface ChatHeldQuestion extends ChatDraftContinuation {
   readonly retryText: string
   readonly dismissed?: boolean
+  /** 送达情况不明，只能复制或移除，不能重试。和 dismissed 不能同时为真。 */
+  readonly unconfirmed?: boolean
 }
 
 /** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
@@ -1394,6 +1397,8 @@ export interface ChatDraft {
   /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
   readonly unconfirmedRepeats?: number
   readonly continuation?: ChatDraftContinuation
+  /** 输入框里的接续草稿用自己的选项，不跟着另一句正在发送或等待重试的话走。 */
+  readonly forkDraftChoice?: Omit<ChatDraftContinuation, 'retryText' | 'retryExtras'>
   /** 只在对话里保存，和当前正在处理的那一句分开。 */
   readonly heldQuestions?: readonly ChatHeldQuestion[]
 }
@@ -1451,8 +1456,8 @@ export interface ChatDomainService {
   selectProjectFolder(
     input?: ChatSelectProjectFolderInput,
   ): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
-  /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。 */
-  openProjectFolder(input: ChatOpenProjectFolderInput): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
+  /** 在系统的文件管理器里打开客户选好的文件夹。只收编号，位置由主程序自己找，也不还给界面。按项目打开由主窗口那一层先接走。 */
+  openProjectFolder(input: Extract<ChatOpenProjectFolderInput, { readonly folderId: string }>): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
   /** 这个账号上次没发出去的字。按账号保存在本机。目录读不了时报 `CONVERSATION_READ_FAILED`，个别草稿暂时读不了见 `unread`。 */
   listDrafts(): Promise<UiResult<ChatDraftsSnapshot, ChatErrorCode>>
   /** 每改一次叫一次，由主程序攒着写盘。文字、选择的名称和待处理的问题都空了才清掉。`no-room` 时不写入这次修改，保留上一份完整草稿。 */

@@ -153,6 +153,7 @@ export type MailReportStatus =
   | 'model-busy'
   | 'model-unavailable'
   | 'insufficient-balance'
+  | 'subscription-limit'
   /** 有发出去了但没等到结果的，可能已经扣过费。后来又更新过的话，里面也有整理好的信。 */
   | 'result-unknown'
   | 'analysis-failed'
@@ -326,6 +327,7 @@ export type MailErrorCode =
   | 'PRIVACY_RULES_CHANGED'
   | 'RERUN_NOT_ALLOWED'
   | 'INSUFFICIENT_BALANCE'
+  | 'SUBSCRIPTION_LIMIT'
   | 'MODEL_UNAVAILABLE'
   | 'MODEL_BUSY'
   | 'RESULT_UNKNOWN'

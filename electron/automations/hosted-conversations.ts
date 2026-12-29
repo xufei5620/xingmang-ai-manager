@@ -32,10 +32,12 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
       return 'insufficient-balance'
     case 'NETWORK_ERROR':
       return 'network'
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+    case 'MODEL_UNAVAILABLE':
+      return 'model-unavailable'
     case 'TOOL_NOT_INSTALLED':
     case 'TOOL_NOT_CONFIGURED':
     case 'PROVIDER_UNAVAILABLE':
-    case 'MODEL_UNAVAILABLE':
     case 'PERMISSION_MODE_UNSUPPORTED':
       return 'ai-unavailable'
     case 'TURN_ALREADY_RUNNING':

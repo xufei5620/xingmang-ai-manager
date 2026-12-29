@@ -10,7 +10,9 @@ import { buildBotMessages } from '../message-center/source-messages'
 import { networkFailureMessages } from '../network-failure'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { createServiceContext } from '../system-service-context'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import * as bots from './bots-service'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
@@ -691,6 +693,53 @@ function editStored(botId: string, edit: (bot: Record<string, unknown>) => void)
 }
 
 describe('schedule', () => {
+  async function readyAtNoon() {
+    kit.write('a.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    const scheduled = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
+    // 预设 Bot 从同意的次日才开始定时。只在首次到点前后模拟两秒睡眠。
+    expect(scheduled.nextRunAt).toBe(new Date('2026-12-25T12:00:00').toISOString())
+    await kit.clock.advance(day + 2 * 3_600_000 - 1_000)
+    expect(kit.requests).toHaveLength(1)
+    kit.clock.jump('2026-12-25T12:00:01')
+    // 走真实的系统事件入口，服务和定时器用这台假电脑上的。
+    const factory = vi.spyOn(bots, 'createBotsService').mockReturnValue(service)
+    try {
+      const runtime = createBotsRuntime({
+        platform: 'linux', userDataDirectory: kit.userData, accountSessionReady: Promise.resolve(),
+        runtimeLog: { log: vi.fn(), exception: vi.fn() }, hostOptions: {},
+      } as unknown as UiDomainEnvironment)
+      return { companionId, runtime }
+    } finally {
+      factory.mockRestore()
+    }
+  }
+
+  it('waits after a short nap even when the route listener reports online first', async () => {
+    const { runtime, companionId } = await readyAtNoon()
+    runtime.online?.()
+    runtime.resumed?.()
+    await kit.clock.advance(20_000)
+    runtime.online?.()
+    await kit.clock.advance(9_999)
+    await settle()
+    expect(kit.requests).toHaveLength(1)
+    await kit.clock.advance(1)
+    await until(read(companionId), ({ state }) => state === 'idle' && kit.requests.length === 2)
+    await kit.clock.advance(60_000)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('checks due bots on reconnect without having to wait for a timer', async () => {
+    const { runtime, companionId } = await readyAtNoon()
+    runtime.online?.()
+    await until(read(companionId), ({ state }) => state === 'idle' && kit.requests.length === 2)
+    expect(kit.requests).toHaveLength(2)
+  })
+
   it('runs on time, then skips while the plan waits for the customer', async () => {
     const { companionId } = await planned()
     unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
@@ -1066,6 +1115,26 @@ describe('stopping', () => {
 })
 
 describe('failures', () => {
+  it('keeps an unavailable model paused and explains how to proceed without resending', async () => {
+    kit.write('a.pdf')
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      throw new UnattendedModelError('rejected', 'unavailable', '内部详情 /private/notes')
+    }
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    expect(kit.requests).toHaveLength(0)
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state }) => state === 'stopped')
+    const summary = '这个模型暂时用不了，换一个模型试试'
+    expect(failed).toMatchObject({ stopReason: 'ai-unavailable', attentionText: summary, currentRun: { outcome: 'failed', summary } })
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'waiting', detail: summary }])
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it.each([
     ['tidy', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
     ['draft', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
@@ -1195,6 +1264,7 @@ describe('failures', () => {
   it.each([
     [new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'), 'insufficient-balance'],
     [new UnattendedModelError('not-sent', 'unavailable', '没有型号'), 'ai-unavailable'],
+    [new UnattendedModelError('unknown', 'unavailable', '未确认是否扣费'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', 'AI 没有给出回答'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', '断了'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', relayQuotaFailureMessages.keyLimit), 'result-unknown'],
@@ -1208,6 +1278,69 @@ describe('failures', () => {
     expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe(stopReason)
     await kit.clock.advance(8 * day)
     expect(kit.requests).toHaveLength(1)
+  })
+
+  it('pauses for a subscription limit without exposing relay text or retrying', async () => {
+    kit.write('a.pdf')
+    kit.answer = () => Promise.reject(new UnattendedModelError('rejected', 'subscription-limit', '内部详情 /private/notes'))
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const bot = await until(read(companionId), ({ currentRun }) => currentRun?.outcome === 'failed')
+    expect(bot).toMatchObject({ stopReason: 'subscription-limit', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    expect(JSON.stringify(bot)).not.toMatch(/充值|private\/notes/)
+    // v1 不认识新的停止原因，退回去也得读得出整个 Bot。
+    const file = path.join(kit.userData, 'companions/v1/xm-account/user-7', companionId, 'bot.dat')
+    const stored = JSON.parse(kit.storage.decryptString(Buffer.from(fs.readFileSync(file, 'utf8'), 'base64')))
+    expect(stored).toMatchObject({ version: 1, stopReason: 'ai-unavailable', stopDetail: bot.stopDetail })
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(1)
+    kit.write('later.txt')
+    kit.answer = (request) => handOver(request, planFor(['合同', [1]]))
+    unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+    const resumed = await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
+    expect(resumed).toMatchObject({ stopReason: null, stopDetail: null })
+    expect(kit.requests).toHaveLength(2)
+    expect(kit.requests[1]?.messages).toEqual(kit.requests[0]?.messages)
+  })
+
+  it.each([
+    [403, { code: 'insufficient_user_quota', message: '订阅额度不足' }, 'subscription-limit', '订阅额度暂不可用', '订阅额度暂不可用', '订阅额度暂不可用，已暂停'],
+    [402, {}, 'ai-unavailable', CHAT_MODEL_UNAVAILABLE_MESSAGE, '模型暂不可用，已暂停', CHAT_MODEL_UNAVAILABLE_MESSAGE],
+    [429, { code: 'insufficient_quota', message: '上游渠道额度不足' }, 'ai-unavailable', CHAT_MODEL_UNAVAILABLE_MESSAGE, '模型暂不可用，已暂停', CHAT_MODEL_UNAVAILABLE_MESSAGE],
+  ] as const)('keeps one reason in the overview, history, message center and detail after HTTP %d and restart', async (status, error, stopReason, reason, statusLabel, attentionText) => {
+    kit.write('a.pdf')
+    const models = ['deepseek-flash']
+    const fetchImpl = vi.fn(async () => Response.json({ error }, { status }))
+    const chat = createAiChatService({
+      fetchImpl, emit: () => undefined,
+      credentialCoordinator: {
+        async resolveCredential(group) {
+          return { userId: 7, group, models, keyCreated: false, apiKey: 'fake', keyId: 1, keyName: 'k' }
+        },
+      },
+    })
+    kit.answer = createUnattendedModelClient({
+      chat, listGroups: async () => [{ name: 'other' }], listModels: async () => models,
+      currentAccount: () => ({ userId: 7, epoch: 1 }),
+    }).complete
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    await until(read(companionId), ({ currentRun }) => currentRun?.outcome === 'failed')
+    async function checkReason() {
+      const overview = unwrap(await service.getOverview())
+      expect(overview.companions).toMatchObject([{ state: 'stopped', stopReason, statusLabel, attentionText }])
+      expect(overview.recentRuns).toMatchObject([{ outcome: 'failed', summary: reason }])
+      expect(buildBotMessages(overview)).toMatchObject([{ category: 'waiting', detail: attentionText }])
+      expect(unwrap(await read(companionId)())).toMatchObject({ stopReason, currentRun: { summary: reason }, nextRunAt: null })
+      expect(fetchImpl).toHaveBeenCalledOnce()
+    }
+    await checkReason()
+    await restart()
+    await kit.clock.advance(8 * day)
+    await checkReason()
   })
 
   it('says where and why the very first run failed', async () => {

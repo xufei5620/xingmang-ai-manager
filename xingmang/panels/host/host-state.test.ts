@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, type UiResult } from '../../core/index'
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
 import { createInitialHostState, followHostAccount, mountHostSession, type HostUiState } from './host-state'
+import { diagnosisRequest } from './page-request'
 
 const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', reason: 'sessionExpired', customerMessage: '登录已过期' } as const
 
@@ -9,11 +10,51 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
   const view = { state: createInitialHostState() as HostUiState }
   const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn(), unsent: false, listeners: new Set<() => void>(), subscribe(listener: () => void) { chat.listeners.add(listener); return () => { chat.listeners.delete(listener) } }, hasUnsentWords: () => chat.unsent }
   const pages: string[] = []
-  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page) => { pages.push(page) } })
+  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page, opened) => { pages.push(page); opened?.() } })
   return { view, chat, session, pages }
 }
 
 describe('host session', () => {
+  it('reports a notification for another account without navigating or changing window state', async () => {
+    const fake = createFakeBridge()
+    const requested = vi.fn()
+    const mismatch = vi.fn()
+    const updateState = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState, onPageRequested: requested, onNotificationAccountMismatch: mismatch })
+    await settle()
+    updateState.mockClear()
+    fake.emit.window({ type: 'notification-account-mismatch' })
+    expect(mismatch).toHaveBeenCalledOnce()
+    expect(requested).not.toHaveBeenCalled()
+    expect(updateState).not.toHaveBeenCalled()
+    session.dispose()
+  })
+
+  it('leaves no pending diagnosis when the host cannot leave the current page', async () => {
+    const fake = createFakeBridge()
+    const requested = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onPageRequested: requested })
+    await settle()
+    fake.emit.window({ type: 'page-requested', page: 'help', source: 'notification' })
+    expect(requested).toHaveBeenCalledTimes(1)
+    expect(requested).toHaveBeenCalledWith('help', expect.any(Function), 'notification')
+    expect(diagnosisRequest.take()).toBeNull()
+    session.dispose()
+  })
+
+  it('opens diagnostics inside help once for a system notification', async () => {
+    const fake = createFakeBridge()
+    const { pages, session } = mount(fake)
+    await settle()
+    fake.emit.window({ type: 'page-requested', page: 'agents', source: 'notification' })
+    expect(diagnosisRequest.take()).toBeNull()
+    fake.emit.window({ type: 'page-requested', page: 'help', source: 'notification' })
+    expect(pages).toEqual(['agents', 'help'])
+    expect(diagnosisRequest.take()).toBe(true)
+    expect(diagnosisRequest.take()).toBeNull()
+    session.dispose()
+  })
+
   it('says it is ready only after the window, the sign-in and the AI list are settled, without waiting for the balance', async () => {
     let answerSession!: (result: UiResult<AccountSessionSnapshot, never>) => void
     let settleCatalog!: () => void

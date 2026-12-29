@@ -3,6 +3,7 @@ import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { PromptListProps } from '../../../pages/canvas/prompt-list'
 import type { PromptSample } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
+import { readXingmangUiBridge } from '../../bridge'
 import { ask, type CanvasApi } from './canvas-mapping'
 import { promptCovers } from './prompt-covers'
 
@@ -15,8 +16,8 @@ export function namePrompt(text: string): string {
   return line.length > maximumTitle ? `${line.slice(0, maximumTitle).join('')}…` : line.join('') || '提示词'
 }
 
-export function toPromptSample({ promptId, category, title, text, favorite }: CanvasPromptSummary): PromptSample {
-  return { id: promptId, category, title, text, url: promptCovers[promptId], favorite }
+export function toPromptSample({ promptId, origin, category, title, text, favorite }: CanvasPromptSummary): PromptSample {
+  return { id: promptId, origin, category, title, text, url: promptCovers[promptId], favorite }
 }
 
 export interface PromptShelfState {
@@ -30,12 +31,35 @@ interface PromptShelfOptions {
   notify(message: ToastMessage): void
 }
 
+interface PromptWork {
+  queue: Promise<void>
+  undo?: readonly CanvasPromptSummary[]
+  showRestored?(saved: CanvasPromptSummary): void
+  expired?: boolean
+}
+
+// 画布页回首页就会释放，撤销提示却还在。同一次登录的读写要接着排队，
+// 但不为等一次撤销留住整张画布。续登、换人拿到的都是另一份接口。
+const workByLogin = new WeakMap<CanvasApi, PromptWork>()
+
+function workFor(owner: CanvasApi): PromptWork {
+  const work = workByLogin.get(owner) ?? { queue: Promise.resolve() }
+  workByLogin.set(owner, work)
+  return work
+}
+
+function watchLogin(work: PromptWork, dismiss?: () => void) {
+  return readXingmangUiBridge()?.account.subscribe((event) => {
+    if (event.type !== 'account-scope-reset' && event.type !== 'session-expired') return
+    work.expired = true
+    dismiss?.()
+  })
+}
+
 /** 提示词和收藏。点爱心先在画面上变，没存上再变回来，说明原因。 */
 export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) {
   let state: PromptShelfState = { prompts: [], status: 'loading' }
   let reads = 0
-  /** 一个一个存：同一条连着点几下，最后存下的就是最后看见的样子。 */
-  let queue: Promise<unknown> = Promise.resolve()
 
   function set(next: PromptShelfState): void {
     state = next
@@ -50,9 +74,14 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     return state.prompts.find((item) => item.promptId === promptId)
   }
 
-  function enqueue(work: () => Promise<void>): Promise<void> {
-    const done = queue.then(work)
-    queue = done.catch(() => undefined)
+  function enqueue(run: (owner: CanvasApi, current: () => boolean) => Promise<void>): Promise<void> {
+    const owner = api()
+    if (!owner) return Promise.resolve()
+    const work = workFor(owner)
+    const current = () => owner === api() && !work.expired
+    const stop = watchLogin(work)
+    const done = work.queue.then(() => current() ? run(owner, current) : undefined).finally(stop)
+    work.queue = done.catch(() => undefined)
     return done
   }
 
@@ -61,11 +90,10 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     reads += 1
     const ticket = reads
     if (state.status === 'failed') set({ ...state, status: 'loading' })
-    return enqueue(async () => {
-      const current = api()
-      if (!current || ticket !== reads) return
-      const result = await ask(() => current.listPrompts())
-      if (ticket !== reads || current !== api()) return
+    return enqueue(async (owner, current) => {
+      if (ticket !== reads) return
+      const result = await ask(() => owner.listPrompts())
+      if (ticket !== reads || !current()) return
       if (result.ok) {
         const { prompts, recovery } = result.data
         set({ prompts })
@@ -79,37 +107,66 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     })
   }
 
-  function keepOwn(prompt: CanvasPromptSummary, favorite: boolean): Promise<void> {
-    return enqueue(async () => {
-      const current = api()
-      const now = find(prompt.promptId)
-      if (!current || !now) return
-      const result = favorite
-        ? await ask(() => current.savePrompt({ title: prompt.title, text: prompt.text, category: prompt.category }))
-        : await ask(() => current.deletePrompt({ promptId: prompt.promptId }))
-      if (current !== api()) return
-      if (!result.ok) {
-        replace(prompt.promptId, { ...now, favorite: !favorite })
-        return notify({ text: result.error.customerMessage })
-      }
-      // 重新存回去的换了编号。
-      if (favorite && result.data) replace(prompt.promptId, result.data)
-      if (!favorite) notify({ text: '已从我的收藏删除', actionLabel: '撤销', onAction: () => void setFavorite(prompt.promptId, true) })
+  function putSaved(saved: CanvasPromptSummary): void {
+    set({ ...state, prompts: [saved, ...state.prompts.filter(({ promptId, origin, text }) => promptId !== saved.promptId && (origin !== 'mine' || text !== saved.text))] })
+  }
+
+  // 重开助手会重新读列表，不能再靠列表里的旧编号找回原文。后一条提示会顶替前一条，
+  // 所以在撤销按钮还在时接着删，给一次把这几条都存回去的机会。
+  function offerUndo(owner: CanvasApi, prompts: readonly CanvasPromptSummary[], problem?: string): void {
+    const work = workFor(owner)
+    work.undo = prompts
+    function release() {
+      if (work.undo === prompts) work.undo = undefined
+    }
+    notify({
+      text: problem ?? (prompts.length === 1 ? '已删除提示词' : `已删除 ${prompts.length} 条提示词`),
+      actionLabel: problem ? '重试' : '撤销',
+      until(dismiss) {
+        const stop = watchLogin(work, dismiss)
+        return () => {
+          stop?.()
+          release()
+        }
+      },
+      onAction() {
+        release()
+        if (api() !== owner || work.expired) return
+        void enqueue(async (_, current) => {
+          for (const [index, { title, text, category }] of prompts.entries()) {
+            if (!current()) return
+            const result = await ask(() => owner.savePrompt({ title, text, category }))
+            if (!current()) return
+            if (!result.ok) return offerUndo(owner, prompts.slice(index), result.error.customerMessage)
+            const show = work.showRestored ?? putSaved
+            show(result.data)
+          }
+        })
+      },
+    })
+  }
+
+  function remove(promptId: string): Promise<void> {
+    return enqueue(async (owner, current) => {
+      const prompt = find(promptId)
+      if (prompt?.origin !== 'mine') return
+      const result = await ask(() => owner.deletePrompt({ promptId }))
+      if (!current()) return
+      if (!result.ok) return notify({ text: result.error.customerMessage })
+      set({ ...state, prompts: state.prompts.filter((item) => item.promptId !== promptId) })
+      offerUndo(owner, [...(workFor(owner).undo ?? []), prompt])
     })
   }
 
   async function setFavorite(promptId: string, favorite: boolean): Promise<void> {
     const prompt = find(promptId)
-    if (!prompt || prompt.favorite === favorite) return
+    if (prompt?.origin !== 'official' || prompt.favorite === favorite) return
     // 爱心立即变，写盘却排在读盘后面。此前排队或还没读完的列表都不能再盖回来。
     reads += 1
     replace(promptId, { ...prompt, favorite })
-    if (prompt.origin === 'mine') return keepOwn(prompt, favorite)
-    return enqueue(async () => {
-      const current = api()
-      if (!current) return
-      const result = await ask(() => current.setPromptFavorite({ promptId, favorite }))
-      if (result.ok || current !== api()) return
+    return enqueue(async (owner, current) => {
+      const result = await ask(() => owner.setPromptFavorite({ promptId, favorite }))
+      if (result.ok || !current()) return
       const now = find(promptId)
       if (now) replace(promptId, { ...now, favorite: !favorite })
       notify({ text: result.error.customerMessage })
@@ -117,20 +174,25 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
   }
 
   return {
+    connect(owner: CanvasApi) {
+      const work = workFor(owner)
+      work.showRestored = putSaved
+      return () => {
+        if (work.showRestored === putSaved) work.showRestored = undefined
+      }
+    },
     load,
     setFavorite,
+    remove,
     /** 把画布上的一段文字存进来。 */
     async save(text: string): Promise<void> {
       if (text.length > maximumPrompt) return notify({ text: `这段文字太长，最多能收藏 ${maximumPrompt} 字。` })
       if (state.prompts.some((prompt) => prompt.origin === 'mine' && prompt.favorite && prompt.text === text)) return notify({ text: '这段文字已经在我的收藏里' })
-      await enqueue(async () => {
-        const current = api()
-        if (!current) return
-        const result = await ask(() => current.savePrompt({ title: namePrompt(text), text, category: ownCategory }))
-        if (current !== api()) return
+      await enqueue(async (owner, current) => {
+        const result = await ask(() => owner.savePrompt({ title: namePrompt(text), text, category: ownCategory }))
+        if (!current()) return
         if (!result.ok) return notify({ text: result.error.customerMessage })
-        const saved = result.data
-        set({ ...state, prompts: [saved, ...state.prompts.filter(({ promptId, origin, text: known }) => promptId !== saved.promptId && (origin !== 'mine' || known !== saved.text))] })
+        putSaved(result.data)
         notify({ text: '已存进我的收藏' })
       })
     },

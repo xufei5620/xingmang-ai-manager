@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { account: new Set(), billing: new Set(), payments: new Set(), invoice: new Set() }
+  const listeners = { account: new Set(), billing: new Set(), payments: new Set(), invoice: new Set(), window: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -72,7 +72,7 @@ function installFakeBridge() {
   const api = {
     account: partly({ getSession: async () => ok(session), subscribe: listen('account') }),
     chat: partly({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: quiet },
+    window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: listen('window') },
     billing: {
       getCapabilities: async () => ok({ siteId: setup.siteId ?? 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
       getBalance: read('getBalance', async () => {
@@ -258,6 +258,10 @@ function installFakeBridge() {
             return ok({ requests: [{ ...invoiceRequest(page), ...(setup.invoicePages === 'issued' ? { orderRefs: [page === 3 ? 'o-9' : `other-${page}`] } : {}) }], nextCursor: page < 3 ? String(page + 1) : null })
           }),
           updateDefaults: record('updateDefaults', async (change) => { overview.defaults = { ...overview.defaults, ...change }; return ok(overview.defaults) }),
+          saveProfile: record('saveProfile', async ({ title }) => {
+            overview.profiles[0] = { ...profile, title, revision: profile.revision + 1 }
+            return ok(overview.profiles[0])
+          }),
           submitRequest: record('submit', async () => fail('RESULT_UNKNOWN', '未收到结果')),
           subscribe: listen('invoice'),
         },
@@ -268,6 +272,7 @@ function installFakeBridge() {
   window.xingmangUi = api
   window.fakeHost = { calls, session, orders, overview, quotes: [], offer: setup.offer, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
   window.fakeHost.usageRows = usageRows
+  window.fakeHost.requestUsage = () => emit('window', { type: 'page-requested', page: 'usage', source: 'notification' })
 }
 
 export default function register({ check, open, visit }) {
@@ -1839,6 +1844,86 @@ export default function register({ check, open, visit }) {
     const [[exported]] = await called(page, 'export')
     assert.equal(exported.outcome, 'refunded')
     assert.equal('page' in exported, false)
+  })
+
+  async function openInvoices(page) {
+    await openRecharge(page)
+    await tier(page, '订单发票').click()
+    await settings(page).getByRole('radio', { name: '发票' }).or(settings(page).getByRole('tab', { name: '发票' })).first().click()
+  }
+
+  async function requestUsage(page, unsaved) {
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    const usage = settings(page).getByRole('radio', { name: '使用记录' })
+    await page.evaluate(() => window.fakeHost.requestUsage())
+    await question.or(usage).first().waitFor()
+    assert.equal(await question.isVisible(), Boolean(unsaved))
+    if (unsaved) await question.getByText(`${unsaved}还没保存`).waitFor()
+    else await usage.waitFor()
+    return question
+  }
+
+  async function keepInvoiceDraft(page, label) {
+    const question = await requestUsage(page, label)
+    await question.getByRole('button', { name: '继续编辑' }).click()
+    await question.waitFor({ state: 'detached' })
+  }
+
+  check('an invoice request stays protected through its profile editor until the user accepts the notification', async (page) => {
+    await openInvoices(page)
+    await tier(page, '开发票').click()
+    const dialog = page.getByRole('dialog', { name: '开发票' })
+    const email = dialog.getByRole('textbox', { name: '接收邮箱' })
+    await email.fill('partial')
+    await keepInvoiceDraft(page, '开票申请')
+    assert.equal(await email.inputValue(), 'partial')
+    await dialog.getByRole('button', { name: /^发票抬头/ }).click()
+    await page.getByRole('button', { name: '新增抬头' }).click()
+    const profile = page.getByRole('dialog', { name: '发票抬头' })
+    await profile.getByText('新增抬头').waitFor()
+    await keepInvoiceDraft(page, '开票申请')
+    await profile.getByRole('button', { name: '取消' }).click()
+    assert.equal(await email.inputValue(), 'partial')
+    const question = await requestUsage(page, '开票申请')
+    // “不保存”刚画出来时防双击，等客户能点再确认。
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600)))))
+    await question.getByRole('button', { name: '不保存' }).click()
+    await settings(page).getByRole('radio', { name: '使用记录' }).waitFor()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'submit'), [])
+  })
+
+  check('an invoice profile survives declining a notification and stops blocking after save', async (page) => {
+    await openInvoices(page)
+    await tier(page, '管理').click()
+    const profile = page.getByRole('dialog', { name: '发票抬头' })
+    await profile.getByRole('button', { name: '编辑 示例工作室' }).click()
+    const title = profile.getByRole('textbox', { name: '企业名称' })
+    await title.fill('新的示例工作室')
+    await keepInvoiceDraft(page, '发票抬头')
+    assert.equal(await title.inputValue(), '新的示例工作室')
+    assert.deepEqual(await called(page, 'saveProfile'), [])
+    await profile.getByRole('button', { name: '保存' }).click()
+    await profile.getByText('新的示例工作室').waitFor()
+    assert.equal((await called(page, 'saveProfile')).length, 1)
+    await requestUsage(page)
+  })
+
+  check('an invoice mailbox survives declining a notification and stops blocking after save or reopening unchanged', async (page) => {
+    await openInvoices(page)
+    await tier(page, '更改').click()
+    const dialog = page.getByRole('dialog', { name: '接收邮箱' })
+    const email = dialog.getByRole('textbox', { name: '接收邮箱' })
+    await email.fill('new@example.test')
+    await keepInvoiceDraft(page, '接收邮箱')
+    assert.equal(await email.inputValue(), 'new@example.test')
+    assert.deepEqual(await called(page, 'updateDefaults'), [])
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await settings(page).getByText('new@example.test').waitFor()
+    assert.deepEqual(await called(page, 'updateDefaults'), [[{ email: 'new@example.test' }]])
+    await tier(page, '更改').click()
+    await email.waitFor()
+    await requestUsage(page)
   })
 
   check('same-frame invoice submissions with an edited mailbox send only one request', async (page) => {
