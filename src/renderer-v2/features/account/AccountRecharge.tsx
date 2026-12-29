@@ -56,6 +56,7 @@ import {
   balancePurchaseShortfallUsd,
   billingPreferenceNote,
   buildSubscriptionPaymentInput,
+  buildTopupPaymentInput,
   canShowTopupEstimate,
   evaluateTopupCheckout,
   followPurchasePlan,
@@ -491,26 +492,27 @@ export function AccountRecharge({
     ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
   const quoteGift = quote?.offer && quoteCredited !== null ? topupGift(quote.amount, quote.offer) : null
   async function openTopupPayment(
-    targetQuote: AccountTopupAmountQuote,
+    amount: number,
     targetMethod: PaymentMethod,
     credited: number | null,
+    shownPayable: number | null,
   ) {
-    const opened: Omit<PendingPayment, 'tradeNo'> = {
-      kind: 'topup',
-      expiresAt: null,
-      amount: credited === null ? '—' : `${payableSymbol(targetMethod.provider)}${targetQuote.payableAmount.toFixed(2)}`,
-      detail: credited === null ? '—' : creditedMoney(credited),
-      method: paymentMethodLabel(targetMethod),
-      planName: null,
-    }
+    const input = buildTopupPaymentInput(amount, targetMethod, shownPayable)
     openingPayment.current = []
     setTopupOpening(true)
     try {
-      const result = await api.createAccountTopupPayment({
-        amount: targetQuote.amount,
-        paymentMethod: targetMethod.type,
+      const result = await api.createAccountTopupPayment(input)
+      if (!result.opened) return false
+      paymentOpened({
+        kind: 'topup',
+        tradeNo: result.tradeNo,
+        expiresAt: null,
+        amount: result.confirmedPayableText ?? (input.shownPayable == null ? '—' : `¥${input.shownPayable.toFixed(2)}`),
+        detail: credited === null ? '—' : creditedMoney(credited),
+        method: paymentMethodLabel(targetMethod),
+        planName: null,
       })
-      paymentOpened({ ...opened, tradeNo: result.tradeNo })
+      return true
     } finally { releaseBufferedTerminals() }
   }
   const quoteTopup = () => {
@@ -557,8 +559,7 @@ export function AccountRecharge({
           hasMultiplier: hadMultiplier,
         })
         if (decision.action === 'direct' && freshKnown) {
-          await openTopupPayment(next, activeMethod, freshCredited)
-          return true
+          return openTopupPayment(next.amount, activeMethod, freshCredited, shownPayable)
         }
         setQuote({ ...next, offer: fresh, changeReason: decision.action === 'confirm' ? decision.reason : null })
         return false
@@ -571,10 +572,11 @@ export function AccountRecharge({
     void operation.execute(
       'payment',
       async () => {
-        await openTopupPayment(quote, paymentMethod, quoteCredited)
+        const opened = await openTopupPayment(quote.amount, paymentMethod, quoteCredited, quoteCredited === null ? null : quote.payableAmount)
         setQuote(null)
+        return opened
       },
-      '已打开支付窗口',
+      (opened) => (opened ? '已打开支付窗口' : null),
     )
   }
   const purchaseLine = purchase ? balancePurchaseLine(balanceUsd, purchase) : null
