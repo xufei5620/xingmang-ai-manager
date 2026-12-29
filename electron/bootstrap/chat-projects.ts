@@ -11,7 +11,7 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import { findReparseComponent } from '../safe-local-data'
 import {
   applyChatProjectUpdate, buildChatProjectPage, CHAT_PROJECT_CONVERSATION_FIELDS, groupChatProjects, isChatProjectDisplayName,
-  type ChatCreateConversationInput, type ChatListProjectsInput, type ChatProjectPreference,
+  type ChatBridgeService, type ChatCreateConversationInput, type ChatListProjectsInput, type ChatProjectPreference,
   type ChatToolColumnPreferences, type ChatUpdateProjectInput, type ChatUpdateToolColumnPreferencesInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -258,19 +258,28 @@ export function createChatProjects(
   const locations = options && createChatProjectStore<Locations>(options.dataDirectory, decodeLocations, () => ({}), 'projectFolders')
   const chat = options?.nativeChat
 
-  async function projectTarget(lease: UiAccountLease, projectId: unknown) {
-    if (!isProjectId(projectId)) reject('INVALID_INPUT')
+  async function lookupProject(lease: UiAccountLease, input: { projectId: string } | { conversationId: string }) {
+    if ('projectId' in input ? !isProjectId(input.projectId) : !validId(input.conversationId)) reject('INVALID_INPUT')
     if (!preferences || !locations) reject('UNSUPPORTED')
     const [settings, { conversations }] = await Promise.all([preferences.read(lease), store.read(lease)])
     scope.check(lease)
     const identify = projectIds(lease)
     resolveOldProjectIds(settings, conversations, identify)
-    const members = groupChatProjects(conversations, identify, settings).get(projectId)
-    if (!members?.length || members[0].projectFolder.isDefaultWorkspace) reject('PROJECT_FOLDER_NOT_FOUND')
+    const groups = groupChatProjects(conversations, identify, settings)
+    const projectId = 'projectId' in input ? input.projectId
+      : [...groups].find(([, members]) => members.some(item => item.conversationId === input.conversationId))?.[0]
+    if (!projectId) reject('PROJECT_FOLDER_NOT_FOUND')
+    const members = groups.get(projectId)
+    if (!members?.length) reject('PROJECT_FOLDER_NOT_FOUND')
+    const source = 'conversationId' in input ? members.find(item => item.conversationId === input.conversationId) : undefined
+    if (members[0].projectFolder.isDefaultWorkspace) {
+      if (!source) reject('PROJECT_FOLDER_NOT_FOUND')
+      return { source, target: null }
+    }
     // An older chat can be more recent than the one in the reselected folder.
     // Never fall back to that old location when the active folder is missing.
     const targetId = currentDirectoryId(settings, projectId)
-    if (!targetId) return null
+    if (!targetId) return { source, target: null }
     let entry: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> | undefined =
       members.find(record => identify(record) === targetId)
     if (!entry && settings[projectId]?.linked?.currentId) {
@@ -278,7 +287,27 @@ export function createChatProjects(
       scope.check(lease)
       if (selected && identify(selected) === targetId) entry = selected
     }
-    return entry?.folderIdentity ? { owner: lease, projectPath: entry.projectPath, folderIdentity: entry.folderIdentity } : null
+    const target = entry?.folderIdentity ? { owner: lease, projectPath: entry.projectPath, folderIdentity: entry.folderIdentity } : null
+    // A different display name is neither necessary nor sufficient. Only an explicit
+    // selection for this group can move a conversation into another directory.
+    const replacementId = source && settings[projectId]?.linked?.currentId && identify(source) !== targetId ? targetId : undefined
+    return { source, target, replacementId }
+  }
+
+  async function projectTarget(lease: UiAccountLease, projectId: string) {
+    return (await lookupProject(lease, { projectId })).target
+  }
+
+  async function replacement(lease: UiAccountLease, conversationId: string) {
+    if (!chat) reject('UNSUPPORTED')
+    const { source, target, replacementId } = await lookupProject(lease, { conversationId })
+    scope.check(lease)
+    if (!source || !target || !replacementId) return null
+    // Only Codex supports making a separate copy of an existing native session.
+    if (source.providerId !== 'codex' && source.nativeSessionId) return null
+    if (!take(await chat.hosted.checkProjectFolder(target)).available) return null
+    scope.check(lease)
+    return { target, replacementId }
   }
 
   return {
@@ -311,8 +340,37 @@ export function createChatProjects(
         return saved
       })
     },
-    getProjectFolderStatus(input: { readonly projectId: string }) {
+    // Internal only. The renderer can request a launch but can neither supply nor read the path.
+    async resolveConversationWorkspace(conversationId: string, providerId: 'codex' | 'claude') {
+      const result = await scope.scoped(async lease => {
+        const { source, target } = await lookupProject(lease, { conversationId })
+        scope.check(lease)
+        if (!source || source.providerId !== providerId) reject('PROJECT_FOLDER_NOT_FOUND')
+        if (source.projectFolder.isDefaultWorkspace) return null
+        if (!chat || !target || !take(await chat.hosted.checkProjectFolder(target)).available) reject('PROJECT_FOLDER_NOT_FOUND')
+        return target.projectPath
+      })
+      if (!result.ok) throw new Error('找不到当前对话的项目文件夹，请重新选择。')
+      return result.data
+    },
+    forkProjectConversation(input: { readonly conversationId: string; readonly replacementId: string }) {
       return scope.scoped(async lease => {
+        checkFields(input, ['conversationId', 'replacementId'])
+        if (!isProjectId(input.replacementId)) reject('INVALID_INPUT')
+        if (!chat) reject('UNSUPPORTED')
+        const selected = await replacement(lease, input.conversationId)
+        scope.check(lease)
+        if (!selected || selected.replacementId !== input.replacementId) reject('PROJECT_FOLDER_NOT_FOUND', '项目文件夹已变化，请重新核对。')
+        return take(await chat.hosted.forkProjectConversation(selected.target, input.conversationId))
+      })
+    },
+    getProjectFolderStatus(input: Parameters<ChatBridgeService['getProjectFolderStatus']>[0]): ReturnType<ChatBridgeService['getProjectFolderStatus']> {
+      return scope.scoped(async lease => {
+        if ('conversationId' in input) {
+          checkFields(input, ['conversationId'])
+          const selected = await replacement(lease, input.conversationId)
+          return selected ? { available: true, replacementId: selected.replacementId } : { available: false }
+        }
         checkFields(input, ['projectId'])
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, input.projectId)
@@ -335,6 +393,7 @@ export function createChatProjects(
         checkFields(input, CHAT_PROJECT_CONVERSATION_FIELDS)
         const { projectId, ...options } = input
         provider(options.providerId)
+        if (projectId === undefined) reject('INVALID_INPUT')
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, projectId)
         scope.check(lease)

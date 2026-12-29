@@ -59,6 +59,22 @@ function running(...works: ReadonlyArray<Partial<RunningWork>>): string {
 }
 
 describe('the coding pages', () => {
+  it('marks only the requested tool as busy while it is being installed', () => {
+    const html = renderToStaticMarkup(
+      <ToolsPage
+        {...frame({})}
+        installing="antigravity"
+        devices={[]} deviceId="" view="chat" moreToolIcons={[]} recents={[]}
+        onProjectChange={doNothing} onAddFolder={doNothing} onDeviceChange={doNothing} onViewChange={doNothing}
+        onOpenTool={doNothing} onOpenDesktopApp={doNothing} onOpenRecent={doNothing}
+      />,
+    )
+    const button = html.match(/<button[^>]*aria-label="正在安装 Antigravity"[^>]*>/)?.[0] ?? ''
+    expect(button).toContain('disabled')
+    expect(button).toContain('aria-busy="true"')
+    expect(html.match(/<button[^>]*aria-label="打开 Codex"[^>]*>/)?.[0]).not.toContain('disabled')
+  })
+
   it('shows pending task actions without disabling typing or assignment of another task', () => {
     const html = renderToStaticMarkup(
       <TasksPage

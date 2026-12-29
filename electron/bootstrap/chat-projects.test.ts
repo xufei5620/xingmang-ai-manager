@@ -164,6 +164,60 @@ describe('chat projects in the main window', () => {
     expect((await f.store.read(account)).conversations).toHaveLength(2)
   })
 
+  it('checks the current folder of the exact conversation for opening and continuing after a move', async () => {
+    let chosen = ''
+    const f = chatFixture({}, { chooseFolder: async () => chosen, rememberFolders: true })
+    const nativeChat = f.chat
+    const load = () => createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat })
+    const original = path.join(f.root, 'one', 'demo')
+    const replacement = path.join(f.root, 'two', 'demo')
+    const other = path.join(f.root, 'three', 'demo')
+    for (const directory of [original, replacement, other]) await fs.mkdir(directory, { recursive: true })
+    chosen = original
+    const conversationId = await startProjectChat(nativeChat)
+    const { projectId } = take(await load().listProjects()).items[0]
+    const initial = load()
+    expect(await initial.resolveConversationWorkspace(conversationId, 'codex')).toBe(original)
+    await expect(initial.resolveConversationWorkspace(conversationId, 'claude')).rejects.toThrow()
+    await expect(initial.resolveConversationWorkspace('unknown', 'codex')).rejects.toThrow()
+    expect(take(await initial.getProjectFolderStatus({ conversationId }))).toEqual({ available: false })
+    chosen = other
+    const unrelated = await startProjectChat(nativeChat)
+    chosen = replacement
+    take(await initial.reselectProjectFolder({ projectId }))
+    const restored = load()
+    expect(await restored.resolveConversationWorkspace(conversationId, 'codex')).toBe(replacement)
+    expect(await restored.resolveConversationWorkspace(unrelated, 'codex')).toBe(other)
+    const status = take(await restored.getProjectFolderStatus({ conversationId }))
+    expect(status).toEqual({ available: true, replacementId: expect.stringMatching(/^[a-f0-9]{64}$/) })
+    const replacementId = status.replacementId!
+    const fork = vi.fn(async () => ({ ok: true, data: { forked: true, originalConversationId: conversationId, originalUnchanged: true, forkedSessionRef: 'copy' } } as const))
+    nativeChat.hosted.forkProjectConversation = fork
+    const input = { conversationId, replacementId }
+    expect(await restored.forkProjectConversation({ ...input, conversationId: unrelated })).toMatchObject({ ok: false })
+    expect(await restored.forkProjectConversation({ ...input, replacementId: projectId })).toMatchObject({ ok: false })
+    expect(fork).not.toHaveBeenCalled()
+    expect(take(await restored.forkProjectConversation(input))).toMatchObject({ forkedSessionRef: 'copy' })
+    expect(fork).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectPath: replacement, owner: account }), conversationId)
+    await fs.rename(replacement, replacement + '-moved')
+    await fs.mkdir(replacement)
+    await expect(restored.resolveConversationWorkspace(conversationId, 'codex')).rejects.toThrow()
+    expect(take(await restored.getProjectFolderStatus({ conversationId }))).toEqual({ available: false })
+    expect(await restored.forkProjectConversation(input)).toMatchObject({ ok: false })
+    expect(fork).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a confirmed default workspace distinct from an unavailable project and refuses stale reads', async () => {
+    const f = chatFixture()
+    const { conversationId } = take(await f.chat.createConversation({ providerId: 'codex', permissionMode: 'ask' }))
+    const projects = createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.chat })
+    expect(await projects.resolveConversationWorkspace(conversationId, 'codex')).toBeNull()
+    const pending = projects.resolveConversationWorkspace(conversationId, 'codex')
+    projects.pause()
+    projects.settle()
+    await expect(pending).rejects.toThrow()
+  })
+
   it('retains the latest selection without a new chat and never uses a previous folder as a fallback', async () => {
     let chosen = ''
     const openFolder = vi.fn(async (_directory: string) => {})

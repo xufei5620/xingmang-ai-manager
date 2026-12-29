@@ -102,6 +102,11 @@ export interface AgentToolInput {
   readonly toolId: AgentToolId
 }
 
+export interface AgentLaunchInput extends AgentToolInput {
+  /** 仅 Codex、Claude Code 和 Codex 桌面端。由主进程按当前账号和对话查项目，不收路径。 */
+  readonly conversationId?: string
+}
+
 export interface AgentInstallInput {
   readonly toolIds: readonly AgentToolId[]
 }
@@ -137,6 +142,7 @@ export type AgentsDomainEvent =
       readonly type: 'launch-cancelled'
       readonly sessionRevision: number
       readonly toolId: AgentToolId
+      readonly conversationId?: string
     }
   /** 做完了、没做成，或者要客户自己动手的一句话。 */
   | {
@@ -145,6 +151,8 @@ export type AgentsDomainEvent =
       readonly toolId: AgentToolId
       /** 打开结果要能跟着切页；设置变更的自检结果和退出指引要完整显示。 */
       readonly action?: 'launch' | 'change'
+      /** 只在从已有对话打开原版时带上，跟发起的那次匹配。 */
+      readonly conversationId?: string
       readonly tone: 'success' | 'problem'
       readonly message: string
       /** 跟自检结果分开显示，避免长提示把余额或额度说明挤掉。 */
@@ -166,8 +174,8 @@ export interface AgentsDomainService {
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
   uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  /** 在记着的项目文件夹里打开；没有就新建一个。DeepSeek 没有自己的窗口，在对话里用。 */
-  launch(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 从对话打开时跟随它的项目。没有指定项目时沿用工具原来的打开方式。 */
+  launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /**

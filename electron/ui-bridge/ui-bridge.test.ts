@@ -664,6 +664,22 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('accepts only a conversation and an opaque replacement ID for a project fork', () => {
+    const status = uiBridgeValidators['xingmang-ui:chat.getProjectFolderStatus']
+    const fork = uiBridgeValidators['xingmang-ui:chat.forkConversationToCli']
+    const conversationId = 'conv-1'
+    const replacementId = 'a'.repeat(64)
+    expect(status([{ conversationId }])).toEqual({ conversationId })
+    expect(fork([{ conversationId, replacementId }])).toEqual({ conversationId, replacementId })
+    for (const bad of [null, undefined, 'folder', '/tmp', 'a'.repeat(65)]) {
+      expect(() => fork([{ conversationId, replacementId: bad }])).toThrow()
+    }
+    for (const bad of [{ projectId: replacementId }, { path: '/tmp' }, { userId: 7 }]) {
+      expect(() => status([{ conversationId, ...bad }])).toThrow()
+      expect(() => fork([{ conversationId, replacementId, ...bad }])).toThrow()
+    }
+  })
+
   it('accepts only supported tools and nonempty, typed tool column changes', async () => {
     const fixture = createBridgeFixture()
     const ev = fixture.trustedEvent()

@@ -74,7 +74,8 @@ export interface OpenConversation {
   heldQuestions?: readonly ChatHeldQuestion[]
   /** 重选期间菜单只改原句，不动下一句的权限。 */
   selectingRetry?: boolean
-  outgoing?: OutgoingMessage & { retrySlots?: readonly RetrySlot[]; refusedModel?: string }
+  /** replacementId 只属于这一句。尚未查过是 undefined，查过但没有可用目录是 null。 */
+  outgoing?: OutgoingMessage & { retrySlots?: readonly RetrySlot[]; refusedModel?: string; replacementId?: string | null; retryFolder?: boolean }
   /** 正在为未发出的这句新开对话，原处仍可接着写下一句。 */
   forking?: boolean
   /** 跟着 `outgoing` 一起的附件，再点一次发送还是这几个。 */
@@ -594,12 +595,18 @@ export function createChatSession(options: ChatSessionOptions) {
     return buffer
   }
 
-  // 占用的判断只在这一次登录里有效。保留原句和编号，等客户重试后再判断能不能接续。
+  // 占用和目录的判断只在这一次登录里有效。重新发送要用原句的选项和编号，不能带走下一句。
   function expireFork(id: string) {
-    const outgoing = conversation(id)?.outgoing
-    if (outgoing?.status.kind === 'blocked' && outgoing.status.code === 'CONVERSATION_IN_USE') {
-      patch(id, current => ({ ...current, outgoing: { ...outgoing, status: { kind: 'unsent' } } }))
-    }
+    const view = conversation(id)
+    const outgoing = view?.outgoing
+    if (outgoing?.status.kind !== 'blocked') return
+    const retryFolder = outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND' && view?.detail?.projectFolder.isDefaultWorkspace === false
+    if (!retryFolder && outgoing.status.code !== 'CONVERSATION_IN_USE') return
+    patch(id, current => ({
+      ...current,
+      retryChoice: current.retryChoice ?? ledgers.get(id)?.choice,
+      outgoing: { ...outgoing, replacementId: undefined, retryFolder, status: { kind: 'unsent' } },
+    }))
   }
 
   function expireForks() {
@@ -982,12 +989,29 @@ export function createChatSession(options: ChatSessionOptions) {
     void submit(id, outgoing.text, 'resend', { attachments, skills, forkChoice: choice, composer: { skills: remaining } })
   }
 
-  /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
-  async function forkAndResend(id: string, isCurrent: () => boolean): Promise<string | undefined> {
+  async function findReplacement(id: string, isCurrent = () => true): Promise<string | undefined> {
     const view = conversation(id)
     const outgoing = view?.outgoing
-    if (view?.detail?.providerId !== 'codex' || outgoing?.status.kind !== 'blocked' || outgoing.status.code !== 'CONVERSATION_IN_USE'
+    if (!view?.detail || view.detail.projectFolder.isDefaultWorkspace ||
+        outgoing?.status.kind !== 'blocked' || outgoing.status.code !== 'PROJECT_FOLDER_NOT_FOUND') return
+    const started = generation
+    const result = await ask(() => chat.getProjectFolderStatus({ conversationId: id }))
+    if (started !== generation || !isCurrent() || conversation(id)?.outgoing !== outgoing || inFlight.has(id)) return
+    const replacementId = result.ok && result.data.available ? result.data.replacementId : undefined
+    patch(id, current => ({ ...current, outgoing: { ...outgoing, replacementId: replacementId ?? null } }))
+    return replacementId
+  }
+
+  /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
+  async function forkAndResend(id: string, isCurrent: () => boolean, replacementId?: string): Promise<string | undefined> {
+    const view = conversation(id)
+    const outgoing = view?.outgoing
+    if (!view?.detail || outgoing?.status.kind !== 'blocked'
       || !isCurrent() || isBusy(view) || inFlight.has(id)) return
+    if (replacementId !== undefined) {
+      if (outgoing.status.code !== 'PROJECT_FOLDER_NOT_FOUND' || outgoing.replacementId !== replacementId ||
+          view.detail.projectFolder.isDefaultWorkspace || store.getState().folderMove) return
+    } else if (view.detail.providerId !== 'codex' || outgoing.status.code !== 'CONVERSATION_IN_USE') return
     const started = generation
     const source = view.detail
     if (owner !== `${source.owner.siteId}:${source.owner.userId}`) return
@@ -1010,11 +1034,13 @@ export function createChatSession(options: ChatSessionOptions) {
     inFlight.add(id)
     patch(id, (previous) => ({ ...previous, forking: true }))
     try {
-      const result = await ask(() => chat.forkConversationToCli({ conversationId: id }))
+      const result = await ask(() => chat.forkConversationToCli({ conversationId: id, ...(replacementId !== undefined && { replacementId }) }))
       if (!current()) return
-      if (!result.ok && result.error.code === 'UNSUPPORTED') {
+      if (source.providerId === 'codex' && !result.ok && result.error.code === 'UNSUPPORTED') {
         expireFork(id)
-        return failed('请在原对话点「重新发送」，确认是否仍被占用')
+        return failed(replacementId === undefined
+          ? '请在原对话点「重新发送」，确认是否仍被占用'
+          : '请在原对话点「重新发送」，重新核对项目文件夹')
       }
       if (!result.ok) return failed(result.error.customerMessage)
       if (!result.data.forked) return failed(result.data.customerMessage)
@@ -1034,6 +1060,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const detail = read.data
       if (detail.conversationId !== next || detail.providerId !== source.providerId || detail.billingSourceKind !== source.billingSourceKind
         || detail.owner.siteId !== source.owner.siteId || detail.owner.userId !== source.owner.userId
+        || (replacementId !== undefined && (detail.projectFolder.isDefaultWorkspace || detail.projectFolder.folderId === source.projectFolder.folderId))
         || detail.runState !== 'idle' || detail.activeTurnId !== null || detail.hasPendingRequest || detail.pendingRequest
         || conversation(next) !== previous || inFlight.has(next) || loads.has(next)) return failed()
 
@@ -1100,7 +1127,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const outgoingRepeats = keepBaseline ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
-    if (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND') retryingFolder.add(id)
+    if (view.outgoing?.retryFolder || (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND')) retryingFolder.add(id)
     const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent({ ...view, ...composer }, text, attachments, skills)
     if (returned && !previous) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
@@ -1913,6 +1940,7 @@ export function createChatSession(options: ChatSessionOptions) {
       void submit(id, view.outgoing.text, 'resend', { attachments: view.outgoingAttachments, skills: view.outgoingSkills })
     },
 
+    findReplacement,
     forkAndResend,
 
     dismissRetry,

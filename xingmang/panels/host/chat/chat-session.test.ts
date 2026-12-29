@@ -2269,6 +2269,145 @@ describe('chat session in a conversation', () => {
 
   const fork = { forked: true, originalUnchanged: true, originalConversationId: 'talk-1', forkedSessionRef: 'talk-2' } as const
 
+  async function movedTalk(parts: Partial<ChatBridgeService> = {}, siteId: 'xm' | 'api' = 'xm') {
+    const replacementId = 'a'.repeat(64)
+    const forkConversationToCli = vi.fn(async () => uiOk(fork))
+    const context = await open({
+      getProjectFolderStatus: async () => uiOk({ available: true, replacementId }),
+      forkConversationToCli,
+      ...parts,
+    }, `${siteId}:7`)
+    const messages = [createFakeMessage('old', 'previous', 'assistant', '先前已经整理了两页')]
+    for (const id of ['talk-1', 'talk-2']) context.stored.set(id, createFakeConversation(id, {
+      owner: { siteId, userId: 7 },
+      messages, projectFolder: { folderId: 'folder-' + id, displayName: '资料', isDefaultWorkspace: false },
+    }))
+    context.session.open('talk-1')
+    await settle()
+    context.sendMessage.mockResolvedValueOnce(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到项目文件夹'))
+    context.session.setText('talk-1', '接着整理第三页')
+    context.session.send('talk-1')
+    await settle()
+    return { ...context, forkConversationToCli, replacementId }
+  }
+
+  it('forks a stranded question into the verified folder exactly once without mixing later words or options', async () => {
+    const { session, view, sent, replacementId, forkConversationToCli } = await movedTalk()
+    expect(await session.findReplacement('talk-1')).toBe(replacementId)
+    expect(view('talk-1').outgoing?.replacementId).toBe(replacementId)
+    session.setText('talk-1', '下一段另说')
+    session.changeSelection('talk-1', { modelId: 'codex-small', permissionId: 'auto' })
+    const move = () => session.forkAndResend('talk-1', () => true, replacementId)
+    const first = move()
+    session.resend('talk-1')
+    expect(await move()).toBeUndefined()
+    expect(await first).toBe('talk-2')
+    await settle()
+    expect(forkConversationToCli).toHaveBeenCalledExactlyOnceWith({ conversationId: 'talk-1', replacementId })
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toEqual({ ...sent[0], conversationId: 'talk-2', clientRequestId: sent[1].clientRequestId })
+    expect(view('talk-2').detail?.messages[0].content).toBe('先前已经整理了两页')
+    expect(view('talk-1').outgoing).toBeUndefined()
+    expect(view('talk-1').text).toBe('下一段另说')
+    expect(await move()).toBeUndefined()
+  })
+
+  it.each(['xm', 'api'] as const)('requires a fresh refusal and confirmation after signing back in on %s', async siteId => {
+    const next = 'b'.repeat(64)
+    const lookup = vi.fn<ChatBridgeService['getProjectFolderStatus']>()
+      .mockResolvedValueOnce(uiOk({ available: true, replacementId: 'a'.repeat(64) }))
+      .mockResolvedValue(uiOk({ available: true, replacementId: next }))
+    const { session, view, sent, emit, sendMessage, replacementId, forkConversationToCli } = await movedTalk({ getProjectFolderStatus: lookup }, siteId)
+    expect(await session.findReplacement('talk-1')).toBe(replacementId)
+    session.setText('talk-1', '下一段另说')
+    session.changeSelection('talk-1', { modelId: 'codex-small', permissionId: 'auto' })
+    emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+    session.signIn(`${siteId}:7`)
+    await settle()
+    expect(view('talk-1')).toMatchObject({ text: '下一段另说', outgoing: { text: '接着整理第三页', status: { kind: 'unsent' } } })
+    expect(view('talk-1').outgoing?.replacementId).toBeUndefined()
+    const move = (id: string) => session.forkAndResend('talk-1', () => true, id)
+    expect(await move(replacementId)).toBeUndefined()
+    expect(await session.findReplacement('talk-1')).toBeUndefined()
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(sent).toHaveLength(1)
+
+    sendMessage.mockResolvedValueOnce(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到项目文件夹'))
+    session.resend('talk-1')
+    await settle()
+    expect(sent).toEqual([sent[0], sent[0]])
+    expect(await session.findReplacement('talk-1')).toBe(next)
+    expect(await move(replacementId)).toBeUndefined()
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(await Promise.all([move(next), move(next)])).toEqual(['talk-2', undefined])
+    await settle()
+    expect(forkConversationToCli).toHaveBeenCalledExactlyOnceWith({ conversationId: 'talk-1', replacementId: next })
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toEqual({ ...sent[0], conversationId: 'talk-2', clientRequestId: sent[2].clientRequestId })
+    expect(view('talk-1').detail?.messages[0].content).toBe('先前已经整理了两页')
+    expect(view('talk-1')).toMatchObject({ text: '下一段另说', outgoing: undefined })
+  })
+
+  it('waits for a manual resend if the original project folder is back after login', async () => {
+    const { session, view, sent, replacementId, forkConversationToCli } = await movedTalk()
+    expect(await session.findReplacement('talk-1')).toBe(replacementId)
+    session.setText('talk-1', '只留在原处')
+    session.signIn('xm:7')
+    await settle()
+    expect(sent).toHaveLength(1)
+    session.resend('talk-1')
+    session.resend('talk-1')
+    await settle()
+    expect(sent).toEqual([sent[0], sent[0]])
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(view('talk-1')).toMatchObject({ text: '只留在原处', outgoing: undefined })
+  })
+
+  it('retires a stale project fork when the login notification arrives late', async () => {
+    const { session, view, sent, notes, replacementId } = await movedTalk({
+      forkConversationToCli: async () => uiErr('UNSUPPORTED', '当前工具暂不支持该操作'),
+    })
+    await session.findReplacement('talk-1')
+    session.setText('talk-1', '另一句')
+    expect(await session.forkAndResend('talk-1', () => true, replacementId)).toBeUndefined()
+    expect(view('talk-1')).toMatchObject({ text: '另一句', outgoing: { text: '接着整理第三页', status: { kind: 'unsent' } } })
+    expect(notes.at(-1)).toContain('重新发送')
+    expect(sent).toHaveLength(1)
+  })
+
+  it('does not send or discard a stranded message when the replacement changes or the user leaves during the copy', async () => {
+    for (const current of [true, false]) {
+      const { session, sent, replacementId, view } = await movedTalk({
+        forkConversationToCli: async () => current ? uiErr('PROJECT_FOLDER_NOT_FOUND', '请重新选择') : uiOk(fork),
+      })
+      let visiting = true
+      await session.findReplacement('talk-1')
+      const copying = session.forkAndResend('talk-1', () => visiting, replacementId)
+      visiting = current
+      expect(await copying).toBeUndefined()
+      expect(view('talk-1').outgoing?.text).toBe('接着整理第三页')
+      expect(sent).toHaveLength(1)
+    }
+  })
+
+  it('ignores a directory lookup that finishes after the original question was retried', async () => {
+    let done!: () => void
+    const { session, view, sent, forkConversationToCli, replacementId } = await movedTalk({
+      getProjectFolderStatus: () => new Promise(resolve => {
+        done = () => resolve(uiOk({ available: true, replacementId }))
+      }),
+    })
+    const lookup = session.findReplacement('talk-1')
+    session.resend('talk-1')
+    done()
+    expect(await lookup).toBeUndefined()
+    await settle()
+    await session.forkAndResend('talk-1', () => true, replacementId)
+    expect(view('talk-1').outgoing).toBeUndefined()
+    expect(forkConversationToCli).not.toHaveBeenCalled()
+    expect(sent).toEqual([sent[0], sent[0]])
+  })
+
   async function occupied(parts: Partial<ChatBridgeService> = {}) {
     const context = await openTalk({ forkConversationToCli: async () => uiOk(fork), ...parts })
     context.sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '这段对话正在 Codex 里打开着'))

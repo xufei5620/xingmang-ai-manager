@@ -64,7 +64,7 @@ export function ToolFrame({ chat, columns, statuses, provider, providers, active
   const conversations = useMemo(() => list ? toToolConversations(list, recentCount, available, statuses) : { status: 'loading' as const }, [list, recentCount, available, statuses])
   const found = useMemo(() => list && searchText.trim() !== '' ? searchConversations(list, searchText, statuses) : undefined, [list, searchText, statuses])
   const tools = useMemo(() => toColumnTools(providers, state, toolId, statuses), [providers, state, toolId, statuses])
-  const openNativeApp = useNativeApp(agents, toolId, showToast)
+  const openNativeApp = useNativeApp(agents, toolId, showToast, activeId)
 
   const onViewChange = (change: Partial<ToolColumnView>) => views.change(toolId, change)
   const idsIn = (id: string) => list?.projects.find(({ projectId }) => projectId === id)?.conversationIds ?? []

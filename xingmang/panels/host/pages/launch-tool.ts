@@ -4,7 +4,7 @@ import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 
 function doNothing() {}
 
-type AgentsApi = UiDomainApi<AgentsDomainService>
+type AgentsApi = Pick<UiDomainApi<AgentsDomainService>, 'launch' | 'subscribe'>
 
 export function untilLoginEnds(remove: () => void): () => void {
   return readXingmangUiBridge()?.account.subscribe((event) => {
@@ -12,18 +12,20 @@ export function untilLoginEnds(remove: () => void): () => void {
   }) ?? doNothing
 }
 
-// 打开先回「已受理」，真正的结果可能在切页以后才到。同一次登录、同一工具只等一份。
-const opening = new WeakMap<AgentsApi, Set<AgentToolId>>()
+// 打开先回「已受理」，真正的结果可能在切页以后才到。切换了对话，不能把上次的结果当成这次的。
+const opening = new WeakMap<AgentsApi, Set<string>>()
 
 /** 打开工具自己的软件，或者在终端里打开它的命令行。结果用提示条说。 */
-export async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: (message: ToastMessage) => void): Promise<void> {
-  const pending = opening.get(agents) ?? new Set<AgentToolId>()
-  if (pending.has(toolId)) return
+export async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToast: (message: ToastMessage) => void, conversationId?: string): Promise<void> {
+  const input = conversationId === undefined ? { toolId } : { toolId, conversationId }
+  const key = JSON.stringify(input)
+  const pending = opening.get(agents) ?? new Set<string>()
+  if (pending.has(key)) return
   opening.set(agents, pending)
-  pending.add(toolId)
+  pending.add(key)
 
   const unsubscribe = agents.subscribe((event) => {
-    if (event.type === 'snapshot-changed' || event.toolId !== toolId) return
+    if (event.type === 'snapshot-changed' || event.toolId !== toolId || event.conversationId !== conversationId) return
     if (event.type === 'launch-cancelled') finish()
     // 打开成功也可能附带账号来源或只读文件夹提醒。按启动结果排队，不靠提示文字猜有没有提醒。
     else if (event.action === 'launch') finish(event.message)
@@ -36,12 +38,12 @@ export async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToa
     done = true
     unsubscribe()
     unsubscribeAccount()
-    pending.delete(toolId)
+    pending.delete(key)
     if (message) showToast({ text: message, important: true, until: untilLoginEnds })
   }
 
   try {
-    const result = await agents.launch({ toolId })
+    const result = await agents.launch(input)
     if (!result.ok) finish(result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage)
   } catch {
     finish('操作未完成，请重试')

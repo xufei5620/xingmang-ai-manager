@@ -79,12 +79,15 @@ interface TurnDeps {
   attachments: NativeChatAttachments
 }
 
-/** Only a refused resume on the current account gives the page a source to fork. */
-export interface OccupiedConversation {
+/** The two refusals grant different actions. Neither can be supplied by a renderer. */
+export interface ConversationForkSource {
   lease: UiAccountLease
-  nativeSessionId: string
-  selection: ServicePreferences
-  copy?: { conversationId: string; nativeSessionId: string }
+  reason: 'occupied' | 'missing-folder'
+  nativeSessionId: string | null
+  /** The original refusal and the eventual send on the copy have different request IDs. */
+  requestId?: string
+  selection?: ServicePreferences
+  copy?: { conversationId: string; nativeSessionId: string | null; projectPath: string; folderIdentity: string | null }
   forkedId?: string
 }
 
@@ -162,7 +165,7 @@ type PromptQueue = ReturnType<typeof createNativeChatPrompts>
 
 function begin(
   deps: TurnDeps, unclosed: ReturnType<typeof createUnclosedTools>, sizes: ReturnType<typeof createRequestSizes>, lease: UiAccountLease, request: Submission,
-  origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, occupied: WeakMap<ChatRoom, OccupiedConversation>, release: () => void,
+  origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras, forks: WeakMap<ChatRoom, ConversationForkSource>, release: () => void,
 ) {
   const { scope, rooms, catalog, store, folders, questions } = deps
   const { input } = request
@@ -185,6 +188,7 @@ function begin(
   let stream: NativeChatStream | undefined
   let sessionId: string | undefined
   let openRefused = false
+  let missingFolder = false
   let nativeTurnId: string | undefined
   let startedAt: string | undefined
   let unsubscribe: (() => void) | undefined
@@ -390,6 +394,17 @@ function begin(
     return done
   }
 
+  async function confirmProject(record: ChatRoom['record']) {
+    try {
+      await unlessStopped(folders.confirm(lease, record))
+    } catch (error) {
+      // Only our own folder verification can authorize moving a conversation.
+      // A tool or a relay reporting the same error cannot do so.
+      missingFolder = error instanceof ServiceFault && error.detail.code === 'PROJECT_FOLDER_NOT_FOUND'
+      throw error
+    }
+  }
+
   async function execute(): Promise<Accepted> {
     let record = (await store.read(lease)).conversations.find(item => item.conversationId === conversationId)
     check()
@@ -413,7 +428,7 @@ function begin(
     if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
     if (!await unlessStopped(unclosed.close(conversationId))) reject('BACKEND_GUARD_BLOCKED', unclosedMessage)
     check()
-    await unlessStopped(folders.confirm(lease, record))
+    await confirmProject(record)
     check()
     const { providerId, projectPath } = record
     if (needsDeepSeekSelection(record) && input.modelId === undefined) reject('MODEL_UNAVAILABLE')
@@ -439,7 +454,7 @@ function begin(
     log = journal(store, scope, lease, room, request, selection, extras.keepPermission)
     const duplicate = await log.reserve()
     if (duplicate) return duplicate
-    occupied.delete(room)
+    forks.delete(room)
     reserved = true
     check()
     // Not earlier: once a message was accepted its files are gone, and asking
@@ -463,7 +478,7 @@ function begin(
       ...(resume && (!previousGroup || resume.requireSingleDeepSeekGroup) ? { requireSingleDeepSeekGroup: true } : {}),
     }))
     check()
-    await unlessStopped(folders.confirm(lease, record))
+    await confirmProject(record)
     check()
     const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
     measured('prepare')
@@ -475,7 +490,7 @@ function begin(
     openRefused = !reply.ok && reply.error.code !== 'CONVERSATION_IN_USE'
     if (!reply.ok && reply.error.code === 'CONVERSATION_IN_USE' && origin === 'home' && providerId === 'codex' && record.nativeSessionId) {
       check()
-      occupied.set(room, { lease, nativeSessionId: record.nativeSessionId, selection })
+      forks.set(room, { reason: 'occupied', lease, nativeSessionId: record.nativeSessionId, selection })
     }
     const opened = take(reply)
     check()
@@ -565,6 +580,15 @@ function begin(
       if (guard && room && !stopping) catalog.forget(room.record.providerId)
       if (acknowledged) throw new ServiceFault(error)
       await close()
+      if (missingFolder && origin === 'home' && room && !room.record.projectFolder.isDefaultWorkspace &&
+          !stopping && !dispatched && !unconfirmed && toolClosed && scope.isCurrent(lease)) {
+        const previous = forks.get(room)
+        const { nativeSessionId } = room.record
+        if (previous?.reason !== 'missing-folder' || previous.lease !== lease ||
+            previous.nativeSessionId !== nativeSessionId || previous.requestId !== requestId) {
+          forks.set(room, { reason: 'missing-folder', lease, nativeSessionId, requestId })
+        }
+      }
       throw unconfirmed || cause instanceof UnconfirmedSend ? new UnconfirmedSend() : new ServiceFault(dispatched ? error : describeUnsent(error))
     }
   }
@@ -591,7 +615,7 @@ type TurnMethods = Pick<ChatDomainService, 'sendMessage' | 'stopTurn' | 'respond
 
 export function createTurns(deps: TurnDeps) {
   const { scope, store } = deps
-  const occupied = new WeakMap<ChatRoom, OccupiedConversation>()
+  const forks = new WeakMap<ChatRoom, ConversationForkSource>()
   const active = new Map<string, ReturnType<typeof begin>>()
   const unclosed = createUnclosedTools()
   const sizes = createRequestSizes()
@@ -664,7 +688,7 @@ export function createTurns(deps: TurnDeps) {
       if (previous) return previous
       reject('BACKEND_GUARD_BLOCKED', heldMessage)
     }
-    const turn = begin(deps, unclosed, sizes, lease, request, origin, extras, occupied, () => {
+    const turn = begin(deps, unclosed, sizes, lease, request, origin, extras, forks, () => {
       if (active.get(conversationId) === turn) active.delete(conversationId)
     })
     active.set(conversationId, turn)
@@ -710,12 +734,22 @@ export function createTurns(deps: TurnDeps) {
   }
   return {
     methods, respond,
-    forkSource(lease: UiAccountLease, room: ChatRoom): OccupiedConversation {
-      const source = occupied.get(room)
+    forkSource(lease: UiAccountLease, room: ChatRoom, reason: ConversationForkSource['reason']): ConversationForkSource {
+      const source = forks.get(room)
       if (holds.size) reject('BACKEND_GUARD_BLOCKED', heldMessage)
       if (unclosed.has(room.record.conversationId)) reject('BACKEND_GUARD_BLOCKED', unclosedMessage)
-      if (!source || source.lease !== lease || source.nativeSessionId !== room.record.nativeSessionId ||
-          room.record.providerId !== 'codex' || room.record.activeTurnId || room.live) reject('UNSUPPORTED')
+      const record = room.record
+      if (!source || source.reason !== reason || source.lease !== lease || source.nativeSessionId !== record.nativeSessionId ||
+          record.activeTurnId || room.live) reject('UNSUPPORTED')
+      if (reason === 'occupied' && (record.providerId !== 'codex' || !record.nativeSessionId)) reject('UNSUPPORTED')
+      if (reason === 'missing-folder') {
+        if (record.receipts.at(-1)?.status === 'interrupted' || record.receipts.some(r => r.status === 'pending')) reject('SEND_UNCONFIRMED')
+        if (!record.nativeSessionId && (record.receipts.length || record.retiredRequests || room.messages.length ||
+            room.earlierTurns || record.lastStopRequestSent || record.lastStopHasProgress)) reject('CONVERSATION_READ_FAILED')
+        if (record.nativeSessionId && record.providerId !== 'codex') {
+          reject('UNSUPPORTED', '这个工具暂不能复制对话，请恢复原文件夹，或在新文件夹里新建对话。')
+        }
+      }
       return source
     },
     hold(until: NativeChatHoldUntil = 'switched') {

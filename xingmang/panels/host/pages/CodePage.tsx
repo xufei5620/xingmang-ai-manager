@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CodeWorkbenchDomainService, CodeWorkbenchProject } from '../../../core/code-workbench-contract'
 import { ChangesPanel } from '../../pages/code/ChangesPanel'
 import { CodeLayout, type CodeFrameProps } from '../../pages/code/CodeColumn'
@@ -16,6 +16,7 @@ import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCo
 import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
+import { untilLoginEnds } from './launch-tool'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly coding: UiDomainApi<CodeWorkbenchDomainService> }
@@ -32,6 +33,8 @@ function startTimer(callback: () => void, delayMs: number): () => void {
 }
 
 type View = { readonly section: CodeSectionId } | { readonly projectId: string }
+/** 安装服务没起来时，已经装好的工具和原有项目照常使用。 */
+type CodePageProps = HostPageProps<'coding'> & { readonly domains: Partial<HostPageProps<'agents'>['domains']> }
 
 interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conversationId' | 'openFeatures' | 'onNewConversation' | 'onRecharge' | 'onOpenDisabledKeys' | 'onSignIn' | 'onOpenAgents' | 'onOpenSkills' | 'onUseProvider' | 'onOpenFolder' | 'onNotify'> {
   readonly code: CodeSession
@@ -91,14 +94,22 @@ function ProjectChanges({ code, project, state }: { readonly code: CodeSession; 
   )
 }
 
-function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, navigate, back }: HostPageProps<'coding'> & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
+function ConnectedCodePage({ chat, chatState, domains, signedIn, openFeatures, showToast, navigate, back }: CodePageProps & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
   const [code] = useState(() => createCodeSession({ chat, now: () => new Date(), notify: (text) => showToast({ text }), setTimer: startTimer }))
   const state = useSyncExternalStore(code.subscribe, code.getState, code.getState)
-  const [chosenView, setView] = useState<View>()
+  const [chosenView, setChosenView] = useState<View>()
   const [chosenProjectId, setChosenProjectId] = useState<string>()
   const [collapsed, setCollapsed] = useState(false)
   const { coding } = domains
+  const agents = signedIn && openFeatures.has('agents') ? domains.agents : undefined
   useEffect(() => code.connect(coding), [code, coding])
+  useLayoutEffect(() => {
+    const stop = untilLoginEnds(code.cancelInstallOpen)
+    return () => {
+      stop()
+      code.cancelInstallOpen()
+    }
+  }, [code, coding, agents])
 
   const { snapshot } = state
   const now = new Date()
@@ -114,18 +125,32 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
   const cellFeatures = useMemo(() => new Set([...openFeatures].filter((id) => id !== 'voice')), [openFeatures])
   const notify = (text: string) => showToast({ text })
 
-  async function start(target: string | undefined, toolId: CodeToolId) {
+  function setView(next: View) {
+    code.cancelInstallOpen()
+    setChosenView(next)
+  }
+
+  async function start(target: string | undefined, toolId: CodeToolId, install = false) {
     const providerId = toProviderId(toolId)
     if (providerId === undefined) return
     const tool = tools.find(({ id }) => id === toolId)
-    if (tool?.installed === false) return navigate('agents')
     if (tool?.unavailable) return notify(`${tool.fullName} 暂不可用`)
+    if (tool?.installed === false) {
+      // 只有写明“安装并打开”的按钮才代客户安装。菜单里的“未安装”仍带去看详情。
+      if (!install) return navigate('agents')
+      if (!agents || !chatState.options.some((option) => option.id === providerId && option.availability === 'not-installed')) return notify('暂时无法安装工具，请稍后重试')
+      const opened = await code.installAndOpen(target, providerId, agents)
+      if (opened !== undefined) setView({ projectId: opened })
+      return
+    }
+    code.cancelInstallOpen()
     const id = target ?? await code.addProject()
     if (id === undefined) return
     if (await code.startConversation(id, providerId) !== undefined) setView({ projectId: id })
   }
 
   async function addFolder() {
+    code.cancelInstallOpen()
     const id = await code.addProject()
     if (id !== undefined) setChosenProjectId(id)
   }
@@ -163,7 +188,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     const providerId = toProviderId(toolId)
     const opened = providerId && await code.assignTask(taskId, providerId)
     // 等的时候去了别处的不拉走，任务已经指派好，那句话也写在对话里了。
-    if (opened !== undefined) setView((current) => current !== undefined && 'section' in current && current.section === 'tasks' ? { projectId: opened } : current)
+    if (opened !== undefined) setChosenView((current) => current !== undefined && 'section' in current && current.section === 'tasks' ? { projectId: opened } : current)
   }
 
   const frame: CodeFrameProps = {
@@ -280,11 +305,15 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
       view="chat"
       moreToolIcons={[]}
       recents={toRecentWorks(snapshot, now)}
-      onProjectChange={setChosenProjectId}
+      installing={tools.find(({ id }) => toProviderId(id) === state.installing)?.id}
+      onProjectChange={(id) => {
+        code.cancelInstallOpen()
+        setChosenProjectId(id)
+      }}
       onAddFolder={() => void addFolder()}
       onDeviceChange={() => undefined}
       onViewChange={() => undefined}
-      onOpenTool={(toolId) => void start(projectId, toolId)}
+      onOpenTool={(toolId) => void start(projectId, toolId, true)}
       onOpenDesktopApp={() => undefined}
       onOpenRecent={openById}
     />
@@ -292,7 +321,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
 }
 
 /** 对话那一份没建起来时（主程序没接上）什么都做不了，不画半张页面。 */
-function CodeHostPage(props: HostPageProps<'coding'>) {
+function CodeHostPage(props: CodePageProps) {
   return props.chat && props.chatState ? <ConnectedCodePage {...props} chat={props.chat} chatState={props.chatState} /> : null
 }
 

@@ -17,7 +17,7 @@ export function findNativeTool(snapshot: AgentsSnapshot | null, providerId: stri
 }
 
 /** 打开这个工具自己的软件。没装时没有，那一行就不显示。 */
-export function useNativeApp(agents: UiDomainApi<AgentsDomainService> | undefined, providerId: string, showToast: (message: ToastMessage) => void): (() => void) | undefined {
+export function useNativeApp(agents: UiDomainApi<AgentsDomainService> | undefined, providerId: string, showToast: (message: ToastMessage) => void, conversationId?: string): (() => void) | undefined {
   const [snapshot, setSnapshot] = useState<AgentsSnapshot | null>(null)
   useEffect(() => {
     if (!agents) return undefined
@@ -38,5 +38,5 @@ export function useNativeApp(agents: UiDomainApi<AgentsDomainService> | undefine
     }
   }, [agents])
   const toolId = findNativeTool(snapshot, providerId)
-  return agents && toolId !== undefined ? () => void launchTool(agents, toolId, showToast) : undefined
+  return agents && toolId !== undefined ? () => void launchTool(agents, toolId, showToast, conversationId) : undefined
 }

@@ -604,7 +604,9 @@ export function HostApp(props: HostAppProps) {
     if (talk) lastOpened.current[talk.providerId] = talk.conversationId
   })
 
-  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) => outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND').map(([id]) => id).join('\n')
+  const strandedKey = Object.entries(chatState.conversations).filter(([, { outgoing }]) =>
+    outgoing?.status.kind === 'blocked' && outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND' && !outgoing.replacementId,
+  ).map(([id]) => id).join('\n')
   // 旧对话的文件夹不在了，不等于它的项目现在用着的那个也不在了，要另外问。
   useEffect(() => {
     for (const id of strandedKey.split('\n')) {

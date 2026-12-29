@@ -115,6 +115,7 @@ import type {
   UpdateCheckStatus,
   UpdateSource,
   UpdateState,
+  VerifiedLaunchProject,
   VersionUpdateStatus,
 } from './system-service'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
@@ -144,7 +145,7 @@ import { codexDesktopChineseOffMessage } from './remote-features'
 import { inspectWindowsStoreAvailability } from './windows-store-availability'
 import { uiPageNames } from './ui-page-names'
 import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
-import { existingWorkspaceDirectory } from './workspace-access'
+import { assertWorkspaceDirectory, existingWorkspaceDirectory } from './workspace-access'
 
 const execFileAsync = promisify(execFile)
 
@@ -2613,12 +2614,20 @@ export interface CodexDesktopServiceOptions {
    * with the CDP activation wrapped only to log why it failed.
    */
   activateCodexDesktop?: typeof activateCodexDesktopDefault
+  /** 单测隔离系统的启动探测，避免调用本机 PowerShell、等待真实窗口。 */
+  windowsLaunchProbes?: {
+    inspect(): Promise<DesktopAppStatus>
+    sessions: typeof listCodexDesktopSessionProcessIds
+    wait: typeof waitForCodexDesktopSessionProcesses
+  }
   activateCodexDesktopWithCdp?: typeof activateCodexDesktopWithCdpDefault
   getAvailableLoopbackPort?: typeof getAvailableLoopbackPortDefault
   injectCodexDesktopChineseLocale?: typeof injectCodexDesktopChineseLocaleDefault
 }
 
 export interface CodexDesktopLaunchOptions {
+  /** 绑定旧对话的项目。指定后必须送达这个文件夹，不得改用上次的项目。 */
+  project?: VerifiedLaunchProject
   /** Enables the short-lived loopback CDP locale patch for a Chinese restart. */
   injectChinese?: boolean
   /**
@@ -2764,6 +2773,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     injectCodexDesktopChineseLocale = injectCodexDesktopChineseLocaleDefault,
   } = options
   let codexDesktopInstalling = false
+  let projectLaunchSequence = 0
   let queuedInstall: { intent: CodexDesktopInstallIntent; result: Promise<CodexDesktopInstallResult> } | undefined
   let macosInstallArchitecture: Promise<MacosDesktopArchitecture> | null = null
   const installCancellations = new InstallCancellationRegistry()
@@ -4019,6 +4029,11 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     if (!canLaunchManagedProvider(nativeConfig)) {
       throw new Error(managedProviderLaunchBlockedMessage('codex'))
     }
+    const { project } = launchOptions
+    if (project) {
+      await project.verify()
+      assertWorkspaceDirectory(project.workspace, platform, '项目文件夹不存在，请重新选择。')
+    }
     if (platform === 'darwin') {
       // Desktop ships its own runtime. Requiring `codex app` here blocks a
       // valid app installation whenever the separate CLI/Node is absent.
@@ -4031,11 +4046,12 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       }
       // 记着的文件夹被删了或挪走了：跟 Windows 一样不带文件夹打开，Codex 回到它自己上次的项目。
       // 以前报「项目文件夹不存在，请重新选择」，这张卡上没有地方选，点「重试」还是同一句（0.2.24 Mac）。
-      const workspace = existingWorkspaceDirectory(store.read().workspace, platform)
+      const workspace = project?.workspace ?? existingWorkspaceDirectory(store.read().workspace, platform)
       // 已经开着的 Codex 收不到启动参数（LaunchServices 只把链接交过去），那时只照旧连加速。
       const startupRoute = await prepareStartupBeforeLaunch(!desktopApp.running)
       const appArguments = startupRoute.kind === 'none' ? [] : [formatCodexStartupMacArgument(startupRoute.hostResolverRules)]
       try {
+        if (project) await project.verify()
         await executeCommand(buildMacosCodexAppLaunchPlan(desktopApp.path, workspace, codexEnv.CODEX_HOME, appArguments), {
           ...(workspace === null ? {} : { cwd: workspace }),
           env: trustedCommandEnvironment(codexEnv),
@@ -4052,7 +4068,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     }
     if (platform !== 'win32') throw new Error('Codex 桌面端启动目前仅支持 Windows')
 
-    const desktopApp = await inspectCodexDesktop()
+    const probes = options.windowsLaunchProbes ?? {
+      inspect: inspectCodexDesktop, sessions: listCodexDesktopSessionProcessIds, wait: waitForCodexDesktopSessionProcesses,
+    }
+    const desktopApp = await probes.inspect()
     if (!desktopApp.installed || !desktopApp.path) {
       throw new Error('未检测到 Codex 桌面端，请先安装后重新检测')
     }
@@ -4067,14 +4086,20 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     if (!packageFamilyName && mode === 'restart') {
       throw new Error('未能确认需要重启的 Codex 桌面端，请重新检测后重试')
     }
-    const workspace = store.read().workspace
     let workspaceUrl: string | null = null
-    try {
-      if (fs.statSync(workspace).isDirectory()) workspaceUrl = buildCodexDesktopWorkspaceUrl(workspace)
-    } catch {
-      // Keep the legacy AppsFolder fallback available when the user has not
-      // selected a workspace yet. The next launch can use the deep link once
-      // the workspace is configured.
+    if (project) {
+      workspaceUrl = buildCodexDesktopWorkspaceUrl(project.workspace)
+      // activateCodexDesktop 的参数上限。不要先关掉客户正在用的窗口才发现带不进项目。
+      if (workspaceUrl.length > 2_048) throw new Error('项目文件夹路径过长，无法在 Codex 桌面端中打开。')
+    } else {
+      const workspace = store.read().workspace
+      try {
+        if (fs.statSync(workspace).isDirectory()) workspaceUrl = buildCodexDesktopWorkspaceUrl(workspace)
+      } catch {
+        // Keep the legacy AppsFolder fallback available when the user has not
+        // selected a workspace yet. The next launch can use the deep link once
+        // the workspace is configured.
+      }
     }
 
     // Restart closes what it finds, so it keeps the owner-checked, fail-closed
@@ -4087,7 +4112,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       : []
     const alreadyRunning = mode === 'restart'
       ? existingProcesses.length > 0
-      : (await listCodexDesktopSessionProcessIds(packageFamilyName)).length > 0
+      : (await probes.sessions(packageFamilyName)).length > 0
     const restarted = mode === 'restart' && existingProcesses.length > 0
     const needsFreshActivation = mode === 'restart' || !alreadyRunning
     // 以前在这之前就连加速；改到这里，是因为要先知道这次会不会拉起新进程（启动参数只对新进程生效）。
@@ -4098,6 +4123,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const startupArguments = startupRoute.kind === 'none'
       ? ''
       : formatCodexStartupWindowsArgument(startupRoute.hostResolverRules)
+    async function verifyBeforeActivation(): Promise<void> {
+      try {
+        await project?.verify()
+      } catch (error) {
+        // 还没交给系统启动，确定没有进程在用这条通道。
+        if (startupRoute.kind === 'tunnel') startupRoute.release()
+        throw error
+      }
+    }
     const repairPermissionState = async (): Promise<void> => {
       if (!launchOptions.repairPermissionModeVisibility || !codexEnv.CODEX_HOME) return
       try {
@@ -4109,6 +4143,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       }
     }
     if (mode === 'restart') {
+      if (project) await verifyBeforeActivation()
       try {
         // Restart without a known family already stopped above.
         if (packageFamilyName) await terminateCodexDesktopProcesses(existingProcesses, packageFamilyName)
@@ -4147,25 +4182,21 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       })
     }
     let workspaceLaunchDelivered = false
-    const launchWithWorkspace = async (): Promise<void> => {
-      if (!workspaceUrl) {
-        await launchWithExplorer()
-        return
-      }
+    const launchWithWorkspace = async (url: string): Promise<void> => {
       // Do not pass codex:// to explorer.exe. If the sideloaded package
       // has not registered the protocol handler, Explorer treats the query's
       // path as a normal folder and opens Documents instead of Codex. The
       // AppModel activation manager delivers the same URL directly to the
       // packaged app without exposing a shell window.
-      const pid = await activateCodexDesktop(desktopAppPath, workspaceUrl)
+      const pid = await activateCodexDesktop(desktopAppPath, url)
       if (pid !== null) activationProcessId = pid
       workspaceLaunchDelivered = true
     }
     const launchFresh = async (): Promise<void> => {
+      if (!workspaceUrl) return launchWithExplorer()
       try {
-        await launchWithWorkspace()
+        await launchWithWorkspace(workspaceUrl)
       } catch (error) {
-        if (!workspaceUrl) throw error
         activationFailures.push(error)
         const message = error instanceof Error ? error.message : String(error)
         // Damaged or older Store registrations may reject arguments through
@@ -4184,23 +4215,20 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     let activatedViaAppModel = false
     let chineseLocale = initialCodexDesktopChineseLocale(launchOptions, needsFreshActivation)
     if (needsFreshActivation) {
+      if (project && (shouldInjectChinese || startupArguments)) await verifyBeforeActivation()
       try {
         if (shouldInjectChinese) {
           cdpPort = await getAvailableLoopbackPort()
           activationProcessId = await activateCodexDesktopWithCdp(desktopAppPath, cdpPort, undefined, startupArguments)
           cdpActivationProcessId = activationProcessId
-          // CDP activation starts a fresh Electron process. The official
-          // deep link then attaches the configured workspace to that process.
-          await launchFresh()
         } else if (startupArguments) {
           // Same two-step activation as the CDP path (#976 verified the flag
           // on this route): the first activation starts the process with the
           // startup argument, the deep link then attaches the workspace.
           activationProcessId = await activateCodexDesktop(desktopAppPath, startupArguments)
-          await launchFresh()
-        } else {
-          await launchFresh()
         }
+        // 固定项目的链接单独发，不能让普通启动的回退逻辑吞掉交付失败。
+        if (!project) await launchFresh()
         activatedViaAppModel = shouldInjectChinese || Boolean(startupArguments)
       } catch (error) {
         activationFailures.push(error)
@@ -4216,16 +4244,28 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         // 下面的普通打开带不上启动参数：补连加速，中文不因为这一下丢掉（报错之前进程可能已经带着参数
         // 起来了，所以通道留着，到期自己关）。
         if (startupRoute.kind === 'tunnel') await startupRoute.fallback(error)
-        try {
-          // 工作区链接也走同一个 AppModel 脚本。确认受限后直接按开始菜单那样打开，不再重复启动脚本。
-          if (activationRestricted) await launchWithExplorer()
-          else await launchFresh()
-        } catch (fallbackError) {
-          const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-          throw new Error(`无法发送 Codex 桌面端启动请求：${fallbackMessage}`)
+        if (!project) {
+          try {
+            // 工作区链接也走同一个 AppModel 脚本。确认受限后直接按开始菜单那样打开，不再重复启动脚本。
+            if (activationRestricted) await launchWithExplorer()
+            else await launchFresh()
+          } catch (fallbackError) {
+            const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+            throw new Error(`无法发送 Codex 桌面端启动请求：${fallbackMessage}`)
+          }
         }
       }
-    } else {
+    }
+    if (project) {
+      // Codex 本来就开着也要发送。增强启动成功只能说明进程起来了，不能代表项目已交给它。
+      await project.verify()
+      if (!workspaceUrl) throw new Error('Codex 桌面端的项目文件夹无效')
+      try {
+        await launchWithWorkspace(workspaceUrl)
+      } catch (error) {
+        throw new Error('未能在 Codex 桌面端中打开该项目文件夹，请重试。', { cause: error })
+      }
+    } else if (!needsFreshActivation) {
       try {
         await launchFresh()
       } catch (error) {
@@ -4236,7 +4276,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
 
     return async () => {
       heartbeat?.setStage('waiting-window')
-      let startedProcesses = await waitForCodexDesktopSessionProcesses(
+      let startedProcesses = await probes.wait(
         activatedViaAppModel || workspaceLaunchDelivered
           ? codexDesktopLaunchInitialWaitMs
           : codexDesktopLaunchFallbackWaitMs,
@@ -4249,7 +4289,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       }
       if (!startedProcesses.length) startedProcesses = await processFromActivationPid()
 
-      if (!startedProcesses.length && workspaceLaunchDelivered) {
+      if (!startedProcesses.length && workspaceLaunchDelivered && !project) {
         // COM activation can be unavailable for a per-user Store registration
         // while Explorer still knows how to activate the package. Retry only
         // the plain AppsFolder route; sending codex:// to Explorer can open the
@@ -4264,7 +4304,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         }
         try {
           await launchWithExplorer()
-          startedProcesses = await waitForCodexDesktopSessionProcesses(
+          startedProcesses = await probes.wait(
             codexDesktopLaunchFallbackWaitMs, packageFamilyName,
           )
         } catch {
@@ -4344,8 +4384,10 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         heartbeat?.stop()
       }
     }
+    // 旧对话已按账号和会话去重。不能共用另一条记录的授权、核对结果，也不把路径写进队列名。
+    const key = `desktop:codex:launch:${mode}:${launchOptions.injectChinese ? 'zh-CN' : 'default'}`
     return installationQueue.enqueue(
-      `desktop:codex:launch:${mode}:${launchOptions.injectChinese ? 'zh-CN' : 'default'}`,
+      launchOptions.project ? `${key}:project:${++projectLaunchSequence}` : key,
       launch,
       { signal: accountWork?.signal },
     )
