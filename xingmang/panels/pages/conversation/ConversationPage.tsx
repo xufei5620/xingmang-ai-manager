@@ -43,7 +43,9 @@ interface RetryControls {
   onReselect?(): void
   onPasteImage?(): void
   onReplaceImage?(): void
-  onChangeModel?(): void
+  imageConflict?: boolean
+  modelName?: string
+  onChangeModel?(selecting: boolean): void
   onDismiss(): void
 }
 
@@ -72,7 +74,7 @@ export interface ConversationPageProps extends StopProgress {
   composer: Omit<ConversationComposerProps, 'running' | 'stopping' | 'textareaRef' | 'menu' | 'onMenuChange' | 'usageExcludesSubagents'>
   outgoing?: OutgoingMessage
   retry?: RetryControls
-  heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; retry?: RetryControls; onResend?(): void; onRemove?(): void }>
+  heldQuestions?: ReadonlyArray<{ text: string; attachments: readonly BubbleAttachment[]; unconfirmed?: boolean; retry?: RetryControls; onResend?(): void; onRemove?(): void }>
   forking?: boolean
   earlier: 'idle' | 'loading' | 'failed'
   compacting?: boolean
@@ -131,13 +133,14 @@ function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; o
 function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onResend?: () => void; disabled: boolean }) {
   return (
     <div className="conversation-unsent conversation-retry" role="status" onPaste={event => pasteFiles(event, disabled ? undefined : retry.onPasteImage)}>
-      {retry.onChangeModel ? (
+      {retry.imageConflict ? (
         <>
           <span>这个模型看不了图片</span>
-          <Button variant="quiet" disabled={disabled} onClick={retry.onChangeModel}>换一个模型</Button>
+          <Button variant="quiet" disabled={disabled} onClick={() => retry.onChangeModel?.(true)}>换一个模型</Button>
         </>
       ) : (
         <>
+          {retry.modelName && <Button variant="quiet" disabled={disabled} onClick={() => retry.onChangeModel?.(true)}>原消息使用 {retry.modelName}<Icon name="chevron-down" size={14} /></Button>}
           {retry.missing && <span>{retry.missing}</span>}
           {retry.onReselect && <Button variant="quiet" disabled={disabled} onClick={retry.onReselect}>重新选择附件</Button>}
           {retry.onPasteImage && <Button variant="quiet" disabled={disabled} onClick={retry.onPasteImage}>粘贴图片</Button>}
@@ -157,7 +160,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, onR
       <UserBubble text={text} attachments={attachments} note={retry
         ? <RetryNote retry={retry} disabled={disabled} onResend={status.kind === 'unsent' ? onResend : undefined} />
         : status.kind === 'unsent' && <div className="conversation-unsent" role="status"><Icon name="circle-alert" size={15} />未发送<Button variant="quiet" onClick={onResend}>重新发送</Button></div>} />
-      {status.kind !== 'unsent' && !retry?.onChangeModel && (
+      {status.kind !== 'unsent' && (
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
@@ -213,8 +216,13 @@ export function ConversationPage(props: ConversationPageProps) {
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
   const canFork = props.header !== undefined && detail?.providerId === 'codex'
   const retryDisabled = running || !!props.forking || !!request
-  function withModelMenu(retry: RetryControls): RetryControls {
-    return retry.onChangeModel ? { ...retry, onChangeModel() { retry.onChangeModel?.(); setMenu('model') } } : retry
+  function openModelMenu() {
+    props.retry?.onChangeModel?.(true)
+    setMenu('model')
+  }
+  function changeMenu(next: ConversationComposerMenu | null) {
+    if (menu === 'model' && next !== menu) props.retry?.onChangeModel?.(false)
+    setMenu(next)
   }
   const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
   const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
@@ -223,7 +231,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const usage = detail?.contextUsage
   const { lastStopReason, lastStopHasProgress, lastStopRequestSent } = detail ?? {}
   const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress, lastStopRequestSent }), [lastStopReason, lastStopHasProgress, lastStopRequestSent])
-  const stable = useStableActions(actions, () => setMenu('model'), setReopenedId)
+  const stable = useStableActions(actions, openModelMenu, setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
   const { away, jumpToLatest } = useTranscriptScroll({
@@ -275,7 +283,7 @@ export function ConversationPage(props: ConversationPageProps) {
         />
       )
     }
-    return <ConversationComposer {...composer} running={running} stopping={stopping} textareaRef={textarea} menu={menu} onMenuChange={setMenu} usageExcludesSubagents={usage?.status === 'known' && Boolean(usage.excludesSubagents)} />
+    return <ConversationComposer {...composer} running={running} stopping={stopping} textareaRef={textarea} menu={menu} onMenuChange={changeMenu} usageExcludesSubagents={usage?.status === 'known' && Boolean(usage.excludesSubagents)} />
   }
 
   return (
@@ -316,17 +324,18 @@ export function ConversationPage(props: ConversationPageProps) {
           )
         })}
         {detail && props.compacting && <div className="conversation-earlier"><Shimmer>正在压缩上下文</Shimmer></div>}
-        {detail && props.heldQuestions?.map(({ text, attachments, retry, onResend, onRemove }, index) => (
+        {detail && props.heldQuestions?.map(({ text, attachments, unconfirmed, retry, onResend, onRemove }, index) => (
           <div key={index} className="conversation-turn">
             <UserBubble text={text} attachments={attachments} note={retry
               ? <RetryNote retry={retry} disabled={retryDisabled} onResend={onResend} />
-              : <div className="conversation-unsent">
-                  未发送<Button variant="quiet" onClick={() => actions.onCopy(text, 'text')}>复制</Button>
+              : <div className="conversation-unsent conversation-retry">
+                  <span>{unconfirmed ? '发送结果未确认，请先核对对话内容' : '未发送'}</span>
+                  <Button variant="quiet" onClick={() => actions.onCopy(text, 'text')}>复制</Button>
                   {onRemove && <Button variant="quiet" disabled={retryDisabled} onClick={onRemove}>移除</Button>}
                 </div>} />
           </div>
         ))}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} disabled={retryDisabled} retry={props.retry && withModelMenu(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} canFork={canFork} disabled={retryDisabled} retry={props.retry && { ...props.retry, onChangeModel: openModelMenu }} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
     </ClockContext>
   )

@@ -123,10 +123,11 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft): Entry {
+function pack({ conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions }: ChatDraft): Entry {
   const draft: ChatDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
     ...(continuation && { continuation: packContinuation(continuation) }),
+    ...(forkDraftChoice && { forkDraftChoice: { ...forkDraftChoice } }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
     ...(unconfirmedText ? {
       unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}), ...(unconfirmedRepeats ? { unconfirmedRepeats } : {}),
@@ -162,14 +163,16 @@ function isCount(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
 
-const continuationFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras']
-const heldQuestionFields = [...continuationFields, 'dismissed']
+const draftChoiceFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode']
+const continuationFields = [...draftChoiceFields, 'retryText', 'retryExtras']
+const heldQuestionFields = [...continuationFields, 'dismissed', 'unconfirmed']
 
-function isContinuation(value: unknown, held = false): value is ChatDraftContinuation {
-  const fields = held ? heldQuestionFields : continuationFields
+function isContinuation(value: unknown, kind: 'choice' | 'continuation' | 'held' = 'continuation'): value is ChatDraftContinuation {
+  const fields = kind === 'held' ? heldQuestionFields : kind === 'choice' ? draftChoiceFields : continuationFields
   if (!isRecord(value) || Object.keys(value).some(key => !fields.includes(key))) return false
   const { modelId, reasoningEffort, permissionMode, interactionMode, fastMode, retryText, retryExtras } = value
-  if (held && (retryText === undefined || (value.dismissed !== undefined && typeof value.dismissed !== 'boolean'))) return false
+  if (kind === 'held' && (retryText === undefined || (value.dismissed !== undefined && typeof value.dismissed !== 'boolean')
+    || (value.unconfirmed !== undefined && typeof value.unconfirmed !== 'boolean') || (value.dismissed && value.unconfirmed))) return false
   return (modelId === null || (isCatalogModel(modelId) && modelId.length <= 128))
     && (reasoningEffort === null || (isCatalogId(reasoningEffort) && reasoningEffort.length <= 64))
     && (permissionMode === null || isPermissionMode(permissionMode))
@@ -183,7 +186,7 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
   // Bound the total before building a single JSON string out of up to 200 long questions.
   let bytes = 0
   for (const item of value) {
-    if (!isContinuation(item, true)) return false
+    if (!isContinuation(item, 'held')) return false
     bytes += Buffer.byteLength(JSON.stringify(item))
     if (bytes > maximumBytes) return false
   }
@@ -192,12 +195,13 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
 
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
+  const { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
   if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
+  if (forkDraftChoice !== undefined && (conversationId === null || !text.trim() || !isContinuation(forkDraftChoice, 'choice'))) return null
   if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
-  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+  return { conversationId, text, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions }
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -609,7 +613,7 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

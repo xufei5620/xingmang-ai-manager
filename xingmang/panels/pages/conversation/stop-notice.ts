@@ -20,6 +20,8 @@ export interface StopCause {
   unsent?: boolean
   /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
   canFork?: boolean
+  /** 只有对话里的卡片能让客户先换模型，其他入口不能直接替客户重试。 */
+  inConversation?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -110,7 +112,11 @@ function describeCause(cause: StopCause): StopNotice {
       // 压缩也要把整段对话发一遍，一样发不出去，所以只给新建。
       return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'MODEL_UNAVAILABLE':
-      return { tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用', detail: '更换模型后可重试', actions: actions('change-model') }
+      return {
+        tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用',
+        detail: hasProgress ? '更换模型后可继续' : '更换模型后可重试',
+        actions: cause.inConversation ? actions('change-model', resume) : actions('change-model'),
+      }
     case 'SEND_UNCONFIRMED':
       // 不知道上一次到底收没收到，给“重试”就可能发两遍，所以没有按钮。
       return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: cause.customerMessage ?? '请先核对对话内容', actions: [] }

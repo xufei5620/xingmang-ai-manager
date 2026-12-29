@@ -68,7 +68,9 @@ function ConversationVisit(props: HostConversationProps) {
       onReselect: missing.some(extra => extra.kind === 'attachment') ? () => void chat.reselectRetryAttachments(id, item) : undefined,
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
       onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
-      onChangeModel: !item && imageConflict ? () => chat.selectRetryModel(id) : undefined,
+      imageConflict: !item && imageConflict,
+      modelName: !item ? provider.models.find(model => model.id === view?.retryChoice?.modelId)?.name : undefined,
+      onChangeModel: !item ? (selecting: boolean) => chat.selectRetryModel(id, selecting) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
   }
@@ -100,13 +102,11 @@ function ConversationVisit(props: HostConversationProps) {
       header={props.back && { title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
-      heldQuestions={view?.heldQuestions?.map(item => ({
-        text: item.retryText,
-        attachments: chat.heldAttachments(item),
-        retry: item.dismissed ? undefined : retryControls(item),
-        onRemove: item.dismissed ? () => chat.removeDismissed(id, item) : undefined,
-        onResend: () => submitOnce(() => chat.retryHeld(id, item)),
-      }))}
+      heldQuestions={view?.heldQuestions?.map(item => {
+        const message = { text: item.retryText, attachments: chat.heldAttachments(item) }
+        if (item.dismissed || item.unconfirmed) return { ...message, unconfirmed: item.unconfirmed, onRemove: () => chat.removeDismissed(id, item) }
+        return { ...message, retry: retryControls(item), onResend: () => submitOnce(() => chat.retryHeld(id, item)) }
+      })}
       forking={view?.forking}
       earlier={view?.earlier ?? 'idle'}
       answeringRequestId={view?.answeringRequestId}

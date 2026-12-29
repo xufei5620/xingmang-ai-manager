@@ -588,25 +588,48 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('keeps the choices of a nonempty fork draft separate from a pending send or retry', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const choice = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false }
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '  编辑中\n', forkDraftChoice: choice }
+    const continuation = { ...choice, modelId: 'codex-large', fastMode: true }
+    for (const valid of [draft, { ...draft, continuation, unconfirmedText: '待确认' }, { ...draft, continuation: { ...continuation, retryText: '被挡下' } }]) {
+      await expect(run(valid)).resolves.toMatchObject({ ok: true })
+      expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(valid)
+    }
+    for (const change of [
+      { conversationId: null }, { text: ' \n' }, { forkDraftChoice: null }, { forkDraftChoice: {} },
+      ...[{ modelId: '..' }, { reasoningEffort: 1 }, { permissionMode: 'unsafe' }, { interactionMode: true }, { fastMode: 1 },
+        { retryText: '不能夹带' }, { retryExtras: [] }, { retryText: undefined }, { path: 'x' },
+      ].map(invalid => ({ forkDraftChoice: { ...choice, ...invalid } })),
+    ]) await expect(run({ ...draft, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(3)
+    fixture.dispose()
+  })
+
   it('allows bounded held questions on conversation drafts and validates every nested field', async () => {
     const fixture = createBridgeFixture()
     const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
     const continuation = { modelId: null, reasoningEffort: 'high', permissionMode: 'auto', interactionMode: 'plan', fastMode: false }
     const first = { ...continuation, retryText: '  第一条\n', retryExtras: [{ kind: 'skill', name: '周报' }] }
+    const unknown = { ...first, unconfirmed: true }
     const second = { ...continuation, modelId: 'codex-large', retryText: '第二条', dismissed: true }
     const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: 'conv-1', text: '', heldQuestions: [first, second] }
-    for (const valid of [draft, { ...draft, continuation, unconfirmedText: '等待确认' }, { ...draft, continuation: first, heldQuestions: Array(200).fill(second) }]) {
+    for (const valid of [draft, { ...draft, continuation, unconfirmedText: '等待确认' }, { ...draft, continuation: first, heldQuestions: Array(200).fill(second) },
+      { ...draft, heldQuestions: [unknown, second] }]) {
       await expect(run(valid)).resolves.toMatchObject({ ok: true })
       expect(fixture.chat.saveDraft).toHaveBeenLastCalledWith(valid)
     }
     for (const change of [
-      { conversationId: null }, { continuation: second }, { heldQuestions: {} }, { heldQuestions: new Array(1) }, { heldQuestions: Array(201).fill(first) },
+      { conversationId: null }, { continuation: second }, { continuation: unknown }, { heldQuestions: {} }, { heldQuestions: new Array(1) }, { heldQuestions: Array(201).fill(first) },
+      { heldQuestions: [{ ...unknown, unconfirmed: 'true' }] }, { heldQuestions: [{ ...unknown, dismissed: true }] },
       { heldQuestions: Array(15).fill({ ...second, retryText: '长'.repeat(200_000) }) },
       ...[{ retryText: undefined }, { retryText: ' ' }, { retryText: '长'.repeat(200_001) }, { dismissed: 'true' }, { path: 'x' }, { fastMode: 1 },
         { retryExtras: [{ kind: 'skill', name: '周报', path: 'x' }] }, { retryExtras: new Array(1) }, { retryExtras: Array(65).fill(first.retryExtras[0]) },
       ].map(invalid => ({ heldQuestions: [first, { ...second, ...invalid }] })),
     ]) await expect(run({ ...draft, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
-    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(3)
+    expect(fixture.chat.saveDraft).toHaveBeenCalledTimes(4)
     fixture.dispose()
   })
 

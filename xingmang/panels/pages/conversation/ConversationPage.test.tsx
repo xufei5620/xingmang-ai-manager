@@ -31,6 +31,14 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
+  it('lets the customer change models and explicitly retry a message rejected before dispatch', () => {
+    const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'MODEL_UNAVAILABLE' } } as const
+    const html = renderToStaticMarkup(<ConversationPreview scenario={{ outgoing }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    expect(html).toContain('>更换模型</')
+    expect(html).toContain('>重试</')
+    expect(html).not.toContain('>继续</')
+  })
+
   it('offers only retry for an occupied code cell and no action while it is busy', () => {
     const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'CONVERSATION_IN_USE' } } as const
     const back = { label: '历史对话', onBack: () => undefined }

@@ -20,7 +20,7 @@ function installChat(mode) {
   }))
   const state = window.busyChat = { sends: [], copies: [], next: null }
   const listeners = new Set()
-  const keepOriginal = ['late-draft', 'reopen-file', 'coding', 'screenshot', 'two-images'].includes(mode)
+  const keepOriginal = ['late-draft', 'late-receipt', 'reopen-file', 'coding', 'screenshot', 'two-images'].includes(mode)
   const savedOriginal = keepOriginal && sessionStorage.getItem('originalDraft')
   let fileNumber = 0
   if (mode === 'retry-image') {
@@ -41,6 +41,11 @@ function installChat(mode) {
       return ok(createFakeCatalog([createFakeProvider('codex')]))
     },
     async listDrafts() {
+      if (mode === 'late-receipt' && !savedOriginal) {
+        await new Promise(resolve => { window.finishDrafts = resolve })
+        const draft = { conversationId: 'original', text: '', unconfirmedText: '上次的问题', unconfirmedExtras: [{ kind: 'attachment', name: '上次.txt' }] }
+        return ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [draft] })
+      }
       if (savedOriginal && mode === 'late-draft') await new Promise(resolve => { window.finishDrafts = resolve })
       const saved = savedOriginal || (savedCopy() && sessionStorage.getItem('draft'))
       return ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: saved ? [JSON.parse(saved)] : [] })
@@ -80,12 +85,13 @@ function installChat(mode) {
     async sendMessage(input) {
       state.sends.push(input)
       if (mode === 'screenshot' && savedOriginal) return fail('SEND_UNCONFIRMED', '请先核对对话内容')
+      if (mode === 'retry-switch' && state.sends.length === 2) return fail('MODEL_TEMPORARILY_UNAVAILABLE', '模型暂不可用')
       if ((mode === 'retry-model' || mode === 'retry-image') && state.sends.length === 1) {
         const snapshot = await replacement()
         for (const listener of listeners) listener({ type: 'providers-changed', sessionRevision: 1, snapshot })
       }
       const released = (['reopen-file', 'coding', 'two-images'].includes(mode) && savedOriginal)
-        || (['retry', 'retry-model', 'retry-image'].includes(mode) && state.sends.length > 1)
+        || (['retry', 'retry-model', 'retry-image', 'retry-switch'].includes(mode) && state.sends.length > 1)
       if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
       const { createFakeMessage } = await setup
       const detail = input.conversationId === 'original' ? await original : state.next
@@ -207,7 +213,7 @@ export default function register({ check, visit }) {
         } else if (mode !== 'late-draft') await upload()
         await blocked('请整理原始材料')
         await editor.fill('另一份草稿')
-        if (mode !== 'retry-image') {
+        if (!['retry-image', 'retry-switch', 'late-receipt'].includes(mode)) {
           await page.reload()
           await open()
         }
@@ -276,6 +282,49 @@ export default function register({ check, visit }) {
     assert.deepEqual((await sends()).map(input => input.text), ['再列一份提纲'])
   })
 
+  recovery('late-receipt', 'keeps a late unconfirmed question copy-only across a restart', async ({ page, editor, sends, open }) => {
+    await page.evaluate(() => window.finishDrafts())
+    const previous = page.locator('.conversation-turn', { hasText: '上次的问题' })
+    const checkReceipt = async () => {
+      await previous.getByText(/发送结果未确认/).waitFor()
+      assert.ok(await previous.getByText(/上次\.txt/).isVisible())
+      assert.deepEqual(await previous.getByRole('button').allTextContents(), ['复制', '移除'])
+      assert.ok(await page.getByText('请整理原始材料', { exact: true }).isVisible())
+      assert.equal(await editor.inputValue(), '另一份草稿')
+    }
+    await checkReceipt()
+    assert.equal((await sends()).length, 1)
+    await page.reload()
+    await open()
+    await checkReceipt()
+    await previous.getByRole('button', { name: '移除' }).click()
+    await previous.waitFor({ state: 'detached' })
+    assert.deepEqual(await sends(), [])
+    assert.equal(await editor.inputValue(), '另一份草稿')
+  })
+
+  recovery('retry-switch', 'retries the original question once with the replacement model and keeps the next draft', async ({ page, editor, sends }) => {
+    const question = page.locator('.conversation-turn', { hasText: '请整理原始材料' })
+    const retry = question.getByRole('button', { name: '重试', exact: true })
+    await retry.click()
+    await question.getByRole('button', { name: '更换模型', exact: true }).click()
+    await page.getByRole('menuitemradio', { name: /Small/ }).click()
+    // 同一张卡片上的第二次主动重试，等上一次点击的一秒防连点结束。
+    await page.waitForTimeout(1050)
+    const attempts = await sends()
+    assert.equal(attempts.length, 2)
+    assert.deepEqual(attempts[1], attempts[0])
+    assert.equal(attempts[0].modelId, 'codex-large')
+    await retry.evaluate(target => { target.click(); target.click() })
+    await page.getByText('已经收到').waitFor()
+    const after = await sends()
+    assert.equal(after.length, 3)
+    assert.equal(after[2].modelId, 'codex-small')
+    assert.equal(after[2].text, '请整理原始材料')
+    assert.deepEqual(after[2].attachments, attempts[0].attachments)
+    assert.equal(await editor.inputValue(), '另一份草稿')
+  })
+
   recovery('retry-image', 'can leave an incompatible model retry, copy the question and send the next draft alone', async ({ page, button, editor, sends }) => {
     // 首发刚把“停止”换回“发送”，先等这次防连点结束，取消重试后就能立即核对和发送下一句。
     await page.getByRole('button', { name: '发送', exact: true, disabled: false }).waitFor()
@@ -284,6 +333,8 @@ export default function register({ check, visit }) {
     await page.getByText('Another', { exact: true }).click()
     const question = page.locator('.conversation-turn', { hasText: '请整理原始材料' })
     await question.getByText('这个模型看不了图片').waitFor()
+    assert.ok(await question.getByText('这段对话正在 Codex 里打开着', { exact: true }).isVisible())
+    assert.ok(await question.getByRole('button', { name: '新开一条接着聊', exact: true }).isVisible())
     await question.getByRole('button', { name: '换一个模型', exact: true }).click()
     const menu = page.getByRole('menu', { name: '模型', exact: true })
     await menu.getByRole('menuitemradio', { name: /Another/ }).waitFor()
