@@ -7,11 +7,24 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { buildSync } from 'esbuild'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installTargetCodes } from '../install-failure-codes'
 import { problemReasonCodes } from './codes'
 import { createProblemStore } from './store'
 import type { ProblemReport } from './types'
+
+const disk = vi.hoisted(() => ({ pause: 0 }))
+
+vi.mock('../safe-local-data', async (load) => {
+  const real = await load<typeof import('../safe-local-data')>()
+  return {
+    ...real,
+    async writeAtomicSafeUtf8File(...args: Parameters<typeof real.writeAtomicSafeUtf8File>) {
+      if (disk.pause) await new Promise(resolve => setTimeout(resolve, disk.pause))
+      return real.writeAtomicSafeUtf8File(...args)
+    }
+  }
+})
 
 const report: ProblemReport = {
   schema: 1, count: 1, day: '20261228', version: '1.0.0', os: 'windows', code: 'P01-cx-dl-cut',
@@ -37,10 +50,20 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  disk.pause = 0
   await rm(directory, { force: true, recursive: true })
 })
 
 describe('problem report store', () => {
+  it('keeps every report of its own when one save takes longer than the wait for another process', async () => {
+    disk.pause = 1_300
+    const store = open()
+    expect(await Promise.all([store.record(report), store.record(second)])).toEqual([true, true])
+    disk.pause = 0
+    expect((await store.reserveDetail())?.report).toEqual(report)
+    expect((await store.reserveDetail())?.report).toEqual(second)
+  })
+
   it('deduplicates an entire UTC day across reopenings and reserves each channel independently', async () => {
     expect(await open().record(report)).toBe(true)
     expect(await open().record({ ...report, version: '1.0.1' })).toBe(false)
