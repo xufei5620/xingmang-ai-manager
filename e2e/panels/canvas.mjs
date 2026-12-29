@@ -27,11 +27,16 @@ export default function register({ check, open, visit }) {
     if (release) await page.mouse.up()
   }
 
+  // 类名先去掉、滑动还在走：正在走的过渡不会因为去掉类名就停，只看类名会量到半路的位置。
+  const boardAtRest = (page) => page.waitForFunction(() => {
+    const world = document.querySelector('.canvas-world')
+    return world.className === 'canvas-world' && world.getAnimations().length === 0
+  })
   async function zoomBoard(page, direction) {
     const before = (await worldOf(page)).scale
     await page.getByRole('button', { name: direction, exact: true }).click()
     await page.waitForFunction((scale) => new DOMMatrix(document.querySelector('.canvas-world').style.transform).a !== scale, before)
-    await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+    await boardAtRest(page)
   }
 
   async function addText(page, text) {
@@ -216,7 +221,7 @@ export default function register({ check, open, visit }) {
       const add = page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '图片' })
       for (let index = 0; index < count; index += 1) {
         await add.click()
-        await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+        await boardAtRest(page)
       }
       const board = await page.locator('.canvas-board').boundingBox()
       const prompt = await page.locator('.canvas-board-prompt').boundingBox()
@@ -251,7 +256,7 @@ export default function register({ check, open, visit }) {
       }
       const first = await addText(page, '原来的文字')
       const second = await addText(page, '新格子')
-      await page.waitForFunction(() => document.querySelector('.canvas-world').className === 'canvas-world')
+      await boardAtRest(page)
       const prompt = await page.locator('.canvas-board-prompt').boundingBox()
       for (const item of [first, second]) {
         const box = await item.boundingBox()
