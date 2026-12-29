@@ -1777,6 +1777,27 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
   })
 
+  it.each([0, 1])('keeps only the retry whose own slot is missing history after reopening (slot %i)', async (index) => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    await controller.board.generate(draw)
+    const [{ turnId, outputs }] = fake.turns
+    for (const position of [0, 1]) fake.settle(turnId, { status: 'failed', charge: 'not-charged' }, position)
+    const target = nodes()[index]
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(target.id)
+    await controller.saveAll()
+    disconnect()
+    fake.turns[0] = { ...fake.turns[0], historyIncomplete: [outputs[0].outputId] }
+    const next = await reopenBoard(fake, projectId)
+    await next.saveAll()
+    const shown = next.getState().board?.history.present.nodes
+    expect(shown?.[index].state).toBe(index === 0 ? 'unconfirmed' : 'failed')
+    expect(shown?.[index].charge).toBe(index === 0 ? undefined : 'not-charged')
+    expect(fake.snapshot(projectId).document.pendingTurns?.length ?? 0).toBe(index === 0 ? 1 : 0)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
   it('restores the original uncharged slot when the retry was never registered', async () => {
     const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
     controller.board.setPrompt(draw.prompt)

@@ -139,6 +139,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   const generation = createCanvasGeneration({
     library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs,
     pendingBoardTurns: async (folder, projectId) => (await boards.open(folder, projectId)).project.document.pendingTurns,
+    boardIds: async (root) => (await boards.listAt(root)).flatMap((board) => board.state === 'ready' ? [board.project.projectId] : []),
   })
   const registering = new Set<{ account: Account; projectId: string; result: Promise<CanvasTurn> }>()
 

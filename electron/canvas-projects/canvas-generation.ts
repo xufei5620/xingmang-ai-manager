@@ -51,6 +51,7 @@ export interface NewOutput {
 export interface CanvasGenerationOptions {
   readonly library: CanvasLibrary
   pendingBoardTurns(folder: CanvasFolder, projectId: string): Promise<CanvasBoardDocument['pendingTurns']>
+  boardIds(root: RecoveryRoot): Promise<readonly string[]>
   /** 同一个人续期以后，原来那份不能再用了，换成现在这一份；换了人回 null。 */
   readonly renew?: (account: CanvasAccount) => CanvasAccount | null
   now?(): number
@@ -161,7 +162,12 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       : { status: 'queued', ahead: running + waiting.findIndex((item) => item.outputId === outputId) }
   }
 
-  interface Known { readonly requests: ReadonlyMap<string, GenerationRequest>; readonly uncertain: boolean }
+  interface Known {
+    readonly requests: ReadonlyMap<string, GenerationRequest>
+    readonly uncertain: boolean
+    /** 同一份账里有请求、这张画布却没有对应轮次的格子，按操作编号核对。 */
+    readonly gaps?: ReadonlySet<string>
+  }
 
   async function known(account: CanvasAccount, deskProjectId: string): Promise<Known> {
     const { requests, damaged } = await account.desk.list(account.userId, deskProjectId)
@@ -183,13 +189,16 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return { ...facts, requests }
   }
 
-  function view(turn: StoredTurn, { requests, uncertain }: Known, incomplete = false): CanvasTurn {
+  function view(turn: StoredTurn, { requests, uncertain, gaps }: Known, incomplete = false): CanvasTurn {
     // 手动查询和整页重读必须认同一份证据，查不到请求时不能把旧备份里的登记判成未发送。
-    const historyIncomplete = turn.place === 'board' && (incomplete || uncertain)
-    const shown = buildTurnView(turn, turn.outputs.map((output) => (
-      describeOutput(output, liveState(output.outputId), requests.get(output.outputId), uncertain || historyIncomplete, turn.place === 'video')
-    )))
-    return historyIncomplete ? { ...shown, historyIncomplete: true } : shown
+    const missing: string[] = []
+    const shown = buildTurnView(turn, turn.outputs.map((output) => {
+      const gap = turn.place === 'board' && (incomplete || uncertain || gaps?.has(output.operationId) === true)
+      if (gap) missing.push(output.outputId)
+      return describeOutput(output, liveState(output.outputId), requests.get(output.outputId), uncertain || gap, turn.place)
+    }))
+    if (!missing.length) return shown
+    return { ...shown, historyIncomplete: missing.length === turn.outputs.length ? true : missing }
   }
 
   /** 做好了、还没记进素材清单的补记一次，例如存完图就断电。记不上不影响图本身。 */
@@ -603,6 +612,54 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return null
   }
 
+  /** 另存后两张画布共用原账。只有待查的格子在账上多出请求时，才去别的画布核对编号。 */
+  async function boardGaps(
+    account: CanvasAccount, projectId: string, deskProjectId: string, turns: readonly StoredTurn[], facts: Known,
+  ): Promise<ReadonlySet<string>> {
+    const outputs = turns.filter((turn) => turn.deskProjectId === deskProjectId).flatMap((turn) => turn.outputs)
+    const listed = new Set(outputs.map(({ outputId }) => outputId))
+    const operations = new Set(outputs.map(({ operationId }) => operationId))
+    const missing = new Map<string, string>()
+    for (const { requestId, operationId } of facts.requests.values()) {
+      if (operations.has(operationId) && !listed.has(requestId)) missing.set(requestId, operationId)
+    }
+    if (!missing.size) return new Set()
+
+    const pending = await options.pendingBoardTurns(account.folder, projectId)
+    const gaps = new Set(missing.values())
+    const waiting = pending?.filter(({ retryOutputId, turnId }) => retryOutputId
+      && !turns.some((turn) => turn.turnId === turnId)
+      && outputs.some((output) => output.outputId === retryOutputId && gaps.has(output.operationId)))
+    if (!waiting?.length) return gaps
+
+    // 只排除能对上同一本账、同一格、同一笔请求、另一次点击的记录。没找到的不能据此断言免费。
+    await account.folder.read(async (root) => {
+      for (const id of await options.boardIds(root)) {
+        if (id === projectId) continue
+        account.folder.assertCurrent()
+        const other = await readKeptJson(turnsPath(root, 'board', id), recordFormat('board', id)).catch((error: unknown) => {
+          account.folder.assertCurrent()
+          options.log?.('canvas.turn.read-copy-failed', error)
+          return null
+        })
+        if (other?.state !== 'ready' || other.fromBackup) continue
+        for (const turn of other.value.turns) {
+          if (turn.place !== 'board' || turn.projectId !== id || turn.deskProjectId !== deskProjectId
+            || waiting.some((item) => item.turnId === turn.turnId)) continue
+          for (const { outputId, operationId } of turn.outputs) {
+            if (missing.get(outputId) === operationId) missing.delete(outputId)
+          }
+        }
+        if (!missing.size) break
+      }
+    }).catch((error: unknown) => {
+      // 查不到别的画布就留着待查编号，仍然展示当前画布已核实的结果。
+      account.folder.assertCurrent()
+      options.log?.('canvas.turn.list-copies-failed', error)
+    })
+    return new Set(missing.values())
+  }
+
   /** 旧版另存时可能只抄到了原格。只补副本还在等的那次重试，不带过来原画布后来生成的其他图。 */
   async function restoreCopiedRetries(account: CanvasAccount, projectId: string, listed: readonly StoredTurn[]): Promise<boolean> {
     if (!listed.some((turn) => turn.deskProjectId !== projectId)) return false
@@ -640,23 +697,18 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const restored = (place === 'video' && await regain(account, history.turns))
         || (place === 'board' && projectId && !history.incomplete && await restoreCopiedRetries(account, projectId, history.turns))
       const { turns, incomplete } = restored ? await read() : history
-      const byProject = new Map<string, Known & { gaps: Set<string> }>()
-      const listed = place === 'board' ? new Set(turns.flatMap((turn) => turn.outputs.map(({ outputId }) => outputId))) : null
+      const byProject = new Map<string, Known>()
       const shown: CanvasTurn[] = []
       for (const turn of turns) {
         let facts = byProject.get(turn.deskProjectId)
         if (!facts) {
-          facts = { ...await shownFacts(account, turn), gaps: new Set<string>() }
-          byProject.set(turn.deskProjectId, facts)
-          // 旧备份又写成正本后，账上可能还有同一格的另一笔。不能用它冒认缺失的轮次，也不能断言那次没受理。
-          if (listed) {
-            for (const request of facts.requests.values()) {
-              if (!listed.has(request.requestId)) facts.gaps.add(request.operationId)
-            }
+          facts = await shownFacts(account, turn)
+          if (place === 'board' && projectId && !incomplete && !facts.uncertain) {
+            facts = { ...facts, gaps: await boardGaps(account, projectId, turn.deskProjectId, turns, facts) }
           }
+          byProject.set(turn.deskProjectId, facts)
         }
-        const { gaps } = facts
-        shown.push(await showTurn(account, turn, facts, incomplete || turn.outputs.some(({ operationId }) => gaps.has(operationId))))
+        shown.push(await showTurn(account, turn, facts, incomplete))
       }
       return shown
     },

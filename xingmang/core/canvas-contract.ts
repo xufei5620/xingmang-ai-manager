@@ -260,8 +260,8 @@ export type CanvasTurnPlace = 'image' | 'edit' | 'kit' | 'video' | 'board'
 export interface CanvasTurn {
   readonly turnId: string
   readonly place: CanvasTurnPlace
-  /** 画布的生成记录不全。查到的结果仍然有效，没查到重试编号不能当作未受理。 */
-  readonly historyIncomplete?: true
+  /** true 表示整轮记录不全，只有部分格子缺记录时列出它们的 outputId。没查到这些格子的重试不能当作未受理。 */
+  readonly historyIncomplete?: true | readonly string[]
   /** 在画布里生成的写它。 */
   readonly projectId?: string
   readonly createdAt: string
