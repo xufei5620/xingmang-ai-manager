@@ -31,23 +31,29 @@ export interface FirstRunHome {
   readonly install: InstallView
   readonly actions: InstallActions
   readonly balance: PendingBalance | undefined
+  /** 被余额拦下的这一家，现在有余额了。 */
+  credited?(providerId: string): boolean
 }
 
 export function toTarget({ id, name, logo }: ComposerProvider): InstallTarget {
   return { id, name, logo }
 }
 
+function markCredited(view: InstallView | undefined, credited = false): InstallView | undefined {
+  return credited && view?.status === 'failed' && view.actionHint === 'topup' ? { ...view, credited } : view
+}
+
 /** 首页选着的那一家要不要在输入框底边说一句。选的是没装的别家，正在装就说装到哪了，不然给一个“安装”。 */
-export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' | 'notice'>, provider: ComposerProvider): { target: InstallTarget; view: InstallView; providerId?: string } | undefined {
+export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' | 'notice' | 'credited'>, provider: ComposerProvider): { target: InstallTarget; view: InstallView; providerId?: string } | undefined {
   if (provider.id === home.snapshot.defaultTool.effectiveProviderId) return home.notice && { target: home.target, view: home.notice }
   const other = home.snapshot.otherInstalls?.find(({ providerId }) => providerId === provider.id)
   // 断网时读不到它装没装，可「AI 智能体」那一页正装着、没装成是知道的，照着说。
   if (!provider.installable && !(provider.unavailable && other)) return undefined
-  return { target: toTarget(provider), view: (other && readInstallView(other, true)) ?? { status: 'missing' }, providerId: provider.id }
+  return { target: toTarget(provider), view: markCredited(other && readInstallView(other, true), home.credited?.(provider.id)) ?? { status: 'missing' }, providerId: provider.id }
 }
 
 /** 名单还没刷新或断着网时，菜单和发送按钮也要说清楚是没登录、余额不足、安装还是配置没完成。 */
-export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, provider: ComposerProvider): ComposerProvider {
+export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot' | 'credited'>, provider: ComposerProvider): ComposerProvider {
   const { installState, otherInstalls = [] } = home.snapshot
   // 工具列表比配置先就绪时，暂时不提供可发送的型号，保留会话里原来的选择。
   if (installState.providerId === provider.id && installState.phase === 'failed' && installState.actionHint === 'configure-tool') {
@@ -61,7 +67,7 @@ export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, prov
   const failed = [installState, ...otherInstalls].find(({ providerId, phase }) => providerId === provider.id && phase === 'failed')
   if (!failed) return provider
   const hint = failed.actionHint
-  const stateLabel = hint === 'sign-in' || hint === 'topup' ? installAccountAction(hint).title : '安装未完成'
+  const stateLabel = hint === 'sign-in' || hint === 'topup' ? installAccountAction(hint, home.credited?.(provider.id)).title : '安装未完成'
   return { ...provider, stateLabel, installable: true }
 }
 
@@ -121,7 +127,7 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     if (pending.phase === 'dispatched') chat?.dropFolder(pending.draft?.folderId ?? null)
   }, [chat, control, pending])
 
-  const view = snapshot ? readInstallView(snapshot.installState, snapshot.defaultTool.showInstallAction) : undefined
+  const view = snapshot ? markCredited(readInstallView(snapshot.installState, snapshot.defaultTool.showInstallAction), installAccount?.credited(snapshot.installState.providerId ?? '')) : undefined
   const notice = useInstallNotice(view)
   if (!snapshot || !control) return null
   const provider = chatState.providers.find(({ id }) => id === effectiveProviderId) ?? describeMissingProvider(effectiveProviderId ?? '')
@@ -140,6 +146,7 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
       }),
       ...(deviceNotices && { onRestart: () => restartComputer(deviceNotices, notify) }),
     },
+    credited: installAccount?.credited,
     balance: balance === null ? undefined : { amount: balance, state: canRetry ? 'recharged' : 'empty' },
   }
 }

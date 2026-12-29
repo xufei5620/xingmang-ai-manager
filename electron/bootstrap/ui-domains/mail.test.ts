@@ -39,6 +39,7 @@ vi.mock('electron', () => ({
 const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
 const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 const directories: string[] = []
+const runtimes: Array<ReturnType<typeof createMailRuntime>> = []
 
 async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccountOwner) {
   const userDataDirectory = savedDirectory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
@@ -80,6 +81,7 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
       return socket
     },
   })
+  runtimes.push(runtime)
   const events: MailEvent[] = []
   runtime.service.subscribe((event) => { events.push(event) })
   await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
@@ -137,6 +139,11 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
 
 afterEach(async () => {
   system.canEncrypt = true
+  // 连上邮箱以后它在后台接着写存档。先停下来等写完，不然删文件夹时又多出一份，删不掉。
+  for (const runtime of runtimes.splice(0)) {
+    await runtime.prepareToQuit?.()
+    runtime.dispose?.()
+  }
   for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 

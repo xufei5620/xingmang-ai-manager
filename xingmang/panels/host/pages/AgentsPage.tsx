@@ -135,7 +135,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     <>
       <AgentsPage
         platform={platform}
-        tools={toAgentTools(snapshot, models, platform)}
+        tools={toAgentTools(snapshot, models, platform, installAccount?.credited)}
         moreTools={[]}
         openToolId={openToolId}
         arrivedToolId={openedId !== null && isAgentToolId(openedId) ? openedId : undefined}

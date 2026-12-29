@@ -34,6 +34,8 @@ export type InstallView =
       /** 工具已安装。需要客户先处理问题时只重新检测，不代替客户改配置。 */
       configuration?: 'retry' | 'recheck' | 'catalog'
       actionHint?: 'sign-in' | 'topup'
+      /** 因余额不足停下以后，余额已经有了。原处点一次就继续，不用再去充值。 */
+      credited?: boolean
       networkTimeout?: true
       percent: number | null
       disk?: InstallDiskSpace
