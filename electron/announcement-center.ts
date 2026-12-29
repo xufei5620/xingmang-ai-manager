@@ -264,12 +264,14 @@ export function createAnnouncementCenter(options: AnnouncementCenterOptions): An
         // 没记上不挡客户看正文。
         serialize(() => markRead([entry])).catch((error: unknown) => options.onError('mark-read', error)),
       ])
-      // 按编号认：断网读不到时手上还是旧的那一份，不会当成撤下。
-      if (!entries.some((candidate) => candidate.id === id)) return null
+      // 站点可以沿用编号改活动。断网时 entries 不变，刷新成功则只给新正文，不能配上旧海报。
+      const current = entries.find((candidate) => candidate.id === id)
+      if (!current) return null
+      const unchanged = current.title === entry.title && current.text === entry.text && current.publishedAt === entry.publishedAt
       return {
-        announcement: toItem(entry, record ?? emptyAnnouncementRecord, now()),
-        sections: buildAnnouncementSections(entry.text),
-        image: image && url ? { url, title: image.title } : null,
+        announcement: toItem(current, record ?? emptyAnnouncementRecord, now()),
+        sections: buildAnnouncementSections(current.text),
+        image: unchanged && image && url ? { url, title: image.title } : null,
       }
     },
     markRead: (ids) => markUnread((entry) => ids.includes(entry.id)),

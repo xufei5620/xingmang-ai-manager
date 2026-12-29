@@ -32,4 +32,13 @@ describe('announcement view', () => {
     expect(formatAnnouncementDate('not a date')).toBe('公告')
     expect(formatAnnouncementDate('2026-12-26T04:00:00Z')).toBe('2026年12月26日')
   })
+
+  it('does not offer recharge from a stale detail with an explicit deadline or an ended flag', () => {
+    const sale = detail('recharge')
+    for (const change of [{ endsAt: '2001-01-01T00:00:00Z' }, { ended: true }] as const) {
+      const announcement = { ...sale.announcement, ...change }
+      expect(buildAnnouncementView({ ...sale, announcement }, 'default.webp', true))
+        .toMatchObject({ opensRecharge: false, dialog: { actionLabel: '知道了' } })
+    }
+  })
 })

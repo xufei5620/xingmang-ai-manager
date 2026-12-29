@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
-import type { AnnouncementsDomainEvent, AnnouncementsSnapshot } from '../../core/announcements-contract'
+import type { AnnouncementsDomainEvent, AnnouncementsSnapshot, AnnouncementSummary } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
 import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
@@ -22,7 +22,7 @@ declare global {
       waitForTeamwork?(conversationId: string): Promise<boolean>
       openedTeamwork?: string
       /** 来了一条新公告；`popup` 是主程序要它自己弹出来。 */
-      announce(title: string, popup?: boolean): void
+      announce(title: string, popup?: boolean, change?: Partial<AnnouncementSummary>): void
       /** 站点把公告全撤下了。 */
       withdraw(): void
       /** 公告的配图还在下，正文先不给；换回 false 就到了。 */
@@ -194,7 +194,7 @@ const announcements = {
     // 跟主程序一样：打开就记成看过。
     if (announced && !window.appsHost.readMarkHangs) publishAnnouncements({ ...announced, items: announced.items.map((item) => item.id === id ? { ...item, unread: false } : item), popupId: null })
     await picture
-    return ok({ announcement, sections: [{ title: null, text: '活动到 1 月 3 日截止。' }], image: null })
+    return ok({ announcement, sections: [{ title: null, text: announcement?.preview || '活动到 1 月 3 日截止。' }], image: null })
   },
   subscribe(listener: (event: AnnouncementsDomainEvent) => void) {
     announcementListeners.add(listener)
@@ -271,9 +271,10 @@ window.appsHost = {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
   },
-  announce(title, popup = false) {
-    const items = [{ id: title, kind: 'announcement' as const, title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false }, ...announced?.items ?? []]
-    publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? title : null })
+  announce(title, popup = false, change) {
+    const next: AnnouncementSummary = { id: title, kind: 'announcement', title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false, ...change }
+    const items = [next, ...(announced?.items ?? []).filter((item) => item.id !== next.id)]
+    publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? next.id : null })
   },
   withdraw: () => publishAnnouncements({ loaded: true, items: [], unreadCount: 0, popupId: null }),
   pictureHangs(hangs) {
@@ -303,9 +304,11 @@ window.appsHost = {
   },
 }
 
+const ready = ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics']
+if (new URLSearchParams(location.search).has('promo')) ready.push('payments')
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements }) },
+  domains: { list: async () => ok({ ready, failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, payments: alwaysReading, announcements }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)
