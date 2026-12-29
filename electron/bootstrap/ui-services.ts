@@ -574,8 +574,13 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
   }
 
-  const account = options.account ? createUiAccountHost(options.account) : null
+  const account = options.account ? createUiAccountHost({ ...options.account, activeWork }) : null
   const chat = options.chat ?? null
+  function activeWork(): readonly UiDomainActiveWork[] {
+    const replying = chat?.getActiveTurnCount() ?? 0
+    return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
+  }
+
   // Only the main window's public index belongs in the sidebar. Its store
   // shares the native chat read/write queue and never loads tool histories.
   const index = chat && options.domains ? createNativeChatIndexStore(options.userDataDirectory) : null
@@ -811,10 +816,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       await Promise.all([chatStopped, domains?.quiesced()])
       await status?.drain()
     },
-    activeWork() {
-      const replying = chat?.getActiveTurnCount() ?? 0
-      return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
-    },
+    activeWork,
     async prepareToQuit(reason = 'quit') {
       // 在停对话之前取一份。等停稳了再看，就分不出客户点的停止和退出时的停止了。
       const remembered = !disposed && !releaseQuitHold ? status?.rememberForQuit().catch(error => {

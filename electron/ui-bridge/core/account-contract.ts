@@ -102,6 +102,8 @@ export interface AccountPendingTwoFactorState {
  */
 export interface AccountSessionSnapshot {
   readonly authenticated: boolean
+  /** 退出、切换前用 getSession 现查。只含任务类别和数量，不传任务内容。旧宿主无此字段。 */
+  readonly runningWork?: readonly { readonly label: string; readonly count: number; readonly mayCost: boolean }[]
   readonly sessionRevision: number
   readonly lease: UiAccountLease | null
   readonly account: AccountBasicProfile | null

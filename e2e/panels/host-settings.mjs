@@ -99,7 +99,7 @@ function installFakeBridge() {
         : ok({ restarting: !setup.switchCancelled })),
     },
     account: {
-      getSession: async () => ok(session()),
+      getSession: async () => ok({ ...session(), runningWork: setup.runningWork }),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : read('profile', ok(profile())),
       getRememberedLogin: async () => {
         if (setup.rememberedReadFails) return fail('SERVER_ERROR', '暂时读不到')
@@ -871,6 +871,85 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'answerClose'), [])
+  })
+
+  check('account changes check live background work even without an open conversation', async (page) => {
+    await openHost(page)
+    const work = ['多 AI 分工', 'AI 群聊', '自动任务', 'Bot', '邮件汇报']
+    await page.evaluate((labels) => {
+      const getSession = window.xingmangUi.account.getSession
+      window.xingmangUi.account.getSession = async () => {
+        const result = await getSession()
+        return { ...result, data: { ...result.data, runningWork: labels.map((label) => ({ label, count: 1, mayCost: true })) } }
+      }
+    }, work)
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    await dialog.or(page.locator('.login-form')).first().waitFor()
+    assert.deepEqual(await called(page, 'logout'), [])
+    const warning = await dialog.innerText()
+    for (const label of work) assert.ok(warning.includes(label), label)
+    assert.match(warning, /可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    for (const target of [page.getByRole('menuitemradio', { name: /小林/ }), page.getByRole('menuitem', { name: '添加账号' })]) {
+      await target.click()
+      const message = await ask.innerText()
+      for (const label of work) assert.ok(message.includes(label), label)
+      assert.match(message, /可能已扣费/)
+      await ask.getByRole('button', { name: '取消' }).click()
+      assert.deepEqual(await called(page, 'switchAccount'), [])
+    }
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await ask.waitFor()
+    await readTheQuestion(page)
+    await ask.getByRole('button', { name: '继续切换' }).click()
+    await page.getByText('已切换到 小林').waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [[{ savedAccountId: 's8' }]])
+  })
+
+  check('failed activity reads do not sign out or switch, and closing the menu cancels a slow check', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => {
+      window.xingmangUi.account.getSession = async () => { throw new Error('disconnected') }
+    })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.getByText(/暂时无法确认哪些任务正在进行/).first().waitFor()
+    assert.deepEqual(await called(page, 'logout'), [])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const other = page.getByRole('menuitemradio', { name: /小林/ })
+    await other.click()
+    await page.locator('.account-switcher-failure').filter({ hasText: '暂时无法确认哪些任务正在进行' }).waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [])
+    await page.evaluate(() => {
+      window.xingmangUi.account.getSession = () => new Promise(resolve => {
+        window.finishCheck = () => resolve({ ok: true, data: { authenticated: true, runningWork: [] } })
+      })
+    })
+    await other.click()
+    await page.waitForFunction(() => typeof window.finishCheck === 'function')
+    await page.keyboard.press('Escape')
+    await other.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.finishCheck())
+    await openAccountMenu(page)
+    assert.deepEqual(await called(page, 'switchAccount'), [])
+  })
+
+  check('profile sign-out describes the work that will stop and keeps local-only work separate from charges', async (page) => {
+    await openSettings(page, { runningWork: [{ label: '邮件汇报', count: 2, mayCost: false }] })
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const warning = await dialog.innerText()
+    assert.match(warning, /邮件汇报/)
+    assert.match(warning, /2/)
+    assert.doesNotMatch(warning, /扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
   })
 
   check('the account menu confirms an active reply before signing out and allows cancellation', async (page) => {
