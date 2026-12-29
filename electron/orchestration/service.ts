@@ -1315,7 +1315,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         addApproval(team, live, portApprovalId, { verdict: 'ask', kind: deleting ? 'delete' : 'write', files }, {
           kind: deleting ? 'delete' : 'oversized-file',
           title: mixed ? '删除和修改文件' : deleting ? '删除大文件' : '修改大文件',
-          detail: mixed ? '有文件太大，无法备份，对大文件的操作无法撤销。' : deleting ? '文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage,
+          detail: mixed ? '有文件太大，无法备份，对大文件的操作无法撤销。' : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage,
           fileNames: files.map((item) => item.file.relative),
           command: null,
           canUndo: false,
@@ -1328,7 +1328,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
           kind: operation === 'delete' ? 'delete' : 'write',
           title: operation === 'delete' ? '删除有新改动的文件' : '修改有新改动的文件',
           detail: operation === 'delete'
-            ? 'AI 改过之后，此文件又有新的改动。删除会丢失这些改动，无法撤销。只能找回最初的原文件。'
+            ? 'AI 改过之后，此文件又有新的改动。删除会丢失这些改动，无法撤销。' + (prepared.hasOriginalCopy ? '只能找回最初的原文件。' : '')
             : 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，无法撤销。',
           fileNames: [file.relative],
           command: null,

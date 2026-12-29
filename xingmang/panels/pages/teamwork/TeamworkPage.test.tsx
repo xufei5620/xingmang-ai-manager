@@ -111,16 +111,18 @@ describe('teamwork page', () => {
     expect(render({ ...stopped, changes: finished.changes }, { onUndo: undefined })).not.toContain('撤销本次修改</button>')
   })
 
-  it('keeps remaining changes reachable after a partial undo on a stopped team', () => {
-    const { stopped, finished, undone } = teamworkSamples
-    const partial = render({ ...stopped, changes: [undone.changes[0], finished.changes[1]] })
+  it.each(['stopped', 'finished'] as const)('keeps remaining changes reachable after a partial undo on a %s team', (sample) => {
+    const { finished, undone } = teamworkSamples
+    const team = teamworkSamples[sample]
+    const partial = render({ ...team, changes: [undone.changes[0], finished.changes[1]] })
     expect(partial).toContain('已撤销 1 项修改')
     expect(partial).toContain('恢复</button>')
     expect(partial).toContain('撤销本次修改</button>')
-    const all = render({ ...stopped, changes: undone.changes })
+    expect(partial).not.toContain('设为 Bot')
+    const all = render({ ...team, changes: undone.changes })
     expect(all).toContain('恢复</button>')
     expect(all).not.toContain('撤销本次修改</button>')
-    expect(render({ ...finished, changes: [undone.changes[0], finished.changes[1]] })).not.toContain('撤销本次修改</button>')
+    expect(render({ ...team, changes: [] })).not.toContain('撤销本次修改</button>')
   })
 
   it('does not say every check passed when one task was never checked', () => {

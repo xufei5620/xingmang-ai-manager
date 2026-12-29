@@ -159,9 +159,9 @@ export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
   }
 }
 
-function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TeamworkTask {
+function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRollbackFileItem>): TeamworkTask {
   const { artifact } = task
-  const written = artifact && files.find(({ relativeLocation }) => relativeLocation === artifact.location)
+  const written = artifact && latestByLocation.get(artifact.location)
   const summary = [task.executionNotice ?? task.resultSummary, task.uncheckedNotice].filter(Boolean).join('。')
   return {
     id: task.taskId,
@@ -182,8 +182,10 @@ function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): T
 }
 
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
-export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSnapshot | null): Teamwork {
+export function toTeamwork(snapshot: TeamworkSnapshot, rollback: Pick<TaskRollbackSnapshot, 'files'> | null): Teamwork {
   const files = rollback?.files ?? []
+  // 撤销后继续写同一位置，主进程会追加一条记录。成果看最后一条，撤销清单仍保留每次改动。
+  const latestByLocation = new Map(files.map((file) => [file.relativeLocation, file]))
   return {
     title: snapshot.title,
     request: snapshot.request,
@@ -196,7 +198,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     consentedFiles: snapshot.consentedFiles,
     startBlockedReason: snapshot.startBlockedReason ?? undefined,
     providers: snapshot.providers.map(({ providerId, displayName, unavailableLabel }) => ({ id: providerId, name: displayName, logo: resolveProviderLogo(providerId), unavailableLabel: unavailableLabel ?? undefined })),
-    tasks: snapshot.tasks.map((task) => toTask(task, files)),
+    tasks: snapshot.tasks.map((task) => toTask(task, latestByLocation)),
     entries: snapshot.entries.map(toEntry),
     requests: listRequests(snapshot).map(({ request }) => request),
     summary: snapshot.summary,

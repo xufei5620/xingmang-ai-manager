@@ -548,6 +548,39 @@ describe('teamwork permissions', () => {
     expect(read('大表.csv')).toHaveLength(2_000)
   })
 
+  it.each(['deny', 'allow-once'] as const)('asks again before deleting an oversized file edited without a backup: %s', async (choice) => {
+    fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
+    const edited = 'y'.repeat(1_500)
+    const world = create(behaveWell(plan({ writes: ['大表.csv'] }), {
+      work: async (turn) => {
+        await writeFile(turn, '大表.csv', edited)
+        const answer = await turn.request({ kind: 'files', files: [{ path: '大表.csv', operation: 'delete' }] })
+        if (answer.allow) fs.unlinkSync(at('大表.csv'))
+        answer.done()
+        turn.finish({ summary: String(answer.allow) })
+      },
+    }))
+    const { teamworkId } = await start(world, 'auto')
+    for (const kind of ['oversized-file', 'delete']) {
+      const { approvals: [request] } = await until(world, ({ approvals }) => approvals.length > 0)
+      expect(request.kind).toBe(kind)
+      unwrap(await world.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: 'allow-once' }))
+    }
+    const { approvals: [warning] } = await until(world, ({ approvals, status }) => approvals.length > 0 || status === 'completed')
+    expect(read('大表.csv')).toBe(edited)
+    expect(warning).toMatchObject({
+      kind: 'delete', detail: expect.stringContaining('删除后无法撤销'),
+      canUndo: false, fileNames: ['大表.csv'], choices: ['allow-once', 'deny'],
+    })
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(read('大表.csv')).toBe(choice === 'deny' ? edited : null)
+    expect(done.tasks[0].resultSummary).toBe(String(choice === 'allow-once'))
+    expect(unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).files).toMatchObject([
+      { canRollback: false, cannotRollbackCode: 'oversized-without-backup' },
+    ])
+  })
+
   it('does not hide deletion behind a large write in the same approval', async () => {
     fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
     fs.writeFileSync(at('旧表.csv'), '原文')
@@ -611,6 +644,28 @@ describe('what the customer changed while the work is going on', () => {
     }))
   }
   let made: World
+
+  it.each([false, true])('only promises the original on deletion if it was saved: %s', async (hasOriginal) => {
+    if (hasOriginal) fs.writeFileSync(at('甲.md'), '原文')
+    made = world(async (turn) => {
+      const answer = await turn.request({ kind: 'files', files: [{ path: '甲.md', operation: 'delete' }] })
+      if (answer.allow) fs.unlinkSync(at('甲.md'))
+      answer.done()
+      turn.finish({ summary: String(answer.allow) })
+    })
+    const { teamworkId } = await start(made)
+    const { approvals: [first] } = await until(made, ({ approvals }) => approvals.length > 0)
+    expect(first.kind).toBe('delete')
+    unwrap(await made.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
+    const { approvals: [warning] } = await until(made, ({ approvals }) => approvals.length > 0)
+    expect(warning).toMatchObject({ kind: 'delete', canUndo: false, choices: ['allow-once', 'deny'] })
+    expect(warning.detail).toContain('删除会丢失这些改动，无法撤销')
+    if (hasOriginal) expect(warning.detail).toContain('只能找回最初的原文件')
+    else expect(warning.detail).not.toContain('原文件')
+    unwrap(await made.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice: 'deny' }))
+    await until(made, ({ status }) => status === 'completed')
+    expect(read('甲.md')).toBe('客户改过')
+  })
 
   it('writes to a copy when the customer wants to keep that version', async () => {
     made = world(async (turn) => {

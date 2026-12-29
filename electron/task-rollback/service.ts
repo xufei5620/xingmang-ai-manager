@@ -98,7 +98,7 @@ export type WriteRefusal =
 
 export type PrepareWriteResult =
   | { readonly ok: true; readonly changeId: string; readonly relativeLocation: string; readonly hasCopy: boolean }
-  | { readonly ok: false; readonly reason: WriteRefusal; readonly customerMessage: string; readonly sizeBytes?: number; readonly currentVersion?: string }
+  | { readonly ok: false; readonly reason: WriteRefusal; readonly customerMessage: string; readonly sizeBytes?: number; readonly currentVersion?: string; readonly hasOriginalCopy?: boolean }
 
 export interface BeginTaskInput {
   readonly taskId: string
@@ -930,10 +930,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         // is still pending the file is supposed to look different.
         if (!isNew && stats && input.kind !== 'move' && !change.pending && !await matches(folder, file.relative, change.after)) {
           const present = await inspect(file)
-          const keptAlready = change.copy !== null && !lostCopy && sameContent(present, change.before)
+          const hasOriginalCopy = change.copy !== null && !lostCopy
+          const keptAlready = hasOriginalCopy && sameContent(present, change.before)
           const currentVersion = versionOf(present)
           if (!keptAlready && currentVersion !== input.customerAcceptedEdit) {
-            return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion }
+            return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion, hasOriginalCopy }
           }
           if (!keptAlready && !lostCopy) attempt = { version: currentVersion, after: change.after }
         }
@@ -942,8 +943,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           Object.assign(change, { originalPath: stats ? file.relative : null, currentPath: file.relative, before: present, after: present, copy: null })
         }
         const needsCopy = stats !== null && input.kind !== 'move' && change.originalPath !== null && !change.oversized && change.copy === null
-        if (needsCopy && stats.size > limits.maxSingleFileBytes) {
-          if (!input.customerAcceptedNoCopy) return { ok: false, reason: 'too-large', customerMessage: TASK_ROLLBACK_OVERSIZED_NOTICE, sizeBytes: stats.size }
+        // 先前同意直接修改不等于同意删除。即使改小了，最初的文件也没有备份。
+        const deletingWithoutOriginal = input.kind === 'delete' && change.oversized
+        if (deletingWithoutOriginal || needsCopy && stats.size > limits.maxSingleFileBytes) {
+          if (!input.customerAcceptedNoCopy) return { ok: false, reason: 'too-large', customerMessage: TASK_ROLLBACK_OVERSIZED_NOTICE, sizeBytes: deletingWithoutOriginal ? change.before?.size : stats?.size }
           change.oversized = true
         } else if (needsCopy) {
           copy = await store.keepCopy(task, file.absolute, isProtected)

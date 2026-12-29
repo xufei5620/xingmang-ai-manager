@@ -146,6 +146,20 @@ describe('keeping the original before a write', () => {
     expect(await fileOf(service, '视频.mov')).toMatchObject({ canRollback: false, cannotRollbackCode: 'oversized-without-backup', oversizedBackupSkipped: true })
   })
 
+  it('requires separate deletion consent after shrinking an oversized original and rechecks later edits', async () => {
+    write('视频.mov', '0123456789')
+    const service = create({ limits: { maxSingleFileBytes: 5, maxTotalBackupBytes: 100, retentionDays: 30 } })
+    await begin(service)
+    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: true })
+    const input = { taskId, path: '视频.mov', kind: 'delete' as const, providerId: 'claude', providerName: 'Claude Code' }
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'too-large' })
+    write('视频.mov', 'edits')
+    expect(await service.recorder.prepareWrite({ ...input, customerAcceptedNoCopy: true })).toMatchObject({
+      ok: false, reason: 'edited-since', hasOriginalCopy: false, currentVersion: expect.any(String),
+    })
+    expect(read('视频.mov')).toBe('edits')
+  })
+
   it('drops the oldest finished copies first and never those of a running task', async () => {
     const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 10, retentionDays: 30 } })
     write('a.txt', '123456')

@@ -264,6 +264,25 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '撤销本次修改' }).waitFor()
   })
 
+  check('a completed teamwork can undo the remaining file without first restoring the others', async (page) => {
+    await openTeamwork('多AI分工11_完成')
+    const openUndo = page.getByRole('button', { name: '撤销本次修改', exact: true })
+    const confirm = page.getByRole('button', { name: '撤销', exact: true })
+    await openUndo.click()
+    const report = page.getByRole('checkbox', { name: /经营周报\.docx/ })
+    await report.click()
+    await confirm.click()
+    const summary = page.locator('.teamwork-undone')
+    await summary.getByText('已撤销 7 项修改').waitFor()
+    assert.equal(await openUndo.count(), 1)
+    await openUndo.click()
+    assert.equal(await page.getByRole('checkbox').count(), 1)
+    assert.equal(await report.isChecked(), true)
+    await confirm.click()
+    await summary.getByText('已撤销本次修改').waitFor()
+    assert.equal(await openUndo.count(), 0)
+  })
+
   check('a Bot needs a name, and its menus open above the dialog', async (page) => {
     await openTeamwork('多AI分工17_设为Bot')
     await page.getByLabel('Bot 名称').fill('  ')

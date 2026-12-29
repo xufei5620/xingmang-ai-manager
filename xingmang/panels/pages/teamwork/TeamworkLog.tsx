@@ -99,10 +99,7 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
 export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
   const undone = describeUndone(teamwork.changes)
   const save = undone === null ? onSaveAsBot : undefined
-  const showUndo = teamwork.phase === 'stopped'
-    ? teamwork.changes.some((change) => !change.undone)
-    : undone === null && teamwork.changes.length > 0
-  const undo = showUndo ? onUndo : undefined
+  const undo = teamwork.changes.some((change) => !change.undone) ? onUndo : undefined
   return (
     <>
       {undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span>{onRestore && <Button onClick={onRestore}>恢复</Button>}</div>}

@@ -105,9 +105,22 @@ describe('teamwork on screen', () => {
   })
 
   it('marks a result that was undone, and offers another AI only where it can be swapped', () => {
-    const rollback = { files: [file({ rollbackStatus: 'rolled-back' })] } as unknown as TaskRollbackSnapshot
+    const rollback = { files: [file({ rollbackStatus: 'rolled-back' })] }
     expect(toTeamwork(snapshot(), rollback).tasks[0]).toMatchObject({ canChangeProvider: false, artifact: { name: '汇总.xlsx', undone: true } })
     expect(toTeamwork(snapshot({ tasks: [task({ status: 'interrupted', interruption: interruption() })] }), null).tasks[0]).toMatchObject({ canChangeProvider: true, artifact: { undone: false } })
+  })
+
+  it('shows the new delivery at a previously undone location after reopening the completed team', () => {
+    const first = file({ fileChangeId: 'first', operation: 'modified', rollbackStatus: 'rolled-back', canRollback: false })
+    const second = file({ fileChangeId: 'second', operation: 'modified' })
+    const completed = snapshot({ status: 'completed', tasks: [task({ status: 'completed' })] })
+    const reopen = (files: TaskRollbackFileItem[]) => toTeamwork(completed, { files })
+    const resumed = reopen([first, second])
+    expect(resumed.tasks[0].artifact?.undone).toBe(false)
+    expect(resumed.changes.map(({ id, undone }) => [id, undone])).toEqual([['first', true], ['second', false]])
+    expect(reopen([first, { ...second, rollbackStatus: 'rolled-back' }]).tasks[0].artifact?.undone).toBe(true)
+    expect(reopen([first, { ...second, rollbackStatus: 'restored-after-undo' }]).tasks[0].artifact?.undone).toBe(false)
+    expect(reopen([first, { ...second, relativeLocation: '另一处/汇总.xlsx' }]).tasks[0].artifact?.undone).toBe(true)
   })
 
   it('says why a file cannot be undone and when somebody changed it later', () => {
