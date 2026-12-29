@@ -24,6 +24,9 @@ import type { UiDomainEnvironment } from './types'
 
 const operations = vi.hoisted(() => ({ run: null as ((channel: string, args: readonly unknown[], target: unknown) => Promise<unknown>) | null }))
 vi.mock('electron', () => ({ app: { on: vi.fn(), removeListener: vi.fn() }, dialog: {}, shell: {} }))
+vi.mock('../../agents/deepseek-desktop', () => ({
+  createDeepSeekDesktop: () => ({ inspect: async () => ({ supported: true, installed: false }), launch: vi.fn() }),
+}))
 vi.mock('../../agents/host-operations', () => ({
   createHostOperations: () => ({
     run: (channel: string, args: readonly unknown[], target: unknown) => operations.run!(channel, args, target), assertInstallAccount: async () => undefined, dispose: vi.fn(),

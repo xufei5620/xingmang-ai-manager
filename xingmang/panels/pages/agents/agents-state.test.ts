@@ -38,6 +38,14 @@ describe('agents state', () => {
     expect(missingToolIds(partly)).toEqual(['grok', 'antigravity'])
   })
 
+  it('finds both DeepSeek tools but never installs the desktop app in bulk', () => {
+    const both = filterTools(agentTools, ' deepseek ')
+    expect(both.map(({ id }) => id)).toEqual(['deepseek', 'deepseek-desktop'])
+    const missing = both.map((tool) => ({ ...tool, status: { kind: 'not-installed' } as const }))
+    expect(missingToolIds(missing)).toEqual(['deepseek'])
+    expect(missingToolIds(withStatus(missing, 'deepseek-desktop', { desktopUnsupported: true }))).toEqual(['deepseek'])
+  })
+
   it('treats a failed update as still installed', () => {
     const failed = { kind: 'failed', shortLabel: '下载失败', title: '更新未完成', detail: '原来的版本仍可使用', retryLabel: '重试' } as const
     expect(describeStatus({ ...failed, installed: true })).toBe('已安装')

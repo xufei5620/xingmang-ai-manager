@@ -6,11 +6,15 @@ import type { UiDomainEnvironment } from './types'
 const state = vi.hoisted(() => ({
   focus: new Set<(event?: unknown, window?: object) => void>(),
   run: vi.fn(),
+  desktop: vi.fn(),
+  terminal: vi.fn(),
+  confirm: vi.fn(),
   order: [] as string[],
 }))
 
 vi.mock('electron', () => ({
   app: {
+    runningUnderARM64Translation: true,
     on: (_event: string, listener: () => void) => { state.focus.add(listener) },
     removeListener: (_event: string, listener: () => void) => { state.focus.delete(listener) },
   },
@@ -19,17 +23,25 @@ vi.mock('electron', () => ({
 vi.mock('../../agents/host-operations', () => ({
   createHostOperations: () => {
     state.order.push('bound')
-    return { run: state.run, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
+    return { run: state.run, confirmNewLaunchWorkspace: state.confirm, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
   },
+}))
+vi.mock('../../agents/deepseek-terminal', () => ({ launchDeepSeekTerminal: state.terminal }))
+vi.mock('../../windows-processor', () => ({ inspectWindowsProcessorArchitecture: async () => 'x64' }))
+vi.mock('../../external-client-runtime', () => ({
+  createDeepSeekDesktopClient: () => ({ inspect: async () => ({ installed: true, version: '0.4.0-rc.2' }), launch: state.desktop }),
 }))
 
 async function flush(): Promise<void> {
   for (let turn = 0; turn < 5; turn += 1) await Promise.resolve()
 }
 
-function createFixture(withTool = false) {
+function createFixture(withTool = false, platform: NodeJS.Platform = 'win32') {
   let restored!: () => void
-  const main = {}
+  const main = { webContents: { isDestroyed: () => false, send: vi.fn() } }
+  const launch = vi.fn(async (_work, start) => start({ version: '0.3.0-rc.4' }))
+  const enqueue = vi.fn(async start => start())
+  const release = vi.fn()
   const cliInstalled = vi.fn(async () => false)
   const scanSystem = vi.fn(async () => ({
     clis: { claude: { installed: true, uninstall: { available: true } } }, desktopApps: {},
@@ -39,19 +51,19 @@ function createFixture(withTool = false) {
   }
   const billing = new Set<(event: unknown) => void>()
   const runtime = createAgentsRuntime({
-    platform: 'win32',
+    platform,
     userDataDirectory: path.resolve('fixture-user-data'),
     accountSessionReady: new Promise<void>((resolve) => { restored = resolve }),
-    systemService: { accountToolSetup: setup, scanSystem, workbenchInstall: { installed: cliInstalled }, readStoredConfig: () => ({}), harnessRuntime: { inspect: async () => ({ ready: false }) } },
+    systemService: { accountToolSetup: setup, scanSystem, workbenchInstall: { installed: cliInstalled }, readStoredConfig: () => ({}), harnessRuntime: { inspect: async () => ({ ready: false }), launch }, enqueueDeepSeekDesktopLaunch: enqueue },
     hostOptions: { externalShell: { openPath: vi.fn() } },
     billing: { service: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } } },
     captureAccount: () => withTool ? { lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, isCurrent: () => true } : null,
-    accountWork: { queue: vi.fn() },
+    accountWork: { queue: () => ({ release, isCurrent: () => true }) },
     mainWindow: () => withTool ? main : null,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
   } as unknown as UiDomainEnvironment)
   return {
-    runtime, setup, billing, main, cliInstalled, scanSystem, restored: () => restored(),
+    runtime, setup, billing, main, cliInstalled, scanSystem, launch, enqueue, release, restored: () => restored(),
     subscribed: (...rows: { id: number; groupName?: string; amountUsed?: number }[]) => {
       for (const listener of billing) listener({ type: 'subscription-changed', sessionRevision: 1, subscription: { activeSubscriptions: rows } })
     },
@@ -62,10 +74,35 @@ function createFixture(withTool = false) {
 beforeEach(() => {
   state.focus.clear()
   state.run.mockReset()
+  state.desktop.mockReset()
+  state.terminal.mockReset()
+  state.confirm.mockReset()
   state.order = []
 })
 
 describe('agents runtime', () => {
+  it('routes the DeepSeek desktop and original terminal through separate queues and honors the workspace guard', async () => {
+    const { runtime, launch, enqueue, release, main } = createFixture(true, 'darwin')
+    const service = runtime.service
+    await service.launch({ toolId: 'deepseek-desktop' })
+    await vi.waitFor(() => expect(state.desktop).toHaveBeenCalledOnce())
+    expect(enqueue).toHaveBeenCalledOnce()
+    expect(launch).not.toHaveBeenCalled()
+    state.run.mockResolvedValue('/')
+    state.confirm.mockResolvedValueOnce(null).mockResolvedValueOnce('/Users/test/Projects/chosen')
+    await service.launch({ toolId: 'deepseek' })
+    await vi.waitFor(() => expect(state.confirm).toHaveBeenCalledWith(main.webContents, '/'))
+    await flush()
+    expect(launch).not.toHaveBeenCalled()
+    await service.launch({ toolId: 'deepseek' })
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce())
+    expect(launch).toHaveBeenCalledOnce()
+    expect(state.terminal).toHaveBeenCalledWith({ version: '0.3.0-rc.4' }, expect.objectContaining({
+      workspace: '/Users/test/Projects/chosen', windowsExecutionMode: 'trusted-only', platform: 'darwin',
+    }))
+    runtime.dispose?.()
+  })
+
   it('starts writing keys once, only after the saved session is back and the ports are bound', async () => {
     const fixture = createFixture()
     await flush()

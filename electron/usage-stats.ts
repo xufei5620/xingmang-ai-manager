@@ -582,7 +582,8 @@ function installEvent(target: UsageInstallTarget, error: unknown, progress?: str
 
 // 1.0 的安装在后台完成，不能把按钮请求被接收当成操作结果。交回原观察器的是归类后的事件，
 // 不从进度广播或通知再记一遍（首页和智能体页会同时看着同一份进度）。
-const panelTargets: Readonly<Record<AgentToolId | 'dsh', UsageInstallTarget>> = {
+// DeepSeek 桌面版只检测、打开客户已有的安装，不计入命令行版的安装结果。
+const panelTargets: Readonly<Record<Exclude<AgentToolId, 'deepseek-desktop'> | 'dsh', UsageInstallTarget>> = {
   dsh: 'deepseek', deepseek: 'deepseek', codex: 'codex', claude: 'claude', grok: 'grok',
   'codex-desktop': 'codexDesktop', 'claude-desktop': 'claudeDesktop', workbuddy: 'workbuddy',
   antigravity: 'antigravity', 'antigravity-desktop': 'antigravityDesktop',

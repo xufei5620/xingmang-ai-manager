@@ -21,18 +21,23 @@
 /* 两个入口的桌面卡可以多占一点宽度。 */
 .agents-grid.desktop { grid-template-columns: repeat(4, minmax(min-content, 1fr)); }
 .agents-grid.more { grid-template-columns: repeat(5, 1fr); gap: 11px 14px; }
+/* DeepSeek 桌面版写全名，旁边的 Codex 有两个入口。一起换行，给版本和按钮留够位置。 */
+@container xm-main (max-width: 1300px) {
+  .agents-grid.desktop { grid-template-columns: repeat(3, minmax(min-content, 1fr)); }
+}
 @container xm-main (max-width: 1190px) {
   .agents-grid.command-line, .agents-grid.more { grid-template-columns: repeat(4, 1fr); }
-  .agents-grid.desktop { grid-template-columns: repeat(3, minmax(min-content, 1fr)); }
+}
+@container xm-main (max-width: 1040px) {
+  .agents-grid.desktop { grid-template-columns: repeat(2, minmax(min-content, 1fr)); }
 }
 @container xm-main (max-width: 960px) {
   .agents-grid.command-line, .agents-grid.more { grid-template-columns: repeat(3, 1fr); }
-  .agents-grid.desktop { grid-template-columns: repeat(2, minmax(min-content, 1fr)); }
 }
 @container xm-main (max-width: 750px) {
   .agents-grid.command-line { grid-template-columns: repeat(2, 1fr); }
 }
-@container xm-main (max-width: 665px) {
+@container xm-main (max-width: 720px) {
   .agents-grid.desktop { grid-template-columns: 1fr; }
 }
 
@@ -54,7 +59,7 @@
 .agents-command-line-body :is(button.agents-note, .agents-failure) { font-size: 12px; letter-spacing: -.2px; margin: 0 -7px 0 -4px; }
 .agents-command-line-body .agents-failure:first-child { margin-left: 2px; }
 .agents-actions { display: flex; align-items: center; gap: 4px; min-height: 36px; margin-left: -2px; }
-.agents-install-space { margin-top: 6px; font-size: 13px; color: var(--ink-2); }
+.agents-install-space { margin-top: 6px; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
 .agents-actions:has(.agents-launch) { flex-wrap: wrap; }
 .agents-launch { display: flex; flex-basis: 100%; gap: 8px; }
 .agents-launch .xm-button:not(:only-child) { padding: 0 8px; }
@@ -70,6 +75,10 @@
 .agents-desktop { display: flex; align-items: center; gap: 10px; min-height: 74px; padding: 6px 6px 6px 12px; }
 .agents-desktop-name { flex: 1; }
 .agents-desktop-name > b { display: block; font-size: 15px; white-space: nowrap; }
+.agents-version, .agents-desktop-alternative { font-size: 13px; color: var(--ink-2); }
+.agents-version { display: block; overflow-wrap: anywhere; }
+.agents-desktop-alternative { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.agents-desktop-alternative p { flex: 1 1 150px; }
 /* 说明再长也不撑宽卡片，放不下的收成省略号 */
 .agents-desktop-name > :is(.agents-note, .agents-failure) { display: block; width: 0; min-width: 100%; }
 [data-large-text='true'] :is(.agents-desktop-name > b, .agents-note, .agents-failure) { white-space: normal; line-height: 1.3; text-wrap: balance; }

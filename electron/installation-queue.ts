@@ -150,6 +150,7 @@ export function resolveInstallationQueueClaims(key: string): InstallationQueueCl
     return { claims: [exclusive('tool:codexDesktop'), exclusive('setup'), shared('downloads')] }
   }
   if (key.startsWith('desktop:codex:launch:')) return { claims: [exclusive('tool:codexDesktop')] }
+  if (key === 'desktop:deepseek:launch') return { claims: [exclusive('tool:deepseekDesktop')] }
   const externalClientInstall = /^external-client:install:([^:]+)$/.exec(key)
   if (externalClientInstall) {
     return { claims: [exclusive(`tool:${externalClientInstall[1]}`), exclusive('setup'), shared('downloads')] }

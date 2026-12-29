@@ -11,7 +11,7 @@ export function agentChatProvider(id: string): string | undefined {
   }
 }
 
-export const deepSeekInstalled = '已装好，没有单独的应用图标，在星芒里用'
+export const deepSeekInstalled = '已装好，可以在星芒里用，也可以打开原版'
 
 /** 首页用提供商编号，智能体页用工具编号。安装前的可用空间门槛与装好后的大小不同。 */
 export function installSpaceHint(id?: string): string | undefined {
@@ -96,9 +96,9 @@ export function installLabel(status: AgentStatus): string {
   return isPaused(status) ? '继续安装' : '安装'
 }
 
-/** WorkBuddy 只检测客户装好的程序，不提供下载。 */
+/** 只检测客户装好的程序，不提供下载。 */
 export function requiresManualInstall(id: string): boolean {
-  return id === 'workbuddy'
+  return id === 'workbuddy' || id === 'deepseek-desktop'
 }
 
 /** “全部安装”只装上面两排里还没装的。没检测出来的、更新没成但原来那份还在的都不算，免得把装好的又装一遍。 */

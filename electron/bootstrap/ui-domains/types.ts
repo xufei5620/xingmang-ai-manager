@@ -72,7 +72,7 @@ export interface UiDomainHostParts {
   /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
   readonly nativeChat: NativeChatService | null
   /** 仅确认是默认工作区时返回 null。项目失效、对话找不到或换了账号均抛错。 */
-  resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude'): Promise<string | null>
+  resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude' | 'dsh'): Promise<string | null>
   /** 上面那一份从换账号里恢复好了没有。没好就去读、去发，只会得到「账号已切换」。平时立刻回，没登录时一直等到登录好。 */
   readonly whenChatReady: () => Promise<void>
   /**

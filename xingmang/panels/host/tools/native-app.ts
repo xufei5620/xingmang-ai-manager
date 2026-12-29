@@ -4,8 +4,10 @@ import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import { launchTool } from '../pages/launch-tool'
 
-/** 每家的原版是哪一个，前面的先用。DeepSeek 没有自己的软件，不写。 */
-const nativeTools: Readonly<Record<string, ReadonlyArray<AgentToolId>>> = { codex: ['codex-desktop', 'codex'], claude: ['claude'] }
+/** 每家的原版是哪一个，前面的先用。 */
+const nativeTools: Readonly<Record<string, ReadonlyArray<AgentToolId>>> = {
+  codex: ['codex-desktop', 'codex'], claude: ['claude'], dsh: ['deepseek-desktop', 'deepseek'],
+}
 
 function isInstalled(status: AgentToolStatus): boolean {
   return status.kind === 'installed' || (status.kind === 'failed' && status.installed === true)

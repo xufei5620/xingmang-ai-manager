@@ -80,7 +80,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     macCodexLaunchTime: async () => 'stopped',
     macCodexSettings: async () => 'unknown',
     homeDirectory: '/home/x',
-    operations: { run: run as never, assertInstallAccount, launchProject },
+    operations: { run: run as never, assertInstallAccount, launchProject, confirmNewLaunchWorkspace: async (_target, folder) => folder },
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
@@ -150,6 +150,74 @@ afterEach(() => {
 })
 
 describe('agents service', () => {
+  it('waits for a slower DeepSeek desktop check before committing to the CLI fallback', async () => {
+    const result = deferred<{ supported: true; installed: true; version: string }>()
+    const desktop = { inspect: vi.fn(() => result.promise), launch: vi.fn(async () => {}) }
+    const openDeepSeekTerminal = vi.fn()
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop, openDeepSeekTerminal })
+    await f.ready()
+    expect(desktop.inspect).toHaveBeenCalledOnce()
+    await f.service.launch({ toolId: 'deepseek' })
+    result.resolve({ supported: true, installed: true, version: '0.4.0-rc.2' })
+    await vi.waitFor(() => expect(f.notices()).toEqual(['已打开 DeepSeek 桌面版']))
+    expect(desktop.launch).toHaveBeenCalledOnce()
+    expect(openDeepSeekTerminal).not.toHaveBeenCalled()
+    // The renderer can still be showing its earlier CLI-only snapshot.
+    await f.service.launch({ toolId: 'deepseek' })
+    await vi.waitFor(() => expect(desktop.launch).toHaveBeenCalledTimes(2))
+    expect(f.run.mock.calls.some(([channel]) => channel === 'workspace:choose')).toBe(false)
+  })
+
+  it('opens the verified DeepSeek desktop once without choosing a folder or preparing account settings', async () => {
+    const opened = deferred<void>()
+    const desktop = {
+      inspect: vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' } as const)),
+      launch: vi.fn(() => opened.promise),
+    }
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop })
+    await f.ready()
+    expect(await f.statusOf('deepseek-desktop')).toEqual({ kind: 'installed', version: '0.4.0-rc.2', updateVersion: null })
+    const request = { toolId: 'deepseek-desktop' } as const
+    await Promise.all([f.service.launch(request), f.service.launch(request)])
+    expect(desktop.launch).toHaveBeenCalledTimes(1)
+    opened.reject(new Error('请先核对桌面版的安装位置。'))
+    await vi.waitFor(() => expect(f.notices()).toContain('请先核对桌面版的安装位置。'))
+    expect(f.run.mock.calls.some(([channel]) => channel === 'workspace:choose')).toBe(false)
+    expect(f.whenReady).not.toHaveBeenCalled()
+  })
+
+  it('never installs or configures a DeepSeek desktop through a stale request', async () => {
+    const f = createFixture({}, undefined, {
+      deepSeekDesktop: { inspect: async () => ({ supported: true, installed: false }), launch: vi.fn() },
+    })
+    await f.ready()
+    const toolId = 'deepseek-desktop'
+    expect(await f.service.install({ toolIds: [toolId] })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    expect(await f.service.setSource({ toolId, source: 'account' })).toMatchObject({ ok: false })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: false })
+    expect(f.installHarness).not.toHaveBeenCalled()
+    expect(f.assertInstallAccount).not.toHaveBeenCalled()
+  })
+
+  it('hands only the chosen workspace to the original DeepSeek CLI and honors cancellation and account changes', async () => {
+    const folder = deferred<string>()
+    const choose = vi.fn().mockResolvedValueOnce('/work/first').mockResolvedValueOnce(null).mockReturnValueOnce(folder.promise)
+    const openDeepSeekTerminal = vi.fn(async () => {})
+    const f = createFixture({ 'workspace:choose': choose }, undefined, { openDeepSeekTerminal })
+    const request = { toolId: 'deepseek' } as const
+    expect((await f.service.launch(request)).ok).toBe(true)
+    await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek Harness'))
+    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function))
+    await f.service.launch(request)
+    await vi.waitFor(() => expect(f.events.some(event => event.type === 'launch-cancelled')).toBe(true))
+    await f.service.launch(request)
+    f.switchUser()
+    folder.resolve('/work/late')
+    await vi.waitFor(() => expect(f.runtimeLog.exception).toHaveBeenCalled())
+    expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
+    expect(f.whenReady).not.toHaveBeenCalled()
+  })
+
   it('counts a failed background install once, but never a cancellation or a successful retry', async () => {
     const observe = vi.fn()
     let failure: Error | null = new Error('EACCES in a private folder')
@@ -639,6 +707,33 @@ describe('agents service', () => {
       expect(app.notices()[0]).toContain('只读')
       expect(app.notices()[0]).toContain('可能未使用当前账号')
       expect(app.notices()[0]).not.toContain('/project/talk')
+    })
+
+    it('opens the DeepSeek CLI in the verified project and only brings the desktop app forward', async () => {
+      const resolveConversationWorkspace = vi.fn().mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/talk')
+        .mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/other')
+      const openDeepSeekTerminal = vi.fn(async () => {})
+      const choose = vi.fn()
+      const app = createFixture({ 'workspace:choose': choose }, undefined, { resolveConversationWorkspace, openDeepSeekTerminal })
+      await app.service.launch({ ...request, toolId: 'deepseek' })
+      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek Harness']))
+      expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', 'dsh'], ['talk-1', 'dsh']])
+      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function))
+      // 打开前项目换了位置，不能悄悄开到旧文件夹。
+      await app.service.launch({ ...request, toolId: 'deepseek' })
+      await vi.waitFor(() => expect(app.notices()).toContain('这段对话的项目文件夹已更改，请重新打开。'))
+      expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
+      expect(choose).not.toHaveBeenCalled()
+
+      const launchDesktop = vi.fn(async () => {})
+      const resolve = vi.fn(async () => '/project/talk')
+      const desktop = createFixture({}, undefined, {
+        resolveConversationWorkspace: resolve,
+        deepSeekDesktop: { inspect: vi.fn(async () => ({ supported: true, installed: true, version: null })), launch: launchDesktop } as never,
+      })
+      await desktop.service.launch({ ...request, toolId: 'deepseek-desktop' })
+      await vi.waitFor(() => expect(launchDesktop).toHaveBeenCalledTimes(1))
+      expect(resolve).not.toHaveBeenCalled()
     })
 
     it('uses the ordinary opener only for a confirmed default workspace', async () => {

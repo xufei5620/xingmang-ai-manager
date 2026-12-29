@@ -1,10 +1,20 @@
 import { useRef, useState, type CSSProperties } from 'react'
 import { classNames } from '../../ui/class-names'
+import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo, type ProviderLogoName } from '../../ui/ProviderLogo'
 import { moreToolCatalog } from './more-tools'
-import type { AgentChoice, MoreToolId } from './types'
+import type { AgentChoice, AgentsPageProps, MoreToolId } from './types'
+
+export function DeepSeekAlternative({ platform, tools, onOpenTool }: Pick<AgentsPageProps, 'platform' | 'tools' | 'onOpenTool'>) {
+  return (
+    <div className="agents-desktop-alternative">
+      <p>{platform === 'linux' ? '星芒暂不支持在 Linux 上打开 DeepSeek 桌面版' : 'DeepSeek 还没有这种电脑的桌面版'}</p>
+      {tools.some(({ id }) => id === 'deepseek') && <Button onClick={() => onOpenTool('deepseek')}>查看命令行版</Button>}
+    </div>
+  )
+}
 
 function tileStyle(size: number, roundness: number): CSSProperties {
   return { width: size, height: size, borderRadius: size * roundness }

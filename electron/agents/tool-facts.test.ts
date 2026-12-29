@@ -163,6 +163,20 @@ describe('chat tool installations', () => {
 })
 
 describe('agent tool facts', () => {
+  it('reports the signed DeepSeek desktop separately from the command line and its account', () => {
+    const both = facts({ rest: { deepSeekDesktop: { supported: true, installed: true, version: '0.4.0-rc.2' } } })
+    expect(tool('deepseek-desktop', both)).toMatchObject({
+      status: { kind: 'installed', version: '0.4.0-rc.2', updateVersion: null },
+      source: null, sources: [], canReinstall: false, canUninstall: false,
+    })
+    expect(tool('deepseek', both)?.status).toMatchObject({ kind: 'installed', version: '0.8.2' })
+    expect(tool('deepseek-desktop', facts())?.status.kind).toBe('checking')
+    expect(tool('deepseek-desktop', facts({ rest: { deepSeekDesktop: null } }))?.status.kind).toBe('unknown')
+    expect(tool('deepseek-desktop', facts({ rest: { deepSeekDesktop: { supported: false } } }), 'linux')).toMatchObject({
+      desktopUnsupported: true, status: { kind: 'not-installed' },
+    })
+  })
+
   it('keeps "not checked yet", "could not tell", and "not installed" apart', () => {
     expect(tool('codex', { officialProviders: [] })?.status).toEqual({ kind: 'checking' })
     expect(tool('codex', facts({ rest: { system: null } }))?.status).toEqual({ kind: 'unknown' })

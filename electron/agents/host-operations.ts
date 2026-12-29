@@ -15,6 +15,7 @@ import type { TrustedIpcHandler } from '../ipc/trusted-handler'
 import type { CliLaunchResult, CodexDesktopLaunchMode, RendererMessageTarget, VerifiedLaunchProject } from '../system-service'
 
 export interface HostOperations {
+  confirmNewLaunchWorkspace(target: RendererMessageTarget, workspace: string): Promise<string | null>
   /** `target` 收进度；要弹系统对话框的给主窗口的，对话框才有归属。 */
   run(channel: IpcInvokeChannel, args: readonly unknown[], target: RendererMessageTarget): Promise<unknown>
   launchProject?(
@@ -47,6 +48,9 @@ export function createHostOperations(options: IpcRegistrationOptions, accountSes
   disposers.push(registerAccountKeyHandlers(context))
 
   return {
+    confirmNewLaunchWorkspace(target, workspace) {
+      return launches.confirmNewLaunchWorkspace({ sender: target as WebContents } as IpcMainInvokeEvent, workspace)
+    },
     async run(channel, args, target) {
       const handler = handlers.get(channel)
       if (!handler) throw new Error(`没有登记 ${channel}`)
