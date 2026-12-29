@@ -45,10 +45,17 @@ export function pickHomeInstall(home: Pick<FirstRunHome, 'snapshot' | 'target' |
   return { target: toTarget(provider), view: (other && readInstallView(other, true)) ?? { status: 'missing' }, providerId: provider.id }
 }
 
-/** 没装成的，菜单和发送按钮的提示都写「安装未完成」。断着网时名单只会说「暂不可用」，客户不知道该怎么办。 */
+/** 名单还没刷新时，菜单和发送按钮也要说清楚是安装还是配置没完成。 */
 export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, provider: ComposerProvider): ComposerProvider {
-  if (!provider.unavailable) return provider
   const { installState, otherInstalls = [] } = home.snapshot
+  // 工具列表比配置先就绪时，暂时不提供可发送的型号，保留会话里原来的选择。
+  if (installState.providerId === provider.id && installState.phase === 'failed' && installState.actionHint === 'configure-tool') {
+    return { ...provider, models: [], unavailable: true, installable: true, stateLabel: '配置未完成' }
+  }
+  if (!provider.unavailable) return provider
+  if (installState.providerId === provider.id && installState.phase === 'verifying' && installState.step === 'configure') {
+    return { ...provider, stateLabel: '正在配置' }
+  }
   const failed = [installState, ...otherInstalls].some(({ providerId, phase }) => providerId === provider.id && phase === 'failed')
   return failed ? { ...provider, stateLabel: '安装未完成', installable: true } : provider
 }

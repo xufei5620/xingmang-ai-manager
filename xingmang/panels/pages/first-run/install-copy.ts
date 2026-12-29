@@ -106,7 +106,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'checking':
       return { tone: 'plain', icon: 'provider', title: joinName('正在检测', name), actions: [] }
     case 'installing':
-      if (view.stage === 'cancelling') return { tone: 'plain', icon: 'provider', title: name, actions: [] }
+      if (view.stage === 'cancelling' || view.stage === 'configure') return { tone: 'plain', icon: 'provider', title: name, actions: [] }
       return { tone: 'plain', icon: 'provider', title: joinName('正在安装', name), actions: [] }
     case 'needs-authorization':
       return {
@@ -122,6 +122,13 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'unreachable':
       return { tone: 'waiting', icon: 'refresh-cw', title: appendToName(name, '暂时无法连接'), detail: '请稍后重试。', actions: [{ id: 'install', label: '重试' }] }
     case 'failed':
+      if (view.configuration) {
+        return {
+          tone: 'failed', icon: 'triangle-alert', title: appendToName(name, '配置未完成'),
+          detail: view.detail,
+          actions: [{ id: 'install', label: view.configuration === 'retry' ? '重试配置' : '重新检测' }],
+        }
+      }
       return {
         tone: 'failed', icon: 'triangle-alert',
         ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail, networkTimeout: view.networkTimeout }),
@@ -142,6 +149,8 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
       return { title: '请选择权限', detail: '选择后可重新发送。' }
     case 'skill':
       return { title: '没有找到所选的技能', detail: '消息没有发送，请撤回后重新选择技能。' }
+    case 'configuration':
+      return { title: '工具配置未完成', detail: '内容已保留。点击“重新发送”会先重新配置，成功后再发送。' }
     case 'service':
       return { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }
     case 'unconfirmed':
@@ -223,6 +232,14 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
     case 'needs-restart':
       return { status: 'restart' }
     case 'failed':
+      if (state.actionHint === 'configure-tool') {
+        return {
+          status: 'failed', failure: 'unknown', percent,
+          configuration: state.retryable ? 'retry' : 'recheck',
+          detail: state.customerMessage,
+          ...(state.problemCode ? { problemCode: state.problemCode } : {}),
+        }
+      }
       return {
         status: 'failed',
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。

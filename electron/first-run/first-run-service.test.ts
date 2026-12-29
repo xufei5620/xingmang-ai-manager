@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { InstallCancelledError } from '../install-cancellation'
 import { npmDownloadTimedOutReason } from '../npm-failure-reasons'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
-import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
+import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome, type FirstRunToolReadiness } from './dispatch'
 import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
 import { createCliInstaller, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -73,6 +73,7 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
       },
     }
   }
+  const whenToolReady = overrides.whenToolReady ?? (async () => ({ status: 'ready' as const }))
   const host = createFirstRunService({
     getLease: () => world.lease,
     listProviders: async () => Object.entries(world.availability).map(([id, availability]) => ({
@@ -85,9 +86,11 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     installerFor,
     readInstallDiskSpace: async () => ({ availableBytes: 50 * gib, totalBytes: 100 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
     whenChatReady: () => world.chatReady,
+    whenToolReady,
+    retryToolSetup: async () => undefined,
     dispatch: createFirstRunDispatcher({
       chat,
-      whenToolReady: async () => ({ status: 'ready' }),
+      whenToolReady,
       resolveAttachments: (ids) => ids.map((attachmentId) => ({ attachmentId, name: 'a.txt', kind: 'text', sizeBytes: 3 })),
     }),
     upgradeNotice: {
@@ -132,6 +135,194 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
 }
 
 describe('first run journey', () => {
+  it.each(['codex', 'claude'])('waits for %s configuration before reporting success and retries without reinstalling', async (id) => {
+    const initial = deferred<FirstRunToolReadiness>()
+    const repair = deferred<void>()
+    let configured = false
+    const whenToolReady = vi.fn(async (): Promise<FirstRunToolReadiness> => configured ? { status: 'ready' } : initial.promise)
+    const retryToolSetup = vi.fn(async () => { await repair.promise; configured = true })
+    const onInstallFinished = vi.fn()
+    const { world, state, host, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup, onInstallFinished })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: id, lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall(id)
+    await host.onToolsChanged()
+    expect((await state()).installState).toMatchObject({ providerId: id, phase: 'verifying', step: 'configure' })
+    expect(whenToolReady).toHaveBeenCalledWith(id)
+    initial.resolve({ status: 'needs-attention', reason: '请重试。', action: 'retry' })
+    await settle()
+    await host.onToolsChanged()
+    expect(await state()).toMatchObject({
+      installState: { phase: 'failed', actionHint: 'configure-tool', retryable: true },
+      pendingSend: { pendingSendId, phase: 'paused-on-install-failed', draft: { text: message.text } },
+    })
+    expect(world.events.some(event => event.type === 'install-state-changed' && event.installState.phase === 'ready')).toBe(false)
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    const clicks = await Promise.all([service.retryDefaultToolInstall(), service.retryDefaultToolInstall()])
+    expect(clicks.filter(result => result.ok)).toHaveLength(1)
+    await settle()
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith(id)
+    expect(world.conversations).toBe(0)
+    repair.resolve()
+    await settle()
+    expect((await state()).pendingSend.phase).toBe('dispatched')
+    expect(world.installs).toHaveLength(1)
+    expect(world.paid).toEqual([{ clientRequestId: world.attempts[0], text: message.text, attachments: ['att-1'] }])
+  })
+
+  it('keeps a manual setup choice intact and only reports ready after a successful recheck', async () => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '请重新选择账号来源。', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn()
+    const onInstallFinished = vi.fn()
+    const { world, state, service, finishInstall } = createWorld({ whenToolReady, retryToolSetup, onInstallFinished })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await finishInstall('codex')
+    expect((await state()).installState).toMatchObject({ phase: 'failed', actionHint: 'configure-tool', retryable: false, customerMessage: '请重新选择账号来源。' })
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect((await state()).installState.phase).toBe('ready')
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect(world.installs).toHaveLength(1)
+    expect(onInstallFinished).toHaveBeenCalledExactlyOnceWith({ name: 'codex', task: 'install', succeeded: true })
+  })
+
+  it.each([false, true])('retries a setup failure at dispatch before resending, edited=%s', async (edited) => {
+    let checks = 0
+    let repaired = false
+    const whenToolReady = async (): Promise<FirstRunToolReadiness> => ++checks === 1 || repaired
+      ? { status: 'ready' }
+      : { status: 'needs-attention', reason: '配置未完成。', action: 'retry' }
+    const retryToolSetup = vi.fn(async () => { repaired = true })
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' })
+    expect(world.conversations).toBe(0)
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    if (edited) {
+      await service.beginEditPendingSend({ pendingSendId })
+      await service.commitEditPendingSend({ pendingSendId, text: '补上日期' })
+    } else {
+      await service.retryDispatchPendingSend({ pendingSendId })
+    }
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
+    expect(world.paid.map(item => item.text)).toEqual([edited ? '补上日期' : message.text])
+  })
+
+  it('never dispatches a withdrawn draft or the previous account message after a delayed setup retry', async () => {
+    for (const withdraw of [true, false]) {
+      const repair = deferred<void>()
+      const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+        .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+        .mockResolvedValue({ status: 'ready' })
+      const retryToolSetup = vi.fn(() => repair.promise)
+      const { world, state, service, enqueue, finishInstall, switchAccount } = createWorld({ whenToolReady, retryToolSetup })
+      world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+      await state()
+      const pendingSendId = await enqueue()
+      await finishInstall('codex')
+      await service.retryDefaultToolInstall()
+      await settle()
+      expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('codex')
+      if (withdraw) {
+        expect(await service.withdrawPendingSend({ pendingSendId })).toMatchObject({
+          ok: true, data: { snapshot: { phase: 'withdrawn' }, returnedDraft: { text: message.text } },
+        })
+      } else await switchAccount({ siteId: 'xm', userId: 9, sessionRevision: 2 }, true)
+      repair.resolve()
+      await settle()
+      expect(world.paid).toEqual([])
+      expect((await state()).pendingSend.phase).toBe('none')
+    }
+  })
+
+  it('keeps a failed repair paused through a refresh and checks the billing source after recovery', async () => {
+    let attempts = 0
+    const { world, host, service, state, finishInstall, enqueue } = createWorld({
+      whenToolReady: async () => attempts === 2 ? { status: 'ready' } : { status: 'needs-attention', action: 'retry', reason: '请重试。' },
+      retryToolSetup: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('unavailable')
+        world.billing.codex = 'customer-own-credential'
+      },
+    })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    await service.retryDefaultToolInstall()
+    await host.onToolsChanged()
+    expect(await state()).toMatchObject({
+      installState: { phase: 'failed', actionHint: 'configure-tool' },
+      pendingSend: { phase: 'paused-on-install-failed', draft: { text: message.text } },
+    })
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+    expect(attempts).toBe(2)
+    expect(world.installs).toHaveLength(1)
+    expect(world.attempts).toEqual([])
+  })
+
+  it('checks the current billing source after the first setup finishes', async () => {
+    const setup = deferred<FirstRunToolReadiness>()
+    const { world, state, enqueue, finishInstall } = createWorld({ whenToolReady: () => setup.promise })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    world.billing.codex = 'customer-own-credential'
+    setup.resolve({ status: 'ready' })
+    await settle()
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+  })
+
+  it('returns the message if the payer changes during an explicit setup retry at dispatch', async () => {
+    let checks = 0
+    let configured = false
+    const { world, state, service, enqueue, finishInstall } = createWorld({
+      whenToolReady: async () => ++checks === 1 || configured
+        ? { status: 'ready' }
+        : { status: 'needs-attention', reason: '请重试。', action: 'retry' },
+      retryToolSetup: async () => {
+        world.billing.claude = 'customer-own-credential'
+        configured = true
+      },
+    })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+  })
+
+  it('does not lose a failed setup when a second setup check throws at dispatch', async () => {
+    const retryToolSetup = vi.fn(async () => { throw new Error('unavailable') })
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValue({ status: 'needs-attention', reason: '请重试。', action: 'retry' })
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' })
+  })
+
   it('walks a zero-balance customer from sign-in through a top-up to exactly one paid message', async () => {
     const { world, host, service, state, finishInstall, enqueue } = createWorld()
     world.balance = 0

@@ -19,7 +19,7 @@ import {
   type FirstRunCustomerProfile,
   type FirstRunProvider,
 } from './default-tool'
-import { dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest } from './dispatch'
+import { canRetryToolSetup, dispatchFailedMessage, unconfirmedCode, type FirstRunDispatchOutcome, type FirstRunDispatchRequest, type FirstRunToolReadiness } from './dispatch'
 import { parseDraftFields, parseDraftText, parseFirstRunId, parseOpenArtifact } from './input'
 import { classifyInstallFailure, installFailureMessages, measureDiskShortage, resolveInstallDiskShortage, resolveInstallFailureReason, restartMessage, type FirstRunInstallFailure } from './install-failure'
 import { toFirstRunProgress, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
@@ -79,6 +79,8 @@ export interface FirstRunServiceOptions {
   readonly readInstallDiskSpace: (providerId: string) => Promise<DiskSpaceReading | null>
   /** 对话服务从换账号里恢复好了没有。没好就读工具、发消息，只会得到「账号已切换」。 */
   readonly whenChatReady: () => Promise<void>
+  readonly whenToolReady: (providerId: string) => Promise<FirstRunToolReadiness>
+  readonly retryToolSetup: (providerId: string) => Promise<void>
   readonly dispatch: (request: FirstRunDispatchRequest) => Promise<FirstRunDispatchOutcome>
   readonly upgradeNotice: UpgradeNoticeController
   /** 等着发的那条在这台电脑上留一份，退出、关掉以后回到输入框。不给就只在内存里。 */
@@ -122,6 +124,8 @@ interface PendingSend {
   conversationId: string | null
   turnId: string | null
   failure: { code: string; message: string; actionHint: UiActionHint } | null
+  /** 修改待发内容会清掉旧提示，但发送前还是得补上一次没写好的配置。 */
+  retrySetup?: boolean
   /**
    * 说不准发没发出去过。一旦是，就一直是，直到对话服务明确回「收下了」：再核对时没问成、
    * 甚至回「这次没发」，都证明不了上一次没发。清掉它，客户就能改一句换个编号再发，付两次钱。
@@ -138,6 +142,8 @@ interface InstallRun {
   /** 客户在「AI 智能体」那一页点了取消：不算没装成。 */
   cancelled: boolean
 }
+
+type InstallMode = 'install' | 'resume' | 'check-setup' | 'retry-setup' | 'follow'
 
 interface Session {
   /** 同一个人续期、或者换账号没换成，只换成新的这一次登录，别的都留着。 */
@@ -561,8 +567,13 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   function pausePending(target: Session): void {
     if (target.pending?.phase !== 'queued-for-install') return
     target.pending.phase = 'paused-on-install-failed'
-    target.pending.message = target.install.phase === 'needs-restart' ? restartPausedMessage : pausedMessage
+    target.pending.message = pausedInstallMessage(target.install)
     emitPending(target)
+  }
+
+  function pausedInstallMessage(install: FirstRunInstallState): string {
+    if (install.actionHint === 'configure-tool') return '配置未完成，消息尚未发送，内容已保留。'
+    return install.phase === 'needs-restart' ? restartPausedMessage : pausedMessage
   }
 
   /** 换工具、换收费来源以后，原来那条不能再自动发，退回输入框由客户自己定。 */
@@ -600,7 +611,35 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     if (session === target) target.providers = providers
   }
 
-  async function finishInstall(target: Session, providerId: string): Promise<void> {
+  async function finishInstall(target: Session, run: InstallRun, mode: InstallMode): Promise<void> {
+    const { providerId } = run
+    // 安装器返回时账号配置可能还在排队。保留本次 run，防止并发的工具列表刷新提前报就绪。
+    if (providerId === 'codex' || providerId === 'claude') {
+      setInstall(target, buildInstallState(providerId, 'verifying', '正在配置。', { step: 'configure' }))
+      let readiness: FirstRunToolReadiness
+      try {
+        if (mode === 'retry-setup') {
+          await options.retryToolSetup(providerId)
+          if (!isCurrent(target) || target.run !== run) return
+        }
+        readiness = await options.whenToolReady(providerId)
+      } catch {
+        readiness = { status: 'needs-attention', reason: '请重试配置。', action: 'retry' }
+      }
+      if (!isCurrent(target) || target.run !== run) return
+      if (readiness.status !== 'ready') {
+        target.run = null
+        const retryable = canRetryToolSetup(readiness)
+        setInstall(target, buildInstallState(providerId, 'failed', retryable ? '请重试配置。' : readiness.reason, {
+          failureKind: 'unknown', step: 'configure', actionHint: 'configure-tool', retryable,
+        }))
+        pausePending(target)
+        return
+      }
+    }
+    // 配置可能比安装晚完成。等完再读工具列表，不能拿等待前的型号和收费来源发送。
+    await reloadProviders(target)
+    if (!isCurrent(target) || target.run !== run) return
     const provider = effectiveProvider(target)
     if (provider?.availability !== 'ready') {
       // 再次检测仍然找不到工具，不足以推断文件被删或操作系统拒绝了访问。
@@ -610,11 +649,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     target.resolution = { ...target.resolution, autoInstallAllowed: false, showInstallAction: false }
     setInstall(target, buildInstallState(providerId, 'ready', `${provider.displayName} 已就绪。`))
     emitResolution(target)
-    if (!target.pending) options.onInstallFinished?.({ name: provider.displayName, task: 'install', succeeded: true })
+    // 在「AI 智能体」那一页装的，由发起安装的那一页通知一次。
+    if (!target.pending && mode !== 'follow') options.onInstallFinished?.({ name: provider.displayName, task: 'install', succeeded: true })
     await dispatchIfReady(target)
   }
 
-  function startInstall(target: Session, elevationConfirmed: boolean, resumed = false): void {
+  function startInstall(target: Session, elevationConfirmed: boolean, mode: InstallMode = 'install'): void {
     const providerId = target.resolution.effectiveProviderId
     if (!providerId || target.run?.providerId === providerId) return
     if (options.installs?.current(providerId)?.page === 'agents') {
@@ -633,7 +673,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const run: InstallRun = { providerId, elevationConfirmed, controller: new AbortController(), cancelled: false }
     target.run = run
     options.installs?.forget(providerId)
-    void runInstall(target, run, resumed)
+    void runInstall(target, run, mode)
   }
 
   /** 只记安装本身，不含装完以后读列表、发消息：那两步要等对话服务，换账号时不能陪它等。 */
@@ -649,7 +689,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     const { paused } = target
     if (!paused) return
     target.paused = null
-    if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed, true)
+    if (paused.providerId === target.resolution.effectiveProviderId) startInstall(target, paused.elevationConfirmed, 'resume')
   }
 
   /** 客户不让装：不算失败，留一个「安装」按钮，写好的那条停在原处，等他点了再装再发。 */
@@ -675,7 +715,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   /** 从不抛错。装的是整台电脑的东西，这里只认「还是不是这一次」，登录续期不影响它。 */
-  async function runInstall(target: Session, run: InstallRun, resumed: boolean): Promise<void> {
+  async function runInstall(target: Session, run: InstallRun, mode: InstallMode): Promise<void> {
     const { providerId, elevationConfirmed } = run
     const previous = settling.get(providerId)
     let inInstaller = false
@@ -687,7 +727,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     }
 
     try {
-      if (previous || resumed) {
+      if (mode === 'retry-setup' || mode === 'check-setup' || mode === 'follow') {
+        await finishInstall(target, run, mode)
+        return
+      }
+      if (previous || mode === 'resume') {
         if (previous) {
           setInstall(target, buildInstallState(providerId, 'queued', '前一项安装完成后自动开始。'))
           await previous
@@ -697,7 +741,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         await reloadProviders(target)
         if (!owns()) return
         if (effectiveProvider(target)?.availability === 'ready') {
-          await finishInstall(target, providerId)
+          await finishInstall(target, run, mode)
           return
         }
       }
@@ -784,9 +828,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       shared?.finish()
       shared = null
       if (!owns()) return
-      await reloadProviders(target)
-      if (!owns()) return
-      await finishInstall(target, providerId)
+      await finishInstall(target, run, mode)
     } catch (error) {
       if (run.cancelled || run.controller.signal.aborted || (!owns() && (!inInstaller || !isCurrent(target)))) {
         shared?.finish(false)
@@ -832,6 +874,20 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     await sendPending(target, pending)
   }
 
+  /** 进入对话前才发现配置失效。重试期间也可能换工具或收费来源，不能用旧选择直接发送。 */
+  async function retryPendingSetup(target: Session, pending: PendingSend): Promise<void> {
+    const { providerId, billingSourceKind } = pending.draft
+    await options.retryToolSetup(providerId)
+    if (!isCurrent(target) || target.pending !== pending) return
+    await reloadProviders(target)
+    if (!isCurrent(target) || target.pending !== pending) return
+    const provider = effectiveProvider(target)
+    if (provider?.id === providerId && providerBillingSource(provider) === billingSourceKind) return
+    // 此时还没向对话服务交过这条消息。退回后 dispatch 的 isCurrent 也会拦住后续步骤。
+    pending.phase = 'dispatch-failed'
+    returnPendingToComposer(target, provider?.id === providerId ? billingChangedMessage : switchedToolMessage)
+  }
+
   async function sendPending(target: Session, pending: PendingSend): Promise<void> {
     if (!pending.unconfirmed) pending.draft = fillDraftDefaults(pending.draft, effectiveProvider(target))
     // 先改状态再交出去：同一条再来一次，在上面就被挡住了。
@@ -850,6 +906,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         clientRequestId: pending.clientRequestId,
         conversationId: pending.conversationId,
         isCurrent: () => isCurrent(target) && target.pending === pending,
+        ...(pending.retrySetup && !unconfirmed ? { retryToolSetup: () => retryPendingSetup(target, pending) } : {}),
         ...(unsent && !unconfirmed ? {
           held: { release: () => unsent.drop(lease, pending.id), restore: () => unsent.keep(lease, pending.id, pending.draft) },
         } : {}),
@@ -880,6 +937,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         : { code: outcome.code, message: outcome.customerMessage, actionHint: outcome.actionHint }
       if (!known) pending.unconfirmed = true
       pending.phase = 'dispatch-failed'
+      pending.retrySetup = failure.code === 'TOOL_NOT_CONFIGURED'
       pending.failure = failure
       pending.message = failure.message
     }
@@ -940,6 +998,15 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   function refreshInstall(target: Session): void {
     if (target.run || target.paused) return
     const ready = effectiveProvider(target)?.availability === 'ready'
+    // 列表只证明装好了。配置失败后，不能因为一次刷新就把暂停的消息自动发出去。
+    if (target.install.actionHint === 'configure-tool' && ready) return
+    // 只跟进别处正在装或刚补装的工具。断网前已经装好的，恢复连接仍按原流程发送。
+    const completing = waitsForInstall(target.install.phase) || target.install.phase === 'failed'
+    if (ready && completing && (target.install.providerId === 'codex' || target.install.providerId === 'claude')) {
+      if (options.installs?.current(target.install.providerId)) return
+      startInstall(target, false, 'follow')
+      return
+    }
     const resting = restingInstallState(target.providers, target.resolution)
     // 一时连不上的恢复了，那句「稍后重试」也要跟着换掉。
     const stale = target.install.phase === 'idle' && resting.customerMessage !== target.install.customerMessage
@@ -1073,7 +1140,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         if (target.install.phase === 'waiting-elevation' && input?.elevationConfirmed !== true) {
           return fail('ELEVATION_CONFIRMATION_REQUIRED', elevationPrompt.reason, { retryable: true, actionHint: 'install-tool' })
         }
-        startInstall(target, input?.elevationConfirmed === true)
+        const mode = target.install.actionHint === 'configure-tool'
+          ? target.install.retryable ? 'retry-setup' : 'check-setup'
+          : 'install'
+        startInstall(target, input?.elevationConfirmed === true, mode)
         if (target.pending?.phase === 'paused-on-install-failed') {
           target.pending.phase = 'queued-for-install'
           target.pending.message = queuedMessage
@@ -1108,6 +1178,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         const { phase } = target.install
         if (phase === 'ready') return fail('TOOL_ALREADY_READY', '工具已就绪，请直接发送。')
         if (phase === 'failed' || phase === 'needs-restart') {
+          if (target.install.actionHint === 'configure-tool') return fail('INSTALL_FAILED', '配置未完成，请先检查工具配置。', { actionHint: 'configure-tool' })
           return fail('INSTALL_FAILED', '安装未完成，请先重试安装。', { actionHint: 'install-tool' })
         }
         if (provider.availability === 'unavailable') return fail('SERVER_ERROR', unreachableToolMessage(provider), { retryable: true, actionHint: 'retry' })
@@ -1185,7 +1256,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         const { phase } = target.install
         const waiting = phase === 'ready' || waitsForInstall(phase)
         pending.phase = waiting ? 'queued-for-install' : 'paused-on-install-failed'
-        pending.message = waiting ? queuedMessage : phase === 'needs-restart' ? restartPausedMessage : pausedMessage
+        pending.message = waiting ? queuedMessage : pausedInstallMessage(target.install)
         emitPending(target)
         await dispatchIfReady(target)
         return { ok: true, data: describePending(target.pending) }

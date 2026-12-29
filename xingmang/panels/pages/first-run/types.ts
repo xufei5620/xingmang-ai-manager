@@ -31,6 +31,8 @@ export type InstallView =
   | {
       status: 'failed'
       failure: InstallFailure
+      /** 工具已安装。需要客户先处理问题时只重新检测，不代替客户改配置。 */
+      configuration?: 'retry' | 'recheck'
       networkTimeout?: true
       percent: number | null
       disk?: InstallDiskSpace
@@ -67,7 +69,7 @@ export interface PendingAttachment {
 }
 
 /** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
-export type SendFailure = 'balance' | 'model' | 'permission' | 'skill' | 'service' | 'network' | 'unconfirmed'
+export type SendFailure = 'balance' | 'model' | 'permission' | 'skill' | 'configuration' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string

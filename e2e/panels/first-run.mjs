@@ -3,14 +3,14 @@ import assert from 'node:assert/strict'
 export default function register({ check, open }) {
   let tracking = false
   // 预览页只画状态。这里接上正式的待发控制器，记录交给主程序的每一步。
-  async function openFailedMessage(page, failureCode) {
+  async function openFailedMessage(page, failureCode, installState = { phase: 'ready' }) {
     if (!tracking) {
       // 首次加载时资源较多，保留同一份 React 的地址，避免另载一份。
       await page.addInitScript(() => performance.setResourceTimingBufferSize(2000))
       tracking = true
     }
     await open('首页')
-    await page.evaluate(async (failureCode) => {
+    await page.evaluate(async ({ failureCode, installState }) => {
       const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
       const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
       const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
@@ -20,7 +20,8 @@ export default function register({ check, open }) {
       const { toComposerProvider } = await import('/xingmang/panels/host/chat/provider-options.ts')
       const quiet = () => undefined
       const draft = { providerId: 'codex', text: '做周报', folderId: null, attachmentIds: [], skillIds: [] }
-      const pendingSend = { phase: 'dispatch-failed', pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
+      const phase = installState.phase === 'failed' ? 'paused-on-install-failed' : 'dispatch-failed'
+      const pendingSend = { phase, pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
       const state = { providers: [toComposerProvider(createFakeProvider('codex'))], choices: {}, folders: [] }
       const calls = window.pendingCalls = []
       const chat = { getState: () => state, onOpenCopy: quiet, returnToHome: (text) => calls.push(['home', text]) }
@@ -29,7 +30,8 @@ export default function register({ check, open }) {
         return { ok: true, data: pendingSend }
       }
       const firstRun = {
-        getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: 'codex' }, installState: { phase: 'ready' }, pendingSend } }),
+        getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: 'codex' }, installState, pendingSend } }),
+        retryDefaultToolInstall: record('prepare'),
         subscribe(listener) {
           window.announce = (phase = pendingSend.phase) => {
             const pending = window.announced = { ...pendingSend, phase }
@@ -64,7 +66,7 @@ export default function register({ check, open }) {
       place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
       document.body.append(place)
       ReactDom.createRoot(place).render(React.createElement(Host))
-    }, failureCode)
+    }, { failureCode, installState })
     const view = page.locator('#pending-test')
     await view.locator('.first-run-bubble').waitFor()
     return view
@@ -80,6 +82,46 @@ export default function register({ check, open }) {
     await view.getByRole('button', { name: '重新发送' }).evaluate((button) => { button.click(); button.click() })
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
       ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }],
+    ])
+  })
+
+  check('a paused message retries tool configuration once without resending directly', async (page) => {
+    const view = await openFailedMessage(page, null, {
+      providerId: 'codex', phase: 'failed', actionHint: 'configure-tool', retryable: true, failureKind: 'unknown', customerMessage: '请稍后重试。',
+    })
+    const alert = await view.getByRole('alert').textContent()
+    assert.match(alert, /配置未完成/)
+    assert.match(alert, /成功后自动发送/)
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    await view.getByRole('button', { name: '重试配置' }).evaluate((button) => { button.click(); button.click() })
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['prepare', {}]])
+  })
+
+  check('an unconfigured tool keeps the pending text and retries configuration with the addition only on resend', async (page) => {
+    const view = await openFailedMessage(page, 'TOOL_NOT_CONFIGURED')
+    const alert = await view.getByRole('alert').textContent()
+    assert.match(alert, /配置未完成/)
+    assert.match(alert, /先重新配置/)
+    assert.doesNotMatch(alert, /服务暂时不可用|已就绪/)
+    const input = view.getByPlaceholder('补充要求')
+    await input.fill('加上日期')
+    await input.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    assert.equal(await input.inputValue(), '加上日期')
+    await view.getByRole('button', { name: '重新发送' }).click()
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+      ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }],
+    ])
+  })
+
+  check('a setup retry includes the unsent addition before resuming the paused message', async (page) => {
+    const view = await openFailedMessage(page, null, {
+      providerId: 'codex', phase: 'failed', actionHint: 'configure-tool', retryable: true, failureKind: 'unknown', customerMessage: '请重试配置。',
+    })
+    await view.getByPlaceholder('补充要求').fill('加上日期')
+    await view.getByRole('button', { name: '重试配置' }).click()
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+      ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }], ['prepare', {}],
     ])
   })
 
