@@ -13,7 +13,6 @@ import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
 import type { PendingSupportDraft } from '../../core/close-window-contract'
-import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
@@ -47,7 +46,7 @@ import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, o
 import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
-import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
+import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
 import { settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
@@ -73,7 +72,7 @@ import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
 import { useSwappedClicks } from './use-swapped-clicks'
 import { useSignInRetry } from './use-sign-in-retry'
-import { runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
+import { hasOpenDialog, runWorkShortcut, useHostShortcuts, type ShortcutPage } from './shortcuts'
 import { saveBeforeLeaving } from './unsaved-work'
 import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
@@ -155,6 +154,7 @@ export function HostApp(props: HostAppProps) {
   /** 每个工具这次最后看的是哪条，切回去时还在那里。 */
   const lastOpened = useRef<Record<string, string>>({})
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
+  const [editingSettings, setEditingSettings] = useState(false)
   const settingsKey = useRef(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
@@ -172,7 +172,6 @@ export function HostApp(props: HostAppProps) {
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
-  const requestMessage = useRef<(target: MessageTarget) => void>(() => undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -242,7 +241,6 @@ export function HostApp(props: HostAppProps) {
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
-  useEffect(() => messagesApi ? watchRequestedMessage(messagesApi, (target) => requestMessage.current(target)) : undefined, [messagesApi, owner])
   useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
@@ -424,15 +422,17 @@ export function HostApp(props: HostAppProps) {
     else notify(isWorkPage(id) ? '这个作品已经不在了' : pendingFeatureText)
   }
 
+  const navigationPaused = switchingAccount || signingInTo !== null || editingSettings
   useEffect(() => {
     requestPage.current = (page) => {
-      if (hostState.phase !== 'starting') openPage(page, 'page')
+      if (hostState.phase === 'starting' || navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
+      openPage(page, 'page')
     }
-    requestMessage.current = (target) => {
-      if (target.kind === 'announcement') return
-      setPanel(null)
-      leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
-    }
+  })
+
+  useRequestedMessages(messagesApi, place.scope, navigationPaused, (target) => {
+    setPanel(null)
+    leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
   })
 
   const webWorkOpen = findOpenWork(works, place.trail.current)?.kind === 'web'
@@ -574,6 +574,7 @@ export function HostApp(props: HostAppProps) {
       accountName={hostState.accountName}
       accountAvatarUrl={avatarUrl}
       accountKey={owner ?? 'signed-out'}
+      onEditingChange={setEditingSettings}
       domains={domains}
       billing={activeBridge.billing}
       account={activeBridge.account}
