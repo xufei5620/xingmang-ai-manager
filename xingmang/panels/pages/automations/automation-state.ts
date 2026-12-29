@@ -293,10 +293,11 @@ export function keepUnfinished(kept: AutomationTaskDraft | null, { draft, opened
   return empty || JSON.stringify(left) === JSON.stringify({ ...opened, folderId: null }) ? kept : left
 }
 
-/** Codex 在 Windows 上读文件也要先问，别的 AI 只问会改东西的。 */
+/** 自动任务在各平台都要先问再写。Windows 上的 Codex 连只读命令也要先问。 */
 export function describeWaiting(platform: DesktopPlatform | undefined, providerId: string): string | null {
-  if (platform !== 'windows' || !providerId) return null
-  return `在 Windows 上，${providerId === 'codex' ? '读取文件' : '修改文件'}、运行命令前会先询问，无人确认时会停下等待。`
+  if (!platform || !providerId) return null
+  const reads = platform === 'windows' && providerId === 'codex' ? '在 Windows 上，读取文件、' : ''
+  return `${reads}修改文件、运行命令前会先询问，无人确认时会停下等待。`
 }
 
 // 自动任务只收到主进程给客户的提示。只有明确说要安装或重装的工具才引导安装。

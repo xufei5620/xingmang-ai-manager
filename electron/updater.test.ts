@@ -3396,7 +3396,7 @@ describe('plain-language install failures', () => {
 describe('describeUnrecognizedUpdateFailure', () => {
   it('sorts common English failures into plain words', () => {
     expect(describeUnrecognizedUpdateFailure('ENOSPC: no space left on device, write')).toContain('磁盘空间不足')
-    expect(describeUnrecognizedUpdateFailure('EPERM: operation not permitted, rename')).toContain('安全软件')
+    expect(describeUnrecognizedUpdateFailure('EPERM: operation not permitted, rename', 'win32')).toContain('安全软件')
     expect(describeUnrecognizedUpdateFailure('EBUSY: resource busy or locked')).toContain('被占用')
     expect(describeUnrecognizedUpdateFailure('sha512 checksum mismatch')).toContain('重新下载')
     // 更新页、首页气泡、强制更新门三处都会显示这句；门和气泡里没有「查看日志」按钮。
@@ -3412,12 +3412,41 @@ describe('describeUnrecognizedUpdateFailure', () => {
   it('does not take an English failure for Chinese because of a Chinese name in its path', () => {
     // Windows 的中文用户名、Mac 上的「星芒AI管理工具」都在路径里。以前这几句被当成中文整句交给界面，
     // 脱敏后客户看到的是「EPERM: operation not permitted, open '本机路径」（第三十批跟进项）。
-    expect(describeUnrecognizedUpdateFailure("EPERM: operation not permitted, open 'C:\\Users\\张三\\AppData\\Local\\xingmang-ai-manager-updater\\pending\\temp-XingMang-AI-Manager-0.2.15-Setup.exe'"))
+    expect(describeUnrecognizedUpdateFailure("EPERM: operation not permitted, open 'C:\\Users\\张三\\AppData\\Local\\xingmang-ai-manager-updater\\pending\\temp-XingMang-AI-Manager-0.2.15-Setup.exe'", 'win32'))
       .toBe('新版本安装包无法写入或已被占用，通常是被安全软件拦截。请重新打开软件后重试；如仍无法解决，请联系客服。')
-    expect(describeUnrecognizedUpdateFailure('EBUSY: resource busy or locked, unlink C:\\Users\\张 三\\AppData\\Local\\xingmang-ai-manager-updater\\pending\\update.exe'))
+    expect(describeUnrecognizedUpdateFailure('EBUSY: resource busy or locked, unlink C:\\Users\\张 三\\AppData\\Local\\xingmang-ai-manager-updater\\pending\\update.exe', 'win32'))
       .toBe('新版本安装包无法写入或已被占用，通常是被安全软件拦截。请重新打开软件后重试；如仍无法解决，请联系客服。')
-    expect(describeUnrecognizedUpdateFailure("ENOENT: no such file or directory, open '/Users/张三/Library/Caches/xingmang-ai-manager-updater/pending/星芒AI管理工具-0.2.15-mac.zip'"))
+    expect(describeUnrecognizedUpdateFailure("ENOENT: no such file or directory, open '/Users/张三/Library/Caches/xingmang-ai-manager-updater/pending/星芒AI管理工具-0.2.15-mac.zip'", 'darwin'))
+      .toBe('未找到已下载的安装包。请重新下载。')
+    expect(describeUnrecognizedUpdateFailure("ENOENT: no such file or directory, open '/home/张三/.cache/星芒.deb'", 'linux'))
       .toBe('已下载的安装包不完整或已被删除，通常是被安全软件拦截。请重新下载。')
+  })
+
+  it.each([
+    ['EPERM: operation not permitted', '读写权限'],
+    ['permission denied', '读写权限'],
+    ['EBUSY: resource busy or locked', '被占用'],
+    ['no such file or directory', '未找到'],
+    ['sha512 mismatch', '未通过校验'],
+    ['checksum mismatch', '未通过校验'],
+  ])('explains %s on a Mac without speculating about security software', (source, reason) => {
+    const message = describeUnrecognizedUpdateFailure(source, 'darwin')
+    expect(message).toContain(reason)
+    expect(message).not.toMatch(/杀毒|安全软件|清理软件/)
+    if (reason === '未通过校验' || reason === '未找到') expect(message).toContain('重新下载')
+  })
+
+  it('uses the Mac service platform and keeps the original file error in the detail', async () => {
+    const client = new FakeUpdater()
+    const raw = "EACCES: permission denied, open '/Users/张三/Library/Caches/星芒AI管理工具.zip'"
+    client.checkForUpdates.mockRejectedValueOnce(Object.assign(new Error(raw), { code: 'EACCES' }))
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, platform: 'darwin' })
+    try {
+      await service.check({ manual: true })
+      expect(service.getState().error).toEqual({ code: 'EACCES', message: expect.stringContaining('读写权限'), detail: raw })
+    } finally {
+      service.dispose()
+    }
   })
 
   it('still keeps a Chinese sentence that names a path', () => {
@@ -5689,6 +5718,35 @@ describe('update approval before system handoff', () => {
     const handoff = platform === 'darwin' ? client.quitAndInstall : platform === 'win32' ? windows : linux
     return { client, prepare, digest, download, expectStopped, handoff, windows, linux, abort, quit }
   }
+
+  it.each([
+    ['ENOENT', 'UPDATE_PACKAGE_PATH_MISSING', '未找到'],
+    ['EACCES', 'UPDATE_PACKAGE_CHANGED', '读写权限'],
+    ['EBUSY', 'UPDATE_PACKAGE_CHANGED', '被占用'],
+  ])('keeps the Mac install blocked and explains %s when rechecking the download', async (code, expectedCode, reason) => {
+    const { digest, expectStopped } = await setup('darwin')
+    digest.mockRejectedValueOnce(Object.assign(new Error('read failed'), { code }))
+    service.install()
+    await flush()
+    expectStopped()
+    const state = service.getState()
+    expect(state).toMatchObject({ phase: 'error', failedStep: 'download', error: { code: expectedCode } })
+    expect(state.error?.message).toContain(reason)
+    expect(state.error?.message).toContain('重新下载')
+    expect(state.error?.message).not.toMatch(/清理软件|安全软件|发生变化/)
+  })
+
+  it('explains a Mac permission error during the first package check without allowing an install', async () => {
+    const { digest, download, handoff } = await setup('darwin')
+    digest.mockRejectedValueOnce(Object.assign(new Error('read failed'), { code: 'EPERM' }))
+    download('1.2.0')
+    await flush()
+    expect(service.getState()).toMatchObject({
+      phase: 'error', failedStep: 'download', error: { code: 'UPDATE_PACKAGE_DIGEST_FAILED', message: expect.stringContaining('读写权限') },
+    })
+    expect(() => service.install()).toThrow('尚未下载')
+    expect(handoff).not.toHaveBeenCalled()
+  })
 
   it.each(platforms)('identifies the selected download independently of its version and unrelated status on %s', async (platform) => {
     const { download } = await setup(platform)

@@ -959,6 +959,50 @@ export default function register({ check, open, visit }) {
     assert.equal(await description.inputValue(), '每周五把三张销售表合成一份')
   })
 
+  check('Mac View menu zoom follows the appearance setting, including rapid commands and reset', async (page) => {
+    await openSettings(page, { platform: 'macos' }, '外观设置')
+    const scale = settings(page).getByRole('radiogroup', { name: '界面大小' })
+    const selected = (name) => scale.getByRole('radio', { name, checked: true }).waitFor()
+    const menu = (...shortcuts) => page.evaluate((values) => {
+      for (const shortcut of values) window.fakeHost.emit('window', { type: 'scale-requested', shortcut })
+    }, shortcuts)
+    await selected('100%')
+    await menu('larger', 'larger')
+    await selected('125%')
+    await menu('larger', 'smaller')
+    await selected('110%')
+    await scale.getByRole('radio', { name: '90%' }).click()
+    await page.waitForFunction(() => window.fakeHost.settings().scale === '90')
+    await menu('smaller', 'reset')
+    await selected('100%')
+    assert.deepEqual(await called(page, 'updateSettings'), ['110', '125', '110', '90', '100'].map((scale) => [{ scale }]))
+  })
+
+  check('Mac View menu zoom recovers after a stalled read without applying the old command', async (page) => {
+    await openHost(page, { platform: 'macos', stalledRead: 'settings' })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'scale-requested', shortcut: 'smaller' }))
+    await page.getByText('读取超时，请重试。', { exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+    await page.evaluate(() => {
+      window.fakeHost.reconnect()
+      window.fakeHost.emit('window', { type: 'scale-requested', shortcut: 'larger' })
+    })
+    await page.waitForFunction(() => window.fakeHost.settings().scale === '110')
+    await page.evaluate(() => window.fakeHost.release())
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ scale: '110' }]])
+    assert.equal(await page.getByText('旧的读取失败').count(), 0)
+  })
+
+  check('Mac View menu zoom reports a failed save and leaves the previous scale selected', async (page) => {
+    await openSettings(page, { platform: 'macos', saveFails: true, saveFailureMessage: '界面大小没有保存成功' }, '外观设置')
+    const selected = settings(page).getByRole('radio', { name: '100%', checked: true })
+    await selected.waitFor()
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'scale-requested', shortcut: 'smaller' }))
+    await page.getByText('界面大小没有保存成功').waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ scale: '90' }]])
+    assert.equal(await selected.count(), 1)
+  })
+
   check('changing an appearance setting applies it to the window', async (page) => {
     await openSettings(page, {}, '外观设置')
     const switches = [['减少动画', 'data-reduced-motion'], ['大字模式', 'data-large-text'], ['增强对比度', 'data-high-contrast']]

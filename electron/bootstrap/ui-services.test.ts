@@ -537,6 +537,23 @@ describe('ui-services bootstrap host', () => {
     expect(retrySignIn).toHaveBeenCalledTimes(3)
   })
 
+  it('relays each View menu scale command once on the 1.0 window subscription until disposal', async () => {
+    const dir = await makeTempUserDataDir()
+    const { host } = createHostHarness(dir, '1.0', true)
+    const events: UiWindowEvent[] = []
+    host.windowService!.subscribe((event) => events.push(event))
+    host.requestUiScale('larger')
+    host.requestUiScale('smaller')
+    host.requestUiScale('reset')
+    host.dispose()
+    host.requestUiScale('larger')
+    expect(events).toEqual([
+      { type: 'scale-requested', shortcut: 'larger' },
+      { type: 'scale-requested', shortcut: 'smaller' },
+      { type: 'scale-requested', shortcut: 'reset' },
+    ])
+  })
+
   it('distinguishes the same page requested by a menu and a desktop notification', async () => {
     const dir = await makeTempUserDataDir()
     const { host } = createHostHarness(dir, '1.0', true)

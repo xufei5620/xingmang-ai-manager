@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：登录着谁、什么时候过期由用例说了算。不联网。 */
-function installFakeHost() {
+function installFakeHost(platform) {
   const ok = (data) => ({ ok: true, data })
   const refuse = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const quiet = () => () => undefined
@@ -19,7 +19,7 @@ function installFakeHost() {
     type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'expired', customerMessage: '登录已过期' },
   })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({ subscribe: quiet, getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
@@ -83,10 +83,10 @@ export default function register({ check, open, visit }) {
     await enterFromSidebar(page)
     await page.getByRole('button', { name: '新建任务', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建任务' })
-    await dialog.getByText('修改文件、运行命令前会先询问').waitFor()
+    await dialog.getByText('修改文件、运行命令前会先询问，无人确认时会停下等待。', { exact: true }).waitFor()
     await dialog.getByRole('button', { name: 'DeepSeek' }).click()
     await page.getByRole('menuitemradio', { name: 'Codex' }).click()
-    await dialog.getByText('读取文件、运行命令前会先询问').waitFor()
+    await dialog.getByText('在 Windows 上，读取文件、修改文件、运行命令前会先询问，无人确认时会停下等待。', { exact: true }).waitFor()
     for (const button of ['创建', '试运行', '关闭']) {
       const box = await dialog.getByRole('button', { name: button, exact: true }).boundingBox()
       assert.ok(box.y >= 0 && box.y + box.height <= 560, `看不到「${button}」`)
@@ -338,13 +338,13 @@ export default function register({ check, open, visit }) {
   })
 
   /** 用正式入口另开一页，用完关掉。 */
-  async function withHost(shared, run) {
+  async function withHost(shared, run, platform = 'windows') {
     await openPage()
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
       const origin = new URL(shared.url()).origin
       await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installFakeHost)
+      await page.addInitScript(installFakeHost, platform)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       const entry = page.getByRole('button', { name: /^自动任务/ }).first()
       await entry.waitFor()
@@ -353,6 +353,20 @@ export default function register({ check, open, visit }) {
       await page.close()
     }
   }
+
+  check('the Mac task editor warns about unattended work without Windows-only reads', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    await dialog.getByRole('button', { name: 'DeepSeek' }).click()
+    await page.getByRole('menuitemradio', { name: 'Codex' }).click()
+    await dialog.getByText('修改文件、运行命令前会先询问，无人确认时会停下等待。', { exact: true }).waitFor()
+    for (const name of ['创建', '试运行', '关闭']) {
+      const box = await dialog.getByRole('button', { name, exact: true }).boundingBox()
+      assert.ok(box.y >= 0 && box.y + box.height <= 560, name)
+    }
+  }, 'macos'))
 
   check('a restored task has one copy and accepts more typing only after the field is focused', (shared) => withHost(shared, async (page, entry) => {
     await entry.click()

@@ -101,8 +101,9 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     row('显示'), row('减少动画', '动效'), row('增强对比度', '高对比度', 'highContrast'), row('硬件加速', '黑屏 花屏 显卡'),
   ],
   shortcuts: [
-    row('快捷键', '键盘'), row('新建对话', 'Ctrl+N ⌘N'), row('搜索页面、设置和对话', 'Ctrl+K ⌘K'),
-    row('打开设置', 'Ctrl+, ⌘,'), row('帮助与客服', 'F1'), row('关闭弹窗', 'Esc'),
+    // 搜索会去掉空格，界面上的「Ctrl K」要按 CtrlK 收录，同时保留带加号的写法。
+    row('快捷键', '键盘'), row('新建对话', 'CtrlN Ctrl+N ⌘N'), row('搜索页面、设置和对话', 'CtrlK Ctrl+K ⌘K'),
+    row('打开设置', 'Ctrl, Ctrl+, ⌘,'), row('帮助与客服', 'F1'), row('关闭弹窗', 'Esc'),
   ],
   network: [
     row('网络'), row('线路', '自动 线路1 线路2 切换线路'), row('切换线路后提醒重启工具'),

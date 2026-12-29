@@ -4,6 +4,7 @@ import type { AccountWorkGate } from '../account-work-gate'
 import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/billing'
 import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
+import type { UiScaleShortcut } from '../ipc-contract'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
 import type { NativeChatHoldUntil } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
@@ -160,6 +161,7 @@ export interface UiServicesHost {
   onThemeChanged(theme: 'light' | 'dark'): void
   /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
   requestPage(page: UiRequestedPage, source?: 'notification'): void
+  requestUiScale(shortcut: UiScaleShortcut): void
   notificationAccountMismatch(): void
   onOnline(): void
   /** 换了线路要重开工具、Codex 的对话太大：可能有新的话要告诉客户。 */
@@ -390,6 +392,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       attachWindow: noOpUnsubscribe,
       onThemeChanged: noOpUnsubscribe,
       requestPage: noOpUnsubscribe,
+      requestUiScale: noOpUnsubscribe,
       notificationAccountMismatch: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
       onToolNotice: noOpUnsubscribe,
@@ -780,6 +783,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     requestPage(page, source) {
       emitWindowEvent({ type: 'page-requested', page, ...(source && { source }) })
+    },
+    requestUiScale(shortcut) {
+      emitWindowEvent({ type: 'scale-requested', shortcut })
     },
     notificationAccountMismatch() {
       emitWindowEvent({ type: 'notification-account-mismatch' })

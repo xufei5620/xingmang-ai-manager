@@ -91,7 +91,7 @@ const references: Record<string, Record<string, string[]>> = {
   },
   approval: {
     'conversation/ApprovalCard.tsx': ['查看命令', '允许一次', '拒绝', '计划已制定', '开始执行', '继续完善'],
-    'conversation/approval.ts': ['需要管理员权限', '会覆盖已有文件', '直接删除，不进入回收站'],
+    'conversation/approval.ts': ['需要管理员权限', '会覆盖已有文件', '直接删除，不进入回收站', '直接删除，不进入废纸篓'],
     'conversation/QuestionCard.tsx': ['跳过'],
   },
   interrupted: {
