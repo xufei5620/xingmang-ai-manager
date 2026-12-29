@@ -30,6 +30,10 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
       return 'account-switched'
     case 'INSUFFICIENT_BALANCE':
       return 'insufficient-balance'
+    case 'CHAT_ALLOWANCE_LIMIT':
+      return 'chat-allowance-limit'
+    case 'SUBSCRIPTION_LIMIT':
+      return 'subscription-limit'
     case 'NETWORK_ERROR':
       return 'network'
     case 'MODEL_TEMPORARILY_UNAVAILABLE':

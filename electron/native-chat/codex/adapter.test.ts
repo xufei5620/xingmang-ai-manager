@@ -1462,6 +1462,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     ['gateway', { siteId: 'api' }, 402, { message: 'Payment Required' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
     ['gateway', { siteId: 'api' }, 429, { code: 'insufficient_quota', message: 'API key 额度已用完' }, 'CHAT_ALLOWANCE_LIMIT'],
     ['gateway', { siteId: 'api' }, 403, { code: 'API_KEY_EXPIRED', message: 'expired credential' }, 'TOOL_NOT_CONFIGURED'],
+    ['gateway', { siteId: 'xm' }, 403, { message: '该令牌状态不可用' }, 'TOOL_NOT_CONFIGURED'],
+    ['gateway', { siteId: 'xm' }, 403, { message: 'Unauthorized to access group private-demo' }, 'MODEL_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 404, { message: 'model does not exist' }, 'MODEL_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 503, { message: '当前分组下对于模型 example 无可用渠道' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    ['gateway', { siteId: 'xm' }, 400, { message: 'maximum context length reached' }, 'CONTEXT_FULL'],
     ['gateway', { siteId: 'xm' }, 429, { code: 'rate_limit_error', message: 'too many requests' }, 'PROVIDER_UNAVAILABLE'],
     ['gateway', { siteId: 'xm' }, 403, { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: no active subscription' }, 'SUBSCRIPTION_LIMIT'],
     ['gateway', { siteId: 'xm', hasBalance: true }, 403, { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }, 'MODEL_TEMPORARILY_UNAVAILABLE'],
@@ -1511,6 +1516,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       expect(JSON.stringify(events)).not.toContain('unsafe upstream message')
       for (const failure of failures) {
         expect(failure.error).toMatchObject({ code: expected, chatErrorCode: expected })
+        if (expected === 'TOOL_NOT_CONFIGURED') {
+          expect(failure.error.customerMessage).toContain('密钥已失效')
+          expect(failure.error.actionHint).toBe('retry')
+        }
+        if (error.message.includes('private-demo')) expect(failure.error.customerMessage).toContain('不能使用这个分组')
         if (error.message.includes('no active subscription')) expect(failure.error.customerMessage).toContain('没有生效的订阅')
         if (error.message.includes('限额已用完')) {
           expect(failure.error.customerMessage).toContain(route === 'native' ? '每周' : '5小时')

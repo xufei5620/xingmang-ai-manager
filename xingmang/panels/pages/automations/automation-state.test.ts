@@ -61,6 +61,15 @@ describe('automation schedule wording', () => {
 })
 
 describe('automation run actions', () => {
+  it.each([
+    ['chat-allowance-limit', '对话密钥额度不足'],
+    ['subscription-limit', '订阅额度暂不可用'],
+  ] as const)('names %s and keeps the action chosen by the main process', (failureReason, label) => {
+    const interrupted = run('failed', { failureReason, resume: 'continue' })
+    expect(describeRun(interrupted).label).toBe(label)
+    expect(runActions(interrupted)).toEqual(['continue'])
+  })
+
   it('suggests changing the model and keeps the normal continue action after progress', () => {
     const interrupted = run('failed', { failureReason: 'model-unavailable', resume: 'continue' })
     expect(describeRun(interrupted).label).toBe('这个模型暂时用不了，换一个模型试试')

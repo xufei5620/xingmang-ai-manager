@@ -96,6 +96,44 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
+  it.each(['401：无效的令牌', '403：API_KEY_EXPIRED', '403：该令牌已过期', '403：该令牌状态不可用'])(
+    'keeps a confirmed model probe key refusal separate from tool configuration: %s', async refusal => {
+      const f = fixture()
+      f.resolveCredential.mockRejectedValueOnce(new Error(`模型查询失败，服务返回 ${refusal} (request id: private)`))
+      const error = await f.runtime.beginTurn(f.turn).then(() => null, mapErrorToNativeChatError)
+      expect(error).toMatchObject({
+        code: 'TOOL_NOT_CONFIGURED', customerMessage: relayQuotaFailureMessages.keyInvalid, retryable: false, actionHint: 'retry',
+      })
+      expect(mapErrorToNativeChatError(error)).toEqual(error)
+      expect(f.fetchImpl).not.toHaveBeenCalled()
+      expect(f.runtime.getSensitiveValues()).toEqual([])
+    },
+  )
+
+  it.each([
+    '当前账号不可使用分组「private」',
+    '模型查询失败，服务返回 403：无权访问 private 分组',
+    '模型查询失败，服务返回 403：Group private has been deprecated',
+  ])('reports a group refusal without the group name or a configuration prompt: %s', async message => {
+    const f = fixture()
+    f.resolveCredential.mockRejectedValueOnce(new Error(message))
+    const error = await f.runtime.beginTurn(f.turn).then(() => null, mapErrorToNativeChatError)
+    expect(error).toMatchObject({
+      code: 'MODEL_UNAVAILABLE', customerMessage: '当前账号不能使用这个分组，请换一个分组或模型后重试。',
+    })
+    expect(error?.actionHint).not.toBe('configure-tool')
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+    expect(f.runtime.getSensitiveValues()).toEqual([])
+  })
+
+  it('treats an empty result from the model probe as an unavailable model', async () => {
+    const f = fixture()
+    f.resolveCredential.mockRejectedValueOnce(new Error('当前 API Key 没有返回可用模型'))
+    const error = await f.runtime.beginTurn(f.turn).then(() => null, mapErrorToNativeChatError)
+    expect(error).toEqual(mapErrorToNativeChatError({ code: 'MODEL_UNAVAILABLE' }))
+    expect(f.fetchImpl).not.toHaveBeenCalled()
+  })
+
   it.each(['codex', 'claude', 'dsh'] as const)('returns the disabled key hint before starting %s without leaking the account error', async provider => {
     const f = fixture(provider)
     const error = new ChatKeyDisabledError()

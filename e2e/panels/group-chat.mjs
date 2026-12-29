@@ -1,16 +1,27 @@
 import assert from 'node:assert/strict'
 
 /** 正式窗口接假主程序。把选好文件夹后的第一次回话留到切完页再给。 */
-function installGroupChatHost() {
+function installGroupChatHost(balanceFailure = false) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
   const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
   const groups = []
   window.groupStarts = []
+  window.groupRetries = []
   const groupChat = service({
     subscribe: quiet,
-    getSnapshot: async () => ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 }),
+    getSnapshot: async () => {
+      if (balanceFailure && groups.length === 0) {
+        const [group] = (await sample()).groupChatFixtures.failed.groups
+        const failure = { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: true }
+        // The sidebar and page can both request the initial snapshot before the import resolves.
+        groups[0] ??= { ...group, members: group.members.map((member) => member.state === 'failed' ? { ...member, failure } : member) }
+      }
+      return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
+    },
+    resume: async (input) => { window.groupRetries.push(input); return ok(groups[0]) },
+    followUp: async (input) => { window.groupRetries.push(input); return ok(groups[0]) },
     listMembers: async () => ok((await sample()).groupChatMembers),
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
     inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
@@ -32,14 +43,37 @@ function installGroupChatHost() {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
-    billing: service({ subscribe: quiet }), recovery: service({}),
+    billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
-    domains: { list: async () => ok({ ready: ['groupChat'], failed: [] }), forSession: () => ({ groupChat }) },
+    domains: { list: async () => ok({ ready: balanceFailure ? ['groupChat', 'payments'] : ['groupChat'], failed: [] }), forSession: () => ({ groupChat, payments: service({ subscribe: quiet }) }) },
   }
 }
 
 export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
+
+  check('recharge from a failed member opens billing without resending the group request', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost, true)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry').click()
+      const member = page.locator('.group-chat-card').filter({ hasText: '余额不足' })
+      await member.getByRole('button', { name: '充值', exact: true }).click()
+      const settings = page.getByRole('dialog', { name: '设置' })
+      await settings.locator('[aria-current="page"]').filter({ hasText: '余额充值' }).waitFor()
+      await page.keyboard.press('Escape')
+      await settings.waitFor({ state: 'hidden' })
+      await member.getByRole('button', { name: '重试', exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => [...window.groupStarts, ...window.groupRetries]), [])
+    } finally {
+      await page.close()
+    }
+  })
 
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {

@@ -144,6 +144,45 @@ describe('file change proofs in the private chat index', () => {
     }
   })
 
+  it('accepts only bounded, read-only Codex endings on a fork and keeps older formats strict', () => {
+    const item = conversation()
+    item.providerId = 'codex'
+    item.activeTurnId = null
+    item.receipts = []
+    const ending = {
+      sourceId: 'original', turnId: 'old-turn', nativeTurnDigest: proof(42), hasProgress: false, requestSent: true,
+      failure: { code: 'CHAT_ALLOWANCE_LIMIT' as const, keyTail: '9Ab2' },
+    }
+    const index = { ...empty, conversations: [{ ...item, inheritedStops: [ending] }] }
+    const content = encodeNativeChatIndex(xm, index)
+    expect(content).toBe(file(6, index))
+    expect(decodeNativeChatIndex(xm, content)).toStrictEqual(index)
+    expect(() => decodeNativeChatIndex(xm, file(4, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(7, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(6, { ...empty, conversations: [item] }))).toThrow()
+    expect(() => decodeNativeChatIndex(api, content)).toThrow()
+    for (const replacement of [
+      { providerId: 'claude' }, { nativeSessionId: null }, { inheritedStops: [] },
+      { inheritedStops: [ending, ending] }, { inheritedStops: Array.from({ length: 21 }, (_, i) => ({
+        ...ending, turnId: 'old-' + i, nativeTurnDigest: proof(i),
+      })) },
+    ]) {
+      const bad = { ...empty, conversations: [Object.assign({ ...index.conversations[0] }, replacement)] }
+      expect(() => encodeNativeChatIndex(xm, bad)).toThrow()
+      expect(() => decodeNativeChatIndex(xm, file(6, bad))).toThrow()
+    }
+    for (const extra of [
+      { status: 'pending' }, { requestId: 'old-request' }, { reason: 'app-restarted' }, { requestSent: 1 },
+      { nativeTurnDigest: 'raw-turn' }, { sourceId: item.conversationId }, { failure: { code: 'UNKNOWN' } },
+      { failure: { ...ending.failure, customerMessage: 'private error' } },
+    ]) {
+      const bad = { ...item, inheritedStops: [Object.assign({ ...ending }, extra)] }
+      expect(() => encodeNativeChatIndex(xm, { ...empty, conversations: [bad] })).toThrow()
+      expect(() => decodeNativeChatIndex(xm, file(6, { ...empty, conversations: [bad] }))).toThrow()
+    }
+  })
+
   it('writes version four without proofs and accepts only canonical proofs in version five', () => {
     const item = conversation()
     const index = { ...empty, conversations: [item, { ...item, conversationId: 'other', nativeSessionId: null }] }

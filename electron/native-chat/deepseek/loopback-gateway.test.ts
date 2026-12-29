@@ -308,7 +308,11 @@ describe('DeepSeek loopback HTTP gateway', () => {
       { status: 402, body: { error: { message: 'Payment Required', code: 'insufficient_balance' } }, expectedCode: 'MODEL_TEMPORARILY_UNAVAILABLE' },
       { status: 403, body: { error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' } }, expectedCode: 'INSUFFICIENT_BALANCE' },
       { status: 403, body: { error: { message: 'token quota is not enough', code: 'pre_consume_token_quota_failed' } }, expectedCode: 'CHAT_ALLOWANCE_LIMIT' },
-      { status: 413, body: { error: { message: 'context_length_exceeded' } }, expectedCode: 'CONTEXT_FULL' },
+      { status: 413, body: { error: { message: 'context_length_exceeded' } }, expectedCode: 'ATTACHMENT_LIMIT_EXCEEDED' },
+      { status: 400, body: { error: { message: 'maximum context length reached' } }, expectedCode: 'CONTEXT_FULL' },
+      { status: 403, body: { error: { message: 'Unauthorized to access group private-demo' } }, expectedCode: 'MODEL_UNAVAILABLE' },
+      { status: 403, body: { error: { message: 'blocked by policy' } }, expectedCode: 'BACKEND_GUARD_BLOCKED' },
+      { status: 503, body: { error: { message: '当前分组下对于模型 example 无可用渠道' } }, expectedCode: 'MODEL_TEMPORARILY_UNAVAILABLE' },
       { status: 429, body: { error: { message: 'rate limit exceeded' } }, expectedCode: 'PROVIDER_RESPONSE_FAILED' },
       { status: 503, body: { error: { message: 'upstream unavailable' } }, expectedCode: 'NETWORK_ERROR' },
     ]
@@ -665,6 +669,33 @@ describe('DeepSeek loopback HTTP gateway', () => {
       expect(Boolean(failure?.answerStarted)).toBe(afterOutput)
       expect(JSON.stringify(failure)).not.toContain(apiKey)
     }
+  })
+
+  it.each([
+    ['maximum context length reached', 'CONTEXT_FULL'],
+    ['request timed out', 'NETWORK_ERROR'],
+    ['unrecognized failure', 'PROVIDER_RESPONSE_FAILED'],
+  ])('does not invent a permission denial for a stream error without status: %s', async (message, code) => {
+    const gateway = await startDeepSeekLoopbackGateway({
+      turnGate: createOpenTurnGate(),
+      resolveUpstream: async () => ({ baseUrl: 'https://relay.invalid/v1', apiKey: 'fixture' }),
+      fetchImpl: async () => new Response(`data: ${JSON.stringify({ error: { message } })}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    })
+    cleanups.push(() => gateway.close())
+    const response = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{"stream":true}',
+    })
+    await response.text()
+    const failure = gateway.getLastUpstreamError()
+    expect(failure?.inStream).toBe(true)
+    expect(failure?.statusCode).toBeUndefined()
+    const mapped = mapErrorToNativeChatError(failure, { inStream: true, quotaPayload: failure?.errorObject })
+    expect(mapped.code).toBe(code)
+    expect(mapped.customerMessage).not.toContain(message)
   })
 
   it('recovers from SSE >2MB line overflow and parses trailing SSE usage in the same chunk', async () => {

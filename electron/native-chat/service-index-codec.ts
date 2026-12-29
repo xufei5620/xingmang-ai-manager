@@ -8,7 +8,7 @@ import { isPlainSkillName, maxSkillsPerMessage } from './skill-names'
 import { restoreQuotaFailure } from './types'
 
 export const nativeChatIndexLimits = Object.freeze({
-  bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000, skillTurns: 10_000,
+  bytes: 8 * 1024 * 1024, conversations: 2_000, receipts: 10_000, skillTurns: 10_000, inheritedStops: 20,
   fileChangeProofsPerConversation: 512, fileChangeProofs: 4_096,
   id: 256, requestId: 64, title: 256, preview: 80, folderIdentity: 128, label: 256, model: 256, effort: 64, projectPath: 4096,
 })
@@ -36,7 +36,7 @@ const firstVersionKeys = [
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
 const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
 const conversationKeys = [...thirdVersionKeys, 'skillTurns']
-const currentVersion = 5
+const currentVersion = 6
 
 function invalid(): never {
   throw new NativeChatIndexError('invalid')
@@ -136,13 +136,35 @@ function preferences(value: Record<string, unknown>): void {
     || (fastMode !== null && typeof fastMode !== 'boolean') || !timestamp(updatedAt)) invalid()
 }
 
-function validateQuota(value: unknown, provider: ServiceProviderId): void {
-  fields(value, ['failure', 'match', 'hasProgress', 'requestSent'])
-  const { match, failure, hasProgress, requestSent } = value
-  if (typeof hasProgress !== 'boolean' || typeof requestSent !== 'boolean' || !isRecord(failure)) invalid()
+function validateFailure(failure: unknown): void {
+  if (!isRecord(failure)) invalid()
   // Check data descriptors before the classifier reads anything from a mutable draft.
   fields(failure, ['code', 'keyTail', 'reason'].filter(key => Object.hasOwn(failure, key)))
   if (!Object.values(failure).every(field => typeof field === 'string') || !restoreQuotaFailure(failure)) invalid()
+}
+
+function validateInheritedStops(stops: unknown, conversationId: string): void {
+  array(stops, limits.inheritedStops)
+  if (!stops.length) invalid()
+  const turns = new Set<string>()
+  for (const stop of stops) {
+    const hasFailure = isRecord(stop) && Object.hasOwn(stop, 'failure')
+    fields(stop, ['sourceId', 'turnId', 'nativeTurnDigest', 'hasProgress', 'requestSent', hasFailure ? 'failure' : 'reason'])
+    const { sourceId, turnId, nativeTurnDigest, hasProgress, requestSent, reason } = stop
+    if (!id(sourceId) || sourceId === conversationId || !id(turnId) || turns.has(turnId)
+      || typeof nativeTurnDigest !== 'string' || !/^[0-9a-f]{64}$/.test(nativeTurnDigest)
+      || typeof hasProgress !== 'boolean' || typeof requestSent !== 'boolean') invalid()
+    turns.add(turnId)
+    if (hasFailure) validateFailure(stop.failure)
+    else if (!choice(reason, CHAT_TURN_STOP_REASONS) || reason === 'insufficient-balance' || (!reason && !requestSent)) invalid()
+  }
+}
+
+function validateQuota(value: unknown, provider: ServiceProviderId): void {
+  fields(value, ['failure', 'match', 'hasProgress', 'requestSent'])
+  const { match, failure, hasProgress, requestSent } = value
+  if (typeof hasProgress !== 'boolean' || typeof requestSent !== 'boolean') invalid()
+  validateFailure(failure)
   fields(match, provider === 'codex' ? ['turn'] : ['question', 'startedAt', 'endedAt'])
   const digest = provider === 'codex' ? match.turn : match.question
   if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) invalid()
@@ -198,7 +220,8 @@ export function validateFileChangeProofs(value: unknown, maximum: number): asser
   if (!value.length || !value.every(isFileChangeProof) || new Set(value).size !== value.length) invalid()
 }
 
-function validateIndex(value: unknown, versionFive = true): asserts value is NativeChatIndex {
+function validateIndex(value: unknown, version = currentVersion): asserts value is NativeChatIndex {
+  const versionFive = version >= 5
   fields(value, ['defaultProviderId', 'defaults', 'conversations'])
   if (value.defaultProviderId !== null && !isProvider(value.defaultProviderId)) invalid()
   fields(value.defaults)
@@ -215,7 +238,9 @@ function validateIndex(value: unknown, versionFive = true): asserts value is Nat
   for (const item of value.conversations) {
     const bound = versionFive && isRecord(item) && dataField(item, 'deepSeekGroupHash')
     const hasProofs = versionFive && isRecord(item) && Object.hasOwn(item, 'fileChangeProofs')
-    fields(item, [...conversationKeys, ...(bound ? ['deepSeekGroupHash'] : []), ...(hasProofs ? ['fileChangeProofs'] : [])])
+    const hasStops = version === currentVersion && isRecord(item) && Object.hasOwn(item, 'inheritedStops')
+    fields(item, [...conversationKeys, ...(bound ? ['deepSeekGroupHash'] : []), ...(hasProofs ? ['fileChangeProofs'] : []),
+      ...(hasStops ? ['inheritedStops'] : [])])
     if (hasProofs) {
       validateFileChangeProofs(item.fileChangeProofs, Math.min(proofsLeft, limits.fileChangeProofsPerConversation))
       proofsLeft -= item.fileChangeProofs.length
@@ -233,6 +258,10 @@ function validateIndex(value: unknown, versionFive = true): asserts value is Nat
       || (item.preview !== null && !text(item.preview, limits.preview))
       || (item.folderIdentity !== null && (typeof item.folderIdentity !== 'string' || !/^\d{1,40}:\d{1,40}$/.test(item.folderIdentity)))) invalid()
     ids.add(item.conversationId)
+    if (hasStops) {
+      if (item.providerId !== 'codex' || !item.nativeSessionId) invalid()
+      validateInheritedStops(item.inheritedStops, item.conversationId)
+    }
     if (item.nativeSessionId !== null) {
       if (!id(item.nativeSessionId) || windowsAlias(item.nativeSessionId)) invalid()
       const session = item.providerId + ':' + item.nativeSessionId
@@ -261,11 +290,14 @@ function serialize(owner: Owner, index: unknown, version: number): string {
 }
 
 function indexVersion(index: NativeChatIndex): number {
+  // Older readers have a strict field list. Keep their exact format unless
+  // a copy actually carries read-only history from another conversation.
+  if (index.conversations.some(item => item.inheritedStops)) return currentVersion
   // Version four also loses confirmed stop reasons on read and cannot carry
   // the new receipts or the DeepSeek group, even if all file proofs have already been evicted.
   return index.conversations.some(item => item.fileChangeProofs || item.deepSeekGroupHash
     || item.lastStopReason === 'insufficient-balance' || item.lastStopReason === 'tool-exited'
-    || item.receipts.some(receipt => receipt.quota || receipt.nativeTurnDigest)) ? currentVersion : 4
+    || item.receipts.some(receipt => receipt.quota || receipt.nativeTurnDigest)) ? 5 : 4
 }
 
 // Each proof is fixed-width ASCII. Count the comma with each removed entry,
@@ -328,13 +360,14 @@ export function decodeNativeChatIndex(owner: Owner, content: string): NativeChat
   }
   if (!isRecord(value)) invalid()
   const version = value.version
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== currentVersion) invalid()
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== currentVersion) invalid()
   // Round-trip the complete private format, including the expected owner,
   // to reject duplicate keys, unexpected fields and future schema versions.
   if (!isRecord(value.index) || serialize(owner, value.index, version) !== content) invalid()
-  const index = version === currentVersion || version === 4 ? value.index : upgrade(value.index, version)
-  validateIndex(index, version === currentVersion)
-  if (version !== currentVersion) {
+  const index = version === 1 || version === 2 || version === 3 ? upgrade(value.index, version) : value.index
+  validateIndex(index, version)
+  if (version === currentVersion && !index.conversations.some(item => item.inheritedStops)) invalid()
+  if (version < 5) {
     // Older versions guessed these from ambiguous errors. Keep the billing and progress flags.
     for (const item of index.conversations) {
       if (item.lastStopReason === 'insufficient-balance' || item.lastStopReason === 'tool-exited') item.lastStopReason = null

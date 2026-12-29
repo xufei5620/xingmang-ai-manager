@@ -609,6 +609,12 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     { context: { siteId: 'api' }, status: 403, error: { message: 'insufficient balance' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'xm' }, status: 429, error: { code: 'insufficient_quota' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'api' }, status: 402, error: {}, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
+    { context: { siteId: 'xm' }, status: 403, error: { message: 'No permission to access group private-demo' }, expected: 'MODEL_UNAVAILABLE' },
+    { context: { siteId: 'xm' }, status: 400, error: { message: 'maximum context length reached' }, expected: 'CONTEXT_FULL' },
+    { context: { siteId: 'xm' }, status: 200, error: { message: 'request timed out' }, expected: 'NETWORK_ERROR' },
+    { context: { siteId: 'xm' }, status: 200, error: { message: 'too many tokens' }, expected: 'CONTEXT_FULL' },
+    { context: { siteId: 'xm' }, status: 413, error: { code: 'context_length_exceeded' }, expected: 'ATTACHMENT_LIMIT_EXCEEDED' },
+    { context: { siteId: 'xm' }, status: 503, error: { message: 'no available channel for private-demo' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
     { context: { siteId: 'api' }, status: 429, error: { code: 'insufficient_quota', message: 'API key 额度已用完' }, expected: 'CHAT_ALLOWANCE_LIMIT' },
     { context: { siteId: 'xm' }, status: 403, error: { code: 'insufficient_user_quota', message: '订阅额度不足或未配置订阅: test' }, expected: 'SUBSCRIPTION_LIMIT' },
     { context: { siteId: 'xm', hasBalance: true }, status: 403, error: { message: '用户额度不足, 剩余额度: 0', code: 'insufficient_user_quota' }, expected: 'MODEL_TEMPORARILY_UNAVAILABLE' },
@@ -670,6 +676,9 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     expect(failure.error).toMatchObject({ code: expected, chatErrorCode: expected })
     expect(failure.error.actionHint === 'topup').toBe(expected === 'INSUFFICIENT_BALANCE')
     if (error.message?.includes('每月')) expect(failure.error.customerMessage).toContain('每月限额')
+    if (status === 403 && expected === 'MODEL_UNAVAILABLE') expect(failure.error.customerMessage).toContain('不能使用这个分组')
+    if (status === 413) expect(failure.error.customerMessage).toContain('新建对话')
+    expect(failure.error.customerMessage).not.toContain('private-demo')
     if (error.message?.includes('no active subscription')) expect(failure.error.customerMessage).toContain('没有生效的订阅')
     if (expected !== 'INSUFFICIENT_BALANCE') expect(failure.error.customerMessage).not.toContain('充值')
     expect(JSON.stringify(failure)).not.toMatch(/private-relay-trace|private-worker-error|insufficient[_ ]|billing_error|剩余额度|API key 额度已用完|未配置订阅: test/)

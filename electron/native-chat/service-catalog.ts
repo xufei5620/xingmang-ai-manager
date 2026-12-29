@@ -25,10 +25,13 @@ import type {
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
 import { networkFailureMessages } from '../network-failure'
+import { chatKeyDisabledMessage } from '../new-api-client'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { NativeChatAttachments } from './service-attachments'
 import type { DeepSeekResume, IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import {
+  chatGroupUnavailableMessage,
   isChatErrorCode,
   isInteractionMode,
   isPermissionMode,
@@ -279,7 +282,11 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       // Also when the tool is missing: until the account answers, nobody knows whether
       // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) {
-        throw new CatalogFault(error.code, error.message === networkFailureMessages.offline ? error.message : undefined)
+        const { code, message } = error
+        const known = (code === 'NETWORK_ERROR' && message === networkFailureMessages.offline)
+          || (code === 'MODEL_UNAVAILABLE' && message === chatGroupUnavailableMessage)
+          || (code === 'TOOL_NOT_CONFIGURED' && (message === chatKeyDisabledMessage || message === relayQuotaFailureMessages.keyInvalid))
+        throw new CatalogFault(code, known ? message : undefined)
       }
       throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }

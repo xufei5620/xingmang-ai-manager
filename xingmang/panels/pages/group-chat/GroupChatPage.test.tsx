@@ -16,7 +16,7 @@ const actions: GroupChatActions = {
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
-function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
+function draw({ dialog: _dialog, ...fixture }: GroupChatFixture & Pick<GroupChatActions, 'onRecharge'>, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
   return renderToStaticMarkup(
     <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={answersOf} />,
   )
@@ -27,6 +27,34 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it.each(['versions', 'answers'] as const)('offers recharge only to members with a balance failure in %s and keeps manual recovery', (presentation) => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const [first, second, third] = group.members
+    const failure = { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: true }
+    const members = [
+      { ...first, state: 'failed' as const, hasProgress: false, failure },
+      { ...second, state: 'failed' as const, versions: [], currentVersion: null, hasProgress: false, failure },
+      { ...third, state: 'failed' as const, hasProgress: false, failure: { ...failure, code: 'SUBSCRIPTION_LIMIT', customerMessage: '订阅额度已用完' } },
+    ]
+    const fixture = { ...rest, groups: [{ ...group, members, presentation }] }
+    expect(draw(fixture)).not.toContain('>充值</button>')
+    const html = draw({ ...fixture, onRecharge: doNothing })
+    const [withVersion, withoutVersion, subscription] = html.split('data-provider="').slice(1)
+    expect(withVersion).toContain('>充值</button>')
+    expect(withVersion).toContain('>重试</button>')
+    expect(withoutVersion).toContain('>充值</button>')
+    expect(withoutVersion).toContain('>重试</button>')
+    expect(subscription).not.toContain('>充值</button>')
+    const partial = members.map((member) => ({ ...member, hasProgress: true }))
+    const continued = draw({ ...rest, onRecharge: doNothing, groups: [{ ...group, presentation, members: partial }] })
+    expect(continued).toContain('>继续</button>')
+    expect(continued).not.toContain('>充值</button>')
+    const stopping = members.map((member) => ({ ...member, state: 'stopping' as const, stopUnconfirmed: true }))
+    const blocked = draw({ ...rest, onRecharge: doNothing, groups: [{ ...group, presentation, members: stopping }] })
+    expect(blocked).toContain('>再次停止</button>')
+    expect(blocked).not.toContain('>充值</button>')
+  })
+
   it('shows a pending start and locks its draft and send button', () => {
     const fixture = groupChatFixtures.drafting
     const sending = { ...fixture, draft: { ...fixture.draft, text: '做网页' }, starting: true }

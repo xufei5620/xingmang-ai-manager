@@ -93,6 +93,8 @@ export interface GroupChatActions {
   onFollowUpDraftChange(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
   onFollowUp(groupId: string, input: GroupChatFollowUp): void
   onResume(groupId: string, providerId: string): void
+  /** 只打开充值页，回来以后仍由客户手动重试。 */
+  onRecharge?(): void
   /** 不给 providerId 就是全部停止。 */
   onStop(groupId: string, providerId?: string): void
   onRespond(groupId: string, providerId: string, response: ChatInteractiveResponseInput): void

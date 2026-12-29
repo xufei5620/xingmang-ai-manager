@@ -84,6 +84,7 @@ function ConversationVisit(props: HostConversationProps) {
     ? !provider.models.length ? 'none' : chat.choiceFor(id).modelId ? 'ready' : 'choose'
     : undefined
   const retryHint = retry && (replacement === 'none' ? '消息未发送，原话和附件仍在上方'
+    : !provider.models.length ? undefined
     : replacement === 'choose' ? '请选择其他模型，再重试原消息'
     : imageConflict ? '请换一个能看图片的模型，或点「不重试了」'
     : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
@@ -183,7 +184,6 @@ function ConversationVisit(props: HostConversationProps) {
             case 'sign-in': return props.onSignIn()
             case 'new-conversation': return props.onNewConversation()
             case 'choose-folder': return submitOnce(async () => props.onChooseFolder?.())
-            case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
         onResend: () => view?.retryChoice ? submitOnce(() => chat.resend(id)) : chat.resend(id),

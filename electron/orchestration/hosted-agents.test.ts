@@ -205,6 +205,14 @@ describe('teamwork over the hosted chats', () => {
     expect(describePlanFailure(classifyChatFailure(code, true), false)).toContain(detail)
   })
 
+  it('keeps actionable account and key guidance when the machine happens to be offline', () => {
+    const reason = describePlanFailure(classifyChatFailure('TOOL_NOT_CONFIGURED', false), false)
+    expect(reason).toMatch(/账号.*开通.*密钥/)
+    expect(classifyChatFailure('CHAT_ALLOWANCE_LIMIT', false)).toBe('chat-allowance-limit')
+    expect(classifyChatFailure('SUBSCRIPTION_LIMIT', false)).toBe('subscription-limit')
+    expect(classifyChatFailure('MODEL_TEMPORARILY_UNAVAILABLE', false)).toBe('model-unavailable')
+  })
+
   it('tells the customer network from a service that does not answer', () => {
     expect(classifyChatFailure('NETWORK_ERROR', false)).toBe('local-network-offline')
     expect(classifyChatFailure('NETWORK_ERROR', true)).toBe('service-unreachable')

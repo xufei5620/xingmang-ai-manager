@@ -10,7 +10,7 @@ import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { findAgentToolId } from '../pages/agents-view'
 import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
-import { decideTakeUp } from './take-up'
+import { canResendBlocked, decideTakeUp } from './take-up'
 
 export type CodingApi = UiDomainApi<CodeWorkbenchDomainService>
 type Installer = Pick<UiDomainApi<AgentsDomainService>, 'getSnapshot' | 'install' | 'subscribe'>
@@ -419,8 +419,8 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         if (view?.status !== 'ready') return notify(unfinishedMessage)
         // 对话服务读失败会保留正在显示的旧内容，它不能证明这次仍可继续。
         if (previous && view.detail === previous) return
-        // 重新读取时可能刚好核对上那一句，清掉了待确认的提示。这次点击仍然只打开给客户看。
-        if (pending?.kind === 'sending' || (pending?.kind === 'blocked' && pending.code === 'SEND_UNCONFIRMED')) return
+        // 重读时提示可能刚好消失，不能用这次点击去继续上一次中断的回答。
+        if (pending?.kind === 'sending' || (pending?.kind === 'blocked' && !canResendBlocked(pending))) return
         const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
         // 点下去时还是“继续”，读完时可能已经变成“查看对话”。旧按钮不能替客户确认再发。
         if ((known?.state === 'failed' || known?.state === 'stopped') && known.hasProgress === undefined) return

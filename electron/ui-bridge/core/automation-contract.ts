@@ -65,9 +65,15 @@ export type AutomationRunStatus =
   | 'unconfirmed'
   | 'skipped'
 
+export const AUTOMATION_QUOTA_FAILURE_MESSAGES = {
+  'chat-allowance-limit': '对话密钥额度不足，任务未完成',
+  'subscription-limit': '订阅额度暂不可用，任务未完成',
+} as const
+
 export type AutomationFailureReason =
   | 'network'
   | 'insufficient-balance'
+  | keyof typeof AUTOMATION_QUOTA_FAILURE_MESSAGES
   | 'ai-unavailable'
   | 'model-unavailable'
   | 'ai-busy'

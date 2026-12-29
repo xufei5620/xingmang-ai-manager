@@ -39,6 +39,7 @@ interface GroupChatRoundsProps {
   onCopy(text: string): void
   onStop(providerId: string): void
   onResume(providerId: string): void
+  onRecharge?(): void
   onShowRequest(providerId: string): void
 }
 
@@ -79,7 +80,7 @@ function describeProgress({ state, activity, preparePercent }: GroupChatMemberVi
 }
 
 /** 这一家没被追问过，即使文字是从旧轮补读的，也仍能在原处继续。 */
-function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: GroupChatMemberView; onStop(): void; onResume(): void; onShowRequest(): void }) {
+function LatestStatus({ member, onStop, onResume, onRecharge, onShowRequest }: { member: GroupChatMemberView; onStop(): void; onResume(): void; onRecharge?(): void; onShowRequest(): void }) {
   const unfinished = describeUnfinished(member)
   const { state, displayName } = member
   const busy = isBusy(member) && !unfinished
@@ -96,6 +97,7 @@ function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: Gro
       {unfinished && (
         <div className="group-chat-answer-row">
           <span className="group-chat-unfinished">{unfinished.title}{unfinished.detail && `，${unfinished.detail}`}</span>
+          {unfinished.canRecharge && onRecharge && <Button small variant="primary" onClick={onRecharge}>充值</Button>}
           <Button small onClick={member.stopUnconfirmed ? onStop : onResume}>{unfinished.actionLabel}</Button>
         </div>
       )}
@@ -104,7 +106,7 @@ function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: Gro
 }
 
 /** 从第一句到最近一句，每一轮的问和答都在，往上翻就能看到。 */
-export function GroupChatRounds({ group, covered, positions, answersOf, onCopy, onStop, onResume, onShowRequest }: GroupChatRoundsProps) {
+export function GroupChatRounds({ group, covered, positions, answersOf, onCopy, onStop, onResume, onRecharge, onShowRequest }: GroupChatRoundsProps) {
   const { groupId, rounds, members } = group
   const view = useRef<HTMLDivElement>(null)
   const target = useRef<HTMLDivElement>(null)
@@ -145,7 +147,7 @@ export function GroupChatRounds({ group, covered, positions, answersOf, onCopy, 
             <Answer key={providerId} member={member} latest={latest}>
               {(read || member.answer || member.state === 'ready') && <AnswerText text={read ? texts?.[providerId] : member.answer} onCopy={onCopy} />}
               {unfinished && <span className="group-chat-unfinished">{unfinished}</span>}
-              {latest && <LatestStatus member={member} onStop={() => onStop(providerId)} onResume={() => onResume(providerId)} onShowRequest={() => onShowRequest(providerId)} />}
+              {latest && <LatestStatus member={member} onStop={() => onStop(providerId)} onResume={() => onResume(providerId)} onRecharge={onRecharge} onShowRequest={() => onShowRequest(providerId)} />}
             </Answer>
           )
         })}

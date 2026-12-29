@@ -22,8 +22,13 @@ function offers(cause: Omit<StopCause, 'providerName'>, action: NoticeActionId):
 // 对话里的兜底卡片也有按钮，但从列表点进来还没看过提示，不能把未知错误当成可以再发。
 const resumableErrors: ReadonlySet<ChatErrorCode> = new Set([
   'NETWORK_ERROR', 'APP_RESTARTED', 'TOOL_EXITED', 'PROVIDER_UNAVAILABLE', 'PROVIDER_RESPONSE_FAILED',
-  'INSUFFICIENT_BALANCE', 'MODEL_TEMPORARILY_UNAVAILABLE', 'CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'TOOL_NOT_CONFIGURED',
+  'INSUFFICIENT_BALANCE',
 ])
+
+// 额度、订阅、分组和模型的下一步得由客户看过原因再选，卡片上有按钮也不能从列表代点。
+export function canResendBlocked({ code, customerMessage }: { code: ChatErrorCode; customerMessage?: string }): boolean {
+  return resumableErrors.has(code) && offers({ code, customerMessage, hasProgress: false }, 'retry')
+}
 
 /** 列表记的进度只能用来提示重新输入。是否能接着做，要看刚读回来的最后一轮。 */
 export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<OpenConversation, 'detail' | 'outgoing' | 'rechargedBalanceLabel'>, hasProgress?: boolean): TakeUp {
@@ -31,8 +36,7 @@ export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<O
   if (outgoing) {
     const { status } = outgoing
     if (status.kind === 'unsent') return { kind: 'resend' }
-    if (status.kind !== 'blocked' || !resumableErrors.has(status.code)) return { kind: 'look' }
-    return offers({ code: status.code, hasProgress: false }, 'retry') ? { kind: 'resend' } : { kind: 'look' }
+    return status.kind === 'blocked' && canResendBlocked(status) ? { kind: 'resend' } : { kind: 'look' }
   }
   const last = groupTurns(detail.messages).at(-1)
   const { stop, user } = buildTurn(last ?? { turnId: '', messages: [] }, { active: false, lastStop: detail })

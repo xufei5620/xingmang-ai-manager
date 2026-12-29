@@ -205,6 +205,7 @@ export function referencesIn(text: string, group: GroupChatView, targetIds: Read
 export interface FailureView {
   title: string
   detail: string | undefined
+  canRecharge?: true
   /** 做过事就接着做，什么都没做才从头再来：再来一次会再扣一次钱。 */
   actionLabel: '继续' | '重试' | '再次停止'
 }
@@ -239,6 +240,11 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
   if (member.state === 'stopped') return { title: '已停止', detail: member.failure?.customerMessage, actionLabel }
   if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
   if (member.state !== 'failed') return undefined
+  if (member.failure?.code === 'INSUFFICIENT_BALANCE') {
+    // 已经有本轮进度，就不能确认是钱包拦住了这次发送。以前的成品不算本轮进度。
+    if (member.hasProgress) return { title: '回答已中断', detail: '已保留本轮进度', actionLabel }
+    return { title: '余额不足', detail: undefined, actionLabel, canRecharge: true }
+  }
   return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
 }
 

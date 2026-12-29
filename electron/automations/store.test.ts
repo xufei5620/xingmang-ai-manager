@@ -43,6 +43,33 @@ function readFolder(): readonly (readonly [string, string])[] {
 }
 
 describe('automation store', () => {
+  it('round-trips quota failures while keeping the old failure enum readable', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const runs = (['chat-allowance-limit', 'subscription-limit', 'other', 'insufficient-balance'] as const)
+      .map((failureReason) => createRun({ runId: failureReason, status: 'failed', failureReason }))
+    await store.write(owner, { tasks: [task], runs })
+    const saved = JSON.parse(storage.decryptString(Buffer.from(fs.readFileSync(findFile(), 'utf8'), 'base64')))
+    expect(saved.runs).toMatchObject([
+      { failureReason: 'other' }, { failureReason: 'other' }, { failureReason: 'other' }, { failureReason: 'insufficient-balance' },
+    ])
+    expect((await createAutomationStore({ userDataPath, storage }).read(owner)).runs).toEqual(runs)
+  })
+
+  it('ignores unknown quota details and never overrides a different failure on disk', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const other = createRun({ status: 'failed', failureReason: 'other' })
+    const network = createRun({ runId: 'n', status: 'failed', failureReason: 'network' })
+    const runs = [{ ...other, quotaFailureReason: '上游返回的原文' }, { ...network, quotaFailureReason: 'subscription-limit' }]
+    fs.mkdirSync(path.dirname(findFile()), { recursive: true })
+    fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 1, ...owner, tasks: [task], runs })).toString('base64'))
+    const state = await store.read(owner)
+    expect(state.runs).toEqual([other, network])
+    await store.write(owner, state)
+    expect(storage.decryptString(Buffer.from(fs.readFileSync(findFile(), 'utf8'), 'base64'))).not.toContain('quotaFailureReason')
+  })
+
   it('reads back a run blocked by an open Codex conversation', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     const run = createRun({ status: 'failed', failureReason: 'conversation-in-use', conversationId: 'c1', hasProgress: true })

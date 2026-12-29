@@ -16,6 +16,11 @@ export function mergePendingAttachments(current: ReadonlyArray<string>, addition
 export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phase' | 'failureCode' | 'actionHint'>): SendFailure | undefined {
   if (pending.phase !== 'dispatch-failed') return undefined
   if (pending.failureCode === 'DISPATCH_UNCONFIRMED') return 'unconfirmed'
+  // 已明确的原因优先，不能被旧的充值提示盖成余额不足。
+  if (pending.failureCode === 'CHAT_ALLOWANCE_LIMIT') return 'allowance'
+  if (pending.failureCode === 'SUBSCRIPTION_LIMIT') return 'subscription'
+  if (pending.failureCode === 'MODEL_TEMPORARILY_UNAVAILABLE') return 'model-temporary'
+  if (pending.failureCode === 'TOOL_NOT_CONFIGURED') return 'configuration'
   if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
   if (pending.failureCode === 'MODEL_UNAVAILABLE') return 'model'
   if (pending.failureCode === 'PERMISSION_MODE_REQUIRED') return 'permission'

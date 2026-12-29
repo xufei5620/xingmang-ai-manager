@@ -8,6 +8,8 @@ import type { StoredChatKey } from './chat-key-store'
 import type { RelayBackendClient } from './relay-backend'
 import type { NewApiAccountKey } from './new-api-client'
 import { chatKeyQuotaExhaustedMessage } from './account-key-quota'
+import { noteModelProbeFailure } from './ai-request-quota'
+import { safeAccountError } from './native-chat/service-runtime-errors'
 import type { AccountGroupHints } from './managed-cli-groups'
 
 function setup(overrides: {
@@ -260,6 +262,86 @@ describe('chat credential coordinator', () => {
     expect(context.store.remove).toHaveBeenCalledWith(7, 'codex-pro')
     expect(context.accountService.provisionCliKey).toHaveBeenCalledTimes(1)
     expect(context.store.upsert).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    '模型查询失败，服务返回 403：该令牌状态不可用', '模型查询失败，服务返回 403：API key is disabled',
+    '模型查询失败，服务返回 403：API_KEY_DISABLED', '模型查询失败，服务返回 403：API_KEY_EXPIRED', '模型查询失败，服务返回 403：该令牌已过期',
+    '该令牌状态不可用', 'API_KEY_DISABLED', 'API_KEY_EXPIRED', '该令牌已过期', '服务返回 401',
+  ])(
+    'rechecks and replaces a missing cached credential exactly once after a model probe says %s', async message => {
+      const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-expired' }
+      const context = setup({ cached: [cached] })
+      context.modelService.fetchAvailableModels.mockRejectedValueOnce(new Error(message))
+      await expect(context.coordinator.resolveCredential(cached.group)).resolves.toMatchObject({ keyCreated: true, keyId: 10 })
+      expect(context.accountService.listKeys).toHaveBeenCalledTimes(1)
+      expect(context.store.remove).toHaveBeenCalledTimes(1)
+      expect(context.accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+      expect(context.modelService.fetchAvailableModels).toHaveBeenCalledTimes(2)
+      expect(context.store.upsert).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('keeps a stopped key when the account list is unavailable', async () => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-disabled' }
+    const context = setup({ cached: [cached] })
+    context.modelService.fetchAvailableModels.mockRejectedValueOnce(new Error('模型查询失败，服务返回 403：该令牌状态不可用'))
+    vi.mocked(context.accountService.listKeys).mockRejectedValueOnce(new Error('private'))
+    await expect(context.coordinator.resolveCredential(cached.group)).rejects.toThrow(chatKeyStatusUnknownMessage)
+    expect(context.store.remove).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it('keeps a periodic refusal and only the safe tail when wrapping a cached key limit', async () => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-disabled-Bs42' }
+    const context = setup({ cached: [cached], siteId: 'solov-api' })
+    const refusal = noteModelProbeFailure(new Error('模型查询失败，服务返回 403：private'), 403,
+      { error: { type: 'billing_error', message: 'api key 每周限额已用完' } }, 'sub2api')
+    context.modelService.fetchAvailableModels.mockRejectedValueOnce(refusal)
+    const error = await context.coordinator.resolveCredential(cached.group).then(() => null, (cause: unknown) => cause)
+    expect(error).toMatchObject({ keyTail: 'Bs42' })
+    const safe = safeAccountError(error, { siteId: 'api', keyTail: 'Bs42' })
+    expect(safe).toMatchObject({ code: 'CHAT_ALLOWANCE_LIMIT', actionHint: 'retry' })
+    expect(safe.customerMessage).toContain('尾号 Bs42')
+    expect(safe.customerMessage).toContain('每周限额已用完')
+    expect(safe.customerMessage).not.toMatch(/改额度|private|fixture-only|充值/)
+    expect(context.store.remove).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    '403：disabled', '403：account disabled', '403：IP 不在访问白名单',
+    '403：分组 invalid api key 已被弃用', '403：无权访问 令牌已过期 分组',
+    '403：No permission to access group API_KEY_EXPIRED',
+    '403：上游返回 invalid api key', '401：provider: invalid api key',
+    '403：API key has an invalid IP restriction', '503：invalid api key',
+  ])('never rotates a cached key for an ambiguous or unrelated refusal: %s', async reason => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-restricted' }
+    const context = setup({ cached: [cached] })
+    const refusal = new Error(`模型查询失败，服务返回 ${reason}`)
+    context.modelService.fetchAvailableModels.mockRejectedValueOnce(refusal)
+    await expect(context.coordinator.resolveCredential(cached.group)).rejects.toBe(refusal)
+    expect(context.store.remove).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+    expect(context.modelService.fetchAvailableModels).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['该令牌状态不可用', 1, 50, '状态不可用'],
+    ['API_KEY_DISABLED', 2, 50, '对话用的 API Key 被你停用了'],
+    ['该令牌状态不可用', 2, 0, '对话用的 API Key 被你停用了'],
+    ['API key is disabled', 4, 0, chatKeyQuotaExhaustedMessage],
+  ] as const)('respects the account record after %s with status %i', async (detail, status, remainQuota, expected) => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat', key: 'fixture-only-disabled' }
+    const context = setup({ cached: [cached], keys: [{
+      id: 3, name: cached.keyName, maskedKey: '', group: cached.group, status, remainQuota,
+      unlimitedQuota: false, usedQuota: 10, createdAt: '', expiredAt: null, accessedAt: null,
+    }] })
+    context.modelService.fetchAvailableModels.mockRejectedValueOnce(new Error(`模型查询失败，服务返回 403：${detail}`))
+    await expect(context.coordinator.resolveCredential(cached.group)).rejects.toThrow(expected)
+    expect(context.accountService.listKeys).toHaveBeenCalledTimes(1)
+    expect(context.store.remove).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
   })
 
   it.each([

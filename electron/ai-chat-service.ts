@@ -12,7 +12,8 @@ import { ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from './ch
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
 import { extractRelayErrorDetail } from './relay-quota-failure'
-import { resolveAiRequestQuota, type AiRequestQuota } from './ai-request-quota'
+import { modelProbeFailure, resolveAiRequestQuota, type AiRequestQuota } from './ai-request-quota'
+import { ChatKeyDisabledError, chatKeyDisabledMessage } from './new-api-client'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import type { AiRelayBillingObserver } from './ai-operation-progress'
@@ -467,10 +468,15 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
  * 「请检查登录状态和 API Key」。聊天 Key 自己的上限用完了要照直说。其余失败仍按
  * 凭据问题报，只给一句不带细节的话。
  */
-function credentialFailure(error: unknown): StreamFailure {
+function credentialFailure(error: unknown, backend: AiChatServiceOptions['backend']): StreamFailure {
+  const refusal = modelProbeFailure(error, backend ?? 'new-api')
   if (error instanceof ChatKeyQuotaExhaustedError) {
-    return new StreamFailure('key-quota-exhausted', SAFE_ERROR_MESSAGES['key-quota-exhausted'])
+    return new StreamFailure('key-quota-exhausted', refusal?.kind === 'keyLimit' ? refusal.message : SAFE_ERROR_MESSAGES['key-quota-exhausted'])
   }
+  if (error instanceof ChatKeyDisabledError) return new StreamFailure('credential-error', chatKeyDisabledMessage)
+  if (refusal?.kind === 'group') return new StreamFailure('model-unavailable', refusal.message)
+  if (refusal?.kind === 'empty') return new StreamFailure('model-unavailable', SAFE_ERROR_MESSAGES['model-unavailable'])
+  if (refusal) return new StreamFailure('upstream-http-error', refusal.message, refusal.kind)
   const network = classifyNetworkFailure(error)
   if (network === 'serviceUnavailable') {
     return new StreamFailure('service-unavailable', SAFE_ERROR_MESSAGES['service-unavailable'])
@@ -915,7 +921,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       try {
         credential = await options.credentialCoordinator.resolveCredential(request.group)
       } catch (error) {
-        throw credentialFailure(error)
+        throw credentialFailure(error, options.backend)
       }
       if (request.completed) return
       if (request.userId !== null && request.userId !== credential.userId) {
@@ -1080,7 +1086,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
         credential = await options.credentialCoordinator.resolveCredential(input.group)
       } catch (error) {
         controller.signal.throwIfAborted()
-        throw credentialFailure(error)
+        throw credentialFailure(error, options.backend)
       }
       if (controller.signal.aborted) throw controller.signal.reason
       if (input.expectedUserId !== undefined && input.expectedUserId !== credential.userId) {

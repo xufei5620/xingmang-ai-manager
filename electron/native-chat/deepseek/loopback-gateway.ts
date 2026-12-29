@@ -53,7 +53,7 @@ export interface DeepSeekLoopbackUpstreamTarget {
 }
 
 export interface DeepSeekLoopbackUpstreamError {
-  readonly statusCode: number
+  readonly statusCode?: number
   /** An error inside a successful HTTP response, not an HTTP rejection. */
   readonly inStream?: true
   /** Earlier data was not a confirmed heartbeat, including malformed or oversized lines. */
@@ -392,9 +392,8 @@ export async function startDeepSeekLoopbackGateway(
       const kind = typeof errSub?.type === 'string' && errSub.type.trim()
         ? redactSecret(errSub.type.trim(), apiKey)
         : undefined
-      const status = typeof errSub?.status === 'number' ? errSub.status : 403
       onError({
-        statusCode: status,
+        ...(typeof errSub?.status === 'number' ? { statusCode: errSub.status } : {}),
         inStream: true,
         ...(answerStarted ? { answerStarted: true as const } : {}),
         ...(code ? { code } : {}),

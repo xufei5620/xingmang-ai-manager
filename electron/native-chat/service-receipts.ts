@@ -81,7 +81,7 @@ export function settleStaleTurn(item: IndexedConversation, at: string): boolean 
     receipt.status = 'interrupted'
     // The tool never confirmed the very first message, and keeps nothing of a
     // session before that. Its number would lead nowhere for good.
-    if (!item.retiredRequests && !item.receipts.some(({ status }) => status === 'accepted')) item.nativeSessionId = null
+    if (!item.retiredRequests && !item.inheritedStops && !item.receipts.some(({ status }) => status === 'accepted')) item.nativeSessionId = null
   }
   Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true, updatedAt: at })
   return true
@@ -168,7 +168,7 @@ export function journal(
           // Before that the number leads nowhere and would block this
           // conversation for good. The same goes for one it cannot open, if
           // all it could hold is a message nobody can confirm.
-          if (!item.retiredRequests && (!item.receipts.length || (details.unopened && !item.receipts.some(r => r.status === 'accepted')))) {
+          if (!item.retiredRequests && !item.inheritedStops && (!item.receipts.length || (details.unopened && !item.receipts.some(r => r.status === 'accepted')))) {
             item.nativeSessionId = null
           }
         } else {
@@ -194,10 +194,10 @@ export function journal(
         }
         item.activeTurnId = null
       }
-      // Acceptance may be the last durable write before a crash. Keep only
-      // the fingerprint needed to recognise this turn in Codex history.
-      if (item.providerId === 'codex' && (status === 'accepted' || details.reason === 'network-disconnected'
-        || details.reason === 'app-restarted')) {
+      // A crash or a later fork needs the exact turn, not the most recent
+      // words in the tool. Quota decisions already have their own fingerprint.
+      if (item.providerId === 'codex' && !pending.quota &&
+          (status === 'accepted' || details.reason || (details.failure && details.requestSent))) {
         if (details.nativeTurnId) pending.nativeTurnDigest = quotaFingerprint(conversationId, details.nativeTurnId)
       } else delete pending.nativeTurnDigest
       return structuredClone(item)

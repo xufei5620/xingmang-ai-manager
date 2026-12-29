@@ -49,6 +49,15 @@ export interface ChatQuotaReceipt {
   requestSent: boolean
 }
 
+/** Read-only Codex history. The source ID is the salt for the native turn digest, never a lookup or a grant. */
+export type ChatInheritedStop = {
+  sourceId: string
+  turnId: string
+  nativeTurnDigest: string
+  hasProgress: boolean
+  requestSent: boolean
+} & ({ failure: StoredQuotaFailure } | { reason: Exclude<ChatTurnStopReason, 'insufficient-balance'> | null })
+
 /** The tool keeps this nowhere, or as words the customer never wrote. `turnId` is the tool's own number. */
 export interface ChatSkillTurn {
   turnId: string
@@ -80,6 +89,8 @@ export interface IndexedConversation extends ServicePreferences {
   /** Something of the last turn was handed to the site, so it may have been charged. */
   lastStopRequestSent: boolean
   receipts: ChatSendReceipt[]
+  /** Independent of send receipts: a copied ending must never answer a replay or reserve a request. */
+  inheritedStops?: ChatInheritedStop[]
   /** Short fingerprints of accepted numbers whose receipts are gone, oldest first and run together. */
   retiredRequests: string
   /** The messages that went out with skills, oldest first. */

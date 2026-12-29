@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { failure } from '../native-chat/service-scope'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createHostedConversations } from './hosted-conversations'
 import { createAutomationService } from './service'
@@ -57,6 +58,23 @@ async function startTrial() {
 }
 
 afterEach(() => { vi.useRealTimers() })
+
+describe('automation quota failures', () => {
+  it.each([
+    ['CHAT_ALLOWANCE_LIMIT', 'chat-allowance-limit', '对话密钥额度不足，任务未完成'],
+    ['SUBSCRIPTION_LIMIT', 'subscription-limit', '订阅额度暂不可用，任务未完成'],
+  ] as const)('reports %s once and preserves progress without exposing provider text', async (code, failureReason, body) => {
+    const { chats, notify, service, turn, runId } = await startTrial()
+    turn.fail(failure(code, '上游返回的原文'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await service.getOverview()).toMatchObject({
+      data: { runs: [{ runId, status: 'failed', failureReason, resume: 'continue', requestCount: 1 }] },
+    })
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: 'failed', body }))
+    expect(chats.turns).toHaveLength(1)
+    await service.dispose()
+  })
+})
 
 describe('automation receipts during an account switch', () => {
   it.each(['running', 'approval'])('refuses to continue while the tool is still open (%s)', async (phase) => {

@@ -370,6 +370,42 @@ describe('coding page session', () => {
     expect(chat.resend).not.toHaveBeenCalled()
   })
 
+  it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('opens the reason even if a stale button asks to continue after %s', async code => {
+    const { session, api, chat, conversations, layout } = createFixture({
+      projects: [project('shop', [conversation('a', { state: 'failed', hasProgress: true })])], tasks: [],
+    })
+    session.connect(api)
+    await settle()
+    const messages = [
+      createFakeMessage('m1', 't1', 'user', '改首页'),
+      createFakeMessage('m2', 't1', 'assistant', '改了导航'),
+      { ...createFakeMessage('m3', 't1', 'system', ''), status: 'failed' as const, hasProgress: true, requestSent: true, failure: { code, customerMessage: '请先核对原因', retryable: true } },
+    ]
+    chat.reload.mockImplementationOnce(async () => {
+      conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopHasProgress: true }) }
+    })
+    await session.resume('shop', 'a')
+    expect(layout().focusedId).toBe('a')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
+  it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('does not resume a previous turn when a pending %s disappears during reload', async code => {
+    const { session, api, chat, conversations } = createFixture()
+    session.connect(api)
+    await settle()
+    const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+    const detail = createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true })
+    const outgoing: OutgoingMessage = { text: '改首页', attachments: [], status: { kind: 'blocked', code } }
+    chat.open.mockImplementationOnce((id) => { conversations[id] = { status: 'ready', detail, outgoing } })
+    chat.reload.mockImplementationOnce(async () => { conversations.a = { status: 'ready', detail: { ...detail } } })
+    await session.resume('shop', 'a')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
   it('does not act on an unconfirmed send that disappears while reading the conversation', async () => {
     const { session, api, chat, conversations } = createFixture()
     session.connect(api)

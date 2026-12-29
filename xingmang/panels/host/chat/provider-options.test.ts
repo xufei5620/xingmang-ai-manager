@@ -81,4 +81,15 @@ describe('provider options', () => {
     const empty = toComposerProvider(createFakeProvider('codex', { availability: 'not-configured', models: [] }))
     expect(findSendBlock(empty, toSelection(empty, full, null), [])).toBe('Codex 暂无可用模型')
   })
+
+  it('keeps known recovery steps on an empty catalog without displaying arbitrary details', () => {
+    function reason(unavailableReason: string) {
+      const provider = toComposerProvider(createFakeProvider('codex', { availability: 'unavailable', models: [], unavailableReason }))
+      return findSendBlock(provider, toSelection(provider, full, null), [])
+    }
+    expect(reason('请在星芒里重新安装 Codex。')).toContain('重新安装 Codex')
+    expect(reason('当前账号的密钥已失效，重新发送后将自动更换新密钥')).toContain('密钥已失效')
+    expect(reason('当前账号的密钥已失效，重新发送后将自动更换新密钥')).not.toContain('重新发送')
+    expect(reason('请在星芒里重新安装 Codex。private')).not.toMatch(/重新安装|private/)
+  })
 })

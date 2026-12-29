@@ -2,6 +2,7 @@ import { buildCliKeyName, ChatKeyDisabledError, isChatKeyName } from './new-api-
 import { chatKeyQuotaExhaustedMessage, findAccountKeyById, isKeyQuotaExhaustedMessage } from './account-key-quota'
 import { isCappedKeyUsedUp } from './connection-check'
 import { selectAiChatModelsForGroup } from './ai-chat-protocol'
+import { carryModelProbeFailure, modelProbeFailure } from './ai-request-quota'
 import { loadAccountGroupHints, type AccountGroupHints } from './managed-cli-groups'
 import type { RelayBackendClient } from './relay-backend'
 import type { StoredChatKey } from './chat-key-store'
@@ -73,14 +74,6 @@ function assertSameSession(
 ): void {
   const current = authenticatedSession(accountService)
   if (current.userId !== expectedUserId || current.revision !== expectedRevision) throw new ChatAccountChangedError()
-}
-
-function isCredentialFailure(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  if (/(?:服务返回|返回)\s*401\b/i.test(message)) return true
-  const credential = '(?:API\\s*Key|key|token|密钥|令牌)'
-  const invalid = '(?:无效|失效|过期|不存在|已撤销|invalid|expired|revoked)'
-  return new RegExp(`${credential}.{0,24}${invalid}|${invalid}.{0,24}${credential}`, 'i').test(message)
 }
 
 // Match the four visible characters in the settings list. Never use a short
@@ -162,12 +155,17 @@ export function createChatCredentialCoordinator(options: {
           keyName: cached.keyName,
         }
       } catch (error) {
-        // 这把聊天 Key 自己设的上限用完了：换一把新的会悄悄绕过它，所以停在这里。
-        if (isKeyQuotaExhaustedMessage(error instanceof Error ? error.message : String(error))) {
-          throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
-        }
-        const invalid = isCredentialFailure(error)
+        assertSameSession(accountService, userId, revision)
+        const backend = accountService.getActiveSiteId?.() === 'solov-api' ? 'sub2api' : 'new-api'
+        const failure = modelProbeFailure(error, backend, 'model-service')
+        if (failure && failure.kind !== 'keyInvalid' && failure.kind !== 'keyLimit') throw error
         const message = error instanceof Error ? error.message : String(error)
+        // 这把聊天 Key 自己设的上限用完了：换一把新的会悄悄绕过它，所以停在这里。
+        if (failure?.kind === 'keyLimit' || isKeyQuotaExhaustedMessage(message)) {
+          const limit = new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
+          throw failure?.kind === 'keyLimit' ? carryModelProbeFailure(error, limit) : limit
+        }
+        const invalid = failure?.kind === 'keyInvalid'
         // 403 也可能只是权限不够。只认账号里同一把的状态，不能靠报错原文决定停用或补签。
         if (!invalid && !/(?:服务返回|返回)\s*403\b|停用|禁用|disabled/i.test(message)) throw error
         // new-api 用到 0 之后回的 401 和 Key 被删一样，只能去密钥列表里认一下。
@@ -182,6 +180,8 @@ export function createChatCredentialCoordinator(options: {
         if (record?.status === 2) throw new ChatKeyDisabledError()
         if (!invalid) throw error
         if (record && isCappedKeyUsedUp(record)) throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
+        // 停用提示和账号列表冲突时保留原密钥。只有确实已删或已到期才继续补签。
+        if (failure.stopped && record && record.status !== 3) throw error
         // A revoked/expired server key must not poison the local cache. The
         // normal provision flow below reuses another usable key or creates a
         // replacement, and the new secret is encrypted back into the store.

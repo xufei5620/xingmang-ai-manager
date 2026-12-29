@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { noteModelProbeFailure } from './ai-request-quota'
 import type { AppSettingsStore } from './app-settings'
 import { readBoundedResponseText } from './bounded-response'
 import { cliCatalog, type ProviderId } from './catalog'
@@ -687,15 +688,17 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
           throw new NewApiNetworkError('serviceUnavailable', `模型查询 HTTP ${response.status}`)
         }
         let detail = ''
+        let parsed: { error?: { message?: unknown }; message?: unknown } | undefined
         try {
-          const parsed = JSON.parse(body) as { error?: { message?: unknown }; message?: unknown }
-          const message = parsed.error?.message ?? parsed.message
+          parsed = JSON.parse(body)
+          const message = parsed?.error?.message ?? parsed?.message
           if (typeof message === 'string') detail = safeRelayErrorMessage(message, apiKey)
         } catch {
           detail = ''
         }
         const statusMessage = `${modelProbeFailurePrefix} ${response.status}`
-        throw new Error((detail ? `${statusMessage}：${detail}` : statusMessage).slice(0, 500))
+        const error = new Error((detail ? `${statusMessage}：${detail}` : statusMessage).slice(0, 500))
+        throw noteModelProbeFailure(error, response.status, parsed, activeSite.accountBackend)
       }
 
       let payload: unknown
