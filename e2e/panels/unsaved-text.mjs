@@ -650,23 +650,38 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.submissions), [{ request: draftText, stored: draftText }])
   }, () => { window.noBots = true; window.writeLater = true; window.delaySave = true })
 
-  for (const [phase, button, previous] of [['configuring', '重新描述', null], ['writing', '停止', '更早的描述']]) {
-    checkHost(`bot request recovery saves the returned words after leaving ${phase}`, async (page) => {
-      await page.evaluate(({ phase, previous }) => {
-        window.botPhase = phase
-        if (previous) sessionStorage.setItem('test-bot-request-7', previous)
-      }, { phase, previous })
-      await goTo(page, /^Bot/)
-      await goTo(page, button)
-      await editableRequest(page).waitFor()
-      assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
-      assert.equal(await storedRequest(page), '每周五合并报表')
-      await leaveBots(page)
-      await goTo(page, /^Bot/)
-      assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
-      assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
-    }, () => { window.noBots = true; window.canKeepRequest = true })
-  }
+  checkHost('bot request recovery saves the returned words after leaving writing', async (page) => {
+    await page.evaluate(() => {
+      window.botPhase = 'writing'
+      sessionStorage.setItem('test-bot-request-7', '更早的描述')
+    })
+    await goTo(page, /^Bot/)
+    await goTo(page, '停止')
+    await editableRequest(page).waitFor()
+    assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+    assert.equal(await storedRequest(page), '每周五合并报表')
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
+  }, () => { window.noBots = true; window.canKeepRequest = true })
+
+  checkHost('bot request recovery keeps the configured Bot and the words changed while describing it again', async (page) => {
+    await page.evaluate(() => { window.botPhase = 'configuring' })
+    await goTo(page, /^Bot/)
+    await goTo(page, '重新描述')
+    // 原话还在工牌上，没改过就不用另存。
+    assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+    assert.equal(await storedRequest(page), null)
+    await editableRequest(page).fill(draftText)
+    await goTo(page, '返回原配置')
+    assert.equal(await storedRequest(page), draftText)
+    await leaveBots(page)
+    await goTo(page, /^Bot/)
+    await goTo(page, '重新描述')
+    assert.equal(await editableRequest(page).inputValue(), draftText)
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('test-bot-submitted')), null)
+  }, () => { window.noBots = true; window.canKeepRequest = true })
 
   checkHost('bot request recovery keeps the original spacing and invisible marks of the same saved line', async (page) => {
     const original = '\u200b每周五合并报表\u200f  '
@@ -686,19 +701,21 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.botWrites), [])
   }, () => { window.botPhase = 'configuring'; window.newerRequest = true })
 
-  checkHost('bot request recovery guards the returned words if saving them fails and lets the customer retry', async (page) => {
+  checkHost('bot request recovery guards the changed words if saving them fails and lets the customer retry', async (page) => {
     await goTo(page, /^Bot/)
     await goTo(page, '重新描述')
-    await editableRequest(page).waitFor()
-    assert.match(await page.locator('.bots-own').innerText(), /没有保存/)
-    await goTo(page, '首页')
+    const dialog = page.getByRole('dialog', { name: '重新描述' })
+    await editableRequest(page).fill(draftText)
+    await dialog.getByRole('status').filter({ hasText: '没有保存' }).waitFor()
+    await goTo(page, '返回原配置')
     await question(page).getByText('Bot 的描述还没保存').waitFor()
     await keep(page)
-    assert.equal(await editableRequest(page).inputValue(), '每周五合并报表')
+    assert.equal(await editableRequest(page).inputValue(), draftText)
     await page.evaluate(() => { window.canKeepRequest = true })
     await goTo(page, '重试保存')
-    await requestStatus(page).waitFor({ state: 'detached' })
-    assert.equal(await storedRequest(page), '每周五合并报表')
+    await dialog.getByRole('status').waitFor({ state: 'detached' })
+    assert.equal(await storedRequest(page), draftText)
+    await goTo(page, '返回原配置')
     await leaveBots(page)
   }, () => { window.botPhase = 'configuring' })
 
