@@ -15,7 +15,7 @@ export function readLocalAccountWork(scope: object, state: ChatSessionState, cha
   const notes: string[] = []
   if (labels.length) notes.push(`${labels.join('、')}中的草稿还没保存，离开当前账号后可能丢失。`)
   const draft = pendingChatDraft(state, chat)
-  if (draft === 'text' || draft === 'both') notes.push('对话草稿还没存好，请先复制。')
+  if (draft === 'text' || draft === 'both') notes.push('还有没保存的对话草稿，退出登录或切换账号后不会保留。请先取消，回去复制文字。')
   if (draft === 'attachment' || draft === 'both') notes.push('对话里的临时附件不会保留，请先另存。')
   const active = new Set(state.list.items.filter(item => item.activeTurnId !== null).map(item => item.conversationId))
   let starting = state.creating ? 1 : 0

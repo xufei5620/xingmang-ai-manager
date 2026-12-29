@@ -129,6 +129,7 @@ function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出'
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]
     if (Object.values(chatDraftLabels).includes(label)) {
       const keep = label === chatDraftLabels.text ? '复制原文' : label === chatDraftLabels.attachment ? '另存截图等附件' : '复制原文、另存截图等附件'
+      if (action === '退出' && label !== chatDraftLabels.attachment) return [`${label}在退出后不会保留。请取消退出，先${keep}。`]
       return [`${label}在${action}后不会保留，请先${keep}。`]
     }
     return [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`]

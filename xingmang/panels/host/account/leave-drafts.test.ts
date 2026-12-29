@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { uiOk } from '../../../core/index'
 import type { FirstRunPendingSendSnapshot } from '../../../core/first-run-contract'
-import { emptyChatState } from '../chat/chat-session'
-import { createFakeSession } from '../fake-bridge'
+import { createChatSession, emptyChatState } from '../chat/chat-session'
+import { createFakeBridge, createFakeSession, settle } from '../fake-bridge'
 import { mailMemoryOf } from '../page-drafts'
 import { teamworkDraftsOf } from '../pages/teamwork/drafts'
 import { readAccountTasks } from '../settings/running-tasks'
+import { pendingChatDraft } from '../unsaved-work'
 import { readLocalAccountWork } from './leave-drafts'
 
 const message: FirstRunPendingSendSnapshot = {
@@ -18,6 +20,35 @@ const message: FirstRunPendingSendSnapshot = {
 }
 
 describe('leaving an account', () => {
+  it('warns before losing offline home text and keeps it until the original account saves it', async () => {
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const saveDraft = vi.fn(async () => uiOk({ kept: true }))
+    const { bridge } = createFakeBridge({
+      chat: { listDrafts: async () => uiOk({ owner, maxTextLength: 12, drafts: [] }), saveDraft },
+    })
+    const chat = createChatSession({ chat: bridge.chat, createId: () => 'id', now: () => new Date(), notify: vi.fn() })
+    const scope = {}
+    const warning = () => readLocalAccountWork(scope, chat.getState(), chat).draftWarning
+    chat.setHomeText('离线写的私有内容')
+    expect(saveDraft).not.toHaveBeenCalled()
+    expect(pendingChatDraft(chat.getState())).toBe('text')
+    expect(warning()).toMatch(/对话草稿.*退出登录.*不会保留.*复制/)
+    expect(warning()).not.toContain('私有内容')
+    chat.signIn('xm:7', true)
+    await settle()
+    expect(chat.getState().homeText).toBe('离线写的私有内容')
+    expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ owner, conversationId: null, text: '离线写的私有内容' })
+    expect(warning()).toBeUndefined()
+    expect(pendingChatDraft(chat.getState())).toBeUndefined()
+    chat.setHomeText('太长'.repeat(10))
+    await settle()
+    expect(warning()).toMatch(/对话草稿.*退出登录.*不会保留.*复制/)
+    expect(pendingChatDraft(chat.getState())).toBe('text')
+    chat.signIn('xm:8')
+    expect(chat.getState().homeText).toBe('')
+    expect(warning()).toBeUndefined()
+  })
+
   it('checks all page drafts when the task read returns, without passing their contents to the dialog', async () => {
     const scope = {}
     const account = { getSession: async () => ({ ok: true, data: createFakeSession({ runningWork: [] }) } as const) }

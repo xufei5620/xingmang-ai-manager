@@ -277,6 +277,22 @@ describe('close window domain', () => {
     expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toBeNull()
   })
 
+  it('explains how to stay and copy unsaved words on both the quit choice and tray exit', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    await runtime.service.reportUnsaved({ boardCount: 0, chatDraft: 'text' })
+    const close = askUiCloseChoice({ runningTaskCount: 1 })
+    const { requestId, quitWarning } = lastAsked()
+    const tray = buildChatReplyQuitPrompt([], runtime.activeWork?.())
+    expect(quitWarning).toBe(tray?.message)
+    expect(quitWarning).toMatch(/对话草稿.*退出后不会保留.*取消.*复制/)
+    await runtime.service.answer({ requestId, choice: 'cancel', remember: false })
+    expect(await close).toMatchObject({ decision: 'cancel' })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toEqual(tray)
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
   it('asks again only for a new chat risk and keeps other warnings without treating drafts as tasks', async () => {
     active = fixture({ attachments: true })
     const { runtime, lastAsked } = active

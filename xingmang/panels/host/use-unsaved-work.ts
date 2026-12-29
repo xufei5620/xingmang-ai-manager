@@ -7,6 +7,8 @@ import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
+type UnsavedReport = Parameters<CloseWindowDomainService['reportUnsaved']>[0]
+
 interface UnsavedWorkOptions {
   readonly accountScope: object
   /** 没接通时给 null。 */
@@ -34,26 +36,35 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
   const latest = useRef({ showToast, onBackToCanvas })
   useEffect(() => { latest.current = { showToast, onBackToCanvas } })
   const { report: reportSupport } = useSupportWarning()
-  const reported = useRef<Parameters<CloseWindowDomainService['reportUnsaved']>[0] | null>({ boardCount: 0 })
+  const confirmed = useRef<UnsavedReport | null>({ boardCount: 0 })
 
   useLayoutEffect(() => {
-    function report(): void {
+    let pending: UnsavedReport | undefined
+    async function report(): Promise<void> {
       const supportDraft = work.supportDraft
       reportSupport(supportDraft)
       if (!closeWindow) return
       const boardCount = work.count()
-      if (boardCount === reported.current?.boardCount && supportDraft === reported.current.supportDraft && chatDraft === reported.current.chatDraft) return
+      const previous = pending ?? confirmed.current
+      if (boardCount === previous?.boardCount && supportDraft === previous.supportDraft && chatDraft === previous.chatDraft) return
       const next = { boardCount, ...(supportDraft && { supportDraft }), ...(chatDraft && { chatDraft }) }
-      reported.current = next
-      // 没报成，缩到托盘或回到窗口时补报。晚到的失败不能撤掉新状态。
-      const failed = () => { if (reported.current === next) reported.current = null }
-      void closeWindow.reportUnsaved(next).then((result) => { if (!result.ok) failed() }, failed)
+      // 登录恢复后会重新订阅。只有主进程确认过的状态才可以沿用，不能用在途的回执去重。
+      pending = next
+      confirmed.current = null
+      const send = () => closeWindow.reportUnsaved(next).then(result => result.ok, () => false)
+      let noted = await send()
+      // 在首页写完就从托盘退出，可能一直没有焦点变化。草稿出现、清空或前一份没回执时补报一次。
+      if (!noted && pending === next && (chatDraft || previous?.chatDraft || !previous)) noted = await send()
+      if (pending !== next) return
+      pending = undefined
+      if (noted) confirmed.current = next
     }
-    report()
+    void report()
     const unsubscribe = work.subscribe(report)
     document.addEventListener('visibilitychange', report)
     window.addEventListener('focus', report)
     return () => {
+      pending = undefined
       unsubscribe()
       document.removeEventListener('visibilitychange', report)
       window.removeEventListener('focus', report)
