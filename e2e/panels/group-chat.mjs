@@ -227,12 +227,16 @@ export default function register({ check, open, visit }) {
         groupChat.previewUndo = async ({ groupId }) => {
           const first = window.undoRequests.length === 0
           const previewId = first ? 'aaaabbbbcccc' : 'dddd11112222'
-          return { ok: true, data: { groupId, previewId, folderName: '花店', restore: ['首页.html'], remove: first ? ['新图.png'] : [], kept: first ? [] : ['新图.png'], blocked: [] } }
+          return { ok: true, data: {
+            groupId, previewId, folderName: '花店', restore: first ? ['首页.html'] : [],
+            remove: first ? ['新图.png', '样式/主题.css'] : ['样式/主题.css'], removeDirectories: ['样式'],
+            kept: first ? [] : ['新图.png'], blocked: [],
+          } }
         }
         groupChat.undoAdoption = async (input) => {
           window.undoRequests.push(input)
           if (window.undoRequests.length === 1) return { ok: false, error: { code: 'PREVIEW_EXPIRED', customerMessage: '文件有变化，请重新确认' } }
-          return { ok: true, data: { group: { ...group, adoption: null }, restored: 1, kept: ['新图.png'], blocked: [] } }
+          return { ok: true, data: { group: { ...group, adoption: null }, restored: 1, removed: 1, removedDirectories: 1, kept: ['新图.png'], blocked: [] } }
         }
         return group.groupId
       })
@@ -244,12 +248,15 @@ export default function register({ check, open, visit }) {
       const confirm = dialog.getByRole('button', { name: '确认撤销', exact: true })
       const requests = () => page.evaluate(() => window.undoRequests)
       await dialog.getByRole('group', { name: '永久删除' }).getByText('新图.png').waitFor()
+      assert.match(await dialog.textContent(), /文件夹空了才会删除/)
+      assert.equal(await dialog.getByText('样式', { exact: true }).count(), 1)
       assert.deepEqual(await requests(), [])
       await confirm.click()
       await dialog.getByRole('group', { name: '保留当前版本' }).getByText('新图.png').waitFor()
       assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }])
       await confirm.click()
       await dialog.getByRole('heading', { name: '已撤销 1 个文件，1 个未撤销' }).waitFor()
+      assert.match(await dialog.textContent(), /删除 1 个文件，清理 1 个空文件夹/)
       assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }, { groupId, previewId: 'dddd11112222' }])
     } finally {
       await page.close()
@@ -578,7 +585,7 @@ export default function register({ check, open, visit }) {
       const { sampleUndoFiles } = await import('/xingmang/panels/preview/pages/group-chat.tsx')
       const restore = Array.from({ length: 40 }, (_, index) => `页面/第 ${index + 1} 页.html`)
       restore[0] = `页面/${'花店 & 送花指南'.repeat(12)}\u202e.html`
-      Object.assign(sampleUndoFiles, { restore })
+      Object.assign(sampleUndoFiles, { restore, removeDirectories: ['页面', '页面/新建'] })
     })
     await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
     const dialog = page.getByRole('dialog')
@@ -589,6 +596,7 @@ export default function register({ check, open, visit }) {
     assert.ok((await files.textContent()).includes(`页面/${'花店 & 送花指南'.repeat(12)}\\u202e.html`))
     assert.equal(await files.evaluate((element) => element.scrollHeight > element.clientHeight && element.scrollWidth <= element.clientWidth), true)
     await files.getByText('页面/第 40 页.html', { exact: true }).scrollIntoViewIfNeeded()
+    await files.getByText('页面/新建', { exact: true }).scrollIntoViewIfNeeded()
     const confirm = await dialog.getByRole('button', { name: '确认撤销' }).boundingBox()
     assert.ok(confirm && confirm.y >= 0 && confirm.y + confirm.height <= 560)
     await dialog.getByRole('button', { name: '取消' }).click()

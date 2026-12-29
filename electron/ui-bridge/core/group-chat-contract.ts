@@ -387,6 +387,8 @@ export interface GroupChatUndoPreview extends GroupChatGroupInput {
   readonly folderName: string
   readonly restore: readonly string[]
   readonly remove: readonly string[]
+  /** 写入时新建、撤销后仍是原来那一个且为空才删除的文件夹。 */
+  readonly removeDirectories?: readonly string[]
   readonly kept: readonly string[]
   readonly blocked: readonly string[]
 }
@@ -409,7 +411,12 @@ export interface GroupChatUndoInput extends GroupChatGroupInput {
 }
 
 export interface GroupChatUndoResult {
+  /** 已撤销的文件总数，含删除的新增文件。 */
   readonly restored: number
+  /** 总数中实际删除的文件数。 */
+  readonly removed?: number
+  /** 另计，不算作文件。 */
+  readonly removedDirectories?: number
   /** 写入以后又被改过，没动。 */
   readonly kept: readonly string[]
   /** 正被占用这类原因，这次没弄成。不空时这一版还算采用着，可以再撤销一次。 */

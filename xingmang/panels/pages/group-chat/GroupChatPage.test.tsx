@@ -342,6 +342,14 @@ describe('UndoConfirmation', () => {
     expect(html).toContain('确认撤销')
   })
 
+  it('names the folders that may be removed even when no files need changing', () => {
+    const html = renderToStaticMarkup(<UndoConfirmation title="花店官网" preview={{ ...preview, removeDirectories: ['页面', '页面/图标'] }} onConfirm={doNothing} onClose={doNothing} />)
+    expect(html).toContain('页面/图标')
+    expect(html).toContain('文件夹空了才会删除')
+    expect(html).toContain('不进回收站')
+    expect(html).not.toContain('不会改动')
+  })
+
   it('keeps changed files visible, distinguishes a blocked undo and locks both actions during a write', () => {
     const html = renderToStaticMarkup(<UndoConfirmation title="花店官网" preview={{ ...preview, kept: ['门头.jpg'], blocked: ['图\u202e片/花 & 茶\n价目表.xlsx'] }} busy writing onConfirm={doNothing} onClose={doNothing} />)
     expect(html).toContain('不会改动“花店”中的文件')

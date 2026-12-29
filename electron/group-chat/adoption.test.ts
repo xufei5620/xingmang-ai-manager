@@ -153,7 +153,7 @@ describe('adopting a version', () => {
     expect(files).toMatchObject({ remove: ['deep/new.css'], kept: [], blocked: ['c'] })
     expect([read('a'), read('b'), read('c'), read('gone'), read('deep/new.css')]).toEqual(['new', 'old', 'new', null, 'css'])
     expect(await readJournal(adoptionRoot)).toEqual(journal)
-    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, blocked: ['c'] })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, removed: 1, blocked: ['c'] })
     expect([read('a'), read('b'), read('c'), read('gone'), read('deep/new.css')]).toEqual(['old', 'old', 'new', 'original', null])
     fs.writeFileSync(path.join(adoptionRoot, 'backup', backup), 'old')
     expect((await previewUndoAdoption(adoptionRoot)).files).toEqual({ restore: ['c'], remove: [], kept: [], blocked: [] })
@@ -163,10 +163,72 @@ describe('adopting a version', () => {
     const base = put(target, { 'index.html': 'old', gone: 'gone' })
     const version = put(versionFiles, { 'index.html': 'new', 'deep/er/a.css': 'css' })
     const { adoptionRoot } = await adopt(base, version, emptyLedger, { conflicts: {}, deletePaths: new Set(['gone']) })
-    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, changed: [], blocked: [] })
+    expect((await previewUndoAdoption(adoptionRoot)).files).toMatchObject({ removeDirectories: ['deep', 'deep/er'] })
+    expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 3, removed: 1, removedDirectories: 2, changed: [], blocked: [] })
     expect(listTarget()).toEqual(['gone', 'index.html'])
     expect([read('index.html'), read('gone')]).toEqual(['old', 'gone'])
     await expect(undoAdoption(adoptionRoot)).rejects.toMatchObject({ code: 'ADOPTION_NOT_FOUND' })
+  })
+
+  it('leaves a replacement empty folder alone even if all files have already gone', async () => {
+    const { adoptionRoot } = await adopt(new Map(), put(versionFiles, { 'pages/index.html': 'new' }))
+    fs.renameSync(path.join(target, 'pages'), path.join(root, 'moved'))
+    fs.mkdirSync(path.join(target, 'pages'))
+    expect((await previewUndoAdoption(adoptionRoot)).files).toEqual({ restore: [], remove: [], kept: [], blocked: [] })
+    await undoAdoption(adoptionRoot)
+    expect(listTarget()).toEqual(['pages'])
+  })
+
+  it('checks a created folder again after confirmation and counts only successful removals', async () => {
+    const { adoptionRoot } = await adopt(new Map(), put(versionFiles, { 'css/theme/a.css': 'new', 'pages/index.html': 'new' }))
+    await fs.promises.unlink(path.join(target, 'pages', 'index.html'))
+    const result = await undoAdoption(adoptionRoot, () => {
+      fs.renameSync(path.join(target, 'pages'), path.join(root, 'moved'))
+      fs.mkdirSync(path.join(target, 'pages'))
+      put(target, { 'css/mine': 'customer' })
+    })
+    expect(listTarget()).toEqual(['css', 'css/mine', 'pages'])
+    expect(result).toMatchObject({ restored: 1, removed: 1, removedDirectories: 1, blocked: [] })
+  })
+
+  it('never assumes a directory belongs to a legacy journal with only path names', async () => {
+    const { adoptionRoot, journal } = await adopt(new Map(), put(versionFiles, { 'pages/index.html': 'new' }))
+    fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, directoryIdentities: undefined }))
+    await undoAdoption(adoptionRoot)
+    expect(listTarget()).toEqual(['pages'])
+  })
+
+  it('preserves an empty folder whenever either recorded identity field differs', async () => {
+    const { adoptionRoot, journal } = await adopt(new Map(), put(versionFiles, { 'pages/index.html': 'new' }))
+    fs.unlinkSync(path.join(target, 'pages', 'index.html'))
+    const identity = journal.directoryIdentities!.pages
+    const different = fc.oneof(fc.constant('0'), fc.integer().map(String))
+    await fc.assert(fc.asyncProperty(fc.constantFrom('number', 'createdAt'), different, async (field, value) => {
+      fc.pre(value !== identity[field])
+      const directoryIdentities = { pages: { ...identity, [field]: value } }
+      fs.writeFileSync(path.join(adoptionRoot, 'journal.json'), JSON.stringify({ ...journal, directoryIdentities }))
+      expect(await undoAdoption(adoptionRoot)).toMatchObject({ restored: 0, removedDirectories: 0 })
+      expect(listTarget()).toEqual(['pages'])
+    }), { numRuns: 16 })
+  })
+
+  it('does not claim a folder created by the customer between planning and writing', async () => {
+    const version = put(versionFiles, { 'pages/index.html': 'new' })
+    const adoptionRoot = path.join(root, 'adoptions', 'raced')
+    const plan = await planAdoption({ targetRoot: target, displayName: 'Codex', base: new Map(), version, ledger: emptyLedger })
+    const rename = fs.promises.rename
+    const external = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (String(to) === path.join(adoptionRoot, 'journal.json')) fs.mkdirSync(path.join(target, 'pages'), { recursive: true })
+    })
+    await applyAdoption({
+      adoptionId: 'a', adoptionRoot, targetRoot: target, plan, decisions: keepBoth, ledger: emptyLedger,
+      resolveSource: (file) => path.join(versionFiles, file.path),
+    })
+    external.mockRestore()
+    expect(read('pages/index.html')).toBe('new')
+    await undoAdoption(adoptionRoot)
+    expect(listTarget()).toEqual(['pages'])
   })
 
   it('leaves files alone on undo when they changed again after the write', async () => {
@@ -383,6 +445,30 @@ describe('adopting a version', () => {
       await expect(recoverAdoption(adoptionRoot)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
     }
     expect(read('a')).toBe('new')
+  })
+
+  it('does not extend a confirmed cleanup when the original folder reappears after an interruption', async () => {
+    const base = put(target, { a: 'old', b: 'old' })
+    const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new', 'pages/index.html': 'new' }))
+    const pages = path.join(target, 'pages')
+    const away = path.join(root, 'away')
+    fs.unlinkSync(path.join(pages, 'index.html'))
+    fs.renameSync(pages, away)
+    const record = path.join(adoptionRoot, 'journal.json')
+    const rename = fs.promises.rename
+    let interrupted = ''
+    const cut = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === path.join(target, 'a')) interrupted = fs.readFileSync(record, 'utf8')
+      await rename(from, to)
+    })
+    await undoAdoption(adoptionRoot, ({ files }) => expect(files.removeDirectories).toBeUndefined())
+    cut.mockRestore()
+    fs.writeFileSync(record, interrupted)
+    fs.writeFileSync(path.join(target, 'a'), 'new')
+    fs.renameSync(away, pages)
+    expect(await recoverAdoption(adoptionRoot)).toMatchObject({ restored: 1, removed: 0, removedDirectories: 0, blocked: [] })
+    expect(listTarget()).toEqual(['a', 'b', 'pages'])
+    expect([read('a'), read('b')]).toEqual(['old', 'old'])
   })
 
   it('finishes an undo that lost power halfway', async () => {

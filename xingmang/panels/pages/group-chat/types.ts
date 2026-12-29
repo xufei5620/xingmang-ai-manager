@@ -60,7 +60,7 @@ export interface UndoNotice extends GroupChatNoticeRef {
 export type GroupChatDialog =
   | { kind: 'adopt'; preview: GroupChatAdoptionPreview }
   | { kind: 'confirm-undo'; title: string; preview: GroupChatUndoPreview }
-  | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
+  | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; summary?: string; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
   | { kind: 'delete'; title: string; preview: GroupChatDeletionPreview }
 
 /** 已采用以后，输入框里能换的权限、模型、思考强度。主程序给不出就不传，不显示。 */

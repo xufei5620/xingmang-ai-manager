@@ -199,14 +199,14 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   }
 
   /** 失败、抛错、换了账号都在这里收口；没有结果就是什么都不用再做。 */
-  async function ask<TData>(work: () => Promise<GroupChatOutcome<TData>>, fallback: string, onError?: (code: string) => boolean): Promise<{ readonly data: TData } | undefined> {
+  async function ask<TData>(work: () => Promise<GroupChatOutcome<TData>>, fallback: string, onError?: (code: string) => boolean, current?: () => boolean): Promise<{ readonly data: TData } | undefined> {
     let outcome: GroupChatOutcome<TData> | undefined
     try {
       outcome = await work()
     } catch {
       // 抛出来的原文可能带路径或英文，不给客户看。
     }
-    if (disposed || (!outcome && !fallback)) return undefined
+    if (disposed || (current && !current()) || (!outcome && !fallback)) return undefined
     if (outcome?.ok) return { data: outcome.data }
     if (outcome?.error.code !== 'ACCOUNT_SWITCHED' && !(outcome && onError?.(outcome.error.code))) notify({ text: outcome?.error.customerMessage ?? fallback })
     return undefined
@@ -372,10 +372,14 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
   async function previewUndo(groupId: string): Promise<void> {
     const mine = visit
     const previous = store.getState().dialog
-    const result = await ask(() => domain.previewUndo({ groupId }), '撤销清单读取失败，请重试')
-    const { groups, dialog } = store.getState()
-    const group = groups.find((item) => item.groupId === groupId)
-    if (result && group && mine === visit && dialog === previous) {
+    // 菜单也能撤销没打开的群聊。按发起时的页面和弹窗核对，报错也要先核对。
+    function currentGroup(): GroupChatView | undefined {
+      const { groups, dialog } = store.getState()
+      return mine === visit && dialog === previous ? groups.find((item) => item.groupId === groupId) : undefined
+    }
+    const result = await ask(() => domain.previewUndo({ groupId }), '撤销清单读取失败，请重试', undefined, () => !!currentGroup())
+    const group = currentGroup()
+    if (result && group) {
       set({ dialog: { kind: 'confirm-undo', title: group.title, preview: result.data } })
     }
   }
@@ -399,14 +403,19 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       }
       return
     }
-    const { restored, kept, blocked, group } = result.data
+    const { restored, removed = 0, removedDirectories = 0, kept, blocked, group } = result.data
     place(group)
-    // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
+    const summary = removed || removedDirectories ? [
+      restored > removed && `改回 ${restored - removed} 个文件`,
+      removed > 0 && `删除 ${removed} 个文件`,
+      removedDirectories > 0 && `清理 ${removedDirectories} 个空文件夹`,
+    ].filter(Boolean).join('，') : undefined
     const clean = kept.length === 0 && blocked.length === 0
     const waiting = listUnrestored(group).find((item) => item.earlierFolder === earlierFolder)
-    set({ dialog: clean ? null : { kind: 'undo', groupId, restored, kept, blocked, ...(waiting ? { notice: toUndoNotice(waiting) } : {}) } })
+    set({ dialog: clean ? null : { kind: 'undo', groupId, restored, summary, kept, blocked, ...(waiting ? { notice: toUndoNotice(waiting) } : {}) } })
     if (!clean) return
-    if (restored > 0) notify({ text: notice ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
+    if (summary) notify({ text: notice ? `已${summary}` : `已撤销，${summary}` })
+    else if (restored > 0) notify({ text: notice ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
     else if (!waiting) notify({ text: '没有需要改回的文件' })
     else if (!notice) notify({ text: '上次写入未完成，请先处理页面上方的提示' })
   }
