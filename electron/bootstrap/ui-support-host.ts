@@ -13,7 +13,7 @@ import type { RuntimeLogEntry, RuntimeLogStore } from '../runtime-log'
 import { ensureSafeDataDirectory } from '../safe-local-data'
 import type { ServiceStatus } from '../service-status'
 import type { PackageSite } from '../package-site'
-import type { StaleProxyClearResult } from '../stale-proxy-environment'
+import type { ConfirmStaleProxyClear, StaleProxyClearOutcome } from '../stale-proxy-environment'
 import { createExternalShellLauncher } from '../system-shell'
 
 /**
@@ -37,7 +37,7 @@ export interface UiSupportHost {
   readonly forgetReport: () => void
   readonly fix: (kind: DiagnosticFixKind, onMoved?: (move: SetAsideMove) => void) => Promise<{ fixed: number; machineRemaining: boolean }>
   readonly restoreSetAside: (move: SetAsideMove) => Promise<void>
-  readonly clearStaleProxy: () => Promise<StaleProxyClearResult>
+  readonly clearStaleProxy: (confirm: ConfirmStaleProxyClear) => Promise<StaleProxyClearOutcome>
   readonly readLogs: (limit: number, redactor: BundleRedactor) => Promise<readonly RuntimeLogEntry[]>
   readonly buildFeedbackReport: (describeEntry: (entry: RuntimeLogEntry) => string, knownValues: readonly string[]) => Promise<string>
   readonly openLogFolder: () => Promise<void>
@@ -99,9 +99,9 @@ export function createUiSupportHost(options: UiSupportHostOptions): UiSupportHos
       const { restoreSetAsideFile } = await import('../diagnostic-fixes')
       restoreSetAsideFile(move)
     },
-    async clearStaleProxy() {
+    async clearStaleProxy(confirm) {
       const { clearStaleUserProxyVariables } = await import('../stale-proxy-environment')
-      return clearStaleUserProxyVariables()
+      return clearStaleUserProxyVariables({ confirm })
     },
     readLogs: async (limit, redactor) => (await runtimeLog.snapshot(limit, { excludeDebug: true, redactor })).entries,
     buildFeedbackReport: async (describeEntry, knownValues) => (await runtimeLog.captureFeedbackReport(200, feedbackReportLimit, describeEntry, knownValues)).text,

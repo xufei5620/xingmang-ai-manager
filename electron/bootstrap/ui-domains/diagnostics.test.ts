@@ -8,6 +8,7 @@ import type { DiagnosticItem, DiagnosticsProgress, DiagnosticsReport } from '../
 import type { RuntimeLogEntry } from '../../runtime-log'
 import { createRelayEndpointRoutingSnapshot, sub2ApiSupportServiceUrl, supportServiceUrl } from '../../relay-sites'
 import * as localData from '../../safe-local-data'
+import { clearStaleUserProxyVariables } from '../../stale-proxy-environment'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { DiagnosticsDomainEvent, DiagnosticsDomainService } from '../../ui-bridge/core/diagnostics-contract'
 import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
@@ -44,6 +45,7 @@ function report(items: DiagnosticItem[]): DiagnosticsReport {
 
 const dotenv = item('CODEX_DOTENV', { state: 'warn', summary: '有额外设置', details: { fix: 'set-aside-codex-dotenv' } })
 const overrides = item('PROVIDER_ENVIRONMENT_OVERRIDE', { state: 'fail', details: { fix: 'clear-user-overrides' } })
+const proxy = item('PROXY_ENVIRONMENT', { state: 'warn', details: { fix: 'clear-user-proxy' } })
 
 function logEntry(id: string, overridden: Partial<RuntimeLogEntry> = {}): RuntimeLogEntry {
   return { id, timestamp: `2026-12-26T11:00:0${id}.000Z`, level: 'info', source: 'install', event: 'x', message: `第 ${id} 条`, detail: null, ...overridden }
@@ -249,6 +251,81 @@ describe('diagnostics domain', () => {
     await fixture.service.fixIssue({ issueId: 'provider-environment-override' })
     expect(await fixture.settled()).toEqual({ type: 'action-settled', actionId: expect.any(String), ok: false, canceled: true })
     expect(fixture.support.fix).not.toHaveBeenCalled()
+  })
+
+  it('asks once per proxy repair, leaves a declined issue pending and never sends addresses to the page', async () => {
+    const user = { HTTP_PROXY: 'http://sample:private@127.0.0.1:7890/hidden?value=private', ALL_PROXY: 'socks5://localhost:1080' }
+    const processEnv = { ...user }
+    const cleared: string[] = []
+    const confirm = vi.fn(async () => false)
+    const runCheck = vi.fn(async (options: { onlyCodes?: readonly string[] }) => report(options.onlyCodes ? [item(proxy.code)] : [proxy, dotenv]))
+    const fixture = createFixture({
+      runCheck, confirm,
+      clearStaleProxy: (ask) => clearStaleUserProxyVariables({
+        platform: 'win32', processEnv, confirm: ask, probe: async () => false,
+        run: async (_script, env) => {
+          if (!env.XINGMANG_CLEAR_PROXY) return JSON.stringify({ user, machine: {} })
+          cleared.push(env.XINGMANG_CLEAR_PROXY)
+          return `cleared:${env.XINGMANG_CLEAR_PROXY}`
+        },
+      }),
+    })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'proxy' })
+    const outcome = await fixture.settled()
+    expect(cleared).toEqual([])
+    expect(outcome).toMatchObject({ ok: false, canceled: true })
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('清除以下失效的代理设置'),
+      expect.stringMatching(/当前 Windows 用户[\s\S]*不能撤销[\s\S]*HTTP_PROXY.*127\.0\.0\.1:7890[\s\S]*ALL_PROXY.*localhost:1080/),
+      '清除',
+    )
+    expect(JSON.stringify(confirm.mock.calls)).not.toMatch(/sample|private|hidden|value=/)
+    expect(processEnv).toEqual(user)
+    expect(runCheck).toHaveBeenCalledOnce()
+    const state = await fixture.state()
+    expect(state.fixed).toEqual([])
+    expect(state.issues[0]).toMatchObject({ id: 'proxy', fixable: true, title: '另行设置的本机代理无法连接' })
+    expect(state.issues[0].remedy).toContain('HTTP_PROXY、HTTPS_PROXY、ALL_PROXY')
+    expect(state.issues[0].remedy).toMatch(/当前 Windows 用户.*不能撤销/)
+    expect(state.issues[0].title).not.toContain('系统代理')
+
+    confirm.mockResolvedValue(true)
+    await fixture.service.fixIssue({ issueId: 'proxy' })
+    expect(await fixture.settled(2)).toMatchObject({ ok: true })
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(cleared).toEqual(['HTTP_PROXY;ALL_PROXY'])
+    expect(runCheck).toHaveBeenLastCalledWith({ onlyCodes: ['PROXY_ENVIRONMENT'] })
+    expect((await fixture.state()).fixed).toEqual([{ id: 'proxy', label: '已清除当前用户失效的代理设置', undoable: false }])
+    expect(JSON.stringify(fixture.events)).not.toMatch(/sample|private|hidden|127\.0\.0\.1|localhost/)
+  })
+
+  it('keeps proxy cleanup single-flight and discards a late confirmation after switching accounts', async () => {
+    let resolve!: (agreed: boolean) => void
+    const confirm = vi.fn(() => new Promise<boolean>((done) => { resolve = done }))
+    const fixture = createFixture({
+      confirm, runCheck: async () => report([proxy]),
+      clearStaleProxy: async (ask) => await ask('HTTP_PROXY = localhost:7890')
+        ? { cleared: ['HTTP_PROXY'], machineRemaining: false }
+        : { cleared: [], machineRemaining: false, canceled: true },
+    })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'proxy' })
+    expect(await fixture.service.fixIssue({ issueId: 'proxy' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    expect(confirm).toHaveBeenCalledOnce()
+    fixture.runtime.accountChanged?.({ lease: null, previous: null, userChanged: true })
+    resolve(true)
+    expect(await fixture.settled()).toMatchObject({ ok: false, canceled: true })
+    expect(await fixture.state()).toMatchObject({ issues: [], fixed: [] })
+  })
+
+  it('does not claim to have cleared a setting that was already gone', async () => {
+    const fixture = createFixture({ runCheck: async ({ onlyCodes }) => report(onlyCodes ? [item(proxy.code)] : [proxy]) })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'proxy' })
+    expect(await fixture.settled()).toMatchObject({ ok: false, customerMessage: expect.stringContaining('本次未清除') })
+    expect(fixture.support.confirm).not.toHaveBeenCalled()
+    expect(await fixture.state()).toMatchObject({ issues: [], fixed: [] })
   })
 
   it('refuses a fix or an install the main process did not find itself', async () => {
