@@ -1151,7 +1151,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (hint === null) return null
         assertSameAccount()
         await deps.operations.run('external-clients:launch', [target.tool], window)
-        return done + hint
+        return launched(undefined, hint)
       }
       case 'antigravity': {
         if (target.target === 'cli') {
@@ -1173,7 +1173,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         if (target.kind === 'deepseek-desktop' || (desktop?.supported && desktop.installed)) {
           if (!deps.deepSeekDesktop) throw new Error('无法检测 DeepSeek 桌面端，请重新打开星芒。')
           await deps.deepSeekDesktop.launch(() => !disposed && account.isCurrent())
-          return `已打开 ${agentTools['deepseek-desktop'].name}`
+          return { message: `已打开 ${agentTools['deepseek-desktop'].name}` }
         }
         if (disposed) return null
         if (!deps.openDeepSeekTerminal) throw new Error('无法打开 DeepSeek 命令行版，请重新打开星芒。')
