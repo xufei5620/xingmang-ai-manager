@@ -140,6 +140,30 @@ describe('teamwork on screen', () => {
     expect(listRequests(state)[0].commands['1']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'return', reason: '缺少退款' } })
   })
 
+  it('keeps a denied review open and separates pending notes from older customer text', () => {
+    const denied = task({
+      status: 'needs-decision', phase: 'review', customerNote: '补上日期',
+      decision: { kind: 'review-denied', customerMessage: '检查没有完成。' },
+      reviews: [{ reviewId: 'r', round: 1, reviewerProviderId: 'claude', verdict: 'failed', summary: '检查没有完成。' }],
+    })
+    const ordinary = snapshot({ tasks: [denied] })
+    expect(labels(ordinary)).toEqual(['直接采用', '重新检查', '由 DeepSeek 检查', '跳过此任务'])
+    expect(listRequests(ordinary)[0].commands['0']).toMatchObject({ action: { kind: 'accept' } })
+    const pending = snapshot({ tasks: [{ ...denied, hasPendingNote: true }] })
+    const [{ request, commands }] = listRequests(pending)
+    expect(request.detail).toContain('补充要求')
+    expect(commands['0']).toMatchObject({ action: { kind: 'accept-without-note' } })
+    expect(commands['1']).toMatchObject({ action: { kind: 'resume' } })
+  })
+
+  it('does not promote an immediate restart when another task needs the file', () => {
+    const conflict = task({ status: 'needs-decision', phase: 'work', decision: { kind: 'file-conflict', customerMessage: '请先核对文件。' } })
+    const [{ request, commands }] = listRequests(snapshot({ tasks: [conflict] }))
+    expect(request.actions[0]).toMatchObject({ label: '核对文件后继续', variant: 'plain' })
+    expect(commands['0']).toMatchObject({ action: { kind: 'resume' } })
+    expect(commands['1']).toMatchObject({ action: { kind: 'skip' } })
+  })
+
   it('puts requests away while everything is stopped', () => {
     expect(listRequests(snapshot({ status: 'stopped', approvals: [command], tasks: [task({ status: 'stopped', interruption: interruption() })] }))).toEqual([])
   })

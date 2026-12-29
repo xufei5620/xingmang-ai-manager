@@ -4,7 +4,7 @@ import type { ChatSession } from '../../chat/chat-session'
 import { createObservable } from '../../observable'
 
 interface StartTeamworkOptions {
-  readonly chat: Pick<ChatSession, 'getState' | 'setHomeText'>
+  readonly chat: Pick<ChatSession, 'getState' | 'setHomeText' | 'dropFolder'>
   notify(text: string): void
 }
 
@@ -20,32 +20,36 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
   const creation = createObservable<Creation | null>(null)
   // 开关和重试编号分开记。关掉分工后，即使原稿一字没变，也不能用它推翻客户的选择。
   let homeChoice: boolean | undefined
-  /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话、换了账号才算新的。 */
-  let attempt: { readonly owner: string | null; readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
+  /** 主程序按整份请求认重试。原样再点不重复扣费，换了文件夹或主 AI 设置就另开一组。 */
+  let attempt: { readonly owner: string | null; readonly text: string; readonly settings: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
 
   async function start(teamwork: UiDomainApis['teamwork'], owner: string | null, from: Entrance, coordinator?: string): Promise<string | undefined> {
     if (attempt?.owner === owner && creation.getState()?.phase === 'creating') return undefined
-    const { homeText, providerId: homeId, choices, folderId } = chat.getState()
+    const { homeText, providerId: homeId, choices, folderId, creating, homeMissing } = chat.getState()
+    const text = homeText.trim()
+    if (creating || homeMissing.length > 0 || !text) return undefined
     const providerId = coordinator ?? homeId
     const choice = choices[providerId]
-    if (homeText.trim() === '') return undefined
     if (!choice?.permissionMode) {
       notify('请先选择权限')
       return undefined
     }
-    if (attempt?.text !== homeText || attempt.owner !== owner) attempt = { owner, text: homeText, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
-    const { conversationId, clientRequestId } = attempt
-    const input = {
-      conversationId, clientRequestId, projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode, text: homeText.trim(),
+    const options = {
+      projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode,
       ...(choice.modelId ? { modelId: choice.modelId } : {}), ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
     }
+    const settings = JSON.stringify(options)
+    if (attempt?.owner !== owner || attempt.text !== text || attempt.settings !== settings) {
+      attempt = { owner, text, settings, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
+    }
+    const { conversationId, clientRequestId } = attempt
     const pending = { phase: 'creating', from } as const
     // 这次选择已经用于提交。之后没有再动开关，才按原稿恢复，避免把另写的问题也拿去分工。
     homeChoice = undefined
     creation.setState(() => pending)
     let result: Awaited<ReturnType<typeof teamwork.create>> | undefined
     try {
-      result = await teamwork.create(input)
+      result = await teamwork.create({ conversationId, clientRequestId, text, ...options })
     } catch {
       // 连回话都没收到，不知道主程序收下了没有。手动重试仍用原编号。
     }
@@ -57,12 +61,13 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       if (!current.trim()) chat.setHomeText(homeText)
       const alternate = current.trim() && current !== homeText ? homeText : undefined
       creation.setState(() => ({ phase: 'failed', from, alternate }))
-      notify(result?.error.customerMessage ?? '未能确认是否已开始。再次发送同一内容，不会重复开始')
+      notify(result?.error.customerMessage ?? '未能确认是否已开始。内容、文件夹和 AI 设置不变时，重试不会重复开始')
       return undefined
     }
     attempt = null
-    // 等回复的时候又接着打了字的，留着。
+    // 只清掉这次交出去的字和文件夹，等待期间另写、另选的都留着。
     if (chat.getState().homeText === homeText) chat.setHomeText('')
+    chat.dropFolder(folderId)
     creation.setState(() => ({ phase: 'created', from, conversationId }))
     return conversationId
   }
@@ -75,7 +80,7 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       homeChoice = enabled
     },
     isHomeTeamworkEnabled() {
-      return homeChoice ?? (creation.getState()?.from === 'home' && attempt?.text === chat.getState().homeText)
+      return homeChoice ?? (creation.getState()?.from === 'home' && attempt?.text === chat.getState().homeText.trim())
     },
     swapDraft() {
       const current = creation.getState()

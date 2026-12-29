@@ -197,6 +197,7 @@ function buildTask(team: StoredTeamwork, task: StoredTask): TeamworkTask {
     resultText: ready && !artifact ? task.resultText : undefined,
     executionNotice: describeExecution(task),
     customerNote: task.notes.at(-1) ?? null,
+    hasPendingNote: task.noteWaiting,
     reviews: task.reviews,
     interruption: buildInterruption(team, task),
     decision: task.decision,
