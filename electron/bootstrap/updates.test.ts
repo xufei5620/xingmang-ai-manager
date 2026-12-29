@@ -31,14 +31,14 @@ vi.mock('../update-package-signature', async (importOriginal) => {
   }
 })
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   fixture.packaged = false
   fixture.version = '1.0.0'
   vi.clearAllMocks()
   // 关掉以后可能还有一次写盘没落完，删到一半又冒出一个文件；重试几次，不当成失败。
-  if (fixture.root) fs.rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5 })
+  if (fixture.root) await fs.promises.rm(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 
 describe('Mac release wiring', () => {
