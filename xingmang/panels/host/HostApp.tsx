@@ -56,7 +56,6 @@ import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from '.
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
-import { RequiredUpdate } from './RequiredUpdate'
 import { KnownPricesContext, useAccountPrices } from './settings/billing/known-prices'
 import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
@@ -711,21 +710,14 @@ export function HostApp(props: HostAppProps) {
     /></UnsavedTextProvider></KnownPricesContext>
   )
 
-  // 必须更新和关窗口都跟账号无关，启动、登录和主界面共用。
-  const windowPrompts = (
-    <>
-      {domains && readyDomains.includes('updates') && (
-        <RequiredUpdate appUpdate={appUpdate} updates={domains.updates} dark={hostState.theme === 'dark'} guard={leavingText.guard} onSupport={() => openLink('support')} />
-      )}
-      {domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />}
-    </>
-  )
+  // 没登录时一样能关窗口，三种样子都要放。
+  const closePrompt = domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />
 
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
-  if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={windowPrompts}>{null}</SignedOutShell>
+  if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && <>{settingsDialog}{settingsText.question}</>}{windowPrompts}</>}>
+      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && <>{settingsDialog}{settingsText.question}</>}{closePrompt}</>}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -743,7 +735,7 @@ export function HostApp(props: HostAppProps) {
 
   if (signingInTo !== null && activeBridge) {
     return (
-      <SignedOutShell {...shell} overHero overlays={windowPrompts}>
+      <SignedOutShell {...shell} overHero overlays={closePrompt}>
         <HostLogin
           bridge={activeBridge}
           host={hostState}
@@ -1142,7 +1134,7 @@ export function HostApp(props: HostAppProps) {
           )}
           {pageText.question}
           {settingsText.question}
-          {windowPrompts}
+          {closePrompt}
         </>
       )}
     >
