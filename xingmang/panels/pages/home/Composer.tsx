@@ -214,7 +214,7 @@ export function Composer(props: ComposerProps) {
             )}
             {menu === 'model' && provider && <ModelMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, change.fast !== undefined)} />}
             {menu === 'effort' && provider && <EffortMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, true)} />}
-            {menu === 'permission' && provider && <PermissionMenu provider={provider} selection={props.selection} onChange={(change) => choose(change)} />}
+            {menu === 'permission' && provider && <PermissionMenu provider={provider} selection={props.selection} teamworkEnabled={props.teamworkEnabled} onChange={(change) => choose(change)} />}
             {menu === 'context' && <ContextMenu contextThousands={model?.contextThousands} usedPercent={props.selection.usedPercent} onCompact={onCompact && (() => act(onCompact))} />}
             {menu === 'add' && (
               <AddMenu

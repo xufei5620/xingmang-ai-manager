@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { composerProviders } from '../../fixtures/home'
 import { findSendBlock } from '../../pages/home/composer-state'
 import { createFakeProvider } from '../fake-bridge'
 import { applySelectionChange, diffChoice, emptyChoice, settleChoice, toComposerProvider, toExplicitOptions, toSelection } from './provider-options'
@@ -17,9 +18,35 @@ describe('provider options', () => {
     expect(findSendBlock(withoutAsk, toSelection(withoutAsk, settled, null), [])).toBe('请选择权限后再发送')
   })
 
+  it('distinguishes DeepSeek project commands from edits that still need approval', () => {
+    const deepseek = toComposerProvider(createFakeProvider('dsh', { permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'full-access'], defaultMode: 'ask' } }))
+    expect(deepseek.permissions).toMatchObject([
+      { id: 'ask', name: '每次询问', description: '修改文件和运行命令前需要确认' },
+      { id: 'accept-edits', name: '接受编辑', description: '直接修改项目文件并运行命令，访问项目外的文件时需要确认（仅读取时可能不询问）' },
+      { id: 'full-access', risky: true, description: '可直接读写本机文件和运行命令，无需确认' },
+    ])
+    expect(composerProviders.find(({ id }) => id === 'deepseek')?.permissions).toEqual(deepseek.permissions)
+  })
+
   it('says that Codex changes and deletes project files without asking first', () => {
-    const codex = toComposerProvider(createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask'], defaultMode: 'ask' } } as never))
-    expect(codex.permissions.map(({ description }) => description)).toEqual(['可直接修改和删除项目文件，联网或访问外部文件时需要确认'])
+    const provider = toComposerProvider(createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' } }))
+    expect(provider.permissions).toMatchObject([
+      { id: 'ask', description: '可直接修改和删除项目文件，联网、修改项目外的文件或运行高风险命令通常需要确认。可能读到这台电脑上的其他文件' },
+      { id: 'full-access', risky: true, description: '可直接读写本机文件、运行命令和联网，无需确认' },
+    ])
+    expect(composerProviders.find(({ id }) => id === 'codex')?.permissions).toEqual(provider.permissions)
+  })
+
+  it('keeps command approval specific to Claude edits and distinguishes automatic checks from planning', () => {
+    const provider = toComposerProvider(createFakeProvider('claude', { permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'auto', 'full-access'], defaultMode: 'ask' } }))
+    expect(provider.permissions).toMatchObject([
+      { id: 'ask', description: '修改文件和运行命令前需要确认' },
+      { id: 'accept-edits', description: '自动修改项目内和已授权的文件，修改其他文件或运行命令前需要确认' },
+      { id: 'plan', description: '先制定计划，确认后执行' },
+      { id: 'auto', description: '自动放行低风险操作，拦截高风险操作' },
+      { id: 'full-access', risky: true, description: '可直接读写本机文件和运行命令，提问和计划仍需您确认' },
+    ])
+    expect(composerProviders.find(({ id }) => id === 'claude-code')?.permissions).toEqual(provider.permissions)
   })
 
   it('keeps the permission while Claude Code is planning', () => {

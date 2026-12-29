@@ -184,6 +184,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     request: snapshot.request,
     phase: phases[snapshot.status],
     coordinatorId: snapshot.coordinatorProviderId,
+    permissionMode: snapshot.permissionMode,
     folderLabel: snapshot.folderName,
     reviewEnabled: snapshot.reviewEnabled,
     reviewAvailable: snapshot.reviewAvailable,
