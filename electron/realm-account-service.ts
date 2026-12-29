@@ -606,15 +606,20 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let retrying = false
   async function retryStalled(): Promise<boolean> {
     if (retrying) return false
+    // 旧登录还在本机，但客户正在验证另一个账号。保留重试安排，等客户返回或验证码过期再恢复。
+    if (twoFactor && twoFactor.expiresAt > Date.now()) return false
+    twoFactor = null
+    // 读账号库时也可能开始手动登录，不能把旧重试当成这次登录之后发起的。
+    const epoch = revision
     retrying = true
     try {
       await migrateLegacy()
       const saved = await options.vault.active()
+      if (revision !== epoch || !stalled) return false
       if (!saved) { markStalled(null); return false }
       if (!accepts(savedSite(saved))) { markStalled(null); return false }
       const userId = Number(saved.userId)
       const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
-      const epoch = revision
       const candidate = createHandle(savedSite(saved))
       restoring = owner
       let restored = false
@@ -627,6 +632,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             throw error
           }
         }
+        // 迟到的续期只需在 finally 里保存轮换结果，不能进交接流程叫停当前任务。
+        if (revision !== epoch || !stalled) return false
         return await transition(async () => {
           // 等网络的这段时间里，用户可能已经自己登录、切换或退出：那一次说了算。
           const current = await options.vault.active()
