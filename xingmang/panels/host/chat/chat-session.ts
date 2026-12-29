@@ -122,7 +122,15 @@ export interface ChatSessionState {
   suspendedProject?: StartProject
   /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
   folderMove: { readonly from?: string } | null
-  list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; loadMoreFailed?: boolean; unreadable?: boolean }
+  list: {
+    status: 'loading' | 'failed' | 'ready'
+    items: ReadonlyArray<ChatConversationSummary>
+    /** null 是读完了，undefined 是没有能接着读的对话，下一页从头核对。 */
+    nextCursor: string | null | undefined
+    loadingMore: boolean
+    loadMoreFailed?: boolean
+    unreadable?: boolean
+  }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
   wordsAtRisk: boolean
@@ -213,6 +221,27 @@ function isModelRejection(code: ChatErrorCode | 'NO_ANSWER'): boolean {
 
 function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSummary): number {
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
+}
+
+/** 主程序先数置顶的，不能按画面筛选过或只按时间排的顺序接着读。 */
+function byPageOrder(left: ChatConversationSummary, right: ChatConversationSummary): number {
+  return Number(Boolean(right.pinned)) - Number(Boolean(left.pinned)) || byUpdatedAt(left, right)
+}
+
+/** 取消置顶可能把上一页的末条移到未读内容后面。只从原来读到的位置或更靠前的对话接着读。 */
+function resolveHistoryCursor(page: Pick<ChatSessionState['list'], 'items' | 'nextCursor'>, items: readonly ChatConversationSummary[]) {
+  const { nextCursor } = page
+  if (nextCursor === null || nextCursor === undefined) return nextCursor
+  const boundary = page.items.find(item => item.conversationId === nextCursor)
+  // 正常翻页时末条原样并入，不必逐条比较整份历史的时间。
+  if (!boundary || items.includes(boundary)) return nextCursor
+  let previous: ChatConversationSummary | undefined
+  for (const item of items) {
+    if (byPageOrder(item, boundary) > 0) continue
+    if (item.conversationId === nextCursor) return nextCursor
+    if (!previous || byPageOrder(item, previous) > 0) previous = item
+  }
+  return previous?.conversationId
 }
 
 /** 草稿确认写入后可以靠名称提醒客户重选。建对话、持有工作文件夹或还有待发送的消息时仍不能关。 */
@@ -545,11 +574,13 @@ export function createChatSession(options: ChatSessionOptions) {
     const result = await ask(() => chat.listConversations({ limit: 50 }))
     if (started !== generation || read !== listRead) return
     if (result.ok) {
-      const { items, nextCursor } = result.data
+      // 刷新没成功时仍在用原列表，正在翻的那一页也仍然有效。
+      pageRead.invalidate()
       // 读的这段时间里变过的，以事件为准：读到的那一份可能是变之前的。
       const heard = [...heardWhileListing.values()]
-      const unchanged = items.filter(({ conversationId }) => !heardWhileListing.has(conversationId))
-      update({ list: { status: 'ready', items: [...heard, ...unchanged].sort(byUpdatedAt), nextCursor, loadingMore: false } })
+      const unchanged = result.data.items.filter(({ conversationId }) => !heardWhileListing.has(conversationId))
+      const items = [...heard, ...unchanged].sort(byUpdatedAt)
+      update({ list: { status: 'ready', items, nextCursor: resolveHistoryCursor(result.data, items), loadingMore: false } })
     } else if (result.error.code !== 'ACCOUNT_SWITCHED') {
       store.setState((current) => current.list.status === 'ready' ? current : { ...current, list: { ...current.list, status: 'failed', unreadable: result.error.code === 'CONVERSATION_RECORDS_UNREADABLE' } })
     }
@@ -560,19 +591,20 @@ export function createChatSession(options: ChatSessionOptions) {
     store.setState((current) => {
       if (current.list.status !== 'ready') return current
       const items = [summary, ...current.list.items.filter(({ conversationId }) => conversationId !== summary.conversationId)].sort(byUpdatedAt)
-      return { ...current, list: { ...current.list, items } }
+      const nextCursor = current.list.nextCursor === summary.conversationId ? resolveHistoryCursor(current.list, items) : current.list.nextCursor
+      return { ...current, list: { ...current.list, items, nextCursor } }
     })
   }
 
   function forgetConversation(id: string) {
     heardWhileListing.delete(id)
     const { list } = store.getState()
-    const index = list.items.findIndex(({ conversationId }) => conversationId === id)
-    // 翻页是从“上次读到的最后一段”往后数的。移除的正好是它，主程序就找不到从哪接着读，改从它前面那一段数。
-    const nextCursor = list.nextCursor === id ? list.items[index - 1]?.conversationId ?? null : list.nextCursor
+    const items = list.items.filter(({ conversationId }) => conversationId !== id)
+    const nextCursor = list.nextCursor === id ? resolveHistoryCursor(list, items) : list.nextCursor
     // 正在读的那一份里可能还有它，作废了再读一遍；前面没有别的可以接着数的，也从头读。
-    const reading = list.status === 'loading' || nextCursor !== list.nextCursor && nextCursor === null
+    const reading = list.status === 'loading' || list.nextCursor === id && nextCursor === undefined && !list.loadMoreFailed
     listRead += 1
+    pageRead.invalidate()
     buffers.get(id)?.clear()
     buffers.delete(id)
     loads.delete(id)
@@ -582,7 +614,7 @@ export function createChatSession(options: ChatSessionOptions) {
     store.setState((current) => {
       const conversations = { ...current.conversations }
       delete conversations[id]
-      return { ...current, conversations, list: { ...current.list, nextCursor, loadingMore: false, items: current.list.items.filter(({ conversationId }) => conversationId !== id) } }
+      return { ...current, conversations, list: { ...current.list, nextCursor, loadingMore: false, items } }
     })
     if (reading) void loadList()
   }
@@ -2115,7 +2147,6 @@ export function createChatSession(options: ChatSessionOptions) {
       // 观察器的通知可能已经排队。失败后只认手动重试，旧的重试也不能翻到下一页。
       if (source !== (list.loadMoreFailed ? 'retry' : 'auto')) return
       const started = generation
-      const read = listRead
       const currentPage = pageRead.begin()
       const cursor = list.nextCursor
       update({ list: { ...list, loadingMore: true, loadMoreFailed: false } })
@@ -2124,12 +2155,12 @@ export function createChatSession(options: ChatSessionOptions) {
       if (started !== generation || !currentPage()) return
       store.setState((current) => {
         if (!current.list.loadingMore) return current
-        // 读的这段时间里移除过对话，或者整份重读过：这一页可能还带着移除了的那段，不要。
-        if (read !== listRead) return { ...current, list: { ...current.list, loadingMore: false } }
         if (!result.ok) return { ...current, list: { ...current.list, loadingMore: false, loadMoreFailed: true } }
+        // 请求发出后才取消置顶，主程序可能已按新顺序数过了，不能拿这一页当作读完的依据。
+        if (current.list.nextCursor !== cursor) return { ...current, list: { ...current.list, loadingMore: false } }
         const known = new Set(current.list.items.map(({ conversationId }) => conversationId))
         const items = [...current.list.items, ...result.data.items.filter(({ conversationId }) => !known.has(conversationId))]
-        return { ...current, list: { status: 'ready', items, nextCursor: result.data.nextCursor, loadingMore: false } }
+        return { ...current, list: { status: 'ready', items, nextCursor: resolveHistoryCursor(result.data, items), loadingMore: false } }
       })
     },
 

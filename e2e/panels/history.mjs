@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installPagedHistory() {
+function installPagedHistory(scenario) {
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = data => ({ ok: true, data })
   const quiet = () => () => undefined
@@ -33,13 +33,52 @@ function installPagedHistory() {
       },
     }),
   }
+  if (scenario !== 'search') return
+
+  const chat = window.xingmangUi.chat
+  const listeners = new Set()
+  chat.subscribe = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  window.refreshHistory = () => {
+    const lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    for (const listener of listeners) listener({ type: 'account-scope-reset', sessionRevision: 2, lease })
+  }
+  const records = setup.then(({ createFakeConversation }) => Array.from({ length: 78 }, (_, i) =>
+    createFakeConversation(`talk-${i + 1}`, {
+      title: `订单记录 ${i + 1}`, pinned: i < 49 || i === 77,
+      updatedAt: new Date(Date.UTC(2026, 0, 1) - i * 60_000).toISOString(),
+    })))
+  chat.updateConversation = async ({ conversationId, pinned }) => {
+    const item = (await records).find(row => row.conversationId === conversationId)
+    item.pinned = pinned
+    return ok({ ...item })
+  }
+  chat.listConversations = async ({ cursor, providerId, limit }) => {
+    if (providerId) return ok({ items: [], nextCursor: null, hasMore: false })
+    const failure = { ok: false, error: { code: 'NO_ANSWER', customerMessage: '暂时无法读取' } }
+    if (cursor) {
+      const attempt = window.pagesRead.push(cursor)
+      if (attempt === 2) await new Promise(resolve => { window.finishRetry = resolve })
+      if (attempt <= 2) return failure
+    } else if (window.pagesRead.length) {
+      window.refreshFailed = true
+      return failure
+    }
+    const sorted = [...await records].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt))
+    const start = cursor ? sorted.findIndex(item => item.conversationId === cursor) + 1 : 0
+    const items = sorted.slice(start, start + limit).map(item => ({ ...item }))
+    const hasMore = start + items.length < sorted.length
+    return ok({ items, hasMore, nextCursor: hasMore ? items.at(-1).conversationId : null })
+  }
 }
 
 export default function register({ check, open, visit }) {
   const openHistory = (scenario = '历史对话') => open(scenario, '.history-card')
   const row = (page, title) => page.locator('li.history-row', { hasText: title })
 
-  check('a visible history footer waits for a manual retry after a page fails and resumes paging after success', async (shared) => {
+  async function withPagedHistory(shared, scenario, run) {
     await openHistory()
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     const errors = []
@@ -48,13 +87,22 @@ export default function register({ check, open, visit }) {
       page.setDefaultTimeout(actionTimeoutMs)
       const origin = new URL(shared.url()).origin
       await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installPagedHistory)
+      await page.addInitScript(installPagedHistory, scenario)
       await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
       const pages = page.getByRole('navigation', { name: '页面' })
       const history = pages.getByRole('button', { name: '历史对话' })
       await history.click()
       const retry = page.locator('.history').getByRole('button', { name: '重试', exact: true })
       const calls = () => page.evaluate(() => window.pagesRead)
+      await run({ page, pages, history, retry, calls })
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('a visible history footer waits for a manual retry after a page fails and resumes paging after success', async (shared) => {
+    await withPagedHistory(shared, 'regular', async ({ page, pages, history, retry, calls }) => {
       await page.waitForFunction(() => window.pagesRead.length > 1 || document.querySelector('.history')?.innerText.includes('读取失败'))
       assert.deepEqual(await calls(), ['one'])
       await row(page, '本月订单').waitFor()
@@ -77,10 +125,34 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await calls(), ['one', 'one', 'one', 'two'])
       assert.equal(await page.locator('li.history-row').count(), 3)
       assert.equal(await retry.count(), 0)
-      assert.deepEqual(errors, [])
-    } finally {
-      await page.close()
-    }
+    })
+  })
+
+  check('history search keeps retry after a failed refresh and finds rows passed by an unpinned cursor', async (shared) => {
+    await withPagedHistory(shared, 'search', async ({ page, retry, calls }) => {
+      const search = page.getByLabel('搜索对话')
+      await search.fill('订单记录 78')
+      await retry.waitFor()
+      await row(page, '订单记录 78').hover()
+      await page.getByRole('button', { name: '订单记录 78，更多' }).click()
+      await page.getByRole('menuitem', { name: '取消置顶' }).click()
+      await search.fill('订单记录 64')
+      assert.deepEqual(await calls(), ['talk-78'])
+      await retry.click()
+      await page.waitForFunction(() => Boolean(window.finishRetry))
+      await page.evaluate(() => window.refreshHistory())
+      await page.waitForFunction(() => window.refreshFailed)
+      await page.evaluate(() => window.finishRetry())
+      await page.waitForFunction(() => window.pagesRead.length > 2 || document.querySelector('.history')?.innerText.includes('读取失败'))
+      assert.deepEqual(await calls(), ['talk-78', 'talk-49'])
+      await retry.click()
+      await row(page, '订单记录 64').waitFor()
+      assert.equal(await page.getByText('未找到相关对话').count(), 0)
+      await search.fill('')
+      await row(page, '订单记录 78').waitFor()
+      assert.equal(await page.locator('li.history-row').count(), 78)
+      assert.deepEqual(await calls(), ['talk-78', 'talk-49', 'talk-49'])
+    })
   })
 
   check('history rows open from the whole row and from the keyboard, while the menu does not open the conversation', async (page) => {

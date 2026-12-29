@@ -4069,22 +4069,121 @@ describe('the conversation list', () => {
   })
 
   /** 跟主程序一样翻页：从 `cursor` 那一段往后数，找不到那一段就拒绝。 */
-  async function openPaged(count: number) {
-    const all = Array.from({ length: count }, (_, index) => createFakeConversation(`talk-${index + 1}`, { updatedAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000).toISOString() }))
+  async function openPaged(count: number, pinned: number[] = []) {
+    const all = Array.from({ length: count }, (_, index) => createFakeConversation(`talk-${index + 1}`, {
+      updatedAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000).toISOString(), pinned: pinned.includes(index + 1),
+    }))
     const listConversations = vi.fn(async ({ cursor, limit = 50 }: { cursor?: string; limit?: number } = {}) => {
+      all.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
       const start = cursor === undefined ? 0 : all.findIndex(({ conversationId }) => conversationId === cursor) + 1
       if (cursor !== undefined && start === 0) return uiErr('INVALID_INPUT', '操作未完成，请重试。') as never
       const items = all.slice(start, start + limit)
       const hasMore = start + items.length < all.length
       return uiOk({ items, hasMore, nextCursor: hasMore ? items[items.length - 1].conversationId : null }) as never
     })
-    const opened = await open({ listConversations })
+    const opened = await open({
+      listConversations,
+      updateConversation: async ({ conversationId, pinned }) => {
+        const index = all.findIndex(item => item.conversationId === conversationId)
+        all[index] = { ...all[index], pinned }
+        return uiOk(all[index])
+      },
+    })
     const remove = (id: string) => {
       all.splice(all.findIndex(({ conversationId }) => conversationId === id), 1)
       opened.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId: id })
     }
     return { ...opened, all, listConversations, remove, shown: () => opened.session.getState().list.items.map(({ conversationId }) => conversationId) }
   }
+
+  const pinnedEnds = [...Array.from({ length: 49 }, (_, i) => i + 1), 78]
+
+  it('finds the missing page on retry after the oldest pinned conversation moves past it', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    expect(session.getState().list.nextCursor).toBe('talk-78')
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    await session.pin('talk-78', false)
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(2)
+    expect(shown()).toHaveLength(50)
+    await session.loadMore('retry')
+    expect(shown()).toContain('talk-64')
+    expect(new Set(shown()).size).toBe(78)
+    expect(shown()).toHaveLength(78)
+    expect(session.getState().list.nextCursor).toBeNull()
+  })
+
+  it('keeps a pin change received during the first read when choosing the next page', async () => {
+    const { session, all, emit, shown } = await openPaged(78, pinnedEnds)
+    const refresh = session.reloadList()
+    const updated = { ...all[49], pinned: false }
+    all[49] = updated
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversation: updated })
+    await refresh
+    await session.loadMore()
+    expect(shown()).toContain('talk-64')
+    expect(shown()).toHaveLength(78)
+  })
+
+  it('rejects a late end of history counted from a cursor that moved while paging', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    const read = listConversations.getMockImplementation()!
+    let resume!: () => void
+    listConversations.mockImplementationOnce(async input => {
+      await new Promise<void>(resolve => { resume = resolve })
+      return read(input)
+    })
+    const pending = session.loadMore()
+    await session.pin('talk-78', false)
+    resume()
+    await pending
+    await session.loadMore()
+    expect(shown()).toContain('talk-64')
+    expect(shown()).toHaveLength(78)
+  })
+
+  it('rechecks from the beginning on click when no earlier pinned row remains', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    for (const number of pinnedEnds) await session.pin(`talk-${number}`, false)
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(2)
+    await session.loadMore('retry')
+    await session.loadMore()
+    expect(new Set(shown()).size).toBe(78)
+    expect(shown()).toHaveLength(78)
+  })
+
+  it.each(['refresh', 'retry'])('waits for another click when the same account refresh and retry both fail (%s fails first)', async first => {
+    const { session, listConversations, shown } = await openPaged(78)
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    let failRetry!: () => void
+    let failRefresh!: () => void
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { failRetry = () => reject(new Error('retry')) }))
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { failRefresh = () => reject(new Error('refresh')) }))
+    const retry = session.loadMore('retry')
+    session.signIn('xm:7')
+    if (first === 'refresh') {
+      failRefresh()
+      await settle()
+      failRetry()
+    } else {
+      failRetry()
+      await retry
+      failRefresh()
+    }
+    await retry
+    await settle()
+    await session.loadMore()
+    expect(listConversations.mock.calls.map(([input]) => input?.cursor)).toEqual([undefined, 'talk-50', 'talk-50', undefined])
+    expect(session.getState().list).toMatchObject({ loadingMore: false, loadMoreFailed: true, nextCursor: 'talk-50' })
+    expect(shown()).toHaveLength(50)
+    await session.loadMore('retry')
+    expect(shown()).toHaveLength(78)
+  })
 
   it('keeps the failed page for an explicit retry even if the end stays visible', async () => {
     const { session, all, listConversations, shown } = await openPaged(101)
