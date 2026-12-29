@@ -3,6 +3,9 @@ import type { UiUpdateSnapshot, UpdatesDomainService } from '../../../core/updat
 import type { UiDomainApi } from '../bridge'
 
 export interface AppUpdate {
+  /** 必须更新的弹窗和侧栏共用一次读取、同一个订阅。离开前的确认答完还要核对这一份。 */
+  readonly snapshot: UiUpdateSnapshot | null
+  isCurrent(): boolean
   /** 还没读到时是 null，版本号先不写。 */
   readonly currentVersion: string | null
   /** 下好了、等着重启的那一版。`note` 是重启前要先告诉客户的一句。 */
@@ -46,7 +49,7 @@ export function describeChangedUpdate(version: string, snapshot: UiUpdateSnapsho
 
 /** 左侧栏的“重启更新”和右下角的版本号用同一份。没接通给 null。 */
 export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, options: AppUpdateOptions): AppUpdate {
-  const [snapshot, setSnapshot] = useState<UiUpdateSnapshot | null>(null)
+  const [received, setReceived] = useState<{ source: typeof updates; snapshot: UiUpdateSnapshot } | null>(null)
   /** 最近一次听到的。问话要等客户答，答完时画面上那一份可能已经旧了。 */
   const heardLast = useRef<UiUpdateSnapshot | null>(null)
   /** 从左侧栏点了“重启更新”、还没有结果的那一版。 */
@@ -60,7 +63,7 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
     let heard = false
     function follow(next: UiUpdateSnapshot): void {
       heardLast.current = next
-      setSnapshot(next)
+      setReceived({ source: updates, snapshot: next })
       if (asked.current === null) return
       const outcome = readInstallOutcome(asked.current, next)
       if (outcome === 'waiting') return
@@ -80,6 +83,7 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
     void updates.getState().then((result) => { if (current && !heard && result.ok) follow(result.data) }).catch(() => undefined)
     return () => {
       current = false
+      heardLast.current = null
       unsubscribe()
     }
   }, [updates])
@@ -98,6 +102,13 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
       .catch(() => refuse('暂时无法重启更新，请稍后再试'))
   }
 
-  const known = updates ? snapshot : null
-  return { currentVersion: known?.currentVersion ?? null, ready: readReadyUpdate(known), install }
+  // 登录切换后新接口可能读不到状态，不能让旧接口最后一次的「必须更新」把窗口一直挡住。
+  const known = updates && received?.source === updates ? received.snapshot : null
+  return {
+    snapshot: known,
+    isCurrent: () => known !== null && heardLast.current === known,
+    currentVersion: known?.currentVersion ?? null,
+    ready: readReadyUpdate(known),
+    install,
+  }
 }
