@@ -39,7 +39,7 @@ export interface MailHeader {
 export type OpenMailSocket = (host: string) => Duplex
 
 const MAX_LINE_BYTES = 256 * 1024
-const MAX_TEXT_BYTES = 256 * 1024
+export const MAX_TEXT_BYTES = 256 * 1024
 const MAX_HEADER_BYTES = 16 * 1024
 // 服务器不理会要求的长度、一直往外灌时的界线。
 const MAX_LITERAL_BYTES = 512 * 1024
@@ -148,7 +148,7 @@ export interface ReadOnlyMailSession {
   fetchHeaders(uids: readonly number[]): Promise<readonly MailHeader[]>
   fetchSenders(uids: readonly number[]): Promise<readonly Pick<MailHeader, 'receivedAt' | 'header'>[]>
   /** null 表示没拿到这一段。合法的空正文仍返回零字节。 */
-  fetchText(uid: number, part: MailTextPart): Promise<{ readonly bytes: Buffer; readonly truncated: boolean } | null>
+  fetchText(uid: number, part: MailTextPart, limit?: number): Promise<{ readonly bytes: Buffer; readonly truncated: boolean } | null>
   close(): void
 }
 
@@ -251,7 +251,7 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
   }
 
   /** 只收问过的那几封，别的当没看见。 */
-  async function fetchItems(uids: readonly number[], items: string, part?: MailTextPart): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
+  async function fetchItems(uids: readonly number[], items: string, part?: MailTextPart, limit = MAX_TEXT_BYTES): Promise<ReadonlyMap<number, ReadonlyMap<string, ImapValue>>> {
     const wanted = new Set(uids)
     const found = new Map<number, ReadonlyMap<string, ImapValue>>()
     const { ok, text, untagged } = await run('UID FETCH', `${uidSet(uids)} (${items})`)
@@ -283,7 +283,7 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       if (part) {
         const body = fields.get(`BODY[${part.section}]`)
         if (typeof body !== 'string' && !Buffer.isBuffer(body)) continue
-        if (body.length < Math.min(part.size, MAX_TEXT_BYTES) || body.length > part.size) continue
+        if (body.length < Math.min(part.size, limit) || body.length > part.size) continue
       } else if (items.includes('BODY.PEEK[HEADER')) {
         if (fields.get('BODY[HEADER]') == null || (items.includes('BODYSTRUCTURE') && !isImapList(fields.get('BODYSTRUCTURE')))) continue
       } else if (fields.get('INTERNALDATE') == null) continue
@@ -329,9 +329,13 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       async searchSince(date) {
         const day = `${date.getUTCDate()}-${monthNames[date.getUTCMonth()]}-${date.getUTCFullYear()}`
         const uids = new Set<number>()
-        for (const { text } of await runOrFail('UID SEARCH', `SINCE ${day}`)) {
-          const numbers = /^\* SEARCH((?: \d{1,10})*)\s*$/i.exec(text)?.[1].trim()
-          for (const value of numbers ? numbers.split(' ') : []) uids.add(Number(value))
+        for (const { text, segments } of await runOrFail('UID SEARCH', `SINCE ${day}`)) {
+          const prefix = /^\* +SEARCH +/i.exec(text)
+          if (!prefix || segments.length !== 1) continue
+          // 有的邮箱用多个空格分隔。先核对整行，避免把损坏的编号拆成几个有效 UID。
+          const numbers = text.slice(prefix[0].length).trimEnd().split(/ +/)
+          if (!numbers.every((value) => /^\d{1,10}$/.test(value))) continue
+          for (const value of numbers) uids.add(Number(value))
         }
         return [...uids].filter((uid) => uid > 0).sort((left, right) => right - left)
       },
@@ -353,13 +357,14 @@ export async function openMailSession(options: OpenMailSessionOptions): Promise<
       fetchSenders(uids) {
         return fetchBatches(uids, 100, 'UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)]<0.2048>', (_uid, fields) => ({ receivedAt: parseInternalDate(imapText(fields.get('INTERNALDATE'))), header: toBuffer(fields.get('BODY[HEADER]')) ?? Buffer.alloc(0) }))
       },
-      async fetchText(uid, part) {
+      async fetchText(uid, part, limit = MAX_TEXT_BYTES) {
+        if (!Number.isSafeInteger(limit) || limit <= 0 || limit > MAX_TEXT_BYTES) throw new ImapProtocolError()
         if (!/^\d{1,3}(\.\d{1,3}){0,40}$/.test(part.section)) throw new ImapProtocolError()
-        const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${MAX_TEXT_BYTES}>`, part)
+        const fields = await fetchItems([uid], `UID BODY.PEEK[${part.section}]<0.${limit}>`, part, limit)
         const bytes = toBuffer(fields.get(uid)?.get(`BODY[${part.section}]`))
         if (!bytes) return null
         // fetchItems 已核对字节数。刚好取全时仍要严格检查末尾的编码。
-        return { bytes: bytes.subarray(0, MAX_TEXT_BYTES), truncated: part.size > MAX_TEXT_BYTES }
+        return { bytes: bytes.subarray(0, limit), truncated: part.size > limit }
       },
       close() {
         if (!closed) socket.write('X0 LOGOUT\r\n')

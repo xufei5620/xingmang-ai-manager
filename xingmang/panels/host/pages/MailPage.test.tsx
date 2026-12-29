@@ -4,7 +4,7 @@ import { APP_CENTER_DISPLAY_NAMES } from '../../../core/app-center-contract'
 import type { MailAppState, MailEvent, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailState, miaTranslation, sampleDraft, todayReport } from '../../fixtures/mail'
 import { describeDisclosure } from '../../pages/mail/mail-view'
-import type { ToastMessage } from '../../ui/Toast'
+import { createToastQueue, type ToastLine, type ToastMessage } from '../../ui/Toast'
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
 import { createInitialHostState, type HostUiState } from '../host-state'
@@ -22,6 +22,8 @@ function fail(code: string, customerMessage: string) {
 const reportId = mailState.reports[0]!.reportId
 const report: MailReport = { ...todayReport, reportId }
 const ref = { reportId, mailId: 'chen' }
+const quoteReminder = { reminderId: 'chen', summary: '报价', dueDate: '2027-01-02', mail: ref }
+const photoReminder = { ...quoteReminder, reminderId: 'mia', summary: '照片', mail: { reportId, mailId: 'mia' } }
 const remaining = { ...mailState, mailboxes: mailState.mailboxes.filter(({ mailboxId }) => mailboxId !== 'box-qq') }
 const cleaned = { ...report, items: report.items.filter(({ mailboxId }) => mailboxId !== 'box-qq') }
 
@@ -53,13 +55,23 @@ function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } =
     return () => { listener = null }
   }
   const toasts: ToastMessage[] = []
-  const shownReminders = new Set<string>()
+  let visible: ToastLine['shown']
+  const queue = createToastQueue((message) => { visible = message })
   const readClipboard = vi.fn(async () => 'abcdefghijklmnop')
   const openRecharge = vi.fn()
-  const controller = createMailController({ api: { ...api, subscribe } as unknown as MailApi, memory, shownReminders, pasteKeys: 'Ctrl+V', readClipboard, writeClipboard: async () => undefined, notify: (message) => { toasts.push(message) }, openRecharge })
+  const leave = vi.fn((open: () => void) => open())
+  const controller = createMailController({
+    api: { ...api, subscribe } as unknown as MailApi, memory, leave, pasteKeys: 'Ctrl+V', readClipboard, writeClipboard: async () => undefined,
+    notify: (message) => { toasts.push(message); queue.show(message) }, openRecharge,
+  })
   const stop = controller.start()
   return {
-    controller, memory, toasts, readClipboard, stop,
+    controller, memory, toasts, readClipboard, stop, leave,
+    dismiss() {
+      const message = visible
+      if (message) queue.dismiss(message.key)
+      return message
+    },
     inputsOf: (name: keyof MailApi) => calls.filter((call) => call.name === name).map(({ input }) => input),
     get listening() { return listener !== null },
     hear(event: MailEvent) { listener?.(event) },
@@ -606,6 +618,118 @@ describe('mail controller', () => {
     expect(fixture.toasts.map(({ text }) => text)).toEqual(['报价，1 月 2 日到期', '报价，1 月 2 日到期。原汇报已清理，请到邮箱中查看'])
     fixture.toasts[0]!.onAction?.()
     expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', ...ref })
+  })
+
+  it('shows each due mail in order even when the summaries match and a live reminder follows the snapshot', async () => {
+    const sameSummary = { ...photoReminder, summary: quoteReminder.summary }
+    const fixture = createFixture({}, { ...mailState, reminders: [quoteReminder, sameSummary] })
+    await fixture.settle()
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: sameSummary })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: { ...quoteReminder, reminderId: 'old', mail: null } })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: { ...quoteReminder, reminderId: 'rent', mail: { reportId, mailId: 'rent' } } })
+    for (const mail of [quoteReminder.mail, sameSummary.mail]) {
+      const shown = fixture.dismiss()
+      expect(shown?.actionLabel).toBe('查看')
+      shown?.onAction?.()
+      expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', ...mail })
+    }
+    expect(fixture.dismiss()?.text).toContain('原汇报已清理')
+    fixture.dismiss()?.onAction?.()
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', reportId, mailId: 'rent' })
+    expect(fixture.dismiss()).toBeUndefined()
+    fixture.stop()
+  })
+
+  it('withdraws displayed and queued reminders on disconnect and accepts the same mail on reconnection', async () => {
+    const fixture = createFixture({ disconnectMailbox: async () => ok(remaining) })
+    await fixture.settle()
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: { ...quoteReminder, reminderId: 'old', mail: null } })
+    await fixture.controller.actions.disconnect('box-qq')
+    expect(fixture.dismiss()).toBeUndefined()
+    fixture.hear({ type: 'state', sessionRevision: 1, state: mailState })
+    fixture.toasts[0]!.onAction?.()
+    expect(fixture.controller.getSnapshot().view).toMatchObject({ mailId: null })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    expect(fixture.dismiss()?.text).toBe('报价，1 月 2 日到期')
+    fixture.stop()
+  })
+
+  it('waits for the unsaved text guard before opening mail and rechecks the session after confirmation', async () => {
+    const fixture = createFixture({}, { ...mailState, reminders: [quoteReminder, photoReminder] })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'settings' })
+    fixture.leave.mockImplementation(() => undefined)
+    fixture.dismiss()?.onAction?.()
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'settings' })
+    expect(fixture.leave).toHaveBeenCalledTimes(1)
+    fixture.leave.mock.calls[0]![0]()
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', ...ref })
+    fixture.dismiss()?.onAction?.()
+    expect(fixture.leave).toHaveBeenCalledTimes(2)
+    expect(fixture.controller.getSnapshot().view).toEqual({ screen: 'report', ...ref })
+    fixture.stop()
+    fixture.leave.mock.calls[1]![0]()
+    expect(fixture.memory.view).toEqual({ screen: 'report', ...ref })
+  })
+
+  it('forgets a previously dismissed mail when a disconnect is confirmed by the state event', async () => {
+    const fixture = createFixture({}, { ...mailState, reminders: [quoteReminder] })
+    await fixture.settle()
+    fixture.dismiss()
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...remaining, cleanupNotice: '请重试清理' } })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: mailState })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    expect(fixture.dismiss()?.text).toBe('报价，1 月 2 日到期')
+    fixture.stop()
+  })
+
+  it('ignores late reminders after the last mailbox disconnects or the session ends', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, enabled: false, mailboxes: [], reports: [] } })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    expect(fixture.toasts).toEqual([])
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, reminders: [quoteReminder] } })
+    expect(fixture.toasts).toHaveLength(1)
+    fixture.stop()
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    expect(fixture.dismiss()).toBeUndefined()
+    expect(fixture.toasts).toHaveLength(1)
+  })
+
+  it('hides reminders until the status of a lost disconnect is confirmed', async () => {
+    const state = { ...mailState, reminders: [quoteReminder] }
+    const fixture = createFixture({
+      disconnectMailbox: async () => { throw new Error('lost') },
+      getState: vi.fn().mockResolvedValueOnce(ok(state)).mockRejectedValueOnce(new Error('lost')).mockResolvedValue(ok(state)),
+    })
+    await fixture.settle()
+    await fixture.controller.actions.disconnect('box-qq')
+    expect(fixture.dismiss()).toBeUndefined()
+    fixture.controller.reloadState()
+    await fixture.settle()
+    expect(fixture.dismiss()?.text).toBe('报价，1 月 2 日到期')
+    fixture.stop()
+  })
+
+  it('keeps dismissed reminders per account and restores unshown ones after leaving the page', async () => {
+    const state = { ...mailState, reminders: [quoteReminder, photoReminder] }
+    const fixture = createFixture({}, state)
+    await fixture.settle()
+    fixture.dismiss()
+    fixture.stop()
+    expect(fixture.dismiss()).toBeUndefined()
+    fixture.toasts[1]!.onAction?.()
+    expect(fixture.memory.view).toMatchObject({ mailId: null })
+    const reopened = createFixture({}, state, fixture.memory)
+    await reopened.settle()
+    expect(reopened.toasts.map(({ text }) => text)).toEqual(['照片，1 月 2 日到期'])
+    reopened.stop()
+    const another = createFixture({}, state)
+    await another.settle()
+    expect(another.toasts).toHaveLength(2)
+    another.stop()
   })
 })
 

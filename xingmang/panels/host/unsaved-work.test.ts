@@ -17,6 +17,25 @@ function createSource(count: number) {
 }
 
 describe('unsaved work', () => {
+  it('tracks mail text for one account independently of canvas and support drafts', () => {
+    const work = unsavedWorkOf({})
+    const changed = vi.fn()
+    work.subscribe(changed)
+    const releaseReply = work.trackMailDraft()
+    const releaseKeyword = work.trackMailDraft()
+    expect(work.mailDraft).toBe(true)
+    expect(work.count()).toBe(0)
+    expect(unsavedWorkOf({}).mailDraft).toBe(false)
+    work.setSupportDraft('screenshot')
+    releaseKeyword()
+    releaseKeyword()
+    expect(work.mailDraft).toBe(true)
+    releaseReply()
+    expect(work.mailDraft).toBe(false)
+    expect(work.supportDraft).toBe('screenshot')
+    expect(changed).toHaveBeenCalledTimes(3)
+  })
+
   it('belongs to one signed-in person and adds up what every page reported', () => {
     const scope = {}
     const work = unsavedWorkOf(scope)

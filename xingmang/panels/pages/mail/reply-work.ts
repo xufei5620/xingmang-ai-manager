@@ -6,9 +6,17 @@ export type DraftPiece =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'blank'; readonly blankId: string; readonly blank: MailBlankKind; readonly label: string; readonly value: string }
 
+interface ReadyDraft {
+  readonly status: 'ready'
+  readonly pieces: ReadonlyArray<DraftPiece>
+  readonly chineseMeaning: string | null
+  /** 只记有手改的那几份。切换草稿、看另一封信后回来仍能认出原稿。 */
+  readonly editedFrom?: ReadonlyArray<DraftPiece>
+}
+
 export type DraftState =
   | { readonly status: 'writing' }
-  | { readonly status: 'ready'; readonly pieces: ReadonlyArray<DraftPiece>; readonly chineseMeaning: string | null }
+  | ReadyDraft
   | { readonly status: 'failed'; readonly error: string }
 
 export interface ReplyWork {
@@ -30,8 +38,19 @@ export function requestedDraft(work: ReplyWork): DraftState | undefined {
   return work.requested === undefined ? undefined : work.drafts[work.requested]
 }
 
-export function readyDraft(draft: MailReplyDraft): DraftState {
+export function readyDraft(draft: MailReplyDraft): ReadyDraft {
   return { status: 'ready', pieces: toDraftPieces(draft), chineseMeaning: draft.chineseMeaning }
+}
+
+export function editDraft(draft: ReadyDraft, pieces: ReadonlyArray<DraftPiece>): ReadyDraft {
+  const original = draft.editedFrom ?? draft.pieces
+  // 不能只比复制出来的字。整段删掉，和留着一个没填的空，复制出来一样。
+  const restored = pieces.length === original.length && pieces.every((piece, index) => {
+    const before = original[index]
+    return piece.kind === 'text' ? before?.kind === 'text' && piece.text === before.text
+      : before?.kind === 'blank' && piece.blankId === before.blankId && piece.value === before.value
+  })
+  return restored ? { status: 'ready', pieces: original, chineseMeaning: draft.chineseMeaning } : { ...draft, pieces, editedFrom: original }
 }
 
 /** 只收这封信的存稿。要求里的重复空格和生成时一样只算一个。 */
