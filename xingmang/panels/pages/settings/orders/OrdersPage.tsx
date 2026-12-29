@@ -11,7 +11,7 @@ import { defaultOrdersFilter, isOrdersFiltered, orderKindLabels, orderStatuses, 
 
 export type OrdersData =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; message?: string }
   /** recentOnly：订单太多没读完，只有最近这么多笔。total 和 summary 算的是符合筛选条件的全部，orders 只是这一页。 */
   | { status: 'ready'; orders: ReadonlyArray<OrderRecord>; total: number; summary: OrdersSummary; hasAny: boolean; recentOnly?: number }
 
@@ -81,7 +81,7 @@ export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [],
         <span>{ready && `已支付 ${ready.summary.paidCount} 笔，共 ${ready.total} 笔订单${ready.recentOnly ? `（仅统计最近 ${ready.recentOnly} 笔）` : ''}`}{filtered && <Button variant="quiet" onClick={clear}>清除筛选</Button>}</span>
       </div>
       {data.status === 'loading' && <RecordsSkeleton rows={8} />}
-      {data.status === 'failed' && <RecordsFailed onRetry={onRetry} />}
+      {data.status === 'failed' && <RecordsFailed message={data.message} onRetry={onRetry} />}
       {ready?.total === 0 && <EmptyRecords title="没有符合条件的订单">{filtered && <Button onClick={clear}>清除筛选</Button>}</EmptyRecords>}
       {ready && ready.total > 0 && (
         <>

@@ -1,4 +1,4 @@
-import { Fragment, memo, useMemo, type ReactNode } from 'react'
+import { Fragment, memo, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import type { ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
@@ -90,6 +90,8 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
   turnId: string
   messages: ReadonlyArray<ChatMessageRecord>
   active: boolean
+  /** 等客户确认或正在停止时，这一轮仍然活动，但不该提示回答中断。 */
+  responding?: boolean
   /** 只有最后一轮给“继续”“重试”这些按钮，前面的只留文字。 */
   latest: boolean
   lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'>
@@ -110,13 +112,25 @@ function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: b
   return <div className="conversation-stopped"><span>已停止</span>{latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}</div>
 }
 
+/** 只看正在写的正文；客户打字或对话重读了同一份内容，都不能把这 30 秒往后推。 */
+function StalledReplyHint({ text }: { text: string }) {
+  const [stalled, setStalled] = useState(false)
+  useLayoutEffect(() => {
+    setStalled(false)
+    const timer = window.setTimeout(() => setStalled(true), 30_000)
+    return () => window.clearTimeout(timer)
+  }, [text])
+  return stalled ? <div className="conversation-step-row waiting" role="status"><Icon name="circle-alert" size={16} />还没收到新内容，网络可能断了</div> : null
+}
+
 function TurnContent(props: TurnViewProps) {
   const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, questions, actions, providerName } = props
   const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
-  const idle = active && !waiting && !isMoving(items.at(-1))
+  const last = items.at(-1)
+  const idle = active && !waiting && !isMoving(last)
   const unanswered = items.some((item) => item.type === 'question' && item.entry.result.kind === 'unanswered' && isReopenable(item.entry))
   // 答过的记录靠右，把 AI 的话分成前后几段。
   const parts = splitAtRecords(items)
@@ -144,6 +158,7 @@ function TurnContent(props: TurnViewProps) {
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
           {idle && <Shimmer>正在处理</Shimmer>}
+          {props.responding && !waiting && !waitingSubagent && last?.type === 'text' && last.streaming && <StalledReplyHint key={last.key} text={last.text} />}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 主动停止时提问卡已有按钮。意外中断仍需说明原因和重试风险。 */}
           {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer

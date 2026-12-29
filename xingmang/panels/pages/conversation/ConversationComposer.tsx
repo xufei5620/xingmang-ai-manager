@@ -4,7 +4,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
-import { pasteFiles, type ComposerProps } from '../home/Composer'
+import { ComposerNotice, pasteFiles, type ComposerProps } from '../home/Composer'
 import { MissingNotice } from '../home/MissingNotice'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip } from '../home/composer-state'
@@ -137,7 +137,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
       )}
       <textarea ref={props.textareaRef} rows={1} value={props.text} placeholder={prompt} aria-label={prompt} onChange={(event) => props.onTextChange(event.target.value)} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, props.onPasteFiles)} />
       <MissingNotice missing={props.missing} />
-      {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
+      {notice && <ComposerNotice notice={notice} blocked={sendBlock !== undefined} onReloadModels={props.onReloadModels} />}
       <div className="conversation-composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider.permissions.length > 0 && (

@@ -1,5 +1,7 @@
 import type { ComposerProps } from '../../pages/home/Composer'
+import type { ComposerProvider } from '../../pages/home/types'
 import type { ChatContextUsage } from '../../../core/index'
+import type { ChatSession, ChatSessionState } from './chat-session'
 
 function doNothing() {}
 
@@ -25,4 +27,12 @@ export const unfinishedComposerProps: UnfinishedProps = {
 
 export function usedPercentOf(usage: ChatContextUsage | undefined): number | null {
   return usage?.status === 'known' ? Math.min(100, Math.max(0, Math.round(usage.percentage))) : null
+}
+
+/** 整份清单有回话，不代表选中的这家也读到了模型。重读只取清单，不接着发送。 */
+export function modelReadStatus(catalog: ChatSessionState['catalog'], provider: ComposerProvider, chat: ChatSession) {
+  if (catalog === 'loading') return { block: '正在读取可用的 AI' }
+  const block = catalog === 'failed' ? '暂时无法读取模型，请检查网络后重试。'
+    : provider.installable ? undefined : provider.modelReadFailure
+  return { block, reload: block ? chat.reloadCatalog : undefined }
 }

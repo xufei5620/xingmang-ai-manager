@@ -51,7 +51,8 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   showStoppedInitially?: boolean
   onExpandedGroupsChange?(next: AccessKeyExpandedGroups): void
   modelScopes: ReadonlyArray<KeyModelScope> | null
-  /** 点了新建才去读可选的模型。 */
+  scopeFailure?: string
+  /** 打开新建或在弹窗里重试时，仅读取可选的模型。 */
   onOpenNew?(): void
   onReload(): void
   /** 成功时回新建的那一个，接着显示怎么用。 */
@@ -266,7 +267,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
   }
 
   function renderKeys() {
-    if (props.loadFailure) return <div className="settings-card settings-keys-empty"><b>加载失败</b><span role="alert">{props.loadFailure}</span><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button></div>
+    if (props.loadFailure !== undefined) return <div className="settings-card settings-keys-empty"><b role="alert">{props.loadFailure || '暂时无法读取 API Key，请稍后重试'}</b><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button></div>
     if (!keys) return <div className="settings-card settings-keys-empty" role="status"><span>正在读取</span></div>
     if (keys.length === 0) return <div className="settings-card settings-keys-empty"><img src={emptyBird} height={96} alt="" /><b>暂无 API Key</b><span>用于在其他软件中使用当前账号</span></div>
     return <GroupedKeys keys={keys} renderKey={renderKey} note={props.note} expandedGroups={props.expandedGroups} onExpandedGroupsChange={props.onExpandedGroupsChange} showStoppedInitially={props.showStoppedInitially} />
@@ -375,7 +376,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
           onClose={() => setDialog(undefined)}
         />
       )}
-      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
+      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} scopeFailure={props.scopeFailure} onReloadScopes={props.onOpenNew} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
     </SettingsPage>
   )
 }

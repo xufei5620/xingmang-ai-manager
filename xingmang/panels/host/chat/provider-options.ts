@@ -115,6 +115,9 @@ export function toComposerProvider(option: ChatProviderOption): ComposerProvider
     effortsByModel: Object.fromEntries(option.models.map((model) => [model.id, (model.supportsReasoningEffort ? model.reasoningEfforts ?? [] : []).map(toEffort)])),
     permissions: option.permissionSupport.supported ? buildPermissionOptions(option.id, option.permissionSupport.modes, supportsPlan(option)) : [],
     ...(option.availability === 'ready' ? {} : { stateLabel: stateLabels[option.availability] ?? '暂不可用', unavailable: true }),
+    ...(option.availability === 'unavailable' && !models.length && {
+      modelReadFailure: `${option.displayName} 模型读取失败，${option.unavailableReason || '请检查网络后重试。'}`,
+    }),
     ...(option.availability === 'not-installed' ? { installable: true } : {}),
     ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
     ...(option.skillSupport.supported ? { usesSkills: { max: option.skillSupport.maxSkillsPerMessage } } : {}),

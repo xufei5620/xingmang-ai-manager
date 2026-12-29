@@ -1,30 +1,35 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { BillingDomainService, TopupOrder } from '../../../../core/billing-contract'
-import { settle } from '../use-loaded'
+import { useLatestRequest } from '../../latest-request'
+import { settle, type Loaded } from '../use-loaded'
 import { findOlderOrders } from './orders-source'
 
 const typingPauseMs = 500
-const noOrders: readonly TopupOrder[] = []
+const idle: Loaded<readonly TopupOrder[]> = { status: 'ready', value: [] }
 
 /** 停下打字以后才按单号问一次站点。wanted 是 null 就不问。 */
-export function useOlderOrders(billing: BillingDomainService, wanted: string | null, onFailed: (message: string) => void): { readonly orders: readonly TopupOrder[]; readonly searching: boolean } {
-  const [found, setFound] = useState<{ readonly tradeNo: string; readonly orders: readonly TopupOrder[] } | null>(null)
+export function useOlderOrders(billing: BillingDomainService, wanted: string | null) {
+  // 清空再搜同一个单号也是新的一次，不能把上一次的失败当成这一次的结果。
+  const query = useMemo(() => wanted === null ? null : { billing, wanted }, [billing, wanted])
+  const [answer, setAnswer] = useState<{ query: NonNullable<typeof query>; data: Loaded<readonly TopupOrder[]> } | null>(null)
+  const latest = useLatestRequest()
+  const search = useCallback(() => {
+    if (!query) return
+    const current = latest.begin()
+    setAnswer(null)
+    void settle(() => findOlderOrders(query.billing, query.wanted)).then((result) => {
+      if (!current()) return
+      setAnswer({ query, data: result.ok ? { status: 'ready', value: result.data } : { status: 'failed', message: result.error.customerMessage } })
+    })
+  }, [latest, query])
   useEffect(() => {
-    if (wanted === null) return undefined
-    let current = true
-    const timer = setTimeout(() => {
-      void settle(() => findOlderOrders(billing, wanted)).then((result) => {
-        if (!current) return
-        setFound({ tradeNo: wanted, orders: result.ok ? result.data : noOrders })
-        if (!result.ok) onFailed(result.error.customerMessage)
-      })
-    }, typingPauseMs)
+    if (!query) return undefined
+    const timer = setTimeout(search, typingPauseMs)
     return () => {
-      current = false
+      latest.invalidate()
       clearTimeout(timer)
     }
-    // onFailed 每次画都是新的，只在换了单号时重新问。
-  }, [billing, wanted])
-  const answered = wanted !== null && found?.tradeNo === wanted
-  return { orders: answered ? found.orders : noOrders, searching: wanted !== null && !answered }
+  }, [latest, query, search])
+  const data: Loaded<readonly TopupOrder[]> = !query ? idle : answer?.query === query ? answer.data : { status: 'loading' }
+  return { data, retry: search }
 }

@@ -368,6 +368,7 @@ export function ConversationPage(props: ConversationPageProps) {
               messages={messages}
               {...identity}
               active={detail.activeTurnId === turnId && (running || request !== undefined)}
+              responding={detail.activeTurnId === turnId && detail.runState === 'running'}
               latest={latest}
               lastStop={latest ? lastStop : undefined}
               waiting={request?.turnId !== turnId ? undefined : waitingKinds[request.kind]}
