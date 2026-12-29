@@ -329,8 +329,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   /** 同一个点击编号已经登记过：直接交回那一轮，不再读图、不再问型号。 */
-  async function startedBefore(account: Account, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn | null> {
-    return (await generation.list(account, place, projectId, true)).find((turn) => turn.turnId === turnId) ?? null
+  async function startedBefore(account: Account, turnId: string, place: CanvasTurnPlace, projectId: string | null, startNew = false): Promise<CanvasTurn | null> {
+    return (await generation.list(account, place, projectId, { turnId, startNew: startNew === true })).find((turn) => turn.turnId === turnId) ?? null
   }
 
   async function importClassic(account: Account, classicId: string): Promise<CanvasClassicImportResult> {
@@ -664,7 +664,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     generateImages: (input) => registerImages(input.projectId, async (account) => {
       const { clientRequestId, projectId, prompt, count, referenceAssetIds } = input
       const place = projectId ? 'board' : 'image'
-      const before = await startedBefore(account, clientRequestId, place, projectId ?? null)
+      const before = await startedBefore(account, clientRequestId, place, projectId ?? null, input.startNew)
       if (before) return before
       if (projectId) await boards.open(account.folder, projectId)
       const model = await requireModel(account, input.modelId, referenceAssetIds.length ? 'edit' : 'image')
@@ -684,7 +684,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     editImage: (input) => write('edit', async (account) => {
       const { clientRequestId, assetId, recipe, count } = input
-      const before = await startedBefore(account, clientRequestId, 'edit', null)
+      const before = await startedBefore(account, clientRequestId, 'edit', null, input.startNew)
       if (before) return before
       const model = await requireModel(account, input.modelId, requiredTask(recipe))
       const resolution = requireResolution(model, input.resolution)
@@ -702,7 +702,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     generateKit: (input) => write('kit', async (account) => {
       const { clientRequestId, productAssetId, styleAssetId, items } = input
-      const before = await startedBefore(account, clientRequestId, 'kit', null)
+      const before = await startedBefore(account, clientRequestId, 'kit', null, input.startNew)
       if (before) return before
       const model = await requireModel(account, input.modelId, 'edit')
       const resolution = requireResolution(model, input.resolution)

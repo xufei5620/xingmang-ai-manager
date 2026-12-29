@@ -238,6 +238,66 @@ describe('canvas service: generating pictures', () => {
     expect(dataOf(await again.service.listTurns({ place, projectId }))).toHaveLength(2)
   })
 
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('requires confirmation across restarts for an unmatched click in a newer backup on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const input = draw({ projectId })
+    const { turnId, outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.idle(first.host)
+    const { assetId } = lastTurn(first.events).outputs[0]
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const changed = (turnId[0] === '1' ? '0' : '1') + turnId.slice(1)
+    const newer = fs.readFileSync(file + '.bak', 'utf8').replace('"version":1', '"version":2').replace(turnId, changed)
+    fs.writeFileSync(file + '.bak', newer)
+    if (projectId) fs.writeFileSync(file, '{')
+    else fs.unlinkSync(file)
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const again = f.open()
+      const replay = await again.service.generateImages(input)
+      await f.idle(again.host)
+      expect(f.relay).toHaveBeenCalledOnce()
+      expect(replay).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+      expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+      expect(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null).toBe(projectId ? '{' : null)
+    }
+
+    const page = f.open()
+    const confirmed = draw({ projectId, startNew: true })
+    dataOf(await page.service.generateImages(confirmed))
+    await f.idle(page.host)
+    dataOf(await page.service.generateImages(confirmed))
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(dataOf(await page.service.listTurns({ place, projectId }))).toMatchObject([
+      { turnId: changed, outputs: [{ outputId, assetId, status: 'done' }] }, { turnId: confirmed.clientRequestId },
+    ])
+  })
+
+  it('does not use one matching click to confirm other clicks in the same newer backup', async () => {
+    const f = await canvasServiceFixture()
+    const first = f.open()
+    const [known, uncertain] = [draw(), draw()]
+    for (const input of [known, uncertain]) {
+      dataOf(await first.service.generateImages(input))
+      await f.idle(first.host)
+    }
+    const file = path.join(f.account(), 'projects', 'v1', 'turns-image.json')
+    const newer = fs.readFileSync(file, 'utf8').replace('"version":1', '"version":2').replace(uncertain.clientRequestId, randomUUID())
+    fs.writeFileSync(file + '.bak', newer)
+    fs.unlinkSync(file)
+
+    const again = f.open()
+    expect(dataOf(await again.service.generateImages(known))).toMatchObject({ turnId: known.clientRequestId, outputs: [{ status: 'done' }] })
+    const replay = await again.service.generateImages(uncertain)
+    await f.idle(again.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    expect(replay).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(newer)
+  })
+
   it.each(['solov', 'solov-api'] as const)('only starts with an empty newer backup after ruling out old charges on %s', async (siteId) => {
     const f = await canvasServiceFixture({ siteId })
     const page = f.open()
@@ -478,6 +538,52 @@ describe('canvas service: generating pictures', () => {
     expect(made.outputs).toMatchObject([{ outputId, status: 'done', assetId: expect.any(String) }])
     expect(copy.find((turn) => turn.turnId === turnId)).toEqual({ ...made, projectId })
     expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['solov', 'returning'], ['solov-api', 'returning'], ['solov', 'current'], ['solov-api', 'current'],
+  ] as const)('keeps a paid picture with damaged prompt bytes on %s when merging the %s disk', async (siteId, side) => {
+    const f = await canvasServiceFixture({ siteId })
+    const another = path.join(f.base, '新盘')
+    const unplugged = path.join(f.base, '断开')
+    const prompt = '甲'.repeat(4000) + '图' + '乙'.repeat(3997) + '\ufffd尾'
+    const input = draw({ prompt })
+    async function generate(root: string, damage: boolean) {
+      const page = f.open()
+      dataOf(await page.service.generateImages(damage ? input : draw()))
+      await f.idle(page.host)
+      const turn = lastTurn(page.events)
+      if (damage) {
+        const file = path.join(f.account(root), 'projects', 'v1', 'turns-image.json')
+        const bytes = fs.readFileSync(file)
+        const at = bytes.indexOf(prompt)
+        expect(at).toBeGreaterThan(0)
+        bytes[at + Buffer.byteLength(prompt.slice(0, 4000))] ^= 0x80
+        fs.writeFileSync(file, bytes)
+        fs.writeFileSync(file + '.bak', '{"version":1,"turns":[]}')
+        expect(dataOf(await page.service.listTurns({ place: 'image' }))).toMatchObject([{ turnId: input.clientRequestId }])
+      }
+      return turn
+    }
+    const old = await generate(f.mediaRoot, side === 'returning')
+    await fs.promises.rename(f.mediaRoot, unplugged)
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, another)
+    await f.switchAccount()
+    const recent = await generate(another, side === 'current')
+    await fs.promises.rename(unplugged, f.mediaRoot)
+    await f.switchAccount()
+    await f.inbox.mediaRoots.move(f.state.userId, f.mediaRoot)
+
+    const page = f.open()
+    const replay = await page.service.generateImages(input)
+    await f.idle(page.host)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+    const original = side === 'returning' ? old : recent
+    expect(dataOf(replay)).toMatchObject({
+      turnId: original.turnId, outputs: original.outputs, prompt: prompt.replace('图', '\ufffd'),
+    })
+    expect(dataOf(await page.service.listTurns({ place: 'image' }))).toHaveLength(2)
+    expect(dataOf(await page.service.listAssets({ limit: 10 })).assets).toHaveLength(2)
   })
 
   it.each([

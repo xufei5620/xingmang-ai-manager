@@ -122,7 +122,9 @@ describe('the two files of a list', () => {
   const damaged = '{"version":1,"assets":['
   const newer = JSON.stringify({ version: 99, everything: 'else' })
 
-  function combine(kept: readonly [string?, string?], other: readonly [string?, string?], file = main) {
+  type Copies = readonly [(string | Buffer)?, (string | Buffer)?]
+
+  function combine(kept: Copies, other: Copies, file = main) {
     const content = { kept, other }
     const files: ListFiles = {
       size: (side: ListSide, name) => {
@@ -157,6 +159,22 @@ describe('the two files of a list', () => {
     expect(await combine([listed(two)], [newer, listed(one)])).toEqual({ aside: { side: 'other', file: main } })
   })
 
+  it.each(['wrong board', 'wrong page', 'broken click', 'wrong backup'])('stops a move when damaged bytes leave an unverified round (%s)', async (problem) => {
+    const projectId = randomUUID()
+    const file = 'projects/v1/' + projectId + '/turns.json'
+    const round = { ...turn('画布原图', 1), place: 'board', projectId }
+    const misplaced = problem === 'wrong page' ? { ...round, place: 'image' }
+      : problem === 'broken click' ? round : { ...round, projectId: randomUUID() }
+    const bytes = Buffer.from(JSON.stringify({ version: 1, turns: [misplaced] }))
+    const at = bytes.indexOf(problem === 'broken click' ? round.turnId : round.prompt)
+    expect(at).toBeGreaterThan(0)
+    bytes[at] = 0xff
+    const empty = '{"version":1,"turns":[]}'
+    const damaged: Copies = problem === 'wrong backup' ? [empty, bytes] : [bytes, empty]
+    await expect(combine(damaged, [empty], file)).rejects.toThrow('保留两个素材文件夹')
+    await expect(combine([empty], damaged, file)).rejects.toThrow('保留两个素材文件夹')
+  })
+
   it('keeps both folders intact when two different backups are needed to verify clicks', async () => {
     const file = 'projects/v1/turns-image.json'
     const disputed = (item: StoredTurn) => [item, { ...item, turnId: randomUUID() }]
@@ -167,6 +185,29 @@ describe('the two files of a list', () => {
     const merged = await combine([here], [there, prior], file)
     expect(merged?.previous).toBe(prior)
     expect(await combine([merged?.text, prior], [there, prior], file)).toBeNull()
+  })
+
+  it('checks a recovered board round against the other disk before replacing either copy', async () => {
+    const projectId = randomUUID()
+    const file = 'projects/v1/' + projectId + '/turns.json'
+    const round = { ...turn('旧图', 1), place: 'board', projectId }
+    const list = (...turns: typeof round[]) => JSON.stringify({ version: 1, turns })
+    const bytes = Buffer.from(list(round).replace('旧图', '!图'))
+    bytes[bytes.indexOf('!图')] = 0xff
+    const conflict = list({ ...round, turnId: randomUUID() })
+    await expect(combine([bytes], [conflict], file)).rejects.toThrow('保留两个素材文件夹')
+    await expect(combine([conflict], [bytes], file)).rejects.toThrow('保留两个素材文件夹')
+    const merged = await combine([list()], [bytes], file)
+    expect(merged?.aside).toEqual({ side: 'other', file })
+    expect(JSON.parse(merged!.text!).turns).toMatchObject([{ ...round, prompt: '\ufffd图' }])
+  })
+
+  it('does not promote an older backup when the latest click cannot be identified during a move', async () => {
+    const file = 'projects/v1/turns-image.json'
+    const empty = '{"version":1,"turns":[]}'
+    const latest = JSON.stringify({ version: 1, turns: [{ ...turn('已生成', 1), turnId: '?' }] })
+    await expect(combine([latest, empty], [empty], file)).rejects.toThrow('保留两个素材文件夹')
+    await expect(combine([empty], [latest, empty], file)).rejects.toThrow('保留两个素材文件夹')
   })
 
   it('keeps both when one list cannot hold them', async () => {
