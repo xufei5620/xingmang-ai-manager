@@ -7,6 +7,7 @@ import { AiVideoAssetStore } from './ai-video-asset-store'
 import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, videoUploadAllowanceMs, type AiVideoAfterStopOutcome, type AiVideoGenerationInput } from './ai-video-service'
 import { aiVideoDiskFullMessage, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { networkFailureMessages } from './network-failure'
+import { createRelayLineFetch } from './relay-line-fetch'
 import { isAiVideoUnconfirmedSubmission } from './ai-video-submission'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_VIDEO_TASKS, type FinishedAiVideoAsset, type FinishedAiVideoTask, type StoredAiVideoTask } from './ai-video-task-store'
 
@@ -984,6 +985,19 @@ describe('createAiVideoService', () => {
     await expect(service.resumeRequest(41, 7, requestId)).resolves.toBeNull()
     // Nothing reached the server, so there is no usage to refresh.
     expect(settled).not.toHaveBeenCalled()
+  })
+
+  it('reports offline and clears only the unsent video hold when starting without a network', async () => {
+    const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('net::ERR_INTERNET_DISCONNECTED'))
+    const routed = createRelayLineFetch({
+      route: () => ({ line: 'primary', automatic: false }), reportFailure: vi.fn(), subscribe: vi.fn(),
+    }, send, { isOnline: () => false })
+    const { service, tasks } = setup(routed)
+    const input = { requestId: 'offline-video', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    await expect(service.generate(41, input)).rejects.toThrow(networkFailureMessages.offline)
+    expect(send).not.toHaveBeenCalled()
+    expect(tasks.clearUnconfirmed).toHaveBeenCalledWith(7, input.requestId)
+    await expect(service.resumeRequest(41, 7, input.requestId)).resolves.toBeNull()
   })
 
   it('keeps an earlier unclear attempt on record when its resubmission never leaves', async () => {

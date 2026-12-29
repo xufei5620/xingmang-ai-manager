@@ -263,6 +263,33 @@ describe('createRelayLineFetch', () => {
   })
 
   it.each([
+    ['xm', '/v1/images/generations', true],
+    ['api', '/v1/images/edits', false],
+    ['api', '/v1/chat/completions', true],
+    ['xm', '/v1/videos', false],
+  ] as const)('stops an offline generation on %s %s before dispatch (automatic: %s)', async (host, path, automatic) => {
+    const { router, reports } = fakeRouter('primary', automatic)
+    const base = vi.fn<typeof fetch>().mockRejectedValue(networkError('ERR_INTERNET_DISCONNECTED'))
+    const routed = createRelayLineFetch(router, base, { isOnline: () => false })
+    const url = new URL(path, `https://${host}.solov.cc`)
+    expect(await routed(url, { method: 'POST', body: '{}' }).catch(unsentRequestFailure)).toBe('offline')
+    expect(base).not.toHaveBeenCalled()
+    expect(reports).toEqual([])
+  })
+
+  it('leaves reads, unrelated writes and caller cancellation alone when generation is offline', async () => {
+    const { router } = fakeRouter()
+    const base = vi.fn<typeof fetch>(async () => json(200))
+    const routed = createRelayLineFetch(router, base, { isOnline: () => false })
+    const videos = 'https://xm.solov.cc/v1/videos'
+    const stop = new Error('stopped')
+    await expect(routed(videos, { method: 'POST', signal: AbortSignal.abort(stop) })).rejects.toBe(stop)
+    expect((await routed(videos)).status).toBe(200)
+    expect((await routed('https://xm.solov.cc/api/user/pay', { method: 'POST' })).status).toBe(200)
+    expect(base).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
     'ERR_ADDRESS_UNREACHABLE', 'ERR_CONNECTION_FAILED', 'ERR_INTERNET_DISCONNECTED',
     'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH',
   ])('never repeats a paid POST after %s but still retries an account read', async (code) => {

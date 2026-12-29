@@ -34,7 +34,8 @@
  * 写进工具配置之前那几次查模型、工具自检用的是另一个（createRelayObservedFetch）：它们查的
  * 正是那条线路通不通，不换地址也不重发，只按上面的口径把直连上的失败报给线路那边。
  */
-import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, networkFailureCode, type NetworkFailureReason } from './network-failure'
+import { AI_CHAT_ENDPOINTS } from './ai-chat-protocol'
+import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, networkFailureCode, networkFailureMessages, type NetworkFailureReason } from './network-failure'
 import {
   relayAutoBackupLine,
   relayAutoPreferredLines,
@@ -56,6 +57,8 @@ export interface RelayLineRouter {
 }
 
 export interface RelayLineFetchOptions {
+  /** 只在 AI 生成请求发出前看一次。发出后再看，断网已经不能说明这一单没送到。 */
+  isOnline?(): boolean
   /**
    * 调用方只会因为自己等到时限才中止（账号请求：10 秒没回话就放弃）。中止时连回应头都没等来，直连多半
    * 这会儿不通：被丢包的地址就是这样，Chromium 自己要等二十秒到两分钟才报连接超时，早过了调用方的时限。
@@ -101,6 +104,9 @@ const connectTimeoutCodes: ReadonlySet<string> = new Set(['ERR_CONNECTION_TIMED_
 // （new-api-client.ts 给它们标了 idempotent: false，那个标记到不了 fetch 这一层）。照会改动数据的请求办：
 // 线路改了不掐，失败只在证明没送到时重发。不然客户收到两封信，填先到的那封报验证码不对（#963）。
 const mailingPaths: ReadonlySet<string> = new Set(['/api/verification', '/api/reset_password'])
+
+// Gemini 出图和带参考图的编辑走 chat/completions。
+const generationPaths: ReadonlySet<string> = new Set(Object.values(AI_CHAT_ENDPOINTS))
 
 // 公告：下得慢、下不下来都不报给线路那边（#941 第 4 节）。
 const unreportedPaths: ReadonlySet<string> = new Set(['/api/notice'])
@@ -284,12 +290,17 @@ function provablyUnsent(error: unknown, reason: NetworkFailureReason): boolean {
 // 代理软件没开：连代理都没连上，请求肯定没出这台电脑。换线路没用，所以不在上面那张表里（文件头），只在下面算。
 const proxyDownCode = 'ERR_PROXY_CONNECTION_FAILED'
 
+// The same disconnect can happen after a paid POST reached the server. Only
+// this local error proves we stopped before handing the request to fetch.
+class OfflineBeforeDispatch extends Error {}
+
 /**
  * 这次请求肯定没送到服务器时给出原因，别的（超时、送出去以后才断的、握手做到一半被掐断的）返回 null。
  * 出图、出视频的请求两条线路都没走通时按它分：没送到的照网络原因说，客户放心再点一次；送没送到说不清的
- * 才说「提交结果不明确」（深查 W-1）。判断跟上面会改动数据的请求换线路重发是同一个，只多认代理软件没开那一种。
+ * 才说「提交结果不明确」（深查 W-1）。本机已离线而没发、代理软件没开都不用换线路。
  */
 export function unsentRequestFailure(error: unknown): NetworkFailureReason | null {
+  if (error instanceof OfflineBeforeDispatch) return 'offline'
   if (networkFailureCode(error) === proxyDownCode) return 'proxy'
   const reason = relayLineFailureReason(error)
   return reason && provablyUnsent(error, reason) ? reason : null
@@ -392,8 +403,12 @@ export function createRelayLineFetch(router: RelayLineRouter, base: typeof fetch
     return onServedLine(served, () => routed(requested, endpoint.siteId, init, served))
   }
   async function routed(requested: string, siteId: RelayRouteSiteId, init: RequestInit | undefined, served: { line?: RelayEndpointId }): Promise<Response> {
-    const route = router.route(siteId)
     const path = new URL(requested).pathname
+    if (init?.method?.toUpperCase() === 'POST' && generationPaths.has(path) && options.isOnline?.() === false) {
+      init.signal?.throwIfAborted()
+      throw new OfflineBeforeDispatch(networkFailureMessages.offline)
+    }
+    const route = router.route(siteId)
     // 走着线路2、这个接口线路2又不放行（事先知道的，或者刚被挡过的）：直接走线路1，不先碰线路2的 404，也不再
     // 退回线路2（那边只会回同一张 404）。线路1没走通不报给线路那边，跟退回线路1那一次没走通一样。
     if (route.line === 'direct' && blockedOnDirectLine(siteId, path)) {

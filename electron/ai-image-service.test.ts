@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, buildImageDownloadHeldNotice, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
+import { createRelayLineFetch } from './relay-line-fetch'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
 
 function response(body: unknown, status = 200): Response {
@@ -509,6 +510,20 @@ describe('AI image service', () => {
     await expect(result).rejects.toThrow(expected)
     await expect(result).rejects.not.toThrow(/不明确|重复提交|扣费/)
     expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('reports offline and retracts the dispatch when generation stops before sending', async () => {
+    const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('net::ERR_INTERNET_DISCONNECTED'))
+    const routed = createRelayLineFetch({
+      route: () => ({ line: 'direct', automatic: true }), reportFailure: vi.fn(), subscribe: vi.fn(),
+    }, send, { isOnline: () => false })
+    const dispatched: boolean[] = []
+    await expect(setup(routed).service.generate(4, {
+      requestId: 'offline-image', group: '生图分组', model: 'gpt-image-2', prompt: '图',
+    }, { onStage: () => undefined, onRelayDispatch: (sent) => { dispatched.push(sent) } }))
+      .rejects.toThrow(networkFailureMessages.offline)
+    expect(send).not.toHaveBeenCalled()
+    expect(dispatched).toEqual([true, false])
   })
 
   it('names the network cause for an image edit that never left either', async () => {
