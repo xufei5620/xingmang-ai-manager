@@ -210,6 +210,27 @@ describe('announcement center', () => {
     expect(await center.open(center.snapshot().items[0].id)).toMatchObject({ image: null, sections: [{ title: null, text: '正文' }] })
   })
 
+  it.each([
+    ['cancellation', '**充值活动已取消**\n请留意后续通知', { title: '充值活动已取消', kind: 'announcement' }, '请留意后续通知'],
+    ['earlier deadline', '**充值满赠活动**\n截止：12月26日 13:00', { ended: true, kind: 'announcement' }, '截止：12月26日 13:00'],
+  ] as const)('uses the latest text and drops the old picture after a same-id %s', async (_, content, expected, text) => {
+    let arrive: (url: string) => void = () => undefined
+    const { center, state } = createFixture({ readImage: () => new Promise((resolve) => { arrive = resolve }) })
+    const original = bulletin('p', 1, promoText + '\n![海报](https://example.com/a.png)')
+    state.notice = notice(original)
+    await center.refresh()
+    const late = center.open(original.id)
+    state.now += hour
+    state.notice = notice({ ...original, content })
+    await center.refresh()
+    arrive('data:image/png;base64,AA==')
+    expect(await late).toMatchObject({
+      announcement: { ...expected, id: original.id, unread: false },
+      sections: [{ title: null, text }],
+      image: null,
+    })
+  })
+
   it('does not hand out an announcement that was taken down while its picture was on the way', async () => {
     let arrive: (url: string) => void = () => undefined
     const { center, state } = createFixture({ readImage: () => new Promise((resolve) => { arrive = resolve }) })
@@ -226,6 +247,19 @@ describe('announcement center', () => {
     await center.refresh()
     arrive('data:image/png;base64,AA==')
     expect(await late).toBeNull()
+  })
+
+  it('keeps an ordinary notice and its pending picture when a refresh fails', async () => {
+    let arrive: (url: string) => void = () => undefined
+    const pictured = bulletin('i', 0, '**系统维护**\n正文\n![海报](https://example.com/a.png)')
+    const readNotice = vi.fn().mockResolvedValueOnce(notice(pictured)).mockRejectedValueOnce(new Error('offline'))
+    const { center } = createFixture({ readNotice, readImage: () => new Promise((resolve) => { arrive = resolve }) })
+    await center.refresh()
+    const opening = center.open(pictured.id)
+    await expect(center.refresh()).rejects.toThrow('offline')
+    const url = 'data:image/png;base64,AA=='
+    arrive(url)
+    expect(await opening).toMatchObject({ announcement: { title: '系统维护' }, sections: [{ text: '正文' }], image: { url } })
   })
 })
 

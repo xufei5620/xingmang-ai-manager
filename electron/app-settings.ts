@@ -893,7 +893,7 @@ async function performAtomicSettingsWrite(
       assertSafeDataFile(backupPath, '应用设置备份')
       // 主文件正常时，平时读设置不用打开备份。轮换前仍要保护新版写过的备份。
       const backupIdentity = settingsFileIdentity(backupPath)
-      if (tryReadSettings(backupPath) === 'unavailable') {
+      if (tryReadSettings(backupPath, os.homedir()).state === 'unavailable') {
         throw new UnavailableSettingsBackup('无法核对设置备份，原文件已保留。请检查后重试。')
       }
       await fsPromises.copyFile(filePath, backupTemporaryPath, fs.constants.COPYFILE_EXCL)
