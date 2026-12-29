@@ -5,7 +5,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { BillingTabs } from '../orders/OrdersPage'
 import { describeRecentDay, toLocalDay, type Day } from '../records/calendar'
 import { formatFen } from '../records/money'
-import { CopyableText, EmptyRecords, Facts, RecordRow, RecordTableHead, RecordsFailed, RecordsSkeleton, StateLabel } from '../records/RecordParts'
+import { CopyableText, EmptyRecords, Facts, RecordRow, RecordTableHead, RecordsFailed, RecordsSkeleton, StateLabel, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsHeading, SettingsRow } from '../records/SettingsRows'
 import { findProfile } from './invoice-draft'
@@ -16,7 +16,7 @@ import './invoices.css'
 
 export type InvoicesData =
   | { status: 'loading' }
-  | { status: 'failed'; message?: string }
+  | RecordsFailure
   | { status: 'ready'; overview: InvoiceOverview; requests: ReadonlyArray<InvoiceRequest>; hasMore: boolean }
 
 export interface InvoicesPageProps {

@@ -30,7 +30,7 @@ export interface InviteSummary {
 
 export type InviteState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | { status: 'failed'; message?: string }
   | { status: 'ready'; summary: InviteSummary }
 
 /** 全部转入单独说，不拿显示出来的两位小数当金额，免得差一点零头。 */

@@ -65,6 +65,7 @@ function RewardCard({ state, summary, onTransfer, onReload }: { state: InviteSta
           ? <Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
           : ready && <Button variant={canTransfer(summary) ? 'primary' : 'plain'} disabled={!canTransfer(summary)} onClick={onTransfer}>{transferButtonLabel(summary)}</Button>}
       </div>
+      {state.status === 'failed' && <p role="alert">{state.message?.trim() || '暂时读不到邀请数据，请稍后再试'}</p>}
       <div className="invite-totals">
         <span><small>已邀请</small><b>{value(`${summary.invitedCount} 人`)}</b></span>
         <i />

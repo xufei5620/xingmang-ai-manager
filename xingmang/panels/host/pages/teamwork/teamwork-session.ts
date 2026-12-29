@@ -10,6 +10,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
   readonly planPending: boolean
+  readonly readError?: string
   readonly snapshot: TeamworkSnapshot | null
   readonly rollback: TaskRollbackSnapshot | null
   /** 打开撤销那张清单时定下的，照它撤，撤的就是客户看到的那几个。 */
@@ -40,7 +41,7 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
       const previous = current.snapshot
       if (previous?.teamworkId === next.teamworkId && previous.revision > next.revision) return current
       const resumed = previous?.status === 'stopped' && next.status !== 'stopped'
-      return { ...current, status: 'ready', snapshot: next, preview: resumed ? null : current.preview }
+      return { ...current, status: 'ready', snapshot: next, readError: undefined, preview: resumed ? null : current.preview }
     })
   }
 
@@ -83,14 +84,21 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
   }
 
   async function read(): Promise<void> {
-    const current = latestRead.begin()
-    const reply = await teamwork.getByConversation({ conversationId }).catch(() => undefined)
-    if (!open || !current()) return
+    const currentRead = latestRead.begin()
+    let reply
+    try {
+      reply = await teamwork.getByConversation({ conversationId })
+    } catch {
+      // 请求中断时只给页面的兜底文案。
+      reply = undefined
+    }
+    if (!open || !currentRead()) return
     if (reply?.ok && reply.data) {
       showSnapshot(reply.data)
       await readRollback()
     } else {
-      store.setState((current) => current.snapshot ? current : { ...current, status: reply?.ok ? 'missing' : 'failed' })
+      const failure = reply?.ok ? { status: 'missing' as const, readError: undefined } : { status: 'failed' as const, readError: reply?.error.customerMessage }
+      store.setState((current) => current.snapshot ? current : { ...current, ...failure })
     }
   }
 
@@ -129,7 +137,7 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
     },
 
     reload(): void {
-      store.setState((current) => ({ ...current, status: 'loading' }))
+      store.setState((current) => current.snapshot ? current : { ...current, status: 'loading', readError: undefined })
       void read()
     },
 

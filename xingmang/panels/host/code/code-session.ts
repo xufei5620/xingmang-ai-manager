@@ -20,6 +20,7 @@ export type OpenedConversation =
 
 export interface CodeSessionState {
   readonly status: 'loading' | 'failed' | 'ready'
+  readonly workspaceError?: string
   readonly snapshot: CodeWorkbenchSnapshot
   readonly addingTask: boolean
   /** 这次打开以后摆过的。没有的照存着的那一份。 */
@@ -92,11 +93,13 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
 
   async function reload(): Promise<void> {
     const read = reads += 1
-    if (store.getState().status === 'failed') update({ status: 'loading' })
+    if (store.getState().status === 'failed') update({ status: 'loading', workspaceError: undefined })
     const result = await ask((coding) => coding.getWorkspace())
     if (read !== reads) return
-    if (result.ok) update({ status: 'ready', snapshot: result.data })
-    else if (store.getState().status !== 'ready' && result.error.code !== 'ACCOUNT_SWITCHED') update({ status: 'failed' })
+    if (result.ok) update({ status: 'ready', snapshot: result.data, workspaceError: undefined })
+    else if (store.getState().status !== 'ready' && result.error.code !== 'ACCOUNT_SWITCHED') {
+      update({ status: 'failed', workspaceError: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage })
+    }
   }
 
   function findProject(projectId: string): CodeWorkbenchProject | undefined {
@@ -178,8 +181,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     if (changeReads.get(projectId) !== read) return
     changeReads.delete(projectId)
     if (result.ok) putChanges(projectId, toChangesState(result.data))
-    else if (result.error.code === 'FOLDER_MISSING') putChanges(projectId, { status: 'failed', text: result.error.customerMessage })
-    else putChanges(projectId, { status: 'failed' })
+    else putChanges(projectId, { status: 'failed', message: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage })
   }
 
   return {
@@ -200,7 +202,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       const unsubscribe = next.subscribe(({ snapshot }) => {
         // 比正在读的那一份新。
         reads += 1
-        update({ status: 'ready', snapshot })
+        update({ status: 'ready', snapshot, workspaceError: undefined })
       })
       void reload()
       return () => {
@@ -288,7 +290,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         // 只收走点「打开文件夹」时的那一份，不能盖掉后来重新读到的内容。
         if (before && before === store.getState().changes[projectId] && !result.ok && result.error.code === 'FOLDER_MISSING') {
           changeReads.delete(projectId)
-          putChanges(projectId, { status: 'failed', text: result.error.customerMessage })
+          putChanges(projectId, { status: 'failed', message: result.error.customerMessage })
         }
         return result
       }, notify)

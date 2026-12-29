@@ -9,7 +9,7 @@ import type { OrderRecord } from '../orders/orders-view'
 import { MethodPicker, PayPanel, type MethodOption } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
+import { RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsSubdialog } from '../SettingsSubdialog'
 import { SettingsHeading } from '../records/SettingsRows'
@@ -39,7 +39,7 @@ export interface PlanOption {
 
 export type SubscriptionData =
   | { status: 'loading' }
-  | { status: 'failed'; message?: string }
+  | RecordsFailure
   | {
       status: 'ready'
       plans: ReadonlyArray<PlanOption>

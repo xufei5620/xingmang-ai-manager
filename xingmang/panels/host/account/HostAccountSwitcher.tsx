@@ -62,7 +62,7 @@ function useSavedAvatars(avatars: HostAccountSwitcherProps['avatars'], entries: 
 
 export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsaved, onBack, onSwitching, onSwitched, onSignIn, onRestartApp }: HostAccountSwitcherProps) {
   const load = useCallback(() => account.listSavedAccounts(), [account])
-  const { data, refresh } = useLoaded(load)
+  const { data, refresh, retry } = useLoaded(load)
   const entries = data.status === 'ready' ? data.value : []
   const urls = useSavedAvatars(avatars, entries)
   const [switchingId, setSwitchingId] = useState<string>()
@@ -134,7 +134,9 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       savingFor={savingFor}
       failure={shownFailure?.message}
       problemCode={failure?.problemCode}
-      failureAction={shownFailure?.actionHint === 'restart-app' ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
+      failureAction={shownFailure?.actionHint === 'restart-app'
+        ? { label: restartAppLabel, onSelect: onRestartApp }
+        : !failure && data.status === 'failed' ? { label: '重试', onSelect: retry } : undefined}
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,
         unsavedBoardCount: waiting.unsavedBoardCount,

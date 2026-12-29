@@ -54,6 +54,7 @@ interface ConversationPageProps {
   onPickFolder(): void
   /** 没存就关掉的自定义指令。放在外面，去看别的页再回来还在。 */
   instructionsDraft?: string
+  instructionsRetryText?: string
   onInstructionsDraftChange(draft: string | undefined): void
   onSaveInstructions(text: string): Promise<SettingsActionResult>
 }
@@ -220,7 +221,7 @@ export function ConversationPage(props: ConversationPageProps) {
           </PopoverCard>
         </Popover>
       )}
-      {editing && <InstructionsDialog value={work.instructions} draft={props.instructionsDraft} onDraftChange={props.onInstructionsDraftChange} onSave={props.onSaveInstructions} onClose={() => setEditing(false)} />}
+      {editing && <InstructionsDialog value={work.instructions} draft={props.instructionsDraft} retryText={props.instructionsRetryText} onDraftChange={props.onInstructionsDraftChange} onSave={props.onSaveInstructions} onClose={() => setEditing(false)} />}
     </SettingsPage>
   )
 }
