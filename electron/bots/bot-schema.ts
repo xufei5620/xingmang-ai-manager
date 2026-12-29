@@ -287,11 +287,22 @@ const isBot = shape({
   requests: list(shape({ id: text(80), action: text(200) }), botLimits.requests), removedAt: nullable(isMoment),
 })
 
+// v1 的校验会拒绝不认识的停止原因，回退后整个 Bot 都打不开。沿用原版在本机写的
+// 固定组合，只在存取边界转换，不从服务端报错或运行记录里的自由文本推断。
+export const subscriptionStopDetail = '订阅额度暂不可用，请检查订阅或调整扣费方式'
+
+export function serializeStoredBot(bot: StoredBot): string {
+  return JSON.stringify(bot.stopReason === 'subscription-limit' ? { ...bot, stopReason: 'ai-unavailable' } : bot)
+}
+
 /** 读不懂的一律不认，也不猜着修。 */
 export function parseStoredBot(content: string): StoredBot | null {
   try {
     const value: unknown = JSON.parse(content)
-    return isBot(value) ? value as StoredBot : null
+    if (!isBot(value)) return null
+    const bot = value as StoredBot
+    return bot.stopReason === 'ai-unavailable' && bot.stopDetail === subscriptionStopDetail
+      ? { ...bot, stopReason: 'subscription-limit' } : bot
   } catch {
     return null
   }

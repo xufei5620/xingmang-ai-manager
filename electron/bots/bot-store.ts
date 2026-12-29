@@ -8,7 +8,7 @@ import { resolveRelocatedPath } from '../relocated-folders'
 import { assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, readSafeUtf8FileSync, removeSafeDataFile, renameWithTransientRetry, writeAtomicSafeUtf8File } from '../safe-local-data'
 import { isSafeStorageUsable } from '../safe-storage-backend'
 import { BotRequestError } from './bot-errors'
-import { botLimits, isBotId, parseStoredBot, type StoredBot } from './bot-schema'
+import { botLimits, isBotId, parseStoredBot, serializeStoredBot, type StoredBot } from './bot-schema'
 import { COMPANION_LIMITS } from './contract'
 
 export interface BotStore {
@@ -177,9 +177,10 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
     async save(owner, bot, isCurrent) {
       assertUsable()
       const file = botFile(owner, bot.botId)
-      const content = JSON.stringify(bot)
+      const content = serializeStoredBot(bot)
       // 存进去的一定要读得回来，不然下次打开这个 Bot 就没了。
-      if (!parseStoredBot(content)) throw new Error('Bot 数据格式不对，没有保存')
+      const restored = parseStoredBot(content)
+      if (!restored || restored.stopReason !== bot.stopReason) throw new Error('Bot 数据格式不对，没有保存')
       const encrypted = storage.encryptString(content).toString('base64')
       if (encrypted.length > botLimits.fileBytes) throw new Error('Bot 数据太大，没有保存')
       ensureSafeDataDirectory(path.dirname(file), label)

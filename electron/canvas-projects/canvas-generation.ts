@@ -462,9 +462,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
         if (error instanceof GenerationNotSubmitted) {
-          ended = matchRelayQuotaFailureMessage(message) === 'balance'
-            ? { ending: 'insufficient-balance', message: customerReason(message) }
-            : { ending: 'not-sent', message: customerReason(message, outputMessages.neverSent) }
+          // 请求还没交出去，准备阶段的文字不能当成这次生成的钱包拒单。
+          const reason = matchRelayQuotaFailureMessage(message) === 'balance' ? outputMessages.neverSent : customerReason(message, outputMessages.neverSent)
+          ended = { ending: 'not-sent', message: reason }
         } else if (account.isCurrent()) options.log?.('canvas.generate.unconfirmed', error)
       } finally {
         running -= 1

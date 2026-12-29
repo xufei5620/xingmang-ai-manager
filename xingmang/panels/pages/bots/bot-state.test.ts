@@ -30,9 +30,12 @@ describe('bot status', () => {
 
 describe('notices', () => {
   it('keeps the subscription reason visible without a recharge button', () => {
-    const notice = resolveNotice({ ...salesNoBalanceBot, stopReason: 'ai-unavailable', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    const notice = resolveNotice({ ...salesNoBalanceBot, stopReason: 'subscription-limit', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    expect(notice).toMatchObject({ title: '订阅额度暂不可用，已暂停', actions: ['continue'] })
     expect(notice?.detail).toContain('请检查订阅')
     expect(notice?.actions).not.toContain('recharge')
+    expect(resolveNotice({ ...salesNoBalanceBot, stopReason: 'ai-unavailable', stopDetail: null }))
+      .toMatchObject({ title: '所选 AI 暂不可用，已暂停', actions: ['change-ai', 'continue'] })
   })
 
   it('says why the bot stopped and what can be done', () => {

@@ -39,7 +39,7 @@ export const avatars: ReadonlyArray<CompanionAvatar> = ['owl', 'crane', 'pink', 
 export const maxBirdsOnBranch = 8
 
 const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'] as const
-const failedReasons = new Set(['insufficient-balance', 'failed-repeatedly', 'ai-unavailable', 'folder-unavailable', 'result-unknown'])
+const failedReasons = new Set(['insufficient-balance', 'subscription-limit', 'failed-repeatedly', 'ai-unavailable', 'folder-unavailable', 'result-unknown'])
 
 export function resolveTone(bot: Pick<CompanionSummary, 'state' | 'stopReason' | 'needsCustomer'>): BotTone {
   if (bot.state === 'running' || bot.state === 'queued') return 'running'
@@ -172,6 +172,8 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
   switch (bot.stopReason) {
     case 'insufficient-balance':
       return { tone: 'failed', icon: 'wallet', title: '余额不足，已暂停', detail: '充值后可从当前进度继续。', actions: ['recharge', 'continue'], primary: true }
+    case 'subscription-limit':
+      return { tone: 'failed', icon: 'triangle-alert', title: '订阅额度暂不可用，已暂停', detail: withDetail(stopDetail, keptResults), actions: ['continue'], primary: true }
     case 'ran-too-long':
       return { tone: 'soft', icon: 'clock', title: '运行满 1 小时，已暂停', detail: withDetail(stopDetail, keptResults), actions: ['continue', 'stop'], primary: true }
     case 'failed-repeatedly':

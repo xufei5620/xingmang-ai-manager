@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { GenerationNotSubmitted } from '../generation-desk'
 import * as results from '../generation-results'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import type { CanvasBoardDocument, CanvasGenerateImagesInput, CanvasGenerateKitInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { isCanvasBoardDocument } from './canvas-document'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
@@ -148,6 +150,8 @@ describe('canvas service: generating pictures', () => {
     [402, {}, '这个模型暂时用不了'],
     [403, { message: '订阅额度不足', code: 'insufficient_user_quota' }, '订阅额度暂不可用'],
     [403, { message: '用户额度不足', code: 'upstream_error' }, '这个模型暂时用不了'],
+    [400, { message: relayQuotaFailureMessages.balance }, '生图请求未被接受'],
+    [429, { message: '上游渠道额度不足', code: 'insufficient_quota' }, '这个模型暂时用不了'],
   ] as const)('keeps the image failure reason without a top-up action for HTTP %s %j', async (status, error, reason) => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()
@@ -156,6 +160,16 @@ describe('canvas service: generating pictures', () => {
     await fixture.idle(host)
     expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'failed', charge: 'unknown', customerMessage: expect.stringContaining(reason) })
     expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
+  it('does not infer a wallet refusal from a message before dispatch', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events, desk } = fixture.open()
+    vi.spyOn(desk, 'generate').mockRejectedValueOnce(new GenerationNotSubmitted(relayQuotaFailureMessages.balance))
+    await service.generateImages(draw())
+    await fixture.idle(host)
+    expect(lastTurn(events).outputs[0]).toMatchObject({ status: 'failed', charge: 'not-charged', customerMessage: '这次没有发出去。' })
+    expect(fixture.relay).not.toHaveBeenCalled()
   })
 
   it('keeps the balance and safety answers apart and leaves the charge to the usage page', async () => {

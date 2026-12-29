@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createAiVideoService } from '../ai-video-service'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { GenerationNotSubmitted } from '../generation-desk'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { solidPng } from './canvas-fixture.test-support'
 import { relayAnswer } from './canvas-service.test-support'
 import { createCanvasVideoSender } from './canvas-video-sender'
@@ -57,6 +58,8 @@ describe('canvas video sender', () => {
     [403, { message: '用户额度不足, 剩余额度: 0' }, '这个模型暂时用不了'],
     [403, { message: '订阅额度不足', code: 'insufficient_user_quota' }, '订阅额度暂不可用'],
     [403, { message: '用户额度不足', code: 'provider_error' }, '这个模型暂时用不了'],
+    [400, { message: relayQuotaFailureMessages.balance }, '视频请求未被接受'],
+    [429, { message: '上游渠道额度不足', code: 'insufficient_quota' }, '这个模型暂时用不了'],
   ] as const)('keeps video payment errors off the wallet path in both canvases for HTTP %s %j', async (status, error, reason) => {
     const { relay, send, classic } = world(() => relayAnswer({ error }, status))
     expect(await classic()).toContain(reason)

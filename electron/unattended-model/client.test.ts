@@ -121,6 +121,12 @@ describe('unattended model client', () => {
     [403, { code: 'insufficient_user_quota', message: '订阅额度已用完' }, 'subscription-limit', '订阅额度已用完'],
     [403, { code: 'insufficient_user_quota', message: '上游渠道用户额度不足' }, 'unavailable', '这个模型暂时用不了'],
     [403, { code: 'insufficient_user_quota' }, 'unavailable', '这个模型暂时用不了'],
+    [429, { code: 'insufficient_quota', message: '上游渠道额度不足' }, 'unavailable', '这个模型暂时用不了'],
+    [429, { type: 'upstream_error', code: 'insufficient_quota' }, 'unavailable', '这个模型暂时用不了'],
+    [429, { message: 'Provider quota exceeded' }, 'unavailable', '这个模型暂时用不了'],
+    [429, { message: '上游额度已用完' }, 'unavailable', '这个模型暂时用不了'],
+    [429, { message: 'upstream rate limited' }, 'other', '请求过于频繁'],
+    [429, { message: 'rate limited' }, 'other', '请求过于频繁'],
   ] as const)('keeps bot and mail rejections off the wallet path for HTTP %s %j', async (status, error, reason, message) => {
     const { client, fetch } = setup(async () => new Response(JSON.stringify({ error }), { status, headers: { 'content-type': 'application/json' } }))
     await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason, message: expect.stringContaining(message) })

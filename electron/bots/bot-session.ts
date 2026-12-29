@@ -9,7 +9,7 @@ import { UnattendedModelError, type UnattendedModelClient } from '../unattended-
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { invalid } from './bot-input'
-import { archiveTidy, botLimits, pushHistory, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
+import { archiveTidy, botLimits, pushHistory, subscriptionStopDetail, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
 import type { BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
@@ -347,7 +347,7 @@ export function createBotSession(options: BotSessionOptions) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
       if (error.reason === 'insufficient-balance') return { stopReason: 'insufficient-balance', step: '请求 AI', summary: '余额不足' }
       if (error.reason === 'subscription-limit') {
-        return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '订阅额度暂不可用', detail: '订阅额度暂不可用，请检查订阅或调整扣费方式' }
+        return { stopReason: 'subscription-limit', step: '请求 AI', summary: '订阅额度暂不可用', detail: subscriptionStopDetail }
       }
       if (error.reason === 'unavailable') return { stopReason: 'ai-unavailable', step: '请求 AI', summary: '所选 AI 暂不可用' }
       return { stopReason: null, step: '请求 AI', summary: describeRequestFailure(error) }
@@ -368,8 +368,9 @@ export function createBotSession(options: BotSessionOptions) {
       if (bot.draft) return failDraft(bot, bot.draft, stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary)
       const rewound = stopReason === null ? rewindAnswer(bot) : null
       if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
-      // 余额不足、型号没了、没等到回复，接着做时用同一份材料；其余的从头来。
-      const keepsRun = reason === 'insufficient-balance' || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
+      // 额度恢复后点继续，仍用上次确认过的材料。
+      const keepsRun = reason === 'insufficient-balance' || reason === 'subscription-limit'
+        || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
       return {
         ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : detail ?? null,
         failures: stopReason === null ? { step, count } : bot.failures,

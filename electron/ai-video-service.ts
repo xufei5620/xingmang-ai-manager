@@ -22,7 +22,8 @@ import type { AiOperationProgressObserver, AiOperationProgressUpdate } from './a
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { aiVideoDiskFullMessage, aiVideoTaskRecordLostPrefix, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
-import { resolveAiRequestQuota } from './ai-request-quota'
+import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
+import { matchRelayQuotaFailureMessage } from './relay-quota-failure'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { classifyStorageFailure } from './startup-failure'
 import { routeRecoveryVideos, type RecoveryVideoOptions } from './recovery-video-router'
@@ -193,7 +194,8 @@ function videoRequestFailure(
   }
   // 视频只在星芒账号站开放。保留嵌套消息供辨认，不能拿它冒充站点自己的拒单。
   const quota = resolveAiRequestQuota(status, payload, 'new-api', detail)
-  if (quota) return new Error(quota.message)
+  if (quota) return new AiRequestQuotaError(quota)
+  if (matchRelayQuotaFailureMessage(detail) === 'balance') return new Error('视频请求未被接受，请检查生成设置后重试')
   if (status === 403) return new Error('当前账号暂无该视频模型权限，请切换其他模型')
   if (status === 413) return new Error('视频参考素材超过接口大小限制，请压缩或减少素材后重试')
   if (status === 422) return new Error(detail ? `视频参数或参考素材不合法：${detail}` : '视频参数或参考素材不合法，请检查生成模式和素材数量')

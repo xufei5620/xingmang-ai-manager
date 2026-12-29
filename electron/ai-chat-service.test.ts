@@ -469,7 +469,9 @@ describe('AI chat streaming service', () => {
     [401, { error: { message: '无效的令牌 (request id: r2)', type: 'new_api_error', code: '' } }, relayQuotaFailureMessages.keyInvalid],
     [403, { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, '这个模型暂时用不了，换一个模型试试'],
     [429, { error: { message: 'API key 额度已用完', type: 'insufficient_quota', code: 'insufficient_quota' } }, relayQuotaFailureMessages.keyLimit],
-    [429, { error: { message: 'You exceeded your current quota', code: 'insufficient_quota' } }, '请求过于频繁，请稍后重试'],
+    [429, { error: { message: 'You exceeded your current quota', code: 'insufficient_quota' } }, '这个模型暂时用不了，换一个模型试试'],
+    [429, { error: { message: 'rate limited', code: 'rate_limit_exceeded' } }, '请求过于频繁，请稍后重试'],
+    [429, {}, '请求过于频繁，请稍后重试'],
   ])('tells balance, key limit and dead key apart on HTTP %s', async (status, payload, expected) => {
     const events: AiChatStreamEvent[] = []
     const service = createAiChatService({

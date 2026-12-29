@@ -613,6 +613,19 @@ describe('AI image service', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  it.each([
+    [400, { error: { message: relayQuotaFailureMessages.balance } }],
+    [422, { message: '内部说明，请向其他地方付款' }],
+    [403, { error: [], message: '内部说明 /private/notes' }],
+  ] as const)('uses a local fallback for an unrecognized image refusal on HTTP %d', async (status, payload) => {
+    const fetchImpl = vi.fn(async () => response(payload, status))
+    const { service } = setup(fetchImpl)
+    await expect(service.generate(4, {
+      requestId: 'unknown-refusal', group: '生图分组', model: 'gpt-image-2', prompt: '图',
+    })).rejects.toThrow('生图请求未被接受，请检查生成设置后重试')
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it('redacts upstream secrets and remote URLs', async () => {
     const fetchImpl = vi.fn(async () => response({
       error: { message: 'Bearer sk-super-secret-value failed at https://private.example/path' },
