@@ -23,10 +23,12 @@ import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
+import type { UnfinishedConversation } from './unfinished-conversation'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
 export interface HostHomeProps {
   readonly chat: ChatSession
+  readonly unfinished?: UnfinishedConversation
   readonly state: ChatSessionState
   /** 第一次打开的引导。没接通时是 null，首页照平常那样用。 */
   readonly firstRun: FirstRunHome | null
@@ -56,7 +58,7 @@ const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify, unfinished }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
   const { catalog, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
@@ -116,7 +118,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
       now={now}
       hero={hero}
       cities={[]}
-      composerPerch={install && <FirstRunBirds layout="home" count={countBirds(install.view)} mood={resolveBirdMood(install.view)} />}
+      unfinished={unfinished && {
+        title: unfinished.title,
+        onOpen: () => onOpenConversation(unfinished.conversationId),
+        onDismiss: unfinished.dismiss,
+      }}
+      composerPerch={!unfinished && install && <FirstRunBirds layout="home" count={countBirds(install.view)} mood={resolveBirdMood(install.view)} />}
       quickStart={quickStartItems}
       recentWorks={[]}
       composer={{

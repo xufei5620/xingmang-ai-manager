@@ -72,6 +72,35 @@ function take<T>(result: UiResult<T, string>): T {
 }
 
 describe('conversation status in the main window', () => {
+  it('finishes dismissing the previous turn if the same account immediately quits', async () => {
+    const f = nativeFixture({ defaultScript: { requireApproval: {
+      approvalId: 'approval', toolName: 'bash', summary: '查看状态',
+      arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'],
+    } } })
+    const open = (service: typeof f.chat) => createChatStatus({
+      service, index: f.store, currentLease: () => account, reads: createChatReadStore(f.root), platform: 'win32', dataDirectory: f.root,
+    })
+    const id = await f.create()
+    const first = open(f.chat)
+    const turn = take(await f.send(id))
+    if (!turn.accepted) throw new Error('expected a live reply')
+    const save = first.rememberForQuit()
+    first.pause()
+    await Promise.all([save, f.chat.quiesce()])
+    first.close()
+    const next = open(f.build())
+    const input = { unfinishedOnly: true } as const
+    expect(take(await next.methods.listConversations(input)).unfinishedTurnId).toBe(turn.turnId)
+    const closing = next.methods.updateConversation({ conversationId: id, dismissUnfinishedTurnId: turn.turnId })
+    next.pause()
+    await next.drain()
+    next.close()
+    expect(await closing).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    const again = open(f.build())
+    expect(take(await again.methods.listConversations(input)).items).toEqual([])
+    again.close()
+  })
+
   it('does not treat an old session without a preview or a bare completion as read evidence', async () => {
     const { status, emit, host } = await fixture([{ ...record(1), preview: null }])
     expect(take(await status()).items[0].unread).toBeNull()

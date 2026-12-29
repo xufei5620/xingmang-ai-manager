@@ -572,6 +572,9 @@ function begin(
   return {
     lease, requestId, origin, digest: request.digest, result: Promise.resolve().then(dispatch), stop,
     turnId: () => log?.receipt.turnId,
+    // Whoever stopped it first owns the reason. Draining an already finished
+    // tool or cancelling a pending send is not an interrupted answer.
+    isAwaitingReply: () => acknowledged && !terminal && !stopping && current(),
     /** The answer is complete on screen; only the tool is still being put away. */
     finishing: () => acknowledged && !!terminal,
     done,
@@ -755,6 +758,14 @@ export function createTurns(deps: TurnDeps) {
       return { outcome: 'accepted', turnId: result.data.turnId, userMessageId: result.data.userMessageId }
     },
     list: (): NativeChatActiveTurn[] => [...active].map(([conversationId, { origin }]) => ({ conversationId, origin })),
+    unfinishedHomeTurn() {
+      // Insertion order follows the sends, independent of pinned conversations.
+      for (const [conversationId, turn] of [...active].reverse()) {
+        const turnId = turn.turnId()
+        if (turn.origin === 'home' && turnId && turn.isAwaitingReply()) return { conversationId, turnId }
+      }
+      return null
+    },
     busy: (id: string) => active.has(id), count: () => active.size,
     /** Quitting and changing the account must go on, even past a tool that will not close. */
     async drain() {

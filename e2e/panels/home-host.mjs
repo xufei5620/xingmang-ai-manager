@@ -213,6 +213,70 @@ export default function register({ check, open, visit }) {
     await page.waitForTimeout(200)
   }
 
+  async function restartMidReply(page, title) {
+    await enter(page)
+    await box(page).fill('从一写到八十')
+    await sendButton(page).click()
+    await page.locator('.conversation-turn').first().waitFor()
+    await page.evaluate((title) => {
+      // 夹具按已有对话数分配编号，只改刚发出去的那条，不能让下一条复用旧草稿的编号。
+      const conversations = JSON.parse(sessionStorage.getItem('home-host:conversations:7'))
+      const [id, detail] = conversations.at(-1)
+      const last = detail.messages.at(-1)
+      Object.assign(last, { content: '第一行写到了海边', status: 'stopped', stopReason: 'user-stopped' })
+      Object.assign(detail, { title, lastStopReason: 'user-stopped' })
+      sessionStorage.setItem('home-host:conversations:7', JSON.stringify(conversations))
+      sessionStorage.setItem('home-host:unfinished:7', JSON.stringify({ conversationId: id, turnId: last.turnId }))
+    }, title)
+    await reopen(page)
+  }
+
+  check('home: a reply interrupted by quitting opens without another send and stays dismissed after restart', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const title = '八十行海边的故事'.repeat(30)
+    await restartMidReply(page, title)
+    const link = page.getByRole('button', { name: '上次没写完：' + title })
+    assert.equal(await link.count(), 1)
+    const frame = await link.boundingBox()
+    const input = await box(page).boundingBox()
+    assert.ok(frame && input && frame.y + frame.height <= input.y && frame.x >= 0 && frame.x + frame.width < 960)
+    assert.deepEqual(await calls(page, 'send'), [])
+    await link.click()
+    await page.getByText('第一行写到了海边', { exact: true }).waitFor()
+    assert.deepEqual(await calls(page, 'send'), [])
+    await reopen(page)
+    assert.equal(await link.count(), 0)
+    assert.deepEqual(await calls(page, 'send'), [])
+  })
+
+  check('home: closing the unfinished hint, visiting history or sending a new question retires it for that person', async (page) => {
+    const link = page.getByRole('button', { name: '上次没写完：海边' })
+    for (const action of ['close', 'history', 'send']) {
+      await restartMidReply(page, '海边')
+      assert.equal(await link.count(), 1)
+      if (action === 'close') {
+        await signOut(page)
+        await signIn(page, 8)
+        assert.equal(await link.count(), 0)
+        await signOut(page)
+        await signIn(page, 7)
+        await link.waitFor()
+        await page.getByRole('button', { name: '关闭上次没写完的提示' }).click()
+        await link.waitFor({ state: 'detached' })
+      } else if (action === 'history') {
+        await openConversation(page)
+        await page.getByText('第一行写到了海边', { exact: true }).waitFor()
+      } else {
+        await box(page).fill('另一条问题')
+        await sendButton(page).click()
+        await page.locator('.conversation-turn').first().waitFor()
+      }
+      assert.equal((await calls(page, 'send')).length, action === 'send' ? 1 : 0)
+      await reopen(page)
+      assert.equal(await link.count(), 0)
+    }
+  })
+
   check('home: words not sent yet are there again after signing out and after a restart, and gone once sent', async (page) => {
     await enter(page)
     await box(page).fill('帮我整理这个月的订单')

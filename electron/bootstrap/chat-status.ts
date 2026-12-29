@@ -11,17 +11,19 @@ import {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ChatReadTimes, createChatReadStore } from './chat-read-store'
+import { createUnfinishedConversation } from './unfinished-conversation'
 
 interface ChatStatusOptions {
   readonly index: Pick<NativeChatIndexStore, 'read'>
   readonly reads: ReturnType<typeof createChatReadStore>
-  readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns'>>
+  readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns' | 'getUnfinishedHomeTurn'>>
+  readonly dataDirectory?: string
   readonly currentLease: () => UiAccountLease | null
   readonly platform: NodeJS.Platform
   readonly system?: Parameters<typeof readChatToolInstallations>[0]
 }
 
-type StatusMethods = Pick<ChatBridgeService, 'getConversationStatus' | 'markConversationRead' | 'getConversation' | 'subscribe' | 'sendMessage' | 'listProviders'>
+type StatusMethods = Pick<ChatBridgeService, 'getConversationStatus' | 'markConversationRead' | 'getConversation' | 'subscribe' | 'sendMessage' | 'listProviders' | 'listConversations' | 'updateConversation'>
 
 // The index and the read log are separate atomic files. If the latter missed
 // a completion, even a perfectly valid timestamp may belong to an older turn.
@@ -42,16 +44,23 @@ function validateFilter(input: ChatStatusInput): void {
 
 // The public index covers all pages, but only the live service knows about a
 // question awaiting an answer. Observe it even while the renderer is asleep.
-export function createChatStatus({ index, reads, service, currentLease, platform, system }: ChatStatusOptions) {
+export function createChatStatus({ index, reads, service, currentLease, platform, system, dataDirectory }: ChatStatusOptions) {
   const scope = createChatScope(currentLease)
+  const unfinished = dataDirectory ? createUnfinishedConversation(dataDirectory, index, scope, currentLease) : null
   const states = new Map<string, Pick<ChatConversationSummary, 'runState' | 'lastStopReason'>>()
-  const pendingAnswers = new Set<Promise<void>>()
+  const pendingWrites = new Set<Promise<unknown>>()
+
   let readSessionId = scope.nextId()
   const occupied = new Map<string, ReturnType<typeof setTimeout>>()
   const unavailable = new Set<string>()
   const direct = new Set<string>()
   let catalog: ChatProviderCatalogSnapshot | null = null
   let catalogRevision = 0
+
+  function track<T>(write: Promise<T>) {
+    pendingWrites.add(write)
+    return write.finally(() => pendingWrites.delete(write))
+  }
 
   function notify(lease: UiAccountLease, conversationId: string): void {
     if (scope.isCurrent(lease)) scope.emit({ type: 'conversation-status-changed', sessionRevision: lease.sessionRevision, conversationId })
@@ -116,8 +125,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
       () => { if (scope.isCurrent(lease)) unavailable.delete(id) },
       () => { if (scope.isCurrent(lease)) unavailable.add(id) },
     ).then(() => notify(lease, id))
-    pendingAnswers.add(saving)
-    void saving.finally(() => pendingAnswers.delete(saving))
+    void track(saving)
   }
 
   function observe(event: ChatDomainEvent): void {
@@ -162,6 +170,12 @@ export function createChatStatus({ index, reads, service, currentLease, platform
   const unsubscribe = service.subscribe(observe)
 
   const methods: StatusMethods = {
+    listConversations(input) {
+      return unfinished && input?.unfinishedOnly ? unfinished.list(input) : service.listConversations(input)
+    },
+    updateConversation(input) {
+      return unfinished && input?.dismissUnfinishedTurnId !== undefined ? track(unfinished.dismiss(input)) : service.updateConversation(input)
+    },
     getConversation(input) {
       return scope.scoped(async lease => {
         const previous = states.get(input.conversationId)
@@ -264,7 +278,11 @@ export function createChatStatus({ index, reads, service, currentLease, platform
 
   return {
     methods,
-    async drain() { await Promise.all(pendingAnswers) },
+    async rememberForQuit() {
+      const turn = service.getUnfinishedHomeTurn?.()
+      if (unfinished && turn) await unfinished.remember(turn)
+    },
+    async drain() { await Promise.all(pendingWrites) },
     pause: scope.pause,
     settle() { scope.settle(clear) },
     close() { unsubscribe(); scope.close(); clear() },

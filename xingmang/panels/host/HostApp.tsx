@@ -38,6 +38,7 @@ import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { describeMissingProvider } from './chat/provider-options'
+import { useUnfinishedConversation } from './chat/unfinished-conversation'
 import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
@@ -579,8 +580,12 @@ export function HostApp(props: HostAppProps) {
   const columnToolId = startingTool ?? (showingPending ? pendingSend?.draft?.providerId : talk?.providerId)
   const opened = talkId === null ? undefined : chatState.conversations[talkId]
   const showingTalk = hostState.phase === 'signed-in' && signingInTo === null && !switchingAccount && openSettings === null && panel === null
-  const shownDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale && !opened.outgoing ? opened.detail : undefined
+  const visibleDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale ? opened.detail : undefined
+  const shownDetail = opened?.outgoing ? undefined : visibleDetail
   const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, shownDetail, chat?.refreshAnswer)
+  const unfinished = useUnfinishedConversation(
+    activeBridge?.chat, hostState.phase === 'signed-in' ? owner : null, hostState.sessionRevision, visibleDetail?.conversationId, notify,
+  )
   const shownTalk = useRef(talkId)
   useEffect(() => {
     shownTalk.current = talkId
@@ -829,6 +834,7 @@ export function HostApp(props: HostAppProps) {
     return (
       <HostHome
         chat={chat}
+          unfinished={unfinished}
         state={chatState}
         firstRun={firstRun}
         platform={hostState.platform}

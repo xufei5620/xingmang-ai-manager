@@ -201,7 +201,12 @@ const fake = createFakeBridge({
     listProviders: async () => ok(catalog),
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
     setDefaultProvider: async () => ok({}),
-    async listConversations({ providerId }: { readonly providerId?: string } = {}) {
+    async listConversations({ providerId, unfinishedOnly }: { readonly providerId?: string; readonly unfinishedOnly?: true } = {}) {
+      if (unfinishedOnly) {
+        const turn = readStored<{ conversationId: string; turnId: string } | null>(`unfinished:${person}`, null)
+        const detail = turn && conversations.get(turn.conversationId)
+        return ok({ items: detail ? [detail] : [], unfinishedTurnId: turn?.turnId, nextCursor: null, hasMore: false })
+      }
       calls.push(['list', { providerId }])
       if (providerId !== undefined && window.homeHost.refuseLists) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话列表读不出来')
       const items = [...conversations.values()].filter((detail) => providerId === undefined || detail.providerId === providerId)
@@ -241,7 +246,13 @@ const fake = createFakeBridge({
       writeStored(`projects:${person}`, settings)
       return ok({ canceled: false, folder })
     },
-    async updateConversation({ conversationId, ...change }: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean }) {
+    async updateConversation({ conversationId, dismissUnfinishedTurnId, ...change }: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean; readonly dismissUnfinishedTurnId?: string }) {
+      if (dismissUnfinishedTurnId !== undefined) {
+        const turn = readStored<{ conversationId: string; turnId: string } | null>(`unfinished:${person}`, null)
+        if (turn?.conversationId !== conversationId || turn.turnId !== dismissUnfinishedTurnId) return refused('TURN_MISMATCH', '提示已变化')
+        writeStored(`unfinished:${person}`, null)
+        return ok(conversations.get(conversationId))
+      }
       calls.push(['update', { conversationId, ...change }])
       return changeConversation(conversationId, change)
     },
@@ -296,7 +307,12 @@ const fake = createFakeBridge({
       if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
-      return answer(input)
+      const result = answer(input)
+      if (result.ok && readStored(`unfinished:${person}`, null)) {
+        const message = conversations.get(input.conversationId)?.messages.at(-2)
+        if (message) fake.emit.chat({ type: 'turn-started', sessionRevision: revision, conversationId: input.conversationId, turnId: result.data.turnId, message })
+      }
+      return result
     },
   } as unknown as NonNullable<Parameters<typeof createFakeBridge>[0]>['chat'],
 })

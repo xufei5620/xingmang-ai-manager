@@ -989,6 +989,72 @@ describe('ui-services bootstrap host', () => {
     expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'tool-notice', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
   })
 
+  it.each(['xm', 'api'] as const)('offers only the %s home turn interrupted by quitting, without replaying it', async siteId => {
+    const owner = { ...chatOwner, siteId }
+    const tools = createChatFixture({ defaultScript: { deltas: ['已经写好第一行'], requireApproval: {
+      approvalId: 'approval', toolName: 'bash', summary: '查看状态',
+      arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'],
+    } } })
+    await tools.switchTo(owner)
+    function open(service: typeof tools.chat) {
+      let api!: ChatBridgeService
+      const { host } = createHostHarness(tools.root, '1.0', true, {
+        chat: {
+          service, getActiveTurnCount: service.getActiveTurnCount, holdNewTurns: service.holdNewTurns,
+          quiesce: service.quiesce, accountSwitched: service.accountSwitched, dispose: service.dispose,
+          onOnline() {}, onSiteAnswered() {},
+        },
+        accountSessionReady: new Promise<void>(() => undefined),
+        domains: { nativeChat: service, readAccountLease: () => owner } as NonNullable<UiServicesHostOptions['domains']>,
+        createDomains: given => createUiDomainsHost({
+          ...given, definitions: {}, factories: {}, ipcMain: { handle() {}, removeHandler() {} },
+        }),
+        registerBridge({ chat }) { api = chat; return () => {} },
+      })
+      return { host, api }
+    }
+    const first = open(tools.chat)
+    expect(await first.api.listConversations({ unfinishedOnly: true })).toMatchObject({ data: { items: [] } })
+    const id = await tools.create('claude')
+    const sent = await first.api.sendMessage(tools.input(id))
+    if (!sent.ok) throw new Error(sent.error.code)
+    if (!sent.data.accepted) throw new Error('expected a live reply')
+    const other = await tools.create()
+    expect(await tools.send(other)).toMatchObject({ ok: true })
+    expect(await first.api.stopTurn({ conversationId: other })).toMatchObject({ ok: true })
+    await first.host.prepareToQuit()
+    first.host.dispose()
+
+    const saved = await fs.readFile(path.join(tools.root, 'native-chat', 'v1', siteId, 'user-' + owner.userId, 'unfinished.json'), 'utf8')
+    expect(JSON.parse(saved)).toEqual({
+      version: 1, siteId, userId: owner.userId, unfinished: { turn: { conversationId: id, turnId: sent.data.turnId } },
+    })
+    const next = open(tools.build())
+    const previous = () => next.api.listConversations({ unfinishedOnly: true })
+    try {
+      expect(await previous()).toMatchObject({ ok: true, data: {
+        items: [{ conversationId: id, title: tools.input(id).text }], unfinishedTurnId: sent.data.turnId,
+      } })
+      const history = await next.api.listConversations()
+      if (!history.ok) throw new Error(history.error.code)
+      expect(history.data.items.map(item => item.conversationId).sort()).toEqual([id, other].sort())
+      expect(history.data.unfinishedTurnId).toBeUndefined()
+      expect(await next.api.updateConversation({ conversationId: id, dismissUnfinishedTurnId: 'older' })).toMatchObject({ ok: false })
+      expect(await previous()).toMatchObject({ data: { unfinishedTurnId: sent.data.turnId } })
+      expect(await next.api.updateConversation({ conversationId: id, dismissUnfinishedTurnId: sent.data.turnId })).toMatchObject({ ok: true })
+      expect(await previous()).toMatchObject({ data: { items: [] } })
+      expect(tools.operations).toHaveLength(2)
+    } finally {
+      next.host.dispose()
+    }
+    const again = open(tools.build())
+    try {
+      expect(await again.api.listConversations({ unfinishedOnly: true })).toMatchObject({ data: { items: [] } })
+    } finally {
+      again.host.dispose()
+    }
+  })
+
   it('routes project actions to the public index while keeping the original picker and new chat flow', async () => {
     let chosen = ''
     const openFolder = vi.fn(async (_directory: string) => {})
