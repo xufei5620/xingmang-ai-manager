@@ -380,6 +380,60 @@ describe('retrying', () => {
   })
 })
 
+describe('turning off a phone channel from the computer', () => {
+  it('keeps the task and its approval card live until that task is confirmed', async () => {
+    const { service } = rig.remote
+    const changes: Array<string | undefined> = []
+    service.subscribe((event) => {
+      if (event.type === 'snapshot-changed') changes.push(event.snapshot.channels[0].activeTaskId)
+    })
+    await say('正在做的事')
+    rig.chats.turn().askApproval()
+    await rig.clock.settle()
+    const card = rig.feishu.cards[0]
+    const off = { channel: 'feishu', enabled: false } as const
+    expect(await service.setEnabled(off)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(rig.chats.stops).toHaveLength(0)
+    expect(rig.remote.runningCount()).toBe(1)
+    expect(card.outcome).toBeNull()
+    const channel = take(await service.getSnapshot()).channels[0]
+    expect(channel.state).toBe('connected')
+    expect(channel.activeTaskId).toEqual(expect.any(String))
+    expect(changes.at(-1)).toBe(channel.activeTaskId)
+    const result = take(await service.setEnabled({ ...off, confirmedTaskId: channel.activeTaskId }))
+    expect(result.channels[0]).toMatchObject({ state: 'off', boundPerson: { idTail: '7f3a' } })
+    expect(changes.at(-1)).toBeUndefined()
+    expect(rig.chats.stops).toEqual(['conversation-1'])
+    expect(card.outcome).toBe('第 1 条已作废。')
+  })
+
+  it('switches off an idle channel without interrupting the other phone', async () => {
+    await rig.host.login?.saveCredential('{"token":"sample-weixin-token"}', 'wx_sample', rig.weixin.owner)
+    await rig.clock.settle()
+    rig.weixin.say('从微信发起')
+    await rig.clock.settle()
+    const { service } = rig.remote
+    const { channels } = take(await service.setEnabled({ channel: 'feishu', enabled: false }))
+    expect(channels[0].state).toBe('off')
+    expect(channels[0].activeTaskId).toBeUndefined()
+    expect(channels[1].activeTaskId).toEqual(expect.any(String))
+    expect(rig.chats.stops).toHaveLength(0)
+    expect(rig.remote.runningCount()).toBe(1)
+  })
+
+  it('rejects an old confirmation if a different task has already started', async () => {
+    const { service } = rig.remote
+    await say('第一件事')
+    const confirmedTaskId = take(await service.getSnapshot()).channels[0].activeTaskId
+    rig.chats.turn().complete()
+    await say('第二件事')
+    expect(await service.setEnabled({ channel: 'feishu', enabled: false, confirmedTaskId })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(take(await service.getSnapshot()).channels[0].activeTaskId).not.toBe(confirmedTaskId)
+    expect(rig.chats.stops).toHaveLength(0)
+    expect(rig.remote.runningCount()).toBe(1)
+  })
+})
+
 describe('stopping', () => {
   it('stops the turn it started', async () => {
     await say('做很久')

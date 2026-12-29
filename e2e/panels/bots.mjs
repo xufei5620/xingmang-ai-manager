@@ -1,22 +1,32 @@
 import assert from 'node:assert/strict'
 
 /** 正式窗口接假主程序，保留窗口对双击的统一处理。 */
-function installTidyHost() {
+function installTidyHost(keepRunning) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
   const sample = () => import('/xingmang/panels/fixtures/bots.ts')
   window.tidyActions = []
-  const change = async (action, state) => {
+  let running = true
+  let schedulePaused = false
+  const change = async (action) => {
     window.tidyActions.push(action)
-    return ok({ ...(await sample()).tidyListingBot, state, statusLabel: state === 'paused' ? '已暂停' : '已停止' })
+    if (action === 'stop' || !keepRunning) running = false
+    if (action === 'run') running = true
+    if (action === 'pause' || action === 'resume') schedulePaused = action === 'pause'
+    const bot = (await sample()).tidyListingBot
+    const state = running ? 'running' : schedulePaused ? 'paused' : 'idle'
+    const statusLabel = running ? bot.statusLabel : schedulePaused ? '已暂停' : '已停止'
+    return ok({ ...bot, state, statusLabel, schedulePaused, nextRunAt: schedulePaused ? null : bot.nextRunAt })
   }
   const bots = service({
     subscribe: quiet,
     getOverview: async () => ok((await sample()).overview),
     getCompanion: async () => ok((await sample()).tidyListingBot),
-    pause: () => change('pause', 'paused'),
-    resume: () => change('resume', 'idle'),
+    pause: () => change('pause'),
+    resume: () => change('resume'),
+    stopRun: () => change('stop'),
+    runNow: () => change('run'),
   })
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
@@ -30,17 +40,79 @@ function installTidyHost() {
 export default function register({ check, open, visit }) {
   const openBots = (scenario) => open(scenario, '.bots-page')
 
-  check('a second click on pause cannot resume a bot that was analysing files', async (shared) => {
+  async function withTidyHost(shared, keepRunning, test) {
     await openBots('应用7_Bot_全部Bot')
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage()
     try {
       await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installTidyHost)
+      await page.addInitScript(installTidyHost, keepRunning)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).first().click()
       await page.locator('.bots-entry').filter({ hasText: '文件整理' }).first().click()
       await page.getByRole('heading', { name: '分析文件中' }).waitFor()
+      await test(page)
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('pausing a bot keeps the current analysis and its separate stop button', async (shared) => {
+    await withTidyHost(shared, true, async (page) => {
+      const working = page.getByRole('heading', { name: '分析文件中' })
+      const stop = page.getByRole('button', { name: '停止', exact: true })
+      const pause = page.getByRole('button', { name: '暂停计划' })
+      const resume = page.getByRole('button', { name: '恢复运行' })
+      await stop.waitFor()
+      await pause.click()
+      await resume.waitFor()
+      assert.equal(await working.isVisible(), true)
+      assert.equal(await stop.isVisible(), true)
+      assert.equal(await page.getByText('自动运行已暂停', { exact: true }).isVisible(), true)
+      await resume.press('Enter')
+      await pause.waitFor()
+      assert.equal(await working.isVisible(), true)
+      const box = await stop.boundingBox()
+      const point = [box.x + box.width / 2, box.y + box.height / 2]
+      await page.mouse.click(...point)
+      await page.getByRole('button', { name: '立即运行' }).waitFor()
+      await page.mouse.click(...point)
+      assert.equal(await working.isVisible(), false)
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause', 'resume', 'stop'])
+    })
+  })
+
+  check('a second click near the left edge of pause cannot stop an active bot', async (shared) => {
+    await withTidyHost(shared, true, async (page) => {
+      const box = await page.getByTitle('暂停 Bot').boundingBox()
+      const point = [box.x + 6, box.y + box.height / 2]
+      await page.mouse.click(...point)
+      await page.getByRole('button', { name: '恢复运行' }).waitFor()
+      await page.mouse.click(...point)
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause'])
+      assert.equal(await page.getByRole('heading', { name: '分析文件中' }).isVisible(), true)
+    })
+  })
+
+  check('a second click on run cannot stop the bot just started', async (shared) => {
+    await withTidyHost(shared, true, async (page) => {
+      const stop = page.getByRole('button', { name: '停止', exact: true })
+      await stop.click()
+      const run = page.getByRole('button', { name: '立即运行' })
+      await page.waitForFunction(() => document.querySelector('.bots-header .xm-button:not(.settling)')?.textContent.includes('立即运行'))
+      const box = await run.boundingBox()
+      const point = [box.x + box.width / 2, box.y + box.height / 2]
+      await page.mouse.click(...point)
+      await stop.waitFor()
+      await page.mouse.click(...point)
+      assert.deepEqual(await page.evaluate(() => window.tidyActions), ['stop', 'run'])
+      assert.equal(await page.getByRole('heading', { name: '分析文件中' }).isVisible(), true)
+    })
+  })
+
+  check('a second click on pause cannot resume a bot that was analysing files', async (shared) => {
+    // 分析恰好在暂停时完成，恢复按钮仍然要挡住双击。
+    await withTidyHost(shared, false, async (page) => {
       const pause = page.getByTitle('暂停 Bot')
       const resume = page.getByRole('button', { name: '恢复运行' })
       const waitingForMouse = () => resume.evaluate((button) => getComputedStyle(button).cursor === 'default' && button.classList.contains('settling'))
@@ -75,9 +147,7 @@ export default function register({ check, open, visit }) {
       await resume.press('Enter')
       await pause.waitFor()
       assert.deepEqual(await page.evaluate(() => window.tidyActions), ['pause', 'resume', 'pause', 'resume'])
-    } finally {
-      await page.close()
-    }
+    })
   })
 
   // 一种窗口一条，分得开，不挤在同一份里。

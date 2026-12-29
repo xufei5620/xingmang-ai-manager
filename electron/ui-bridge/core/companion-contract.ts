@@ -46,7 +46,7 @@ export type CompanionState =
   | 'stopped'
   | 'paused'
 
-/** 为什么停在这里。customer 是客户点的暂停或停止，其余要客户处理。 */
+/** 为什么停在这里。customer 是客户点的停止，其余要客户处理。 */
 export type CompanionStopReason =
   | 'customer'
   | 'insufficient-balance'
@@ -110,6 +110,8 @@ export interface CompanionSummary {
   readonly name: string
   readonly avatar: CompanionAvatar
   readonly state: CompanionState
+  /** 客户暂停了后续自动运行。眼前这一次仍可能在运行或等客户处理。 */
+  readonly schedulePaused?: boolean
   readonly stopReason: CompanionStopReason | null
   /** 现在怎么样，例如“整理方案待确认”，主进程写好。 */
   readonly statusLabel: string
