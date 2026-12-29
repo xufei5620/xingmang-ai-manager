@@ -264,6 +264,12 @@ for (const phase of ['before', 'after']) {
     ['JSON error', 'api', 'service-status.json', '{"error":"Service Unavailable","code":503}'],
     ['an error carrying a timestamp', 'api', 'service-status.json', '{"updatedAt":"2026-12-29T00:00:00Z","detail":"Service Unavailable"}'],
     ['a malformed maintenance notice', 'xm', 'service-status.json', '{"maintenance":{"active":"Service Unavailable"}}'],
+    ['a mistyped feature', 'api', 'service-status.json', '{"featuresOff":[{"feature":["install:codex"]}]}'],
+    ['a mistyped page', 'xm', 'service-status.json', '{"knownIssues":[{"page":["home"],"message":"维护中"}]}'],
+    ['an ambiguous withdrawal', 'xm', 'service-status.json', '{"badVersions":[],"bad_versions":["0.2.29"]}'],
+    ['a service failure with a valid status field', 'api', 'service-status.json', '{"failed":true,"maintenance":{"active":false}}'],
+    ['an ambiguous withdrawal version', 'api', 'service-status.json', '{"badVersions":["01.0.0"]}'],
+    ['an ambiguous manifest version', 'xm', 'latest.yml', artifacts('xm', '01.0.0')['latest.yml']],
     ['duplicate withdrawals', 'xm', 'service-status.json', '{"badVersions":["0.2.29"],"bad\\u0056ersions":[]}'],
     ['invalid UTF-8', 'xm', 'service-status.json', Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff]), Buffer.from('"}')])],
   ]) {
