@@ -14,6 +14,8 @@ export type SettingsIntent =
   | { readonly kind: 'invoice-order'; readonly tradeNo: string }
   | { readonly kind: 'show-invoices' }
   | { readonly kind: 'show-disabled-keys' }
+  /** 从首次说明点进来，开关能操作了才记作看过。 */
+  | { readonly kind: 'reporting-notice' }
 
 export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> extends Pick<HostPageProps, 'dark' | 'platform' | 'openFeatures' | 'showToast' | 'navigate'> {
   /** 绑在这一次登录上的领域接口，规矩同 `HostPageProps.domains`。 */
@@ -29,6 +31,7 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   /** 还没存上的画布，退出登录就没了，要先存一次、再说。 */
   readonly unsaved: Pick<UnsavedWork, 'count' | 'save'>
   readonly intent: SettingsIntent | null
+  openPrivacyPolicy?(): void
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }
 
@@ -58,6 +61,7 @@ export function defineSettingsPage<TDomain extends UiDomainId>(definition: HostS
 export function readySettingsPages(pages: Iterable<HostSettingsPage>, readyDomains: readonly string[]): HostSettingsPage[] {
   return [...pages].filter(({ requires }) => requires.every((id) => readyDomains.includes(id))).map((page) => {
     // 订单和隐私即使没有这些子功能也能打开。搜索不能把客户带到未开放的子页。
+    if (page.section === 'privacy' && !readyDomains.includes('deviceData')) return { ...page, unavailableSettings: ['deviceData', 'storage'] }
     const optional = page.section === 'orders' ? 'invoice' : page.section === 'privacy' ? 'storage' : null
     return optional && !readyDomains.includes(optional) ? { ...page, unavailableSettings: [optional] } : page
   })

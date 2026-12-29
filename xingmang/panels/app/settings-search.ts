@@ -29,6 +29,10 @@ const pageAliases: Partial<Record<SettingsSectionId, string>> = {
   network: '代理',
 }
 
+const privacyControls = [
+  row('隐私'), row('自动发送错误报告', '错误上报', 'sendErrorReports'), row('匿名使用统计', undefined, 'shareUsageStatistics'),
+]
+
 // 只收固定的设置名，不拿客户的对话、账号资料、文件名或订单做索引。子选项指向所属的控件，不代客户点它。
 const items: Record<SettingsSectionId, readonly Setting[]> = {
   profile: [
@@ -113,8 +117,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
   privacy: [
     block('占用空间', '.settings-storage', '作品 对话 备份与日志 清理 可清理'),
     row('素材文件夹', '更换文件夹 找回原文件夹 重复的旧副本', 'storage'),
-    row('备份与迁移'), row('工具配置备份', '查看备份 恢复备份'), row('隐私'),
-    row('自动发送错误报告', '错误上报', 'sendErrorReports'), row('匿名使用统计', undefined, 'shareUsageStatistics'),
+    row('备份与迁移'), row('工具配置备份', '查看备份 恢复备份'), ...privacyControls,
     row('运行日志', '查看运行日志'),
   ],
   updates: [
@@ -146,8 +149,9 @@ export function matchSettingTargets(features: OpenFeatures, query: string, unava
   for (const section of settingsSectionIds) {
     if (!isSettingsSectionOpen(section, features) || (only && !only.has(section))) continue
     const { label } = settingsSections[section]
-    const page = block(label, '.xm-settings-header h1', pageAliases[section])
-    const targets = [page, ...items[section]]
+    const privacyOnly = section === 'privacy' && !available('deviceData')
+    const page = block(label, '.xm-settings-header h1', privacyOnly ? undefined : pageAliases[section])
+    const targets = privacyOnly ? [page, ...privacyControls, row('隐私政策')] : [page, ...items[section]]
     if (section === 'usage') targets.push(...usageSearchOptions(available('supportsConversations')))
     for (const item of targets) {
       if (item.requires && !available(item.requires)) continue

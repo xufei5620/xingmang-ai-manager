@@ -232,9 +232,11 @@ export function HostApp(props: HostAppProps) {
     ? readyPages
     : readyPages.filter(({ id }) => id !== 'apps')
   const allSettingsPages = props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings)
+  // 服务启动了不代表已经有账号。登录前的隐私页和设置搜索都只接本机偏好。
+  const settingsDomains = hostState.authenticated ? readyDomains : readyDomains.filter((id) => id !== 'deviceData' && id !== 'storage')
   const settingsPages = [
-    ...readySettingsPages(allSettingsPages, readyDomains),
-    ...failedSettingsPages(allSettingsPages, readyDomains, failedDomains, (section) => explainUnavailable(settingsSections[section].label, section)),
+    ...readySettingsPages(allSettingsPages, settingsDomains),
+    ...failedSettingsPages(allSettingsPages, settingsDomains, failedDomains, (section) => explainUnavailable(settingsSections[section].label, section)),
   ]
   const canSwitchAccount = hostState.capabilities?.supportsSavedAccountSwitch ?? false
   const openFeatures = resolveOpenFeatures(pages, settingsPages, canSwitchAccount)
@@ -703,6 +705,7 @@ export function HostApp(props: HostAppProps) {
     else openPage('home', 'sidebar')
   }, [showingPending, pendingSend])
 
+  const privacy = findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy')
   const shell = {
     platform: hostState.platform,
     theme: hostState.theme,
@@ -711,6 +714,9 @@ export function HostApp(props: HostAppProps) {
     fullScreen: hostState.fullScreen,
     toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
+    onOpenPrivacy: privacy && !privacy.failed && hostState.phase !== 'starting' && hostState.phase !== 'expired' && !navigationPaused
+      ? () => openSection('privacy', { kind: 'reporting-notice' })
+      : undefined,
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
@@ -726,7 +732,8 @@ export function HostApp(props: HostAppProps) {
       domains={domains}
       billing={activeBridge.billing}
       account={activeBridge.account}
-      readyDomains={readyDomains}
+      readyDomains={settingsDomains}
+      openPrivacyPolicy={() => openLink('privacy')}
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}
@@ -983,7 +990,6 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      onOpenPrivacy={findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy') ? () => openSection('privacy') : undefined}
       insideApp={insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
