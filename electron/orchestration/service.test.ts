@@ -525,6 +525,53 @@ describe('teamwork permissions', () => {
     expect(await world.domain.changePlan({ teamworkId: ready.teamworkId, revision: ready.revision, providerByTaskId: { t1: 'grok' } })).toMatchObject({ ok: false, error: { code: 'PROVIDER_UNAVAILABLE' } })
   })
 
+  it('keeps deletion explicit when the file is too large to back up', async () => {
+    fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
+    const world = create(behaveWell(plan({ title: '甲', writes: ['大表.csv'] }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'files', files: [{ path: '大表.csv', operation: 'delete' }] })
+        turn.finish({ summary: String(answer.allow) })
+      },
+    }))
+    await start(world, 'auto')
+    const { teamworkId, approvals: [first] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(first.kind).toBe('delete')
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
+    const { approvals: [large] } = await until(world, ({ approvals }) => approvals.some(({ approvalId }) => approvalId !== first.approvalId))
+    expect(large).toMatchObject({
+      kind: 'delete', title: '删除大文件', detail: expect.stringContaining('删除后无法撤销'),
+      canUndo: false, fileNames: ['大表.csv'], choices: ['allow-once', 'deny'],
+    })
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: large.approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).toBe('false')
+    expect(read('大表.csv')).toHaveLength(2_000)
+  })
+
+  it('does not hide deletion behind a large write in the same approval', async () => {
+    fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
+    fs.writeFileSync(at('旧表.csv'), '原文')
+    const world = create(behaveWell(plan({ title: '甲', writes: [] }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'files', files: [{ path: '大表.csv', operation: 'write' }, { path: '旧表.csv', operation: 'delete' }] })
+        turn.finish({ summary: String(answer.allow) })
+      },
+    }))
+    await start(world)
+    const { teamworkId, approvals: [first] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(first).toMatchObject({ kind: 'delete', title: '删除和修改文件', choices: ['allow-once', 'deny'] })
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
+    const { approvals: [large] } = await until(world, ({ approvals }) => approvals.some(({ approvalId }) => approvalId !== first.approvalId))
+    expect(large).toMatchObject({ kind: 'delete', title: expect.stringContaining('删除'), canUndo: false, choices: ['allow-once', 'deny'] })
+    expect(large.detail).toContain('无法撤销')
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: large.approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].executionNotice).toContain('未同意修改「大表.csv」')
+    expect(done.tasks[0].executionNotice).toContain('未同意删除「旧表.csv」')
+    expect(read('大表.csv')).toHaveLength(2_000)
+    expect(read('旧表.csv')).toBe('原文')
+  })
+
   it('works on a copy of a large file when the customer says so', async () => {
     fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
     const world = create(behaveWell(plan({ title: '甲', writes: ['大表.csv'] }), {
@@ -575,6 +622,7 @@ describe('what the customer changed while the work is going on', () => {
     await start(made)
     const { teamworkId, approvals: [approval] } = await until(made, ({ approvals }) => approvals.length > 0)
     expect(approval).toMatchObject({ kind: 'write', fileNames: ['甲.md'], canUndo: false, choices: ['edit-copy', 'allow-once', 'deny'] })
+    expect(approval.detail).toContain('直接修改会覆盖这些改动，无法撤销')
     unwrap(await made.domain.respondApproval({ teamworkId, approvalId: approval.approvalId, choice: 'edit-copy' }))
     await until(made, ({ status }) => status === 'completed')
     expect([read('甲.md'), read('甲_副本.md')]).toEqual(['客户改过', 'AI 第二次'])
@@ -971,6 +1019,60 @@ describe('teamwork interruptions', () => {
 
 describe('teamwork stop, restart and account change', () => {
   const never: FakeBehavior = () => undefined
+
+  it('previews, undoes and restores a stopped team write without starting another round', async () => {
+    fs.writeFileSync(at('甲.md'), '原文')
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
+      work: async (turn) => { await writeFile(turn, '甲.md', '改动') },
+    }))
+    await start(world)
+    await happens(() => read('甲.md') === '改动')
+    const { teamworkId: taskId, status } = unwrap(await world.domain.stop({ teamworkId: (await current(world)).teamworkId }))
+    expect(status).toBe('stopped')
+    const target = { taskId, scope: 'whole-task' as const }
+    const { previewId, rollbackableFiles } = unwrap(await world.rollback.domain.previewRollback(target))
+    expect(rollbackableFiles.map(({ relativeLocation }) => relativeLocation)).toEqual(['甲.md'])
+    expect(read('甲.md')).toBe('改动')
+    const result = unwrap(await world.rollback.domain.executeRollback({ ...target, previewId, confirmRecycleBinDelete: true, confirmCascadeLaterAiEdits: true }))
+    expect(read('甲.md')).toBe('原文')
+    unwrap(await world.rollback.domain.undoRollback({ taskId, rollbackRecordId: result.record.rollbackRecordId }))
+    expect(read('甲.md')).toBe('改动')
+    expect((await current(world)).status).toBe('stopped')
+    expect(world.turns.map(({ purpose }) => purpose)).toEqual(['plan', 'work'])
+  })
+
+  it('rejects a stale stopped preview and keeps later customer edits when undoing only the other file', async () => {
+    fs.writeFileSync(at('甲.md'), '原甲')
+    fs.writeFileSync(at('乙.md'), '原乙')
+    const world = create(behaveWell(plan({ writes: ['甲.md', '乙.md'] }), {
+      work: async (turn) => {
+        await writeFile(turn, '甲.md', 'AI 甲')
+        await writeFile(turn, '乙.md', 'AI 乙')
+      },
+    }))
+    const { teamworkId } = await start(world)
+    await happens(() => read('乙.md') === 'AI 乙')
+    unwrap(await world.domain.stop({ teamworkId }))
+    const target = { taskId: teamworkId, scope: 'whole-task' as const }
+    const rollback = world.rollback.domain
+    const stale = unwrap(await rollback.previewRollback(target))
+    fs.writeFileSync(at('乙.md'), '客户的乙')
+    expect(await rollback.executeRollback({ ...target, previewId: stale.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_INVALID_OR_EXPIRED' } })
+    expect([read('甲.md'), read('乙.md')]).toEqual(['AI 甲', '客户的乙'])
+    const fresh = unwrap(await rollback.previewRollback(target))
+    expect(fresh.customerModifiedFiles.map(({ relativeLocation }) => relativeLocation)).toEqual(['乙.md'])
+    const result = unwrap(await rollback.executeRollback({
+      ...target, previewId: fresh.previewId,
+      customerFileChoices: fresh.rollbackableFiles.map(({ fileChangeId, relativeLocation }) => ({ fileChangeId, decision: relativeLocation === '甲.md' ? 'overwrite' : 'skip' })),
+    }))
+    expect([read('甲.md'), read('乙.md')]).toEqual(['原甲', '客户的乙'])
+    fs.writeFileSync(at('甲.md'), '客户的甲')
+    const restore = { taskId: teamworkId, rollbackRecordId: result.record.rollbackRecordId }
+    const check = unwrap(await rollback.undoRollback(restore))
+    expect(check.executed).toBe(false)
+    expect([read('甲.md'), read('乙.md')]).toEqual(['客户的甲', '客户的乙'])
+    expect((await current(world)).status).toBe('stopped')
+  })
 
   it('stops everything at once and refuses what arrives late', async () => {
     const late: boolean[] = []
@@ -1670,7 +1772,9 @@ describe('teamwork conversation with the customer', () => {
     }))
     await start(world)
     await answerNext(world, 'delete', 'allow-once')
-    await answerNext(world, 'oversized-file', 'deny')
+    const { approvals: [large] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(large).toMatchObject({ kind: 'delete', title: '删除大文件', canUndo: false, choices: ['allow-once', 'deny'] })
+    await answerNext(world, 'delete', 'deny')
     const done = await until(world, ({ status }) => status === 'completed')
     expect(read('big.txt')).toBe(content)
     expect(done.tasks[0].resultSummary).toBe('false')

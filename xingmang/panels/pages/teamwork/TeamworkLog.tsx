@@ -96,6 +96,26 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
   )
 }
 
+export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
+  const undone = describeUndone(teamwork.changes)
+  const save = undone === null ? onSaveAsBot : undefined
+  const showUndo = teamwork.phase === 'stopped'
+    ? teamwork.changes.some((change) => !change.undone)
+    : undone === null && teamwork.changes.length > 0
+  const undo = showUndo ? onUndo : undefined
+  return (
+    <>
+      {undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span>{onRestore && <Button onClick={onRestore}>恢复</Button>}</div>}
+      {(save || undo) && (
+        <div className="teamwork-summary-actions">
+          {save && <Button variant="primary" onClick={save}><Icon name="calendar-sync" size={16} />设为 Bot</Button>}
+          {undo && <Button onClick={undo}><Icon name="undo-2" size={16} />撤销本次修改</Button>}
+        </div>
+      )}
+    </>
+  )
+}
+
 export function CompletedSummary({ teamwork, onOpenFolder, onSaveAsBot, onUndo, onRestore }: LogActions & { teamwork: Teamwork }) {
   const tasks = teamwork.tasks.filter(({ status }) => status !== 'skipped')
   const passed = tasks.filter(hasPassedReview).length
@@ -103,21 +123,12 @@ export function CompletedSummary({ teamwork, onOpenFolder, onSaveAsBot, onUndo, 
   const checks = passed === tasks.length ? `${passed} 项检查全部通过`
     : hasDenial ? `${passed} 项检查通过，其他任务请查看记录` : `${passed} 项检查通过，${tasks.length - passed} 项未检查`
   const returns = countReturns(tasks)
-  const undone = describeUndone(teamwork.changes)
-  const undoable = teamwork.changes.length > 0
   return (
     <>
       {teamwork.summary.map((text) => <div key={text} className="teamwork-text loose">{text}</div>)}
       <TraceRow icon="folder-check" text={`${hasDenial ? '查看文件夹' : '已保存到'} ${teamwork.folderLabel}`} onOpen={onOpenFolder} />
       {teamwork.reviewEnabled && passed > 0 && <TraceRow icon="shield-check" text={checks} detail={returns > 0 ? `退回修改 ${returns} 次` : undefined} />}
-      {undone !== null
-        ? <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span>{onRestore && <Button onClick={onRestore}>恢复</Button>}</div>
-        : (
-          <div className="teamwork-summary-actions">
-            {onSaveAsBot && <Button variant="primary" onClick={onSaveAsBot}><Icon name="calendar-sync" size={16} />设为 Bot</Button>}
-            {onUndo && undoable && <Button onClick={onUndo}><Icon name="undo-2" size={16} />撤销本次修改</Button>}
-          </div>
-        )}
+      <ChangeActions teamwork={teamwork} onUndo={onUndo} onRestore={onRestore} onSaveAsBot={onSaveAsBot} />
     </>
   )
 }

@@ -97,6 +97,32 @@ describe('teamwork page', () => {
     expect(render(teamworkSamples.finished)).not.toContain('title="完成后可查看"')
   })
 
+  it('offers undo after stopping without resuming or claiming completion', () => {
+    const { stopped, running, finished } = teamworkSamples
+    const html = render({ ...stopped, changes: finished.changes })
+    expect(html).toContain('已停止')
+    expect(html).toContain('继续</button>')
+    expect(html).toContain('撤销本次修改</button>')
+    expect(html).toContain('title="完成后可查看"')
+    expect(html).not.toContain('已保存到')
+    expect(html).not.toContain('设为 Bot')
+    expect(render({ ...stopped, changes: [] })).not.toContain('撤销本次修改</button>')
+    expect(render({ ...running, changes: finished.changes })).not.toContain('撤销本次修改</button>')
+    expect(render({ ...stopped, changes: finished.changes }, { onUndo: undefined })).not.toContain('撤销本次修改</button>')
+  })
+
+  it('keeps remaining changes reachable after a partial undo on a stopped team', () => {
+    const { stopped, finished, undone } = teamworkSamples
+    const partial = render({ ...stopped, changes: [undone.changes[0], finished.changes[1]] })
+    expect(partial).toContain('已撤销 1 项修改')
+    expect(partial).toContain('恢复</button>')
+    expect(partial).toContain('撤销本次修改</button>')
+    const all = render({ ...stopped, changes: undone.changes })
+    expect(all).toContain('恢复</button>')
+    expect(all).not.toContain('撤销本次修改</button>')
+    expect(render({ ...finished, changes: [undone.changes[0], finished.changes[1]] })).not.toContain('撤销本次修改</button>')
+  })
+
   it('does not say every check passed when one task was never checked', () => {
     const { finished } = teamworkSamples
     expect(render(finished)).toContain('4 项检查全部通过')
