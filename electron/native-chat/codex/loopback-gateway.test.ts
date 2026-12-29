@@ -272,6 +272,41 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
   })
 
   it.each([
+    { scenario: 'interrupted', status: 502, body: () => new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(Buffer.from('invalid_api_key')) },
+      pull(controller) { controller.error(new Error('connection lost')) },
+    }) },
+    { scenario: 'stalled', status: 408, body: () => new ReadableStream<Uint8Array>() },
+    { scenario: 'oversized', status: 502, body: () => ' '.repeat(33) },
+    { scenario: 'missing', status: 502, body: () => null, headers: new Headers({ 'content-length': '8' }) },
+    { scenario: 'short', status: 502, body: () => ' ', headers: new Headers({ 'content-length': '8' }) },
+    { scenario: 'empty', status: 401, body: () => null, headers: new Headers({ 'content-length': '0' }) },
+    { scenario: 'whitespace', status: 401, body: () => '\u3000', headers: new Headers({ 'content-length': '3' }) },
+    { scenario: 'decompressed', status: 401, body: () => ' ', headers: new Headers({ 'content-length': '21', 'content-encoding': 'gzip' }) },
+  ])('checks the 401 body before treating it as empty ($scenario)', async ({ body, headers, status }) => {
+    const gateway = await startCodexLoopbackGateway({
+      maxErrorBodyBytes: 32,
+      idleTimeoutMs: 100,
+      turnGate: makeOpenTurnGate(),
+      resolveUpstream: async () => ({ baseUrl: 'https://relay.invalid/v1', apiKey: 'opaque-gateway-fixture' }),
+      fetchImpl: async () => new Response(body(), { status: 401, headers }),
+    })
+    openGateways.push(gateway)
+    const response = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(response.status).toBe(status)
+    expect(await response.text()).not.toContain('invalid_api_key')
+    const failure = gateway.getLastUpstreamError()
+    expect(failure).toMatchObject(status === 401
+      ? { statusCode: 401, message: 'HTTP 401' }
+      : { statusCode: status, code: 'NETWORK_ERROR' })
+    expect(failure?.errorObject).toBeUndefined()
+  })
+
+  it.each([
     ['bare JSON', 'queue heartbeats'],
     ['SSE', 'queue heartbeats'],
     ['quoted text and tool input', 'queue heartbeats'],

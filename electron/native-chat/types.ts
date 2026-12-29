@@ -1421,7 +1421,9 @@ export function mapErrorToNativeChatError(
 export function toChatUiError(error: NativeChatNormalizedError): UiDomainError<ChatErrorCode> {
   return {
     code: error.chatErrorCode,
-    customerMessage: error.customerMessage,
+    // 再次发送时会先核对，可能沿用已有密钥。这里还不知道核对结果。
+    customerMessage: error.chatErrorCode === 'TOOL_NOT_CONFIGURED' && error.customerMessage === relayQuotaFailureMessages.keyInvalid
+      ? '当前账号的密钥已失效，重新发送时会重新核对密钥' : error.customerMessage,
     retryable: error.retryable,
     ...(error.actionHint !== undefined ? { actionHint: error.actionHint } : {}),
   }

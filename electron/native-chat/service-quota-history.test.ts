@@ -81,6 +81,11 @@ describe('interrupted turns after restarting the service', () => {
     expect(describeStop({ ...latest.stop, providerName: 'Codex' })).toMatchObject({
       title, actions: [{ id: 'continue', label: '继续' }],
     })
+    if (detail.messages.at(-1)?.historyMissing) {
+      const notice = describeStop({ ...latest.stop, providerName: 'Codex' })
+      expect(notice.detail).toContain('未读到本轮记录')
+      expect(notice.detail).not.toContain('已保留')
+    }
     if (groups.length > 1) {
       const first = buildTurn(groups[0], { active: false })
       expect(first.stop).toBeUndefined()
@@ -273,6 +278,181 @@ describe('interrupted turns after restarting the service', () => {
       expect(take(await older.getConversation({ conversationId })).messages).toEqual(all.messages)
     }
     expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  it('offers continue when the tool exited before its saved step reached the live stream', async () => {
+    const f = fixture({ defaultScript: {
+      turnId: 'native', deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'TOOL_EXITED' }),
+    } }, { now: () => new Date(start + 5_000).toISOString() })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    expect((await f.read(conversationId)).lastStopHasProgress).toBe(false)
+    await f.chat.dispose()
+    for (const limit of [1, 100]) {
+      const again = f.build({ history: history(completedWithStep('native')) })
+      const opened = take(await again.getConversation({ conversationId, limit }))
+      expect(opened.lastStopReason).toBe('tool-exited')
+      await checkNotice(opened, '回答已中断')
+      expect(take(await again.listConversations()).items[0].lastStopHasProgress).toBe(true)
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['NETWORK_ERROR', 'network-disconnected'], ['TOOL_EXITED', 'tool-exited'], ['CONTEXT_FULL', 'context-full'],
+  ] as const)('distinguishes the previous reply from a completed second turn after %s, including older receipts', async (code, reason) => {
+    let time = start
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'first-native', deltas: ['已经做完'] },
+      second: { turnId: 'second-native', deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code }) },
+    } }, { now: () => new Date(time).toISOString() })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    time += 75_000
+    const sent = take(await f.send(conversationId, 'second'))
+    if (!sent.accepted) throw new Error('Expected the second question to be accepted')
+    await f.idle()
+    await f.chat.dispose()
+    const first = codex('first-native', 'completed')
+    const both = [...first, ...readCodexTurn({
+      id: 'second-native', startedAt: start / 1000 + 70, completedAt: start / 1000 + 77, status: 'completed',
+      items: [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] },
+        { type: 'agentMessage', id: 'a', text: '第二问也答完了' }],
+    }, scope).messages]
+    for (const legacy of [false, true]) {
+      if (legacy) await f.store.update(account, index => { delete index.conversations[0].receipts[1].nativeTurnDigest })
+      for (const limit of [1, 100]) {
+        const completed = f.build({ history: history(both) })
+        const answered = take(await completed.getConversation({ conversationId, limit }))
+        expect.soft(answered.lastStopReason).toBeNull()
+        expect.soft(answered.messages).toEqual(both.slice(-limit))
+        const missing = f.build({ history: history(first) })
+        expect(take(await missing.listConversations()).items[0].lastStopReason).toBe(reason)
+        const opened = take(await missing.getConversation({ conversationId, limit }))
+        expect.soft(opened.lastStopReason).toBe(reason)
+        expect.soft(opened.messages.at(-1)).toMatchObject({
+          turnId: sent.turnId, stopReason: reason, historyMissing: true, requestSent: true,
+        })
+        expect(take(await missing.sendMessage(f.input(conversationId, 'second')))).toEqual(sent)
+      }
+    }
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['answer', 'step', 'question'] as const)('keeps a local question on its native turn with a final %s', async ending => {
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], emitTurnFailed: network } },
+      { now: () => new Date(start + 1_000).toISOString() })
+    const conversationId = await f.create()
+    const sent = take(await f.send(conversationId))
+    if (!sent.accepted) throw new Error('Expected an accepted turn')
+    await f.idle()
+    await f.chat.dispose()
+    const questions = createNativeChatQuestionLog(f.root)
+    await questions.append(account, conversationId, {
+      messageId: 'asked', turnId: sent.turnId, role: 'system', content: '', status: 'completed',
+      createdAt: new Date(start + 350).toISOString(),
+      question: { requestId: 'format', state: 'answered', items: [{ question: '用哪种格式？', selected: ['表格'] }] },
+    })
+    const messages = ending === 'step' ? completedWithStep('native') : codex('native', ending === 'answer' ? 'completed' : 'question')
+    for (const limit of [1, 100]) {
+      const again = f.build({ history: history(messages), questions })
+      const newest = take(await again.getConversation({ conversationId, limit }))
+      expect(newest.lastStopReason).toBe(ending === 'answer' ? null : 'network-disconnected')
+      if (limit === 1) take(await again.getConversation({ conversationId, beforeMessageId: newest.messages[0].messageId }))
+      const all = take(await again.getConversation({ conversationId }))
+      expect(all.messages.filter(message => message.question)).toMatchObject([{ messageId: 'asked', turnId: 'native' }])
+      expect(all.messages[0].role).toBe('user')
+      if (ending !== 'question') expect(all.messages.at(-1)).toEqual(messages.at(-1))
+      if (ending === 'step') await checkNotice(all, '网络连接已断开')
+      if (ending === 'question') expect(all.lastStopHasProgress).toBe(false)
+    }
+  })
+
+  it('keeps a question in the first of two turns in the same second on every page size', async () => {
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'first-native', deltas: ['已经做完'] },
+      second: { turnId: 'second-native', deltas: [], emitTurnFailed: network },
+    } }, { now: () => new Date(start + 500).toISOString() })
+    const conversationId = await f.create()
+    const sent = take(await f.send(conversationId))
+    if (!sent.accepted) throw new Error('Expected an accepted turn')
+    await f.idle()
+    take(await f.send(conversationId, 'second'))
+    await f.idle()
+    await f.chat.dispose()
+    const questions = createNativeChatQuestionLog(f.root)
+    await questions.append(account, conversationId, {
+      messageId: 'first-ask', turnId: sent.turnId, role: 'system', content: '', status: 'completed',
+      createdAt: new Date(start + 350).toISOString(),
+      question: { requestId: 'ask', state: 'answered', items: [{ question: '用哪种格式？', selected: ['表格'] }] },
+    })
+    const messages = [...codex('first-native', 'completed'), ...codex('second-native', 'completed')]
+    for (const limit of [1, 2, 3, 100]) {
+      const again = f.build({ history: history(messages), questions })
+      const collected: ChatMessageRecord[] = []
+      let beforeMessageId: string | undefined
+      do {
+        const page = take(await again.getConversation({ conversationId, limit, beforeMessageId }))
+        collected.unshift(...page.messages)
+        beforeMessageId = page.historyPagination?.nextBeforeMessageId ?? undefined
+      } while (beforeMessageId && collected.length < 10)
+      expect(collected.map(message => message.messageId)).toEqual(['first-native:u', 'first-ask', 'first-native:a', 'second-native:u', 'second-native:a'])
+      expect(collected[1].turnId).toBe('first-native')
+    }
+    const later = f.build({ history: history([...messages, ...codex('external', 'completed')]) })
+    const latest = take(await later.getConversation({ conversationId, limit: 1 }))
+    expect(latest.lastStopReason).toBeNull()
+    expect(latest.messages).toMatchObject([{ turnId: 'external', content: '已经做完' }])
+  })
+
+  it('recognizes an external reply in the same second even on a one-message page with one receipt', async () => {
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], emitTurnFailed: network } },
+      { now: () => new Date(start + 350).toISOString() })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    await f.chat.dispose()
+    const messages = [...codex('native', 'interrupted'), ...codex('external', 'completed')]
+    for (const limit of [1, 100]) {
+      const again = f.build({ history: history(messages) })
+      const opened = take(await again.getConversation({ conversationId, limit }))
+      expect(opened.lastStopReason).toBeNull()
+      expect(opened.messages.at(-1)).toEqual(messages.at(-1))
+    }
+  })
+
+  it('keeps an interrupted Claude reply until another turn was answered in the tool', async () => {
+    const now = new Date(start).toISOString()
+    const f = fixture({ defaultScript: { turnId: 'native', deltas: [], requireApproval: {
+      approvalId: 'ask', toolName: 'bash', summary: '查看状态', arguments: {}, allowedDecisions: ['deny'],
+    } } }, { now: () => now })
+    const conversationId = await f.create('claude')
+    take(await f.send(conversationId))
+    const snapshot = await f.store.read(account)
+    expect(snapshot.conversations[0].activeTurnId).toBeTruthy()
+    await f.chat.dispose()
+    await f.store.update(account, index => { index.conversations = snapshot.conversations })
+    const claude = createClaudeTranscriptParser(() => scope)
+    claude.row({ type: 'user', uuid: 'u', message: { role: 'user', content: words }, timestamp: now })
+    claude.row({ type: 'assistant', uuid: 'a', message: { role: 'assistant', content: '先看一下文件' }, timestamp: new Date(start + 3_000).toISOString() })
+    const partial = claude.finish().messages
+    const next = createClaudeTranscriptParser(() => scope)
+    for (const role of ['user', 'assistant']) next.row({
+      type: role, uuid: 'next-' + role, message: { role, content: role === 'user' ? '继续' : '好了' },
+      timestamp: new Date(start + 10_000).toISOString(),
+    })
+    const complete = [...partial, ...next.finish().messages]
+    for (const limit of [1, 100]) {
+      const again = f.build({ history: history(partial) })
+      expect(take(await again.listConversations()).items[0].lastStopReason).toBe('app-restarted')
+      const opened = take(await again.getConversation({ conversationId, limit }))
+      expect(opened.lastStopReason).toBe('app-restarted')
+      await checkNotice(opened, '回答已中断')
+      const later = f.build({ history: history(complete) })
+      expect(take(await later.getConversation({ conversationId, limit })).lastStopReason).toBeNull()
+    }
   })
 
   it('distinguishes an empty file-change ending from an answer followed by a history notice', async () => {

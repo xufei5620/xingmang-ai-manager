@@ -13,6 +13,11 @@ import { toStoredQuotaFailure } from './types'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
+/** These interruptions can occur after acceptance but before a native history entry exists. */
+export function needsTurnMatch(reason: ChatTurnStopReason | null | undefined) {
+  return reason === 'network-disconnected' || reason === 'app-restarted' || reason === 'tool-exited' || reason === 'context-full'
+}
+
 /** A tool's arbitrary ID or a customer's question must never be copied into a failure receipt. */
 export function quotaFingerprint(conversationId: string, value: string): string {
   return createHash('sha256').update(conversationId).update('\0').update(value).digest('hex')
@@ -196,8 +201,7 @@ export function journal(
       }
       // Acceptance may be the last durable write before a crash. Keep only
       // the fingerprint needed to recognise this turn in Codex history.
-      if (item.providerId === 'codex' && (status === 'accepted' || details.reason === 'network-disconnected'
-        || details.reason === 'app-restarted')) {
+      if (item.providerId === 'codex' && !pending.quota && (status === 'accepted' || needsTurnMatch(details.reason))) {
         if (details.nativeTurnId) pending.nativeTurnDigest = quotaFingerprint(conversationId, details.nativeTurnId)
       } else delete pending.nativeTurnDigest
       return structuredClone(item)

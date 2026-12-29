@@ -7,6 +7,18 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it('asks to check a missing turn before continuing without claiming to have recovered it', () => {
+    const stopped = { providerName: 'Codex', hasProgress: true, requestSent: true, historyMissing: true }
+    for (const reason of ['network-disconnected', 'app-restarted', 'tool-exited'] as const) {
+      const notice = describeStop({ ...stopped, reason })
+      expect(notice.detail).toContain('未读到本轮记录')
+      expect(notice.detail).toContain('继续前请先核对')
+      expect(notice.detail).not.toContain('已保留')
+      expect(notice.actions.map(action => action.id)).toEqual(['continue'])
+    }
+    expect(describeStop({ ...stopped, historyMissing: false, reason: 'network-disconnected' }).detail).toContain('已保留')
+  })
+
   it('offers the key list for a disabled chat key without offering an automatic replacement', () => {
     const customerMessage = '对话用的 API Key 被你停用了'
     const cause = { code: 'TOOL_NOT_CONFIGURED', providerName: 'Codex', hasProgress: false, unsent: true } as const
@@ -33,6 +45,9 @@ describe('why an answer stopped', () => {
     const customerMessage = '当前账号的密钥已失效，重新发送后将自动更换新密钥'
     const notice = describeStop({ ...cause, customerMessage })
     expect(notice.title).toContain('密钥已失效')
+    expect(notice.detail).toContain('重新核对')
+    expect(notice.detail).not.toContain('自动更换')
+    expect(describeStop({ ...cause, customerMessage: '当前账号的密钥已失效，重新发送时会重新核对密钥' })).toEqual(notice)
     expect(notice.detail).toContain('重试可能再次扣费')
     expect(notice.actions.map(action => action.id)).toEqual(['retry'])
     expect(describeStop({ ...cause, customerMessage, hasProgress: true }).actions.map(action => action.id)).toEqual(['continue'])

@@ -119,6 +119,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       code: 'TOOL_NOT_CONFIGURED', customerMessage: relayQuotaFailureMessages.keyInvalid, actionHint: 'retry',
     })
     expect(mapErrorToNativeChatError(invalid)).toEqual(invalid)
+    expect(toChatUiError(invalid).customerMessage).toBe('当前账号的密钥已失效，重新发送时会重新核对密钥')
     const generic = mapErrorToNativeChatError({ code: 'TOOL_NOT_CONFIGURED' })
     expect(generic).toMatchObject({
       customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.TOOL_NOT_CONFIGURED, actionHint: 'configure-tool',
