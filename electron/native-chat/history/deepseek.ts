@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { isRecord } from '../../input-guards'
 import { localPathPresentSync } from '../../safe-local-data'
+import { patchChanges } from '../service-interactive-approval'
 import type { ChatMessageAttachmentInput } from '../types'
 import {
   forEachJsonLine,
@@ -14,8 +15,11 @@ import {
 } from './history-files'
 import {
   UNKNOWN_TIME,
+  changeLocation,
+  countDiffLines,
   countLines,
   createHistoryTurn,
+  describeReplacement,
   toIsoTime,
   type HistoryFileChangeInput,
   buildHistoryPathScope,
@@ -25,7 +29,7 @@ import {
   type HistoryTurnBuilder,
   type HistoryTurnEnd,
 } from './transcript'
-import type { HistoryMessageRecord, NativeChatHistorySource } from './types'
+import type { HistoryFileChangeItem, HistoryMessageRecord, NativeChatHistorySource } from './types'
 import { ZstdOutputLimitError, decompressZstdFrames } from './zstd-frames'
 
 const WORKER_SESSION_ID_RE = /^xm-dsh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -67,11 +71,25 @@ function parseArguments(value: unknown): Record<string, unknown> {
   }
 }
 
+export function isDeepSeekWriteTool(name: string, args: Record<string, unknown>): boolean {
+  if (name === 'str_replace_editor') return ['create', 'str_replace', 'insert', 'undo_edit'].includes(text(args.command))
+  return name === 'write' || name === 'edit' || name === 'apply_patch'
+}
+
+function recordedPath(value: unknown): string {
+  return typeof value === 'string' && value === value.trim() && !/[\0\r\n]/.test(value) ? value : ''
+}
+
+function toolFile(args: Record<string, unknown>): string {
+  return recordedPath(args.file_path) || recordedPath(args.path)
+}
+
 function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit<HistoryStepInput, 'id' | 'at'> {
-  const file = text(args.file_path) || text(args.path)
+  const file = toolFile(args)
   const files = file ? [file] : []
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
   if (mcp) return { toolName: mcp[2]!, kind: 'connector', connectorName: mcp[1]! }
+  if (isDeepSeekWriteTool(name, args)) return { toolName: name, kind: 'edit-file', files }
   switch (name) {
     case 'bash':
     case 'pwsh':
@@ -82,11 +100,8 @@ function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit
     case 'glob':
     case 'grep':
       return { toolName: name, kind: 'search', label: text(args.pattern) }
-    case 'write':
-    case 'edit':
-    case 'apply_patch':
     case 'str_replace_editor':
-      return { toolName: name, kind: 'edit-file', files }
+      return { toolName: name, kind: args.command === 'view' ? 'read-file' : 'other', files }
     case 'web_search':
       return { toolName: name, kind: 'web', label: text(args.query) }
     case 'web_fetch':
@@ -102,17 +117,79 @@ function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit
   }
 }
 
-function readFileChanges(meta: unknown, args: Record<string, unknown>): HistoryFileChangeInput[] {
-  if (!isRecord(meta)) return []
-  const target = text(meta.path)
-  if (meta.operation === 'create' && target) {
-    return [{ path: target, kind: 'added', ...(typeof args.content === 'string' ? { linesAdded: countLines(args.content), linesRemoved: 0 } : {}) }]
+interface RecordedWrite {
+  name: string
+  args: Record<string, unknown>
+  fileActionId?: string
+}
+
+function readFileChanges(raw: unknown, { name, args }: RecordedWrite, scope: HistoryPathScope): Pick<HistoryStepResult, 'fileChanges' | 'incompleteFilePaths'> {
+  const meta = isRecord(raw) ? raw : {}
+  const target = recordedPath(meta.path)
+  const fragments = records(meta.diffs)
+  const incompleteFilePaths: (string | null)[] = []
+  // The call can invalidate an older comparison, never prove that a write
+  // happened. Only the result supplies file entries and their contents.
+  const key = (file: string) => changeLocation(file, scope).key
+  const missing = new Map<string, string>()
+  const requested = toolFile(args)
+  const primaryPath = target || requested
+  if (primaryPath) missing.set(key(primaryPath), primaryPath)
+  if (name === 'apply_patch' && args.input !== undefined) {
+    const patch = patchChanges(args.input)
+    if (!patch?.length) incompleteFilePaths.push(null)
+    else for (const change of patch) missing.set(key(change.path), change.path)
   }
-  if (meta.operation === 'delete' && target) return [{ path: target, kind: 'deleted' }]
-  const changed = new Set(records(meta.diffs).map((diff) => text(diff.path)).filter(Boolean))
-  // 只有带对比的才算改动：读文件这类步骤的 meta 里也有 path。
-  if (changed.size === 0) return []
-  return [...(target ? [target] : changed)].map((file) => ({ path: file, kind: 'modified' }))
+  let unnamed = meta.diffs !== undefined && (!Array.isArray(meta.diffs) || meta.diffs.length !== fragments.length)
+  // A single patch can name a primary path and still change several files.
+  // Prefer the recorded fragment when both spellings name the same file.
+  let primary: Record<string, unknown> | undefined
+  if (target && (meta.operation === 'create' || meta.operation === 'delete')) {
+    const location = key(target)
+    primary = fragments.find(({ path: file }) => typeof file === 'string' && location === key(file))
+    if (!primary) {
+      primary = { path: target }
+      fragments.unshift(primary)
+    }
+  }
+  const changes: HistoryFileChangeInput[] = []
+  for (const fragment of fragments) {
+    const { oldText, newText } = fragment
+    const file = recordedPath(fragment.path)
+    if (!file) {
+      unnamed = true
+      continue
+    }
+    missing.delete(key(file))
+    const legacy = oldText === undefined && newText === undefined
+    const operation = legacy && fragment === primary ? meta.operation : undefined
+    if (operation === 'create' || (oldText === null && typeof newText === 'string')) {
+      const content = newText ?? args.content
+      changes.push({
+        path: file, kind: 'added',
+        ...(typeof content === 'string' ? { diff: content, linesAdded: countLines(content), linesRemoved: 0 } : {}),
+      })
+    } else if (operation === 'delete' || (newText === null && typeof oldText === 'string')) {
+      changes.push({
+        path: file, kind: 'deleted',
+        ...(typeof oldText === 'string' ? { linesAdded: 0, linesRemoved: countLines(oldText) } : {}),
+      })
+    } else {
+      if (!legacy && (typeof oldText !== 'string' || typeof newText !== 'string')) {
+        incompleteFilePaths.push(file)
+        continue
+      }
+      if (!legacy && oldText === newText) continue
+      const replacement = legacy ? args : { old_string: oldText, new_string: newText }
+      const diff = legacy && (fragments.length > 1 || (requested && key(requested) !== key(file)))
+        ? undefined : describeReplacement(replacement)
+      if (legacy && !diff) incompleteFilePaths.push(file)
+      changes.push({ path: file, kind: 'modified', ...(diff ? { diff, ...countDiffLines(diff) } : {}) })
+    }
+  }
+  for (const file of missing.values()) incompleteFilePaths.push(file)
+  if (!missing.size && (unnamed || !fragments.length)) incompleteFilePaths.push(null)
+  return { fileChanges: changes, incompleteFilePaths }
 }
 
 function contentText(content: unknown): string {
@@ -147,9 +224,20 @@ export interface DeepSeekTranscriptParser {
   }
 }
 
+// The live harness names toolExecution items from tool/call, not from the
+// model's earlier announcement or the later tool/result. An empty override
+// keeps a model-supplied call id from being trusted as a live action.
+function deepSeekFileActionId(header: Record<string, unknown> | null, seq: unknown): string {
+  const session = text(header?.id)
+  if (header?.version !== RECORD_VERSION || !VENDOR_SESSION_ID_RE.test(session)
+    || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return ''
+  return `dsh-modern:${session}:event:${seq}:tool`
+}
+
 export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSeekTranscriptParser {
   const messages: HistoryMessageRecord[] = []
-  const argumentsByCall = new Map<string, Record<string, unknown>>()
+  const latestFiles = new Map<string, HistoryFileChangeItem>()
+  const writesByCall = new Map<string, RecordedWrite>()
   const denied = new Set<string>()
   const approvals = new Map<string, string>()
   let header: Record<string, unknown> | null = null
@@ -160,15 +248,27 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
   let unrecognized = 0
 
   function closeTurn(end: HistoryTurnEnd): void {
-    if (turn) messages.push(...turn.finish(end, updatedAt ?? undefined))
+    if (turn) {
+      // 最后一段压缩记录截断时，只能读到调用。被明确拒绝的操作没有执行。
+      for (const [callId, write] of writesByCall) {
+        if (denied.has(callId)) continue
+        const { incompleteFilePaths } = readFileChanges(undefined, write, scope)
+        for (const file of incompleteFilePaths ?? []) turn.markIncompleteFile(file)
+      }
+      messages.push(...turn.finish(end, updatedAt ?? undefined))
+    }
     turn = null
+    writesByCall.clear()
+    denied.clear()
+    approvals.clear()
   }
 
   function startStep(callId: string, name: string, rawArguments: unknown, at: string): void {
     if (!turn || !callId || turn.hasStep(callId)) return
     const args = parseArguments(rawArguments)
-    argumentsByCall.set(callId, args)
-    turn.step({ id: callId, at, ...describeDeepSeekTool(name, args) })
+    const step = describeDeepSeekTool(name, args)
+    if (step.kind === 'edit-file') writesByCall.set(callId, { name, args })
+    turn.step({ id: callId, at, ...step })
   }
 
   function userMessage(data: Record<string, unknown>, id: string, at: string): void {
@@ -226,12 +326,16 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
     const callId = text(message.toolCallId)
     const output = contentText(message.content)
     const error = isRecord(data.error) ? data.error : {}
+    const write = writesByCall.get(callId)
+    writesByCall.delete(callId)
     let result: HistoryStepResult
     if (denied.has(callId) || error.code === 'SANDBOX_ESCALATION_REJECTED') result = { status: 'denied' }
-    else if (message.isError === true) result = { status: 'failed', output }
-    else {
-      const args = argumentsByCall.get(callId) ?? {}
-      result = { status: 'completed', output, fileChanges: readFileChanges(data.meta, args) }
+    else if (data.error !== undefined || (message.isError !== undefined && message.isError !== false)) result = { status: 'failed', output }
+    else result = {
+      status: 'completed',
+      output,
+      fileActionId: write?.fileActionId ?? '',
+      ...(write ? readFileChanges(data.meta, write, scope) : {}),
     }
     turn?.settleStep(callId, result)
   }
@@ -252,7 +356,7 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
       switch (raw.type) {
         case 'turn/start':
           closeTurn({ kind: 'stopped', reason: 'app-restarted' })
-          turn = createHistoryTurn(`turn-${String(data.turn)}`, scope)
+          turn = createHistoryTurn(`turn-${String(data.turn)}`, scope, latestFiles)
           break
         case 'turn/end':
           updatedAt = at
@@ -267,9 +371,24 @@ export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSee
         case 'assistant/attempt':
           unfinishedAnswer(data, id, at)
           break
-        case 'tool/call':
-          startStep(text(data.callId), text(data.name), data.arguments, at)
+        case 'tool/call': {
+          const callId = text(data.callId)
+          const name = text(data.name)
+          const announced = writesByCall.get(callId)
+          if (!announced) startStep(callId, name, data.arguments, at)
+          const write = announced ?? writesByCall.get(callId)
+          if (write && write.name !== name) writesByCall.delete(callId)
+          else if (write) {
+            // Either record can be a placeholder. Never splice the contents
+            // of one call into a different target from the other record.
+            if (announced) {
+              const args = parseArguments(data.arguments)
+              if (Object.keys(args).length) write.args = args
+            }
+            write.fileActionId = write.fileActionId === undefined ? deepSeekFileActionId(header, raw.seq) : ''
+          }
           break
+        }
         case 'approval/asked':
           approvals.set(text(data.id), text(data.callId))
           break

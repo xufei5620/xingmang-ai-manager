@@ -23,9 +23,50 @@ describe('changed files of a conversation', () => {
     expect(items.map(({ changeId }) => changeId)).toEqual(['x2', 'x1', 'a1'])
   })
 
+  it('drops the old name on rename, even if the new name was then deleted', () => {
+    const moved = { ...item('b', 'move'), previousRelativePath: 'a', kind: 'renamed' as const }
+    const deleted = { ...item('b', 'end'), kind: 'deleted' as const }
+    for (const changes of [[moved], [moved, deleted], [{ ...deleted, previousRelativePath: 'a' }]]) {
+      const { items } = collectChanges([turn('1', [item('a')]), turn('2', changes)])
+      expect(items).toEqual([changes.at(-1)])
+    }
+  })
+
+  it('keeps the last write within a turn and any later creation at the former name', () => {
+    const moved = { ...item('b', 'move'), previousRelativePath: 'a', kind: 'renamed' as const }
+    const { items } = collectChanges([turn('1', [item('a')]), turn('2', [moved, item('b', 'last'), item('a', 'new')])])
+    expect(items.map(({ changeId }) => changeId)).toEqual(['last', 'new'])
+  })
+
+  it('keeps both final files after a name swap and hides their earlier versions', () => {
+    const swapped = [
+      { ...item('a', 'was-b'), kind: 'renamed' as const, previousRelativePath: 'b' },
+      { ...item('b', 'was-a'), kind: 'renamed' as const, previousRelativePath: 'a' },
+    ]
+    const earlier = turn('1', [item('a'), item('b'), item('other')])
+    for (const files of [swapped, [...swapped].reverse()]) {
+      expect(collectChanges([earlier, turn('2', files)]).items).toEqual([...files, item('other')])
+    }
+  })
+
   it('says so when any turn could not list everything', () => {
     expect(collectChanges([turn('1', [item('a')], { complete: false }), turn('2', [])]).complete).toBe(false)
     expect(collectChanges([turn('1', [item('a')], { totalCount: 3 })]).complete).toBe(false)
     expect(collectChanges([])).toEqual({ items: [], complete: true })
+  })
+
+  it('keeps only the confirmed name after an unconfirmed edit without changing the earlier turn', () => {
+    const old = { ...item('note.txt', 'old'), hasLaterUnconfirmedEdit: true as const }
+    const other = item('other.txt')
+    const messages = [turn('1', [old, other]), turn('2', [], { complete: false })]
+    const changes = collectChanges(messages)
+    expect(changes.complete).toBe(false)
+    expect(changes.items[0]).toMatchObject({ relativePath: 'note.txt', diffAvailable: false })
+    expect(changes.items[0]).not.toHaveProperty('linesAdded')
+    expect(changes.items[0]).not.toHaveProperty('linesRemoved')
+    expect(changes.items[1]).toEqual(other)
+    expect(old).toMatchObject({ diffAvailable: true, linesAdded: 1 })
+    const latest = item('note.txt', 'new')
+    expect(collectChanges([...messages, turn('3', [latest])]).items).toEqual([latest, other])
   })
 })

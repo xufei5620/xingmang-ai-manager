@@ -1490,6 +1490,16 @@ describe('skills that go with one message', () => {
 })
 
 describe('chat session on the home page', () => {
+  it('deduplicates folder clicks only within the same conversation', async () => {
+    const openProjectFolder = vi.fn<ChatBridgeService['openProjectFolder']>(async () => uiOk({ opened: true as const }))
+    const { session } = await open({ openProjectFolder })
+    await Promise.all([session.openFolder('shared', 'first'), session.openFolder('shared', 'first'), session.openFolder('shared', 'next')])
+    expect(openProjectFolder.mock.calls).toEqual([
+      [{ folderId: 'shared', conversationId: 'first' }],
+      [{ folderId: 'shared', conversationId: 'next' }],
+    ])
+  })
+
   it('opens a folder once per sign-in while pending, and never lets the old reply unlock the new one', async () => {
     let finishOld: () => void = () => undefined
     let finishNew: () => void = () => undefined

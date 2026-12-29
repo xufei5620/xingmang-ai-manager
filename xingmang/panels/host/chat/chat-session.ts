@@ -27,6 +27,7 @@ import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLog
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
+import { createHostActionRunner } from '../../pages/shared/host-action'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { deliversReply } from '../tools/reply-visibility'
@@ -319,6 +320,7 @@ export function createChatSession(options: ChatSessionOptions) {
   const { chat, notify, now } = options
   const store = createObservable<ChatSessionState>(emptyChatState)
   const folders = createOpenActions()
+  const files = createHostActionRunner(() => undefined)
   const ledgers = new Map<string, SendLedger & { choice: ChatChoice }>()
   // 这次登录里选过的文件、技能和请求号不进草稿。重开只剩原话、选项和需补选的名字。
   const heldDetails = new WeakMap<ChatHeldQuestion, {
@@ -1227,6 +1229,21 @@ export function createChatSession(options: ChatSessionOptions) {
 
   const picking = new Set<string | null>()
 
+  /** 正文和侧栏可能同时出现同一个文件。系统实际只做定位时，还要告诉客户去哪里找。 */
+  async function showFile(conversationId: string, changeId: string, action: 'open' | 'reveal') {
+    const input = { conversationId, changeId }
+    const key = JSON.stringify([conversationId, changeId, action])
+    const result = await files.run<{ ok: true; message?: string }>(key, async () => {
+      const reply = action === 'open' ? await chat.openFileChangeInSystemApp(input) : await chat.revealFileChangeInFolder(input)
+      if (!reply.ok) {
+        if (reply.error.code === 'ACCOUNT_SWITCHED') return { ok: false, canceled: true }
+        return { ok: false, message: reply.error.customerMessage }
+      }
+      return { ok: true, message: 'customerMessage' in reply.data ? reply.data.customerMessage : undefined }
+    }, unfinishedMessage)
+    if (result?.message) notify(result.message)
+  }
+
   function refresh() {
     void loadCatalog()
     void loadList()
@@ -1237,6 +1254,7 @@ export function createChatSession(options: ChatSessionOptions) {
   function clear(keepHomeDraft = false) {
     generation += 1
     folders.reset()
+    files.reset()
     // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
     drafts.stop()
     for (const buffer of buffers.values()) buffer.clear()
@@ -1269,6 +1287,7 @@ export function createChatSession(options: ChatSessionOptions) {
       if (next === owner && next !== null) {
         expireForks()
         folders.reset()
+        files.reset()
         // 选文件夹的许可跟着登录走，重新登录以后旧的不能用了。字还在屏幕上，少了文件夹要写明。
         store.setState((current) => ({ ...current, folders: [], folderId: null, homeMissing: joinExtras(current.homeMissing, toExtras([], [], folderNameOf(current))) }))
         refresh()
@@ -1456,8 +1475,9 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     /** 在系统的文件管理器里打开选好的文件夹。位置由主程序自己找，打不开的原因也由它说。 */
-    openFolder(folderId: string) {
-      return folders.open(folderId, () => chat.openProjectFolder({ folderId }), notify, unfinishedMessage)
+    openFolder(folderId: string, conversationId?: string) {
+      const target = conversationId === undefined ? { folderId } : { folderId, conversationId }
+      return folders.open(JSON.stringify(target), () => chat.openProjectFolder(target), notify, unfinishedMessage)
     },
 
     async browseFolder() {
@@ -1725,24 +1745,21 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     async requestDiff(id: string, changeId: string) {
-      if (conversation(id)?.diffs[changeId]?.status === 'loading') return
+      const view = conversation(id)
+      const status = view?.diffs[changeId]?.status
+      if (!view || status === 'loading' || status === 'ready') return
       const started = generation
       const set = (diff: FileDiff) => patch(id, (current) => ({ ...current, diffs: { ...current.diffs, [changeId]: diff } }))
-      set({ status: 'loading' })
+      const pending: FileDiff = { status: 'loading' }
+      set(pending)
       const result = await ask(() => chat.getFileChangeDiff({ conversationId: id, changeId }))
-      if (started === generation) set(result.ok ? { status: 'ready', text: result.data.diffText, truncated: result.data.truncated } : { status: 'failed' })
+      if (started !== generation || conversation(id)?.diffs[changeId] !== pending) return
+      if (result.ok) set({ status: 'ready', text: result.data.diffText, truncated: result.data.truncated })
+      else set({ status: 'failed', customerMessage: result.error.code === 'ACCOUNT_SWITCHED' ? undefined : result.error.customerMessage })
     },
 
-    async openFile(id: string, changeId: string) {
-      const result = await ask(() => chat.openFileChangeInSystemApp({ conversationId: id, changeId }))
-      if (!result.ok) notify(result.error.customerMessage)
-      else if (result.data.customerMessage) notify(result.data.customerMessage)
-    },
-
-    async revealFile(id: string, changeId: string) {
-      const result = await ask(() => chat.revealFileChangeInFolder({ conversationId: id, changeId }))
-      if (!result.ok) notify(result.error.customerMessage)
-    },
+    openFile: (id: string, changeId: string) => showFile(id, changeId, 'open'),
+    revealFile: (id: string, changeId: string) => showFile(id, changeId, 'reveal'),
 
     reloadList: loadList,
     reloadCatalog: loadCatalog,

@@ -31,6 +31,7 @@ import {
   redactChatContentText,
   type NativeChatStreamBuffers,
 } from '../events'
+import { readCodexFileChanges } from '../history/codex'
 import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-gate'
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import { addSkillLine, isPlainSkillName } from '../skill-names'
@@ -995,7 +996,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     )
   }
 
-  function emitAdapterEvent(event: NativeChatAdapterEvent, session?: ActiveCodexSession): void {
+  function emitAdapterEvent(event: NativeChatAdapterEvent, session?: ActiveCodexSession, fileItem?: Record<string, unknown>): void {
     const ctx = {
       getSensitiveValues: () => gatherSensitiveValues(session),
       userHome: resolveUserHomeForRedaction(),
@@ -1008,7 +1009,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (event.type === 'action-started' || event.type === 'message-ended') {
       releaseStreamTails(buffers, event.nativeSessionId, event.turnId, event.requestId, dispatchListenerEvent)
     }
-    const sanitized = buildWhitelistedAdapterEvent(event, buffers, ctx)
+    const files = fileItem?.changes !== undefined ? readCodexFileChanges(fileItem) : undefined
+    const sanitized = buildWhitelistedAdapterEvent(event, buffers, ctx, files)
     if (!sanitized) return
     const outbound: NativeChatAdapterEvent = sanitized.type === 'disconnected'
       ? {
@@ -1669,7 +1671,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           title: '文件变更',
           toolName: 'fileChange',
           arguments: redactAnyForContext({ changes: item.changes }, session),
-        }, session)
+        }, session, item)
       } else if (itemType === 'mcpToolCall') {
         const server = readNonEmptyString(item.server) ?? undefined
         const tool = readNonEmptyString(item.tool) ?? 'tool'
@@ -1726,10 +1728,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         return
       }
       const rawStatus = readNonEmptyString(item.status)
-      const status: 'completed' | 'failed' | 'canceled' =
-        rawStatus === 'failed' ? 'failed'
-          : (rawStatus === 'declined' || rawStatus === 'interrupted' || rawStatus === 'canceled') ? 'canceled'
-            : 'completed'
+      const canceled = rawStatus === 'declined' || rawStatus === 'interrupted' || rawStatus === 'canceled'
+      // Completion of the notification alone does not prove a patch was applied.
+      const unconfirmedPatch = itemType === 'fileChange' && (item.status !== 'completed' || item.error != null)
+      const status = canceled ? 'canceled' : rawStatus === 'failed' || unconfirmedPatch ? 'failed' : 'completed'
       const actionType =
         itemType === 'commandExecution' ? 'command'
           : itemType === 'fileChange' ? 'file_change'
@@ -1754,7 +1756,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             ? { output: redactAnyForContext(item.result, session) }
             : {}),
         ...(errText ? { error: redactStringForContext(errText, session) } : {}),
-      }, session)
+      }, session, itemType === 'fileChange' && status === 'completed' ? item : undefined)
       return
     }
 

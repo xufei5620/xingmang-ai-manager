@@ -7,6 +7,7 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiDomainError } from '../ui-bridge/core/common'
+import { createLiveFileChanges } from './service-files'
 import type { ServiceProviderId } from './service-model'
 import { buildActivityMessage, buildStreamUsage, buildStreamUserMessage } from './service-stream-records'
 import { missingFinalText, takeStreamDelta } from './service-stream-text'
@@ -17,6 +18,7 @@ export interface NativeChatStreamOptions {
   conversationId: string
   turnId: string
   providerId: ServiceProviderId
+  projectPath?: string
   contextWindowTokens?: number | null
   userMessage: ChatMessageRecord
   now: () => string
@@ -88,6 +90,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
   const messages = new Map<string, ChatMessageRecord>()
   const lanes: Record<Lane, LaneState> = { assistant: newLane(), reasoning: newLane() }
   const actions = new Map<string, number>()
+  const changes = options.projectPath ? createLiveFileChanges(options.projectPath, turnId) : undefined
   const pending = new Map<Lane, string>()
   const truncated = new Set<Lane>()
   // An adapter may finish before acknowledging send. Capture the selected
@@ -255,7 +258,10 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       case 'action-completed': {
         progress = true
         const prior = actions.get(event.actionId)
-        if (event.actionId.length > 1024 || (!prior && actions.size >= MAX_ACTIONS)) return
+        if (event.actionId.length > 1024 || (!prior && actions.size >= MAX_ACTIONS)) {
+          changes?.markIncomplete()
+          return
+        }
         const sequence = prior ?? actions.size + 1
         const previous = messages.get(`${turnId}-activity-${sequence}`)
         if (previous && (event.type === 'action-started' || previous.status !== 'streaming')) return
@@ -264,6 +270,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
           if (closed || !current()) return
         }
         actions.set(event.actionId, sequence)
+        changes?.accept(event)
         const message = markAwaiting(
           buildActivityMessage(event, providerId, turnId, sequence, previous?.createdAt ?? now(), previous),
           event.actionId === awaitingId,
@@ -339,15 +346,22 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     }
     const messageId = segmentId('assistant')
     const assistant = messages.get(messageId)
+    const fileChanges = changes?.finish()
     if (result.status === 'completed') {
-      const message: ChatMessageRecord = assistant ?? {
+      const last: ChatMessageRecord = assistant ?? {
         messageId, turnId, role: 'assistant', content: '', createdAt: now(), status: 'completed',
       }
+      const message = fileChanges ? { ...last, fileChanges } : last
       messages.set(messageId, message)
-      options.emit({ type: 'turn-completed', ...scope, message, contextUsage })
+      options.emit({ type: 'turn-completed', ...scope, message, contextUsage, ...(fileChanges ? { fileChanges } : {}) })
     } else if (result.status === 'stopped') {
+      if (fileChanges) {
+        const last = [...messages.values()].at(-1)!
+        messages.set(last.messageId, { ...last, fileChanges })
+      }
       options.emit({
         type: 'turn-stopped', ...scope, reason: result.reason, hasProgress: progress, requestSent,
+        ...(fileChanges ? { fileChanges } : {}),
         ...(assistant ? { partialMessageId: messageId } : {}),
       })
     } else {
@@ -356,9 +370,9 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       const failureId = `${turnId}-failure`
       messages.set(failureId, {
         messageId: failureId, turnId, role: 'system', content: error.customerMessage, createdAt: now(),
-        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress, requestSent,
+        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress, requestSent, ...(fileChanges ? { fileChanges } : {}),
       })
-      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress, requestSent })
+      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress, requestSent, ...(fileChanges ? { fileChanges } : {}) })
     }
   }
 

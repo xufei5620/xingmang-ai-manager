@@ -729,6 +729,7 @@ export function HostApp(props: HostAppProps) {
     }
     if (trail.current === 'conversation' && conversationId !== null) {
       const project = findProject(toolLists?.getState(), conversationId)
+      const folderId = chatState.conversations[conversationId]?.detail?.projectFolder.folderId
       return (
         <HostConversation
           chat={chat}
@@ -737,6 +738,7 @@ export function HostApp(props: HostAppProps) {
           summary={talk}
           projectName={project?.displayName}
           onChooseFolder={() => chooseFolder(columnToolId ?? chatState.providerId, talk && findGroupId(toolLists?.getState(), talk))}
+          onOpenFolder={folderId ? () => void chat.openFolder(folderId, conversationId) : undefined}
           openFeatures={workingFeatures}
           header={header}
           onNewConversation={() => {

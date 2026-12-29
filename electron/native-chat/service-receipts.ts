@@ -3,7 +3,7 @@ import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } 
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { redactChatContentText } from './events'
 import { checkRoom, indexEntry, optionFields } from './service-conversations'
-import { isRetired } from './service-index-tidy'
+import { isRetired, noteFileChangeProofs } from './service-index-tidy'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
 import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -136,7 +136,7 @@ export function journal(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
     details: {
       nativeSessionId?: string; nativeTurnId?: string; deepSeekGroupHash?: string; unopened?: boolean; reason?: ChatTurnStopReason | null
-      progress?: boolean; requestSent?: boolean; answer?: string; failure?: ChatFailure; startedAt?: string
+      progress?: boolean; requestSent?: boolean; answer?: string; failure?: ChatFailure; startedAt?: string; fileChangeProofs?: readonly string[]
     } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
@@ -190,6 +190,7 @@ export function journal(
                 }
             if (match) pending.quota = { failure, match, hasProgress: item.lastStopHasProgress, requestSent: item.lastStopRequestSent }
           }
+          if (status === 'finished') noteFileChangeProofs(item, details.fileChangeProofs)
         }
         item.activeTurnId = null
       }
