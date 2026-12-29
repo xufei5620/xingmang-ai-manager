@@ -34,8 +34,12 @@ export default function register({ check, open }) {
       let currentGroupId = group.groupId
       let members = group.members.map((member) => !adopted && member.round === 3 ? { ...member, state: 'running', answer: null } : member)
       const texts = adopted ? { ...sampleRoundTexts } : {}
+      if (mode === 'partial') {
+        members = members.map((member) => member.providerId === 'claude' ? { ...member, state: 'stopped', answer: null, hasProgress: true } : member)
+        texts[1] = { ...sampleRoundTexts[1], claude: null }
+      }
       const drafts = new Map()
-      const calls = { retries: [], stops: [], sent: [] }
+      const calls = { retries: [], stops: [], sent: [], copies: [], resumes: [] }
       function draw() {
         root.render(React.createElement(GroupChatPage, {
           ...fixture, groups: [{ ...group, members, adoption }, other], currentGroupId, members: groupChatMembers, projects: groupChatProjects,
@@ -59,11 +63,14 @@ export default function register({ check, open }) {
           answersOf(id, round, retry) {
             if (retry) {
               calls.retries.push([id, round])
-              texts[round] = { ...texts[round], codex: '停止前的第二轮回复' }
+              const recovered = mode === 'partial' ? { claude: '停止前写到这里' } : { codex: '停止前的第二轮回复' }
+              texts[round] = { ...texts[round], ...recovered }
               draw()
             }
             return texts[round]
           },
+          onCopy(text) { calls.copies.push(text) },
+          onResume(id, providerId) { calls.resumes.push([id, providerId]) },
           onStop(id, providerId) {
             calls.stops.push([id, providerId])
             members = members.map((member) => member.providerId === providerId ? { ...member, state: 'stopped' } : member)
@@ -121,6 +128,26 @@ export default function register({ check, open }) {
     await stop.waitFor({ state: 'detached' })
     await last.getByRole('button', { name: '停止 DeepSeek' }).waitFor()
     assert.deepEqual(await page.evaluate(() => window.groupHistory.calls.stops), [[id, 'codex']])
+  })
+
+  check('a stopped group member can reread and copy a partial answer without sending or resuming', async (page) => {
+    await showHistory(page, 'partial')
+    const id = await page.evaluate(() => window.groupHistory.groupId)
+    await page.getByRole('radio', { name: '全部问答' }).click()
+    const first = page.getByRole('group', { name: '第 1 轮' })
+    const claude = first.locator('[data-provider="claude"]')
+    await claude.getByText('未读取到回复').waitFor()
+    const retry = first.getByRole('button', { name: '重新读取第 1 轮回复' })
+    await retry.click()
+    await claude.getByText('停止前写到这里').waitFor()
+    await claude.getByText('已停止').waitFor()
+    assert.equal(await retry.count(), 0)
+    await claude.getByRole('button', { name: '复制' }).click()
+    assert.deepEqual(await page.evaluate(() => window.groupHistory.calls), {
+      retries: [[id, 1]], stops: [], sent: [], copies: ['停止前写到这里'], resumes: [],
+    })
+    await claude.getByRole('button', { name: '继续' }).click()
+    assert.deepEqual(await page.evaluate(() => window.groupHistory.calls.resumes), [[id, 'claude']])
   })
 
   check('an adopted group restores its reading position and sends unmodified code to the selected members', async (page) => {

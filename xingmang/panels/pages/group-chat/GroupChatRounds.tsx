@@ -71,17 +71,6 @@ function Answer({ member, latest, children }: { member: GroupChatMemberView; lat
   )
 }
 
-/** 以前那一轮的，只能看和复制。 */
-function EarlierAnswer({ member, latest, end, text, onCopy }: { member: GroupChatMemberView; latest?: boolean; end: GroupChatMemberState | null; text: string | null | undefined; onCopy(text: string): void }) {
-  const unfinished = describeEnd(end)
-  return (
-    <Answer member={member} latest={latest}>
-      <AnswerText text={text} onCopy={onCopy} />
-      {unfinished && <span className="group-chat-unfinished">{unfinished}</span>}
-    </Answer>
-  )
-}
-
 function describeProgress({ state, activity, preparePercent }: GroupChatMemberView): string {
   if (state === 'stopping') return '正在停止'
   if (state === 'preparing') return `准备文件中${preparePercent > 0 ? ` ${preparePercent}%` : ''}`
@@ -89,13 +78,13 @@ function describeProgress({ state, activity, preparePercent }: GroupChatMemberVi
   return activity ?? '思考中'
 }
 
-function LatestAnswer({ member, onCopy, onStop, onResume, onShowRequest }: { member: GroupChatMemberView; onCopy(text: string): void; onStop(): void; onResume(): void; onShowRequest(): void }) {
+/** 这一家没被追问过，即使文字是从旧轮补读的，也仍能在原处继续。 */
+function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: GroupChatMemberView; onStop(): void; onResume(): void; onShowRequest(): void }) {
   const unfinished = describeUnfinished(member)
-  const { answer, state, displayName } = member
+  const { state, displayName } = member
   const busy = isBusy(member) && !unfinished
   return (
-    <Answer member={member} latest>
-      {(answer || (!busy && !unfinished)) && <AnswerText text={answer} onCopy={onCopy} />}
+    <>
       {busy && (
         <div className="group-chat-answer-row">
           {state === 'awaiting' && member.pendingRequest
@@ -110,7 +99,7 @@ function LatestAnswer({ member, onCopy, onStop, onResume, onShowRequest }: { mem
           <Button small onClick={member.stopUnconfirmed ? onStop : onResume}>{unfinished.actionLabel}</Button>
         </div>
       )}
-    </Answer>
+    </>
   )
 }
 
@@ -149,8 +138,16 @@ export function GroupChatRounds({ group, covered, positions, answersOf, onCopy, 
         {round.members.map(({ providerId, end }) => {
           const member = byId.get(providerId)
           if (!member) return null
-          if (needsRoundRead(group, member, round.number)) return <EarlierAnswer key={providerId} member={member} latest={member.round === round.number} end={end} text={texts?.[providerId]} onCopy={onCopy} />
-          return <LatestAnswer key={providerId} member={member} onCopy={onCopy} onStop={() => onStop(providerId)} onResume={() => onResume(providerId)} onShowRequest={() => onShowRequest(providerId)} />
+          const latest = member.round === round.number
+          const read = needsRoundRead(group, member, round.number)
+          const unfinished = latest ? undefined : describeEnd(end)
+          return (
+            <Answer key={providerId} member={member} latest={latest}>
+              {(read || member.answer || member.state === 'ready') && <AnswerText text={read ? texts?.[providerId] : member.answer} onCopy={onCopy} />}
+              {unfinished && <span className="group-chat-unfinished">{unfinished}</span>}
+              {latest && <LatestStatus member={member} onStop={() => onStop(providerId)} onResume={() => onResume(providerId)} onShowRequest={() => onShowRequest(providerId)} />}
+            </Answer>
+          )
         })}
         {failed && <div><Button small aria-label={`重新读取第 ${round.number} 轮回复`} onClick={() => answersOf(groupId, round.number, true)}>重新读取</Button></div>}
       </div>

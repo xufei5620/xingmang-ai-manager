@@ -139,7 +139,7 @@ export interface GroupChatPageProps extends GroupChatActions {
   dialog: GroupChatDialog | null
   tuning?: GroupChatTuning
   pictureOf(groupId: string, version: GroupChatVersionRef, device: GroupChatDevice): GroupChatPicture
-  /** 前几轮的回复，还在读取是 undefined。retry 只重读指定轮，不重新提问。还停在那一轮的看成员自己的 answer。 */
+  /** 前几轮的回复，还在读取是 undefined。retry 只重读指定轮，不重新提问。还停在那一轮的优先看成员自己的 answer。 */
   answersOf(groupId: string, round: number, retry?: boolean): GroupChatRoundTexts | undefined
   /** 还没读到是 undefined。 */
   filesOf(groupId: string, version: GroupChatVersionRef): ReadonlyArray<GroupChatVersionFile> | undefined

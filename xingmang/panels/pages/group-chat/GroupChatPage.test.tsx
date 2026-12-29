@@ -101,6 +101,34 @@ describe('GroupChatPage', () => {
     expect(show('补回的第一轮内容')).toContain('补回的第一轮内容')
   })
 
+  it.each([['stopped', '已停止'], ['failed', '生成失败'], ['interrupted', '已中断']] as const)('shows the recovered part of a skipped %s reply with its original action', (state, status) => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.rounds
+    const [first, second] = group.rounds
+    const [dsh, codex] = group.members
+    const rounds = [
+      { ...first, members: [{ providerId: 'dsh', end: 'ready' as const }, { providerId: 'codex', end: null }] },
+      { ...second, members: [{ providerId: 'dsh', end: null }] },
+    ]
+    const show = (text: string | null, hasProgress = true) => {
+      const members = [{ ...dsh, round: 2 }, { ...codex, round: 1, answer: null, state, hasProgress }]
+      const html = draw({ ...rest, groups: [{ ...group, members, rounds }] }, emptyFollowUpDraft, 0, () => ({ dsh: '第一轮回答', codex: text }))
+      return html.split('class="group-chat-round"')[1].split('data-provider="codex"')[1]
+    }
+    const partial = show('写到一半的原文')
+    expect(partial).toContain('data-latest="true"')
+    expect(partial).toContain('写到一半的原文')
+    expect(partial).toContain('aria-label="复制"')
+    expect(partial).toContain(status)
+    expect(partial).toContain('>继续</button>')
+    expect(partial).not.toContain('重新读取')
+    const missing = show(null)
+    expect(missing).toContain(status)
+    expect(missing).toContain('未读取到回复')
+    expect(missing).toContain('重新读取第 1 轮回复')
+    expect(show('')).not.toMatch(/重新读取|未读取到回复/)
+    expect(show(null, false)).not.toMatch(/重新读取|未读取到回复/)
+  })
+
   it('marks the latest answer of each member, even if they skipped the final round', () => {
     const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
     const html = draw({ ...rest, groups: [{ ...group, presentation: 'answers' }] })
@@ -133,6 +161,20 @@ describe('GroupChatPage', () => {
     expect(card(html, 'Claude Code')).toContain('<small title="撰写母亲节贺卡文案">')
     expect(card(html, 'Codex')).toContain('<small title="再写一句适合发朋友圈的">')
     expect(draw(groupChatFixtures.done)).not.toContain('全部问答')
+  })
+
+  it('avoids guessing the first question when a legacy first version could have been made later', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const [first, second] = group.rounds
+    const show = (request: string | null) => {
+      const members = group.members.map((member) => member.providerId === 'codex'
+        ? { ...member, currentVersion: 1, versions: [{ ...member.versions[0], request }] }
+        : member)
+      return card(draw({ ...rest, groups: [{ ...group, members }] }), 'Codex')
+    }
+    expect(show(null)).not.toContain('<small title=')
+    expect(show(second.text)).toContain(`<small title="${second.text}">`)
+    expect(show(second.text)).not.toContain(first.text)
   })
 
   it('says a secret file was left out only when it really was', () => {

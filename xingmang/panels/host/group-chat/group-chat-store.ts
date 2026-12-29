@@ -272,7 +272,10 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     // 留在旧轮、打开时还没读到的，和已经问了下一轮的，即使是同一家也得分开记。
     const sources = turn.members.flatMap(({ providerId }) => {
       const member = group.members.find((item) => item.providerId === providerId)
-      return member && needsRoundRead(group, member, round) ? [{ providerId, latest: member.round === round }] : []
+      if (!member || !needsRoundRead(group, member, round)) return []
+      // 「继续」后又停下，轮号不变。旧的读取不能算作这次停下后读过。
+      const latest = member.round === round
+      return [{ providerId, latest, finishedAt: latest ? member.finishedAt : undefined }]
     })
     return { members: turn.members, settled: sources.map(({ providerId }) => providerId), signature: JSON.stringify(sources) }
   }

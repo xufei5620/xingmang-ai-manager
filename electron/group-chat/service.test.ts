@@ -638,6 +638,193 @@ describe('versions', () => {
     return Object.fromEntries(data(await service.readRound({ groupId, round })).answers.map(({ providerId, text }) => [providerId, text]))
   }
 
+  it.each(['before sending', 'on rejection'])('preserves the saved prefix when retrying a continuation that failed %s', async (failure) => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    const prefix = '前'.repeat(500)
+    port.emit(port.last('codex'), { type: 'text', delta: prefix })
+    data(await service.stop({ groupId }))
+    expect(await answersOf(groupId, 1)).toEqual({ codex: prefix })
+    // 等之前的写入结束，只让这次续写的发送记录失败。
+    await reopen(groupId)
+    if (failure === 'before sending') {
+      const persist = GroupChatStore.prototype.save
+      const block = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, group) {
+        if (group.members[0].sendUnsettled) throw new Error('disk full')
+        await persist.call(this, group)
+      })
+      try {
+        data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+        await untilStates(groupId, { codex: 'failed' })
+        expect(port.sends).toHaveLength(1)
+      } finally {
+        block.mockRestore()
+      }
+    } else {
+      port.outcome = () => ({ status: 'rejected', failure: { code: 'NETWORK_ERROR', customerMessage: '网络中断', retryable: true } })
+      data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+      await untilStates(groupId, { codex: 'failed' })
+      port.outcome = null
+    }
+    await reopen(groupId)
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(failure === 'before sending' ? 2 : 3))
+    expect(port.last('codex').text).toContain('继续')
+    port.finish('codex', {}, '后段结尾')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    expect(await answersOf(groupId, 1)).toEqual({ codex: `${prefix}\n\n后段结尾` })
+  })
+
+  it('publishes the failed state again when a stopped fragment still cannot be saved', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const updates: GroupChatView[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.emit(port.last('codex'), { type: 'text', delta: '暂存这段' })
+      data(await service.stop({ groupId }))
+      await untilStates(groupId, { codex: 'failed' })
+      updates.length = 0
+      expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+      expect(updates.at(-1)?.members[0]).toMatchObject({ state: 'failed', hasProgress: true, answer: '暂存这段', failure: { code: 'STORAGE_FAILED' } })
+    } finally {
+      write.mockRestore()
+      unsubscribe()
+    }
+    await service.prepareToQuit()
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({ state: 'stopped', answer: '暂存这段' })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('allows an explicit new question after checking an unrecoverable answer, without losing its files or resending', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))
+    try {
+      port.finish('codex', { 'a.txt': '留下文件' }, '无法恢复的原文')
+      await untilStates(groupId, { codex: 'failed' })
+      await service.prepareToQuit()
+      service.dispose()
+    } finally {
+      write.mockRestore()
+    }
+    service = createService()
+    const next = { groupId, clientRequestId: nextRequest(), text: '只发新问题', providerIds: ['codex'] }
+    expect(await service.followUp(next)).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({
+        ok: false, error: { code: 'STORAGE_FAILED', customerMessage: expect.stringContaining('追问') },
+      })
+    }
+    expect(port.sends).toHaveLength(1)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    expect(await service.followUp(next)).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    expect(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+    const accepted = data(await service.followUp(next))
+    expect(accepted.members[0].versions).toMatchObject([{ number: 1, added: 1 }])
+    await until(() => expect(port.sends).toHaveLength(2))
+    expect(port.last('codex').text).toBe(next.text)
+    port.finish('codex', {}, '第二轮回复')
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await answersOf(groupId, 2)).toEqual({ codex: '第二轮回复' })
+    expect(port.sends).toHaveLength(2)
+  })
+
+  it('saves the completed work just once when quit preparation overlaps', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValueOnce(new Error('disk full'))
+    const updates: GroupChatView[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    try {
+      port.finish('codex', { 'a.txt': '完整作品' }, '已经做完')
+      await untilStates(groupId, { codex: 'failed' })
+      updates.length = 0
+      await Promise.all([service.prepareToQuit(), service.prepareToQuit()])
+      expect(write).toHaveBeenCalledTimes(2)
+      expect(updates.map((group) => group.members[0].state)).toEqual(['ready'])
+    } finally {
+      write.mockRestore()
+      unsubscribe()
+    }
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({
+      state: 'ready', answer: '已经做完', versions: [{ number: 1, added: 1 }],
+    })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('shows the original request when returning to a known first-round version after more questions', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'a.txt': '初稿' })
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '后面一问', ['codex'])
+    port.finish('codex', { 'a.txt': '终稿' })
+    await untilStates(groupId, { codex: 'ready' })
+    const selected = data(await service.selectVersion({ groupId, providerId: 'codex', version: 1 }))
+    expect(selected.members[0].versions[0].request).toBe(selected.rounds[0].text)
+  })
+
+  it('does not overwrite a saved continuation with the latest fragment when the history read fails', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.emit(port.last('codex'), { type: 'text', delta: '前半段' })
+    data(await service.stop({ groupId }))
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(2))
+    port.finish('codex', {}, '后半段')
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    port.storedAnswers.set(port.last('codex').conversationId, '后半段')
+    const read = vi.spyOn(GroupChatStore.prototype, 'readAnswer').mockRejectedValueOnce(new Error('busy'))
+    try {
+      data(await service.readAnswers({ groupId }))
+      expect(await answersOf(groupId, 1)).toEqual({ codex: '前半段\n\n后半段' })
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('distinguishes an empty stopped round from a fragment that could not be read', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex', 'claude'] })
+    port.emit(port.last('codex'), { type: 'stopped', hasProgress: false })
+    port.emit(port.last('claude'), { type: 'stopped', hasProgress: true })
+    await untilStates(groupId, { codex: 'stopped', claude: 'stopped' })
+    await followUp(groupId, '只问第一家', ['codex'])
+    const read = vi.spyOn(GroupChatStore.prototype, 'readAnswer').mockRejectedValue(new Error('busy'))
+    try {
+      expect(await answersOf(groupId, 1)).toEqual({ codex: null, claude: null })
+    } finally {
+      read.mockRestore()
+    }
+    expect(await answersOf(groupId, 1)).toEqual({ codex: '', claude: '' })
+    expect(port.sends).toHaveLength(3)
+  })
+
+  it('uses the recorded time of an old first version only when it identifies the question', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', {}, '只聊聊')
+    await untilStates(groupId, { codex: 'ready' })
+    const second = '请按这次的问题写文件' + '字'.repeat(210)
+    await followUp(groupId, second, ['codex'])
+    port.finish('codex', { 'a.txt': '首次出文件' })
+    await untilStates(groupId, { codex: 'ready' })
+    await service.prepareToQuit()
+    service.dispose()
+    const file = path.join(root, 'data', 'xm-7', groupId, 'group.json')
+    const record = JSON.parse(fs.readFileSync(file, 'utf8')) as StoredGroup
+    const { round: _round, ...version } = record.members[0].versions[0]
+    record.members[0].versions[0] = version
+    fs.writeFileSync(file, JSON.stringify(record))
+    service = createService()
+    expect((await view(groupId)).members[0].versions[0].request).toBe(second)
+    service.dispose()
+    record.members[0].versions[0] = { ...version, createdAt: 'unknown' }
+    fs.writeFileSync(file, JSON.stringify(record))
+    service = createService()
+    expect((await view(groupId)).members[0].versions[0].request).toBeNull()
+  })
+
   it('keeps a paid answer until it is saved, and only retries saving on continue', async () => {
     const { groupId } = await startRunning({ providerIds: ['codex'] })
     const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer').mockRejectedValue(new Error('disk full'))

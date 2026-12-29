@@ -414,6 +414,52 @@ describe('the group chat page on real data', () => {
     expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 1])
   })
 
+  it.each(['stopped', 'failed', 'interrupted'] as const)('reads a skipped %s partial reply in place and retries only that round without sending', async (state) => {
+    const history = historyGroup(2, 1)
+    const [first, second] = history.members
+    const skipped = { ...second, state, answer: null, hasProgress: true }
+    const missing = { ...history, members: [first, skipped] }
+    const resume = vi.fn<GroupChatDomain['resume']>()
+    const followUp = vi.fn<GroupChatDomain['followUp']>()
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult(null, '写到一半的原文'))
+      .mockResolvedValueOnce(roundResult('完整回答', null))
+    const { live } = await openHistory(missing, readRound, { resume, followUp })
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '完整回答', codex: null })
+    live.answersOf(group.groupId, 1, true)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '完整回答', codex: '写到一半的原文' })
+    expect(live.getState().groups[0].members[1]).toEqual(skipped)
+    expect(readRound.mock.calls.map(([input]) => input.round)).toEqual([1, 1])
+    expect(resume).not.toHaveBeenCalled()
+    expect(followUp).not.toHaveBeenCalled()
+  })
+
+  it.each(['during', 'after'] as const)('refreshes a skipped reply when a stale read returns %s another attempt at the same round', async (when) => {
+    const history = historyGroup(2, 1)
+    const [first, second] = history.members
+    const stopped = { ...second, state: 'stopped' as const, answer: null, hasProgress: true, finishedAt: history.updatedAt }
+    let finish: (value: ReturnType<typeof roundResult>) => void = () => undefined
+    const readRound = vi.fn<GroupChatDomain['readRound']>(async () => roundResult('甲', '已保存的半段'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { live, emit } = await openHistory({ ...history, members: [first, stopped] }, readRound)
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    // 点「继续」后切到成品页，期间不再渲染问答。又停下时仍需读这一轮。
+    emit({ type: 'group-updated', sessionRevision: 1, group: later({ ...history, members: [first, { ...stopped, state: 'running', finishedAt: undefined }] }) })
+    if (when === 'during') finish(roundResult('甲', null))
+    await nextTask()
+    const ended = '2030-01-01T00:00:01.000Z'
+    emit({ type: 'group-updated', sessionRevision: 1, group: later({ ...history, members: [first, { ...stopped, finishedAt: ended }] }, ended) })
+    if (when === 'after') finish(roundResult('甲', null))
+    await nextTask()
+    live.answersOf(group.groupId, 1)
+    await nextTask()
+    expect(live.answersOf(group.groupId, 1)).toEqual({ dsh: '甲', codex: '已保存的半段' })
+    expect(readRound).toHaveBeenCalledTimes(2)
+  })
+
   it('does not reuse a pending read when a missing current answer is restored and then becomes history', async () => {
     const history = historyGroup(2, 1)
     const missing = { ...history, members: history.members.map((member) => ({ ...member, answer: null })) }
