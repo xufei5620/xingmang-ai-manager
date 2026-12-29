@@ -710,12 +710,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (words.length > maximumPrompt) return notify({ text: `描述太长了，连着的文字和这里写的合起来最多 ${maximumPrompt} 字。` })
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
-      // 选中的那一格还没查清：带上它，主进程会先问客户要不要再花一次钱。新图放在旁边，那一格留着接着查。
-      // 写着正在做、记录却不在手上的（还在读、没读出来）也不知道扣没扣过，一样先问。真在做的不拦，客户可能就是想多要一张。
-      const target = current.read().history.present.nodes.find(({ id }) => id === targetId)
-      const earlier = target ? current.findTurn(target.id) : null
-      const unclear = target?.state === 'unconfirmed' || (target?.state === 'running' && !earlier)
-      let retryOutputId = unclear ? earlier?.outputId : undefined
+      let retryOutputId: string | undefined
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       const followPrompt = current.capturePrompt(prompt)
@@ -726,9 +721,25 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
           // 文字可能来自选中的格子，底部草稿也可能已经改过。按这张画布上的请求编号查，不靠文字认单。
           const { projectId } = current.read()
           const checked = pending.length > 0 && projectId && await refreshBoardTurns(projectId, current)
+          // 核对可能已经恢复原格。选中的格子仍没查清才带上它，确认另做时沿用第一次的判断。
+          const { nodes } = current.read().history.present
+          const target = nodes.find(({ id }) => id === targetId)
+          const earlier = target ? current.findTurn(target.id) : null
+          const unclear = target?.state === 'unconfirmed' || (target?.state === 'running' && !earlier)
+          if (!ticket.startNew) retryOutputId = unclear ? earlier?.outputId : undefined
           if (pending.length) {
             const found = current.turns().find((turn) => pending.some(({ turnId }) => turnId === turn.turnId))
             if (found) return { ok: true, data: found }
+            // 只有原记录还在、重试没受理时才会撤掉重试编号。到这里停下，不把这次核对变成一次新生成。
+            if (checked && !current.pendingTurns().length && !unclear && pending.every((item) => item.retryOutputId)) {
+              const restored = nodes.filter((node) => pending.some((item) => item.retryOutputId === node.operationId))
+              if (!restored.some((node) => node.state === 'unconfirmed')) {
+                const customerMessage = restored.some((node) => node.state === 'failed')
+                  ? '上次重试没有受理。要重做这张图，请在原来的格子里点「重试」。'
+                  : '上次重试没有受理，这次没有重新生成。'
+                return { ok: false, error: { code: 'UNAVAILABLE', customerMessage, retryable: true } }
+              }
+            }
             if (!ticket.startNew) return unresolved
           }
           // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。

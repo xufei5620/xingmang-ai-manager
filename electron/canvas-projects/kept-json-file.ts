@@ -53,6 +53,7 @@ function setAside(file: string, label: string): void {
  */
 export async function writeKeptJson<T>(
   file: string, value: T, format: KeptJsonFormat<T>, assertCurrent: () => void,
+  backup: 'previous' | 'current' = 'previous',
 ): Promise<void> {
   const text = JSON.stringify(value)
   if (Buffer.byteLength(text) > format.maximumBytes) throw new Error(`${format.label}超过了能存的大小`)
@@ -68,4 +69,6 @@ export async function writeKeptJson<T>(
     } else setAside(file, format.label)
   }
   await writeAtomicSafeUtf8File(file, text, format.label, { beforeReplace: assertCurrent })
+  // 付费重试在下一次写盘前就会发出去。两份都记下这次的编号以后，调用方才能发。
+  if (backup === 'current') await writeAtomicSafeUtf8File(backupPath(file), text, format.label, { beforeReplace: assertCurrent })
 }

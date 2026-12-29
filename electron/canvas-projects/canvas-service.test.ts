@@ -26,6 +26,25 @@ function lastTurn(events: readonly { readonly type: string }[]): CanvasTurn {
   return found.turn
 }
 
+async function boardWithRefusedPicture(siteId: 'solov' | 'solov-api') {
+  const fixture = await canvasServiceFixture({ siteId })
+  const { service, host, events } = fixture.open()
+  const { projectId, revision } = dataOf(await service.createProject({}))
+  fixture.readSpace.mockResolvedValue({ availableBytes: 1024, totalBytes: 1024 ** 4, measuredPath: fixture.userData, deviceId: null })
+  dataOf(await service.generateImages(draw({ projectId })))
+  await fixture.idle(host)
+  fixture.readSpace.mockReset()
+  const [original] = lastTurn(events).outputs
+  expect(original).toMatchObject({ status: 'failed', charge: 'not-charged' })
+  expect(fixture.relay).not.toHaveBeenCalled()
+  const retry = draw({ projectId, retryOutputId: original.outputId })
+  const pendingTurns = [{ turnId: retry.clientRequestId, retryOutputId: original.outputId }]
+  const document = { nodes: [], edges: [], pendingTurns }
+  dataOf(await service.saveProject({ projectId, baseRevision: revision, document }))
+  const file = path.join(fixture.account(), 'projects', 'v1', projectId, 'turns.json')
+  return { fixture, projectId, retry, document, file, original }
+}
+
 describe('canvas service: generating pictures', () => {
   it('registers first, sends once per picture and stores the result with the asset list', async () => {
     const fixture = await canvasServiceFixture()
@@ -66,6 +85,123 @@ describe('canvas service: generating pictures', () => {
     dataOf(await sending)
     await fixture.idle(host)
     expect(dataOf(await reading).map(({ turnId }) => turnId)).toEqual([input.clientRequestId])
+    expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
+  it.each(['solov', 'solov-api'] as const)('recovers the exact paid retry after losing the main board history on %s', async (siteId) => {
+    const { fixture, projectId, retry, file } = await boardWithRefusedPicture(siteId)
+    const { service, host } = fixture.open()
+    const answer = hold<Response>()
+    fixture.relay.mockReturnValueOnce(answer.promise)
+    const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(retry))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledOnce())
+    if (siteId === 'solov') fs.writeFileSync(file, '{')
+    else fs.unlinkSync(file)
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+
+    const again = fixture.open()
+    const { requests } = await again.desk.list(fixture.state.userId, projectId)
+    expect(requests).toMatchObject([{ requestId: outputId, phase: 'saved' }])
+    const assetId = requests[0].assets[0].objectId
+    const listed = dataOf(await again.service.listTurns({ place: 'board', projectId }))
+    expect(listed.find((turn) => turn.turnId === turnId)?.outputs).toEqual([{ outputId, status: 'done', assetId }])
+    expect(dataOf(await again.service.generateImages(retry)).outputs).toEqual([{ outputId, status: 'done', assetId }])
+    expect(dataOf(await again.service.listAssets({ limit: 20 })).assets.map((asset) => asset.assetId)).toEqual([assetId])
+    expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
+  it('does not use a stale board backup as proof that a retry was refused', async () => {
+    const { fixture, projectId, original, file } = await boardWithRefusedPicture('solov')
+    fs.copyFileSync(file, file + '.bak')
+    fs.writeFileSync(file, '{')
+    const { service } = fixture.open()
+    const listed = dataOf(await service.listTurns({ place: 'board', projectId }))
+    expect(listed).toMatchObject([{ historyIncomplete: true, outputs: [{ outputId: original.outputId }] }])
+    expect(fixture.relay).not.toHaveBeenCalled()
+  })
+
+  it('still reports an unknown charge when querying a retry from backup without its request record', async () => {
+    const { fixture, projectId, retry, file } = await boardWithRefusedPicture('solov-api')
+    const { service, host } = fixture.open()
+    fixture.relay.mockRejectedValueOnce(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))
+    const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(retry))
+    await fixture.idle(host)
+    fs.writeFileSync(file, '{')
+    const again = fixture.open()
+    vi.spyOn(again.desk, 'list').mockResolvedValue({ requests: [], damaged: 0 })
+    vi.spyOn(again.desk, 'recover').mockRejectedValue(new Error('missing'))
+    const listed = dataOf(await again.service.listTurns({ place: 'board', projectId }))
+    expect(listed.at(-1)).toMatchObject({ turnId, outputs: [{ outputId, status: 'unconfirmed' }] })
+    const checked = dataOf(await again.service.checkOutput({ projectId, turnId, outputId }))
+    expect(checked.outputs).toMatchObject([{ outputId, status: 'unconfirmed' }])
+    expect(checked.outputs[0].charge).toBeUndefined()
+    expect(fixture.relay).toHaveBeenCalledOnce()
+  })
+
+  it('does not forget a gap after another save or assign a different attempt to a missing ticket', async () => {
+    const { fixture, projectId, retry, original, file } = await boardWithRefusedPicture('solov')
+    const old = fs.readFileSync(file)
+    const { service, host } = fixture.open()
+    dataOf(await service.generateImages({ ...retry, clientRequestId: randomUUID() }))
+    await fixture.idle(host)
+    // 旧版本只留下了第一次未发出的格子，同一格的另一笔并不能证明待查编号对应哪一张图。
+    fs.writeFileSync(file + '.bak', old)
+    fs.writeFileSync(file, '{')
+    dataOf(await service.generateImages(draw({ projectId, prompt: '另一张图' })))
+    await fixture.idle(host)
+    const again = fixture.open().service
+    const listed = dataOf(await again.listTurns({ place: 'board', projectId }))
+    expect(listed.some((turn) => turn.turnId === retry.clientRequestId)).toBe(false)
+    expect(listed[0]).toMatchObject({ historyIncomplete: true, outputs: [{ outputId: original.outputId }] })
+    expect(listed[1]).not.toHaveProperty('historyIncomplete')
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers only the referenced retry from the original for a previously saved copy', async () => {
+    const { fixture, projectId: from, retry, document } = await boardWithRefusedPicture('solov')
+    const { service, host } = fixture.open()
+    const { projectId, revision } = dataOf(await service.createProject({ turnsFrom: from }))
+    dataOf(await service.saveProject({ projectId, baseRevision: revision, document }))
+    const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(retry))
+    await fixture.idle(host)
+    dataOf(await service.generateImages(draw({ projectId: from, prompt: '只属于原画布' })))
+    await fixture.idle(host)
+    const again = fixture.open().service
+    const source = dataOf(await again.listTurns({ place: 'board', projectId: from }))
+    const copy = dataOf(await again.listTurns({ place: 'board', projectId }))
+    expect(copy.map((turn) => turn.turnId)).toEqual([source[0].turnId, turnId])
+    expect(copy[1]).toEqual({ ...source[1], projectId })
+    const reopened = fixture.open().service
+    expect(dataOf(await reopened.checkOutput({ projectId, turnId, outputId })).outputs).toEqual(source[1].outputs)
+    expect(fixture.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it('carries the pending retry into a copy made while the source is still registering it', async () => {
+    const { fixture, projectId: from, retry, document } = await boardWithRefusedPicture('solov-api')
+    const { service, host } = fixture.open()
+    const started = hold<void>()
+    const resume = hold<string[]>()
+    vi.mocked(fixture.modelSource.listModels).mockImplementationOnce(() => {
+      started.release()
+      return resume.promise
+    })
+    const sending = service.generateImages(retry)
+    await started.promise
+    const copying = service.createProject({ turnsFrom: from })
+    const independent = dataOf(await service.createProject({ name: '无关的画布' }))
+    expect(dataOf(await service.listTurns({ place: 'board', projectId: independent.projectId }))).toEqual([])
+    resume.release([retry.modelId])
+    const { projectId, revision } = dataOf(await copying)
+    dataOf(await service.saveProject({ projectId, baseRevision: revision, document }))
+    const { turnId, outputs: [{ outputId }] } = dataOf(await sending)
+    await fixture.idle(host)
+    const again = fixture.open().service
+    const source = dataOf(await again.listTurns({ place: 'board', projectId: from }))
+    const copy = dataOf(await again.listTurns({ place: 'board', projectId }))
+    const made = source.find((turn) => turn.turnId === turnId)!
+    expect(made.outputs).toMatchObject([{ outputId, status: 'done', assetId: expect.any(String) }])
+    expect(copy.find((turn) => turn.turnId === turnId)).toEqual({ ...made, projectId })
     expect(fixture.relay).toHaveBeenCalledOnce()
   })
 
