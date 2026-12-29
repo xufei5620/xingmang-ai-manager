@@ -191,6 +191,7 @@ export function createAutomationSession(
   initialLease: UiAccountLease,
   onChange: () => void,
   onExpirySaved?: () => void,
+  resumeFrom?: AutomationSession | null,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
   const signedInAt = localSlot(now())
@@ -892,8 +893,6 @@ export function createAutomationSession(
     }
   }
 
-  void ready().catch(() => undefined)
-
   async function startOver(): Promise<void> {
     // 正在自动重读的先等它读完。那一次读得出来，就用不着重新开始。
     await loading?.catch(() => undefined)
@@ -935,6 +934,10 @@ export function createAutomationSession(
     if (draining) return
     void enqueue(() => applyEvent(event)).catch(environment.onError)
   })
+
+  // 先接上再断开，避免最后一个监听离开时丢掉托管对话的轮次。旧回执写完才读盘，新回执排在读盘后。
+  if (resumeFrom) chain = resumeFrom.disconnect()
+  void ready().catch(() => undefined)
 
   return {
     owner,

@@ -24,11 +24,11 @@ function requestId(index: number): string {
   return `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
 }
 
-function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationConversationPort) {
+function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationConversationPort, currentVersion?: string) {
   let current = start.getTime()
   const timers = new Set<{ callback: () => void; at: number }>()
   const files = new Map<string, string>()
-  const disk = { failing: false, writes: 0, refreshes: 0, onWrite: () => {} }
+  const disk = { failing: false, writes: 0, refreshes: 0, onWrite: (): void | Promise<void> => {} }
   const store: AutomationStore = {
     async read(owner) {
       const content = files.get(owner.userId)
@@ -40,7 +40,8 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationCo
     async write(owner, state) {
       if (disk.failing) throw new Error('disk full')
       disk.writes += 1
-      disk.onWrite()
+      const pending = disk.onWrite()
+      if (pending) await pending
       files.set(owner.userId, JSON.stringify(state))
     },
     async refreshPrevious() {
@@ -59,6 +60,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0), port?: AutomationCo
   function open() {
     return createAutomationService({
       store,
+      currentVersion,
       conversations: port ?? conversations.port,
       host: {
         notify: (notice) => notices.push(notice),
@@ -944,7 +946,7 @@ describe('automation service', () => {
     expect(fixture.conversations.listenerCount()).toBe(1)
   })
 
-  it.each(['update', 'stop then quit', 'stop then update', 'network failure'] as const)('retains the real chat receipt during tool closure: %s', async (order) => {
+  function createClosingChat(networkFailure = false) {
     let release = (): void => undefined
     const closing = new Promise<void>((resolve) => { release = resolve })
     let reportClosing = (): void => undefined
@@ -958,12 +960,17 @@ describe('automation service', () => {
           await closing
           return close(options)
         }
-        if (order === 'network failure') return { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'ECONNRESET' }) }
+        if (networkFailure) return { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'ECONNRESET' }) }
         return { deltas: ['做好了'], completionText: '做好了。请查看。' }
       },
     })
     const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: createChatFixture().chat })
     const port = createHostedConversations(() => chats.port('automation'), { pathOf: async () => null })
+    return { home, chats, port, startedClosing, release }
+  }
+
+  it.each(['update', 'stop then quit', 'stop then update', 'network failure'] as const)('retains the real chat receipt during tool closure: %s', async (order) => {
+    const { home, chats, port, startedClosing, release } = createClosingChat(order === 'network failure')
     const fixture = createFixture(nine, port)
     try {
       await fixture.service.switchAccount(account)
@@ -994,6 +1001,56 @@ describe('automation service', () => {
       expect(home.beginTurn).toHaveBeenCalledTimes(1)
     } finally {
       release()
+      await fixture.service.dispose()
+      await chats.dispose()
+      await cleanUpServices()
+    }
+  })
+
+  it.each(['before', 'after'] as const)('restores a late hosted answer when an aborted update resumes tasks %s tool closure', async (when) => {
+    const { home, chats, port, startedClosing, release } = createClosingChat()
+    const fixture = createFixture(nine, port, '1.0.0')
+    const receipts: unknown[] = []
+    const unsubscribe = chats.port('automation').subscribe(event => {
+      if (event.type === 'completed') receipts.push(event)
+    })
+    try {
+      await fixture.service.switchAccount(account)
+      const clientRequestId = requestId(1)
+      expect(await fixture.service.tryTask({ taskId: null, draft, clientRequestId })).toMatchObject({ ok: true })
+      await startedClosing
+      const [{ runId, conversationId }] = (await fixture.overview()).runs
+      const chatStopped = home.chat.quiesce()
+      const quitting = fixture.service.suspend({ chatStopped, updateFrom: '1.0.0' })
+      await fixture.settle()
+      await fixture.advanceTo(new Date(nine.getTime() + 1_001))
+      await quitting
+      const disk = () => JSON.parse(fixture.files.get(String(account.userId))!) as LoadedAutomationState
+      expect(disk().runs).toMatchObject([{ runId, status: 'unconfirmed', summary: '' }])
+      expect(receipts).toHaveLength(0)
+
+      // 主窗口通常等对话放开才恢复任务。同一次登录提前恢复时，原来那一轮还要能收到关好工具才发的回执。
+      const chatReleased = home.chat.accountSwitched()
+      if (when === 'before') {
+        await fixture.service.switchAccount(account)
+        expect((await fixture.overview()).runs).toMatchObject([{ runId, status: 'unconfirmed', summary: '', resume: null }])
+      }
+      release()
+      await Promise.all([chatStopped, chatReleased])
+      if (when === 'after') await fixture.service.switchAccount(account)
+      expect(receipts).toMatchObject([{ conversationId, clientRequestId, toolClosed: true }])
+      const { runs } = await fixture.overview()
+      expect(runs).toMatchObject([{ runId, conversationId, status: 'completed', summary: '做好了', requestCount: 1, resume: null }])
+      expect(runs[0]).not.toHaveProperty('updateInterrupted')
+      expect(disk().runs).toMatchObject([{ runId, status: 'completed', summary: '做好了', requestIds: [clientRequestId] }])
+      expect(disk().runs[0]).not.toHaveProperty('pendingUpdateFrom')
+      expect(await fixture.service.continueRun({ runId, clientRequestId: requestId(2) }))
+        .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+      expect(home.beginTurn).toHaveBeenCalledTimes(1)
+      expect(fixture.errors).toEqual([])
+    } finally {
+      release()
+      unsubscribe()
       await fixture.service.dispose()
       await chats.dispose()
       await cleanUpServices()
@@ -1176,6 +1233,65 @@ describe('automation service', () => {
     expect(fixture.notices).toEqual([])
     expect(fixture.conversations.sent).toHaveLength(1)
     expect(fixture.conversations.stopped).toHaveLength(0)
+  })
+
+  it.each(['ready', 'newer', 'damaged', 'switched again'])('waits for the first overview during the previous account write: %s', async (outcome) => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    if (outcome === 'newer' || outcome === 'damaged') fixture.files.set('2', outcome)
+    let release!: () => void
+    const saving = new Promise<void>(resolve => { release = resolve })
+    fixture.disk.onWrite = () => saving
+    const switching = fixture.service.switchAccount(bob)
+    const first = fixture.service.getOverview()
+    let answered = false
+    void first.then(() => { answered = true })
+    await fixture.settle()
+    const premature = answered
+    // 切换期间只有读取能等。把写入排到下一个人名下会串账号。
+    const create = await fixture.service.createTask({ draft })
+    const again = outcome === 'switched again' ? fixture.service.switchAccount({ ...alice, sessionRevision: 3 }) : undefined
+    release()
+    await Promise.all([switching, again])
+    expect(create.ok).toBe(false)
+    if (outcome === 'ready') {
+      expect(await first).toMatchObject({ ok: true, data: { tasks: [], runs: [] } })
+    } else {
+      const code = outcome === 'newer' ? 'STORAGE_NEWER' : outcome === 'damaged' ? 'STORAGE_DAMAGED' : 'ACCOUNT_SWITCHED'
+      expect(await first).toMatchObject({ ok: false, error: { code } })
+    }
+    expect(premature).toBe(false)
+    expect(fixture.conversations.sent).toHaveLength(1)
+    if (again) expect((await fixture.overview()).tasks).toMatchObject([{ title: draft.title }])
+  })
+
+  it.each(['xm', 'api'] as const)('keeps an unconfirmed approval view-only after a failed switch write on %s', async siteId => {
+    const fixture = createFixture()
+    const owner = { ...alice, siteId }
+    await fixture.service.switchAccount(owner)
+    await fixture.service.tryTask({ clientRequestId: requestId(1), taskId: null, draft })
+    await fixture.settle()
+    const [{ conversationId }] = fixture.conversations.sent
+    fixture.conversations.emit(conversationId, { type: 'waiting', kind: 'confirmation', requestId: 'pending', canRemember: false })
+    const [waiting] = (await fixture.overview()).runs
+    expect(waiting.status).toBe('awaiting-confirmation')
+    fixture.conversations.behavior.stop = async () => {
+      fixture.conversations.emit(conversationId, { type: 'stopped', stillOpen: true })
+    }
+    fixture.disk.failing = true
+    await fixture.service.switchAccount(null)
+    fixture.disk.failing = false
+    expect(fixture.errors).toHaveLength(1)
+    expect(JSON.parse(fixture.files.get('1')!).runs[0].status).toBe('awaiting-confirmation')
+    await fixture.service.switchAccount({ ...bob, siteId: siteId === 'xm' ? 'api' : 'xm' })
+    expect((await fixture.overview()).runs).toEqual([])
+    await fixture.service.switchAccount({ ...owner, sessionRevision: 3 })
+    expect((await fixture.overview()).runs).toMatchObject([
+      { runId: waiting.runId, status: 'unconfirmed', pendingRequestId: null, resume: null, requestCount: 1 },
+    ])
+    expect(await fixture.service.continueRun({ runId: waiting.runId, clientRequestId: requestId(2) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    expect(fixture.conversations.sent).toHaveLength(1)
   })
 
   it('stops running work when the account changes and ignores what arrives late', async () => {

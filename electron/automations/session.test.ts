@@ -92,6 +92,38 @@ describe('automation receipts during an account switch', () => {
   })
 })
 
+describe('automation receipts after an aborted update', () => {
+  it.each(['same login', 'new login', 'other site', 'other user', 'disposed'])('limits a late receipt to the same login: %s', async (scenario) => {
+    const { service, chats, turn, runId } = await startTrial()
+    const quitting = service.suspend({ chatStopped: Promise.resolve(), updateFrom: '1.0.0' })
+    await vi.advanceTimersByTimeAsync(1_001)
+    await quitting
+    const next: UiAccountLease = {
+      ...account,
+      ...(scenario === 'new login' ? { sessionRevision: 2 } : {}),
+      ...(scenario === 'other site' ? { siteId: 'api' as const } : {}),
+      ...(scenario === 'other user' ? { userId: 2 } : {}),
+    }
+    chats.changeLease(next)
+    await service.switchAccount(next)
+    if (scenario === 'disposed') await service.dispose()
+    turn.complete('原来的回答。')
+    await vi.advanceTimersByTimeAsync(0)
+    const result = await service.getOverview()
+    if (scenario === 'disposed') {
+      expect(result).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    } else if (scenario === 'other user') {
+      expect(result).toMatchObject({ ok: true, data: { runs: [] } })
+    } else {
+      // 夹具按用户编号读，故意让两站读到相同的运行编号，验证旧监听确实断开。
+      const expected = scenario === 'same login' ? { status: 'completed', summary: '原来的回答' } : { status: 'unconfirmed', summary: '' }
+      expect(result).toMatchObject({ ok: true, data: { runs: [{ runId, ...expected, requestCount: 1, resume: null }] } })
+    }
+    expect(chats.turns).toHaveLength(1)
+    await service.dispose()
+  })
+})
+
 describe('automation receipts at sign-in expiry', () => {
   it.each(['before', 'after'])('keeps a trial completed when sign-in expires %s the receipt', async (when) => {
     const { chats, notify, service, turn, signIn, runId } = await startTrial()
