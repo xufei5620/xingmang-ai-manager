@@ -243,6 +243,8 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         // 重新读取时可能刚好核对上那一句，清掉了待确认的提示。这次点击仍然只打开给客户看。
         if (pending?.kind === 'sending' || (pending?.kind === 'blocked' && pending.code === 'SEND_UNCONFIRMED')) return
         const known = store.getState().snapshot.projects.flatMap(({ conversations }) => conversations).find((entry) => entry.conversationId === conversationId)
+        // 点下去时还是“继续”，读完时可能已经变成“查看对话”。旧按钮不能替客户确认再发。
+        if ((known?.state === 'failed' || known?.state === 'stopped') && known.hasProgress === undefined) return
         const next = decideTakeUp(view, known?.hasProgress)
         if (next.kind === 'continue') chat.say(conversationId, '继续')
         else if (next.kind === 'retry') chat.retry(conversationId, next.turnId)

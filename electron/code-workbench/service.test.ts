@@ -277,6 +277,17 @@ describe('code workbench conversations', () => {
     expect((await fixture.workspace()).projects[0].conversations[0]).not.toHaveProperty('hasProgress')
   })
 
+  it('keeps the reason but offers no action if a turn stops before the send receipt', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const id = await fixture.open(projectId)
+    fixture.fake.start(id, '写一份说明')
+    fixture.fake.finish('turn-stopped', id, { reason: 'network-disconnected', sendUnconfirmed: true })
+    const [entry] = (await fixture.workspace()).projects[0].conversations
+    expect(entry).toMatchObject({ state: 'failed', detail: '网络中断' })
+    expect(entry).not.toHaveProperty('hasProgress')
+  })
+
   it('does not offer a paid action for an unconfirmed send even after reloading the project', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()

@@ -463,7 +463,14 @@ function begin(
     stream = createNativeChatStream({
       ...context, providerId,
       isCurrent: () => room.live?.turnId === turnId,
-      emit: event => { observe(event); if (scope.isCurrent(lease)) scope.emit(event) },
+      emit: event => {
+        // A failure can precede the send receipt. Keep the original reason and
+        // the anti-replay progress flag, but distinguish them from acceptance.
+        const update = !acknowledged && (event.type === 'turn-failed' || event.type === 'turn-stopped')
+          ? { ...event, sendUnconfirmed: true as const } : event
+        observe(update)
+        if (scope.isCurrent(lease)) scope.emit(update)
+      },
       contextWindowTokens: options.models.find(model => model.id === modelId)?.contextWindowTokens,
       userMessage: {
         turnId, messageId: userMessageId, role: 'user', content: input.text, createdAt: startedAt, status: 'completed',

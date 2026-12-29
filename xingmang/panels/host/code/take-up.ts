@@ -44,9 +44,14 @@ export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<O
   const requestSent = stop.requestSent || detail.lastStopRequestSent
   if (action === 'continue') {
     if (!last) return { kind: 'look' }
-    // 首轮未确认、重启补出的系统提示也会标成做过事。只认本轮的回复和工具步骤。
-    const worked = last.messages.some(({ role, activity, content, hasProgress }) =>
-      activity || ((role === 'assistant' || role === 'reasoning') && (content.trim() || (user && hasProgress))))
+    // 工具只记下问题时也会补一条空回复，继承整轮防重发的标记。只有缺少整轮记录的
+    // 旧版失败消息，才单独采信它自己明确记下的进度。
+    const worked = last.messages.some(message => {
+      if (message.activity) return true
+      if (message.role !== 'assistant' && message.role !== 'reasoning') return false
+      if (message.content.trim()) return true
+      return user && message.failure && message.hasProgress && detail.lastStopHasProgress === undefined
+    })
     // 直接点停止时，批准过的步骤可能没写进记录。发出后尚未确认的不能走这里。
     const stoppedByCustomer = user && stop.reason === 'user-stopped' && !requestSent
     return { kind: worked || stoppedByCustomer ? 'continue' : 'look' }

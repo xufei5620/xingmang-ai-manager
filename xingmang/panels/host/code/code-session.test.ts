@@ -168,6 +168,24 @@ describe('coding page session', () => {
     expect(chat.resend).not.toHaveBeenCalled()
   })
 
+  it('only opens a stale continue button if the workbench reports an unconfirmed send during reload', async () => {
+    const { session, api, chat, conversations, emit } = createFixture({
+      projects: [project('shop', [conversation('a', { state: 'failed', hasProgress: true })])], tasks: [],
+    })
+    session.connect(api)
+    await settle()
+    const messages = [createFakeMessage('m1', 't1', 'user', '改首页'), createFakeMessage('m2', 't1', 'assistant', '改了导航')]
+    chat.reload.mockImplementationOnce(async () => {
+      emit({ projects: [project('shop', [conversation('a', { state: 'failed' })])], tasks: [] })
+      conversations.a = { status: 'ready', detail: createFakeConversation('a', { messages, lastStopReason: 'network-disconnected', lastStopHasProgress: true }) }
+    })
+    await session.resume('shop', 'a')
+    expect(chat.open).toHaveBeenCalledWith('a')
+    expect(chat.say).not.toHaveBeenCalled()
+    expect(chat.retry).not.toHaveBeenCalled()
+    expect(chat.resend).not.toHaveBeenCalled()
+  })
+
   it('does not act on an unconfirmed send that disappears while reading the conversation', async () => {
     const { session, api, chat, conversations } = createFixture()
     session.connect(api)

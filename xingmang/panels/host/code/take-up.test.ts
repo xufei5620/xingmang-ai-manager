@@ -63,6 +63,15 @@ describe('taking up a conversation that was cut off', () => {
     expect(decideTakeUp({ detail: { ...detail, lastStopReason: null } }, true)).toEqual({ kind: 'look' })
   })
 
+  it('requires work in the transcript when a restored ending inherits the anti-replay flag', () => {
+    const afterRestart = { lastStopReason: 'network-disconnected' as const, lastStopHasProgress: true, lastStopRequestSent: true }
+    const end = { status: 'stopped' as const, stopReason: 'app-restarted' as const, hasProgress: true, requestSent: true }
+    expect(decideTakeUp({ detail: stopped(end, afterRestart) }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ ...end, content: '  ' }, afterRestart) }, true)).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: stopped({ ...end, content: '先写提纲' }, afterRestart) }, true)).toEqual({ kind: 'continue' })
+    expect(decideTakeUp({ detail: stopped({ ...end, role: 'reasoning', content: '先看需求' }, afterRestart) }, true)).toEqual({ kind: 'continue' })
+  })
+
   it('does not mistake a lost reason or an unconfirmed dispatch for work that can be continued', () => {
     const unclear = stopped({ hasProgress: true, requestSent: true })
     expect(decideTakeUp({ detail: unclear }, true)).toEqual({ kind: 'look' })
