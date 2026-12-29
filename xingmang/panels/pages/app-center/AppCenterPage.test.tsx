@@ -94,4 +94,22 @@ describe('AppCenterPage', () => {
     expect(render({ works: { status: 'ready', data: { added: appCenterWorks, recent: [] } } })).not.toContain('添加作品')
     expect(render({ works: { status: 'ready', data: { added: [], recent: appCenterRecentWorks } } })).toContain('添加作品')
   })
+
+  it('explains unreadable names, tags and bin entries beside usable works without opening a menu', () => {
+    const html = render({ works: { status: 'ready', data: { added: appCenterWorks, recent: appCenterRecentWorks, metadataUnavailable: true } } })
+    expect(html).toContain('role="alert"')
+    expect(html).toMatch(/名字.*标签.*回收站.*暂时隐藏.*原文件/)
+    expect(html).toContain('重新读取')
+    expect(html).toContain('添加作品')
+    expect(html).toContain(appCenterWorks[0].title)
+    expect(render()).not.toContain('回收站')
+  })
+
+  it('still explains hidden works when no record can be read and import is unavailable', () => {
+    const html = render({ works: { status: 'ready', data: { added: [], recent: [], metadataUnavailable: true } } })
+    expect(html).toContain('我的作品')
+    expect(html).toContain('回收站')
+    expect(html).toContain('重新读取')
+    expect(html).not.toContain('添加作品')
+  })
 })

@@ -21,13 +21,14 @@ declare module '../bridge' {
 
 function toPageWorks(overview: WorksView['overview']): LoadState<AppCenterWorks> {
   if (overview.status !== 'ready') return overview
-  const { added, recent, recentUnavailable } = overview.data
+  const { added, recent, recentUnavailable, metadataUnavailable } = overview.data
   return {
     status: 'ready',
     data: {
       added: added.map((work) => ({ ...work, ...workLooks[work.kind] })),
       recent: recent.map(({ id, title, kind }) => ({ id, title, icon: workLooks[kind].icon, finished: true })),
       recentUnavailable,
+      metadataUnavailable,
     },
   }
 }

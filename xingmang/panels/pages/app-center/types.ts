@@ -40,6 +40,7 @@ export interface AppCenterWorks {
   readonly recent: ReadonlyArray<AppCenterWorkOption>
   /** 最近作品没读出来，跟“一个都没有”分开写。 */
   readonly recentUnavailable?: boolean
+  readonly metadataUnavailable?: true
 }
 
 export interface AppCenterPageProps {

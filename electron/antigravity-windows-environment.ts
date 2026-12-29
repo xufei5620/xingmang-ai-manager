@@ -5,7 +5,6 @@ import {
   assertCompleteAntigravityEnvironment,
   type AntigravityEnvironmentClearOutcome,
   type AntigravityEnvironmentValues,
-  type AntigravityGatewayEnvironment,
   type AntigravityGatewayVariableName,
 } from './antigravity-gateway'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
@@ -63,14 +62,17 @@ export function antigravityEnvironmentClearVariable(name: AntigravityGatewayVari
   return `XINGMANG_CLEAR_${name}`
 }
 
-const powerShellExpectedList = antigravityGatewayVariableNames.map((name) => `$env:${antigravityEnvironmentClearVariable(name)}`).join(', ')
+// 先撤凭据，最后才撤能认出站点的地址。两个语言模式共用顺序，续做只带上核实过的剩余项。
+export const windowsAntigravityClearOrder = [
+  'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'AGY_LLM_GATEWAY_URL',
+] as const satisfies readonly AntigravityGatewayVariableName[]
 
-function buildClearConstrainedStatements(): string[] {
+function buildClearConstrainedStatements(names: string, expected: string): string[] {
   return [
     buildPowerShellModuleImportStatement(antigravityEnvironmentConstrainedModules),
     ...powerShellReadEnvironmentValueFunction,
-    `$names = @(${powerShellNameList})`,
-    `$expected = @(${powerShellExpectedList})`,
+    `$names = @(${names})`,
+    `$expected = @(${expected})`,
     "foreach ($value in $expected) { if (-not $value) { throw 'Missing value' } }",
     '$changed = $false',
     'for ($i = 0; $i -lt $names.Count; $i++) {',
@@ -91,12 +93,18 @@ function buildClearConstrainedStatements(): string[] {
  * 受限语言模式下改走注册表命令和 setx，结果一样。
  */
 export function buildClearWindowsAntigravityEnvironmentScript(): string {
+  return clearScript(windowsAntigravityClearOrder)
+}
+
+function clearScript(order: readonly AntigravityGatewayVariableName[]): string {
+  const names = order.map((name) => `'${name}'`).join(', ')
+  const expected = order.map((name) => `$env:${antigravityEnvironmentClearVariable(name)}`).join(', ')
   return [
     '$ErrorActionPreference = "Stop"',
-    ...buildPowerShellConstrainedLanguageBranch(buildClearConstrainedStatements()),
+    ...buildPowerShellConstrainedLanguageBranch(buildClearConstrainedStatements(names, expected)),
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
-    `$names = @(${powerShellNameList})`,
-    `$expected = @(${powerShellExpectedList})`,
+    `$names = @(${names})`,
+    `$expected = @(${expected})`,
     "foreach ($value in $expected) { if (-not $value) { throw 'Missing value' } }",
     '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)',
     'if ($null -eq $key) { "unchanged"; return }',
@@ -210,8 +218,8 @@ export function buildAnnounceWindowsAntigravityEnvironmentScript(): string {
 }
 
 /** 读回来的四个值没有一个还和要撤的那份一字不差：撤那一步报错了，该撤的其实已经撤掉（被客户改过的本来就不撤）。 */
-export function isAntigravityEnvironmentCleared(values: AntigravityEnvironmentValues, expected: AntigravityGatewayEnvironment): boolean {
-  return antigravityGatewayVariableNames.every((name) => values[name] !== expected[name])
+export function isAntigravityEnvironmentCleared(values: AntigravityEnvironmentValues, expected: AntigravityEnvironmentValues): boolean {
+  return antigravityGatewayVariableNames.every((name) => expected[name] === undefined || values[name] !== expected[name])
 }
 
 async function runPowerShell(script: string, env: NodeJS.ProcessEnv, timeoutMs = antigravityEnvironmentPowerShellTimeoutMs): Promise<string> {
@@ -246,20 +254,31 @@ function assertWindows(platform: NodeJS.Platform): void {
 }
 
 /**
- * 撤掉当前用户环境变量里星芒写的那份网关设置。expected 是刚读到、认出是星芒写的那一份（四个都得在）：
- * 只删和它一字不差的变量，少一个就什么都不删。答 removed / unchanged，日志里只记这一个词，不记值。
+ * 正常撤除仍要四个都在。续做时，服务已用迁移后的设置或上次的进度核过剩余项的归属。
+ * 两条路径都只把这次读到的值传进子进程，临删除再逐项比较，不能用补齐的值去删。
  */
 export async function clearWindowsAntigravityEnvironment(
   expected: AntigravityEnvironmentValues,
-  options: WindowsAntigravityEnvironmentOptions = {},
+  options: WindowsAntigravityEnvironmentOptions & { verifiedRemainder?: true } = {},
 ): Promise<AntigravityEnvironmentClearOutcome> {
   assertWindows(options.platform ?? process.platform)
-  assertCompleteAntigravityEnvironment(expected)
+  const order = windowsAntigravityClearOrder.filter((name) => expected[name] !== undefined)
+  // Only the old URL-first order can leave a credential. Both the protocol
+  // and menu must still be there in that case, even for a confirmed retry.
+  const oldTail = expected.AGY_LLM_GATEWAY_URL === undefined && expected.AGY_LLM_GATEWAY_WIRE_PROTOCOL === 'genai'
+    && expected.AGY_LLM_GATEWAY_MODELS !== undefined
+  if (!options.verifiedRemainder || !order.length || (expected.AGY_LLM_GATEWAY_API_KEY !== undefined && !oldTail)) {
+    assertCompleteAntigravityEnvironment(expected)
+  }
   const values: NodeJS.ProcessEnv = {}
-  for (const name of antigravityGatewayVariableNames) values[antigravityEnvironmentClearVariable(name)] = expected[name]
+  for (const name of order) {
+    const value = expected[name]
+    if (!value || /[\0\r\n]/.test(value)) throw new Error(clearUnconfirmedMessage)
+    values[antigravityEnvironmentClearVariable(name)] = value
+  }
   const run = options.run ?? runPowerShell
   try {
-    return parseClearAntigravityEnvironmentOutput(await run(buildClearWindowsAntigravityEnvironmentScript(), {
+    return parseClearAntigravityEnvironmentOutput(await run(clearScript(order), {
       ...trustedCommandEnvironment(),
       ...values,
       // 只有受限模式那一段用它广播（I14：System32 里那一份的绝对路径）。
@@ -314,9 +333,9 @@ export async function readWindowsAntigravityEnvironment(
 /** reg.exe 那一问：值在时正常退出；不在时 reg.exe 退出码是 1，抛出来的错 code 就是这个数。 */
 export type RegistryQueryRunner = (argv: string[]) => Promise<void>
 
-/** 问以前写的那份还在不在的 reg.exe 参数：只问地址那一个，四个都在才认得出是星芒写的，地址不在就一定不是。 */
-export function antigravityEnvironmentProbeArguments(): string[] {
-  return ['query', userEnvironmentRegistryKey, '/v', antigravityGatewayVariableNames[0]]
+/** 只问这四个固定的值，不读其他用户环境变量。 */
+export function antigravityEnvironmentProbeArguments(name: AntigravityGatewayVariableName = antigravityGatewayVariableNames[0]): string[] {
+  return ['query', userEnvironmentRegistryKey, '/v', name]
 }
 
 // System32 里那份 reg.exe 的绝对路径（I14），收窄过的环境，异步起、不挡主线程。
@@ -340,16 +359,18 @@ export interface WindowsAntigravityEnvironmentProbeOptions {
 
 /**
  * 当前用户的环境变量里还有没有以前的版本写的那份：每次运行都要问一次，大多数电脑上没有，所以不起 PowerShell，
- * 用 reg.exe 问地址那一个值。答 true 的再交给 readWindowsAntigravityEnvironment 读全四个；reg.exe 起不来、
+ * 以前的版本先撤地址，不能据它缺失断定撤完了。任一项还在再读全四个；reg.exe 起不来、
  * 超时之类看不准的抛出去，调用方改用那一步读。
  */
 export async function hasWindowsAntigravityEnvironment(options: WindowsAntigravityEnvironmentProbeOptions = {}): Promise<boolean> {
   assertWindows(options.platform ?? process.platform)
-  try {
-    await (options.run ?? runRegistryQuery)(antigravityEnvironmentProbeArguments())
-    return true
-  } catch (error) {
-    if (exitedWithCode(error, 1)) return false
-    throw error
+  for (const name of antigravityGatewayVariableNames) {
+    try {
+      await (options.run ?? runRegistryQuery)(antigravityEnvironmentProbeArguments(name))
+      return true
+    } catch (error) {
+      if (!exitedWithCode(error, 1)) throw error
+    }
   }
+  return false
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import {
-  describeMediaRootFolder, detectSyncedFolder, listDefaultMediaRootFolders, mediaRootFolderName, suggestMediaRootFolders,
+  defaultMediaRootInHome, describeMediaRootFolder, detectSyncedFolder, listDefaultMediaRootFolders, suggestMediaRootFolders,
   type MediaRootChoiceContext, type MediaRootPlace,
 } from '../media-root-choice'
 import { MediaRootMoveUnsettled, MediaRootWorkChanged, type MediaRootMoveResult } from '../media-root-move'
@@ -162,7 +162,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   }
 
   function display(directory: string): string {
-    return describeStorageLocation(directory, choice.platform, choice.home)
+    // A relocated profile and the drive root can both offer a folder with the same name.
+    const home = choice.platform === 'win32' && directory === defaultMediaRootInHome(choice)
+      ? path.win32.dirname(directory) : choice.home
+    return describeStorageLocation(directory, choice.platform, home)
   }
 
   function close(session: Session): void {
@@ -235,13 +238,14 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     session.defaultTried = true
     try {
       const { userId } = session.lease
-      const earlier = await recovery.mediaRoots.findEarlier(userId, await listDefaultMediaRootFolders(choice))
+      const defaults = await listDefaultMediaRootFolders(choice)
+      const earlier = await recovery.mediaRoots.findEarlier(userId, defaults)
       if (!alive(session)) return false
       if (earlier.usable) session.earlier = found(session, earlier.usable.directory, earlier.usable)
       if (earlier.present) return false
       const [place] = await suggestMediaRootFolders(choice)
-      const directory = place?.directory ?? (choice.platform === 'win32' ? path.win32 : path.posix).join(choice.home, mediaRootFolderName)
-      if (!alive(session) || (!place && detectSyncedFolder(directory, choice))) return false
+      const directory = place?.directory ?? defaultMediaRootInHome(choice)
+      if (!alive(session) || !defaults.includes(directory) || (!place && detectSyncedFolder(directory, choice))) return false
       await recovery.chooseFirstRoot(userId, directory)
       session.createdByDefault = true
       return alive(session)
