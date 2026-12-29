@@ -112,6 +112,20 @@ const CODEX_NATIVE_CHAT_OPT_OUT_NOTIFICATIONS = [
 const CODEX_SUPPORTED_PERMISSION_MODES = ['ask', 'full-access'] as const
 const CODEX_SUPPORTED_INTERACTION_MODES = ['default', 'plan'] as const
 
+// PowerShell 5.1 can silently replace Chinese characters with question marks.
+// Keep this in application context so resumed threads get it too, without
+// replacing custom instructions or changing the message shown in history.
+const windowsTextFileContext = {
+  xingmang_windows_text_files: {
+    kind: 'application',
+    value: [
+      'On Windows prefer apply_patch for UTF-8 text. Preserve existing encodings and respect any requested encoding.',
+      'For new text files default to UTF-8. In PowerShell use explicit encoding (e.g. Set-Content -Encoding UTF8) and avoid > or >>.',
+      'Read back non-ASCII text with the intended encoding and compare it with the original before reporting success.',
+    ].join(' '),
+  },
+} as const
+
 const CODEX_INTERACTION_MODE_SUPPORT: ChatInteractionModeSupport = Object.freeze({
   supported: true,
   modes: CODEX_SUPPORTED_INTERACTION_MODES,
@@ -2616,6 +2630,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         {
           threadId: session.threadId,
           input: turnInputItems,
+          ...(platform === 'win32' ? { additionalContext: windowsTextFileContext } : {}),
           approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode, askBeforeEveryWrite, platform),
           approvalsReviewer: 'user',
           sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder, askBeforeEveryWrite),
