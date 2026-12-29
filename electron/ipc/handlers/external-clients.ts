@@ -2,7 +2,7 @@
 // 已下架的 OpenCode（yoyo 2026-12-06）当成不认识的客户端拒掉：界面不再给入口，这里再挡一道。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { externalClientNames, isActiveExternalToolId, parseDesktopAppUpdateRequest } from '../../external-client-contract'
-import { handOffInstallCancellation } from '../../install-cancellation'
+import { handOffInstallCancellation, installCheckSignal } from '../../install-cancellation'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
 import { parseExternalClientScanOptions } from '../parsers/system'
@@ -25,7 +25,7 @@ export function registerExternalClientHandlers(ctx: IpcHandlerContext): void {
     if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     const update = parseDesktopAppUpdateRequest(request)
     return runWhenOn(options.remoteFeatures, `install:${tool}`, toolInstallOffMessage(externalClientNames[tool]), async () => {
-      await assertInstallAccount(tool)
+      await assertInstallAccount(tool, installCheckSignal(_event.sender))
       handOffInstallCancellation(_event.sender)
       return update ? service.installExternalClient(tool, _event.sender, update) : service.installExternalClient(tool, _event.sender)
     })

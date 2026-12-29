@@ -2,7 +2,7 @@
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { cliCatalog, isActiveProviderId } from '../../catalog'
 import { parseDesktopAppUpdateRequest } from '../../external-client-contract'
-import { handOffInstallCancellation, isInstallCancelledError } from '../../install-cancellation'
+import { handOffInstallCancellation, installCheckSignal, isInstallCancelledError } from '../../install-cancellation'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage } from '../../remote-features'
 import { parseNodeRuntimeInstallRequest, parseWindowsRestartOptions } from '../parsers/system'
@@ -75,7 +75,7 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
     const requestedVersion = parseCliInstallVersion(version)
     const providerName = cliCatalog[provider].name
     await options.remoteFeatures?.assertOn(`install:${provider}`, toolInstallOffMessage(providerName))
-    await assertInstallAccount(provider)
+    await assertInstallAccount(provider, installCheckSignal(event.sender))
     handOffInstallCancellation(event.sender)
     options.runtimeLog.log('info', 'maintenance', 'cli.install.started', `开始安装或更新 ${providerName}`, {
       provider,
@@ -146,7 +146,7 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('desktop:install-codex', (event, request: unknown) => {
     const update = parseDesktopAppUpdateRequest(request)
     return runWhenOn(options.remoteFeatures, 'install:codexDesktop', toolInstallOffMessage('Codex 桌面端'), async () => {
-      await assertInstallAccount('codexDesktop')
+      await assertInstallAccount('codexDesktop', installCheckSignal(event.sender))
       handOffInstallCancellation(event.sender)
       return update ? service.installCodexDesktop(event.sender, update) : service.installCodexDesktop(event.sender)
     })
