@@ -623,9 +623,22 @@ function parseHeldQuestions(value: unknown): ChatHeldQuestion[] {
   return questions
 }
 
+function parseFolderMove(value: unknown, id: string | null): ChatSaveDraftInput['folderMove'] {
+  const obj = requirePlainObject(value, ['from', 'to', 'text', 'extras'], '草稿交接')
+  if (id === null) fail('首页不能接收对话草稿')
+  if ('from' in obj) {
+    const from = requireIdentifier(obj.from, '原对话标识')
+    if (from === id || Object.keys(obj).length !== 1) fail('原对话标识无效')
+    return { from }
+  }
+  const to = requireIdentifier(obj.to, '新对话标识')
+  if (to === id || typeof obj.text !== 'string' || obj.text.length > 200_000) fail('草稿交接格式错误')
+  return { to, text: obj.text, ...(obj.extras !== undefined && { extras: parseDraftExtras(obj.extras) }) }
+}
+
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions', 'folderMove'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
@@ -639,12 +652,15 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
   if (continuation && (obj.conversationId === null || (continuation.retryText && unconfirmedText !== undefined))) fail('接续选项格式错误')
   if (obj.forkDraftChoice !== undefined && (obj.conversationId === null || !text.trim())) fail('接续草稿选项格式错误')
   if (obj.heldQuestions !== undefined && obj.conversationId === null) fail('未发送的问题格式错误')
+  const conversationId = obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识')
+  if (obj.folderMove !== undefined && (!text.trim() || unconfirmedText !== undefined || continuation)) fail('草稿交接格式错误')
   return {
     owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
     ...(continuation && { continuation }),
     ...(obj.forkDraftChoice !== undefined && { forkDraftChoice: parseDraftChoice(requirePlainObject(obj.forkDraftChoice, draftChoiceFields, '接续草稿选项')) }),
     ...(obj.heldQuestions !== undefined && { heldQuestions: parseHeldQuestions(obj.heldQuestions) }),
-    conversationId: obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识'),
+    conversationId,
+    ...(obj.folderMove !== undefined && { folderMove: parseFolderMove(obj.folderMove, conversationId) }),
     text,
     ...(homeOverflow !== undefined && { homeOverflow }),
     ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),
