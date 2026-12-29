@@ -2311,6 +2311,7 @@ if (!hasSingleInstanceLock) {
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
+      verifyBeforeSwitch: uiShell.activeUi === '1.0',
       // 两套包各认一种账号（yoyo 2026-12-04），另一种不登录、不恢复，保存的账号里也不列。
       accountSite: accountSiteFor(packageSite),
       // The old files can only be read with the OS key; in session-only mode

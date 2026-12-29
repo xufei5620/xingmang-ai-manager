@@ -64,7 +64,7 @@ import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
-import { countRunningConversations } from './settings/running-tasks'
+import { countRunningConversations, readAccountTasks, taskReadFailure, type AccountTasks } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
 import { findGroupId, findProject, findRealProject, findSummary, listProjectConversations, nameOfProject, pickConversation } from './tools/to-tool-column'
 import { ToolFrame } from './tools/ToolFrame'
@@ -95,7 +95,7 @@ export interface HostAppProps {
 }
 
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
-type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft; readonly tasks: AccountTasks } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
@@ -370,11 +370,14 @@ export function HostApp(props: HostAppProps) {
   async function signOutOfAccount(warned?: PendingSupportDraft): Promise<void> {
     const current = signOutRequest.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
+    if (!current() || !activeBridge) return
+    const tasks = await readAccountTasks(activeBridge.account, '退出登录', countRunningConversations(chat?.getState() ?? chatState))
     if (!current()) return
+    if (!tasks) return notify(taskReadFailure)
     // 等画布保存时，可能有新对话开始回答，或者有一张客服截图刚回来。
     const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
-    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring' || countRunningConversations(chat?.getState() ?? chatState) > 0) {
-      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
+    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring' || tasks.runningTaskCount > 0) {
+      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft, tasks })
     }
     const result = await signOut()
     if (current() && !result.ok) notify(result.message)
@@ -1094,7 +1097,7 @@ export function HostApp(props: HostAppProps) {
               restoring={hostState.phase === 'restoring'}
               name={hostState.accountName}
               avatarUrl={avatarUrl}
-              runningTaskCount={runningTaskCount}
+              {...leaving.tasks}
               unsavedBoardCount={leaving.unsavedBoardCount}
               supportDraft={leaving.supportDraft}
               onSignOut={signOut}

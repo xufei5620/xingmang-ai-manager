@@ -70,7 +70,7 @@ type AccountBackendClient = Pick<RelayBackendClient, 'getActiveSiteId' | 'getSes
   >
 }
 
-export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertReady' | 'logout'> & {
+export type AccountRealmPort = Pick<RealmAccountService, 'getSiteId' | 'assertReady' | 'isTransitioning' | 'logout'> & {
   readonly client: AccountBackendClient
   login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId; expectedUserId?: number }): Promise<Pick<RealmAccountLoginResult, 'account'>>
   completeTwoFactorLogin(code: string): Promise<Pick<RealmAccountLoginResult, 'account'>>
@@ -611,6 +611,12 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     if (scope.isDisposed()) rejectAccount('ACCOUNT_SWITCHED')
   }
 
+  // 预先验证允许原账号继续查资料、跑任务。第二次登录却不能清掉还在验证的那次验证码。
+  function assertAuthReady(): void {
+    if (realmAccounts.isTransitioning?.()) throw new RealmAccountError('BUSY')
+    realmAccounts.assertReady()
+  }
+
   function isActiveOwner(siteId: RealmAccountSiteId, userId: number): boolean {
     const state = readSessionFlags(realmAccounts.client.getSessionState())
     return Boolean(state.authenticated && state.account && activeSiteId() === siteId && state.account.userId === userId)
@@ -789,7 +795,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   async function runCredentialOperation<T>(work: () => Promise<AccountResult<T>>): Promise<AccountResult<T>> {
     try {
       assertNotDisposed()
-      realmAccounts.assertReady()
+      assertAuthReady()
       if (credentialOperationRunning) return accountErr('BUSY')
       credentialOperationRunning = true
       try {
@@ -1148,7 +1154,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     async login(input: unknown): Promise<AccountResult<AccountLoginOutcome>> {
       try {
         assertNotDisposed()
-        realmAccounts.assertReady()
+        assertAuthReady()
         const parsed = parseAccountLoginInput(input)
         const startRevision = scope.revision()
         const siteId = activeSiteId()
@@ -1178,6 +1184,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           }
           identifier = stored.identifier
           password = stored.password
+          assertAuthReady()
         }
 
         clearPendingTwoFactor()
@@ -1229,7 +1236,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     async submitTwoFactorCode(input: unknown): Promise<AccountResult<AccountSessionSnapshot>> {
       try {
         assertNotDisposed()
-        realmAccounts.assertReady()
+        assertAuthReady()
         const parsed = parseAccountTwoFactorInput(input)
         const siteId = activeSiteId()
         const uiSite = toUiSiteId(siteId)
@@ -1340,7 +1347,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     async reauthenticate(input: unknown): Promise<AccountResult<AccountLoginOutcome>> {
       try {
         assertNotDisposed()
-        realmAccounts.assertReady()
+        assertAuthReady()
         const parsed = parseAccountReauthenticateInput(input)
         const startRevision = scope.revision()
         const siteId = activeSiteId()
@@ -1350,6 +1357,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           return accountErr('ACCOUNT_SWITCHED')
         }
 
+        assertAuthReady()
         clearPendingTwoFactor()
         noteCustomerAuthAction()
         return await withAuthTransitionGuard(async () => {
@@ -1447,7 +1455,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
           const cancelled = await cancelTwoFactorLogin()
           return cancelled.ok ? accountOk({ loggedOut: true, sessionRevision: scope.revision() }) : cancelled
         }
-        realmAccounts.assertReady()
+        assertAuthReady()
         noteCustomerAuthAction()
         return await withAuthTransitionGuard(async () => {
           let hasError = false
@@ -1718,7 +1726,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       try {
         assertNotDisposed()
         const id = parseSavedAccountIdInput(input)
-        realmAccounts.assertReady()
+        assertAuthReady()
         if (!realmAccounts.switchSavedAccount) return accountErr('UNSUPPORTED')
         const startRevision = scope.revision()
         const target = (await readSavedEntries()).find(entry => entry.savedAccountId === id)
@@ -1726,6 +1734,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         if (scope.revision() !== startRevision) return accountErr('ACCOUNT_SWITCHED')
         if (!target) return accountErr('SAVED_ACCOUNT_NOT_FOUND')
         if (target.isCurrent) return accountOk(readSessionSnapshot())
+        assertAuthReady()
         const switchAccount = realmAccounts.switchSavedAccount.bind(realmAccounts)
         const siteId = activeSiteId()
 
@@ -1763,7 +1772,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       try {
         assertNotDisposed()
         const id = parseSavedAccountIdInput(input)
-        realmAccounts.assertReady()
+        assertAuthReady()
         if (!realmAccounts.removeSavedAccount) return accountErr('UNSUPPORTED')
         const target = (await readSavedEntries()).find(entry => entry.savedAccountId === id)
         assertNotDisposed()

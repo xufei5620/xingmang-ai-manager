@@ -16,6 +16,7 @@ import * as safeData from '../safe-local-data'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
 import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type ChatBridgeService, type UiWindowEvent } from '../ui-bridge/contract'
+import type { AccountDomainService } from '../ui-bridge/core/account-contract'
 import { exampleDomain } from '../ui-bridge/domains/example.test-support'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -429,6 +430,43 @@ describe('ui-services bootstrap host', () => {
     expect(relaunchApp).toHaveBeenCalledOnce()
     expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
     host.dispose()
+  })
+
+  it('reports the same live home and background work to the account bridge and quit prompt', async () => {
+    let api!: AccountDomainService
+    const background = [{ label: '多 AI 分工', count: 2, mayCost: true }, { label: '邮件汇报', count: 1, mayCost: false }]
+    const billing = createFakeAccountClient()
+    const client = {
+      ...billing,
+      capabilities: { ...billing.capabilities, supportsRegistration: true, supportsPasswordReset: true,
+        supportsProfileUpdate: true, supportsSessionManagement: true, supportsAccountSession: true },
+      getSessionState: vi.fn().mockReturnValue({ authenticated: true, account: { userId: 7, username: 'u', group: null } }),
+      getStatus: vi.fn(),
+    }
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      accountClient: client,
+      account: {
+        realmAccounts: { client, getSiteId: () => 'solov', assertReady() {}, login: vi.fn(), logout: vi.fn(), completeTwoFactorLogin: vi.fn(), cancelTwoFactorLogin() {} },
+        stopAccountWork() {}, clearSkillSecrets: async () => undefined,
+      },
+      registerBridge({ account }) { api = account; return () => {} },
+      chat: {
+        service: createUnsupportedChatService(), getActiveTurnCount: () => 1, holdNewTurns: () => () => undefined,
+        quiesce: async () => undefined, accountSwitched: async () => undefined, onOnline() {}, onSiteAnswered() {}, dispose: async () => undefined,
+      },
+      domains: {} as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: () => ({
+        beginQuiesce() {}, quiesced: async () => undefined, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
+        activeWork: () => background, prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
+      }),
+    })
+    try {
+      const home = { label: '对话', count: 1, mayCost: true }
+      expect(host.activeWork()).toEqual([home, ...background])
+      expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: host.activeWork() } })
+      background.length = 0
+      expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: [home] } })
+    } finally { host.dispose() }
   })
 
   it('stops the running chat before an account change and only reopens it once the change has settled', async () => {

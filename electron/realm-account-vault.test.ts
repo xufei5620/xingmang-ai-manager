@@ -188,6 +188,21 @@ describe('realm account contracts and encrypted vault', () => {
     // 已经存着的账号再登录一次不算新增，满了也照样能登。
     await example.vault.activate(account('xm-account', '3'))
   })
+  it('checks capacity without writing or reserving a slot, and checks again at activation', async () => {
+    const example = storageFixture()
+    for (let i = 1; i <= 15; i += 1) await example.vault.activate(account('xm-account', String(i)))
+    const next = account('xm-account', '17')
+    assert.equal(await example.vault.get(next, 'activate'), null)
+    await example.vault.activate(account('xm-account', '16'))
+    const before = example.content()
+    await assert.rejects(example.vault.activate(next), hasCode('ACCOUNT_LIMIT'))
+    await assert.rejects(example.vault.get(next, 'activate'), hasCode('ACCOUNT_LIMIT'))
+    assert.equal(await example.vault.get(next), null)
+    assert.equal(await example.vault.get(account('api-account', '17'), 'activate'), null)
+    assert.deepEqual(await example.vault.get(account(), 'activate'), account())
+    assert.equal(example.writes(), 16)
+    assert.equal(example.content(), before)
+  })
   it('counts the limit for each kind of account separately, since each package lists only its own kind', async () => {
     const example = storageFixture()
     for (let i = 1; i <= 16; i += 1) await example.vault.activate(account('xm-account', String(i)))
