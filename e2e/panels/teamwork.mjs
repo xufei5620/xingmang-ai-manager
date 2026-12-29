@@ -18,6 +18,15 @@ function installFailedPlanHost(refuseFirst = false) {
   }
   window.planCalls = []
   window.readsAfterRefusal = 0
+  const accountListeners = new Set()
+  window.changeTeamworkLogin = async (userId, revision) => {
+    const { createFakeSession } = await setup
+    const event = userId === null
+      ? { type: 'session-expired', sessionRevision: revision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } }
+      : { type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId, revision }) }
+    for (const listen of accountListeners) listen(event)
+  }
+  window.teamworkReads = []
   const teamwork = {
     subscribe: quiet,
     // 真桥返回的是副本。不能让服务端改名单时，页面没重读也能看见新选项。
@@ -41,7 +50,10 @@ function installFailedPlanHost(refuseFirst = false) {
     },
   }
   window.xingmangUi = {
-    account: service({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
+    account: service({
+      getSession: async () => ok((await setup).createFakeSession()),
+      subscribe(listen) { accountListeners.add(listen); return () => accountListeners.delete(listen) },
+    }),
     window: service({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({
@@ -53,7 +65,20 @@ function installFailedPlanHost(refuseFirst = false) {
       listConversations: async () => ok({ items: [], nextCursor: null }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
     }),
-    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback: service({ subscribe: quiet }) }) },
+    domains: {
+      list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }),
+      forSession: (revision) => ({
+        teamwork: {
+          ...teamwork,
+          async getByConversation(input) {
+            window.teamworkReads.push([revision, input.conversationId])
+            if (revision === null) return { ok: false, error: { code: 'LOGIN_REQUIRED', customerMessage: '登录过期，无法读取分工' } }
+            return teamwork.getByConversation(input)
+          },
+        },
+        taskRollback: service({ subscribe: quiet }),
+      }),
+    },
   }
 }
 
@@ -227,6 +252,40 @@ export default function register({ check, open, visit }) {
     await page.addInitScript(installFailedPlanHost, refuseFirst)
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
+
+  check('teamwork keeps the open task and its unsent follow-up across expiry only for the same account', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared)
+      const openTask = async () => {
+        await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+        await page.locator('li.history-row').getByText('整理旅行照片').click()
+        await page.locator('.teamwork textarea').waitFor()
+      }
+      await openTask()
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('  图片保留原日期  ')
+      const before = await page.evaluate(() => window.teamworkReads)
+      await page.evaluate(() => window.changeTeamworkLogin(null, 2))
+      await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.teamworkReads), before)
+      assert.doesNotMatch(await page.locator('.teamwork').innerText(), /无法读取分工|未能读取此任务|没有找到此任务/)
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      await page.evaluate(() => window.changeTeamworkLogin(7, 3))
+      await page.waitForFunction(() => window.teamworkReads.some(([revision]) => revision === 3))
+      await page.getByRole('region', { name: '任务清单生成失败' }).waitFor()
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await page.evaluate(() => window.changeTeamworkLogin(8, 4))
+      await page.locator('.teamwork').waitFor({ state: 'detached' })
+      await openTask()
+      assert.equal(await draft.inputValue(), '')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('changing a failed plan coordinator sends nothing until an explicit retry and keeps the draft', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
@@ -419,7 +478,7 @@ export default function register({ check, open, visit }) {
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => window.teamworkCopies.push(text) } })
       const place = document.createElement('div')
       document.querySelector('.teamwork').replaceWith(place)
-      ReactDom.createRoot(place).render(teamworkPage.render({ domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} }))
+      ReactDom.createRoot(place).render(teamworkPage.render({ domains, accountScope: {}, signedIn: true, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} }))
     }, { client: client.url(), original, draft, missing })
     await page.locator('.teamwork-panel-body.result').waitFor()
   }

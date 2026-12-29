@@ -28,6 +28,8 @@ interface AppShellProps {
   maximized?: boolean
   fullScreen?: boolean
   children: ReactNode
+  /** 续登还要输验证码时，原页面留在下面，键盘和焦点只交给登录页。 */
+  verificationScreen?: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
@@ -58,10 +60,12 @@ export function AppShell(props: AppShellProps) {
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
   const macos = props.platform === 'macos'
+  const verifying = Boolean(props.verificationScreen)
   const { onBack } = props
   const { activeId, onSearch } = props.sidebar
 
   useEffect(() => {
+    if (verifying) return
     function runShortcut(event: KeyboardEvent) {
       // 弹窗开着时不再叠一个搜索上去，也不把底下的页面换掉。
       if (event.defaultPrevented || event.shiftKey || isImeComposing(event) || overlayRoot.current?.querySelector('[role="dialog"], [role="alertdialog"]')) return
@@ -89,9 +93,9 @@ export function AppShell(props: AppShellProps) {
     }
     window.addEventListener('keydown', runShortcut)
     return () => window.removeEventListener('keydown', runShortcut)
-  }, [macos, activeId, onBack, onSearch])
+  }, [macos, activeId, onBack, onSearch, verifying])
 
-  return (
+  const workspace = (
     <ShellOverlayRoot
       platform={props.platform}
       theme={props.theme}
@@ -114,4 +118,6 @@ export function AppShell(props: AppShellProps) {
       <VersionBar {...props.version} />
     </ShellOverlayRoot>
   )
+  // 保留弹窗的挂载点，验证结束时输入框才不会被重建。
+  return <><div hidden={verifying} inert={verifying}>{workspace}</div>{props.verificationScreen}</>
 }

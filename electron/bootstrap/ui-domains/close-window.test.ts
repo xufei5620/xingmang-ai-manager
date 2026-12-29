@@ -8,11 +8,12 @@ import { closeWindowDomain } from '../../ui-bridge/domains/close-window'
 import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
 
-function fixture(state: { minimized?: boolean; crashed?: boolean } = {}) {
+function fixture(state: { minimized?: boolean; crashed?: boolean; attachments?: boolean } = {}) {
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false, isCrashed: () => state.crashed === true })
   const window = { webContents: contents, isDestroyed: () => false, isMinimized: () => state.minimized === true, isVisible: () => true }
   const showMainWindow = vi.fn()
-  const runtime = createCloseWindowRuntime({ mainWindow: () => window as unknown as BrowserWindow, showMainWindow })
+  const nativeChat = { hasPendingAttachments: () => state.attachments === true }
+  const runtime = createCloseWindowRuntime({ mainWindow: () => window as unknown as BrowserWindow, showMainWindow, nativeChat })
   const events: UiCloseWindowEvent[] = []
   runtime.service.subscribe((event) => events.push(event))
   const lastAsked = () => events.filter((event): event is UiCloseAskedEvent => event.type === 'close-asked').at(-1)!
@@ -233,6 +234,88 @@ describe('close window domain', () => {
     for (const invalid of [{ supportDraft: 'other' }, { screenshot: 'private' }, { supportDraft: {} }, { boardCount: -1 }]) {
       expect(() => parse({ boardCount: 0, ...invalid })).toThrow()
     }
+  })
+
+  it('accepts only the kind of chat draft at risk, never text, file names or attachment ids', () => {
+    active = fixture()
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    for (const chatDraft of ['text', 'attachment', 'both']) {
+      const input = { boardCount: 1, supportDraft: 'screenshot', chatDraft }
+      expect(parse(input)).toEqual(input)
+    }
+    for (const invalid of [{ chatDraft: 'screenshot' }, { chatDraft: { text: 'private' } }, { text: 'private' }, { fileName: 'a.png' }, { attachmentId: 'a1' }]) {
+      expect(() => parse({ boardCount: 0, ...invalid })).toThrow()
+    }
+  })
+
+  it.each(['text', 'attachment', 'both'] as const)('offers to cancel before losing a chat draft on close, quit or restart (%s)', async chatDraft => {
+    active = fixture({ attachments: true })
+    const { runtime, lastAsked } = active
+    await runtime.service.reportUnsaved({ boardCount: 0, chatDraft })
+    const work = runtime.activeWork?.().filter(({ count }) => count > 0)
+    expect(work).toEqual([{ label: expect.stringContaining('对话'), count: 1, mayCost: false, unsaved: true }])
+    const quit = buildChatReplyQuitPrompt([], work)
+    const restart = buildUnfinishedRestartWorkPrompt([], work)
+    expect(quit?.buttons).toEqual(['取消', '仍然退出'])
+    expect(restart?.buttons).toEqual(['取消', '仍然重启'])
+    const decision = askUiCloseChoice({ runningTaskCount: 1 })
+    const { requestId, runningTaskCount, quitWarning } = lastAsked()
+    expect(runningTaskCount).toBe(0)
+    expect(quitWarning).toEqual(quit?.message)
+    for (const message of [quitWarning, restart?.detail]) {
+      expect(message).toContain('不会保留')
+      expect(message?.includes('文字')).toBe(chatDraft !== 'attachment')
+      expect(message?.includes('附件')).toBe(chatDraft !== 'text')
+      expect(message).not.toMatch(/任务|扣费/)
+    }
+    await runtime.service.answer({ requestId, choice: 'cancel', remember: true })
+    expect(await decision).toEqual({ decision: 'cancel', remember: false })
+    expect(runtime.activeWork?.().filter(({ count }) => count > 0)).toEqual(work)
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+    expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
+  it('asks again only for a new chat risk and keeps other warnings without treating drafts as tasks', async () => {
+    active = fixture({ attachments: true })
+    const { runtime, lastAsked } = active
+    const existing = { boardCount: 1, supportDraft: 'screenshot' } as const
+    await runtime.service.reportUnsaved({ ...existing, chatDraft: 'text' })
+    const decision = askUiCloseChoice({ runningTaskCount: 4, quitWarning: '安装会中断。' })
+    const first = lastAsked()
+    expect(first.quitWarning).toContain('文字')
+    await runtime.service.reportUnsaved({ ...existing, chatDraft: 'both' })
+    await runtime.service.answer({ requestId: first.requestId, choice: 'quit', remember: true })
+    const second = lastAsked()
+    expect(second.requestId).not.toBe(first.requestId)
+    expect(second).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 1, supportDraft: 'screenshot' })
+    expect(second.quitWarning).toContain('安装会中断。')
+    expect(second.quitWarning).toContain('附件')
+    expect(second.quitWarning?.match(/文字/g)).toHaveLength(1)
+    await runtime.service.reportUnsaved({ ...existing, chatDraft: 'attachment' })
+    await runtime.service.answer({ requestId: second.requestId, choice: 'quit', remember: true })
+    expect(await decision).toEqual({ decision: 'quit', remember: true })
+    expect(active.events).toHaveLength(2)
+  })
+
+  it('ignores expired attachment handles and stale files after a page reload, keeping real unsaved text', async () => {
+    const state = { attachments: true }
+    active = fixture(state)
+    const { runtime, contents } = active
+    const warning = () => buildChatReplyQuitPrompt([], runtime.activeWork?.())?.message
+    expect(warning()).toBeUndefined()
+    await runtime.service.reportUnsaved({ boardCount: 0, chatDraft: 'both' })
+    expect(warning()).toContain('附件')
+    state.attachments = false
+    expect(warning()).toContain('文字')
+    expect(warning()).not.toContain('附件')
+    await runtime.service.reportUnsaved({ boardCount: 0, chatDraft: 'attachment' })
+    expect(warning()).toBeUndefined()
+    state.attachments = true
+    contents.emit('did-navigate')
+    expect(warning()).toBeUndefined()
+    expect(contents.eventNames()).toEqual([])
   })
 
   it('leaves the native question in place once the new interface is gone', async () => {

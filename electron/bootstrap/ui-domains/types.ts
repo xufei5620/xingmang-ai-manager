@@ -157,6 +157,11 @@ export interface UiDomainActiveWork {
   readonly count: number
   /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
   readonly mayCost: boolean
+  /**
+   * `count` 里有几项不随账号停：换账号、退出登录以后照样做完，例如装到一半的工具。
+   * 不写就是全都会停。只管换账号、退出登录那两句提示，关掉软件时一样都会断。
+   */
+  readonly keepsRunning?: number
   /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
   /** 客户做好了、还没存上的东西，退出就没了。`label` 是它叫什么，例如「画布」。 */

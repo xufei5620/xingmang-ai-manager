@@ -85,6 +85,17 @@ export interface EditImagePageProps {
   onNotify(message: ToastMessage): void
 }
 
+interface EditDraft extends EditImageStart {
+  readonly marks: EditMarks
+  readonly brushSize: number
+  readonly backgroundId?: string
+  readonly ratioId: string
+}
+
+// 宿主直接传 controller.edit.openVersion，同一画布的回调固定，退出或换号后会换一份。
+// 只记当前这张，不按图片编号跨账号查找，也不留图片数据。
+const drafts = new WeakMap<EditImagePageProps['onOpenVersion'], EditDraft>()
+
 interface CropFrameProps {
   box: CropBox
   /** 屏幕上的一个像素等于原图几个。 */
@@ -129,23 +140,29 @@ function CropFrame({ box, factor, ratio, size, onChange }: CropFrameProps) {
 }
 
 export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, cropping, cropped, start, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onRecrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
+  const imageId = image?.id
+  const saved = drafts.get(onOpenVersion)
+  const draft = saved?.marks.imageId === imageId ? saved : undefined
   const available = tools.filter((item) => editToolAvailable(item.tool, features))
-  const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === start?.tool)?.tool ?? available[0]?.tool ?? 'crop')
+  const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === (draft?.tool ?? start?.tool))?.tool ?? available[0]?.tool ?? 'crop')
   const once = useSubmitOnce(cutout?.running || cropping)
   const waiting = outputs.filter(({ status }) => status === 'running' || status === 'queued').length
   // 停下以后写着「停止」的那一条没了，下面的「重试」正好挪到它的位置上。
   const retryOnce = useSubmitOnceSettled(`${waiting > 0}${outputs.filter(({ status }) => status !== 'running' && status !== 'queued').map(({ id, status }) => ` ${id} ${status}`).join('')}`)
-  const [prompts, setPrompts] = useState<Partial<Record<EditTool, string>>>(start?.prompts ?? {})
-  const imageId = image?.id
-  const [kept, setKept] = useState<EditMarks>({ imageId, strokes: start?.strokes ?? [], sides: [], crop: start?.crop })
+  const [prompts, setPrompts] = useState<Partial<Record<EditTool, string>>>(draft?.prompts ?? start?.prompts ?? {})
+  const [kept, setKept] = useState<EditMarks>(draft?.marks ?? { imageId, strokes: start?.strokes ?? [], sides: [], crop: start?.crop })
   // 画这一遍就换掉，不等画完再清：旧选区一眼都不能出现在新图上。
   const { strokes, sides, crop } = marksFor(kept, imageId)
   if (kept.imageId !== imageId) setKept(marksFor(kept, imageId))
-  const [maskTool, setMaskTool] = useState<MaskStroke['tool']>(start?.maskTool ?? 'lasso')
-  const [brushSize, setBrushSize] = useState(34)
-  const [backgroundId, setBackgroundId] = useState<string | undefined>(backgrounds[0]?.id)
-  const [ratioId, setRatioId] = useState('1:1')
-  const [angle, setAngle] = useState(start?.angle ?? { horizontal: -28, vertical: 12 })
+  const [maskTool, setMaskTool] = useState<MaskStroke['tool']>(draft?.maskTool ?? start?.maskTool ?? 'lasso')
+  const [brushSize, setBrushSize] = useState(draft?.brushSize ?? 34)
+  const [backgroundId, setBackgroundId] = useState<string | undefined>(draft ? draft.backgroundId : backgrounds[0]?.id)
+  const [ratioId, setRatioId] = useState(draft?.ratioId ?? '1:1')
+  const [angle, setAngle] = useState(draft?.angle ?? start?.angle ?? { horizontal: -28, vertical: 12 })
+  useEffect(() => {
+    if (kept.imageId === undefined) drafts.delete(onOpenVersion)
+    else drafts.set(onOpenVersion, { tool, prompts, marks: kept, maskTool, brushSize, backgroundId, ratioId, angle })
+  }, [onOpenVersion, tool, prompts, kept, maskTool, brushSize, backgroundId, ratioId, angle])
   const stage = useRef<HTMLDivElement>(null)
   const side = useRef<HTMLDivElement>(null)
   const stageSize = useBoardSize(stage)

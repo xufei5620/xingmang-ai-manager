@@ -8,7 +8,7 @@ export type DraftPiece =
 
 export type DraftState =
   | { readonly status: 'writing' }
-  | { readonly status: 'ready'; readonly pieces: ReadonlyArray<DraftPiece>; readonly chineseMeaning: string | null }
+  | { readonly status: 'ready'; readonly pieces: ReadonlyArray<DraftPiece>; readonly original?: ReadonlyArray<DraftPiece>; readonly chineseMeaning: string | null }
   | { readonly status: 'failed'; readonly error: string }
 
 export interface ReplyWork {
@@ -30,8 +30,26 @@ export function requestedDraft(work: ReplyWork): DraftState | undefined {
   return work.requested === undefined ? undefined : work.drafts[work.requested]
 }
 
-export function readyDraft(draft: MailReplyDraft): DraftState {
-  return { status: 'ready', pieces: toDraftPieces(draft), chineseMeaning: draft.chineseMeaning }
+export function readyDraft(draft: MailReplyDraft): Extract<DraftState, { status: 'ready' }> {
+  // 生成和重读拿到的是存稿。编辑时只换 pieces，保留原来那份引用，改回原样就不再提醒。
+  const pieces = toDraftPieces(draft)
+  return { status: 'ready', pieces, original: pieces, chineseMeaning: draft.chineseMeaning }
+}
+
+function hasReplyDraft({ instruction, drafts }: ReplyWork): boolean {
+  if (instruction.trim() && drafts[draftKey({ instruction })]?.status !== 'ready') return true
+  return Object.values(drafts).some((draft) => {
+    if (draft.status !== 'ready') return false
+    const { pieces, original } = draft
+    if (pieces === original) return false
+    if (!original || pieces.length !== original.length) return true
+    return pieces.some((piece, i) => {
+      const before = original[i]
+      return piece.kind === 'text'
+        ? before.kind !== 'text' || before.text !== piece.text
+        : before.kind !== 'blank' || before.blankId !== piece.blankId || before.value !== piece.value
+    })
+  })
 }
 
 /** 只收这封信的存稿。要求里的重复空格和生成时一样只算一个。 */
@@ -49,6 +67,7 @@ export function savedDraftsFor(mailId: string, drafts?: readonly MailReplyDraft[
  */
 export interface ReplyWorkStore {
   get(mailId: string): ReplyWork
+  hasDraft(): boolean
   change(mailId: string, edit: (work: ReplyWork) => ReplyWork): void
   /** 断开邮箱以后只留这几封的，别的连同写到一半的字一起清掉。 */
   retain(mailIds: ReadonlySet<string>): void
@@ -65,6 +84,7 @@ export function createReplyWorkStore(): ReplyWorkStore {
   }
   return {
     get: (mailId) => works.get(mailId) ?? untouched,
+    hasDraft: () => [...works.values()].some(hasReplyDraft),
     change(mailId, edit) {
       works.set(mailId, edit(works.get(mailId) ?? untouched))
       publish()

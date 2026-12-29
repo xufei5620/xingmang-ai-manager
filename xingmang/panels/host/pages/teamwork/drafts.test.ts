@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { teamworkDraftsOf } from './drafts'
+import { hasTeamworkDraft, teamworkDraftsOf } from './drafts'
 
 function fixture() {
   let count = 0
@@ -8,6 +8,23 @@ function fixture() {
 }
 
 describe('unsent teamwork messages', () => {
+  it('warns only for the current account while any teamwork still has an unsent message', () => {
+    const { session, drafts } = fixture()
+    expect(hasTeamworkDraft({})).toBe(false)
+    drafts.read('a')
+    drafts.change('b', '   ')
+    expect(hasTeamworkDraft(session)).toBe(false)
+    drafts.change('a', '再加一张表')
+    const first = drafts.read('a')
+    drafts.change('b', '附上原图')
+    drafts.sent('b', drafts.read('b').requestId)
+    expect(hasTeamworkDraft(session)).toBe(true)
+    expect(hasTeamworkDraft({})).toBe(false)
+    expect(teamworkDraftsOf(session).read('a')).toBe(first)
+    drafts.sent('a', first.requestId)
+    expect(hasTeamworkDraft(session)).toBe(false)
+  })
+
   it('are still there after leaving and coming back, each with its own teamwork', () => {
     const { session, drafts } = fixture()
     drafts.change('a', '金额保留两位小数')

@@ -2,7 +2,6 @@ import { useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
 import { useAccountLeave } from '../../app/account-leave'
 import { ReloginDialog } from '../../app/ReloginDialog'
-import { LeaveUnsavedDialog } from '../../pages/account/LeaveUnsavedDialog'
 import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/account/SupportDraftWarning'
 import { buildLoginNetworkError } from '../../pages/login/login-state'
 import type { LoginErrorState } from '../../pages/login/types'
@@ -28,16 +27,6 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
   const network = useLoginNetworkDialog(readXingmangUiBridge()?.domains)
   const { pending } = useSupportWarning()
   const { guard, question } = useAccountLeave('none')
-  const [leaving, setLeaving] = useState<{ proceed(): void; switching: boolean }>()
-  if (leaving && !pending) setLeaving(undefined)
-
-  // 原地续登不用问。去登录页后能改登别的账号，退出这一页前先提醒。
-  function leave(proceed: () => void, switching = false) {
-    guard(() => {
-      if (pending) setLeaving({ proceed, switching })
-      else proceed()
-    })
-  }
 
   async function submit(loginPassword: string) {
     setBusy(true)
@@ -54,7 +43,7 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
         ? { message: '密码错误', problemCode }
         : describeFailure(result.error, 'pwd').error)
     } else if (result.data.status === 'authenticated') onSignedIn(result.data.session)
-    else leave(onTwoFactor)
+    else guard(onTwoFactor)
   }
 
   const action = error?.action
@@ -74,25 +63,13 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
         highlightBox={error?.highlightBox}
         errorAction={errorAction}
         onSubmit={(password) => void submit(password)}
-        onForgotPassword={() => leave(onForgotPassword)}
-        onSwitchAccount={() => leave(onSwitchAccount, true)}
+        onForgotPassword={() => guard(onForgotPassword)}
+        onSwitchAccount={() => guard(onSwitchAccount)}
       >
         {/* 用重登弹窗自己的嵌套层，外壳的提示条不能改变两个弹窗的先后顺序。 */}
         {network.notice}
         {network.dialog}
       </ReloginDialog>
-      {leaving && pending && (
-        <LeaveUnsavedDialog
-          switching={leaving.switching}
-          unsavedBoardCount={0}
-          supportDraft={pending}
-          onLeave={() => {
-            setLeaving(undefined)
-            leaving.proceed()
-          }}
-          onClose={() => setLeaving(undefined)}
-        />
-      )}
       {question}
     </>
   )

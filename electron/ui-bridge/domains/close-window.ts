@@ -1,9 +1,10 @@
-import type { CloseWindowDomainService, PendingSupportDraft, UiCloseChoice } from '../core/close-window-contract'
+import type { CloseWindowDomainService, PendingChatDraft, PendingSupportDraft, UiCloseChoice } from '../core/close-window-contract'
 import { requireBoolean, requireEnumValue, requirePlainObject, requireSafeIntInRange } from '../validators'
 import { defineUiDomain } from './define'
 
 const choices: ReadonlySet<UiCloseChoice> = new Set(['background', 'quit', 'cancel'])
 const pendingDrafts: ReadonlySet<PendingSupportDraft> = new Set(['text', 'screenshot', 'both'])
+const chatDrafts: ReadonlySet<PendingChatDraft> = new Set(['text', 'attachment', 'both'])
 const requestIdPattern = /^[0-9a-f-]{36}$/
 
 function readRequestId(value: unknown): string {
@@ -38,9 +39,12 @@ export const closeWindowDomain = defineUiDomain<CloseWindowDomainService>()({
       log: 'quiet-success',
       login: 'optional',
       input(value) {
-        const input = requirePlainObject(value, ['boardCount', 'supportDraft'], '未保存的内容')
-        const boardCount = requireSafeIntInRange(input.boardCount, '没存上的画布', 0, 10_000)
-        return input.supportDraft === undefined ? { boardCount } : { boardCount, supportDraft: requireEnumValue(input.supportDraft, pendingDrafts, '客服草稿') }
+        const input = requirePlainObject(value, ['boardCount', 'supportDraft', 'chatDraft'], '未保存的内容')
+        return {
+          boardCount: requireSafeIntInRange(input.boardCount, '没存上的画布', 0, 10_000),
+          ...(input.supportDraft !== undefined && { supportDraft: requireEnumValue(input.supportDraft, pendingDrafts, '客服草稿') }),
+          ...(input.chatDraft !== undefined && { chatDraft: requireEnumValue(input.chatDraft, chatDrafts, '对话草稿') }),
+        }
       },
     },
   },

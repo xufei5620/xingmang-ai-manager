@@ -7,7 +7,7 @@ import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
 const savedId = '8'.repeat(64)
 
-function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememberLogin = false, realmId: keyof typeof accountRealms = 'xm-account') {
+function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememberLogin = false, realmId: keyof typeof accountRealms = 'xm-account', activeWork?: UiAccountHostOptions['activeWork']) {
   const { origin, siteId } = accountRealms[realmId]
   const read = vi.fn<() => Promise<{ version: 1; identifier: string; password: string } | null>>().mockResolvedValue(null)
   let userId: number | null = startup ? null : 7
@@ -49,7 +49,7 @@ function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememb
 
   const clearSkillSecrets = vi.fn(async () => { order.push('clear') })
   const host = createUiAccountHost({
-    realmAccounts, startup,
+    realmAccounts, startup, activeWork,
     supportsRememberLogin: () => supportsRememberLogin,
     credentialsStore: () => ({ read, save: vi.fn(), clear: vi.fn() }),
     stopAccountWork: () => { order.push('stop') },
@@ -59,6 +59,44 @@ function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememb
 }
 
 describe('1.0 account host', () => {
+  it('reads current running work for account changes without returning drafts, task details or stopped work', async () => {
+    const work = [
+      { label: '多 AI 分工', count: 2, mayCost: true, title: 'private task' },
+      { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+      { label: '画布', count: 1, mayCost: false, unsaved: true as const },
+      { label: '消息', count: 1, mayCost: true, message: 'maybe-sent' as const },
+      { label: 'Bot', count: 0, mayCost: true },
+    ]
+    const { host, order } = createFixture(undefined, false, 'xm-account', () => work)
+    const first = await host.service.getSession()
+    expect(first.ok && first.data.runningWork).toEqual([
+      { label: '多 AI 分工', count: 2, mayCost: true },
+      { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+    ])
+    work.length = 0
+    expect(await host.service.getSession()).toMatchObject({ ok: true, data: { runningWork: [] } })
+    expect(order).toEqual([])
+    host.dispose()
+  })
+
+  it('includes live Bot work but never unsent messages or work from a signed-out session', async () => {
+    const bot = { label: 'Bot', count: 1, mayCost: true }
+    const moving = { label: '文件整理', count: 2, mayCost: false }
+    const activeWork = vi.fn(() => [bot, moving, { label: '消息', count: 1, mayCost: false, message: 'unsent' as const }])
+    const { host } = createFixture(undefined, false, 'api-account', activeWork)
+    try {
+      const result = await host.service.getSession()
+      expect(result.ok && result.data.runningWork).toEqual([bot, moving])
+      expect(await host.service.logout()).toMatchObject({ ok: true })
+      const signedOut = await host.service.getSession()
+      expect(signedOut).toMatchObject({ ok: true, data: { authenticated: false } })
+      expect(signedOut).not.toHaveProperty('data.runningWork')
+      expect(activeWork).toHaveBeenCalledOnce()
+    } finally { host.dispose() }
+  })
+
   describe.each(['xm-account', 'api-account'] as const)('%s login failures', (realmId) => {
     const identifier = 'user-7@example.test'
     const stored = { version: 1 as const, identifier, password: 'fixture-saved-password' }

@@ -98,7 +98,7 @@ function installFakeHost() {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({
-      getSession: async () => ok(session), getProfile: async () => ok(session.account),
+      getSession: async () => ok({ ...session, runningWork: window.runningWork }), getProfile: async () => ok(session.account),
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
       listSavedAccounts: async () => ok([
@@ -272,6 +272,34 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /另一位/ }).click()
   }
   const draftText = '现在每周五汇总'
+  checkHost('one sign-out question covers the unsaved support draft and a running Bot', async (page) => {
+    await page.keyboard.press('F1')
+    await goTo(page, '提交问题')
+    const support = page.getByRole('dialog', { name: '联系客服' })
+    const input = support.getByRole('textbox', { name: '问题描述' })
+    await input.fill('这里还没写完')
+    await page.keyboard.press('Escape')
+    await support.waitFor({ state: 'detached' })
+    for (const choice of ['取消', '退出登录']) {
+      await leaveAccount(page, 'logout')
+      const warning = page.getByRole('alertdialog', { name: '退出登录' }).or(page.getByRole('dialog', { name: '退出登录' }))
+      await warning.getByText(/客服草稿里未保存的文字/).waitFor()
+      assert.match(await warning.innerText(), /Bot/)
+      assert.deepEqual(await page.evaluate(() => window.calls), [])
+      await confirmAfterPaint(page, warning.getByRole('button', { name: choice }))
+      if (choice === '取消') {
+        await page.keyboard.press('Escape')
+        await page.keyboard.press('F1')
+        await goTo(page, '提交问题')
+        assert.equal(await input.inputValue(), '这里还没写完')
+        await page.keyboard.press('Escape')
+        await support.waitFor({ state: 'detached' })
+      }
+    }
+    await page.waitForFunction(() => window.calls.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.calls), ['logout'])
+  }, () => { window.runningWork = [{ label: 'Bot', count: 1, mayCost: true }] })
+
   const editBothDrafts = async (page, withScreenshot = false) => {
     await page.keyboard.press('F1')
     await goTo(page, '提交问题')

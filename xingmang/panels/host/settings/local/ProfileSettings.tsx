@@ -11,6 +11,8 @@ import type { AccountDevices } from '../../../pages/account/types'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
 import { useSettingsAction, type SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { saveBeforeLeaving } from '../../unsaved-work'
+import { useLatestRequest } from '../../latest-request'
+import { readAccountTasks, taskReadFailure, type AccountTasks } from '../running-tasks'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { toAvatar } from './avatar-image'
@@ -58,12 +60,12 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
   return { devices: { status: 'ready', systemLabel, others }, reload: retry, refresh }
 }
 
-function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
+function ProfileSettings({ account, domains, platform, runningTaskCount, readLocalWork, unsaved, showToast }: HostSettingsProps<'avatars'>) {
   const loadLocal = useCallback(() => readLocalAccount(account), [account])
   const loadProfile = useCallback(() => account.getProfile(), [account])
-  const { data: local, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
+  const { data: localResult, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
   const clearing = useSettingsAction()
-  const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
+  const { data: profileResult, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
   const refresh = useCallback(() => {
     refreshLocal()
     refreshProfile()
@@ -71,7 +73,15 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
-  const [unsavedBoardCount, setUnsavedBoardCount] = useState(0)
+  // 同号续登后两份资料会重读。等待读取时别把正在编辑的弹窗换成加载页，换人时整页按账号重建。
+  const [editing, setEditing] = useState<{ local: typeof localResult; data: typeof profileResult }>()
+  if (!dialog && editing) setEditing(undefined)
+  else if (dialog && localResult.status === 'ready' && profileResult.status === 'ready'
+    && (editing?.local !== localResult || editing.data !== profileResult)) setEditing({ local: localResult, data: profileResult })
+  const local = dialog && editing && localResult.status === 'loading' ? editing.local : localResult
+  const data = dialog && editing && profileResult.status === 'loading' ? editing.data : profileResult
+  const checking = useLatestRequest()
+  const [signOut, setSignOut] = useState<AccountTasks & { unsavedBoardCount: number }>()
   const [codeNote, setCodeNote] = useState('')
   const leave = useLeaveGuard()
   const { pending: supportDraft } = useSupportWarning()
@@ -96,6 +106,17 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const email = profile.email ?? undefined
   const kind = capabilities.accountKind
   const closeDialog = () => setDialog(undefined)
+
+  async function confirmSignOut() {
+    const current = checking.begin()
+    const unsavedBoardCount = await saveBeforeLeaving(unsaved)
+    if (!current()) return
+    const tasks = await readAccountTasks(account, '退出登录', runningTaskCount, readLocalWork)
+    if (!current()) return
+    if (!tasks) return showToast({ text: taskReadFailure })
+    setSignOut({ ...tasks, unsavedBoardCount })
+    setDialog('sign-out')
+  }
 
   function copyUsername() {
     void navigator.clipboard.writeText(profile.username).then(() => showToast({ text: '已复制' }), () => showToast({ text: '复制失败，请手动选择后复制' }))
@@ -156,10 +177,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
           refreshDevices()
           return result
         }}
-        onSignOut={() => void saveBeforeLeaving(unsaved).then((count) => {
-          setUnsavedBoardCount(count)
-          leave(() => setDialog('sign-out'))
-        })}
+        onSignOut={() => leave(() => void confirmSignOut())}
       />
       {dialog === 'avatar' && (
         <AvatarDialog
@@ -232,7 +250,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
           }}
         />
       )}
-      {dialog === 'sign-out' && <SignOutDialog name={name} avatarUrl={imageUrl} runningTaskCount={runningTaskCount} unsavedBoardCount={unsavedBoardCount} supportDraft={supportDraft} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
+      {dialog === 'sign-out' && signOut && <SignOutDialog name={name} avatarUrl={imageUrl} {...signOut} supportDraft={supportDraft} onSignOut={() => toAction(() => account.logout())} onClose={closeDialog} />}
     </>
   )
 }

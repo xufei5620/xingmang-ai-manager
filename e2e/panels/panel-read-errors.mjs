@@ -45,7 +45,7 @@ async function mount(which) {
   } else {
     const { HostTeamwork } = await import('/xingmang/panels/host/pages/teamwork/HostTeamwork.tsx')
     const teamwork = { subscribe, getByConversation: reader('无法读取任务，请检查剩余空间。', null) }
-    root.render(React.createElement(HostTeamwork, { ...props, openedId: 'one', domains: { teamwork, taskRollback: { subscribe } } }))
+    root.render(React.createElement(HostTeamwork, { ...props, signedIn: true, openedId: 'one', domains: { teamwork, taskRollback: { subscribe } } }))
   }
 }
 

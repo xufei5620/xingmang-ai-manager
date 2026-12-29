@@ -70,6 +70,8 @@ export interface NativeChatService extends ChatDomainService {
   getActiveTurnCount(): number
   /** What is still running and who asked for it, for the reminder before quitting. */
   getActiveTurns(): readonly NativeChatActiveTurn[]
+  /** 主进程还有临时附件。是否还在草稿里由界面确认。 */
+  hasPendingAttachments(): boolean
   /**
    * The same send as on the home page, for remote control, scheduled tasks,
    * teamwork and group chats. `permissionMode` in the input decides this turn.
@@ -392,6 +394,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }, () => reject('BACKEND_GUARD_BLOCKED', '正在导出这段对话，请稍等。'))
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
+    hasPendingAttachments: attachments.hasPendingAttachments,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
     getProviderHistory: () => scope.scoped(async lease => {
       const { defaultProviderId, conversations } = await store.read(lease)

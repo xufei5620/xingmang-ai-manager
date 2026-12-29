@@ -2,7 +2,7 @@ import { cliCatalog, isProviderId } from './catalog'
 import { externalClientNames, isExternalToolId } from './external-client-contract'
 import type { InstallationQueueSnapshot } from './installation-queue'
 import type { RendererRestartWork } from './ipc-contract'
-import type { PendingSupportDraft } from './ui-bridge/core/close-window-contract'
+import type { PendingChatDraft, PendingSupportDraft } from './ui-bridge/core/close-window-contract'
 import { updateInstallLaunchTimeoutCode, type UpdateSnapshot } from './updater'
 import { isUpdateBelowRequiredVersion } from './versions'
 
@@ -112,11 +112,25 @@ export const supportDraftLabels: Readonly<Record<PendingSupportDraft, string>> =
   both: '客服截图和未保存的文字',
 }
 
+const chatDraftLabels: Readonly<Record<PendingChatDraft, string>> = {
+  text: '对话草稿中未保存的文字',
+  attachment: '对话中的临时附件',
+  both: '对话草稿中未保存的文字和临时附件',
+}
+
+export function chatDraftWork(draft: PendingChatDraft) {
+  return { label: chatDraftLabels[draft], count: 1, mayCost: false, unsaved: true as const }
+}
+
 function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string[] {
   return work.flatMap(({ label, count, unsaved }) => {
     if (!unsaved || count <= 0) return []
     // 客服截图只在内存里，没有“存好”按钮。
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]
+    if (Object.values(chatDraftLabels).includes(label)) {
+      const keep = label === chatDraftLabels.text ? '复制原文' : label === chatDraftLabels.attachment ? '另存截图等附件' : '复制原文、另存截图等附件'
+      return [`${label}在${action}后不会保留，请先${keep}。`]
+    }
     return [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`]
   })
 }

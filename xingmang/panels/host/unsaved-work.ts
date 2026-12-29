@@ -1,4 +1,15 @@
-import type { PendingSupportDraft } from '../../core/close-window-contract'
+import type { PendingChatDraft, PendingSupportDraft } from '../../core/close-window-contract'
+import type { ChatSession, ChatSessionState } from './chat/chat-session'
+
+/** 附件名能存盘，图片和文件本身仍在内存里。旧稿里只剩名字的、已经送达的不再提醒。 */
+export function pendingChatDraft(state: ChatSessionState, chat?: Pick<ChatSession, 'heldAttachments'> | null): PendingChatDraft | undefined {
+  const files = state.homeAttachments.length > 0 || Object.values(state.conversations).some(view =>
+    view.attachments.length > 0 || (view.outgoing && view.outgoingAttachments?.length)
+    || view.heldQuestions?.some(item => !item.dismissed && !item.unconfirmed
+      && chat?.heldAttachments(item).some(file => !file.key.startsWith('skill:'))))
+  if (files) return state.wordsAtRisk ? 'both' : 'attachment'
+  return state.wordsAtRisk ? 'text' : undefined
+}
 
 /** 一处做好了、还没到硬盘上的东西。 */
 export interface UnsavedSource {

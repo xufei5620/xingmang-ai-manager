@@ -48,6 +48,7 @@ export default function register({ check, open }) {
         const [balance, setBalance] = React.useState(null)
         window.showBalance = setBalance
         const [login, setLogin] = React.useState({ owner: 'xm:1', revision: 1 })
+        const accountScope = React.useMemo(() => ({}), [login.owner])
         window.login = setLogin
         const api = React.useMemo(() => ({ ...firstRun, async getState() {
           const { data } = await firstRun.getState()
@@ -56,7 +57,7 @@ export default function register({ check, open }) {
         const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onLeavePending: quiet })
         window.shown = home?.snapshot
         return home && React.createElement(HostPendingMessage, {
-          home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: quiet } }, onRecharge: quiet,
+          accountScope, home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: quiet } }, onRecharge: quiet,
         })
       }
       const place = document.createElement('div')

@@ -33,17 +33,20 @@ function ResultPicture({ session }: { session: TeamworkSession }) {
   return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
 }
 
-export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+export function HostTeamwork({ domains, accountScope, signedIn, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+  // 过期时停订，登录框底下留着原来的任务。空登录的接口读不到任务，等续上以后再用新的接口读。
+  const [active, setActive] = useState({ accountScope, domains })
+  if (active.accountScope !== accountScope || (signedIn && active.domains !== domains)) setActive({ accountScope, domains })
   const session = useMemo(
-    () => openedId === null ? null : createTeamworkSession({ domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
-    [domains, openedId, showToast],
+    () => openedId === null ? null : createTeamworkSession({ domains: active.domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
+    [active, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
   const [, redraw] = useReducer((count: number) => count + 1, 0)
 
-  useEffect(() => session?.start(), [session])
+  useEffect(() => signedIn ? session?.start() : undefined, [session, signedIn])
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot
@@ -59,7 +62,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   const { teamworkId } = snapshot
-  const drafts = teamworkDraftsOf(domains)
+  const drafts = teamworkDraftsOf(accountScope)
   const draft = drafts.read(openedId)
   const [question] = snapshot.questions
   const asking = question && snapshot.tasks.find(({ taskId }) => taskId === question.taskId)
