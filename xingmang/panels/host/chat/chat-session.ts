@@ -618,7 +618,14 @@ export function createChatSession(options: ChatSessionOptions) {
   /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
   function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
     const home = saved.find(({ conversationId }) => conversationId === null)
-    if (home) store.setState((current) => ({ ...current, homeText: joinWords(home.text, current.homeText), homeMissing: joinExtras(home.extras ?? noExtras, current.homeMissing) }))
+    if (home) store.setState((current) => ({
+      ...current,
+      homeText: home.text === current.homeText ? current.homeText : joinWords(home.text, current.homeText),
+      homeMissing: withoutChosen(
+        joinExtras(home.extras ?? noExtras, current.homeMissing),
+        toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current)),
+      ),
+    }))
     for (const id of Object.keys(store.getState().conversations)) {
       const draft = drafts.take(id)
       if (!draft) continue
@@ -1049,7 +1056,7 @@ export function createChatSession(options: ChatSessionOptions) {
     for (const id of Object.keys(store.getState().conversations)) void readConversation(id)
   }
 
-  function clear() {
+  function clear(keepHomeDraft = false) {
     generation += 1
     folders.reset()
     // 在清画面之前停下，清空的那一下不能当成客户自己删掉的。
@@ -1065,7 +1072,10 @@ export function createChatSession(options: ChatSessionOptions) {
     skillReads.clear()
     lastBalance = undefined
     providerChosen = false
-    store.setState(() => emptyChatState)
+    // 只接回首页输入框，不能把上一轮的对话、文件夹许可或模型列表一起带过来。
+    store.setState(({ homeText, homeAttachments, homeSkills, homeMissing }) => keepHomeDraft
+      ? { ...emptyChatState, homeText, homeAttachments, homeSkills, homeMissing }
+      : emptyChatState)
   }
 
   return {
@@ -1076,7 +1086,7 @@ export function createChatSession(options: ChatSessionOptions) {
      * 现在是谁。同一个人重新登录：内容留着，重新读一遍。换了人、退出：上一个人的全部清掉。
      * 登录过期不要传 null，等重新登录以后再说；那段时间内容还在屏幕上，只是发不出去。
      */
-    signIn(next: string | null) {
+    signIn(next: string | null, keepHomeDraft = false) {
       if (next === owner && next !== null) {
         expireForks()
         folders.reset()
@@ -1085,7 +1095,7 @@ export function createChatSession(options: ChatSessionOptions) {
         refresh()
         return
       }
-      clear()
+      clear(owner === null && next !== null && keepHomeDraft)
       owner = next
       if (next !== null) refresh()
     },

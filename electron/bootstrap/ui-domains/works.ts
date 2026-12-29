@@ -83,11 +83,15 @@ function assetIdOf(work: Pick<SavedWork, 'id'>): string {
 
 interface OpenedWork {
   readonly workId: string
-  readonly account: UiAccountTicket
+  account: UiAccountTicket
   view: WorkView | null
   place: WorkViewOptions['place']
   /** 网页已经打开了，里面可能有客户填了一半的内容。 */
-  mayHoldTyping: boolean
+  page?: { state: 'open' | 'expired' | 'resuming'; readonly wantsInternet: boolean }
+}
+
+function sameOwner(left: WorksAccount, right: WorksAccount): boolean {
+  return left.siteId === right.siteId && left.userId === right.userId
 }
 
 export function createWorksRuntime(
@@ -164,19 +168,37 @@ export function createWorksRuntime(
     closing?.view?.close()
   }
 
+  function attached(work: OpenedWork): boolean {
+    return (!work.page || work.page.state === 'open') && work.account.isCurrent()
+  }
+
+  function reportOpen(work: OpenedWork): void {
+    const online = work.page?.wantsInternet ? { wantsInternet: true } as const : {}
+    emit({ type: 'view', workId: work.workId, state: 'open', ...online, sessionRevision: work.account.lease.sessionRevision })
+  }
+
   /** 换账号的这段时间一直藏着，界面说要显示也不露出来：上一个人的作品不能盖在登录页上。 */
   function applyPlace(): void {
     if (!opened) return
-    const { view, place, account } = opened
-    view?.place({ ...place, visible: place.visible && account.isCurrent() })
+    const { view, place } = opened
+    view?.place({ ...place, visible: place.visible && attached(opened) })
   }
+
+  // 只有账号服务明确说这个人的登录过期，才给他留着。主动退出也会收到空账号，不能据此猜是过期。
+  const unsubscribeExpiry = environment.hostOptions.realmAccounts?.onSessionExpired?.((owner) => {
+    if (!opened?.page) return
+    const { siteId, userId } = opened.account.lease
+    if (owner.realmId !== `${siteId}-account` || owner.userId !== String(userId)) return
+    opened.page.state = 'expired'
+    applyPlace()
+  })
 
   /**
    * 要换账号了，这时还不知道换不换得成。填了一半的网页先藏着，真换了人再收，没换成接着用。
    * 图片、视频这段时间读不到，里面也没有会丢的内容；还没打开的也一样。都收掉，没换成时界面会来重新打开。
    */
   function hideOrClose(): void {
-    if (opened?.mayHoldTyping) applyPlace()
+    if (opened?.page) applyPlace()
     else closeView()
   }
 
@@ -197,24 +219,23 @@ export function createWorksRuntime(
   }
 
   async function show(work: SavedWork, mine: OpenedWork): Promise<void> {
-    const { account } = mine
-    const isMine = () => opened === mine && account.isCurrent()
+    const isMine = () => opened === mine && attached(mine)
     const fail = (reason: unknown, message: string) => {
       runtimeLog.log('warn', 'main', 'works.open-failed', message, { reason: reason instanceof Error ? reason.message : String(reason) })
       if (opened !== mine) return
       opened = null
       // 正在换账号时说了界面也收不到，换完它会来问还在不在。
-      if (account.isCurrent()) emit({ type: 'view', workId: work.id, state: 'failed', message, sessionRevision: account.lease.sessionRevision })
+      if (attached(mine)) emit({ type: 'view', workId: work.id, state: 'failed', message, sessionRevision: mine.account.lease.sessionRevision })
     }
     let content: WorkContent
     try {
-      content = await loadContent(account, work)
+      content = await loadContent(mine.account, work)
     } catch (error) {
       fail(error, '这个作品的文件找不到了')
       return
     }
     if (!isMine()) return
-    const online = content.kind === 'web' && usesOnlineContent(content.work) ? { wantsInternet: true } as const : {}
+    const wantsInternet = content.kind === 'web' && usesOnlineContent(content.work)
     const window = environment.mainWindow()
     if (!window || window.isDestroyed()) return fail('no window', '作品没有打开，请重新打开')
     try {
@@ -224,12 +245,12 @@ export function createWorksRuntime(
         place: mine.place,
         onOpen: () => {
           if (!isMine()) return
-          mine.mayHoldTyping = work.kind === 'web'
-          emit({ type: 'view', workId: work.id, state: 'open', ...online, sessionRevision: account.lease.sessionRevision })
+          if (work.kind === 'web') mine.page = { state: 'open', wantsInternet }
+          reportOpen(mine)
         },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
         onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
-        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: work.id, shortcut, sessionRevision: account.lease.sessionRevision }) },
+        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: work.id, shortcut, sessionRevision: mine.account.lease.sessionRevision }) },
       })
     } catch (error) {
       fail(error, '作品没有打开，请重新打开')
@@ -337,8 +358,17 @@ export function createWorksRuntime(
       },
       async openWork({ workId, bounds, visible }) {
         const account = requireAccount()
+        // 新作品页已订阅、量好了位置才接回去。过期前的账号票据已经作废，后续事件也要用新的。
+        if (opened?.page?.state === 'resuming' && opened.workId === workId && sameOwner(opened.account.lease, account.lease)) {
+          opened.account = account
+          opened.page.state = 'open'
+          opened.place = { bounds, visible }
+          applyPlace()
+          reportOpen(opened)
+          return { ok: true, data: { opening: true } }
+        }
         closeView()
-        const mine: OpenedWork = { workId, account, view: null, place: { bounds, visible }, mayHoldTyping: false }
+        const mine: OpenedWork = { workId, account, view: null, place: { bounds, visible } }
         opened = mine
         let work: SavedWork | undefined
         try {
@@ -354,20 +384,22 @@ export function createWorksRuntime(
         return { ok: true, data: { opening: true } }
       },
       async placeWork(place) {
-        if (!opened) return { ok: true, data: { placed: false } }
+        if (!opened || (opened.page && opened.page.state !== 'open')) return { ok: true, data: { placed: false } }
         opened.place = place
         applyPlace()
         return { ok: true, data: { placed: true } }
       },
       async captureWork() {
         const mine = opened
-        if (!mine?.view || !mine.account.isCurrent()) return { ok: true, data: { picture: null } }
+        if (!mine?.view || !attached(mine)) return { ok: true, data: { picture: null } }
+        const account = mine.account
         const picture = await mine.view.capture()
-        // 截的这一会儿换了账号、换了作品，这一张就不能给了。
-        return { ok: true, data: { picture: opened === mine && mine.account.isCurrent() ? picture : null } }
+        // 就算同一个人已经接回原网页，过期以前截的那一张也不要。
+        return { ok: true, data: { picture: opened === mine && account === mine.account && attached(mine) ? picture : null } }
       },
       async closeWork() {
-        closeView()
+        // 登录过期时旧作品页卸载也会来关一次，它不能关掉等着新作品页来接的那一层。
+        if (!opened?.page || opened.page.state === 'open') closeView()
         return { ok: true, data: { closed: true } }
       },
       subscribe(listener) {
@@ -376,12 +408,21 @@ export function createWorksRuntime(
       },
     },
     quiesce: hideOrClose,
-    accountChanged({ userChanged }) {
-      if (userChanged) closeView()
+    accountChanged({ userChanged, lease }) {
+      if (!userChanged || !opened) return
+      if (opened.page?.state === 'expired') {
+        if (!lease) return
+        if (sameOwner(opened.account.lease, lease)) {
+          opened.page.state = 'resuming'
+          return
+        }
+      }
+      closeView()
     },
     transitionSettled: applyPlace,
     rendererReleased: closeView,
     dispose() {
+      unsubscribeExpiry?.()
       closeView()
       listeners.clear()
     },

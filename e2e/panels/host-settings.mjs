@@ -34,7 +34,7 @@ function installFakeBridge() {
   ]
   let pendingNewPasswordSetup = setup.pendingNewPasswordSetup ?? false
   let offline = setup.offline ?? false
-  const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { siteId: 'xm', accountUserId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
+  const restoring = () => ({ authenticated: false, sessionRevision: 0, account: null, restoring: { userId: 7, retrying: true, customerMessage: '暂时连不上账号服务' }, pendingTwoFactor: null, expiredNotice: null, capabilities })
   let signedOut = setup.signedOut ?? false
   const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
@@ -120,7 +120,7 @@ function installFakeBridge() {
     },
     chat: {
       listProviders: async () => fail('UNSUPPORTED', '没有'),
-      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }),
+      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: setup.drafts ?? [] }),
       saveDraft: async () => ok({ kept: true }),
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
@@ -1266,11 +1266,13 @@ export default function register({ check, open, visit }) {
   })
 
   check('opening without a network still reaches the settings of this computer and signs in once it is back', async (page) => {
-    await openHost(page, { offline: true })
+    await openHost(page, { offline: true, drafts: [{ conversationId: null, text: '上次没有写完' }] })
     await page.locator('.composer').getByText('暂时无法连接').first().waitFor()
     assert.equal(await page.getByText('正在读取可用的 AI').count(), 0)
     await page.context().setOffline(true)
     await page.locator('.composer').getByText('网络已断开').first().waitFor()
+    const input = page.locator('.composer textarea')
+    await input.fill('离线时接着写')
     await page.context().setOffline(false)
 
     await page.locator('.composer').getByRole('button', { name: '重试' }).click()
@@ -1288,6 +1290,7 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
     await settings(page).getByRole('button', { name: '关闭' }).click()
     assert.equal(await page.getByText('暂时无法连接').count(), 0)
+    assert.equal(await input.inputValue(), '上次没有写完\n离线时接着写')
   })
 
   check('a page opened before the sign-in is back never asks to sign in, and reads itself once it is', async (page) => {

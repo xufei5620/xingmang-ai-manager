@@ -12,6 +12,7 @@ import { settingsSections, type SettingsSectionId } from '../app/settings'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import type { PendingSupportDraft } from '../../core/close-window-contract'
 import type { MessageTarget } from '../../core/messages-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
@@ -42,6 +43,7 @@ import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
+import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
 import { settingsRequest } from './page-request'
@@ -86,7 +88,7 @@ export interface HostAppProps {
 }
 
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
-type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out' } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
@@ -147,7 +149,7 @@ export function HostApp(props: HostAppProps) {
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
-  /** 走之前问一声：手上有几个画布存不上，走了就没了。 */
+  /** 离开前提醒还没存上的内容，恢复登录中还要说明得重新输入密码。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
@@ -179,6 +181,8 @@ export function HostApp(props: HostAppProps) {
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  const signOutRequest = useLatestRequest()
+  useEffect(() => signOutRequest.invalidate, [signOutRequest, place.scope, hostState.sessionRevision])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   if (place !== savedPlace) {
     setPlace(place)
@@ -333,11 +337,17 @@ export function HostApp(props: HostAppProps) {
       .catch(() => notify('外观未能保存，请重试'))
   }
 
-  async function signOutOfAccount(): Promise<void> {
+  async function signOutOfAccount(warned?: PendingSupportDraft): Promise<void> {
+    const current = signOutRequest.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
-    if (unsavedBoardCount > 0) return setLeaving({ by: 'sign-out', unsavedBoardCount })
+    if (!current()) return
+    // 等画布保存时，客服截图可能刚回来。菜单里已经问过的内容不用再问。
+    const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
+    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring') {
+      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
+    }
     const result = await signOut()
-    if (!result.ok) notify(result.message)
+    if (current() && !result.ok) notify(result.message)
   }
 
   async function signOut(): Promise<SettingsActionResult> {
@@ -746,6 +756,7 @@ export function HostApp(props: HostAppProps) {
               <AccountMenu
                 openFeatures={openFeatures}
                 account={account}
+                restoring={hostState.phase === 'restoring'}
                 showBalance={narrow}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
@@ -757,9 +768,9 @@ export function HostApp(props: HostAppProps) {
                   setPanel(null)
                   pageText.tracker.guard(() => setPanel('switch-account'))
                 }}
-                onSignOut={() => {
+                onSignOut={(warned) => {
                   setPanel(null)
-                  pageText.tracker.guard(() => void signOutOfAccount())
+                  pageText.tracker.guard(() => void signOutOfAccount(warned))
                 }}
               />
             </Popover>
@@ -833,12 +844,14 @@ export function HostApp(props: HostAppProps) {
               onRestartApp={restartApp}
             />
           )}
-          {leaving?.by === 'sign-out' && hostState.authenticated && (
+          {leaving?.by === 'sign-out' && (hostState.authenticated || hostState.phase === 'restoring') && (
             <SignOutDialog
+              restoring={hostState.phase === 'restoring'}
               name={hostState.accountName}
               avatarUrl={avatarUrl}
               runningTaskCount={countRunningConversations(chatState)}
               unsavedBoardCount={leaving.unsavedBoardCount}
+              supportDraft={leaving.supportDraft}
               onSignOut={signOut}
               onClose={() => setLeaving(null)}
             />
