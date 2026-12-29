@@ -35,6 +35,7 @@ const firstVersionKeys = [
 const secondVersionKeys = [...firstVersionKeys, 'titleSource', 'pinned', 'preview', 'folderIdentity', 'lastStopRequestSent']
 const thirdVersionKeys = [...secondVersionKeys, 'retiredRequests']
 const conversationKeys = [...thirdVersionKeys, 'skillTurns']
+const boundConversationKeys = [...conversationKeys, 'deepSeekGroupHash']
 const currentVersion = 5
 
 function invalid(): never {
@@ -202,8 +203,11 @@ function validateIndex(value: unknown, versionFive = true): asserts value is Nat
   let available = limits.receipts
   array(value.conversations, limits.conversations)
   for (const item of value.conversations) {
-    fields(item, conversationKeys)
+    const bound = versionFive && isRecord(item) && dataField(item, 'deepSeekGroupHash')
+    fields(item, bound ? boundConversationKeys : conversationKeys)
     preferences(item)
+    if (bound && (item.providerId !== 'dsh' || item.billingSourceKind !== 'xingmang-account' || item.modelId === null
+      || typeof item.deepSeekGroupHash !== 'string' || !/^[0-9a-f]{64}$/.test(item.deepSeekGroupHash))) invalid()
     if (!id(item.conversationId) || ids.has(item.conversationId) || !isProvider(item.providerId)
       || (item.billingSourceKind !== 'xingmang-account' && item.billingSourceKind !== 'customer-own-credential')
       || !text(item.title, limits.title) || (item.projectLabel !== null && !label(item.projectLabel))

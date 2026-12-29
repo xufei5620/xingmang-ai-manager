@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto'
 import { lowBalanceDollars } from '../balance-alerts'
 import type { ProviderId } from '../catalog'
 import { chatKeyDisplayTail, ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from '../chat-credential-coordinator'
-import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
+import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog, resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { deepSeekCodexModels } from '../deepseek-platform'
 import { isManagedCliGroupName } from '../managed-cli-groups'
@@ -14,7 +15,7 @@ import { createClaudeNativeChatAdapter, type ClaudeSessionPreferences, type Clau
 import { createCodexNativeChatAdapter } from './codex'
 import { createDeepSeekNativeChatAdapter, type DeepSeekModelDefinition } from './deepseek'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import type { NativeChatRuntimeFactory } from './service-model'
+import type { NativeChatRuntime, NativeChatRuntimeFactory } from './service-model'
 import { assertRuntimeLease, runtimeError, safeAccountError } from './service-runtime-errors'
 import type { NativeChatAccountModels } from './service-runtime-groups'
 import { NativeChatAdapterError, type NativeChatProviderAdapter, type NativeChatQuotaContext, type NativeChatTiming } from './types'
@@ -158,7 +159,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       assertCurrent()
     }
 
-    async function beginTurn({ requestId, modelId }: { requestId: string; modelId: string | null }): Promise<void> {
+    async function beginTurn({ requestId, modelId, deepSeekGroupHash }: Parameters<NativeChatRuntime['beginTurn']>[0]) {
       assertCurrent()
       if (!conversationId) throw runtimeError('CONVERSATION_NOT_FOUND')
       if (active) throw runtimeError('TURN_ALREADY_RUNNING')
@@ -170,6 +171,11 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         const group = await deps.resolveGroup({ lease, providerId, modelId })
         assertTurn(turn)
         if (!isManagedCliGroupName(group)) throw runtimeError('MODEL_UNAVAILABLE')
+        // A single eligible group today need not be the one that paid for this conversation.
+        // Refuse a change before resolving credentials, even if only the Flash spelling changed.
+        const binding = providerId === 'dsh'
+          ? { deepSeekGroupHash: createHash('sha256').update(group).digest('hex') } : undefined
+        if (deepSeekGroupHash !== undefined && binding?.deepSeekGroupHash !== deepSeekGroupHash) throw runtimeError('MODEL_UNAVAILABLE')
         const credential = await deps.coordinator.resolveCredential(group)
         assertTurn(turn)
         if (credential.userId !== lease.userId) throw runtimeError('ACCOUNT_SWITCHED')
@@ -178,6 +184,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         }
         if (!Array.isArray(credential.models) || !credential.models.includes(modelId)) throw runtimeError('MODEL_UNAVAILABLE')
         turn.apiKey = credential.apiKey
+        return binding
       } catch (error) {
         try {
           assertTurn(turn)
@@ -272,7 +279,10 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
               const offered = await deps.listAccountModels(lease, 'dsh')
               assertCurrent()
               deepSeekModels ??= deepSeekCapabilities(deps.bundledDeepSeekCodexModelCatalogPath)
-              const models = deepSeekModels.filter(({ id }) => offered.includes(id))
+              const models = deepSeekModels.flatMap((model) => {
+                const id = resolveOfferedDeepSeekModel(model.id, offered)
+                return id ? [{ ...model, id }] : []
+              })
               if (purpose === 'session' && !models.length) throw runtimeError('MODEL_UNAVAILABLE')
               return {
                 providerId: 'xingmang-deepseek', models,

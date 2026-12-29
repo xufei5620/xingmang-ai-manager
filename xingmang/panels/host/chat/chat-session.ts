@@ -135,6 +135,7 @@ export const emptyChatState: ChatSessionState = {
 }
 
 type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
+type SendSource = 'home' | 'draft' | 'resend' | 'action' | { answerId: string }
 
 const emptyConversation: OpenConversation = { status: 'loading', text: '', attachments: [], skills: [], earlier: 'idle', diffs: {}, questionLog: [] }
 
@@ -718,7 +719,8 @@ export function createChatSession(options: ChatSessionOptions) {
     const selected = retry ?? view.choice ?? choiceOf(view.detail)
     // 等重选时保留原来的强度，选定后才按新模型支持的档位核对。
     if (view.forkDraft || retry) return hasModel(provider, selected) ? selected : { ...selected, modelId: null }
-    return settleChoice(provider, selected)
+    const choice = settleChoice(provider, selected)
+    return provider.id === 'dsh' && selected.modelId === null ? { ...choice, modelId: null, reasoningEffort: null } : choice
   }
 
   function hasModel(provider: ComposerProvider, choice: ChatChoice) {
@@ -810,7 +812,7 @@ export function createChatSession(options: ChatSessionOptions) {
         skills: current.skills.filter(skill => !restoredSkills.includes(skill)),
       }))
     }
-    void submit(id, outgoing.text, true, attachments, skills, choice)
+    void submit(id, outgoing.text, 'resend', attachments, skills, choice)
   }
 
   /** 只有新对话确实能打开，才把未发的那一句交过去。新写的字和后来改的选项仍属于原对话。 */
@@ -874,7 +876,7 @@ export function createChatSession(options: ChatSessionOptions) {
       noteSummary(detail)
       patch(next, current => ({ ...current, status: 'ready', detail, choice }))
       if (!hasModel(providerOf(detail.providerId), choice)) keepForkDraft(next, choice, outgoing.text, view.outgoingAttachments, view.outgoingSkills)
-      else void submit(next, outgoing.text, false, view.outgoingAttachments, view.outgoingSkills, choice)
+      else void submit(next, outgoing.text, 'action', view.outgoingAttachments, view.outgoingSkills, choice)
       ledgers.delete(id)
       askedBefore.delete(id)
       patch(id, (previous) => ({ ...previous, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined, retryChoice: undefined, selectingRetry: false }))
@@ -890,13 +892,29 @@ export function createChatSession(options: ChatSessionOptions) {
     }
   }
 
+  // “继续”、重试、补答都能绕过输入框的发送按钮，也要核对当前菜单。
+  function deepSeekSendBlock(providerId: string, choice: ChatChoice, attachments: ReadonlyArray<ChatMessageAttachmentInput>) {
+    if (providerId !== 'dsh') return undefined
+    const provider = providerOf(providerId)
+    return findSendBlock(provider, toSelection(provider, choice, null), attachments.map(toComposerAttachment))
+  }
+
   /** 唯一往外发一句话的地方。编号先记下再发；结果说不准时停下来，不自己再发一次。 */
-  async function submit(id: string, text: string, keepsNumber: boolean, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = [], forkChoice?: ChatChoice): Promise<void> {
+  async function submit(id: string, text: string, source: SendSource, attachments: ReadonlyArray<ChatMessageAttachmentInput> = [], skills: ReadonlyArray<SkillForChat> = [], forkChoice?: ChatChoice): Promise<void> {
     const view = conversation(id)
     if (!view?.detail || text.trim() === '' || isBusy(view) || inFlight.has(id)) return
     const started = generation
     const choice = forkChoice ?? choiceFor(id)
     if (view.forkDraft && !choice.modelId) return
+    const blocked = deepSeekSendBlock(view.detail.providerId, choice, attachments)
+    if (blocked) {
+      // 首页建对话的这段时间里菜单可能变了。已经从首页拿走的那一句，留在新对话里。
+      if (source === 'home') patch(id, (current) => ({ ...current, text, attachments, skills }))
+      return notify(blocked)
+    }
+    const cleared = source === 'draft' ? { text: '', attachments: [], skills: [], missing: undefined, forkDraft: false } : undefined
+    if (typeof source === 'object') patch(id, (current) => ({ ...current, questionLog: settleQuestion(current.questionLog, source.answerId) }))
+    const keepsNumber = source === 'draft' || source === 'resend'
     const skillIds = skills.map((skill) => skill.id)
     const previous = !forkChoice ? holdQuestion(id, view) : undefined
     const ledger = prepareSend(keepsNumber && !previous ? ledgers.get(id) ?? null : null, {
@@ -916,13 +934,13 @@ export function createChatSession(options: ChatSessionOptions) {
     const outgoingRepeats = keepBaseline ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
-    const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent(view, text, attachments, skills)
+    const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent({ ...view, ...cleared }, text, attachments, skills)
     if (returned && !previous) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
       const uncertain = view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED'
       notify(uncertain ? '上一句未能确认是否已发送，已放回输入框，请先查看对话再发送' : '上一句未发送，已放回输入框')
     }
-    patch(id, (current) => ({ ...current, ...returned, outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined, retryChoice: forkChoice, selectingRetry: false }))
+    patch(id, (current) => ({ ...current, ...cleared, ...returned, outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } }, outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats, rechargedBalanceLabel: undefined, retryChoice: forkChoice, selectingRetry: false }))
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
     inFlight.delete(id)
@@ -1312,13 +1330,24 @@ export function createChatSession(options: ChatSessionOptions) {
           return undefined
         }
       }
-      const input = { providerId, ...toExplicitOptions(choice), ...(folderId === null ? {} : { projectFolderId: folderId }) }
+      // 读技能、建对话的过程中都可能收到新菜单。每次只用当时在售的同一款。
+      function createWithCurrentModel(title?: string) {
+        const current = providerId === 'dsh' ? settleChoice(providerOf(providerId), choice) : choice
+        const blocked = deepSeekSendBlock(providerId, current, homeAttachments)
+        if (blocked) {
+          notify(blocked)
+          return undefined
+        }
+        const input = { providerId, ...toExplicitOptions(current), ...(folderId === null ? {} : { projectFolderId: folderId }) }
+        return ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
+      }
       const title = deriveTitle(homeText)
-      let result = await ask(() => chat.createConversation(title === undefined ? input : { ...input, title }))
+      let result = await createWithCurrentModel(title)
       // 主程序对名字查得更细，名字不合适不该让整句话发不出去。建对话不花钱，可以再建一次。
-      if (!result.ok && result.error.code === 'INVALID_INPUT' && title !== undefined && started === generation) result = await ask(() => chat.createConversation(input))
+      if (result && !result.ok && result.error.code === 'INVALID_INPUT' && title !== undefined && started === generation) result = await createWithCurrentModel()
       if (started !== generation) return undefined
       update({ creating: false })
+      if (!result) return undefined
       if (!result.ok) {
         notify(result.error.customerMessage)
         // 主程序不认这个文件夹了，再点多少次都一样：收掉，客户照提示重新选。
@@ -1333,7 +1362,7 @@ export function createChatSession(options: ChatSessionOptions) {
       store.setState((current) => ({ ...current, homeText: current.homeText === homeText ? '' : current.homeText, homeMissing: noExtras, homeAttachments: current.homeAttachments.filter((attachment) => !homeAttachments.includes(attachment)), homeSkills: current.homeSkills.filter((skill) => !homeSkills.includes(skill)) }))
       // 选一次文件夹只够开一段对话，留在菜单里下一次就建不成。
       dropFolder(folderId)
-      void submit(detail.conversationId, homeText, false, homeAttachments, homeSkills)
+      void submit(detail.conversationId, homeText, 'home', homeAttachments, homeSkills)
       return detail.conversationId
     },
 
@@ -1353,6 +1382,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const provider = providerOf(providerId)
       const before = choiceFor(id)
       const choice = applySelectionChange(provider, before, change)
+      if (providerId === 'dsh' && before.modelId === null && change.modelId === undefined) choice.modelId = null
       // 改权限或思考强度不等于同意使用默认模型。
       patch(id, current => {
         const retry = current.outgoing && current.selectingRetry
@@ -1378,8 +1408,7 @@ export function createChatSession(options: ChatSessionOptions) {
         const blocked = describeMissing(view.missing ?? noExtras) ?? findSendBlock(provider, toSelection(provider, forkChoice, null), attachments.map(toComposerAttachment))
         if (blocked) return notify(blocked)
       }
-      patch(id, (current) => ({ ...current, text: '', attachments: [], skills: [], missing: undefined, forkDraft: false }))
-      void submit(id, text, true, attachments, skills, forkChoice)
+      void submit(id, text, 'draft', attachments, skills, forkChoice)
     },
 
     /** 没发出去的那一句再发一次，编号不变：主程序认得出是同一句，不会发成两句。 */
@@ -1397,7 +1426,7 @@ export function createChatSession(options: ChatSessionOptions) {
         notify('上一句未能确认是否已发送，已放回输入框，请先查看对话再发送')
         return
       }
-      void submit(id, view.outgoing.text, true, view.outgoingAttachments, view.outgoingSkills)
+      void submit(id, view.outgoing.text, 'resend', view.outgoingAttachments, view.outgoingSkills)
     },
 
     forkAndResend,
@@ -1440,7 +1469,7 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 在这条对话里发一句新的话，算新的一轮。 */
     say(id: string, text: string) {
-      void submit(id, text, false)
+      void submit(id, text, 'action')
     },
 
     /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
@@ -1451,7 +1480,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const asked = messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
       const skills = (asked.skillIds ?? []).map(toChosenSkill)
-      if (!asked.attachments?.length) return void submit(id, asked.content, false, [], skills)
+      if (!asked.attachments?.length) return void submit(id, asked.content, 'action', [], skills)
       // 附件交出去以后主程序就不留了。少带附件重发，等于花钱问另一句话。
       patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text, skills: joinSkills(skills, current.skills) }))
       notify('请重新添加附件后再发送')
@@ -1499,8 +1528,7 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     answerLate(id: string, text: string, requestId: string) {
-      patch(id, (current) => ({ ...current, questionLog: settleQuestion(current.questionLog, requestId) }))
-      void submit(id, text, false)
+      void submit(id, text, { answerId: requestId })
     },
 
     async requestDiff(id: string, changeId: string) {

@@ -18,8 +18,11 @@ import { startDeepSeekLoopbackGateway } from './deepseek/loopback-gateway'
 import { createLoopbackTurnGate } from './loopback-turn-gate'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ServiceProviderId } from './service-model'
-import { createNativeChatRuntimeFactory } from './service-runtime'
+import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
+import { createNativeChatAccountModels, createNativeChatRuntimeFactory } from './service-runtime'
 import { safeAccountError } from './service-runtime-errors'
+import { take } from './service-scope'
+import { account, cleanUpServices, fixture as chatFixture } from './service.test-support'
 import { mapErrorToNativeChatError, NativeChatAdapterError } from './types'
 
 // Spy only on construction. Never start a CLI, execute a model or consult the actual account.
@@ -84,6 +87,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
   }
 }
 
+afterEach(cleanUpServices)
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.clearAllMocks()
@@ -126,7 +130,7 @@ describe('native chat runtime', () => {
   it('shows the same safe key tail for a capped key before dispatch and in a failed turn', async () => {
     const f = fixture()
     f.resolveCredential.mockRejectedValueOnce(new ChatKeyQuotaExhaustedError('tial'))
-    const before = await f.runtime.beginTurn(request).catch(mapErrorToNativeChatError)
+    const before = await f.runtime.beginTurn(request).then(() => { throw new Error('Expected a quota refusal') }, mapErrorToNativeChatError)
     expect(before?.customerMessage).toContain('尾号 tial')
     await f.runtime.beginTurn(request)
     const refusal = { statusCode: 403, error: { code: 'pre_consume_token_quota_failed', message: 'private-body' } }
@@ -242,6 +246,61 @@ describe('native chat runtime', () => {
     await session.runtime.adapter.close()
   })
 
+  it('forwards the offered legacy Flash name through the local gateway without changing the model in the request', async () => {
+    const f = fixture('dsh')
+    const legacyId = 'deepseek-v4-flash'
+    f.listAccountModels.mockResolvedValue([legacyId])
+    f.resolveCredential.mockResolvedValue({ ...f.credential, models: [legacyId] })
+    const options = await f.runtime.adapter.readOptions()
+    expect(options.models).toMatchObject([{ id: legacyId, supportsImages: true }])
+    const modelId = options.models[0].id
+    const runtime = await f.deepseek!.resolveRuntime({ purpose: 'session' })
+    expect(runtime.models).toMatchObject([{ id: modelId, supportsImages: true }])
+    const turnGate = createLoopbackTurnGate()
+    const gateway = await startDeepSeekLoopbackGateway({
+      turnGate, allowedModels: [modelId],
+      resolveUpstream: () => f.deepseek!.resolveUpstream({ purpose: 'request', modelId }),
+    })
+    try {
+      await f.runtime.beginTurn({ ...f.turn, modelId })
+      turnGate.openTurn(f.turn.requestId)
+      gateway.setExpectedModel(modelId)
+      f.fetchImpl.mockImplementation(async () => Response.json({ id: 'ok' }))
+      const response = await fetch(gateway.baseUrl + '/chat/completions', {
+        method: 'POST', headers: { authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: modelId, messages: [{ role: 'user', content: 'hi' }] }),
+        redirect: 'error', signal: AbortSignal.timeout(5000),
+      })
+      expect(response.status).toBe(200)
+      expect(f.fetchImpl).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(String(f.fetchImpl.mock.calls[0][1]?.body)).model).toBe(legacyId)
+      await expect(f.resolve()).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    } finally {
+      f.runtime.endTurn(f.turn.requestId)
+      await gateway.close()
+      await f.runtime.adapter.close()
+    }
+  })
+
+  it('shares verified Flash capabilities but picks the current site spelling on each lookup', async () => {
+    const f = fixture('dsh', xm, 'conv-1', 'fixture-catalog')
+    const oldId = 'deepseek-v4-flash'
+    const id = 'deepseek-flash'
+    vi.mocked(readBundledCodexModelCatalog).mockReturnValueOnce({
+      models: [{
+        slug: id, input_modalities: ['text'], context_window: 600,
+        supported_reasoning_levels: [{ effort: 'high' }], default_reasoning_level: 'high',
+      }], rejected: [],
+    })
+    f.listAccountModels.mockResolvedValueOnce([oldId]).mockResolvedValueOnce([oldId, id])
+    expect((await f.runtime.adapter.readOptions()).models).toMatchObject([
+      { id: oldId, supportsImages: false, contextWindowTokens: 600, defaultReasoningEffort: 'high' },
+    ])
+    expect((await f.runtime.adapter.readOptions()).models).toMatchObject([{ id, supportsImages: false }])
+    expect(f.resolveCredential).not.toHaveBeenCalled()
+    await f.runtime.adapter.close()
+  })
+
   it('uses only verified bundled DeepSeek capabilities for offered models and stays conservative on missing data', async () => {
     const read = vi.mocked(readBundledCodexModelCatalog)
     read.mockReturnValueOnce({
@@ -298,6 +357,118 @@ describe('native chat runtime', () => {
     f.state.lease = xm
     await expect(f.resolve()).rejects.toMatchObject({ code: 'ACCOUNT_SWITCHED' })
     expect(f.runtime.getSensitiveValues()).toEqual([])
+  })
+
+  it('resumes Flash exactly once across account renames and stops on ambiguous or changed payers after restart', async () => {
+    const old = 'deepseek-v4-flash'
+    const current = 'deepseek-flash'
+    const pro = 'deepseek-v4-pro'
+    const offered = new Map([['Alpha', [old]], ['Beta', [pro]]])
+    const currentLease = () => account
+    const models = createNativeChatAccountModels({
+      currentLease,
+      accountService: {
+        getActiveSiteId: () => 'solov',
+        listUsableGroups: async () => [...offered.keys()].map(name => ({ name })),
+        listGroupModels: async name => offered.get(name) ?? [],
+      },
+    })
+    const tool = fixture('dsh', account)
+    const resolveCredential = vi.fn(async (group: string) => ({ ...tool.credential, group, models: offered.get(group) ?? [] }))
+    const factory = createNativeChatRuntimeFactory({
+      ...models, currentLease, coordinator: { resolveCredential }, codexhostHost: tool.codexhostHost, userDataPath: 'fixture-root',
+      routes: { lines: () => ({ solov: { line: 'primary', settled: true }, 'solov-api': { line: 'primary', settled: true } }) },
+    })
+    const sent: string[] = []
+    const f = chatFixture({}, {
+      listAccountModels: models.listAccountModels,
+      createRuntime(input) {
+        const runtime = factory(input)
+        const adapter = createFakeNativeChatAdapter({
+          providerId: 'deepseek',
+          onSendMessage: ({ modelId }) => { sent.push(String(modelId)) },
+        })
+        // The guard reads the current account again when opening the session.
+        return { ...runtime, adapter: { ...adapter, readOptions: runtime.adapter.readOptions } }
+      },
+    })
+    const id = await f.create('dsh')
+    take(await f.send(id))
+    await f.idle()
+    offered.set('Alpha', [old, current])
+    const second = f.input(id, 'second')
+    const result = await f.chat.sendMessage(second)
+    expect(take(result)).toMatchObject({ accepted: true })
+    await f.idle()
+    expect(await f.chat.sendMessage(second)).toEqual(result)
+    expect(sent).toEqual([old, current])
+    expect(await f.read(id)).not.toHaveProperty('deepSeekGroupHash')
+    const before = await f.store.read(account)
+    expect(before.conversations[0]).toMatchObject({ modelId: current, deepSeekGroupHash: expect.stringMatching(/^[a-f0-9]{64}$/) })
+    expect(JSON.stringify(before)).not.toContain('Alpha')
+    await f.chat.dispose()
+    const restarted = f.build()
+    take(await restarted.getConversation({ conversationId: id }))
+    offered.set('Beta', [old, pro])
+    for (const alpha of [[], [current]]) {
+      offered.set('Alpha', alpha)
+      const attempt = await restarted.sendMessage(f.input(id, 'third'))
+      expect(attempt).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+      expect(await f.store.read(account)).toEqual(before)
+    }
+    expect(sent).toEqual([old, current])
+    expect(resolveCredential.mock.calls).toEqual([['Alpha'], ['Alpha']])
+    take(await restarted.sendMessage({ ...f.input(id, 'selected'), modelId: pro }))
+    await restarted.quiesce()
+    expect(restarted.getActiveTurnCount()).toBe(0)
+    expect(sent).toEqual([old, current, pro])
+    expect(resolveCredential.mock.calls.at(-1)).toEqual(['Beta'])
+    await tool.runtime.adapter.close()
+  })
+
+  it('requires a fresh selection to continue an older DeepSeek index with no recorded payer', async () => {
+    const modelId = 'deepseek-flash'
+    const f = chatFixture({ options: {
+      models: [{ id: modelId, displayName: modelId, isDefault: true, supportsImages: true, supportsReasoningEffort: false }],
+    } }, { listAccountModels: async () => [modelId] })
+    const id = await f.create('dsh')
+    take(await f.send(id))
+    await f.idle()
+    await f.chat.dispose()
+    await f.store.update(account, draft => { delete draft.conversations[0].deepSeekGroupHash })
+    const before = await f.store.read(account)
+    expect(before.conversations[0].modelId).toBe(modelId)
+    const restarted = f.build()
+    expect(take(await restarted.getConversation({ conversationId: id })).modelId).toBeNull()
+    const request = f.input(id, 'next')
+    expect(await restarted.sendMessage(request)).toMatchObject({ error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(await f.store.read(account)).toEqual(before)
+    expect(f.beginTurn).toHaveBeenCalledTimes(1)
+    take(await restarted.sendMessage({ ...request, modelId }))
+    await restarted.quiesce()
+    expect(restarted.getActiveTurnCount()).toBe(0)
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+    expect((await f.store.read(account)).conversations[0].deepSeekGroupHash).toMatch(/^[a-f0-9]{64}$/)
+  })
+
+  it('never authorizes the same DeepSeek model moved to a different paying group', async () => {
+    const first = fixture('dsh')
+    const binding = await first.runtime.beginTurn(first.turn)
+    first.runtime.endTurn(first.turn.requestId)
+    await first.runtime.adapter.close()
+    const next = fixture('dsh')
+    next.resolveGroup.mockResolvedValue('different')
+    next.resolveCredential.mockResolvedValue({ ...next.credential, group: 'different' })
+    const resumed = { ...next.turn, ...binding }
+    await expect(next.runtime.beginTurn(resumed)).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' })
+    expect(next.resolveCredential).not.toHaveBeenCalled()
+    expect(next.runtime.getSensitiveValues()).toEqual([])
+    next.resolveGroup.mockResolvedValue(group)
+    next.resolveCredential.mockResolvedValue(next.credential)
+    expect(await next.runtime.beginTurn(resumed)).toEqual(binding)
+    expect(next.resolveCredential).toHaveBeenCalledExactlyOnceWith(group)
+    next.runtime.endTurn(resumed.requestId)
+    await next.runtime.adapter.close()
   })
 
   it('blocks stale, stopped and unconfigured requests before any key lookup', async () => {
@@ -424,7 +595,7 @@ describe('native chat runtime', () => {
   ])('maps account errors without surfacing backend details %j', async (error, code, actionHint) => {
     const f = fixture()
     f.resolveCredential.mockRejectedValueOnce(error)
-    const data = await f.runtime.beginTurn(request).catch(mapErrorToNativeChatError)
+    const data = await f.runtime.beginTurn(request).then(() => null, mapErrorToNativeChatError)
     expect(data?.code).toBe(code)
     expect(data?.actionHint).toBe(actionHint)
     expect(f.runtime.getSensitiveValues()).toEqual([])
@@ -440,7 +611,7 @@ describe('native chat runtime', () => {
     for (const lookUp of ['resolveGroup', 'resolveCredential'] as const) {
       const f = fixture()
       f[lookUp].mockRejectedValueOnce(cause)
-      const data = await f.runtime.beginTurn(request).catch(mapErrorToNativeChatError)
+      const data = await f.runtime.beginTurn(request).then(() => null, mapErrorToNativeChatError)
       expect(data?.code === 'NETWORK_ERROR' && data.customerMessage === networkFailureMessages.offline).toBe(offline)
       // Looking it up twice on the way must not lose the reason.
       if (offline) expect(safeAccountError(safeAccountError(cause)).customerMessage).toBe(networkFailureMessages.offline)

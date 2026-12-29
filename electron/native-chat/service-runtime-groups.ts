@@ -1,4 +1,5 @@
 import { isCliModelName, isNonInteractiveCliModel } from '../cli-model-defaults'
+import { resolveOfferedDeepSeekModel } from '../codex-model-catalog'
 import { deepSeekCodexModels } from '../deepseek-platform'
 import {
   activeSubscriptionGroupNames, isManagedCliGroupName, loadAccountGroupHints, normalizeGroupNames,
@@ -73,13 +74,16 @@ export function createNativeChatAccountModels(deps: AccountModelDependencies): N
 
       // DSH has no managed CLI group. Bind a model only where the account
       // really offers it. Multiple possible charges must never be guessed.
-      const offered = new Map<string, string[]>()
+      // Count each group once per model, even if it lists both Flash names.
+      // Resolve the payer before choosing the spelling sent to that group.
+      const offered = new Map<string, { group: string; id: string }[]>()
       const pending = names.values()
       async function readGroups(): Promise<void> {
         for (const group of pending) {
           const models = await readModels(group)
-          for (const id of deepSeekCodexModels) {
-            if (models.includes(id)) offered.set(id, [...(offered.get(id) ?? []), group])
+          for (const model of deepSeekCodexModels) {
+            const id = resolveOfferedDeepSeekModel(model, models)
+            if (id) offered.set(model, [...(offered.get(model) ?? []), { group, id }])
           }
         }
       }
@@ -87,9 +91,9 @@ export function createNativeChatAccountModels(deps: AccountModelDependencies): N
       check()
       for (const id of deepSeekCodexModels) {
         const matches = offered.get(id) ?? []
-        const covered = matches.filter((group) => subscribed.includes(group))
+        const covered = matches.filter(({ group }) => subscribed.includes(group))
         const candidates = covered.length ? covered : matches
-        if (candidates.length === 1) result.set(id, candidates[0])
+        if (candidates.length === 1) result.set(candidates[0].id, candidates[0].group)
       }
       return result
     } catch (error) {

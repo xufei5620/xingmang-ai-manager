@@ -1,6 +1,7 @@
 import { redactSecretPatterns } from '../redaction-patterns'
 import { followsCompletedAnswer } from './history/transcript'
 import type { NativeChatCatalog } from './service-catalog'
+import { sameChatModel } from './service-catalog-options'
 import type {
   ChatConversationDetail,
   ChatConversationSummary,
@@ -59,13 +60,19 @@ export function indexEntry(index: NativeChatIndex, id: string): IndexedConversat
   return entry
 }
 
+// Older records name the model but cannot tell us who paid. Leave the index
+// intact and ask for a choice once, even if only a single group offers it now.
+export function needsDeepSeekSelection(record: IndexedConversation): boolean {
+  return record.providerId === 'dsh' && (record.modelId === null || (record.nativeSessionId !== null && !record.deepSeekGroupHash))
+}
+
 export function checkRoom(entry: IndexedConversation, room: ChatRoom): void {
   const current = room.record
   if (entry.billingSourceKind !== 'xingmang-account' || current.billingSourceKind !== entry.billingSourceKind ||
       current.providerId !== entry.providerId || current.nativeSessionId !== entry.nativeSessionId ||
       current.projectPath !== entry.projectPath || current.projectFolder.folderId !== entry.projectFolder.folderId ||
       current.conversationId !== entry.conversationId || current.permissionMode !== entry.permissionMode ||
-      current.modelId !== entry.modelId || current.reasoningEffort !== entry.reasoningEffort ||
+      current.modelId !== entry.modelId || current.deepSeekGroupHash !== entry.deepSeekGroupHash || current.reasoningEffort !== entry.reasoningEffort ||
       current.interactionMode !== entry.interactionMode || current.fastMode !== entry.fastMode) reject('BACKEND_GUARD_BLOCKED')
 }
 
@@ -113,7 +120,7 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
     providerId: r.providerId, billingSourceKind: r.billingSourceKind, title: r.title, projectLabel: r.projectLabel,
     projectFolder: r.projectFolder, createdAt: r.createdAt, updatedAt: r.updatedAt,
-    modelId: r.modelId, reasoningEffort: r.reasoningEffort, permissionMode: r.permissionMode,
+    modelId: needsDeepSeekSelection(r) ? null : r.modelId, reasoningEffort: r.reasoningEffort, permissionMode: r.permissionMode,
     interactionMode: r.interactionMode, fastMode: r.fastMode,
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
@@ -198,6 +205,7 @@ export function createConversations({
       const entry = indexEntry(draft, r.conversationId)
       checkRoom(entry, room)
       settleStaleTurn(entry, scope.now())
+      if (!sameChatModel(entry.providerId, entry.modelId, patch.modelId)) delete entry.deepSeekGroupHash
       Object.assign(entry, patch)
       return structuredClone(entry)
     })

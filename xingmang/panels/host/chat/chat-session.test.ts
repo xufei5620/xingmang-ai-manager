@@ -56,6 +56,133 @@ describe('deriveTitle', () => {
   })
 })
 
+describe('DeepSeek model selection', () => {
+  const flash = 'deepseek-flash'
+  const oldFlash = 'deepseek-v4-flash'
+  const pro = 'deepseek-v4-pro'
+
+  function catalog(...ids: string[]) {
+    return createFakeCatalog([createFakeProvider('dsh', {
+      displayName: 'DeepSeek',
+      models: ids.map((id, index) => ({ id, displayName: id, isDefault: index === 0, supportsImages: id !== pro, supportsReasoningEffort: false })),
+    })])
+  }
+
+  it('does not send a draft or continue an old Flash conversation on Pro until the customer selects it', async () => {
+    const { session, sent, stored, view, notes } = await open({ listProviders: async () => uiOk(catalog(pro)) })
+    const original = createFakeConversation('old', { providerId: 'dsh', modelId: flash })
+    stored.set('old', original)
+    session.open('old')
+    await settle()
+    session.setText('old', '保留这句话')
+    session.changeSelection('old', { permissionId: 'auto' })
+    await session.reloadCatalog()
+    session.say('old', '继续')
+    session.send('old')
+    expect(sent).toEqual([])
+    expect(notes.at(-1)).toContain('选择模型')
+    expect(view('old')).toMatchObject({ text: '保留这句话', detail: { modelId: flash } })
+    expect(view('old')?.outgoing).toBeUndefined()
+    session.changeSelection('old', { modelId: pro })
+    session.send('old')
+    expect(sent).toEqual([expect.objectContaining({ conversationId: 'old', modelId: pro, text: '保留这句话', permissionMode: 'auto' })])
+  })
+
+  it('waits for an explicit model on a conversation with no verified DeepSeek choice', async () => {
+    const { session, stored, view, sent } = await open({ listProviders: async () => uiOk(catalog(pro, flash)) })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: null }))
+    session.open('old')
+    await settle()
+    session.setText('old', '继续写')
+    session.changeSelection('old', { permissionId: 'auto' })
+    session.send('old')
+    expect(sent).toEqual([])
+    expect(view('old')?.text).toBe('继续写')
+    session.changeSelection('old', { modelId: flash })
+    session.send('old')
+    expect(sent).toEqual([expect.objectContaining({ modelId: flash, permissionMode: 'auto', text: '继续写' })])
+  })
+
+  it('sends the currently listed Flash alias and stops retries once that model disappears', async () => {
+    const { session, sent, stored, sendMessage, emit, view } = await open({ listProviders: async () => uiOk(catalog(pro, oldFlash)) })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: flash }))
+    session.open('old')
+    await settle()
+    sendMessage.mockResolvedValueOnce(uiErr('NETWORK_ERROR', '网络连接失败'))
+    session.say('old', '继续')
+    await settle()
+    expect(sent).toEqual([expect.objectContaining({ modelId: oldFlash })])
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+    session.resend('old')
+    expect(sent).toHaveLength(1)
+    expect(view('old')?.outgoing?.text).toBe('继续')
+    expect(view('old')?.detail?.modelId).toBe(flash)
+  })
+
+  it('keeps a missing home choice through refreshes and does not create a conversation with another model', async () => {
+    const { session, sent, createConversation } = await open({
+      listProviders: async () => uiOk(catalog(flash)),
+      getDefaults: async ({ providerId }) => uiOk({ ...emptyChoice, providerId, modelId: pro, permissionMode: 'ask', missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
+    })
+    session.setHomeText('先不发送')
+    await session.reloadCatalog()
+    await session.reloadCatalog()
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).not.toHaveBeenCalled()
+    expect(session.getState().homeText).toBe('先不发送')
+    session.changeHomeSelection({ modelId: flash })
+    createConversation.mockResolvedValueOnce(uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: flash })))
+    await expect(session.sendFromHome()).resolves.toBe('new')
+    expect(sent).toEqual([expect.objectContaining({ modelId: flash, text: '先不发送' })])
+  })
+
+  it('keeps the first message as a draft when Flash disappears while creating a conversation', async () => {
+    const { session, emit, sent, createConversation, view } = await open({
+      listProviders: async () => uiOk(catalog(flash)),
+      getDefaults: async ({ providerId }) => uiOk({ ...emptyChoice, providerId, permissionMode: 'ask', missingNotices: [], attachmentWarnings: [], updatedAt: '' }),
+    })
+    createConversation.mockImplementationOnce(async () => {
+      emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+      return uiOk(createFakeConversation('new', { providerId: 'dsh', modelId: flash }))
+    })
+    session.setHomeText('先保留')
+    await expect(session.sendFromHome()).resolves.toBe('new')
+    expect(createConversation).toHaveBeenCalledWith(expect.objectContaining({ modelId: flash }))
+    expect(sent).toEqual([])
+    expect(view('new')?.text).toBe('先保留')
+  })
+
+  it('does not restore the old menu when a folder picker returns after a catalog change', async () => {
+    const { session, emit, sent, createConversation } = await open({
+      listProviders: async () => uiOk(catalog(pro, flash)),
+      selectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    })
+    session.changeHomeSelection({ modelId: flash })
+    session.setHomeText('整理订单')
+    const picking = session.browseFolder()
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+    await picking
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).not.toHaveBeenCalled()
+    expect(sent).toEqual([])
+    expect(session.getState()).toMatchObject({ folderId: 'folder-1', homeText: '整理订单', choices: { dsh: { modelId: flash } } })
+  })
+
+  it('checks the latest menu again before retrying creation without a title', async () => {
+    const { session, emit, sent, createConversation } = await open({ listProviders: async () => uiOk(catalog(pro, flash)) })
+    session.changeHomeSelection({ modelId: flash })
+    session.setHomeText('整理订单')
+    createConversation.mockImplementationOnce(async () => {
+      emit({ type: 'providers-changed', sessionRevision: 1, snapshot: catalog(pro) })
+      return uiErr('INVALID_INPUT', '无法使用这个名字')
+    })
+    await expect(session.sendFromHome()).resolves.toBeUndefined()
+    expect(createConversation).toHaveBeenCalledOnce()
+    expect(sent).toEqual([])
+    expect(session.getState()).toMatchObject({ creating: false, homeText: '整理订单' })
+  })
+})
+
 describe('words that were not sent', () => {
   const owner = { siteId: 'xm', userId: 7 } as const
 

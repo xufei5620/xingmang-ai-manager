@@ -498,6 +498,12 @@ describe('keeping the index small', () => {
       expect(decodeNativeChatIndex(account, file(4, previous)).conversations[0])
         .toMatchObject({ lastStopReason: null, lastStopRequestSent: true })
     }
+    const bound = { ...index, conversations: index.conversations.map(item => ({
+      ...item, providerId: 'dsh', modelId: 'deepseek-flash', deepSeekGroupHash: 'a'.repeat(64),
+    })) }
+    expect(() => decodeNativeChatIndex(account, file(4, bound))).toThrow()
+    expect(decodeNativeChatIndex(account, file(5, bound))).toEqual(bound)
+    expect(() => decodeNativeChatIndex(account, file(6, bound))).toThrow()
   })
 })
 

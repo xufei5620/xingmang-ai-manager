@@ -351,6 +351,41 @@ describe('Harness orchestration skill permission', () => {
 })
 
 describe('Harness billing source and model eligibility', () => {
+  it.each(['xm', 'api'] as const)('launches and resumes with the actual Flash name offered by %s', async (site) => {
+    const { service, lease, chatCredentials } = fixture(site)
+    const legacy = 'deepseek-v4-flash'
+    const offered = [legacy, legacy, 'deepseek-v4-pro', 'deepseek-flash-other']
+    chatCredentials.prepareGroup.mockResolvedValue({ group, models: offered, keyCreated: false })
+    chatCredentials.resolveCredential.mockImplementation(async () => ({ ...credential(), models: [...offered] }))
+    await expect(service.availableModels(lease, managed, group)).resolves.toEqual([legacy, 'deepseek-v4-pro'])
+    const first = await service.launch(lease, { ...request, model: legacy }, async (input) => input)
+    expect(first.model).toBe(legacy)
+    await expect(first.resolveCredential()).resolves.toBe(managedKey)
+
+    offered.push(model)
+    await expect(service.availableModels(lease, managed, group)).resolves.toEqual([model, 'deepseek-v4-pro'])
+    offered.splice(0, 2)
+    const resumed = await service.launch(lease, { ...request, model: legacy, resume: first.binding }, async (input) => input)
+    expect(resumed.model).toBe(model)
+    await expect(resumed.resolveCredential()).resolves.toBe(managedKey)
+    await expect(first.resolveCredential()).rejects.toThrow('型号')
+    offered.splice(0, offered.length, legacy)
+    const again = await service.launch(lease, { ...request, resume: resumed.binding }, async (input) => input)
+    expect(again.model).toBe(legacy)
+    await expect(again.resolveCredential()).resolves.toBe(managedKey)
+  })
+
+  it('keeps relay aliases out of own-key sessions and rejects unapproved Flash variants', async () => {
+    const { service, lease, useOwnKey, chatCredentials } = fixture()
+    const start = vi.fn()
+    await useOwnKey()
+    await expect(service.availableModels(lease, own)).resolves.toEqual([model, 'deepseek-v4-pro'])
+    await expect(service.launch(lease, { ...ownRequest, model: 'deepseek-v4-flash' }, start)).rejects.toThrow('型号')
+    await expect(service.launch(lease, { ...request, model: 'deepseek-v4-flash-vision-exp' }, start)).rejects.toThrow('型号')
+    expect(chatCredentials.prepareGroup).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
   it('disables own credentials in session-only mode even with a pre-existing durable key', async () => {
     const durable = fixture()
     await durable.useOwnKey()
