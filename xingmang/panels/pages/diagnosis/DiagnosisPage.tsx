@@ -10,7 +10,7 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { describeDiagnosis, describeFixes, runningPercent } from './diagnosis-summary'
-import type { DiagnosisIssue, DiagnosisOptionalItem, DiagnosisPageProps } from './types'
+import type { DiagnosisExport, DiagnosisIssue, DiagnosisOptionalItem, DiagnosisPageProps } from './types'
 import './diagnosis.css'
 
 function Section({ title, children }: { readonly title: string; readonly children: ReactNode }) {
@@ -38,6 +38,50 @@ function OptionalStatus({ item, starting, onInstall }: { readonly item: Diagnosi
   }
   if (starting || status.kind === 'installing') return <WorkingLabel>正在安装</WorkingLabel>
   return <><span className="diagnosis-note">未安装</span><Button aria-label={`安装 ${item.name}`} onClick={onInstall}>安装</Button></>
+}
+
+function DiagnosisFooter({ onOpenLogs, onExportBundle, onContactSupport }: Pick<DiagnosisPageProps, 'onOpenLogs' | 'onExportBundle' | 'onContactSupport'>) {
+  const actions = useHostActions()
+  const [saved, setSaved] = useState<DiagnosisExport | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+
+  async function exportBundle() {
+    if (!onExportBundle) return
+    setSaved(null)
+    setFailure(null)
+    const result = await actions.run('bundle', onExportBundle, '诊断包生成失败，请重试')
+    if (result?.ok) setSaved(result)
+    else if (result) setFailure(result.message)
+  }
+
+  async function openFolder(bundle: DiagnosisExport) {
+    setFailure(null)
+    const result = await actions.run('open', bundle.openFolder, '没能打开文件夹，请到“下载”文件夹查看')
+    if (result && !result.ok) setFailure(result.message)
+  }
+
+  return (
+    <footer className="diagnosis-footer">
+      {saved && (
+        <div className="diagnosis-saved" role="status">
+          诊断包已保存到“{saved.folderLabel}”文件夹
+          <Button disabled={actions.isBusy('open')} onClick={() => void openFolder(saved)}>{actions.isBusy('open') ? '正在打开' : '打开文件夹'}</Button>
+        </div>
+      )}
+      {failure && <p className="page-failure" role="alert">{failure}</p>}
+      <div className="page-links">
+        {onOpenLogs && <Button variant="quiet" onClick={onOpenLogs}>运行日志</Button>}
+        {onOpenLogs && onExportBundle && <i className="page-rule" />}
+        {onExportBundle && (
+          <Button variant="quiet" aria-live="polite" disabled={actions.anyBusy} onClick={() => void exportBundle()}>
+            {actions.isBusy('bundle') ? '正在导出' : '导出诊断包'}
+          </Button>
+        )}
+        {(onOpenLogs || onExportBundle) && onContactSupport && <i className="page-rule" />}
+        {onContactSupport && <Button variant="quiet" onClick={onContactSupport}>联系客服</Button>}
+      </div>
+    </footer>
+  )
 }
 
 export function DiagnosisPage(props: DiagnosisPageProps) {
@@ -97,11 +141,6 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
     if (result) onNotify({ text: result.ok ? `${item.name} 已安装` : result.message })
   }
 
-  async function exportBundle(save: NonNullable<DiagnosisPageProps['onExportBundle']>) {
-    const result = await actions.run('bundle', () => save(), '诊断包生成失败，请重试')
-    if (result) onNotify({ text: result.ok ? `诊断包已保存到${result.folderLabel}` : result.message })
-  }
-
   return (
     <div className="page-surface diagnosis-page">
       <PageHeader title="检测修复" back={props.back} />
@@ -121,7 +160,7 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
                   {checked && fixable.length > 0 && <Button variant="primary" disabled={fixing} onClick={() => void fix(fixable)}>全部修复</Button>}
                 </>
               )}
-              {running && <div className="diagnosis-bar" role="progressbar" aria-label="检测进度" aria-valuenow={run.completed} aria-valuemin={0} aria-valuemax={run.total}><i style={{ width: `${percent}%` }} /></div>}
+              {running && run.total > 0 && <div className="diagnosis-bar" role="progressbar" aria-label="检测进度" aria-valuenow={run.completed} aria-valuemin={0} aria-valuemax={run.total}><i style={{ width: `${percent}%` }} /></div>}
             </div>
 
             {(running || checked) && issues.length > 0 && (
@@ -185,18 +224,11 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
                 )}
               </>
             )}
-
-            {!running && (props.onOpenLogs || props.onExportBundle || props.onContactSupport) && (
-              <div className="page-links">
-                {props.onOpenLogs && <Button variant="quiet" onClick={props.onOpenLogs}>运行日志</Button>}
-                {props.onOpenLogs && props.onExportBundle && <i className="page-rule" />}
-                {props.onExportBundle && <Button variant="quiet" disabled={actions.isBusy('bundle')} onClick={() => props.onExportBundle && void exportBundle(props.onExportBundle)}>{actions.isBusy('bundle') ? '正在导出' : '导出诊断包'}</Button>}
-                {(props.onOpenLogs || props.onExportBundle) && props.onContactSupport && <i className="page-rule" />}
-                {props.onContactSupport && <Button variant="quiet" onClick={props.onContactSupport}>联系客服</Button>}
-              </div>
-            )}
           </div>
         </ScrollArea>
+        {!running && (props.onOpenLogs || props.onExportBundle || props.onContactSupport) && (
+          <DiagnosisFooter key={props.sessionRevision} onOpenLogs={props.onOpenLogs} onExportBundle={props.onExportBundle} onContactSupport={props.onContactSupport} />
+        )}
       </div>
     </div>
   )

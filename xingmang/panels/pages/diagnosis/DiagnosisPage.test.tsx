@@ -30,6 +30,13 @@ function render(change: Partial<DiagnosisPageProps> = {}): string {
 }
 
 describe('DiagnosisPage', () => {
+  it('does not announce a zero item count while the list of checks is still being prepared', () => {
+    const html = render({ run: { status: 'running', completed: 0, total: 0, currentName: '' } })
+    expect(html).not.toContain('0 / 0')
+    expect(html).not.toContain('aria-valuemax="0"')
+    expect(html).toContain('正在检测')
+  })
+
   it('lets the customer fix one problem or all of them', () => {
     const html = render()
     expect(html).toContain('aria-label="修复：Codex 的 API Key 已失效"')

@@ -210,7 +210,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         const stillFixed = items.some((item) => checkItemId(item.code) === id && (item.state === 'pass' || (move !== null && resolveCheckFix(item) === null)))
         if (!stillFixed) fixed.delete(id)
       }
-      run = { status: 'done', total: result.items.length, finishedAt: result.generatedAt }
+      // 不适用的检查也执行过，但不会写入报告。沿用这一次进度里的总数。
+      const total = run.status === 'running' && run.total > 0 ? run.total : result.items.length
+      run = { status: 'done', total, finishedAt: result.generatedAt }
     } catch (error) {
       runtimeLog.exception('diagnostics', 'check.failed', error)
       if (current.cancelled || currentRun !== current) return
@@ -448,7 +450,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         logs: () => support.readLogs(2_000, redactor),
       }, redactor)
       if (bundle.missing.length) return failed('WRITE_FAILED', `有 ${bundle.missing.length} 项未能收集，诊断包未保存，请重试`)
-      return writeExport(bundle.fileName, bundle.content, 1)
+      return guarded('bundle.write-failed', 'WRITE_FAILED', '诊断包保存失败，请检查“下载”文件夹的写入权限和剩余空间', () => (
+        writeExport(bundle.fileName, bundle.content, 1)
+      ))
     }),
     revealExport: ({ exportId }) => guarded('export.reveal-failed', 'OPEN_FAILED', '导出的文件已不在原位置', async () => {
       const filePath = exported.get(exportId)

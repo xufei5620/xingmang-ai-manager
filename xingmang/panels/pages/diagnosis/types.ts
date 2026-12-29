@@ -50,6 +50,13 @@ export type DiagnosisRun =
   | { readonly status: 'failed'; readonly message?: string }
   | { readonly status: 'done'; readonly total: number; readonly finishedLabel: string }
 
+export interface DiagnosisExport {
+  readonly ok: true
+  readonly folderLabel: string
+  /** 只定位这一次导出的文件，页面不接收路径。 */
+  openFolder(): MaybePromise<HostActionResult>
+}
+
 export interface DiagnosisPageProps {
   readonly back?: BackTarget
   /** 跟接口里的同名字段一个意思。变了（换账号）就不再管之前没做完的动作。 */
@@ -69,7 +76,7 @@ export interface DiagnosisPageProps {
   onInstall(itemId: string): MaybePromise<HostActionResult>
   onOpenLogs?(): void
   /** 导出给客服排查用的诊断包。没有这个能力就不传。 */
-  onExportBundle?(): MaybePromise<{ readonly ok: true; readonly folderLabel: string } | HostActionFailure>
+  onExportBundle?(): MaybePromise<DiagnosisExport | HostActionFailure>
   onContactSupport?(): void
   onNotify(toast: ToastMessage): void
 }
