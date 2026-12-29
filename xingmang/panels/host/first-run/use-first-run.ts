@@ -50,7 +50,8 @@ export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot'>, prov
   const { installState, otherInstalls = [] } = home.snapshot
   // 工具列表比配置先就绪时，暂时不提供可发送的型号，保留会话里原来的选择。
   if (installState.providerId === provider.id && installState.phase === 'failed' && installState.actionHint === 'configure-tool') {
-    return { ...provider, models: [], unavailable: true, installable: true, stateLabel: '配置未完成' }
+    const stateLabel = installState.catalogUnavailable ? '模型列表未就绪' : '配置未完成'
+    return { ...provider, models: [], unavailable: true, installable: true, stateLabel }
   }
   if (!provider.unavailable) return provider
   if (installState.providerId === provider.id && installState.phase === 'verifying' && installState.step === 'configure') {
@@ -104,8 +105,9 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     const before = previousPhase.current
     previousPhase.current = phase
     // 装好以后才有型号和权限可选。
-    if (phase === 'ready' && before !== undefined && before !== 'ready') void chat?.reloadCatalog()
-  }, [chat, phase])
+    const needsChoice = phase === 'failed' && snapshot?.installState.actionHint === 'configure-tool'
+    if ((phase === 'ready' || needsChoice) && before !== undefined && before !== phase) void chat?.reloadCatalog()
+  }, [chat, phase, snapshot?.installState.actionHint])
 
   useEffect(() => {
     if (!pending) return

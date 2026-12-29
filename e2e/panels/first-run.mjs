@@ -3,14 +3,14 @@ import assert from 'node:assert/strict'
 export default function register({ check, open }) {
   let tracking = false
   // 预览页只画状态。这里接上正式的待发控制器，记录交给主程序的每一步。
-  async function openFailedMessage(page, failureCode, installState = { phase: 'ready' }) {
+  async function openFailedMessage(page, failureCode, installState = { phase: 'ready' }, permission) {
     if (!tracking) {
       // 首次加载时资源较多，保留同一份 React 的地址，避免另载一份。
       await page.addInitScript(() => performance.setResourceTimingBufferSize(2000))
       tracking = true
     }
     await open('首页')
-    await page.evaluate(async ({ failureCode, installState }) => {
+    await page.evaluate(async ({ failureCode, installState, permission }) => {
       const loaded = performance.getEntriesByType('resource').map(({ name }) => name)
       const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
       const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
@@ -19,10 +19,12 @@ export default function register({ check, open }) {
       const { createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
       const { toComposerProvider } = await import('/xingmang/panels/host/chat/provider-options.ts')
       const quiet = () => undefined
-      const draft = { providerId: 'codex', text: '做周报', folderId: null, attachmentIds: [], skillIds: [] }
+      const providerId = installState.providerId ?? 'codex'
+      const draft = { providerId, text: '做周报', folderId: null, attachmentIds: [], skillIds: [], permissionMode: permission?.previous }
       const phase = installState.phase === 'failed' ? 'paused-on-install-failed' : 'dispatch-failed'
       const pendingSend = { phase, pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
-      const state = { providers: [toComposerProvider(createFakeProvider('codex'))], choices: {}, folders: [] }
+      const choices = permission ? { [providerId]: { permissionMode: permission.shown } } : {}
+      const state = { providers: [toComposerProvider(createFakeProvider(providerId))], choices, folders: [] }
       const calls = window.pendingCalls = []
       const chat = { getState: () => state, onOpenCopy: quiet, returnToHome: (text) => calls.push(['home', text]) }
       const record = (name) => async (input) => {
@@ -30,7 +32,7 @@ export default function register({ check, open }) {
         return { ok: true, data: pendingSend }
       }
       const firstRun = {
-        getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: 'codex' }, installState, pendingSend } }),
+        getState: async () => ({ ok: true, data: { defaultTool: { effectiveProviderId: providerId }, installState, pendingSend } }),
         retryDefaultToolInstall: record('prepare'),
         subscribe(listener) {
           window.announce = (phase = pendingSend.phase) => {
@@ -47,6 +49,7 @@ export default function register({ check, open }) {
         beginEditPendingSend: record('begin'), commitEditPendingSend: record('commit'), retryDispatchPendingSend: record('retry'),
       }
       function Host() {
+        const [atHome, setAtHome] = React.useState(false)
         const [balance, setBalance] = React.useState(null)
         window.showBalance = setBalance
         const [login, setLogin] = React.useState({ owner: 'xm:1', revision: 1 })
@@ -57,8 +60,11 @@ export default function register({ check, open }) {
         } }), [login])
         const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onLeavePending: quiet })
         window.shown = home?.snapshot
+        if (atHome && home) return React.createElement('div', null,
+          React.createElement('button', { onClick: () => setAtHome(false) }, '查看'),
+          React.createElement('button', { onClick: () => home.control.install() }, '首页重试'))
         return home && React.createElement(HostPendingMessage, {
-          home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: quiet } }, onRecharge: quiet,
+          home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: () => setAtHome(true) } }, onRecharge: quiet,
         })
       }
       const place = document.createElement('div')
@@ -66,7 +72,7 @@ export default function register({ check, open }) {
       place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
       document.body.append(place)
       ReactDom.createRoot(place).render(React.createElement(Host))
-    }, { failureCode, installState })
+    }, { failureCode, installState, permission })
     const view = page.locator('#pending-test')
     await view.locator('.first-run-bubble').waitFor()
     return view
@@ -120,6 +126,37 @@ export default function register({ check, open }) {
     })
     await view.getByPlaceholder('补充要求').fill('加上日期')
     await view.getByRole('button', { name: '重试配置' }).click()
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+      ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }], ['prepare', {}],
+    ])
+  })
+
+  for (const [providerId, label] of [['codex', '请求审批'], ['claude', '手动']]) {
+    check(`a ${providerId} recheck commits the permission shown on the card before resuming`, async (page) => {
+      const view = await openFailedMessage(page, null, {
+        providerId, phase: 'failed', actionHint: 'configure-tool', retryable: false, failureKind: 'unknown', customerMessage: '请重新选择账号来源。',
+      }, { previous: 'full-access', shown: 'ask' })
+      assert.equal(await view.locator('.composer-permission').textContent(), label)
+      await view.getByRole('button', { name: '重新检测' }).click()
+      assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
+        ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报', permissionMode: 'ask' }], ['prepare', {}],
+      ])
+    })
+  }
+
+  check('an unsubmitted addition follows the pending message back home and into the setup retry once', async (page) => {
+    const view = await openFailedMessage(page, null, {
+      providerId: 'codex', phase: 'failed', actionHint: 'configure-tool', retryable: false, failureKind: 'unknown', customerMessage: '请重新选择账号来源。',
+    })
+    const input = view.getByPlaceholder('补充要求')
+    await input.fill('加上日期')
+    const back = view.getByRole('button', { name: /首页/ })
+    await back.click()
+    await view.getByRole('button', { name: '查看' }).click()
+    assert.equal(await input.inputValue(), '加上日期')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    await back.click()
+    await view.getByRole('button', { name: '首页重试' }).evaluate((button) => { button.click(); button.click() })
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
       ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }], ['prepare', {}],
     ])

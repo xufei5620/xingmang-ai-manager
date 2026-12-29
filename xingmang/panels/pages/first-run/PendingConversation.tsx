@@ -129,7 +129,10 @@ function InstallCard(props: PendingConversationProps) {
       {install.status === 'installing' && (
         <>
           <InstallProgress label={copy.title} percent={install.percent} />
-          <div className="first-run-card-foot"><span role="status">{describeStage(install.stage)}</span>{install.stage !== 'cancelling' && '完成后自动发送'}</div>
+          <div className="first-run-card-foot">
+            <span role="status">{describeStage(install.stage)}</span>
+            {install.stage !== 'cancelling' && (editing ? '保存后才会发送' : '完成后自动发送')}
+          </div>
         </>
       )}
       {install.status === 'queued' && <div className="first-run-card-foot"><span>{copy.detail}</span></div>}

@@ -91,6 +91,23 @@ describe('the home page during the first run', () => {
     expect(html).not.toContain('成功后自动发送')
   })
 
+  it('keeps the save requirement visible while configuration is running during an edit', () => {
+    const home = preparing({ phase: 'verifying', step: 'configure' })
+    const pendingSend = { ...home.snapshot.pendingSend, phase: 'editing' } as const
+    const html = drawPending({ ...home, snapshot: { ...home.snapshot, pendingSend } })
+    expect(html).toContain('保存后')
+    expect(html).not.toContain('完成后自动发送')
+  })
+
+  it('offers a catalog recheck instead of another installation after setup', () => {
+    const home = preparing({ phase: 'failed', catalogUnavailable: true, actionHint: 'configure-tool', failureKind: 'unknown', retryable: false, customerMessage: '暂时未能读取模型列表。' })
+    for (const html of [drawHome(home), drawPending(home), renderToStaticMarkup(<InstallMark name="Codex" view={home.install} />)]) {
+      expect(html).toContain('模型列表')
+      expect(html).not.toMatch(/安装未完成|配置未完成|已就绪/)
+    }
+    expect(drawHome(home)).toContain('重新检测')
+  })
+
   it('keeps sending blocked even if the tool list already has models for the unconfigured tool', () => {
     const home = preparing({ phase: 'failed', actionHint: 'configure-tool', failureKind: 'unknown', retryable: true })
     const installed = toComposerProvider(createFakeProvider('codex'))

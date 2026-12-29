@@ -124,7 +124,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
     case 'failed':
       if (view.configuration) {
         return {
-          tone: 'failed', icon: 'triangle-alert', title: appendToName(name, '配置未完成'),
+          tone: 'failed', icon: 'triangle-alert', title: appendToName(name, view.configuration === 'catalog' ? '模型列表未就绪' : '配置未完成'),
           detail: view.detail,
           actions: [{ id: 'install', label: view.configuration === 'retry' ? '重试配置' : '重新检测' }],
         }
@@ -235,7 +235,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
       if (state.actionHint === 'configure-tool') {
         return {
           status: 'failed', failure: 'unknown', percent,
-          configuration: state.retryable ? 'retry' : 'recheck',
+          configuration: state.catalogUnavailable ? 'catalog' : state.retryable ? 'retry' : 'recheck',
           detail: state.customerMessage,
           ...(state.problemCode ? { problemCode: state.problemCode } : {}),
         }

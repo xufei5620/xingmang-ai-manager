@@ -46,10 +46,12 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     permissions: undefined as FirstRunProvider['permissionSupport'],
     models: undefined as FirstRunProvider['models'],
     conversations: 0,
+    created: [] as Array<Parameters<FirstRunChatPort['createConversation']>[0]>,
     events: [] as FirstRunDomainEvent[],
   }
   const chat: FirstRunChatPort = {
-    async createConversation() {
+    async createConversation(input) {
+      world.created.push(input)
       world.conversations += 1
       return { ok: true, data: { conversationId: `chat-${world.conversations}` } }
     },
@@ -79,7 +81,8 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     listProviders: async () => Object.entries(world.availability).map(([id, availability]) => ({
       id, displayName: id === 'dsh' ? 'DeepSeek' : id, homepageFeatured: true, availability,
       billingSource: { activeSource: world.billing[id] ?? 'xingmang-account' }, models: world.models,
-      permissionSupport: world.permissions,
+      permissionSupport: world.permissions ?? (availability === 'ready' && (id === 'codex' || id === 'claude')
+        ? { supported: true, modes: ['ask'], defaultMode: 'ask' } : undefined),
     })),
     readProfile: async () => world.profile,
     saveExplicitDefault: async (_lease, explicitDefaultProviderId) => { world.profile = { ...world.profile, explicitDefaultProviderId } },
@@ -135,6 +138,90 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
 }
 
 describe('first run journey', () => {
+  it.each(['codex', 'claude'])('uses the displayed permission from the pending controller through %s conversation creation', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '重新选择来源', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const { world, state, enqueue, service, finishInstall } = createWorld({ whenToolReady })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    await enqueue({ ...message, permissionMode: 'full-access' })
+    world.permissions = { supported: true, modes: ['full-access', 'ask'], defaultMode: 'full-access' }
+    await finishInstall(id)
+    const snapshot = await state()
+    const choice = { permissionMode: 'ask' as const }
+    const providers = [{ id, permissions: [{ id: 'ask' }, { id: 'full-access' }] }]
+    const ports = {
+      firstRun: service, getSnapshot: () => snapshot,
+      chat: {
+        getState: () => ({ providerId: id, providers, choices: { [id]: choice } }),
+        sendFromHome: vi.fn(), reloadCatalog: vi.fn(), clearHome: vi.fn(), returnToHome: vi.fn(),
+      },
+      notify: vi.fn(), onOpenConversation: vi.fn(), onOpenPending: vi.fn(), onLeavePending: vi.fn(),
+    }
+    // 跑真正的界面控制器，但不把整个 JSX 组件树并进主进程的编译范围。
+    const { createPendingControl } = await vi.importActual<{
+      createPendingControl(input: typeof ports): { install(): Promise<void> }
+    }>('../../xingmang/panels/host/first-run/pending-control')
+    const control = createPendingControl(ports)
+    await Promise.all([control.install(), control.install()])
+    await settle()
+    expect(world.created).toEqual([expect.objectContaining({ providerId: id, permissionMode: 'ask' })])
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it.each(['codex', 'claude'])('requires a fresh selection if the queued %s permission disappeared', async (id) => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    await enqueue({ ...message, permissionMode: 'full-access' })
+    world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' })
+    expect(world.created).toEqual([])
+  })
+
+  it('stops when an installed tool cannot confirm any permissions', async () => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    await enqueue()
+    world.permissions = { supported: false }
+    await finishInstall('codex')
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
+  })
+
+  it.each(['offline', 'empty', 'unavailable'])('only rereads the catalog after configuration succeeds but the catalog is %s', async (failure) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '重试', action: 'retry' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn(async () => undefined)
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    const catalog = deferred<void>()
+    world.chatReady = catalog.promise
+    if (failure === 'empty') world.models = []
+    if (failure === 'unavailable') world.availability.codex = 'unavailable'
+    await service.retryDefaultToolInstall()
+    if (failure === 'offline') catalog.reject(new Error('ECONNRESET'))
+    else catalog.resolve()
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'failed', catalogUnavailable: true, customerMessage: expect.stringContaining('模型') })
+    expect(world.created).toEqual([])
+    world.chatReady = Promise.resolve()
+    world.models = [{ id: 'model-1', isDefault: true }]
+    world.availability.codex = 'ready'
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect(world.installs).toHaveLength(1)
+    expect(retryToolSetup).toHaveBeenCalledOnce()
+    expect(world.paid).toHaveLength(1)
+  })
+
   it.each(['codex', 'claude'])('waits for %s configuration before reporting success and retries without reinstalling', async (id) => {
     const initial = deferred<FirstRunToolReadiness>()
     const repair = deferred<void>()
@@ -215,6 +302,52 @@ describe('first run journey', () => {
     }
     expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
     expect(world.paid.map(item => item.text)).toEqual([edited ? '补上日期' : message.text])
+  })
+
+  it.each(['codex', 'claude'])('stops before creation if %s loses the chosen permission during a dispatch repair', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+      .mockResolvedValue({ status: 'ready' })
+    const { world, state, enqueue, finishInstall, service } = createWorld({
+      whenToolReady, retryToolSetup: async () => {
+        world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+      },
+    })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    const pendingSendId = await enqueue({ ...message, permissionMode: 'auto' })
+    world.permissions = { supported: true, modes: ['auto', 'ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend.failureCode).toBe('TOOL_NOT_CONFIGURED')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
+    await service.beginEditPendingSend({ pendingSendId })
+    await service.commitEditPendingSend({ pendingSendId, text: message.text, permissionMode: 'ask' })
+    expect(world.created).toEqual([expect.objectContaining({ permissionMode: 'ask' })])
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it.each(['codex', 'claude'])('checks the latest %s list even if the customer fixed the source before resending', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '请重新选择来源。', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn()
+    const { world, state, enqueue, finishInstall, service } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    const pendingSendId = await enqueue({ ...message, permissionMode: 'auto' })
+    world.permissions = { supported: true, modes: ['auto', 'ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend.failureCode).toBe('TOOL_NOT_CONFIGURED')
+    world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
   })
 
   it('never dispatches a withdrawn draft or the previous account message after a delayed setup retry', async () => {

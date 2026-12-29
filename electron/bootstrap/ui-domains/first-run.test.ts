@@ -59,6 +59,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
     chat: {
       listProviders: async () => [{
         id: 'codex', displayName: 'Codex', homepageFeatured: true, availability: world.ready ? 'ready' : 'not-installed',
+        permissionSupport: world.ready ? { supported: true, modes: ['ask'], defaultMode: 'ask' } : { supported: false },
         billingSource: { activeSource: 'xingmang-account' },
       }] satisfies FirstRunProvider[],
       getProviderHistory: async () => ({ chosen: null, newest: null }),

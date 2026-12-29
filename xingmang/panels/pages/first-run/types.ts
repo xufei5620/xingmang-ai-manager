@@ -32,7 +32,7 @@ export type InstallView =
       status: 'failed'
       failure: InstallFailure
       /** 工具已安装。需要客户先处理问题时只重新检测，不代替客户改配置。 */
-      configuration?: 'retry' | 'recheck'
+      configuration?: 'retry' | 'recheck' | 'catalog'
       networkTimeout?: true
       percent: number | null
       disk?: InstallDiskSpace

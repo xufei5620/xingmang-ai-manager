@@ -572,6 +572,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   function pausedInstallMessage(install: FirstRunInstallState): string {
+    if (install.catalogUnavailable) return '未能读取模型列表，消息尚未发送，内容已保留。'
     if (install.actionHint === 'configure-tool') return '配置未完成，消息尚未发送，内容已保留。'
     return install.phase === 'needs-restart' ? restartPausedMessage : pausedMessage
   }
@@ -613,8 +614,9 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   async function finishInstall(target: Session, run: InstallRun, mode: InstallMode): Promise<void> {
     const { providerId } = run
+    const needsSetup = providerId === 'codex' || providerId === 'claude'
     // 安装器返回时账号配置可能还在排队。保留本次 run，防止并发的工具列表刷新提前报就绪。
-    if (providerId === 'codex' || providerId === 'claude') {
+    if (needsSetup) {
       setInstall(target, buildInstallState(providerId, 'verifying', '正在配置。', { step: 'configure' }))
       let readiness: FirstRunToolReadiness
       try {
@@ -638,9 +640,28 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       }
     }
     // 配置可能比安装晚完成。等完再读工具列表，不能拿等待前的型号和收费来源发送。
-    await reloadProviders(target)
+    let readFailed = false
+    try {
+      await reloadProviders(target)
+    } catch (error) {
+      if (!needsSetup) throw error
+      readFailed = true
+    }
     if (!isCurrent(target) || target.run !== run) return
     const provider = effectiveProvider(target)
+    if (needsSetup && (readFailed || !provider || provider.availability === 'unavailable'
+      || provider.availability === 'not-configured' || (provider.availability === 'ready' && provider.models?.length === 0))) {
+      // 安装、配置都已经完成。重新检测只复核配置和模型列表，不再跑安装器。
+      target.run = null
+      setInstall(target, {
+        ...buildInstallState(providerId, 'failed', '暂时未能读取可用模型，请稍后重新检测。', {
+          failureKind: 'unknown', actionHint: 'configure-tool', retryable: false,
+        }),
+        catalogUnavailable: true,
+      })
+      pausePending(target)
+      return
+    }
     if (provider?.availability !== 'ready') {
       // 再次检测仍然找不到工具，不足以推断文件被删或操作系统拒绝了访问。
       throw new Error(provider?.availability === 'not-installed' ? '安装后仍未检测到工具' : '安装后仍不可用')
@@ -875,9 +896,9 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   /** 进入对话前才发现配置失效。重试期间也可能换工具或收费来源，不能用旧选择直接发送。 */
-  async function retryPendingSetup(target: Session, pending: PendingSend): Promise<void> {
+  async function retryPendingSetup(target: Session, pending: PendingSend, repair: boolean): Promise<void> {
     const { providerId, billingSourceKind } = pending.draft
-    await options.retryToolSetup(providerId)
+    if (repair) await options.retryToolSetup(providerId)
     if (!isCurrent(target) || target.pending !== pending) return
     await reloadProviders(target)
     if (!isCurrent(target) || target.pending !== pending) return
@@ -906,7 +927,15 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         clientRequestId: pending.clientRequestId,
         conversationId: pending.conversationId,
         isCurrent: () => isCurrent(target) && target.pending === pending,
-        ...(pending.retrySetup && !unconfirmed ? { retryToolSetup: () => retryPendingSetup(target, pending) } : {}),
+        // 配置重试会刷新名单。只有真正创建对话的前一刻才知道原权限还在不在。
+        allowsPermission(mode) {
+          const { providerId } = pending.draft
+          if (providerId !== 'codex' && providerId !== 'claude') return true
+          const provider = effectiveProvider(target)
+          const support = provider?.permissionSupport
+          return provider?.id === providerId && provider.availability === 'ready' && !!support?.supported && support.modes.includes(mode)
+        },
+        ...(pending.retrySetup && !unconfirmed ? { retryToolSetup: (repair: boolean) => retryPendingSetup(target, pending, repair) } : {}),
         ...(unsent && !unconfirmed ? {
           held: { release: () => unsent.drop(lease, pending.id), restore: () => unsent.keep(lease, pending.id, pending.draft) },
         } : {}),
@@ -1178,6 +1207,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         const { phase } = target.install
         if (phase === 'ready') return fail('TOOL_ALREADY_READY', '工具已就绪，请直接发送。')
         if (phase === 'failed' || phase === 'needs-restart') {
+          if (target.install.catalogUnavailable) return fail('INSTALL_FAILED', target.install.customerMessage, { actionHint: 'configure-tool' })
           if (target.install.actionHint === 'configure-tool') return fail('INSTALL_FAILED', '配置未完成，请先检查工具配置。', { actionHint: 'configure-tool' })
           return fail('INSTALL_FAILED', '安装未完成，请先重试安装。', { actionHint: 'install-tool' })
         }
