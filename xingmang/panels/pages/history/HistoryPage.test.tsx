@@ -19,6 +19,17 @@ function render(entries: ReadonlyArray<HistoryEntry>): string {
 }
 
 describe('empty history', () => {
+  it('explains what stays on this computer only when starting over is available', () => {
+    const ignore = () => undefined
+    const actions = { onOpen: ignore, onNewConversation: ignore, onReload: ignore, onStartOver: ignore }
+    const broken = renderToStaticMarkup(<HistoryPage state={{ status: 'failed', canStartOver: true }} actions={actions} />)
+    expect(broken).toContain('旧记录和未发送的草稿仍保留在这台电脑上')
+    expect(broken).toContain('列表从空白开始')
+    const temporary = renderToStaticMarkup(<HistoryPage state={{ status: 'failed' }} actions={actions} />)
+    expect(temporary).not.toContain('重新开始')
+    expect(temporary).toContain('重新读取')
+  })
+
   it('says how to start and offers the button right there', () => {
     const markup = render([])
     expect(markup).toContain('暂无对话')

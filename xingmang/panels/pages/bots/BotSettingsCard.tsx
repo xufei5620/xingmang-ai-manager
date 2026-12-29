@@ -28,7 +28,11 @@ function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps)
     else onSave(text.trim())
   }
   return (
-    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => { if (!pending && event.key === 'Escape' && !isImeComposing(event.nativeEvent)) leave(onCancel) }}>
+    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => {
+      if (event.key !== 'Escape' || isImeComposing(event.nativeEvent)) return
+      event.stopPropagation()
+      if (!pending) leave(onCancel)
+    }}>
       <input autoFocus readOnly={pending} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
       <Button type="submit" variant="quiet" disabled={pending}>保存</Button>
     </form>

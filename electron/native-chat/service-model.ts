@@ -98,7 +98,7 @@ export interface NativeChatIndexStore {
   read(lease: UiAccountLease): Promise<NativeChatIndex>
   update<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T): Promise<T>
   /** Only for records that cannot be read: puts them aside under another name. False if they can be read after all. */
-  reset(lease: UiAccountLease): Promise<boolean>
+  reset(lease: UiAccountLease, beforeReset?: () => Promise<void>): Promise<boolean>
 }
 
 export interface NativeChatRuntime {

@@ -131,9 +131,10 @@ function SourceFiles({ draft, actions }: { draft: CompanionDraft; actions: BotsA
   )
 }
 
-function Configure({ draft, actions }: { draft: CompanionDraft; actions: BotsActions }) {
+function Configure({ draft, actions, requestDraft, describing }: { draft: CompanionDraft; actions: BotsActions; requestDraft?: RequestDraft; describing?: boolean }) {
   const { ready, hint } = resolveTrialReadiness(draft)
   const allowed = draft.folder?.allowed ?? false
+  const [rewriting, setRewriting] = useState(false)
   return (
     <>
       {draft.phase === 'failed' && <Notice tone="failed" icon="triangle-alert" title="试运行没有完成" detail={draft.failureMessage} />}
@@ -167,8 +168,9 @@ function Configure({ draft, actions }: { draft: CompanionDraft; actions: BotsAct
       <div className="bots-trial">
         <ActionButton variant="primary" disabled={!ready} onAction={() => actions.onTryDraft()}>试运行</ActionButton>
         <span className="bots-grow">{hint}</span>
-        <ActionButton variant="quiet" onAction={actions.onDiscardDraft}>重新描述</ActionButton>
+        <Button variant="quiet" onClick={() => setRewriting(true)}>重新描述</Button>
       </div>
+      {rewriting && <DescribeBox requestDraft={requestDraft} actions={actions} describing={describing} replacing={{ original: draft.request, onBack: () => setRewriting(false) }} />}
     </>
   )
 }
@@ -218,7 +220,7 @@ export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions
         <Badge key={`${draft.draftId}:${draft.phase === 'writing'}`} draft={draft} actions={actions} />
         <div className="bots-create-panel">
           <h1>{pageTitles[draft.phase]}</h1>
-          {(draft.phase === 'configuring' || draft.phase === 'failed') && <Configure draft={draft} actions={actions} />}
+          {(draft.phase === 'configuring' || draft.phase === 'failed') && <Configure key={draft.draftId} draft={draft} actions={actions} requestDraft={requestDraft} describing={describing} />}
           {draft.phase === 'trying' && draft.progress && (
             <div className="bots-steps">
               {resolveSteps(draft.progress).map(({ label, state }) => (
