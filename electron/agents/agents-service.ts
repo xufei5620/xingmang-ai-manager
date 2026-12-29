@@ -1084,6 +1084,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
 
   async function cancelOwnInstall(toolId: AgentToolId): Promise<InstallCancellationOutcome> {
     const task = tasks.get(toolId)
+    // 卡片上的叉还没消失时发出的请求，可能在 Grok 装好后才到。配置账号前安装器已成功返回。
+    if (toolId === 'grok') {
+      const installed = task
+        ? task.kind === 'running' && task.task === 'install' && task.step === 'configure'
+        : detectedStatus(toolId, facts).kind === 'installed'
+      if (installed) return { cancelled: false, reason: '已经装好了，这次没来得及取消。' }
+    }
     const stopped = { cancelled: true, reason: null }
     if (!task || task.kind === 'failed') return stopped
     const { target } = agentTools[toolId]

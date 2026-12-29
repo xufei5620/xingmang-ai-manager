@@ -631,6 +631,51 @@ describe('agents service', () => {
     },
   )
 
+  it('stops a Grok download but explains a cancel that reaches the service after installation', async () => {
+    const registry = new InstallCancellationRegistry()
+    const download = deferred<void>()
+    const configure = deferred<void>()
+    const app = createFixture({
+      'cli:install': async ([provider], target) => {
+        handOffInstallCancellation(target)
+        const handle = registry.begin(String(provider))
+        try {
+          target.send('cli:install-progress', { provider, stage: 'download', percent: 80 })
+          await download.promise
+          handle.throwIfCancelled()
+          app.installed.add(String(provider))
+        } finally {
+          handle.release()
+        }
+      },
+      'cli:cancel-install': ([provider]) => registry.cancel(String(provider)),
+    }, undefined, { platform: 'darwin' })
+    await app.ready()
+    await app.service.install({ toolIds: ['grok'] })
+    expect(await app.statusOf('grok')).toMatchObject({ step: 'download', cancellable: true })
+    const cancelled = await app.service.cancelInstall({ toolId: 'grok' })
+    download.resolve()
+    expect(cancelled.ok).toBe(true)
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(await app.statusOf('grok')).toEqual({ kind: 'not-installed' })
+    expect(app.whenReady).not.toHaveBeenCalled()
+    expect(app.notices()).toEqual([])
+
+    app.whenReady.mockImplementationOnce(async () => {
+      await configure.promise
+      return { status: 'ready' }
+    })
+    await app.service.install({ toolIds: ['grok'] })
+    await vi.waitFor(async () => expect(await app.statusOf('grok')).toMatchObject({ step: 'configure', cancellable: false }))
+    const duringSetup = await app.service.cancelInstall({ toolId: 'grok' })
+    configure.resolve()
+    await vi.waitFor(async () => expect(await app.statusOf('grok')).toMatchObject({ kind: 'installed' }))
+    const tooLate = { ok: false, error: { code: 'NOT_CANCELLABLE', customerMessage: '已经装好了，这次没来得及取消。' } }
+    const afterSetup = await app.service.cancelInstall({ toolId: 'grok' })
+    expect([duringSetup, afterSetup]).toMatchObject([tooLate, tooLate])
+    expect(await app.statusOf('grok')).toMatchObject({ kind: 'installed' })
+  })
+
   it('does not turn a manual WorkBuddy install into a failed task, alone or in a batch', async () => {
     const finished = vi.fn()
     const install = vi.fn(async () => { throw new Error('当前系统不支持一键安装') })

@@ -178,6 +178,15 @@ describe('AgentsPage', () => {
     expect(card(html, name)).not.toContain('取消安装')
   })
 
+  it('explains the wait on the card and to screen readers when API Key setup cannot be cancelled', () => {
+    const status = { kind: 'running', step: 'configure', percent: null, uncancellable: true } as const
+    const tools = withStatus(agentTools, 'grok', { status })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, 'Grok')).toContain('正在配置 API Key，请稍等')
+    expect(card(html, 'Grok')).not.toContain('取消安装')
+    expect(html).toContain('role="status">Grok 正在配置 API Key，请稍等')
+  })
+
   it('hides cancel once the system installer has taken over', () => {
     const running = { kind: 'running', percent: null, step: 'install' } as const
     const cancellable = renderToStaticMarkup(<AgentsPage {...base} tools={withStatus(agentTools, 'grok', { status: running })} />)
