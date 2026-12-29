@@ -14,7 +14,7 @@ export default function register({ check, open }) {
         element.dataset.firstOutline = style.outlineStyle + ' ' + style.outlineWidth
       }, { once: true })
     })
-    await page.getByLabel('搜索插件和技能').press('Tab')
+    await page.getByLabel('搜索技能插件').press('Tab')
     assert.equal(await customize.getAttribute('data-first-outline'), 'solid 2px')
     await page.keyboard.press('Enter')
     await page.getByRole('menu', { name: '自定义' }).waitFor()

@@ -25,6 +25,18 @@ describe('agents page view', () => {
     expect(filterTools(tools, 'Codex 桌面端').map(({ id }) => id)).toEqual(['codex-desktop'])
   })
 
+  it('passes on an explicit account mismatch without guessing from the source', () => {
+    const [base] = blankSnapshot('checking').tools
+    const installed = { ...base, status: { kind: 'installed', version: null, updateVersion: null }, sources: ['account'], source: null } as const
+    const tools = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{ ...installed, id: 'codex', usesAnotherAccount: true }, { ...installed, id: 'claude' }],
+    }, {}, 'windows')
+    expect(tools[0].usesAnotherAccount).toBe(true)
+    expect(tools[1].usesAnotherAccount).toBeUndefined()
+    expect(tools.map(({ sourceId }) => sourceId)).toEqual([undefined, undefined])
+  })
+
   it('lets a customer choose the same official source to repair a damaged configuration', () => {
     const [base] = blankSnapshot('checking').tools
     const [tool] = toAgentTools({

@@ -91,6 +91,14 @@
 .agents-desktop .xm-button + .xm-button { margin-left: 4px; }
 .agents-desktop .xm-icon-button { width: 32px; }
 
+/* 提醒有自己的一行，窄卡片和大字模式下按钮可以另起一行，不挤原来的打开入口。 */
+.agents-account-reminder { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; padding: 6px 8px; border-radius: 10px; background: var(--gold-fill); color: var(--gold); font-size: 13px; }
+.agents-account-reminder .xm-button.quiet { padding: 0 6px; font-size: 13px; }
+.agents-account-reminder .xm-button.quiet:enabled { color: var(--blue); }
+.agents-command-line-body .agents-account-reminder { margin-top: 10px; }
+.agents-desktop:has(> .agents-account-reminder) { display: grid; grid-template-columns: auto 1fr auto; row-gap: 6px; }
+.agents-desktop > .agents-account-reminder { grid-column: 1 / -1; margin: 0 6px 4px 0; }
+
 .agents-more-tool { display: flex; align-items: center; gap: 11px; height: 60px; padding: 0 14px 0 11px; border-radius: 15px; transition: .14s; }
 .agents-more-tool:hover { transform: translateY(-1px); box-shadow: 0 0 0 1px var(--line-2), 0 6px 16px #12294d1a; }
 .agents-more-tool > span:nth-child(2) { flex: 1; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

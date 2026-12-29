@@ -17,6 +17,11 @@ declare module '../bridge' {
 
 function doNothing() {}
 
+// 两张 Codex 卡片共用一份配置，切换时一起等，但只认发起操作的那张卡的结果。
+function accountSwitchIds(id: AgentToolId): AgentToolId[] {
+  return id === 'codex' || id === 'codex-desktop' ? ['codex', 'codex-desktop'] : [id]
+}
+
 function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer, installAccount }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
@@ -26,6 +31,8 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   const [modelsAttempt, setModelsAttempt] = useState(0)
   const [modelsError, setModelsError] = useState<{ toolId: AgentToolId; message: string }>()
   const [ownKeyToolId, setOwnKeyToolId] = useState<AgentToolId>()
+  const pendingSwitches = useRef(new Map<AgentToolId, () => void>())
+  const [switchingAccountIds, setSwitchingAccountIds] = useState<ReadonlySet<string>>()
   const toast = useRef(showToast)
   useEffect(() => { toast.current = showToast })
 
@@ -37,15 +44,22 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     }
     let current = true
     let pushed = false
+    const switches = pendingSwitches.current
+    function clearSwitches() {
+      switches.clear()
+      setSwitchingAccountIds(undefined)
+    }
     // 过期时页面会留在登录框后面。不要等 React 换掉旧订阅才开始挡旧事件。
     const stop = untilLoginEnds(() => {
       current = false
+      clearSwitches()
       setOwnKeyToolId(undefined)
     })
     const unsubscribe = agents.subscribe((event) => {
       if (!current) return
       if (event.type === 'notice') {
         if (event.action === 'launch') return
+        if (event.action === 'change') switches.get(event.toolId)?.()
         // 通知没有单独的安装事件类型，只替换装好的那一句，保留主程序的其他提示。
         const installed = event.toolId === 'deepseek' && event.tone === 'success' && event.message.includes('已装好')
         if (event.action === 'change') toast.current({ text: event.message, detail: event.restartHint, important: true, until: untilLoginEnds })
@@ -63,6 +77,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     }, () => { if (current && !pushed) showUnread('暂时无法读取工具，请重试') })
     return () => {
       current = false
+      clearSwitches()
       stop()
       unsubscribe()
     }
@@ -119,20 +134,36 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   }
 
   // 请求发出去前就认准这次登录。受理前的拒绝直接返回，受理后的结果走上面的 notice。
-  async function changeSetting(request: () => Promise<UiResult<AgentsAccepted>>, kind: 'change' | 'save-key'): Promise<string | undefined> {
+  async function changeSetting(request: () => Promise<UiResult<AgentsAccepted>>, kind: 'change' | 'save-key', switchId?: AgentToolId): Promise<string | undefined> {
+    const switches = pendingSwitches.current
+    function showPending() {
+      setSwitchingAccountIds(new Set([...switches.keys()].flatMap(accountSwitchIds)))
+    }
+    function finish() {
+      if (!switchId || switches.get(switchId) !== finish) return
+      switches.delete(switchId)
+      showPending()
+    }
+    if (switchId) {
+      if (accountSwitchIds(switchId).some((id) => switches.has(id))) return undefined
+      switches.set(switchId, finish)
+      showPending()
+    }
     let current = true
+    let accepted = false
     const stop = untilLoginEnds(() => {
       current = false
       stop()
     })
     function failed(text: string): string | undefined {
-      if (!current) return undefined
+      if (!current || (switchId && switches.get(switchId) !== finish)) return undefined
       if (kind === 'save-key') return text
       toast.current({ text, important: true, until: untilLoginEnds })
       return undefined
     }
     try {
       const result = await request()
+      accepted = result.ok
       if (!current) return undefined
       if (!result.ok) return result.error.code === 'ACCOUNT_SWITCHED' ? undefined : failed(result.error.customerMessage)
       if (kind !== 'save-key') return undefined
@@ -143,6 +174,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     } catch {
       return failed('操作未完成，请重试')
     } finally {
+      if (!accepted) finish()
       if (current) stop()
     }
   }
@@ -186,7 +218,11 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onRestart={openOwnWindow}
         onRestartComputer={restartComputer}
         onRecheck={() => send(agents.recheck())}
-        onSourceChange={(id, source) => { if (isAgentToolId(id)) void changeSetting(() => agents.setSource({ toolId: id, source }), 'change') }}
+        switchingAccountIds={switchingAccountIds}
+        onSourceChange={(id, source, options) => {
+          if (!isAgentToolId(id)) return
+          void changeSetting(() => agents.setSource({ toolId: id, source, ...options }), 'change', options?.onlyIfAnotherAccount ? id : undefined)
+        }}
         onEnterOwnKey={forTool(setOwnKeyToolId)}
         onModelChange={(id, modelId) => { if (isAgentToolId(id)) void changeSetting(() => agents.setModel({ toolId: id, modelId }), 'change') }}
         onDriveChange={doNothing}

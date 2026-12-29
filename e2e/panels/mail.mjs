@@ -983,7 +983,7 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
   })
 
-  checkGmail('first mailbox setup restores unsent input after a failed renewal read but discards it on leave or account change', async (page, address, credential) => {
+  checkGmail('first mailbox setup restores unsent input after a failed renewal read, keeps only the address on leave and nothing on account change', async (page, address, credential) => {
     await address.fill('lin@gmail.com')
     await credential.fill('abcdef')
     await page.evaluate(() => {
@@ -1000,7 +1000,7 @@ export default function register({ check, open, visit }) {
     await sidebar.getByRole('button', { name: '首页', exact: true }).click()
     await address.waitFor({ state: 'detached' })
     await sidebar.getByRole('button', { name: '邮件汇报' }).click()
-    assert.equal(await address.inputValue(), '')
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
     assert.equal(await credential.inputValue(), '')
     await address.fill('lin@gmail.com')
     await credential.fill('abcdef')

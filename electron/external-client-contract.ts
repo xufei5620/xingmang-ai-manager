@@ -110,6 +110,8 @@ export interface ExternalClientConnectionStatus {
 }
 
 export interface ExternalClientStatus extends ExternalClientRuntimeStatus, ExternalClientConnectionStatus {
+  /** 1.0 本次检测确认正在用另一账号的托管配置。缺省表示没有确凿证据，不能据此判成当前账号。 */
+  usesAnotherAccount?: true
   /**
    * 只有开机先摆出来的「上次的检测结果」才有：落盘的时间（已知13）。界面见到它就当作还在检测，
    * 真的检测结果回来会整份替换（见 external-client-snapshot-cache.ts）。缺省 = 这次真检测的结果。

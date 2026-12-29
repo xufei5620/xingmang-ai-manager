@@ -82,6 +82,8 @@ export interface AgentTool {
   /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
   sourceId?: AgentSourceId
   configIssue?: 'broken' | 'incomplete'
+  /** 只认主程序核实的结果，来源为空不代表另一个账号。 */
+  usesAnotherAccount?: true
   /** 改过来源、而工具还开着：重新打开才生效。 */
   needsRestart?: boolean
   models?: ReadonlyArray<AgentChoice>
@@ -132,7 +134,8 @@ export interface AgentsPageProps {
   /** 软件不能替客户重启电脑时不给，按钮就不显示。 */
   onRestartComputer?(): void
   onRecheck(id: string): void
-  onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>): void
+  switchingAccountIds?: ReadonlySet<string>
+  onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>, options?: { onlyIfAnotherAccount: true }): void
   /** 去填自有 API Key，填过的是去换一把。在 `OwnKeyDialog` 里填，这一页不经手密钥。 */
   onEnterOwnKey(id: string): void
   onModelChange(id: string, modelId: string): void

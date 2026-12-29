@@ -83,6 +83,8 @@ export interface AgentToolSnapshot {
   readonly status: AgentToolStatus
   readonly sources: readonly AgentSourceId[]
   readonly source: AgentSourceId | null
+  /** 只报主进程已核实的结果，不给界面另一账号的身份。 */
+  readonly usesAnotherAccount?: true
   /** 仅提示客户重新选择来源，不传文件内容。 */
   readonly configIssue?: 'broken' | 'incomplete'
   /** 改过来源或型号时工具还开着，重新打开才生效。 */
@@ -125,6 +127,8 @@ export interface AgentInstallInput {
 export interface AgentSetSourceInput extends AgentToolInput {
   /** 自己填的密钥走 `saveOwnKey`，不在这里选。 */
   readonly source: Exclude<AgentSourceId, 'customer-own-credential'>
+  /** 卡片的快捷切换只适用于仍在用另一账号的工具。 */
+  readonly onlyIfAnotherAccount?: true
 }
 
 export interface AgentSaveOwnKeyInput extends AgentToolInput {
