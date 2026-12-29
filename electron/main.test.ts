@@ -343,6 +343,38 @@ describe('main process config rewrite log', () => {
 })
 
 describe('main process quit cleanup', () => {
+  it('connects route recovery and online resume to the active usage reporter', () => {
+    const { sourceText } = mainSource()
+    const start = sourceText.indexOf('= startToolRouteFollowing(')
+    const routes = sourceText.slice(start, sourceText.indexOf('const storedSettings =', start))
+    expect(routes).toMatch(/onOnline:[^}]*retryUsageStats\?\.\(\)/)
+    expect(sourceText).toContain('retryUsageStats = usageStats.onOnline')
+  })
+
+  it('starts fatal delivery at once but waits for the pending detail receipt within the same exit deadline', async () => {
+    const { sourceText } = mainSource()
+    const handler = sourceText.slice(sourceText.indexOf('const onUnexpectedException ='), sourceText.indexOf("process.on('uncaughtException', onUnexpectedException)"))
+    const settle = handler.slice(handler.indexOf('const settle ='), handler.indexOf('void Promise.race('))
+    expect(handler).toContain('Promise.race([settle, new Promise((resolve) => { setTimeout(resolve, 3_000)')
+    let saved!: () => void
+    const writing = new Promise<void>(resolve => { saved = resolve })
+    const flush = vi.fn(async () => {})
+    const exited = vi.fn()
+    const idle = () => Promise.resolve()
+    const cleanup: Promise<void> = vm.runInNewContext(settle + '\nsettle', {
+      crashReporter: { flush }, usageStats: { idle: () => writing },
+      acceleration: null, chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
+      mainWindow: { isDestroyed: () => true }, runtimeLog: { idle },
+    })
+    const exit = cleanup.then(exited)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(flush).toHaveBeenCalledOnce()
+    expect(exited).not.toHaveBeenCalled()
+    saved()
+    await exit
+    expect(exited).toHaveBeenCalledOnce()
+  })
+
   it('hangs the whole quit cleanup on a single will-quit listener', () => {
     const { sourceText } = mainSource()
     expect(sourceText.match(/['"`]will-quit['"`]/g)).toHaveLength(1)
@@ -407,6 +439,7 @@ describe('main process quit cleanup', () => {
         'mainHangWatchdog.stop()',
         'detachPrivacyListener()',
         'usageStats.stop()',
+        'retryUsageStats = undefined',
         'noteUsageEvent = null',
         'clientVersionReporter?.stop()',
         'noteAccountChangedForVersionReport = null',

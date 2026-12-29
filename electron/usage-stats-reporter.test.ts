@@ -90,6 +90,22 @@ function readState(filePath: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'))
 }
 
+function reservedCounts() {
+  const consent = new AbortController()
+  const settle = vi.fn(async () => undefined)
+  const problems: NonNullable<UsageStatsReporterOptions['problems']> = {
+    record: vi.fn(), start: vi.fn(), retry: vi.fn(), stop: vi.fn(), discard: async () => {}, idle: async () => {},
+    async prepareCounts(pathName) {
+      if (consent.signal.aborted) return null
+      return {
+        pathName: pathName + (pathName.includes('?') ? '&' : '?') + 'p=1~20261027~0.9.58~windows~P17-app-hang~1',
+        signal: consent.signal, current: () => !consent.signal.aborted, settle,
+      }
+    },
+  }
+  return { problems, consent, settle }
+}
+
 describe('usage stats reporter', () => {
   it('sends install details, Appx results and reserved counts together without recording a second problem', async () => {
     const fetch = fakeFetch()
@@ -255,6 +271,133 @@ describe('usage stats reporter', () => {
     await expect(reporter.runOnce()).resolves.toBe('sent')
     expect(fetch.calls[1].url).toMatch(/\/h-s~1$/)
   })
+
+  it('restores the last daily attempt when revoking just problem counts prevents fallback', async () => {
+    const { problems, consent, settle } = reservedCounts()
+    const beforeLast = usageMaxAttemptsPerDay - 1
+    const offlineFetch = fakeFetch(offline)
+    const previous = reporterWith({ fetchImpl: offlineFetch.fetchImpl })
+    previous.reporter.record({ kind: 'hang', hang: 'stall' })
+    for (let i = 0; i < beforeLast; i++) await expect(previous.reporter.runOnce()).resolves.toBe('failed')
+    previous.reporter.stop()
+
+    const fetch = fakeFetch((_url, call) => {
+      if (call > 1) return new Response(null, { status: 404 })
+      reporter.record({ kind: 'hang', hang: 'stall' })
+      consent.abort()
+      return offline()
+    })
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, problems })
+    await expect(reporter.runOnce()).resolves.toBe('failed')
+    expect(fetch.calls).toHaveLength(1)
+    expect(fetch.calls[0].url).toContain('?p=')
+    expect(settle).toHaveBeenCalledExactlyOnceWith('unsent')
+    expect(readState(filePath)).toMatchObject({
+      lastSentDay: null, attemptDay: '20261027', attempts: beforeLast, counters: { 'h~s': 2 },
+    })
+    reporter.stop()
+    const next = reporterWith({ fetchImpl: fetch.fetchImpl, problems })
+    next.setNow('2026-10-26T23:59:59Z')
+    await expect(next.reporter.runOnce()).resolves.toBe('skipped')
+    next.setNow('2026-10-27T12:00:00Z')
+    await expect(next.reporter.runOnce()).resolves.toBe('sent')
+    expect(fetch.calls).toHaveLength(2)
+    expect(fetch.calls[1].url).toMatch(/\/h-s~2$/)
+    expect(readState(filePath).attempts).toBe(usageMaxAttemptsPerDay)
+    await expect(next.reporter.runOnce()).resolves.toBe('skipped')
+  })
+
+  it('does not release a daily reservation for an ambiguous failure during problem opt-out', async () => {
+    const { problems, consent, settle } = reservedCounts()
+    const fetch = fakeFetch(() => {
+      consent.abort()
+      return new Error('net::ERR_CONNECTION_RESET')
+    })
+    const { reporter, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, problems })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    await expect(reporter.runOnce()).resolves.toBe('failed')
+    expect(settle).toHaveBeenCalledExactlyOnceWith('unknown')
+    expect(readState(filePath)).toMatchObject({ lastSentDay: '20261027', attempts: 1, counters: {} })
+    await expect(reporter.runOnce()).resolves.toBe('skipped')
+    expect(fetch.calls).toHaveLength(1)
+  })
+
+  it.each(['anonymous opt-out', 'day change', 'both routes offline'])('still charges the attempt on %s', async reason => {
+    const { problems, consent, settle } = reservedCounts()
+    let enabled = true
+    const fetch = fakeFetch((_url, call) => {
+      if (reason === 'both routes offline' && call === 1) return offline()
+      if (reason === 'anonymous opt-out') enabled = false
+      if (reason === 'day change') setNow('2026-10-28T00:00:00Z')
+      consent.abort()
+      return offline()
+    })
+    const { reporter, setNow, filePath } = reporterWith({ fetchImpl: fetch.fetchImpl, isEnabled: () => enabled, problems })
+    reporter.record({ kind: 'hang', hang: 'stall' })
+    const result = await reporter.runOnce()
+    expect(result).toBe(reason === 'anonymous opt-out' ? 'disabled' : 'failed')
+    expect(fetch.calls).toHaveLength(reason === 'both routes offline' ? 2 : 1)
+    expect(settle).toHaveBeenCalledExactlyOnceWith('unsent')
+    expect(readState(filePath)).toMatchObject({ lastSentDay: null, attemptDay: '20261027', attempts: 1 })
+    expect(readState(filePath).counters).toEqual(enabled ? { 'h~s': 1 } : {})
+  })
+
+  it.each([
+    ['fetch', 'timeout'], ['body', 'timeout'], ['fetch', 'opt-out'], ['body', 'opt-out'],
+  ])('bounds a stalled %s even if the transport ignores %s', async (stage, reason) => {
+    const { problems, settle, consent } = reservedCounts()
+    let cancelled!: () => void
+    const closed = new Promise<void>(resolve => { cancelled = resolve })
+    const cancel = vi.fn(cancelled)
+    let started!: () => void
+    const ready = new Promise<void>(resolve => { started = resolve })
+    const late = new Response(new ReadableStream({ pull: started, cancel }, { highWaterMark: 0 }), { status: 404 })
+    let release!: (response: Response) => void
+    const stalled = new Promise<Response>(resolve => { release = resolve })
+    const fetchImpl = vi.fn(async () => {
+      if (stage === 'body') return late
+      started()
+      return stalled
+    })
+    const { reporter } = reporterWith({ fetchImpl, problems, timeoutMs: reason === 'timeout' ? 20 : 10_000 })
+    const sending = reporter.runOnce()
+    try {
+      await ready
+      if (reason === 'opt-out') consent.abort()
+      await expect(sending).resolves.toBe('failed')
+      expect(settle).toHaveBeenCalledExactlyOnceWith('unknown')
+      await expect(reporter.runOnce()).resolves.toBe('skipped')
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      release(late)
+    }
+    await closed
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['redirected', 'opaqueredirect', 'other path', 'other query', 'proxy', 'invalid status'])(
+    'does not acknowledge or retry a daily response with %s', async (reason) => {
+      const { problems, settle } = reservedCounts()
+      const cancel = vi.fn()
+      const fetch = fakeFetch(url => {
+        const response = new Response(new ReadableStream({ pull(controller) { controller.close() }, cancel },
+          { highWaterMark: 0 }), { status: 404 })
+        Object.defineProperties(response, {
+          url: { value: reason === 'other path' ? new URL('/other', url).href : reason === 'other query' ? url.split('?')[0] : url },
+          redirected: { value: reason === 'redirected' },
+          type: { value: reason === 'opaqueredirect' ? reason : 'basic' },
+          status: { value: reason === 'proxy' ? 407 : reason === 'invalid status' ? 0 : 404 },
+        })
+        return response
+      })
+      const { reporter } = reporterWith({ fetchImpl: fetch.fetchImpl, problems, timeoutMs: 20 })
+      await expect(reporter.runOnce()).resolves.toBe('failed')
+      expect(cancel).toHaveBeenCalledTimes(1)
+      expect(settle).toHaveBeenCalledExactlyOnceWith('unknown')
+      await expect(reporter.runOnce()).resolves.toBe('skipped')
+      expect(fetch.calls).toHaveLength(1)
+    },
+  )
 
   it('refuses to send if the day cannot be saved and retries once storage recovers', async () => {
     const fetch = fakeFetch()
@@ -950,6 +1093,59 @@ describe('usage stats reporter', () => {
       collect: async () => snapshot(),
       fetchImpl: fakeFetch().fetchImpl,
     })).toThrow('绝对路径')
+  })
+
+  it('does not lose a reconnect that occurs during the previous check', async () => {
+    const { problems } = reservedCounts()
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    let started!: () => void
+    const collecting = new Promise<void>(resolve => { started = resolve })
+    const { reporter } = reporterWith({
+      fetchImpl: vi.fn(), problems,
+      collect: async () => {
+        started()
+        await pending
+        throw new Error('unavailable snapshot')
+      },
+    })
+    vi.useFakeTimers()
+    reporter.start()
+    const first = reporter.runOnce()
+    await collecting
+    reporter.onOnline()
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(problems.retry).toHaveBeenCalledTimes(1)
+    release()
+    await expect(first).resolves.toBe('failed')
+    await vi.advanceTimersByTimeAsync(2_000)
+    await reporter.idle()
+    expect(problems.retry).toHaveBeenCalledTimes(2)
+    reporter.stop()
+  })
+
+  it('coalesces reconnect and wake signals, retrying details even after the daily send', async () => {
+    const fetch = fakeFetch()
+    const { problems } = reservedCounts()
+    const retry = vi.mocked(problems.retry)
+    const { reporter } = reporterWith({ fetchImpl: fetch.fetchImpl, problems })
+    expect(await reporter.runOnce()).toBe('sent')
+    retry.mockClear()
+    vi.useFakeTimers()
+    reporter.start()
+    await reporter.idle()
+    reporter.onOnline()
+    reporter.onOnline()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await reporter.idle()
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(fetch.calls).toHaveLength(1)
+    reporter.onOnline()
+    reporter.stop()
+    reporter.onOnline()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(fetch.calls).toHaveLength(1)
   })
 
   it('waits before the first send and retries sooner after a failure', async () => {

@@ -298,36 +298,36 @@ describe('problem report bootstrap', () => {
     }
   })
 
-  it('aborts in flight and clears stored reports and baseline on either opt-out', async () => {
-    for (const preference of ['crashes', 'usage']) {
-      await writeFile(settings, JSON.stringify(shown))
-      const baseline = join(directory, 'problem-baseline.json')
-      await writeFile(baseline, '{}')
-      let started!: (signal: AbortSignal) => void
-      const dispatched = new Promise<AbortSignal>((resolve) => { started = resolve })
-      const reports = open(async (_url, init) => {
-        started(init.signal!)
-        return new Promise<Response>((_resolve, reject) => {
-          init.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
-        })
+  it.each(['crashes', 'usage'])('aborts in flight and clears both bodies and the baseline on %s opt-out', async (preference) => {
+    await writeFile(settings, JSON.stringify(shown))
+    const baseline = join(directory, 'problem-baseline.json')
+    await writeFile(baseline, '{}')
+    let started!: (signal: AbortSignal) => void
+    const dispatched = new Promise<AbortSignal>((resolve) => { started = resolve })
+    const reports = open(async (_url, init) => {
+      started(init.signal!)
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
       })
-      reports.start()
-      reports.record(install)
-      const signal = await dispatched
-      const counts = await reports.prepareCounts('/stats')
-      expect(counts).not.toBeNull()
-      if (preference === 'crashes') await updateAppSettings(settings, { version: 2, crashReporting: false })
-      else {
-        batch = null
-        await reports.discard()
-      }
-      expect(signal.aborted).toBe(true)
-      expect(counts!.signal.aborted).toBe(true)
-      await reports.idle()
-      expect(existsSync(file)).toBe(false)
-      expect(existsSync(baseline)).toBe(false)
-      reports.stop()
+    })
+    reports.start()
+    reports.record(install)
+    const signal = await dispatched
+    const counts = await reports.prepareCounts('/stats')
+    expect(counts).not.toBeNull()
+    if (preference === 'crashes') await updateAppSettings(settings, { version: 2, crashReporting: false })
+    else {
+      batch = null
+      await reports.discard()
     }
+    expect(signal.aborted).toBe(true)
+    expect(counts!.signal.aborted).toBe(true)
+    await reports.idle()
+    expect(JSON.parse(await readFile(file, 'utf8')).rows).toEqual([
+      { day: '20261228', code: 'P01-cx-dl-cut', detail: null, count: null },
+    ])
+    expect(existsSync(baseline)).toBe(false)
+    reports.stop()
   })
 
   it('does not resume delivery of old data if clearing during an opt-out failed', async () => {

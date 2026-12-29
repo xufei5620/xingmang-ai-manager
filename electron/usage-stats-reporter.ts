@@ -1,10 +1,9 @@
 import path from 'node:path'
 import { createPackagedProblemReports, type ProblemReports } from './bootstrap/problem-reports'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { observeAppxDeployments } from './codex-desktop-appx'
-import type { ReportBudget } from './crash-reporter'
-import { isProxyConnectionFailure } from './network-failure'
-import { definitelyUnsent } from './problem-reports/sender'
+import { definitelyUnsent, type ReportBudget } from './crash-reporter'
+import { isProxyConnectionFailure, proxyAuthRequiredStatus } from './network-failure'
 import {
   ensureSafeDataDirectory,
   readSafeUtf8File,
@@ -22,6 +21,7 @@ import {
   usageMaxAttemptsPerDay,
   usageStatsDay,
   usageStatsOrigins,
+  usageStatsPathPrefix,
   withoutExpiredCounters,
   type UsageCounterEvent,
   type UsageStatsEvent,
@@ -63,13 +63,15 @@ export type UsageStatsRunResult = 'sent' | 'skipped' | 'failed' | 'disabled'
 export interface UsageStatsReporter {
   record(event: UsageStatsEvent): void
   start(): void
+  /** 已有的联网和在线唤醒通知合并为一次补发，保留原有定时检查。 */
+  onOnline(): void
   /** 退出时调：停掉定时，之后记的一律不算。 */
   stop(): void
   /** 跑一次「今天发了没有，没发就发」。定时器调它，测试也直接调。 */
   runOnce(): Promise<UsageStatsRunResult>
   /** 关掉开关后中止本轮，清掉计数，但保留日期和重试限制。 */
   discard(): Promise<void>
-  /** 已排队的读写都做完时兑现；测试用。 */
+  /** 等待已排队的读写和问题明细回执，异常退出时另受总时限约束。 */
   idle(): Promise<void>
 }
 
@@ -81,7 +83,6 @@ const defaultInitialDelayMs = 3 * 60 * 1000
 const defaultIntervalMs = 6 * 60 * 60 * 1000
 const defaultRetryDelayMs = 30 * 60 * 1000
 const defaultTimeoutMs = 10_000
-const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
 /**
  * Whether one GET reached the place where it is counted. The primary origin
@@ -99,24 +100,50 @@ async function deliverOnce(
   primary: boolean,
   consent: AbortSignal,
 ): Promise<boolean> {
+  const url = `${origin}${pathName}`
+  if (!pathName.startsWith(usageStatsPathPrefix) || !sameOrigin(url, origin)) return false
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   timeout.unref?.()
   try {
-    const response = await fetchImpl(`${origin}${pathName}`, {
+    const signal = AbortSignal.any([controller.signal, consent])
+    const init: RequestInit = {
       method: 'GET',
       redirect: 'manual',
       // The default session's cookie jar holds the account's refresh cookie
       // (I3); this request has no business carrying it anywhere.
       credentials: 'omit',
       cache: 'no-store',
-      signal: AbortSignal.any([controller.signal, consent]),
+      signal,
+    }
+    // Revocation can win the abort race in the same turn that fetch reports
+    // a definite connection failure. Only the transport can prove non-delivery.
+    let transportError: unknown
+    const response = await requestWithAbort(signal, () => {
+      const pending = fetchImpl(url, init)
+      void pending.catch(error => { transportError = error })
+      return pending
+    }).catch(error => {
+      if (!consent.aborted || error !== signal.reason) throw error
+      if (transportError && transportError !== signal.reason) throw transportError
+      return null
     })
-    if (redirectStatuses.has(response.status)) return false
-    if (response.url && !sameOrigin(response.url, origin)) return false
-    // Drain a bounded amount so the connection can close; the body is never used.
-    await readBoundedResponseText(response, maxResponseBytes, '匿名使用统计').catch(() => '')
-    return primary || response.status < 500
+    if (!response) return false
+    const { status } = response
+    if (!Number.isInteger(status) || status < 200 || status >= 600 || (status >= 300 && status < 400)
+      || status === proxyAuthRequiredStatus || response.redirected || response.type === 'opaqueredirect'
+      || (response.url && response.url !== url)) {
+      discardResponseBody(response.body)
+      return false
+    }
+    // A stream error after the headers arrived cannot justify another GET,
+    // even when its error code resembles a connection failure.
+    try {
+      await readBoundedResponseText(response, maxResponseBytes, '匿名使用统计', { guard: { signal } })
+    } catch {
+      return false
+    }
+    return primary || status < 500
   } finally {
     clearTimeout(timeout)
   }
@@ -135,10 +162,13 @@ async function deliver(
   options: UsageStatsReporterOptions,
   consent: AbortSignal,
   current: () => boolean,
-): Promise<'sent' | 'unsent' | 'unknown'> {
+  countsCurrent: () => boolean,
+): Promise<'sent' | 'unsent' | 'unknown' | 'counts-revoked'> {
   let fetchImpl = options.fetchImpl
   for (const [index, origin] of usageStatsOrigins.entries()) {
     if (!current()) return 'unsent'
+    // Reached only before dispatch or after a known pre-connection failure.
+    if (!countsCurrent()) return 'counts-revoked'
     try {
       const sent = await deliverOnce(origin, pathName, fetchImpl, options.timeoutMs ?? defaultTimeoutMs, index === 0, consent)
       return sent ? 'sent' : 'unknown'
@@ -200,6 +230,8 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
   let checking = false
   let queue: Promise<unknown> = Promise.resolve()
   let timer: NodeJS.Timeout | null = null
+  let reconnect: NodeJS.Timeout | undefined
+  let retryWhenIdle = false
   let running = false
   let stopObservingAppx: (() => void) | undefined
   let stopped = false
@@ -290,7 +322,23 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       return 'failed'
     } finally {
       checking = false
+      if (retryWhenIdle) {
+        retryWhenIdle = false
+        onOnline()
+      }
     }
+  }
+
+  function onOnline(): void {
+    if (!running || reconnect || retryWhenIdle) return
+    reconnect = setTimeout(() => {
+      reconnect = undefined
+      // The offline check can still be saving its rollback. Never race it
+      // or lose the wake signal to runOnce's overlapping-call guard.
+      if (checking) retryWhenIdle = true
+      else void runOnce().catch(error => options.onLocalFailure?.(error))
+    }, 1_000)
+    reconnect.unref?.()
   }
 
   async function sendIfDue(signal: AbortSignal, batch: string): Promise<UsageStatsRunResult> {
@@ -323,14 +371,21 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       return null
     })
     const deliverySignal = counts ? AbortSignal.any([signal, counts.signal]) : signal
-    const outcome = await deliver(counts?.pathName ?? prepared.pathName, options, deliverySignal,
-      () => current() && usageStatsDay(now()) === day && (!counts || counts.current()))
+    const result = await deliver(counts?.pathName ?? prepared.pathName, options, deliverySignal,
+      () => current() && usageStatsDay(now()) === day,
+      () => !counts || (!counts.signal.aborted && counts.current()))
+    const outcome = result === 'counts-revoked' ? 'unsent' : result
     await counts?.settle(outcome).catch(() => { options.onLocalFailure?.(new Error('问题计数回执保存失败。')) })
     if (outcome === 'unsent') {
       await serial(async () => {
         const state = await load()
-        const next = current() ? mergeCounters(prepared.state, state) : state
-        await persist({ ...next, lastSentDay: prepared.state.lastSentDay, attemptDay: day, attempts: prepared.attempts })
+        const sameBatch = current()
+        const next = sameBatch ? mergeCounters(prepared.state, state) : state
+        // Keep the date even at zero attempts so a clock rollback cannot
+        // reopen an earlier day. Ordinary offline failures still cost a try.
+        const refund = result === 'counts-revoked' && sameBatch && usageStatsDay(now()) === day
+        const attempts = refund ? prepared.attempts - 1 : prepared.attempts
+        await persist({ ...next, lastSentDay: prepared.state.lastSentDay, attemptDay: day, attempts })
       })
     }
     if (!current()) return 'disabled'
@@ -355,6 +410,7 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
     record,
     runOnce,
     discard,
+    onOnline,
     start() {
       if (running || stopped) return
       running = true
@@ -374,6 +430,8 @@ export function createUsageStatsReporter(options: UsageStatsReporterOptions): Us
       stopObservingAppx?.()
       stopObservingAppx = undefined
       problems?.stop()
+      clearTimeout(reconnect)
+      reconnect = undefined
       if (timer) clearTimeout(timer)
       timer = null
     },

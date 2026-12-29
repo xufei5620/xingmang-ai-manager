@@ -70,6 +70,39 @@ describe('shared report budget', () => {
     dsn: crashReportDsn, now: () => new Date('2026-12-28T00:01:00Z'), signal: new AbortController().signal,
   }
 
+  it('refunds only definite offline failures across crashes and details', async () => {
+    const budget = createReportBudget(2)
+    const offline = new Error('net::ERR_INTERNET_DISCONNECTED')
+    const fetchImpl = vi.fn(async () => new Response(null)).mockRejectedValueOnce(offline)
+    const { reporter } = setup({ budget, maxEventsPerSession: 1, fetchImpl })
+    const crash = { mechanism: 'uncaughtException', source: 'main', error: new Error('crash') } as const
+    reporter.report(crash)
+    await reporter.flush()
+    const disconnected = vi.fn(async () => { throw offline })
+    for (let i = 0; i < 20; i++) {
+      expect(await postProblemReport(finding, { ...transport, budget, fetchImpl: disconnected })).toBe('unsent')
+    }
+    expect(disconnected).toHaveBeenCalledTimes(20)
+    reporter.report(crash)
+    await reporter.flush()
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(await postProblemReport(finding, { ...transport, budget, fetchImpl: async () => { throw new Error('reset') } })).toBe('unknown')
+    expect(budget.available()).toBe(false)
+  })
+
+  it('does not let a late offline failure undo a fatal refusal', async () => {
+    const budget = createReportBudget(2)
+    const pending = pendingRequest()
+    const detail = postProblemReport(finding, { ...transport, budget, fetchImpl: pending.fetchImpl })
+    await pending.dispatched
+    const { reporter } = setup({ budget }, () => new Response(null, { status: 429 }))
+    reporter.report({ mechanism: 'uncaughtException', source: 'main', level: 'fatal', error: new Error('fatal') })
+    await reporter.flush()
+    pending.fail(new Error('net::ERR_INTERNET_DISCONNECTED'))
+    expect(await detail).toBe('unsent')
+    expect(budget.available()).toBe(false)
+  })
+
   it('allows at most twenty attempts across both reporters even with a queued burst', async () => {
     const budget = createReportBudget()
     const { reporter, harness } = setup({ budget })
