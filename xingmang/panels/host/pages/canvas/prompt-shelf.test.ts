@@ -12,7 +12,7 @@ const refused = { ok: false as const, error: { code: 'WRITE_FAILED', customerMes
 
 function setup() {
   const service = {
-    listPrompts: vi.fn(async (): Promise<unknown> => ({ ok: true, data: [mine, cake] })),
+    listPrompts: vi.fn(async (): Promise<unknown> => ({ ok: true, data: { prompts: [mine, cake] } })),
     savePrompt: vi.fn(async (input: object): Promise<unknown> => ({ ok: true, data: { ...input, promptId: 'own-2', origin: 'mine', favorite: true } })),
     setPromptFavorite: vi.fn(async (_input: object): Promise<unknown> => ({ ok: true, data: null })),
     deletePrompt: vi.fn(async (_input: object): Promise<unknown> => ({ ok: true, data: null })),
@@ -54,6 +54,36 @@ describe('prompt shelf', () => {
     expect(service.savePrompt).toHaveBeenCalledWith({ title: '橙香', text: '橙香，夏日', category: '我的' })
   })
 
+  it('keeps an own prompt unstarred and undoable when an earlier list arrives during deletion', async () => {
+    const { service, shelf, toasts, favorites } = setup()
+    await shelf.load()
+    let reply: () => void = () => { throw new Error('not reading') }
+    service.listPrompts.mockImplementationOnce(() => new Promise((resolve) => {
+      reply = () => resolve({ ok: true, data: { prompts: [mine, cake] } })
+    }))
+    const loading = shelf.load()
+    await vi.waitFor(() => expect(service.listPrompts).toHaveBeenCalledTimes(2))
+    const removing = shelf.setFavorite(mine.promptId, false)
+    expect(favorites()).toEqual([])
+    reply()
+    await Promise.all([loading, removing])
+    expect(service.deletePrompt).toHaveBeenCalledExactlyOnceWith({ promptId: mine.promptId })
+    expect(favorites()).toEqual([])
+    toasts[0].onAction?.()
+    await vi.waitFor(() => expect(favorites()).toEqual(['own-2']))
+    expect(service.savePrompt).toHaveBeenCalledExactlyOnceWith({ title: mine.title, text: mine.text, category: mine.category })
+  })
+
+  it('does not let a queued reload undo a star and still accepts the next reload', async () => {
+    const { service, shelf, favorites } = setup()
+    await shelf.load()
+    await Promise.all([shelf.load(), shelf.setFavorite(cake.promptId, true)])
+    expect(favorites()).toEqual([mine.promptId, cake.promptId])
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: { prompts: [mine] } })
+    await shelf.load()
+    expect(favorites()).toEqual([mine.promptId])
+  })
+
   it('keeps words from the board under their first line, once, and refuses too many', async () => {
     const { service, shelf, toasts, read } = setup()
     await shelf.load()
@@ -78,5 +108,17 @@ describe('prompt shelf', () => {
   it('has a picture only for prompts that exist', () => {
     const known = new Set(officialPrompts.map(({ promptId }) => promptId))
     expect(Object.keys(promptCovers).filter((id) => !known.has(id))).toEqual([])
+  })
+
+  it.each([
+    ['backup', '已从备份读取提示词收藏，可能缺少最近的改动。'],
+    ['damaged', '提示词收藏已损坏，没有可用的备份。已保留损坏的文件。'],
+  ])('explains %s while showing the available prompts', async (recovery, text) => {
+    const { service, shelf, toasts, read } = setup()
+    const prompts = recovery === 'backup' ? [mine, cake] : [cake]
+    service.listPrompts.mockResolvedValueOnce({ ok: true, data: { prompts, recovery } })
+    await shelf.load()
+    expect(toasts).toEqual([{ text }])
+    expect(read()).toEqual({ prompts })
   })
 })

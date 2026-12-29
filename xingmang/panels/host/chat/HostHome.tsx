@@ -13,6 +13,7 @@ import type { DesktopPlatform } from '../../app/types'
 import { findAgentToolId } from '../pages/agents-view'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
+import { useLatestRequest } from '../latest-request'
 import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
@@ -74,12 +75,15 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
 
   const [teamworkEnabled, setTeamworkEnabled] = useState(false)
   const [startingTeamwork, setStartingTeamwork] = useState(false)
+  const visit = useLatestRequest()
   async function sendToTeam(start: () => Promise<string | undefined>) {
     if (startingTeamwork) return
     setStartingTeamwork(true)
+    const stillHere = visit.capture()
     const id = await start()
     setStartingTeamwork(false)
-    if (id !== undefined) onOpenTeamwork(id)
+    // 客户已经走开了，不把人拉回来。
+    if (id !== undefined && stillHere()) onOpenTeamwork(id)
   }
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
@@ -103,8 +107,9 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
       setQueueing(false)
       return
     }
+    const stillHere = visit.capture()
     const id = await chat.sendFromHome()
-    if (id !== undefined) onOpenConversation(id)
+    if (id !== undefined && stillHere()) onOpenConversation(id)
   }
 
   return (

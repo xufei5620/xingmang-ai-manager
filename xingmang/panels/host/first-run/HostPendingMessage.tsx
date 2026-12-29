@@ -2,10 +2,9 @@ import { useState } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import type { DesktopPlatform } from '../../app/types'
 import { ConversationComposer } from '../../pages/conversation/ConversationComposer'
-import { ConversationFrame } from '../../pages/conversation/ConversationFrame'
+import { ConversationFrame, type ConversationHeader } from '../../pages/conversation/ConversationFrame'
 import { PendingConversation } from '../../pages/first-run/PendingConversation'
 import { readPendingMessage } from '../../pages/first-run/pending-send'
-import type { BackTarget } from '../../ui/BackButton'
 import { deriveTitle, type ChatSession, type ChatSessionState } from '../chat/chat-session'
 import { unfinishedComposerProps } from '../chat/composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from '../chat/provider-options'
@@ -17,13 +16,13 @@ interface HostPendingMessageProps {
   readonly state: ChatSessionState
   readonly platform: DesktopPlatform
   readonly openFeatures: OpenFeatures
-  readonly back: BackTarget
+  readonly header: Pick<ConversationHeader, 'back' | 'media'>
   onRecharge(): void
   onOpenConversation(id: string): void
 }
 
 /** 装好之前就点了发送的那一条，看起来就是一段对话。真的发出去以后换成那条对话。 */
-export function HostPendingMessage({ home, chat, state, platform, openFeatures, back, onRecharge, onOpenConversation }: HostPendingMessageProps) {
+export function HostPendingMessage({ home, chat, state, platform, openFeatures, header, onRecharge, onOpenConversation }: HostPendingMessageProps) {
   const [text, setText] = useState('')
   const [appending, setAppending] = useState(false)
   const { control, snapshot: { pendingSend } } = home
@@ -43,7 +42,7 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
 
   return (
     <ConversationFrame
-      header={{ title: deriveTitle(message.text) ?? '新对话', back }}
+      header={{ ...header, title: deriveTitle(message.text) ?? '新对话' }}
       footer={(
         <ConversationComposer
           {...unfinishedComposerProps}

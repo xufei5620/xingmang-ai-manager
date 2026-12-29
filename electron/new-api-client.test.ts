@@ -2184,6 +2184,111 @@ describe('billing and subscription requests', () => {
     })
   })
 
+  describe('Stripe top-ups', () => {
+    const session = 'cs_test_a1B2'
+    const derived = 'stripe_9cd6193cc517aef39d060e74b2b34b88'
+    const refNo = (id: number) => `ref_${String(id).padStart(40, '0')}`
+    const wireOrder = (id: number, over: Record<string, unknown> = {}) => ({
+      id, user_id: 42, amount: 20, money: 20, trade_no: refNo(id), payment_method: 'stripe', payment_provider: 'stripe',
+      create_time: 1_700_000_000, complete_time: 0, status: 'pending', ...over,
+    })
+    const ordersPage = (items: unknown[], total: unknown = items.length, page: Record<string, unknown> = {}) => jsonResponse({
+      success: true, message: '', data: { page: 1, page_size: 100, total, items, ...page },
+    })
+    const linkResponse = () => jsonResponse({
+      message: 'success', data: { pay_link: `https://checkout.stripe.com/c/pay/${session}#fid` },
+    })
+    const input = { amount: 20, paymentMethod: 'stripe' }
+    // 只查 Stripe 那一个地址，旧代码走易支付下单也能蒙混过去。
+    const orderPosts = (fetchImpl: ReturnType<typeof vi.fn<NewApiFetch>>) => fetchImpl.mock.calls
+      .filter(([, init]) => init?.method === 'POST').map(([url]) => String(url).slice(testBaseUrl.length))
+    async function pay(before: Response, after: Response) {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(before).mockResolvedValueOnce(linkResponse()).mockResolvedValueOnce(after)
+      return { result: await client.createTopupPayment(input), fetchImpl }
+    }
+
+    it('matches the link with the single order that appeared', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersPage([wireOrder(7)])).mockResolvedValueOnce(linkResponse())
+        .mockResolvedValueOnce(ordersPage([wireOrder(9), wireOrder(8, { payment_method: 'alipay', payment_provider: 'epay' }), wireOrder(7)]))
+      const beforeOrder = vi.fn()
+      expect(await client.createTopupPayment(input, beforeOrder)).toMatchObject({
+        kind: 'url', url: `https://checkout.stripe.com/c/pay/${session}#fid`, tradeNo: refNo(9),
+      })
+      expect(beforeOrder).toHaveBeenCalledTimes(1)
+      expect(fetchImpl.mock.calls.map(([url]) => String(url).slice(testBaseUrl.length))).toEqual([
+        '/api/user/topup/self?p=1&page_size=100', '/api/user/stripe/pay', '/api/user/topup/self?p=1&page_size=100',
+      ])
+      expect(JSON.parse(String(fetchImpl.mock.calls[1][1]?.body))).toEqual({ amount: 20, payment_method: 'stripe' })
+    })
+
+    it('checks a derived order number against the session in the link', async () => {
+      expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: derived })]))).result.tradeNo).toBe(derived)
+      expect((await pay(ordersPage([]), ordersPage([wireOrder(8, { trade_no: `stripe_${'0'.repeat(32)}` })]))).result.tradeNo).toBeNull()
+    })
+
+    it('compares only the newest page when the account has more orders', async () => {
+      const older = Array.from({ length: 100 }, (_, index) => wireOrder(200 - index, { status: 'success' }))
+      const { result } = await pay(ordersPage(older, 150), ordersPage([wireOrder(201), ...older.slice(0, 99)], 151))
+      expect(result.tradeNo).toBe(refNo(201))
+    })
+
+    it.each([
+      ['cannot be read', () => failureResponse('busy', 500)],
+      ['are missing rows', () => ordersPage([], 1)],
+      ['have no total', () => ordersPage([wireOrder(7)], null)],
+      ['contain a broken row', () => ordersPage([wireOrder(7, { trade_no: '' })])],
+      ['are another page', () => ordersPage([wireOrder(7)], 1, { page: 2 })],
+      ['are cut to another page size', () => ordersPage([wireOrder(7)], 1, { page_size: 10 })],
+      ['repeat a number', () => ordersPage([wireOrder(8, { trade_no: refNo(7) }), wireOrder(7)])],
+    ])('never orders through any channel when the existing orders %s', async (_name, before) => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockImplementation(async () => before())
+      await expect(client.createTopupPayment(input)).rejects.toThrow()
+      expect(orderPosts(fetchImpl)).toEqual([])
+    })
+
+    it('sends the order once when its answer is lost', async () => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(ordersPage([])).mockRejectedValue(new Error('net::ERR_TIMED_OUT'))
+      await expect(client.createTopupPayment(input)).rejects.toThrow()
+      expect(orderPosts(fetchImpl)).toEqual(['/api/user/stripe/pay'])
+    })
+
+    it.each([
+      ['nothing new', () => ordersPage([wireOrder(7)])],
+      ['two new orders from two devices', () => ordersPage([wireOrder(9), wireOrder(8), wireOrder(7)])],
+      ['two new orders of different amounts', () => ordersPage([wireOrder(9), wireOrder(8, { amount: 50 }), wireOrder(7)])],
+      ['a second new order without a number', () => ordersPage([wireOrder(9), wireOrder(8, { trade_no: '' }), wireOrder(7)])],
+      ['fewer rows than the total', () => ordersPage([wireOrder(8), wireOrder(7)], 3)],
+      ['another amount', () => ordersPage([wireOrder(8, { amount: 50 }), wireOrder(7)])],
+      ['another channel', () => ordersPage([wireOrder(8, { payment_method: 'alipay', payment_provider: 'epay' }), wireOrder(7)])],
+      ['a method that disagrees with its channel', () => ordersPage([wireOrder(8, { payment_method: 'alipay' }), wireOrder(7)])],
+      ['an order of someone else', () => ordersPage([wireOrder(8, { user_id: 42 + 1 }), wireOrder(7)])],
+      ['an order without an owner', () => ordersPage([wireOrder(8, { user_id: undefined }), wireOrder(7)])],
+      ['an order that is already paid', () => ordersPage([wireOrder(8, { status: 'success' }), wireOrder(7)])],
+      ['a number seen before', () => ordersPage([wireOrder(8, { trade_no: refNo(7) })])],
+      ['an old order under a new record', () => ordersPage([wireOrder(9), wireOrder(8, { trade_no: refNo(7) })])],
+      ['an old record under a new number', () => ordersPage([wireOrder(9), wireOrder(7, { trade_no: refNo(8) })])],
+      ['a new row that names no channel', () => ordersPage([wireOrder(9), wireOrder(8, { payment_method: '', payment_provider: '' }), wireOrder(7)])],
+      ['another page', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page: 2 })],
+      ['another page size', () => ordersPage([wireOrder(8), wireOrder(7)], 2, { page_size: 10 })],
+      ['a number too long to look up', () => ordersPage([wireOrder(8, { trade_no: `ref_${'8'.repeat(125)}` }), wireOrder(7)])],
+      ['a number that is cut short', () => ordersPage([wireOrder(8, { trade_no: refNo(8).slice(0, -1) }), wireOrder(7)])],
+      ['an unknown kind of number', () => ordersPage([wireOrder(8, { trade_no: 'USR8' }), wireOrder(7)])],
+      ['a failed read', () => failureResponse('busy', 500)],
+    ])('does not guess the order when it finds %s', async (_name, after) => {
+      const { result, fetchImpl } = await pay(ordersPage([wireOrder(7)]), after())
+      expect(result).toMatchObject({ kind: 'url', tradeNo: null })
+      expect(orderPosts(fetchImpl)).toEqual(['/api/user/stripe/pay'])
+    })
+  })
+
   it('bounds order queries and parses only known order fields', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)

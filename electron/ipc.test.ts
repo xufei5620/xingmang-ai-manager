@@ -8,7 +8,7 @@ import { mergeAppSettings, type AppSettings, type AppSettingsUpdate } from './ap
 import type { NativeConfigSaveResult } from './config-files'
 import type { ConnectionCheckResult } from './connection-check'
 import type { DiagnosticFixKind } from './diagnostic-fixes'
-import { NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
+import { createNewApiClient, NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import { ipcInvokeChannels, type AccountKeysPage } from './ipc-contract'
 import { ipcChannelPolicies } from './ipc-channel-policy'
@@ -4151,6 +4151,7 @@ describe('registerIpcHandlers', () => {
   it('keeps the downloaded update when the user chooses to let a tool finish installing', async () => {
     // 已知31：更新页带着 askIfInstalling 来，还有工具在装时先问一句，点了「继续安装」就这次不装，新版本留着。
     const updaterService = updaterStub()
+    vi.mocked(updaterService.getState).mockReturnValue({ ...updaterService.getState(), phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     const confirmUpdateInstall = vi.fn(async () => false)
     const { runtimeLog } = register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
     const install = electronMocks.handlers.get('update:install')!
@@ -4162,6 +4163,23 @@ describe('registerIpcHandlers', () => {
     confirmUpdateInstall.mockResolvedValueOnce(true)
     await expect(Promise.resolve(install(trustedEvent(), { askIfInstalling: true }))).resolves.toEqual({ accepted: true })
     expect(updaterService.install).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires a fresh confirmation when the classic window gets a replacement with the same version', async () => {
+    const updaterService = updaterStub()
+    const selected = { ...updaterService.getState(), phase: 'downloaded' as const, availableVersion: '1.0.1', downloadId: 1 }
+    vi.mocked(updaterService.getState).mockReturnValue(selected)
+    const confirmUpdateInstall = vi.fn(async () => {
+      vi.mocked(updaterService.getState).mockReturnValue({ ...selected, downloadId: 2 })
+      return true
+    })
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, undefined, { updaterService, confirmUpdateInstall })
+    const install = electronMocks.handlers.get('update:install')!
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true, postponed: true })
+    expect(updaterService.install).not.toHaveBeenCalled()
+    await expect(install(trustedEvent(), { askIfInstalling: true })).resolves.toEqual({ accepted: true })
+    expect(confirmUpdateInstall).toHaveBeenCalledTimes(2)
+    expect(updaterService.install).toHaveBeenCalledOnce()
   })
 
   it('installs without asking when the caller does not ask, as the required-update gate and the rollback UI do', async () => {
@@ -10740,6 +10758,49 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         cause: { message: '支付来源与支付地址不匹配' },
       })
       expect(paymentWindow.open).not.toHaveBeenCalled()
+    })
+
+    it('keeps the window closed for a Stripe top-up whose order is unknown', async () => {
+      const accountService = accountServiceStub()
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://checkout.stripe.com/c/pay/cs_test', tradeNo: null, expiresAt: null,
+      })
+      await expect(electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), {
+        amount: 10, paymentMethod: 'stripe',
+      })).rejects.toThrow('请先到「我的订单」核对这笔充值')
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+      expect(paymentWindow.open).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['opens the order it can name', {}, {}, true],
+      ['stops at a new row that names no channel', { payment_method: '', payment_provider: '' }, {}, false],
+      ['stops at another page', {}, { page: 2 }, false],
+      ['stops when a record changed its number', { id: 7 }, {}, false],
+    ])('runs a Stripe top-up through the real client and %s', async (_name, rowChange, pageChange, opens) => {
+      const row = (id: number) => ({
+        id, user_id: 42, amount: 10, money: 10, trade_no: `ref_${String(id).padStart(40, '0')}`, payment_method: 'stripe',
+        payment_provider: 'stripe', create_time: 1_700_000_000, complete_time: 0, status: 'pending',
+      })
+      const reply = (data: unknown) => new Response(JSON.stringify({ success: true, message: 'success', data }), {
+        headers: { 'content-type': 'application/json' },
+      })
+      const orders = (items: unknown[], change: object = {}) => reply({ page: 1, page_size: 100, total: items.length, items, ...change })
+      const answers = [
+        reply({ access_token: 'token', access_expires_at: '2099-01-01T00:00:00.000Z', user: { id: 42, username: 'tester', group: 'default', role: 1 } }),
+        orders([row(7)]), reply({ pay_link: 'https://checkout.stripe.com/c/pay/cs_test_1' }),
+        orders([{ ...row(8), ...rowChange }, ...('id' in rowChange ? [] : [row(7)])], pageChange),
+      ]
+      const client = createNewApiClient({ baseUrl: 'https://account.example.test', fetchImpl: async () => answers.shift()! })
+      await client.login({ username: 'tester', password: 'correct horse battery staple' })
+      const accountService = { ...accountServiceStub(), createTopupPayment: client.createTopupPayment }
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      const paying = electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), { amount: 10, paymentMethod: 'stripe' })
+      if (opens) await expect(paying).resolves.toMatchObject({ opened: true, tradeNo: row(8).trade_no })
+      else await expect(paying).rejects.toThrow('请先到「我的订单」核对这笔充值')
+      expect(answers).toEqual([])
+      expect(paymentWindow.openUrl).toHaveBeenCalledTimes(opens ? 1 : 0)
     })
 
     it.each([

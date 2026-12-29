@@ -867,6 +867,155 @@ export interface ChatConversationListPage {
   readonly hasMore: boolean
 }
 
+export interface ChatListProjectsInput {
+  /** 省略时合并当前账号下所有工具的对话，供搜索使用。 */
+  readonly providerId?: string
+  /** 只能接着同一次工具筛选翻页。 */
+  readonly cursor?: string
+  /** 默认 50 个项目，最多 200 个。 */
+  readonly limit?: number
+}
+
+export interface ChatProjectSummary {
+  /** 同一账号各工具共用的列表编号。不能用它打开目录或创建对话。 */
+  readonly projectId: string
+  readonly displayName: string
+  /** 仅在指定工具的一栏置顶，合并搜索仍按最近时间。 */
+  readonly pinned: boolean
+  readonly isDefaultWorkspace: boolean
+  readonly conversationCount: number
+  /** 筛选后最近一条对话的更新时间。 */
+  readonly updatedAt: string
+  /** 与 listConversations 的结果按编号关联，不按可能重名的显示名关联。 */
+  readonly conversationIds: readonly string[]
+}
+
+export interface ChatProjectListPage {
+  readonly items: readonly ChatProjectSummary[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+export type ChatUpdateProjectInput =
+  | { readonly projectId: string; readonly action: 'rename'; readonly displayName: string | null }
+  | { readonly projectId: string; readonly action: 'pin'; readonly providerId: string; readonly pinned: boolean }
+  | { readonly projectId: string; readonly action: 'remove'; readonly providerId: string }
+
+export function isChatProjectDisplayName(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 256 || /[\\/\x00-\x1f\x7f-\x9f\p{Bidi_Control}\u2028\u2029\ufffd\ud800-\udfff]/u.test(value)) return false
+  const name = value.trim()
+  return name.length > 0 && name.length <= 80 && !/^(?:[a-z]:|file:|\.{1,2}$)/i.test(name)
+    && !/\b(?:sk-|gh[pousr]_|AKIA|Bearer\s+)/i.test(name)
+}
+
+// Only the host and mock hold this state. Folder aliases are opaque group IDs,
+// never paths, grants, or permission to reopen an old native session elsewhere.
+export interface ChatProjectPreference {
+  displayName?: string
+  pinned?: string[]
+  removed?: Record<string, string[]>
+  linked?: { ids: string[]; displayName: string }
+}
+
+type ProjectMember = Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>
+
+export function groupChatProjects<T extends ProjectMember>(
+  records: readonly T[],
+  projectIdFor: (record: T) => string,
+  preferences: Readonly<Record<string, ChatProjectPreference>>,
+): Map<string, T[]> {
+  const links = new Map<string, string>()
+  for (const [id, settings] of Object.entries(preferences)) {
+    for (const linked of settings.linked?.ids ?? []) links.set(linked, id)
+  }
+  const groups = new Map<string, T[]>()
+  for (const record of records) {
+    const id = projectIdFor(record)
+    const projectId = links.get(id) ?? id
+    const group = groups.get(projectId)
+    if (group) group.push(record)
+    else groups.set(projectId, [record])
+  }
+  return groups
+}
+
+/** 移除记住当时的对话编号。旧对话收到回答、更新时间变化都不算新建。 */
+export function applyChatProjectUpdate(
+  preferences: Record<string, ChatProjectPreference>,
+  members: readonly ProjectMember[],
+  input: ChatUpdateProjectInput,
+): boolean {
+  if (!members.length) return false
+  const settings = preferences[input.projectId] ?? {}
+  if (input.action === 'rename') {
+    if (members[0].projectFolder.isDefaultWorkspace) return false
+    if (input.displayName === null) delete settings.displayName
+    else if (isChatProjectDisplayName(input.displayName)) settings.displayName = input.displayName.trim()
+    else return false
+  } else {
+    const { providerId } = input
+    const ids = members.filter(item => item.providerId === providerId).map(item => item.conversationId)
+    if (!ids.length) return false
+    const pins = new Set(settings.pinned)
+    if (input.action === 'remove') {
+      settings.removed = { ...settings.removed, [providerId]: ids }
+      pins.delete(providerId)
+    } else if (input.action === 'pin' && typeof input.pinned === 'boolean') {
+      // 旧版可能同时存了置顶和移除。置顶后即使再取消置顶，也不能恢复旧的移除记录。
+      if (settings.removed && (input.pinned || pins.has(providerId))) {
+        delete settings.removed[providerId]
+        if (!Object.keys(settings.removed).length) delete settings.removed
+      }
+      if (input.pinned) pins.add(providerId)
+      else pins.delete(providerId)
+    } else return false
+    if (pins.size) settings.pinned = [...pins]
+    else delete settings.pinned
+  }
+  if (Object.keys(settings).length) preferences[input.projectId] = settings
+  else delete preferences[input.projectId]
+  return true
+}
+
+/** 主程序和预览共用分页规则。先按工具隐藏整组、置顶，再分页。 */
+export function buildChatProjectPage<T extends ProjectMember>(
+  records: readonly T[],
+  { providerId, cursor, limit = 50 }: ChatListProjectsInput,
+  projectIdFor: (record: T) => string,
+  preferences: Readonly<Record<string, ChatProjectPreference>> = {},
+): ChatProjectListPage | null {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null
+  const filtered = records.filter(record => providerId === undefined || record.providerId === providerId)
+  const projects: ChatProjectSummary[] = []
+  for (const [projectId, group] of groupChatProjects(filtered, projectIdFor, preferences)) {
+    const settings = preferences[projectId]
+    const hidden = new Set<string>()
+    for (const [tool, ids] of Object.entries(settings?.removed ?? {})) {
+      if (settings?.pinned?.includes(tool)) continue
+      const removed = new Set(ids)
+      if (!group.some(item => item.providerId === tool && !removed.has(item.conversationId))) hidden.add(tool)
+    }
+    const visible = group.filter(item => !hidden.has(item.providerId))
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
+    if (!visible.length) continue
+    const { displayName, isDefaultWorkspace } = visible[0].projectFolder
+    projects.push({
+      projectId, isDefaultWorkspace,
+      displayName: isDefaultWorkspace ? '未选择文件夹' : settings?.displayName ?? settings?.linked?.displayName ?? displayName,
+      pinned: providerId !== undefined && !!settings?.pinned?.includes(providerId),
+      updatedAt: visible[0].updatedAt, conversationCount: visible.length, conversationIds: visible.map(item => item.conversationId),
+    })
+  }
+  projects.sort((a, b) => Number(b.pinned) - Number(a.pinned)
+    || Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationIds[0].localeCompare(a.conversationIds[0]))
+  const pageCursor = (item: ChatProjectSummary) => (providerId ?? 'all') + '.' + item.projectId
+  const start = cursor === undefined ? 0 : projects.findIndex(item => pageCursor(item) === cursor) + 1
+  if (cursor !== undefined && !start) return null
+  const items = projects.slice(start, start + limit)
+  const hasMore = start + items.length < projects.length
+  return { items, hasMore, nextCursor: hasMore ? pageCursor(items[items.length - 1]) : null }
+}
+
 export interface ChatCreateConversationInput {
   readonly providerId: string
   readonly billingSourceKind?: ChatBillingSourceKind
@@ -1047,6 +1196,8 @@ export type ChatForkToCliResult =
     }
 
 export type ChatDomainEvent =
+  /** 只通知重新读这一条所在的列表，不携带工具的会话编号、问题或回答。 */
+  | { readonly type: 'conversation-status-changed'; readonly sessionRevision: number; readonly conversationId: string }
   | { readonly type: 'providers-changed'; readonly sessionRevision: number; readonly snapshot: ChatProviderCatalogSnapshot }
   | { readonly type: 'default-provider-changed'; readonly sessionRevision: number; readonly snapshot: ChatDefaultProviderSnapshot }
   | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
@@ -1285,4 +1436,104 @@ export interface ChatDomainService {
   startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
   stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
+}
+
+export interface ChatStatusInput {
+  readonly providerId?: string
+  /** 只匹配标题、列表摘要和文件夹显示名，不打开对话正文。 */
+  readonly query?: string
+}
+
+export interface ChatMarkReadInput {
+  readonly conversationId: string
+  /** 从该条状态原样带回，重新登录后旧标记失效。 */
+  readonly readSessionId: string
+  /** 原样带回看到的那一版。期间又有回答时不清掉新提示。 */
+  readonly answeredAt: string | null
+}
+
+export interface ChatConversationStatus {
+  readonly conversationId: string
+  readonly readSessionId: string
+  readonly providerId: string
+  /** 只认该工具对这一条的占用证据。未知时不要显示占用标记。 */
+  readonly nativeState: 'open' | 'closed' | 'unknown'
+  /** 只打开应用首页不算能打开这条对话。 */
+  readonly canOpenInNativeApp: boolean
+  readonly readAt: string | null
+  readonly answeredAt: string | null
+  /** null 表示读不到，不能当作已读。 */
+  readonly unread: boolean | null
+}
+
+export interface ChatToolInstallation {
+  readonly providerId: string
+  /** null 表示没有可靠的检测结果。 */
+  readonly installed: boolean | null
+  readonly desktopInstalled: boolean | null
+}
+
+export interface ChatToolStatus extends ChatToolInstallation {
+  readonly attention: {
+    readonly conversationId: string
+    readonly kind: 'pending' | 'unfinished' | 'running'
+  } | null
+}
+
+export interface ChatStatusSnapshot {
+  readonly items: readonly ChatConversationStatus[]
+  /** 每家最急的一条不受搜索条件影响。 */
+  readonly tools: readonly ChatToolStatus[]
+}
+
+type StatusRecord = ChatConversationStatus & Pick<ChatConversationSummary,
+  'title' | 'updatedAt' | 'projectFolder' | 'lastMessagePreview' | 'runState' | 'lastStopReason' | 'hasPendingRequest'>
+
+/** 工具可以只报告结束，没有留下可以查看的回答。 */
+export function hasCompletedChatAnswer(message: ChatMessageRecord, changes?: ChatTurnFileChanges): boolean {
+  return message.role === 'assistant' && message.status === 'completed' && (
+    !!message.content.trim() || !!message.attachments?.length
+    || [message.fileChanges, changes].some(files => files?.turnId === message.turnId && files.items.length > 0)
+  )
+}
+
+function attentionKind(record: StatusRecord): NonNullable<ChatToolStatus['attention']>['kind'] | null {
+  if (record.hasPendingRequest || record.runState === 'awaiting-answer') return 'pending'
+  if (record.runState === 'running' || record.runState === 'stopping') return 'running'
+  if (record.runState === 'failed' || (record.lastStopReason && record.lastStopReason !== 'user-stopped')) return 'unfinished'
+  return null
+}
+
+/** 预览与主程序都从完整列表选出每家最急的一件，同级取最近的一条。 */
+export function buildChatStatus(
+  records: readonly StatusRecord[],
+  installations: readonly ChatToolInstallation[],
+  { providerId, query }: ChatStatusInput,
+): ChatStatusSnapshot {
+  const priority = { pending: 3, unfinished: 2, running: 1 }
+  const attention = new Map<string, NonNullable<ChatToolStatus['attention']>>()
+  const needle = query?.trim().toLowerCase()
+  const items: ChatConversationStatus[] = []
+  for (const record of [...records].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))) {
+    const { conversationId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread } = record
+    const kind = attentionKind(record)
+    const previous = attention.get(record.providerId)
+    if (kind && (!previous || priority[kind] > priority[previous.kind])) attention.set(record.providerId, { conversationId, kind })
+    if (providerId !== undefined && providerId !== record.providerId) continue
+    if (needle && ![record.title, record.lastMessagePreview, record.projectFolder.displayName]
+      .some(value => value?.toLowerCase().includes(needle))) continue
+    items.push({ conversationId, providerId: record.providerId, readSessionId, nativeState, canOpenInNativeApp, readAt, answeredAt, unread })
+  }
+  return { items, tools: installations.map(tool => ({ ...tool, attention: attention.get(tool.providerId) ?? null })) }
+}
+
+/** 只在主窗口提供项目和对话状态。内部托管的对话不进入这个列表。 */
+export interface ChatBridgeService extends ChatDomainService {
+  listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
+  getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
+  markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
+  /** 改名各工具共用，传 null 恢复文件夹名。移除只隐藏当前工具的项目，不删除对话。 */
+  updateProject(input: ChatUpdateProjectInput): Promise<UiResult<{ readonly updated: true }, ChatErrorCode>>
+  /** 只用系统选择框确认新目录。返回的临时选择可交给新对话，旧对话的目录和授权均不变。 */
+  reselectProjectFolder(input: { readonly projectId: string }): Promise<UiResult<ChatSelectProjectFolderResult, ChatErrorCode>>
 }

@@ -105,18 +105,19 @@ describe('updates domain', () => {
   it('installs only a finished download, and only after the unfinished work was confirmed', async () => {
     const early = createFixture({ phase: 'available', availableVersion: '1.0.1' })
     await expect(early.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
-    const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' }, false)
+    const refused = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 }, false)
     await refused.service.install()
     await settled()
+    expect(refused.confirm).toHaveBeenCalledOnce()
     expect(refused.updater.install).not.toHaveBeenCalled()
-    const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    const ready = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     await ready.service.install()
     await settled()
     expect(ready.updater.install).toHaveBeenCalledOnce()
   })
 
   it('asks once however often the restart is pressed, and asks again next time', async () => {
-    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     let answer: (confirmed: boolean) => void = () => undefined
     f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
     for (let press = 0; press < 12; press += 1) await expect(f.service.install()).resolves.toMatchObject({ ok: true })
@@ -132,15 +133,72 @@ describe('updates domain', () => {
   })
 
   it('does not install a version that replaced the one the customer was asked about', async () => {
-    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1' })
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
     let answer: (confirmed: boolean) => void = () => undefined
     f.confirm.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
     await f.service.install()
     f.push({ phase: 'not-available' })
-    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2 })
     answer(true)
     await settled()
     expect(f.updater.install).not.toHaveBeenCalled()
+  })
+
+  it('never installs after the settings domain was disposed during confirmation', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
+    f.confirm.mockImplementationOnce(async () => {
+      f.dispose?.()
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.confirm).toHaveBeenCalledOnce()
+    expect(f.updater.install).not.toHaveBeenCalled()
+  })
+
+  it.each(['1.0.1', '1.0.2'])('does not transfer a pending confirmation to another download of %s', async (version) => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', downloadId: 1 })
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ phase: 'downloaded', availableVersion: version, downloadId: 2 })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    await f.service.install()
+    await settled()
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    expect(f.updater.install).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a confirmation across an unrelated status change, but not a new minimum', async () => {
+    const selected = { phase: 'downloaded' as const, availableVersion: '1.0.1', downloadId: 1 }
+    const f = createFixture(selected)
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ ...selected, checkedAt: 'later' })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+    f.confirm.mockImplementationOnce(async () => {
+      f.push({ ...selected, requiredVersion: '1.0.2' })
+      return true
+    })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledOnce()
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.0.1' } }),
+    }))
+    await expect(f.service.install()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.confirm).toHaveBeenCalledTimes(2)
+    await f.service.check()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2', downloadId: 2, requiredVersion: '1.0.2' })
+    await f.service.install()
+    await settled()
+    expect(f.updater.install).toHaveBeenCalledTimes(2)
   })
 
   it('checks again before it downloads what has failed or was cancelled, and stops there when nothing newer is left', async () => {
@@ -168,6 +226,103 @@ describe('updates domain', () => {
     await f.service.download()
     expect(f.updater.download).toHaveBeenLastCalledWith({ ignoreDiskSpace: true })
   })
+
+  it.each([
+    { phase: 'available' },
+    { phase: 'available', diskShortfall: { neededBytes: 2, freeBytes: 1 } },
+    { phase: 'cancelled' },
+    { phase: 'error', failedStep: 'download', error: { code: 'x', message: '下载中断' } },
+    { phase: 'available', installMethod: 'system-installer', requiredVersion: null, availableBelowMinimum: true },
+  ] as const)('offers only a fresh check for a candidate below the minimum (%o)', async change => {
+    const outdated = { currentVersion: '1.1.0', availableVersion: '1.2.0', requiredVersion: '1.3.0', ...change }
+    const f = createFixture(outdated)
+    await expect(f.service.getState()).resolves.toMatchObject({
+      data: { state: { status: 'outdated', version: '1.2.0' }, required: Boolean(outdated.requiredVersion) },
+    })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    f.push({ phase: 'available', availableVersion: '1.3.0', requiredVersion: '1.3.0' })
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'available', version: '1.3.0' } }),
+    }))
+    await expect(f.service.download()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.download).toHaveBeenCalledExactlyOnceWith({ ignoreDiskSpace: false })
+  })
+
+  it('stops a retry if the check finds only an outdated system installer', async () => {
+    const f = createFixture({ phase: 'cancelled', availableVersion: '1.2.0' })
+    f.updater.check.mockResolvedValue(updateSnapshot({
+      phase: 'available', availableVersion: '1.2.0', requiredVersion: null, installMethod: 'system-installer', availableBelowMinimum: true,
+    }))
+    await f.service.download()
+    await settled()
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+    expect(f.updater.download).not.toHaveBeenCalled()
+  })
+
+  it('does not block a suggested rollback or replace a failed check with a stale offer', async () => {
+    const older = { availableVersion: '1.2.0', requiredVersion: '1.3.0' }
+    const f = createFixture({ ...older, phase: 'available', rollback: true })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { state: { status: 'available' } } })
+    await f.service.download()
+    expect(f.updater.download).toHaveBeenCalledOnce()
+    f.push({ ...older, phase: 'error', failedStep: 'check', error: { code: 'x', message: '检查失败' } })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { state: { status: 'check-failed' } } })
+  })
+
+  it('refuses a download when checking a saved update finds a newer but still insufficient version', async () => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.1.0', requiredVersion: '1.3.0' })
+    await f.service.check()
+    f.push({ phase: 'available', availableVersion: '1.2.0', requiredVersion: '1.3.0' })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
+    expect(f.updater.download).not.toHaveBeenCalled()
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0' } }),
+    }))
+  })
+
+  it('does not claim that a check started after the system failed to prepare an outdated update', async () => {
+    const f = createFixture({
+      phase: 'downloaded', availableVersion: '1.2.0', requiredVersion: '1.3.0', installHandoffLocked: true,
+      failedStep: 'install', error: { code: 'x', message: '准备失败，请重新安装' },
+    })
+    await expect(f.service.check()).resolves.toMatchObject({
+      ok: false, error: { code: 'NOT_READY', customerMessage: expect.stringMatching(/完全退出星芒.*重新打开/) },
+    })
+    expect(f.updater.check).not.toHaveBeenCalled()
+  })
+
+  it('waits during handoff and explains how to recover after a failed handoff blocks a fresh check', async () => {
+    const saved = { phase: 'downloaded' as const, availableVersion: '1.2.0', requiredVersion: '1.3.0', downloadId: 1 }
+    const f = createFixture({ ...saved, installHandoffLocked: true })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: {
+      state: { status: 'outdated', blockedMessage: expect.stringMatching(/等待/) },
+    } })
+    await expect(f.service.check()).resolves.toMatchObject({
+      ok: false, error: { code: 'NOT_READY', customerMessage: expect.not.stringMatching(/退出|重新打开/) },
+    })
+    f.push({ ...saved, installHandoffLocked: true, failedStep: 'install', error: { code: 'x', message: '准备失败，请重新安装' } })
+    const recovery = expect.stringMatching(/完全退出星芒.*重新打开/)
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0', blockedMessage: recovery } }),
+    }))
+    for (const run of [f.service.check, f.service.download, f.service.install]) {
+      await expect(run()).resolves.toMatchObject({ ok: false, error: { code: 'NOT_READY', customerMessage: recovery } })
+    }
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    f.push(saved)
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ state: { status: 'outdated', version: '1.2.0' } }),
+    }))
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+  })
 })
 
 describe('update snapshot', () => {
@@ -177,6 +332,21 @@ describe('update snapshot', () => {
     const required = buildUiUpdateSnapshot(updateSnapshot({ requiredVersion: '1.0.1', rollbackRecordUnreadable: true }))
     expect(required.pausedAfterRollback).toBeFalsy()
     expect(required.rollbackRecordUnreadable).toBeFalsy()
+  })
+
+  it.each(['win32', 'darwin', 'linux'] as const)('offers a recheck for a download below the minimum on %s', (platform) => {
+    const saved = updateSnapshot({
+      phase: 'downloaded', availableVersion: '1.1.0', downloadedBelowMinimum: true,
+      requiredVersion: platform === 'linux' ? null : '1.2.0',
+      installMethod: platform === 'linux' ? 'system-installer' : null,
+    })
+    const blocked = buildUiUpdateSnapshot(saved, platform)
+    expect(blocked.required).toBe(platform !== 'linux')
+    expect(blocked.state).toEqual({ status: 'outdated', version: '1.1.0' })
+    expect(buildUiUpdateSnapshot({ ...saved, checkingMinimumVersion: true }, platform).state.status).toBe('checking')
+    expect(buildUiUpdateSnapshot({
+      ...saved, failedStep: 'install', error: { code: 'UPDATE_BELOW_MINIMUM', message: '请重新检查更新。' },
+    }, platform).state).toEqual(blocked.state)
   })
 
   it.each([

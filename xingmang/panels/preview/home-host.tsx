@@ -1,11 +1,15 @@
 import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
-import type { ChatConversationDetail, ChatDraft, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput } from '../../core/index'
+import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
+import type { ChatConversationDetail, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
+import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
+import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
 import type { XingmangUiBridgeApi } from '../host/bridge'
 import type { HostPage } from '../host/pages/define'
+import type { ToolConversation } from '../pages/tool-column/types'
 
 // 用真的 HostApp、首页和对话页，主程序那一边是假的：叫过哪些事都记在 `calls` 里。
 declare global {
@@ -20,8 +24,15 @@ declare global {
       refuseSkills: boolean
       /** 发送时主程序说没发出去。 */
       refuseSend: boolean
+      /** 新建对话时主程序先不回话，叫它才回。 */
+      holdCreate: boolean
+      releaseCreate(): void
       /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
       holdSend: boolean
+      /** 这个名字的文件夹在电脑上被移走了，里面的旧对话发不出去。 */
+      goneFolder: string | null
+      /** 读一个工具的对话名单时主程序说读不出来。地址里写 `lists=refused` 就一打开就是这样。 */
+      refuseLists: boolean
       signIn(userId: number): void
       setCodexInstalled(installed: boolean): void
     }
@@ -50,15 +61,64 @@ function writeStored(key: string, value: unknown) {
 
 let person = readStored<number | null>('person', 7)
 let revision = 1
-let conversations = loadConversations()
+
+const sampleProviders: Readonly<Record<SampleToolId, string>> = { codex: 'codex', 'claude-code': 'claude', deepseek: 'dsh' }
+
+function toSampleConversation(providerId: string, { id, title, status, updatedAt, projectName }: ToolConversation, pinned: boolean): ChatConversationDetail {
+  const stopped = { running: 'running', waiting: 'awaiting-answer', failed: 'failed' } as const
+  return createFakeConversation(`${providerId}-${id}`, {
+    providerId, title, pinned,
+    // 示例里的时间是某一天的，挪到现在。
+    updatedAt: new Date(Date.parse(updatedAt) + Date.now() - toolNow.getTime()).toISOString(),
+    runState: status ? stopped[status] : 'idle',
+    projectFolder: projectName === undefined ? { folderId: `workspace-${id}`, displayName: '默认工作区', isDefaultWorkspace: true } : { folderId: `folder-${id}`, displayName: projectName, isDefaultWorkspace: false },
+    messages: [createFakeMessage(`ask-${id}`, `turn-${id}`, 'user', title), createFakeMessage(`answer-${id}`, `turn-${id}`, 'assistant', '已完成')],
+    ...(status === 'waiting' ? { hasPendingRequest: true, pendingRequestKind: 'question' as const } : {}),
+  })
+}
+
+/** 地址里写 `talks=sample` 时，一打开就有几个工具、十来个项目的对话。 */
+function loadSamples(): Array<[string, ChatConversationDetail]> {
+  if (new URLSearchParams(location.search).get('talks') !== 'sample') return []
+  const tools = Object.keys(sampleTalks) as SampleToolId[]
+  return tools.flatMap((tool) => {
+    const { pinned, projects } = sampleTalks[tool]
+    const details = [...pinned.map((each) => toSampleConversation(sampleProviders[tool], each, true)), ...projects.flatMap(({ conversations: talks }) => talks.map((each) => toSampleConversation(sampleProviders[tool], each, false)))]
+    return details.map((detail) => [detail.conversationId, detail] as [string, ChatConversationDetail])
+  })
+}
 
 function loadConversations() {
-  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, []))
+  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, loadSamples()))
+}
+
+let conversations = loadConversations()
+
+function projectIdOf({ projectFolder }: Pick<ChatConversationSummary, 'projectFolder'>): string {
+  return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`
+}
+
+function readProjectSettings() {
+  return readStored<Record<string, ChatProjectPreference>>(`projects:${person}`, {})
+}
+
+/** 选文件夹的窗口里选中的那个，每次都是新的一次选择。 */
+function chooseFolder(displayName: string) {
+  return { folderId: `folder-${displayName}`, displayName, isDefaultWorkspace: false }
 }
 
 function keepConversation(detail: ChatConversationDetail) {
   conversations.set(detail.conversationId, detail)
   writeStored(`conversations:${person}`, [...conversations])
+}
+
+function changeConversation(id: string, change: Partial<ChatConversationDetail>) {
+  const detail = conversations.get(id)
+  if (!detail) return refused('CONVERSATION_NOT_FOUND', '对话已关闭，请重新打开。')
+  const changed = { ...detail, ...change }
+  keepConversation(changed)
+  fake.emit.chat({ type: 'conversation-updated', sessionRevision: revision, conversation: changed })
+  return ok(changed)
 }
 
 function changePerson(next: number | null) {
@@ -67,6 +127,7 @@ function changePerson(next: number | null) {
   writeStored('person', person)
   conversations = loadConversations()
   fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId: person, revision }) })
+  if (person !== null) fake.emit.chat({ type: 'account-scope-reset', sessionRevision: revision, lease: { siteId: 'xm', userId: person, sessionRevision: revision } })
 }
 
 function listProviders(codexInstalled: boolean): ChatProviderOption[] {
@@ -99,17 +160,63 @@ const fake = createFakeBridge({
     listProviders: async () => ok(catalog),
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
     setDefaultProvider: async () => ok({}),
-    listConversations: async () => ok({ items: [...conversations.values()], nextCursor: null }),
-    selectProjectFolder: async () => ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } }),
+    async listConversations({ providerId }: { readonly providerId?: string } = {}) {
+      calls.push(['list', { providerId }])
+      if (providerId !== undefined && window.homeHost.refuseLists) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话列表读不出来')
+      const items = [...conversations.values()].filter((detail) => providerId === undefined || detail.providerId === providerId)
+      return ok({ items: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), nextCursor: null })
+    },
+    listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings())),
+    async updateProject(input: ChatUpdateProjectInput) {
+      calls.push(['project', input])
+      const settings = readProjectSettings()
+      const members = groupChatProjects([...conversations.values()], projectIdOf, settings).get(input.projectId)
+      if (!members || !applyChatProjectUpdate(settings, members, input)) return refused('INVALID_INPUT', '操作未完成，请重试。')
+      writeStored(`projects:${person}`, settings)
+      return ok({ updated: true as const })
+    },
+    async reselectProjectFolder(input: { readonly projectId: string }) {
+      calls.push(['reselect', input])
+      const settings = readProjectSettings()
+      // 跟主程序一样只认真的项目，没选过文件夹的那一组不算。
+      const members = groupChatProjects([...conversations.values()], projectIdOf, settings).get(input.projectId)
+      if (!members || members[0].projectFolder.isDefaultWorkspace) return refused('INVALID_INPUT', '操作未完成，请重试。')
+      const folder = chooseFolder('进货表整理（新）')
+      settings[input.projectId] = { ...settings[input.projectId], linked: { ids: [projectIdOf({ projectFolder: folder })], displayName: folder.displayName } }
+      writeStored(`projects:${person}`, settings)
+      return ok({ canceled: false, folder })
+    },
+    async updateConversation({ conversationId, ...change }: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean }) {
+      calls.push(['update', { conversationId, ...change }])
+      return changeConversation(conversationId, change)
+    },
+    async removeConversation({ conversationId }: { readonly conversationId: string }) {
+      calls.push(['remove', { conversationId }])
+      conversations.delete(conversationId)
+      writeStored(`conversations:${person}`, [...conversations])
+      fake.emit.chat({ type: 'conversation-removed', sessionRevision: revision, conversationId })
+      return ok({ removed: true })
+    },
+    async selectProjectFolder() {
+      calls.push(['select-folder', {}])
+      return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
+    },
     async openProjectFolder(input: { readonly folderId: string }) {
       calls.push(['open-folder', input])
       const { folderProblem } = window.homeHost
       return folderProblem === null ? ok({ opened: true }) : refused('PROJECT_FOLDER_NOT_FOUND', folderProblem)
     },
-    async createConversation(input: { readonly providerId: string }) {
+    async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string }) {
       calls.push(['create', input])
-      const detail = createFakeConversation(`chat-${conversations.size + 1}`, { providerId: input.providerId, title: '新对话' })
+      if (window.homeHost.holdCreate) await new Promise<void>((resolve) => { window.homeHost.releaseCreate = resolve })
+      const { providerId, title = '新对话', projectFolderId } = input
+      const now = new Date().toISOString()
+      const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
+        providerId, title, createdAt: now, updatedAt: now,
+        ...(projectFolderId === undefined ? {} : { projectFolder: { folderId: projectFolderId, displayName: projectFolderId.startsWith('folder-1') ? '网店' : projectFolderId.slice('folder-'.length), isDefaultWorkspace: false } }),
+      })
       keepConversation(detail)
+      fake.emit.chat({ type: 'conversation-created', sessionRevision: revision, conversation: detail })
       return ok(detail)
     },
     getConversation: async ({ conversationId }: { conversationId: string }) => ok(conversations.get(conversationId)),
@@ -126,7 +233,9 @@ const fake = createFakeBridge({
     async sendMessage(input: ChatSendMessageInput) {
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
-      if (window.homeHost.refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
+      const { goneFolder, refuseSend } = window.homeHost
+      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
+      if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
       return answer(input)
     },
@@ -138,6 +247,17 @@ const skills = {
     calls.push(['skills', input])
     const installed = window.homeHost.skills
     return installed === null ? refused('FAILED', '技能没有读到，请稍后重试') : ok({ skills: installed })
+  },
+  subscribe: () => () => undefined,
+}
+
+/** 这台电脑上装着 Codex 桌面端，别的原版都没装。 */
+const agentsSnapshot = { accountLabel: '当前账号', tools: [{ id: 'codex-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null } }] } as unknown as AgentsSnapshot
+const agents = {
+  getSnapshot: async () => ok(agentsSnapshot),
+  async launch(input: { readonly toolId: AgentToolId }) {
+    calls.push(['launch', input])
+    return ok({ accepted: true })
   },
   subscribe: () => () => undefined,
 }
@@ -156,7 +276,11 @@ window.homeHost = {
   folderProblem: null,
   refuseSkills: false,
   refuseSend: false,
+  holdCreate: false,
+  releaseCreate: () => undefined,
   holdSend: false,
+  goneFolder: null,
+  refuseLists: new URLSearchParams(location.search).get('lists') === 'refused',
   signIn: changePerson,
   setCodexInstalled(installed) {
     catalog = createFakeCatalog(listProviders(installed), 'dsh')
@@ -166,7 +290,7 @@ window.homeHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['skills'], failed: [] }), forSession: () => ({ skills }) },
+  domains: { list: async () => ok({ ready: ['skills', 'agents'], failed: [] }), forSession: () => ({ skills, agents }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={[examplePage('skills', '技能插件页'), examplePage('agents', 'AI 智能体页')]} />)

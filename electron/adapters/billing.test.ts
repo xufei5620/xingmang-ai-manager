@@ -395,7 +395,7 @@ describe('billing adapter in an account-scoped host', () => {
   it('honors hidden methods, disabled methods, the stricter minimum and plan existence before ordering', async () => {
     const { service, info, client } = fixture()
     await service.subscription.listPlans()
-    for (const paymentMethod of ['disabled', 'stripe', 'unknown']) {
+    for (const paymentMethod of ['disabled', 'unknown']) {
       expect(await service.topup.createTopupPayment({ ...topup, paymentMethod }))
         .toMatchObject({ error: { code: 'PAYMENT_METHOD_UNAVAILABLE' } })
     }
@@ -412,6 +412,37 @@ describe('billing adapter in an account-scoped host', () => {
       .toMatchObject({ error: { code: 'PAYMENT_METHOD_UNAVAILABLE' } })
     expect(client.createTopupPayment).not.toHaveBeenCalled()
     expect(client.createSubscriptionPayment).not.toHaveBeenCalled()
+  })
+
+  it('opens a Stripe top-up without comparing it to the price quoted for the other channels', async () => {
+    const { service, client, window } = fixture()
+    await service.topup.getTopupInfo()
+    await service.topup.quoteTopupAmount({ amount: topup.amount })
+    client.quoteTopupAmount.mockClear()
+    expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' })).toMatchObject({ ok: true, data: { tradeNo: 'order-1' } })
+    expect(client.quoteTopupAmount).not.toHaveBeenCalled()
+    expect(window.openUrl).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the Stripe page closed when its order could not be identified', async () => {
+    const { service, client, window } = fixture()
+    client.createTopupPayment.mockResolvedValueOnce({ ...checkout, tradeNo: null })
+    expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' })).toMatchObject({
+      ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED', customerMessage: '付款页没有打开，请先到「订单发票」核对这笔充值。没核对就换别的方式再付，可能会重复付款。' },
+    })
+    expect(client.createTopupPayment).toHaveBeenCalledTimes(1)
+    expect(window.openUrl).not.toHaveBeenCalled()
+  })
+
+  it('refuses Stripe top-ups for a hidden method and for the other account service', async () => {
+    const hidden = fixture()
+    hidden.state.hidden = ['stripe']
+    const other = fixture('solov-api')
+    for (const { service, client } of [hidden, other]) {
+      expect(await service.topup.createTopupPayment({ ...topup, paymentMethod: 'stripe' }))
+        .toMatchObject({ error: { code: 'PAYMENT_METHOD_UNAVAILABLE' } })
+      expect(client.createTopupPayment).not.toHaveBeenCalled()
+    }
   })
 
   it.each(['discount', 'multiplier', 'threshold', 'price'] as const)('requires a new confirmation if the final top-up check changes the %s', async (change) => {

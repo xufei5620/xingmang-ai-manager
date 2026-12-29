@@ -6,6 +6,7 @@ import { cleanCommandOutput, redactCommandText } from './command-runner'
 import { readReportIdentityNames } from './diagnostic-bundle/identity'
 import { canIncludeLogMessage, createBundleRedactor, redactReportText, ReportPrivacyError, type BundleRedactor, type BundleRedactionContext } from './diagnostic-bundle/redactor'
 import { isRecord } from './input-guards'
+import { installedPackageSite } from './installed-package-site'
 import { credentialArgumentValues, isSensitiveFieldName, maskEmailAddresses } from './redaction-patterns'
 import { drainStartupFailures, redactHomeDirectory, STARTUP_LOG_FILE_NAME } from './startup-log'
 import { cutAtBreak, redactWrappedSecrets } from './wrapped-secrets'
@@ -90,9 +91,14 @@ type FeedbackRedaction = (cachedOnly?: boolean) => Pick<BundleRedactionContext, 
 
 /** 反馈、经典日志列表和恢复页共用。服务还没接好时，仍要遮住本机身份、目录和可识别的凭据。 */
 export function createRuntimeFeedbackRedactor(context?: ReturnType<FeedbackRedaction>, secrets = context?.secrets): BundleRedactor {
+  return createLogRedactor(context, installedPackageSite, secrets)
+}
+
+// 原始日志按原来的规则落盘。读出后才按此刻安装的包决定哪些字能展示。
+function createLogRedactor(context?: ReturnType<FeedbackRedaction>, packageSite?: BundleRedactionContext['packageSite'], secrets = context?.secrets): BundleRedactor {
   const roots = context ?? defaultProviderConfigRoots()
   return createBundleRedactor({
-    userHome: roots.userHome, codexHome: roots.codexHome, identityNames: readReportIdentityNames(), secrets: secrets ?? [], classic: true,
+    userHome: roots.userHome, codexHome: roots.codexHome, identityNames: readReportIdentityNames(), secrets: secrets ?? [], classic: true, packageSite,
   })
 }
 
@@ -210,7 +216,7 @@ function diagnosticMessage(value: string): string {
 
 // 读旧日志时把需要缩短的字段留到快照阶段，再按该次请求的值保护。写入期间只用内存，
 // 绝不触发配置读取（读取失败本身会写日志）。同一条记录的各字段共用一份上下文。
-function createLogText(getRedactor: () => BundleRedactor = createRuntimeFeedbackRedactor, defer?: () => void): LogText {
+function createLogText(getRedactor: () => BundleRedactor = createLogRedactor, defer?: () => void): LogText {
   let redactor: BundleRedactor | undefined
   return (value, limit = MAX_TEXT_LENGTH) => {
     if (value.length <= limit && !value.endsWith(truncated)) {
@@ -534,7 +540,7 @@ export class RuntimeLogStore {
   }
 
   private localLogText(): LogText {
-    return createLogText(() => createRuntimeFeedbackRedactor(this.cachedRedaction?.()))
+    return createLogText(() => createLogRedactor(this.cachedRedaction?.()))
   }
 
   private feedbackContext(cachedOnly: boolean): ReturnType<FeedbackRedaction> | undefined {

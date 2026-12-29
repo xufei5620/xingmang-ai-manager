@@ -447,6 +447,27 @@ describe.runIf(process.platform !== 'win32')('launching a Linux terminal', () =>
     }
   }
 
+  it.each([0, 1])('checks permission after writing the launcher and stops after %i allowed spawns', async (allowedSpawns) => {
+    const base = temporaryDirectory('xingmang-linux-launch-cancel-')
+    let spawns = 0
+    const canLaunch = () => {
+      const [directory] = fs.readdirSync(base)
+      expect(fs.existsSync(path.join(base, directory, 'launch.sh'))).toBe(true)
+      return spawns < allowedSpawns
+    }
+
+    await expect(launchLinuxTerminal({ ...plan(base), canLaunch }, {
+      findTerminals: () => candidates,
+      launcherBaseDirectories: () => [base],
+      spawnTerminal: () => {
+        spawns++
+        return fakeProcess({ spawnError: 'ENOENT' })
+      },
+    })).rejects.toThrow('已取消')
+    expect(spawns).toBe(allowedSpawns)
+    expect(fs.readdirSync(base)).toEqual([])
+  })
+
   it('moves on when a terminal cannot start or fails, and succeeds once one runs the launcher', async () => {
     const base = temporaryDirectory('xingmang-linux-launch-')
     const calls: { executable: string; args: readonly string[] }[] = []

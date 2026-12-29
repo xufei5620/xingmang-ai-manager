@@ -2,6 +2,7 @@
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { BrowserWindow } from 'electron'
 import { openSubscriptionCheckout, openTopupCheckout } from '../../billing-checkout'
+import { buildUnidentifiedOrderMessage } from '../../billing-rejection'
 import { toCustomerPaymentError } from '../../payment-window'
 import { invoicePortalOpenFailedMessage } from '../../invoice-portal-window'
 import { assertPaymentMethodShown, subscriptionPaymentType, withoutHiddenPaymentMethods } from '../../payment-methods-off'
@@ -68,7 +69,11 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
     return createAndOpenPayment(
       parsed.paymentMethod,
       () => accountService.createTopupPayment(parsed),
-      (checkout) => openTopupCheckout(checkout, options.paymentWindow, parent),
+      async (checkout) => {
+        // 没有单号就查不了到没到账，打开了客户可能付两次。
+        if (parsed.paymentMethod === 'stripe' && !checkout.tradeNo) throw new Error(buildUnidentifiedOrderMessage('我的订单'))
+        return openTopupCheckout(checkout, options.paymentWindow, parent)
+      },
     )
   })
   registerTrustedHandler('account:close-payment-window', () => {

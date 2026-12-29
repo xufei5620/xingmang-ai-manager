@@ -130,6 +130,120 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     }
   })
 
+  it('does not mark a preview answer read without its original login', async () => {
+    const { chat } = createMockUiBackend()
+    const status = await chat.getConversationStatus({ providerId: 'codex' })
+    if (!status.ok) throw new Error(status.error.code)
+    const { conversationId, answeredAt, readSessionId } = status.data.items[0]
+    expect(readSessionId).toBeTruthy()
+    expect(await chat.markConversationRead({ conversationId, answeredAt, readSessionId: 'old-session' }))
+      .toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await chat.markConversationRead({ conversationId, answeredAt, readSessionId })).toMatchObject({ data: { marked: true } })
+  })
+
+  it('keeps preview read receipts tied to the displayed answer and account', async () => {
+    let clock = '2026-12-28T01:00:00.000Z'
+    const backend = createMockUiBackend({ now: () => new Date(clock), turnStepDelayMs: 1000 })
+    const { chat } = backend
+    const conversationId = 'conv-ready-codex'
+    const events: ChatDomainEvent[] = []
+    chat.subscribe(event => {
+      if (event.type === 'conversation-status-changed') events.push(event)
+    })
+    async function current() {
+      const result = await chat.getConversationStatus({ providerId: 'codex' })
+      if (!result.ok) throw new Error(result.error.code)
+      return result.data.items[0]
+    }
+    expect(await current()).toMatchObject({ nativeState: 'unknown', canOpenInNativeApp: false, unread: false })
+    const send = () => chat.sendMessage({ conversationId, clientRequestId: randomUUID(), text: '检查清单' })
+    expect(await send()).toMatchObject({ data: { accepted: true } })
+    expect(await current()).toMatchObject({ nativeState: 'closed', answeredAt: null, unread: false })
+    clock = '2026-12-28T01:01:00.000Z'
+    await backend.flushTurns()
+    const first = { conversationId, answeredAt: clock, readSessionId: (await current()).readSessionId }
+    expect(await current()).toEqual({
+      ...first, providerId: 'codex', nativeState: 'unknown', canOpenInNativeApp: true, readAt: null, unread: true,
+    })
+    expect(await chat.openInNativeApp({ conversationId })).toMatchObject({ data: { opened: true } })
+    expect(await chat.markConversationRead(first)).toMatchObject({ data: { marked: true } })
+    expect(events).toEqual([{ type: 'conversation-status-changed', conversationId, sessionRevision: backend.getSessionRevision() }])
+    expect(await current()).toMatchObject({ readAt: clock, unread: false })
+    events.length = 0
+    expect(await send()).toMatchObject({ data: { accepted: true } })
+    expect(await current()).toMatchObject({ ...first, canOpenInNativeApp: false, unread: false })
+    clock = '2026-12-28T01:02:00.000Z'
+    await backend.flushTurns()
+    expect(await chat.markConversationRead(first)).toMatchObject({ data: { marked: false } })
+    expect(await current()).toMatchObject({ answeredAt: clock, readAt: first.answeredAt, unread: true })
+    backend.setPlatform('linux')
+    expect(await current()).toMatchObject({ canOpenInNativeApp: false })
+    backend.setSiteId('api')
+    expect(await chat.markConversationRead({ ...first, answeredAt: clock })).toMatchObject({ error: { code: 'ACCOUNT_SWITCHED' } })
+    expect((await current()).conversationId).not.toBe(conversationId)
+    expect(await current()).toMatchObject({ answeredAt: null, readAt: null, unread: false })
+    expect(events).toEqual([])
+  })
+
+  it('uses only completed preview answers, and distinguishes two replies in the same clock tick', async () => {
+    const createdAt = '2026-12-28T08:12:13.000Z'
+    const backend = createMockUiBackend({ now: () => new Date(createdAt) })
+    const { chat } = backend
+    const conversationId = 'conv-ready-claude'
+    const reply = { messageId: 'm1', turnId: 't1', role: 'assistant', content: '会议摘要', createdAt, status: 'completed' } as const
+    backend.mockChat.seedMessagesAndFileChanges(conversationId, [
+      reply,
+      { ...reply, messageId: 'm2', turnId: 't2', status: 'stopped', createdAt: '2026-12-28T09:00:00.000Z' },
+    ])
+    const result = await chat.getConversationStatus({ providerId: 'claude' })
+    if (!result.ok) throw new Error(result.error.code)
+    const previous = { conversationId, answeredAt: createdAt, readSessionId: result.data.items[0].readSessionId }
+    expect(await chat.markConversationRead(previous)).toMatchObject({ data: { marked: true } })
+    const sent = await chat.sendMessage({ conversationId, clientRequestId: randomUUID(), text: '新一轮总结' })
+    expect(sent).toMatchObject({ data: { accepted: true } })
+    await backend.flushTurns()
+    expect(await chat.markConversationRead(previous)).toMatchObject({ data: { marked: false } })
+    const latest = await chat.getConversationStatus({ query: '新一轮总结' })
+    expect(latest.ok && latest.data.items).toEqual([
+      expect.objectContaining({ conversationId, canOpenInNativeApp: false, unread: true }),
+    ])
+    const older = await chat.getConversationStatus({ query: '会议摘要' })
+    expect(older.ok && older.data.items).toEqual([])
+  })
+
+  it('rejects invalid preview status requests and keeps tool attention independent of filtering', async () => {
+    const { chat } = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const result = await chat.getConversationStatus({ providerId: 'dsh', query: '不匹配' })
+    if (!result.ok) throw new Error(result.error.code)
+    expect(result.data.items).toEqual([])
+    expect(result.data.tools.find(tool => tool.providerId === 'claude')).toMatchObject({
+      installed: true, desktopInstalled: true, attention: { kind: 'pending', conversationId: 'conv-await-permission' },
+    })
+    const missing = await createMockUiBackend({ scenario: 'tool-not-installed' }).chat.getConversationStatus()
+    expect(missing.ok && missing.data.tools).toMatchObject([
+      { providerId: 'codex', installed: false, desktopInstalled: false },
+      { providerId: 'claude', installed: false, desktopInstalled: false },
+      { providerId: 'dsh', installed: false, desktopInstalled: null },
+    ])
+    const unknown = await createMockUiBackend({ scenario: 'no-deepseek', platform: 'linux' }).chat.getConversationStatus()
+    expect(unknown.ok && unknown.data.tools).toMatchObject([
+      { providerId: 'codex', installed: true, desktopInstalled: null },
+      { providerId: 'claude', installed: true, desktopInstalled: null },
+      { providerId: 'dsh', installed: null, desktopInstalled: null },
+    ])
+    expect(await chat.getConversationStatus({ providerId: 'grok' })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
+    for (const query of ['\n', 'a'.repeat(201)]) {
+      expect(await chat.getConversationStatus({ query })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+    for (const input of [
+      { conversationId: '../bad', answeredAt: null },
+      { conversationId: 'conv-await-permission', answeredAt: '2026-02-29T10:00:00.000Z' },
+      { conversationId: 'conv-await-permission', answeredAt: null, userId: 7 },
+    ]) {
+      expect(await chat.markConversationRead({ ...input, readSessionId: 'login-1' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+  })
+
   it('2620-1: supports global defaultProvider read/write, catalog sync, view-scoped fallback, and missing provider notices', async () => {
     const backend = createMockUiBackend({ scenario: 'ready' })
     const events: ChatDomainEvent[] = []
@@ -581,7 +695,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.coding).map((m) => `coding.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(140)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(145)
     expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)

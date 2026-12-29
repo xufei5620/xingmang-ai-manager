@@ -467,6 +467,10 @@ Playwright 的 `ElectronApplication.evaluate` 报这句（V8 原话 `Promise was
 - 仓库现在的 Electron 45.7.0 带的是 V8 15.6（`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`；45.4.1 时 12-01 验过一次，升到 45.7.0 后 12-16 再验，还是 15.6）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
 - 画面用例走的是 Playwright 自带的 Chromium，跟 Electron 不是一个版本：12-28 还是 151（V8 15.1），照样会丢。`page.evaluate` 里叫假主程序发事件的，换一轮任务再回话，写法见 `e2e/panels/tool-install.mjs` 的 `inOwnTask`（页面有内容安全策略，`mainProcessCallInOwnTask` 用不了）。
 
+### `page.waitForFunction` 不等 async 判断
+
+Playwright（12-29 读过 1.62.0 的代码）只看判断函数当场返回的东西，不等 Promise。传 async 函数进去，拿到的 Promise 永远算真，这一步等于没有，后面的动作就看机器快慢碰运气。要等的状态让假服务同步给出来（`e2e/panels/host-settings.mjs` 的 `fakeHost.settings()`），或者在外面自己轮询 `page.evaluate`。`scripts/verify-e2e-waits.test.cjs` 守着。
+
 ### 红过一次、没查清的一条
 
 `src/renderer-v2/ui/browser-check.mjs`「Toast keeps three unique items and expires」（10-06，Windows 浏览器第 1 片，PR #915 的 CI 上）：提示条 2.4 秒该消失，用例等 4 秒没等到；当时量过没被鼠标压住，重跑过了。账里没有它（12-01 用 `npm run ci:rerun-ledger -- "Toast keeps three"` 查的），用例现在还是真等 4 秒。再红就照记账规矩办；要改的话方向是用 Playwright 的 `page.clock` 拨时钟，不靠真等。

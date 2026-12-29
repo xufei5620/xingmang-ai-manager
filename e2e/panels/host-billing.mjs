@@ -42,7 +42,11 @@ function installFakeBridge() {
     orders[1] = { ...orders[1], paidCurrency: null }
   }
   const request = (index, change = {}) => ({ requestId: `req-${index}`, recordId: `r-${index}`, occurredAt: new Date(Date.now() - index * 60_000).toISOString(), sourceId: 'codex', origin: 'unmatched', conversationId: null, conversationTitle: null, keyName: null, model: 'gpt-demo', billing: { kind: 'balance' }, outcome: 'completed', amount: 0.5, inputTokens: 10, outputTokens: 20, cachedTokens: 0, imageCount: null, firstResponseMs: 100, durationMs: 1000, reasoningEffort: null, ...change })
-  const usagePage = (query) => ({ page: query.page, pageSize: query.pageSize, total: 2, totalAmount: 1, conversationCount: null, requestCount: 2, imageCount: 0, dayTotals: [], coveredFrom: null, requests: [request(0), request(1, { billing: { kind: 'unknown' } })] })
+  const usageRows = [request(0), request(1, { billing: { kind: 'unknown' } })]
+  const usagePage = ({ page, pageSize, search }) => {
+    const rows = search ? usageRows.filter((row) => row.requestId === search) : usageRows
+    return { page, pageSize, total: rows.length, totalAmount: rows.length / 2, conversationCount: null, requestCount: rows.length, imageCount: 0, dayTotals: [], coveredFrom: null, requests: rows.slice((page - 1) * pageSize, page * pageSize) }
+  }
   const profile = { id: 'p1', kind: 'business', title: '示例工作室', taxId: '91360200MA0000000X', email: 'demo@example.com', address: '', phone: '', bankName: '', bankAccount: '', revision: 1 }
   const overview = { capabilities: { siteId: 'xm', types: ['ordinary', 'special'], specialRequiredFields: ['address'], supportsReissue: false, supportsSendToEmail: false, supportsProfileRemoval: false }, minimumMinor: 1000, orders: [{ orderRef: 'o-9', kind: 'topup', state: 'available', planTitle: null, amountMinor: 1800, occurredAt: orders[0].createdAt, tradeNo: 'USR900', topupOrderId: 9 }], profiles: [profile], defaults: { profileId: 'p1', email: 'demo@example.com', type: 'ordinary' } }
   const invoiceRequest = (page) => ({ id: `page-${page}`, status: 'pending-review', type: 'ordinary', title: `第${page}页工作室`, taxId: '91360200MA0000000X', email: 'demo@example.com', amountMinor: 1800, orderRefs: ['o-9'], invoiceNumber: null, hasDocument: false, reissueRequested: false, reason: null, revision: 1, createdAt: `2026-12-1${page}T03:00:00Z`, issuedAt: null })
@@ -204,7 +208,10 @@ function installFakeBridge() {
         }),
         usage: {
           getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
-          listRequests: record('listRequests', async (query) => ok(usagePage(query))),
+          listRequests: record('listRequests', async (query) => {
+            if (query.page === setup.holdUsagePage) await new Promise((resolve) => { window.fakeHost.releaseUsage = resolve })
+            return ok(usagePage(query))
+          }),
           listConversations: async () => fail('UNSUPPORTED', '不支持'),
           exportRecords: record('export', async () => ok({ saved: true, fileName: '用量明细.csv', rowCount: 2 })),
           subscribe: quiet,
@@ -232,6 +239,7 @@ function installFakeBridge() {
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
   window.fakeHost = { calls, session, orders, overview, quotes: [], offer: setup.offer, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost.usageRows = usageRows
 }
 
 export default function register({ check, open, visit }) {
@@ -1280,6 +1288,63 @@ export default function register({ check, open, visit }) {
     await openHost(page, { domains: ['payments', 'usage', 'invoice', 'announcements'] })
     await page.getByRole('button', { name: '去充值' }).click()
     await option(page, '$20').waitFor()
+  })
+
+  async function openRecentUsage(page, setup = {}) {
+    await openRecharge(page, setup)
+    await tier(page, '用量明细').click()
+    const first = settings(page).locator('.usage-requests .rec-line').first()
+    await first.waitFor()
+    // 概览停留到缓存过期后，同一秒又记了 20 笔。模拟新一轮查询，不等真实的半分钟。
+    await page.evaluate((dropOriginal) => {
+      const { usageRows } = window.fakeHost
+      usageRows.unshift(...Array.from({ length: 20 }, (_, index) => ({ ...usageRows[0], recordId: `later-${index}`, requestId: `new-${index}` })))
+      if (dropOriginal) usageRows.splice(20, 1)
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.fakeHost.copied = text } } })
+    }, setup.dropOriginal)
+    await first.click()
+  }
+
+  check('recent usage opens the original request on page two after twenty new records', async (page) => {
+    await openRecentUsage(page)
+    const list = settings(page)
+    assert.equal(await list.locator('.rec-pager [aria-current="page"]').innerText(), '2')
+    await list.getByRole('button', { name: '复制 req-0', exact: true }).click()
+    assert.equal(await page.evaluate(() => window.fakeHost.copied), 'req-0')
+    await list.getByRole('button', { name: '上一页' }).click()
+    await list.locator('.rec-pager [aria-label="第 1 页"][aria-current="page"]').waitFor()
+    assert.equal(await list.locator('.rec-details').count(), 0)
+  })
+
+  check('a late recent usage lookup cannot replace a newer search', async (page) => {
+    await openRecentUsage(page, { holdUsagePage: 2 })
+    await page.waitForFunction(() => window.fakeHost.releaseUsage)
+    const list = settings(page)
+    await list.getByPlaceholder('搜索请求编号').fill('new-1')
+    await list.locator('.usage-requests .rec-line').click()
+    await list.getByRole('button', { name: '复制 new-1' }).waitFor()
+    await page.evaluate(() => window.fakeHost.releaseUsage())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await list.locator('.rec-copy').innerText(), 'new-1')
+  })
+
+  check('missing recent usage prompts a refresh without expanding a different request', async (page) => {
+    await openRecentUsage(page, { dropOriginal: true })
+    await page.getByText('暂时找不到这笔记录，请重新打开用量明细刷新。').waitFor()
+    assert.equal(await settings(page).locator('.rec-pager [aria-current="page"]').innerText(), '1')
+    assert.equal(await settings(page).locator('.rec-details').count(), 0)
+  })
+
+  check('switching tabs cancels a late recent usage lookup and its refresh prompt', async (page) => {
+    await openRecentUsage(page, { dropOriginal: true, holdUsagePage: 2 })
+    await page.waitForFunction(() => window.fakeHost.releaseUsage)
+    const list = settings(page)
+    await list.getByRole('radio', { name: '概览' }).click()
+    await list.getByText('最近使用').waitFor()
+    await page.evaluate(() => window.fakeHost.releaseUsage())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await list.getByText('最近使用').count(), 1)
+    assert.equal(await page.getByText(/暂时找不到这笔记录/).count(), 0)
   })
 
   check('usage lists where every request was charged and exports what is filtered', async (page) => {
