@@ -210,6 +210,70 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  check('cancelling a version change after a second stop keeps the draft and sends nothing', async (shared) => {
+    await openGroupChat('6已采用')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.evaluate(async () => {
+        const { groupChat } = window.xingmangUi.domains.forSession()
+        const [group] = (await import('/xingmang/panels/fixtures/group-chat.ts')).groupChatUndrawnFixtures.versionRounds.groups
+        const initial = await groupChat.getSnapshot()
+        const snapshot = (state, replacePreviewId) => ({
+          ...group, adoption: { providerId: 'codex', version: 2 },
+          members: group.members.map(member => member.providerId === 'codex'
+            ? { ...member, state, hasProgress: true, currentVersion: 1, unfinishedFromVersion: 2, replacePreviewId }
+            : member),
+        })
+        let current = snapshot('stopped', 'aaaabbbbcccc')
+        groupChat.getSnapshot = async () => ({ ok: true, data: { ...initial.data, groups: [current] } })
+        groupChat.readAnswers = async () => ({ ok: true, data: current })
+        groupChat.resume = async () => {
+          current = snapshot('running')
+          return { ok: true, data: current }
+        }
+        groupChat.stop = async () => {
+          current = snapshot('stopped', 'dddd11112222')
+          return { ok: true, data: { group: current, stopped: ['codex'], unconfirmed: [] } }
+        }
+        groupChat.followUp = async (input) => {
+          window.groupActions.push(input)
+          return { ok: true, data: current }
+        }
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      const card = page.locator('.group-chat-card.featured')
+      const resume = card.getByRole('button', { name: '继续', exact: true })
+      await resume.click()
+      await card.getByRole('button', { name: '停止 Codex' }).click()
+      await resume.waitFor()
+      assert.match(await card.locator('.group-chat-strip').innerText(), /仅预览第 1 版.*在第 2 版上/)
+      const input = page.getByPlaceholder('继续让 Codex 修改')
+      const draft = '给这版润色一下'
+      await input.fill(draft)
+      await input.press('Enter')
+      const dialog = page.getByRole('dialog', { name: '换回旧版并发送' })
+      await dialog.getByText(/Codex 的第 1 版/).waitFor()
+      await dialog.getByRole('button', { name: '取消' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await input.inputValue(), draft)
+      assert.deepEqual(await page.evaluate(() => window.groupActions), [])
+      await input.press('Enter')
+      await dialog.getByRole('button', { name: '换回旧版并发送' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      const sent = await page.evaluate(() => window.groupActions)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].text, draft)
+      assert.deepEqual(sent[0].replacePreviewIds, ['dddd11112222'])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('the host asks again after an undo expires and sends only the confirmed preview id', async (shared) => {
     await openGroupChat('6已采用')
     const origin = new URL(shared.url()).origin

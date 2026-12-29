@@ -119,6 +119,8 @@ export interface GroupChatMemberView {
   readonly activity: string | null
   readonly versions: readonly GroupChatVersionView[]
   readonly currentVersion: number | null
+  /** 仅预览成品时，未完成的修改是从哪一版开始的。旧记录可能没有。 */
+  readonly unfinishedFromVersion?: number
   /** 只在用这一版追问会丢掉未完成的修改时提供。换版或开始新一轮后失效。 */
   readonly replacePreviewId?: string
   /** state、answer 说的是第几轮，见 GroupChatView.rounds。没被问到的那几轮不算。 */

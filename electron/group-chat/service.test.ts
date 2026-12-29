@@ -1096,6 +1096,37 @@ describe('versions', () => {
     expect(port.last('codex').text).toBe('继续')
   })
 
+  it('keeps the selected preview and renews confirmation after resuming and stopping again', async () => {
+    const { target, file } = await stopWithUnfinishedFiles()
+    const { groupId } = target
+    data(await adoptVersion(groupId, 'codex', 2))
+    const first = data(await service.selectVersion({ ...target, version: 1 })).members[0].replacePreviewId
+    data(await service.resume({ ...target, clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(4))
+    expect(fs.readFileSync(file, 'utf8')).toBe('标题写了一半')
+    fs.writeFileSync(file, '标题还差一个字')
+    data(await service.stop(target))
+    const [stopped] = (await untilStates(groupId, { codex: 'stopped' })).members
+    const preview = { currentVersion: 1, unfinishedFromVersion: 2, replacePreviewId: expect.any(String) }
+    expect(stopped).toMatchObject(preview)
+    expect(stopped.replacePreviewId).not.toBe(first)
+    const send = (replacePreviewIds?: unknown) => service.followUp({
+      groupId, clientRequestId: nextRequest(), text: '给这版润色一下', providerIds: ['codex'], replacePreviewIds,
+    })
+    for (const ids of [undefined, [first]]) {
+      expect(await send(ids)).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    }
+    await reopen(groupId)
+    const [reopened] = (await view(groupId)).members
+    expect(reopened).toMatchObject(preview)
+    expect(port.sends).toHaveLength(4)
+    expect(fs.readFileSync(file, 'utf8')).toBe('标题还差一个字')
+    data(await send([reopened.replacePreviewId]))
+    await until(() => expect(port.sends).toHaveLength(5))
+    expect(port.last('codex').text).toContain('第 1 版')
+    expect(fs.readFileSync(file, 'utf8')).toBe('第一版')
+  })
+
   it('requires a fresh confirmation to discard unfinished files for the selected version', async () => {
     const { target, file } = await stopWithUnfinishedFiles()
     const choose = async (version: number) => data(await service.selectVersion({ ...target, version })).members[0].replacePreviewId
@@ -2017,6 +2048,35 @@ describe('writing a version into the project', () => {
     }
     expect(data(await undoAsShown(groupId)).group).toMatchObject({ unrestoredFiles: [], adoption: null })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    data(await service.deleteGroup({ groupId }))
+  })
+
+  it.each([1, 2])('keeps all %i busy originals recoverable when undo restores nothing', async (count) => {
+    const { groupId, project, page } = await twoVersions(count === 1 ? {} : { 'photo.jpg': 'new photo' })
+    data(await adoptVersion(groupId, 'codex'))
+    const names = ['index.html', 'photo.jpg'].slice(0, count)
+    const files = names.map((name) => path.join(project, name))
+    const rename = fs.promises.rename
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (files.includes(String(to))) throw Object.assign(new Error('in use'), { code: 'EBUSY' })
+      return rename(from, to)
+    })
+    try {
+      const result = data(await undoAsShown(groupId))
+      expect(result.restored).toBe(0)
+      expect([...result.blocked].sort()).toEqual(names)
+      expect(result.group).toMatchObject({ undoPending: true, unrestoredReason: 'busy', unrestoredFiles: result.blocked })
+      await reopen(groupId)
+      expect(data(await service.previewDeletion({ groupId })).unrestoredFiles).toEqual(names)
+      expect(await view(groupId)).toMatchObject({ undoPending: true, unrestoredReason: 'busy', unrestoredFiles: result.blocked })
+      expect(await service.deleteGroup({ groupId })).toMatchObject({ ok: false, error: { code: 'STORAGE_FAILED' } })
+      expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    } finally {
+      busy.mockRestore()
+    }
+    expect(data(await undoAsShown(groupId))).toMatchObject({ restored: count, group: { unrestoredFiles: [], adoption: null } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    expect(fs.readFileSync(path.join(project, 'photo.jpg'), 'utf8')).toBe('p')
     data(await service.deleteGroup({ groupId }))
   })
 
