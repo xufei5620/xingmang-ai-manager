@@ -159,7 +159,7 @@ describe('Codex Desktop AppModel launch diagnostics', () => {
         expect(shown).toContain('等待 38 秒')
         expect(shown).toContain('点击「打开原版」')
         expect(shown).toContain(`搜索「${name}」`)
-        expect(shown).toContain('「命令行」下的 Codex')
+        expect(shown).toContain('「命令行」的 Codex')
         expect(shown).toContain('联系客服')
       }
     } finally {
