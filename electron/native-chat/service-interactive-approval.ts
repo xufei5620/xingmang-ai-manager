@@ -186,13 +186,14 @@ function pathForOutsideCheck(value: string): string | null {
   return plain
 }
 
-// Only the first differing component can establish that the paths diverge.
-// It may be an 8.3 alias on either side. Do not open the candidate to check.
-function mayBeShortNameAlias(project: string, target: string): boolean {
+// A case or Unicode spelling difference does not prove a boundary crossing.
+// The first distinct component can also be a Windows short name on either side.
+function mayBeProjectAlias(project: string, target: string): boolean {
   const base = path.resolve(project).split(path.sep)
   const parts = target.split(path.sep)
-  const index = base.findIndex((part, i) => part.toLowerCase() !== parts[i]?.toLowerCase())
-  return index >= 0 && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
+  const index = base.findIndex((part, i) => parts[i] === undefined || !sameSpelling(part, parts[i]))
+  if (index < 0) return true
+  return process.platform === 'win32' && !!parts[index] && [base[index], parts[index]].some(part => /~\d+(?:\.[^.]+)?$/.test(part))
 }
 
 // Negative evidence only. Never open or preview the file outside the project,
@@ -206,7 +207,7 @@ function outsideFile(project: string | undefined, file: unknown): ChatApprovalFi
   const target = path.resolve(base, candidate)
   const relative = path.relative(base, target)
   if (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) return null
-  if (process.platform === 'win32' && mayBeShortNameAlias(base, target)) return null
+  if (mayBeProjectAlias(base, target)) return null
   const leaf = path.basename(file)
   const safe = visible(leaf, 255) && !/[<>:"|?*\t\n]|[. ]$/.test(leaf) && leaf === leaf.trim()
   return { displayName: safe ? leaf : '项目外文件', outsideProjectFolder: true }
@@ -381,10 +382,12 @@ function notebookScope(project: string | undefined, args: Record<string, unknown
     || typeof source !== 'string' || (cell !== undefined && !visible(cell))
     || (type !== undefined && type !== 'code' && type !== 'markdown')
     || (mode !== 'insert' && mode !== 'replace' && mode !== 'delete')) return null
-  const scope = fileScope(project, { path: file }, false, () => createApprovalPreviews().notebook(source, mode))
+  if (mode !== 'insert' && cell === undefined) return null
+  const scope = fileScope(project, { path: file }, false, () => null)
   if (!scope) return null
-  const purpose = mode === 'delete' ? '删除笔记本中的一个单元格' : mode === 'insert' ? '在笔记本中插入一个单元格' : '替换笔记本中的一个单元格'
-  return { scope, purpose }
+  const details = createApprovalPreviews().notebook(scope.target.absolutePath, cell, source, mode)
+  if (!details || !scope.unchanged()) return null
+  return { scope: { ...scope, item: { ...scope.item, ...details.preview } }, purpose: details.purpose }
 }
 
 function onlyFields(args: Record<string, unknown>, allowed: readonly string[]): boolean {
