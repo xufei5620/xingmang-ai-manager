@@ -566,6 +566,7 @@ export function HostApp(props: HostAppProps) {
     maximized: hostState.maximized,
     toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
+    onOpenPrivacy: findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy') ? () => openSection('privacy') : undefined,
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (

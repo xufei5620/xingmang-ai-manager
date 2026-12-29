@@ -196,7 +196,9 @@ export default function register({ check, open, visit }) {
     const pwdInput = page.locator('[data-login-field="pwd"]')
     await pwdInput.fill('pass12345')
     await pwdInput.press('Enter')
-    await page.locator('.xm-toast', { hasText: '欢迎回来' }).waitFor()
+    // 进到首页就是登录成了，不再弹一句问候。
+    await page.locator('.home-composer').waitFor()
+    assert.equal(await page.locator('.xm-toast').count(), 0)
 
     // 3. Keyboard registration flow (including legal modal open & Esc close).
     await openLogin('登录1_登录')

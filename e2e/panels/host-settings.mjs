@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { hurryNotices } from './notices.mjs'
 
 // 设置里跟账号、这台电脑有关的几页接上真数据以后的样子。用的是假接口：不联网，不动真设置。
 
@@ -1013,6 +1014,7 @@ export default function register({ check, open, visit }) {
   })
 
   const problemNotice = (page) => page.getByRole('region', { name: '问题报告说明' })
+  const reportingBrief = '出错时自动上报原因，不含对话、文件、账号和 API Key'
   const reportingExplanation = '出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。'
 
   for (const signedOut of [true, false]) {
@@ -1020,17 +1022,23 @@ export default function register({ check, open, visit }) {
       await page.setViewportSize({ width: 960, height: 560 })
       await openHost(page, { signedOut, problemReportingNoticeShown: false })
       const notice = problemNotice(page)
-      assert.ok((await notice.getByRole('status').innerText()).includes(reportingExplanation))
-      await notice.getByText('可以在「设置 › 数据隐私」里关掉。').waitFor()
-      assert.deepEqual(await called(page, 'updateSettings'), [])
-      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
+      const sentence = notice.getByRole('status')
+      // 没登录时打不开「数据隐私」，就说在设置里关，不给点了没用的按钮。
+      assert.equal(await sentence.innerText(), reportingBrief + (signedOut ? '，可在设置中关闭' : ''))
+      assert.equal(await notice.getByRole('button', { name: '查看' }).count(), signedOut ? 0 : 1)
+      assert.equal(await sentence.evaluate((element) => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight), true)
       if (signedOut) {
         const login = await page.locator('.login-panel').boundingBox()
         const info = await notice.boundingBox()
         assert.ok(info.x + info.width <= login.x, '首次说明不能遮住登录表单和底部操作')
       }
-      await notice.getByRole('button', { name: '知道了' }).click()
-      await notice.waitFor({ state: 'detached' })
+      // 还没显示够就不算说过。
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+      await hurryNotices(page, async () => {
+        await openHost(page, { signedOut, problemReportingNoticeShown: false })
+        await notice.waitFor()
+        await notice.waitFor({ state: 'detached' })
+      })
       assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
       await openHost(page, { signedOut, problemReportingNoticeShown: true })
       assert.equal(await problemNotice(page).count(), 0)
@@ -1065,8 +1073,11 @@ export default function register({ check, open, visit }) {
   check('problem reporting can be dismissed after a failed save without changing privacy choices', async (page) => {
     await openHost(page, { problemReportingNoticeShown: false, saveFails: true })
     const notice = problemNotice(page)
-    await notice.getByRole('button', { name: '知道了' }).click()
-    await notice.waitFor({ state: 'detached' })
+    await notice.getByRole('button', { name: '查看' }).click()
+    await settings(page).getByText(reportingExplanation).waitFor()
+    await settings(page).getByRole('button', { name: '关闭', exact: true }).click()
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await notice.count(), 0)
     await page.evaluate(async () => {
       const result = await window.xingmangUi.domains.forSession(null).settings.getSettings()
       window.fakeHost.emit('settings', { type: 'settings-changed', snapshot: result.data })
@@ -1076,6 +1087,21 @@ export default function register({ check, open, visit }) {
     await openHost(page, { problemReportingNoticeShown: false })
     await problemNotice(page).waitFor()
   })
+
+  check('problem reporting counts only the time it is really on screen', (page) => hurryNotices(page, async () => {
+    await openHost(page, { problemReportingNoticeShown: false })
+    await openAccountMenu(page)
+    const reminder = page.locator('.xm-problem-notice')
+    await reminder.waitFor({ state: 'attached' })
+    // 菜单开着时它收起来了，等多久都不算说过。
+    await page.waitForTimeout(1800)
+    assert.equal(await reminder.isVisible(), false)
+    assert.deepEqual(await called(page, 'updateSettings'), [])
+    await page.keyboard.press('Escape')
+    await problemNotice(page).waitFor()
+    await reminder.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+  }))
 
   check('problem reporting keeps old opt-outs and responds to either privacy switch', async (page) => {
     await openSettings(page, { problemReportingNoticeShown: false, privacy: { sendErrorReports: false } }, '数据隐私')

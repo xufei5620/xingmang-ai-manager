@@ -1,7 +1,6 @@
 import { createContext, useContext, useState, type ReactNode } from 'react'
-import { Button } from '../ui/controls'
-import { Icon } from '../ui/Icon'
-import { problemReportingExplanation } from './problem-reporting-copy'
+import { useFading } from '../ui/use-fading'
+import { problemReportingBrief } from './problem-reporting-copy'
 import './problem-reporting-notice.css'
 
 interface Notice {
@@ -15,7 +14,10 @@ interface NoticeState {
 
 const NoticeContext = createContext<NoticeState>({ offer() {} })
 
-/** 登录页和首页共用一次告知。换页不算客户看过，记不下来也只在下次打开时再提醒。 */
+/** 整整显示这么久才算说过。没说过之前主进程一条也不上报。 */
+const shownMilliseconds = 10_000
+
+/** 登录页和首页共用一次告知。没显示够就换了页、关了窗口，不算客户看过；记不下来也只在下次打开时再提醒。 */
 export function ProblemReportingProvider({ children }: { children: ReactNode }) {
   const [notice, offer] = useState<Notice | null>(null)
   const [dismissed, setDismissed] = useState(false)
@@ -34,18 +36,19 @@ export function useOfferProblemNotice() {
   return useContext(NoticeContext).offer
 }
 
-export function ProblemReportingNotice() {
+export function ProblemReportingNotice({ onOpenPrivacy }: { onOpenPrivacy?(): void }) {
   return <NoticeContext.Consumer>{({ acknowledge }) => acknowledge && (
-    <NoticeCard onRead={acknowledge} />
+    <NoticeLine onShown={acknowledge} onOpenPrivacy={onOpenPrivacy} />
   )}</NoticeContext.Consumer>
 }
 
-function NoticeCard({ onRead }: { onRead(): void }) {
+/** 跟提示条在同一个位置、同一个样子，出现一次自己淡掉。原文和开关一直在「数据隐私」里。 */
+function NoticeLine({ onShown, onOpenPrivacy }: { onShown(): void; onOpenPrivacy?(): void }) {
+  const fading = useFading(shownMilliseconds, onShown)
   return (
-    <section className="xm-problem-notice" aria-label="问题报告说明">
-      <Icon name="shield-check" size={20} />
-      <p role="status">{problemReportingExplanation}可以在「设置 › 数据隐私」里关掉。</p>
-      <Button small onClick={onRead}>知道了</Button>
-    </section>
+    <div className="xm-toast xm-problem-notice" role="region" aria-label="问题报告说明" {...fading}>
+      <span role="status">{problemReportingBrief}{!onOpenPrivacy && '，可在设置中关闭'}</span>
+      {onOpenPrivacy && <button type="button" onClick={() => { onShown(); onOpenPrivacy() }}>查看</button>}
+    </div>
   )
 }

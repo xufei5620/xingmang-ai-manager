@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { createToastQueue, dismissToast, emptyToastLine, receiveToast, shortenQuotedNames, Toast } from './Toast'
+import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, receiveToast, shortenQuotedNames, Toast } from './Toast'
 
 const longName = `${'第三季度各门店销售明细汇总'.repeat(8)}.xlsx`
 
@@ -17,6 +17,15 @@ describe('Toast', () => {
 
   it('never cuts an emoji in half', () => {
     expect(shortenQuotedNames(`“${'😀'.repeat(41)}”`)).toBe(`“${'😀'.repeat(24)}…${'😀'.repeat(12)}”`)
+  })
+
+  it('stays longer when there is more to read or something to press, but never for good', () => {
+    const undo = { text: '画布已删除', actionLabel: '撤销' }
+    expect(readingMilliseconds({ text: '已复制' })).toBe(4200)
+    expect(readingMilliseconds(undo)).toBeGreaterThan(readingMilliseconds({ text: undo.text }))
+    expect(readingMilliseconds({ text: '字'.repeat(40) })).toBe(7000)
+    expect(readingMilliseconds({ text: '字'.repeat(20), detail: '字'.repeat(20) })).toBe(7000)
+    expect(readingMilliseconds({ text: '字'.repeat(500), detail: '字'.repeat(500) })).toBe(12_000)
   })
 
   it('keeps an undo until it goes away, then shows what came meanwhile one after the other', () => {

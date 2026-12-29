@@ -82,7 +82,7 @@
 .group-chat-request i { flex: none; display: inline-flex; align-items: center; gap: 6px; padding-left: 12px; border-left: 1px solid var(--line-2); font-style: normal; font-weight: 400; font-size: 13px; color: var(--ink-2); white-space: nowrap; }
 .group-chat-device { flex: none; }
 
-.group-chat-folder-notice.group-chat-unrestored { flex: none; margin: 0 24px 12px; }
+.group-chat-folder-notice.group-chat-unrestored { flex: none; margin: 12px 24px 0; }
 
 /* 几家的卡片 */
 .group-chat-cards, .group-chat-chosen { flex: 1; min-height: 180px; display: flex; gap: 16px; margin: 0 24px; }
@@ -249,6 +249,11 @@
   :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 110px; }
   .group-chat-cards { margin-bottom: -12px; padding-bottom: 12px; }
   .group-chat-preparing { margin-top: 24px; }
+}
+/* 最小窗口、再放大到 125% 时只剩四百多高：各家的卡片最少只露名字那一行，要确认的按钮和输入框不能被挤出去。 */
+@container group-chat (max-height: 500px) {
+  .group-chat-footer { margin: 8px auto 10px; }
+  :is(.group-chat-cards, .group-chat-chosen), :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 78px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .group-chat-view, .group-chat-view.editing::after, .group-chat-skeleton i, .group-chat-reply, .group-chat-strip, .group-chat-answer, .group-chat-card.zoomed { animation: none; }

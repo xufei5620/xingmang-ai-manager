@@ -21,6 +21,8 @@ export interface ShellOverlayRootProps {
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
+  /** 打开「设置 › 数据隐私」。 */
+  onOpenPrivacy?(): void
 }
 
 function ignoreDismiss() {}
@@ -52,9 +54,10 @@ export function ShellOverlayRoot(props: ShellOverlayRootProps) {
             data-collapsed={props.collapsed}
             data-signed-out={props.signedOut ? 'true' : undefined}
           >
-            <ProblemReportingNotice />
             {props.overlays}
-            {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
+            {props.toast
+              ? <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />
+              : <ProblemReportingNotice onOpenPrivacy={props.onOpenPrivacy} />}
           </div>
         </div>
       </DialogWindowContext.Provider>

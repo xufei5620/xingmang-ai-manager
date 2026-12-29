@@ -50,6 +50,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 - Claude Code 的“计划”在菜单里跟权限放在一起，这是照官方的样子。接数据时它是单独的交互方式（`interactionMode`），不写进 `permissionMode`。
 - 返回按钮写着回到哪里，由外面传进来（`BackTarget`），页面不自己猜。左侧栏里直接能到的页面不放返回按钮。
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
+- 提示条在窗口最底下，出现一阵子自己淡掉，只放告诉一声就行的话。要客户处理的（没发出去、要确认、跟钱有关）写在输入框的位置或出事的那一处，处理完才消失；页面顶上不横着放整条的提示。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
 - 里面有一块自己滚动的，只写 `overflow: hidden auto`，滚动条的样子在 `styles/base.css` 里统一画。不要写 `scrollbar-width: thin` 和 `scrollbar-color`：写了公用的那几条就不算数，Windows 上会变回带箭头的系统滚动条。弹窗下面那排按钮用 `.xm-dialog-actions`，内容长的时候会一直停在底部。
 - 编号、代码、命令这类等宽字用 `var(--font-mono)`，或者直接写 `<code>`、`<pre>`，不要自己写字体名。

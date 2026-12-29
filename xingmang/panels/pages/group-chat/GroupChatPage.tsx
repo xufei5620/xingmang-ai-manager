@@ -214,6 +214,10 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         : (
           <>
             <div className="group-chat-bar" inert={covered}>{!showsRounds && <RequestChip group={group} />}<span className="xm-spacer" />{group.rounds.length > 1 && <span className="group-chat-content"><Segmented label="显示内容" options={contentViews} value={content} onChange={(next) => onDisplayChange({ content: next })} /></span>}{!showsRounds && <DeviceSwitch device={device} onChange={setDevice} />}</div>
+            {showsRounds ? roundList : featured
+              ? <div className="group-chat-chosen" inert={covered}>{drawCard(featured, 'featured')}{group.members.length > 1 && <div className="group-chat-aside">{group.members.filter((member) => member !== featured).map((member) => drawCard(member, 'aside'))}</div>}</div>
+              : <div className="group-chat-cards" inert={covered}>{group.members.map((member) => drawCard(member, 'plain'))}</div>}
+            {/* 要客户处理的都在输入框这一头，不横在各家的版本上面。 */}
             {notices.map((notice) => (
               <div key={notice.earlierFolder ? 'earlier' : 'current'} className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
@@ -222,9 +226,6 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
                 <Button disabled={props.busy} onClick={(event) => restore(notice, event.timeStamp)}>{restoreLabel(notice.reason)}</Button>
               </div>
             ))}
-            {showsRounds ? roundList : featured
-              ? <div className="group-chat-chosen" inert={covered}>{drawCard(featured, 'featured')}{group.members.length > 1 && <div className="group-chat-aside">{group.members.filter((member) => member !== featured).map((member) => drawCard(member, 'aside'))}</div>}</div>
-              : <div className="group-chat-cards" inert={covered}>{group.members.map((member) => drawCard(member, 'plain'))}</div>}
           </>
         )}
       <div className="group-chat-footer" inert={covered}>

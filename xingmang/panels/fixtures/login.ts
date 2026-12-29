@@ -114,11 +114,11 @@ export function createPreviewLoginHandlers(options?: {
             focusField: 'pwd',
           }
         }
-        return { ok: true, toast: '欢迎回来' }
+        return { ok: true }
       }
 
       if (payload.step === 'bak') {
-        return { ok: true, toast: '欢迎回来' }
+        return { ok: true }
       }
 
       if (payload.step === 'npw' || payload.step === 'lnk') {
@@ -132,14 +132,14 @@ export function createPreviewLoginHandlers(options?: {
         return { ok: true, toast: '注册成功' }
       }
 
-      return { ok: true, toast: '欢迎回来' }
+      return { ok: true }
     },
     onVerifyCode(nextCode, purpose) {
       if (nextCode === '000000') {
         return { error: { message: '验证码错误，请使用最新邮件中的验证码', field: 'c6' }, focusField: 'c6' }
       }
       if (purpose === 'two-factor') {
-        return { ok: true, toast: '欢迎回来' }
+        return { ok: true }
       }
       if (purpose === 'reset' || pendingCodePurpose === 'fp') {
         pendingCodePurpose = ''
@@ -148,7 +148,7 @@ export function createPreviewLoginHandlers(options?: {
       if (codeLoginEnabled) {
         return { nextStep: 'new', focusField: 'nm' }
       }
-      return { ok: true, toast: '欢迎回来' }
+      return { ok: true }
     },
     onSendCode(_email, purpose) {
       return {
@@ -159,10 +159,10 @@ export function createPreviewLoginHandlers(options?: {
       }
     },
     onSelectSavedAccount() {
-      return { ok: true, toast: '欢迎回来' }
+      return { ok: true }
     },
     onSkipSetPassword() {
-      return { ok: true, toast: '欢迎回来' }
+      return { ok: true }
     },
   }
 }
