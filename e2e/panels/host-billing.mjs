@@ -129,6 +129,9 @@ function installFakeBridge() {
           return ok({ closed: true })
         })),
         listTopupOrders: read('listOrders', async ({ page, pageSize, keyword }) => {
+          if (setup.holdOrders) await new Promise((resolve) => { window.fakeHost.releaseOrders = resolve })
+          if (setup.failOrders) return fail('NETWORK_ERROR', '暂时读不到充值记录')
+          if (setup.emptyOrders) return ok({ page, pageSize, total: 0, orders: [] })
           if (keyword) return ok({ page, pageSize, total: 1, orders: [{ ...orders[0], id: 1, tradeNo: 'USR-OLD-1', paidAmount: 66 }].filter(({ tradeNo }) => tradeNo === keyword) })
           return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders })
         }),
@@ -235,12 +238,12 @@ function installFakeBridge() {
           subscribe: quiet,
         }),
         usage: {
-          getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
+          getOverview: async () => ok({ capabilities: { siteId: 'xm', currency: 'USD', supportsConversations: setup.supportsConversations ?? false }, earliestDay: '2026-11-01', totalAmount: 1, daily: [], hourly: null, bySource: [{ sourceId: 'codex', amount: 1 }], byModel: [{ model: 'gpt-demo', sourceId: 'codex', amount: 1 }], coveredFrom: null }),
           listRequests: record('listRequests', async (query) => {
             if (query.page === setup.holdUsagePage) await new Promise((resolve) => { window.fakeHost.releaseUsage = resolve })
             return ok(usagePage(query))
           }),
-          listConversations: async () => fail('UNSUPPORTED', '不支持'),
+          listConversations: async () => setup.supportsConversations ? ok({ conversations: [], total: 0 }) : fail('UNSUPPORTED', '不支持'),
           exportRecords: record('export', async () => ok({ saved: true, fileName: '用量明细.csv', rowCount: 2 })),
           subscribe: quiet,
         },
@@ -303,6 +306,49 @@ export default function register({ check, open, visit }) {
     await page.waitForFunction(() => window.fakeHost.quotes.length > 0)
     await page.evaluate((value) => window.fakeHost.quotes.shift()(value), price)
   }
+
+  check('settings searches locate the current recharge controls without changing the tier or paying', async (page) => {
+    await openHost(page)
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('combobox')
+    await search.fill('充值金额')
+    assert.equal(await page.getByRole('option').filter({ hasText: '充值金额' }).count(), 1)
+    await search.press('Enter')
+    const dialog = settings(page)
+    await dialog.locator('#recharge-amount.xm-setting-hit').waitFor()
+    const chosen = option(page, '$60')
+    await chosen.click()
+    const method = dialog.getByRole('radio', { name: /微信支付/ })
+    await method.click()
+    await dialog.locator('.purchase-pay button').filter({ hasText: '立即支付' }).waitFor()
+    const input = dialog.getByPlaceholder('搜索设置')
+    for (const [query, selector] of [
+      ['自定义金额', '.recharge-amounts .other'],
+      ['支付方式', '#purchase-method'],
+      ['使用充值码', '.xm-settings-header button'],
+      ['当前余额', '.purchase-pay'],
+      ['充值后余额', '.purchase-pay'],
+      ['立即支付', '.purchase-pay'],
+      ['充值记录', '.rec-section'],
+    ]) {
+      await input.fill(query)
+      await input.press('Enter')
+      await dialog.locator(selector + '.xm-setting-hit').filter({ hasText: query }).waitFor()
+      assert.equal(await chosen.getAttribute('aria-pressed'), 'true', query)
+      assert.equal(await method.getAttribute('aria-checked'), 'true', query)
+    }
+    await dialog.getByRole('button', { name: '自定义金额' }).click()
+    const amount = dialog.getByRole('textbox', { name: '自定义金额' })
+    await amount.fill('37')
+    await input.fill('自定义金额')
+    await input.press('Enter')
+    await dialog.locator('.recharge-custom.xm-setting-hit input[aria-label="自定义金额"]').waitFor()
+    assert.equal(await amount.inputValue(), '37')
+    assert.equal(await method.getAttribute('aria-checked'), 'true')
+    assert.equal(await page.getByRole('dialog').count(), 1)
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.deepEqual(await called(page, 'redeem'), [])
+  })
 
   check('recharge presets are serial, cached and independent of the current selection', async (page) => {
     await openRecharge(page, { holdQuotes: true, offer: { discounts: { 60: 0.8 } } })
@@ -949,6 +995,119 @@ export default function register({ check, open, visit }) {
     })
     await payDialog(page).getByText('$72.50').waitFor()
     assert.equal(await page.evaluate(() => window.fakeHost.firstBalance), '$12.50')
+  })
+
+  async function searchSettings(page, query, global) {
+    if (global) await page.keyboard.press('Control+k')
+    const input = global ? page.getByRole('combobox') : settings(page).getByPlaceholder('搜索设置')
+    await input.fill(query)
+    await input.press('Enter')
+  }
+
+  check('repeating the recharge history search on the same page finds the two visible orders', async (page) => {
+    await openHost(page)
+    const dialog = settings(page)
+    for (const global of [true, false]) {
+      await searchSettings(page, '充值记录', global)
+      await dialog.locator('.order-table .rec-row').nth(1).waitFor()
+      assert.equal(await dialog.locator('.xm-setting-missing').count(), 0)
+      await dialog.locator('.rec-section.xm-setting-hit').filter({ hasText: '充值记录' }).waitFor()
+    }
+  })
+
+  for (const emptyOrders of [false, true]) {
+    check(`both searches wait for ${emptyOrders ? 'empty' : 'available'} recharge records before locating them`, async (page) => {
+      await openHost(page, { holdOrders: true, emptyOrders })
+      const dialog = settings(page)
+      for (const global of [true, false]) {
+        await searchSettings(page, '充值记录', global)
+        await dialog.locator('#recharge-amount').waitFor()
+        await page.waitForFunction(() => !!window.fakeHost.releaseOrders)
+        assert.equal(await dialog.locator('.xm-setting-missing').count(), 0)
+        await page.evaluate(() => {
+          window.fakeHost.releaseOrders()
+          delete window.fakeHost.releaseOrders
+        })
+        if (emptyOrders) {
+          await dialog.getByText('本页当前没有显示“充值记录”。').waitFor()
+          assert.equal(await dialog.locator('.xm-setting-hit').count(), 0)
+        } else {
+          await dialog.locator('.rec-section.xm-setting-hit').filter({ hasText: '充值记录' }).waitFor()
+          assert.equal(await dialog.locator('.order-table .rec-row').count(), 2)
+          assert.equal(await dialog.locator('.xm-setting-missing').count(), 0)
+        }
+        if (global) await dialog.getByRole('button', { name: '用量明细' }).click()
+      }
+      assert.deepEqual(await called(page, 'createTopup'), [])
+    })
+  }
+
+  check('failed recharge records are not mistaken for an empty history', async (page) => {
+    await openHost(page, { failOrders: true })
+    await searchSettings(page, '充值记录', true)
+    const dialog = settings(page)
+    await dialog.locator('#recharge-amount').waitFor()
+    await dialog.locator('[role="alert"], .xm-setting-missing').first().waitFor()
+    assert.equal(await dialog.locator('.xm-setting-missing').count(), 0)
+    assert.match(await dialog.getByRole('alert').innerText(), /充值记录/)
+  })
+
+  check('late recharge records cannot take over a newer settings search', async (page) => {
+    await openHost(page, { holdOrders: true })
+    await searchSettings(page, '充值记录', true)
+    const dialog = settings(page)
+    await dialog.locator('#recharge-amount').waitFor()
+    await searchSettings(page, '全部扣费方式', false)
+    const hit = dialog.locator('.rec-chip.xm-setting-hit')
+    await hit.waitFor()
+    await page.evaluate(() => window.fakeHost.releaseOrders())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await hit.innerText(), '全部扣费方式')
+    assert.equal(await dialog.locator('.xm-setting-missing').count(), 0)
+  })
+
+  check('both searches offer only the request number field on a request-only account', async (page) => {
+    await openHost(page)
+    await page.keyboard.press('Control+k')
+    const dialog = settings(page)
+    for (const global of [true, false]) {
+      const input = global ? page.getByRole('combobox') : dialog.getByPlaceholder('搜索设置')
+      const results = global ? page.getByRole('option') : dialog.locator('.xm-setting-result')
+      for (const query of ['按请求', '按对话', '搜索对话或请求编号']) {
+        await input.fill(query)
+        assert.equal(await results.count(), 0, query)
+      }
+      await input.fill('搜索请求编号')
+      assert.doesNotMatch(await results.innerText(), /对话/)
+      await input.press('Enter')
+      await dialog.locator('input.xm-setting-hit[placeholder="搜索请求编号"]').waitFor()
+      assert.equal(await dialog.getByRole('radiogroup', { name: '怎么列' }).count(), 0)
+      if (global) await dialog.getByRole('radio', { name: '概览' }).click()
+    }
+    assert.deepEqual(await called(page, 'export'), [])
+  })
+
+  check('both searches locate the real usage view buttons only after conversation support is known', async (page) => {
+    await openHost(page, { supportsConversations: true })
+    await searchSettings(page, '用量明细', true)
+    const dialog = settings(page)
+    await dialog.locator('.usage-total').waitFor()
+    await searchSettings(page, '按对话', false)
+    const group = dialog.getByRole('radiogroup', { name: '怎么列' })
+    await group.locator('[aria-label="按对话"].xm-setting-hit').waitFor()
+    assert.equal(await group.getByRole('radio', { name: '按请求' }).getAttribute('aria-checked'), 'true')
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await searchSettings(page, '按请求', true)
+    await group.locator('[aria-label="按请求"].xm-setting-hit').waitFor()
+    await searchSettings(page, '搜索请求编号', false)
+    await dialog.locator('input.xm-setting-hit[placeholder="搜索对话或请求编号"]').waitFor()
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'account-scope-reset', sessionRevision: 2, lease: null }))
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'session-changed', session: { ...window.fakeHost.session, sessionRevision: 3, lease: { siteId: 'xm', userId: 8, sessionRevision: 3 }, account: { userId: 8, username: '乙', displayName: '乙', group: 'default' } } }))
+    await page.getByText('乙', { exact: true }).first().waitFor()
+    await page.keyboard.press('Control+k')
+    await page.getByRole('combobox').fill('按对话')
+    assert.equal(await page.getByRole('option').count(), 0)
   })
 
   check('recharge shows what the account offers and places exactly one order for a double click', async (page) => {

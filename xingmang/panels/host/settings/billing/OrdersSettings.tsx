@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { settingTarget } from '../../../app/settings-search-context'
 import { uiOk } from '../result'
 import type { TopupOrder } from '../../../../core/billing-contract'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
@@ -104,7 +105,9 @@ function OrdersSettings(props: HostSettingsProps) {
   const reported = fresh ?? (readOverview.status === 'ready' ? readOverview.value : null)
   const overview = useMemo(() => reported && withholdRefundedOrders(reported, value?.orders ?? []), [reported, value])
 
-  const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && (intent?.kind === 'invoice-order' || intent?.kind === 'show-invoices') ? 'invoices' : 'orders')
+  const searchTarget = useContext(settingTarget)
+  const showInvoiceTab = intent ? intent.kind === 'invoice-order' || intent.kind === 'show-invoices' : searchTarget?.tab === 'invoices'
+  const [tab, setTab] = useState<'orders' | 'invoices'>(invoice && showInvoiceTab ? 'invoices' : 'orders')
   const [target, setTarget] = useState(noTarget)
   const [filter, setFilter] = useState(intent?.kind === 'show-order' ? { ...defaultOrdersFilter, search: intent.tradeNo } : defaultOrdersFilter)
   const [expandedId, setExpandedId] = useState(intent?.kind === 'show-order' ? intent.tradeNo : null)

@@ -1,6 +1,7 @@
-import { useEffect } from 'react'
+import { useContext, useEffect } from 'react'
 import type { UiSettings, UiSettingsSnapshot } from '../../../../core/settings-contract'
 import { useOfferProblemNotice } from '../../../app/ProblemReportingNotice'
+import { settingsSearch } from '../../../app/settings-search-context'
 import type { UiDomainApis } from '../../bridge'
 import { settle } from '../use-loaded'
 import type {} from './domains'
@@ -21,6 +22,7 @@ export function applyDisplayPreferences(root: Pick<HTMLElement, 'setAttribute' |
 
 export function useDisplayPreferences(service: UiDomainApis['settings'] | null): void {
   const offer = useOfferProblemNotice()
+  const { setHiddenPreferences } = useContext(settingsSearch)
   useEffect(() => {
     if (!service) return undefined
     let current = true
@@ -30,6 +32,9 @@ export function useDisplayPreferences(service: UiDomainApis['settings'] | null):
     function apply(snapshot: UiSettingsSnapshot) {
       if (!current) return
       applyDisplayPreferences(document.documentElement, snapshot.settings)
+      const hidden = [...snapshot.unavailable]
+      if (!snapshot.settings.desktopNotifications) hidden.push('notifyTaskAttention', 'notifyTaskInterrupted', 'notifyLowBalance', 'notifyInstallResults', 'notifyAnnouncements')
+      setHiddenPreferences(hidden)
       const enabled = snapshot.settings.sendErrorReports && snapshot.settings.shareUsageStatistics
         && !snapshot.unavailable.includes('shareUsageStatistics') && !snapshot.unavailable.includes('sendErrorReports')
       offer(enabled && snapshot.problemReportingNoticeShown === false ? notice : null)
@@ -46,5 +51,5 @@ export function useDisplayPreferences(service: UiDomainApis['settings'] | null):
       unsubscribe()
       offer(null)
     }
-  }, [service, offer])
+  }, [service, offer, setHiddenPreferences])
 }

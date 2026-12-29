@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
+import { settingTarget } from '../../app/settings-search-context'
 import { billingToday, buildUsageOverview, listUsageEntries, queryUsage, usageEarliest, usageSources } from '../../fixtures/billing'
 import { resolveDayRange, type DayRange } from '../../pages/settings/records/calendar'
 import { defaultUsageFilter, type UsageRecordsFilter } from '../../pages/settings/usage/usage-view'
@@ -15,7 +16,8 @@ interface UsageLook {
 
 function UsagePreview({ look, context }: { look: UsageLook; context: PreviewContext }) {
   const { start, loading, scrolledToEnd, supportsConversations = true } = look
-  const [state, setState] = useState<UsagePageState>({ tab: 'overview', range: { preset: 'last-7-days' }, shareBy: 'source', expandedId: null, ...start, filter: { ...defaultUsageFilter, ...start?.filter } })
+  const search = useContext(settingTarget)
+  const [state, setState] = useState<UsagePageState>({ range: { preset: 'last-7-days' }, shareBy: 'source', expandedId: null, ...start, tab: search?.tab === 'records' ? 'records' : start?.tab ?? 'overview', filter: { ...defaultUsageFilter, ...start?.filter } })
   const [phase, setPhase] = useState(loading)
   const span = resolveDayRange(state.range, billingToday) ?? { from: usageEarliest, to: billingToday }
   const overview = buildUsageOverview(span, supportsConversations)
