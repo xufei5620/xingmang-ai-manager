@@ -302,6 +302,47 @@ describe('native chat project folders', () => {
     expect(await service.resolve(xm, folderId)).toMatchObject({ ok: true })
   })
 
+  it('requires a live choice or binding for a saved path unless the host allows remembered folders', async () => {
+    const { service, deps, save, select, project, chooseFolder, defaultProjectPath } = fixture()
+    const saved = await save('first', (await select()).folderId)
+    const target = { owner: { ...xm }, projectPath: project, folderIdentity: saved.folderIdentity! }
+    expect(service.inspectProject(xm, target)).toBe(project)
+    const restarted = createNativeChatFolders(deps)
+    const remembered = createNativeChatFolders({ ...deps, rememberFolders: true })
+    expect(restarted.inspectProject(xm, target)).toBeNull()
+    expect(remembered.inspectProject(xm, target)).toBe(project)
+    const picked = await restarted.selectProjectFolder()
+    if (!picked.ok || !picked.data.folder) throw new Error('expected a selected folder')
+    expect(restarted.inspectProject(xm, target)).toBe(project)
+    expect(restarted.locate(xm, picked.data.folder.folderId)).toEqual({ ok: true, data: project })
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000)
+    expect(restarted.inspectProject(xm, target)).toBeNull()
+    expect(service.inspectProject(xm, target)).toBe(project)
+    expect(chooseFolder).toHaveBeenCalledTimes(2)
+    expect(defaultProjectPath).not.toHaveBeenCalled()
+  })
+
+  it('never follows a junction to the original directory or accepts another directory in its place', async () => {
+    const { deps, save, select, project, root } = fixture()
+    const saved = await save('first', (await select()).folderId)
+    const target = { owner: xm, projectPath: project, folderIdentity: saved.folderIdentity! }
+    const remembered = createNativeChatFolders({ ...deps, rememberFolders: true })
+    fc.assert(fc.property(fc.string(), folderIdentity => {
+      fc.pre(folderIdentity !== target.folderIdentity)
+      expect(remembered.inspectProject(xm, { ...target, folderIdentity })).toBeNull()
+    }))
+    const moved = path.join(root, 'moved')
+    fs.renameSync(project, moved)
+    expect(remembered.inspectProject(xm, target)).toBeNull()
+    expect(fs.existsSync(project)).toBe(false)
+    fs.symlinkSync(moved, project, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    expect(remembered.inspectProject(xm, target)).toBeNull()
+    fs.unlinkSync(project)
+    fs.mkdirSync(project)
+    expect(remembered.inspectProject(xm, target)).toBeNull()
+  })
+
   it('says whether a chosen folder is gone, closed to this user, swapped for another, or chosen too long ago', async () => {
     const { service, project, select, state } = fixture()
     const { folderId } = await select()

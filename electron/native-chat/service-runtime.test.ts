@@ -107,7 +107,9 @@ describe('native chat runtime', () => {
     })
     expect(f.fetchImpl).not.toHaveBeenCalled()
     expect(f.resolveCredential).toHaveBeenCalledTimes(1)
-    await expect(f.runtime.beginTurn(f.turn)).resolves.toBeUndefined()
+    // DeepSeek hands back which group it settled on. The others hand back nothing.
+    const resumed = await f.runtime.beginTurn(f.turn)
+    expect(resumed).toEqual(provider === 'dsh' ? { deepSeekGroupHash: expect.any(String) } : undefined)
   })
 
   it.each(['codex', 'claude', 'dsh'] as const)('uses only the current account and a recent balance for %s failures', async provider => {

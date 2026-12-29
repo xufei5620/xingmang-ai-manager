@@ -20,6 +20,9 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.saveDraft',
   'chat.listConversations',
   'chat.listProjects',
+  'chat.getProjectFolderStatus',
+  'chat.getToolColumnPreferences',
+  'chat.updateToolColumnPreferences',
   'chat.getConversationStatus',
   'chat.markConversationRead',
   'chat.updateProject',
@@ -208,7 +211,7 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'chat.openProjectFolder': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '用系统的文件管理器打开刚选好的项目目录，只收目录标识；目录不在了、没有权限分开说明。',
+    note: '打开刚选好的目录或按项目编号打开已记录的目录。由主程序核对账号和目录身份。',
   },
   'chat.listDrafts': {
     sites: { xm: 'supported', api: 'supported' },
@@ -229,6 +232,21 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '按当前账号和可选工具分页列出项目。单个工具先列置顶项目，未选择文件夹的对话归在一起。',
+  },
+  'chat.getProjectFolderStatus': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '展开项目时核对该项目的文件夹是否还在，不返回路径。',
+  },
+  'chat.getToolColumnPreferences': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '读取当前账号在此工具下的侧栏收起状态和排列方式。',
+  },
+  'chat.updateToolColumnPreferences': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '保存当前账号在此工具下的侧栏收起状态或排列方式。',
   },
   'chat.updateProject': {
     sites: { xm: 'supported', api: 'supported' },
@@ -273,7 +291,7 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'chat.createConversation': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '按账号与当前默认配置创建原生对话，校验厂商/模型/权限/交互方式合法性。',
+    note: '按账号与当前默认配置创建原生对话，校验工具、模型、权限和交互方式。主窗口也可指定已有项目。',
   },
   'chat.updateConversationOptions': {
     sites: { xm: 'supported', api: 'supported' },

@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { providerFillGapMs } from './service'
 import { networkFailureMessages } from '../network-failure'
@@ -14,6 +16,22 @@ const ask = {
     approvalId: 'native-approval', toolName: 'bash', summary: '查看状态',
     arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const,
   },
+}
+
+const createInProject = { providerId: 'claude', permissionMode: 'ask' } as const
+const projectMissing = { ok: false, error: { code: 'PROJECT_FOLDER_NOT_FOUND' } }
+
+async function savedProject() {
+  let projectPath = ''
+  const openFolder = vi.fn(async (_directory: string) => {})
+  const f = fixture({}, { chooseFolder: async () => projectPath, openFolder })
+  projectPath = path.join(f.root, 'chosen')
+  fs.mkdirSync(projectPath)
+  const selected = take(await f.chat.selectProjectFolder()).folder!
+  take(await f.chat.createConversation({ providerId: 'codex', permissionMode: 'ask', projectFolderId: selected.folderId }))
+  const [original] = (await f.store.read(account)).conversations
+  const target = { owner: { ...account }, projectPath, folderIdentity: original.folderIdentity! }
+  return { ...f, openFolder, original, target }
 }
 
 describe('M1-27 native chat service', () => {
@@ -88,6 +106,77 @@ describe('M1-27 native chat service', () => {
     }
     expect(openFolder).not.toHaveBeenCalled()
     expect(await f.chat.openProjectFolder({ folderId })).toMatchObject({ error: { code: 'UNSUPPORTED' } })
+  })
+
+  it('opens and creates from a checked project with a fresh binding, leaving every staged folder usable', async () => {
+    const { chat, target, openFolder, store, original, beginTurn, root } = await savedProject()
+    const pending = []
+    for (let i = 0; i < 32; ++i) pending.push(take(await chat.hosted.grantFolder(root)).folderId)
+    expect(take(await chat.hosted.checkProjectFolder(target))).toEqual({ available: true })
+    expect(openFolder).not.toHaveBeenCalled()
+    expect(take(await chat.hosted.openProjectFolder(target))).toEqual({ opened: true })
+    expect(openFolder.mock.calls).toEqual([[target.projectPath]])
+    openFolder.mockRejectedValueOnce(new Error(target.projectPath))
+    const failed = await chat.hosted.openProjectFolder(target)
+    expect(failed).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(JSON.stringify(failed)).not.toContain('xm-chat-flow')
+    vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('disk full'))
+    expect(await chat.hosted.createProjectConversation(target, createInProject)).toMatchObject({ ok: false })
+    expect((await store.read(account)).conversations).toEqual([original])
+    const created = take(await chat.hosted.createProjectConversation(target, createInProject))
+    expect(created.projectFolder).toMatchObject({ displayName: 'chosen', isDefaultWorkspace: false })
+    expect(created.projectFolder.folderId).not.toBe(original.projectFolder.folderId)
+    expect(JSON.stringify(created)).not.toContain('xm-chat-flow')
+    expect((await store.read(account)).conversations).toEqual([original, expect.objectContaining({
+      conversationId: created.conversationId, projectPath: target.projectPath, folderIdentity: target.folderIdentity,
+    })])
+    for (const { providerId, conversationId } of [original, created]) {
+      expect(await chat.getProviderOptions({ providerId, conversationId })).toMatchObject({ ok: true })
+    }
+    for (const folderId of pending) expect(take(await chat.hosted.inspectFolder(folderId)).projectPath).toBe(root)
+    expect(beginTurn).not.toHaveBeenCalled()
+  })
+
+  it('rejects stale account leases, mixed selectors and untrusted records without a default fallback', async () => {
+    const { build, target, root, openFolder, store, original, readOptions } = await savedProject()
+    const { hosted } = build({ rememberFolders: true })
+    const switched = { error: { code: 'ACCOUNT_SWITCHED' } }
+    readOptions.mockClear()
+    for (const owner of [{ ...account, siteId: 'api' } as const, { ...account, userId: 10 }, { ...account, sessionRevision: 8 }]) {
+      const stale = { ...target, owner }
+      expect(await hosted.checkProjectFolder(stale)).toMatchObject(switched)
+      expect(await hosted.openProjectFolder(stale)).toMatchObject(switched)
+      expect(await hosted.createProjectConversation(stale, createInProject)).toMatchObject(switched)
+    }
+    for (const selector of [{ projectFolderId: null }, { projectFolderId: 'picked' }, { projectId: 'other' }]) {
+      expect(await hosted.createProjectConversation(target, { ...createInProject, ...selector }))
+        .toMatchObject({ error: { code: 'INVALID_INPUT' } })
+    }
+    const untrusted = build({ rememberFolders: false }).hosted
+    expect(take(await untrusted.checkProjectFolder(target))).toEqual({ available: false })
+    expect(await untrusted.openProjectFolder(target)).toMatchObject(projectMissing)
+    expect(await untrusted.createProjectConversation(target, createInProject)).toMatchObject(projectMissing)
+    fs.renameSync(target.projectPath, target.projectPath + '-moved')
+    expect(take(await hosted.checkProjectFolder(target))).toEqual({ available: false })
+    expect(await hosted.openProjectFolder(target)).toMatchObject(projectMissing)
+    expect(await hosted.createProjectConversation(target, createInProject)).toMatchObject(projectMissing)
+    expect(openFolder).not.toHaveBeenCalled()
+    expect(readOptions).not.toHaveBeenCalled()
+    expect(fs.existsSync(target.projectPath)).toBe(false)
+    expect(fs.existsSync(path.join(root, 'project'))).toBe(false)
+    expect((await store.read(account)).conversations).toEqual([original])
+  })
+
+  it('rechecks the project after the catalog wait and before inserting a conversation', async () => {
+    const { chat, target, original, store, listAccountModels } = await savedProject()
+    listAccountModels.mockImplementationOnce(async () => {
+      fs.renameSync(target.projectPath, target.projectPath + '-moved')
+      fs.mkdirSync(target.projectPath)
+      return ['fake-model-standard']
+    })
+    expect(await chat.hosted.createProjectConversation(target, createInProject)).toMatchObject(projectMissing)
+    expect((await store.read(account)).conversations).toEqual([original])
+    expect(take(await chat.hosted.checkProjectFolder(target))).toEqual({ available: false })
   })
 
   it('passes chosen skills on once and shows them with the message', async () => {

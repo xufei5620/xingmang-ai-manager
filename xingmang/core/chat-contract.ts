@@ -225,12 +225,6 @@ export interface ChatSelectProjectFolderResult {
   readonly folder: ChatProjectFolderRef | null
 }
 
-export interface ChatOpenProjectFolderInput {
-  readonly folderId: string
-  /** 对话页带上本段的编号。首页刚选好文件夹时还没有对话。 */
-  readonly conversationId?: string
-}
-
 export interface ChatProviderCatalogSnapshot {
   readonly lease: UiAccountLease | null
   readonly providers: readonly ChatProviderOption[]
@@ -888,9 +882,11 @@ export interface ChatListProjectsInput {
 }
 
 export interface ChatProjectSummary {
-  /** 同一账号各工具共用的列表编号。不能用它打开目录或创建对话。 */
+  /** 同一账号各工具共用的项目编号。使用时由主程序重新核对当前目录。 */
   readonly projectId: string
   readonly displayName: string
+  /** 仅在显示名重复时提供上一级目录名，不含路径。 */
+  readonly parentName?: string
   /** 仅在指定工具的一栏置顶，合并搜索仍按最近时间。 */
   readonly pinned: boolean
   readonly isDefaultWorkspace: boolean
@@ -905,6 +901,27 @@ export interface ChatProjectListPage {
   readonly items: readonly ChatProjectSummary[]
   readonly nextCursor: string | null
   readonly hasMore: boolean
+}
+
+export type ChatOpenProjectFolderInput =
+  | {
+      readonly folderId: string
+      /** 对话页带上本段的编号。首页刚选好文件夹时还没有对话。 */
+      readonly conversationId?: string
+      readonly projectId?: never
+    }
+  | { readonly projectId: string; readonly folderId?: never; readonly conversationId?: never }
+
+export interface ChatToolColumnPreferences {
+  readonly collapsed: boolean
+  readonly order: 'project' | 'time'
+}
+
+/** 只提交本次改动的项，收起和排序可以分别保存。 */
+export interface ChatUpdateToolColumnPreferencesInput {
+  readonly providerId: string
+  readonly collapsed?: boolean
+  readonly order?: ChatToolColumnPreferences['order']
 }
 
 export type ChatUpdateProjectInput =
@@ -925,7 +942,7 @@ export interface ChatProjectPreference {
   displayName?: string
   pinned?: string[]
   removed?: Record<string, string[]>
-  linked?: { ids: string[]; displayName: string }
+  linked?: { ids: string[]; displayName: string; currentId?: string }
 }
 
 type ProjectMember = Pick<ChatConversationSummary, 'providerId' | 'conversationId' | 'updatedAt' | 'projectFolder'>
@@ -994,10 +1011,14 @@ export function buildChatProjectPage<T extends ProjectMember>(
   { providerId, cursor, limit = 50 }: ChatListProjectsInput,
   projectIdFor: (record: T) => string,
   preferences: Readonly<Record<string, ChatProjectPreference>> = {},
+  parentNameFor?: (projectId: string, record: T) => string | undefined,
 ): ChatProjectListPage | null {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return null
   const filtered = records.filter(record => providerId === undefined || record.providerId === providerId)
   const projects: ChatProjectSummary[] = []
+  const names = new Set<string>()
+  const repeated = new Set<string>()
+  const representatives = new Map<string, T>()
   for (const [projectId, group] of groupChatProjects(filtered, projectIdFor, preferences)) {
     const settings = preferences[projectId]
     const hidden = new Set<string>()
@@ -1010,9 +1031,15 @@ export function buildChatProjectPage<T extends ProjectMember>(
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
     if (!visible.length) continue
     const { displayName, isDefaultWorkspace } = visible[0].projectFolder
+    const name = isDefaultWorkspace ? '未选择文件夹' : settings?.displayName ?? settings?.linked?.displayName ?? displayName
+    if (parentNameFor && !isDefaultWorkspace) {
+      if (names.has(name)) repeated.add(name)
+      names.add(name)
+      representatives.set(projectId, visible[0])
+    }
     projects.push({
       projectId, isDefaultWorkspace,
-      displayName: isDefaultWorkspace ? '未选择文件夹' : settings?.displayName ?? settings?.linked?.displayName ?? displayName,
+      displayName: name,
       pinned: providerId !== undefined && !!settings?.pinned?.includes(providerId),
       updatedAt: visible[0].updatedAt, conversationCount: visible.length, conversationIds: visible.map(item => item.conversationId),
     })
@@ -1022,10 +1049,21 @@ export function buildChatProjectPage<T extends ProjectMember>(
   const pageCursor = (item: ChatProjectSummary) => (providerId ?? 'all') + '.' + item.projectId
   const start = cursor === undefined ? 0 : projects.findIndex(item => pageCursor(item) === cursor) + 1
   if (cursor !== undefined && !start) return null
-  const items = projects.slice(start, start + limit)
+  // 同名的另一项可能在下一页，也可能被此工具隐藏，按筛选后、分页前的整份清单判断。
+  const items = projects.slice(start, start + limit).map(item => {
+    const member = representatives.get(item.projectId)
+    if (!member || !repeated.has(item.displayName)) return item
+    const parentName = parentNameFor?.(item.projectId, member)
+    return parentName ? { ...item, parentName } : item
+  })
   const hasMore = start + items.length < projects.length
   return { items, hasMore, nextCursor: hasMore ? pageCursor(items[items.length - 1]) : null }
 }
+
+export const CHAT_PROJECT_CONVERSATION_FIELDS: readonly string[] = [
+  'projectId', 'providerId', 'billingSourceKind', 'title', 'modelId', 'reasoningEffort',
+  'permissionMode', 'interactionMode', 'fastMode', 'projectLabel',
+] satisfies (keyof ChatCreateConversationInput)[]
 
 export interface ChatCreateConversationInput {
   readonly providerId: string
@@ -1038,6 +1076,8 @@ export interface ChatCreateConversationInput {
   readonly fastMode?: boolean
   readonly projectLabel?: string | null
   readonly projectFolderId?: string | null
+  /** 主窗口在已有项目中新建时使用。与刚选的 projectFolderId 只能传一个。 */
+  readonly projectId?: string
 }
 
 export interface ChatUpdateConversationOptionsInput {
@@ -1545,6 +1585,11 @@ export function buildChatStatus(
 /** 只在主窗口提供项目和对话状态。内部托管的对话不进入这个列表。 */
 export interface ChatBridgeService extends ChatDomainService {
   listProjects(input?: ChatListProjectsInput): Promise<UiResult<ChatProjectListPage, ChatErrorCode>>
+  openProjectFolder(input: ChatOpenProjectFolderInput): Promise<UiResult<{ readonly opened: true }, ChatErrorCode>>
+  /** 展开时按需查一次，结果不代替真正使用时的核对。 */
+  getProjectFolderStatus(input: { readonly projectId: string }): Promise<UiResult<{ readonly available: boolean }, ChatErrorCode>>
+  getToolColumnPreferences(input: { readonly providerId: string }): Promise<UiResult<ChatToolColumnPreferences, ChatErrorCode>>
+  updateToolColumnPreferences(input: ChatUpdateToolColumnPreferencesInput): Promise<UiResult<ChatToolColumnPreferences, ChatErrorCode>>
   getConversationStatus(input?: ChatStatusInput): Promise<UiResult<ChatStatusSnapshot, ChatErrorCode>>
   markConversationRead(input: ChatMarkReadInput): Promise<UiResult<{ readonly marked: boolean }, ChatErrorCode>>
   /** 改名各工具共用，传 null 恢复文件夹名。移除只隐藏当前工具的项目，不删除对话。 */
