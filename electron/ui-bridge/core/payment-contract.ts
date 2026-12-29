@@ -54,10 +54,15 @@ export type PaymentDomainEvent =
   /** payment 是 null 说明换了账号，界面要收起上一个账号的付款。 */
   { readonly type: 'payment-changed'; readonly sessionRevision: number; readonly payment: PaymentSnapshot | null }
 
+/** 本机原件已保留，核对订单后只确认这一次损坏，不替任何订单确认收款或发起支付。 */
+export interface PaymentHistoryReview {
+  readonly historyReview: string
+}
+
 /** 跟着一笔付款走到底。下单仍在充值和订阅的接口里，这里只查和重新打开，永远不会另下一单。 */
 export interface PaymentDomainService {
   /** 当前账号最近一笔还没看完结果的付款。软件重启后第一次读，会接着查上次没有结果的那一单。 */
-  getCurrent(): Promise<UiResult<PaymentSnapshot | null, BillingErrorCode>>
+  getCurrent(): Promise<UiResult<PaymentSnapshot | null, BillingErrorCode> & { readonly error?: Partial<PaymentHistoryReview> }>
   /** 立刻去服务器查一次。 */
   check(input: { readonly tradeNo: string }): Promise<UiResult<PaymentSnapshot, BillingErrorCode>>
   /** 先查一次，确实没付才回到同一单的付款页。只有看过差异、点了确认才传 confirm。 */
@@ -67,6 +72,6 @@ export interface PaymentDomainService {
    * 没调用之前，上一单没有结果就不能再下单。钱可能已经收到的（crediting、review），关掉弹窗不要调，
    * 客户明确说要再付一次才调。
    */
-  acknowledge(input: Pick<PaymentSnapshot, 'tradeNo' | 'stage' | 'statusRevision'>): Promise<UiResult<{ readonly acknowledged: true }, BillingErrorCode>>
+  acknowledge(input: Pick<PaymentSnapshot, 'tradeNo' | 'stage' | 'statusRevision'> | PaymentHistoryReview): Promise<UiResult<{ readonly acknowledged: true }, BillingErrorCode>>
   subscribe(listener: (event: PaymentDomainEvent) => void): UiUnsubscribe
 }

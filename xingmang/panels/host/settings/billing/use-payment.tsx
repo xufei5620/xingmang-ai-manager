@@ -52,7 +52,8 @@ interface PaymentFlowOptions {
   findPlan?(payment: PaymentSnapshot): PlanOption | null
   /** 认得订单也要再核对当前选项。对不上时只能帮客户填回原来的选择。 */
   onPayAgainFrom(payment: PaymentSnapshot, canRetry: boolean): void
-  onSettled(payment: PaymentSnapshot): void
+  refreshOrders(): void
+  onSettled?(payment: PaymentSnapshot): void
 }
 
 export interface PaymentFlow {
@@ -70,25 +71,57 @@ export function minutesUntil(expiresAt: string | null, now: number): number | nu
   return Number.isFinite(minutes) && minutes > 0 ? minutes : null
 }
 
+export function useResumableOrders(payment: PaymentSnapshot | null, refreshOrders: () => void): ReadonlySet<string> {
+  const previous = useRef<PaymentSnapshot | null>(null)
+  useEffect(() => {
+    const last = previous.current
+    previous.current = payment
+    // 后台旧单过期或失败时，眼前这笔的状态没变，只有可继续的单号少了。具体结果从订单列表读。
+    if (payment && last?.tradeNo === payment.tradeNo && last.statusRevision === payment.statusRevision
+      && last.otherConfirmableTradeNos?.some(number => !payment.otherConfirmableTradeNos?.includes(number))) refreshOrders()
+  }, [payment, refreshOrders])
+  return useMemo(() => openTradeNos(payment), [payment])
+}
+
 /** 充值页和订阅页共用：一条付款流程加上它的弹窗。 */
 export function usePaymentFlow({ domains, billing, readyDomains, showToast, openSection }: HostSettingsProps<'payments'>, options: PaymentFlowOptions): PaymentFlow {
-  const latest = useRef(options)
-  latest.current = options
+  const latest = useRef({ ...options, openSection })
+  latest.current = { ...options, openSection }
+  const reviewToast = useRef<AbortController | null>(null)
   const controller = useMemo(() => {
     const created: PaymentController = createPaymentController({
       payments: domains.payments,
       dismissed: dismissedFor(domains.payments),
       readBalance: () => latest.current.readBalance(),
       closePaymentWindow: () => billing.topup.closePaymentWindow(),
-      notify: (text) => showToast({ text }),
+      notify(text, action) {
+        reviewToast.current?.abort()
+        if (action !== 'orders') return showToast({ text })
+        const { signal } = reviewToast.current = new AbortController()
+        showToast({ text, important: true, signal, actionLabel: '查看订单', onAction: () => {
+          if (!signal.aborted) latest.current.openSection('orders')
+        } })
+      },
       onKept: (payment) => showToast({ text: describeKeptOrder(minutesUntil(payment.expiresAt, Date.now())), actionLabel: '继续支付', onAction: () => created.resume(payment.tradeNo) }),
-      onSettled: (payment) => latest.current.onSettled(payment),
+      onSettled(payment) {
+        latest.current.onSettled?.(payment)
+        latest.current.refreshOrders()
+      },
     })
     return created
   }, [domains.payments, billing, showToast])
-  useEffect(() => controller.connect(), [controller])
+  useEffect(() => {
+    const disconnect = controller.connect()
+    return () => {
+      reviewToast.current?.abort()
+      disconnect()
+    }
+  }, [controller])
   useEffect(() => controller.setBalance(options.balance), [controller, options.balance])
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
+  useEffect(() => {
+    if (state.open) reviewToast.current?.abort()
+  }, [state.open])
 
   function pay(order: PlaceOrder) {
     void controller.place(order, (tradeNo) => rememberMethods(domains.payments, tradeNo, options.methods))
@@ -141,7 +174,7 @@ export function usePaymentFlow({ domains, billing, readyDomains, showToast, open
     state,
     controller,
     dialog,
-    openTradeNos: useMemo(() => openTradeNos(payment), [payment]),
+    openTradeNos: useResumableOrders(payment, options.refreshOrders),
     pay,
     resume({ number }) {
       controller.resume(number)

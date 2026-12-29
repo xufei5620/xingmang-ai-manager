@@ -1,5 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { parseAccountAffiliateTransferInput, parseAccountTopupOrdersQuery } from './account-billing'
+import { parseAccountAffiliateTransferInput, parseAccountTopupCheckoutInput, parseAccountTopupOrdersQuery, parseAccountTopupPaymentInput } from './account-billing'
+
+describe('parseAccountTopupCheckoutInput', () => {
+  const input = { amount: 20, paymentMethod: 'alipay' }
+  it('accepts a displayed CNY price only on the classic bridge, apart from order fields', () => {
+    expect(parseAccountTopupCheckoutInput({ ...input, shownPayable: 19.98 })).toEqual({ order: input, shownPayable: 19.98 })
+    expect(parseAccountTopupCheckoutInput({ ...input, shownPayable: null })).toEqual({ order: input, shownPayable: null })
+    expect(parseAccountTopupCheckoutInput(input)).toEqual({ order: input, shownPayable: null })
+    expect(() => parseAccountTopupPaymentInput({ ...input, shownPayable: 20 })).toThrow('未知字段')
+  })
+
+  it('rejects malformed prices and fields that could substitute a checkout or skip confirmation', () => {
+    for (const shownPayable of [0, -1, 0.001, 20.123, Number.NaN, Infinity, Number.MAX_SAFE_INTEGER, '20', {}, true]) {
+      expect(() => parseAccountTopupCheckoutInput({ ...input, shownPayable })).toThrow('报价')
+    }
+    for (const name of ['url', 'confirm', 'fields', 'currency', 'payable']) {
+      expect(() => parseAccountTopupCheckoutInput({ ...input, shownPayable: 20, [name]: 'other' })).toThrow('未知字段')
+    }
+  })
+})
 
 describe('parseAccountTopupOrdersQuery', () => {
   it('trims the order search keyword', () => {

@@ -5,6 +5,7 @@ import type { NewApiBalance } from '../new-api-client'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { RealmAccountError } from '../realm-account'
 import type { RelayBackendClient } from '../relay-backend'
+import { uiPageNames } from '../ui-page-names'
 import type { toUiSubscriptionSelf } from './billing-subscriptions'
 
 export type BillingSite = 'xm' | 'api'
@@ -37,12 +38,16 @@ const messages = {
   SERVER_ERROR: '暂时无法确认结果，请先查看账户记录。',
 }
 type Code = keyof typeof messages
+interface Failure {
+  ok: false
+  error: { code: Code; customerMessage: string; retryable: boolean; historyReview?: string }
+}
 type Result<T> =
   | { ok: true; data: T }
-  | { ok: false; error: { code: Code; customerMessage: string; retryable: boolean } }
+  | Failure
 
 class BillingError extends Error {
-  constructor(readonly code: Code, message = messages[code], readonly retryable = false) { super(message) }
+  constructor(readonly code: Code, message = messages[code], readonly retryable = false, readonly historyReview?: string) { super(message) }
 }
 export function rejectBilling(code: Code): never { throw new BillingError(code) }
 export function rejectChangedPlan(): never {
@@ -67,7 +72,13 @@ export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }
 export function rejectPaymentRead(): never {
-  throw new BillingError('BACKEND_GUARD_BLOCKED', '暂时读不到付款记录，请稍后重试。', true)
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '付款记录读取失败，请稍后重试。若仍无法读取，请更新软件或联系客服。', true)
+}
+export function rejectUnreviewedHistory(id: string): never {
+  throw new BillingError('BACKEND_GUARD_BLOCKED', `本机付款记录有损坏，原件已保留。请先到「${uiPageNames().orders}」核对是否有已付款但未到账的订单。`, false, id)
+}
+export function rejectUnknownPayment(): never {
+  throw new BillingError('PAYMENT_WINDOW_REJECTED', '暂时查不清这笔订单的状态，未打开付款窗口。请稍后重新查询。')
 }
 export function rejectReopen(): never {
   throw new BillingError('PAYMENT_WINDOW_REJECTED', '这一单不能继续付款，请在订单里查看。')
@@ -91,14 +102,12 @@ export function mapBillingError(cause: unknown): Code {
   return 'SERVER_ERROR'
 }
 
-export function toBillingFailure(cause: unknown, readOnly = false): {
-  ok: false
-  error: { code: Code; customerMessage: string; retryable: boolean }
-} {
+export function toBillingFailure(cause: unknown, readOnly = false): Failure {
   const code = mapBillingError(cause)
   const customerMessage = cause instanceof BillingError && cause.code === code ? cause.message : messages[code]
   const retryable = readOnly && (code === 'NETWORK_ERROR' || (cause instanceof BillingError && cause.retryable))
-  return { ok: false, error: { code, customerMessage, retryable } }
+  const historyReview = cause instanceof BillingError && cause.historyReview
+  return { ok: false, error: { code, customerMessage, retryable, ...(historyReview && { historyReview }) } }
 }
 
 export function parseBilling<T>(read: () => T): T {

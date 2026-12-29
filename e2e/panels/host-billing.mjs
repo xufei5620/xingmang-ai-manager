@@ -13,6 +13,13 @@ function installFakeBridge() {
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
+  const historyBlocked = () => ({
+    ok: false,
+    error: {
+      code: 'BACKEND_GUARD_BLOCKED', retryable: false, historyReview: window.fakeHost.historyReview,
+      customerMessage: '本机付款记录有损坏，原件已保留。请先到「订单发票」核对是否有已付款但未到账的订单。',
+    },
+  })
   let previousQuote = null
   let payment = setup.payment ? { statusRevision: 1, ...setup.payment } : null
   // 模拟桥按发送顺序处理关窗和查询。客户连着点时，关窗的通知会在下一次查询途中才送达。
@@ -97,10 +104,11 @@ function installFakeBridge() {
           return ok({ amount, payableAmount: setup.prices?.[amount] ?? window.fakeHost.price ?? amount * 0.9 })
         }),
         createTopupPayment: record('createTopup', async ({ amount, paymentMethod }) => {
+          if (window.fakeHost.historyReview) return historyBlocked()
           await new Promise((resolve) => setTimeout(resolve, 80))
           if (setup.createFails) return fail('NETWORK_ERROR', '暂时连不上服务，请恢复连接后核对结果。')
           orderNumber += 1
-          const changed = setup.changedPrices?.[amount]
+          const changed = window.fakeHost.changedPrices?.[amount]
           if (changed) {
             if (payment?.confirmation && payment.acknowledged) previousQuote = payment
             const next = newPayment({
@@ -133,7 +141,8 @@ function installFakeBridge() {
           if (setup.failOrders) return fail('NETWORK_ERROR', '暂时读不到充值记录')
           if (setup.emptyOrders) return ok({ page, pageSize, total: 0, orders: [] })
           if (keyword) return ok({ page, pageSize, total: 1, orders: [{ ...orders[0], id: 1, tradeNo: 'USR-OLD-1', paidAmount: 66 }].filter(({ tradeNo }) => tradeNo === keyword) })
-          return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders })
+          // 每次过桥都是独立快照。新建和改状态不能直接改动页面上一次读到的结果。
+          return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders: orders.map(order => ({ ...order })) })
         }),
         redeemTopupCode: record('redeem', async ({ code }) => {
           if (code !== 'GOOD') return fail('REDEMPTION_INVALID', '兑换码无效或已使用，请核对兑换记录。')
@@ -183,6 +192,7 @@ function installFakeBridge() {
       forSession: () => ({
         payments: {
           getCurrent: async () => {
+            if (window.fakeHost.historyReview && (!payment || payment.acknowledged)) return historyBlocked()
             if (setup.lockPaymentFile && !window.fakeHost.paymentFileReleased) {
               return { ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '暂时读不到付款记录，请稍后重试。', retryable: true } }
             }
@@ -198,9 +208,10 @@ function installFakeBridge() {
             }
             return ok(payment)
           },
-          check: record('check', async () => {
-            if (!setup.checkEnds) return ok(payment)
-            const latest = { ...payment, stage: setup.checkEnds, statusRevision: payment.statusRevision + 1, canReopen: false }
+          check: record('check', async ({ tradeNo }) => {
+            const stage = setup.expireSecondQuote && tradeNo === 'USR2' ? 'expired' : setup.checkEnds
+            if (!stage) return ok(payment)
+            const latest = { ...payment, stage, statusRevision: payment.statusRevision + 1, canReopen: false, confirmation: undefined }
             await Promise.resolve()
             setPayment(latest)
             await Promise.resolve()
@@ -221,12 +232,20 @@ function installFakeBridge() {
             setPayment({ ...payment, stage: 'waiting', acknowledged: false, confirmation: undefined })
             return ok(payment)
           }),
-          acknowledge: record('acknowledge', async ({ tradeNo, stage, statusRevision }) => dismiss(async () => {
-            if (setup.checkEnds) await Promise.resolve()
+          acknowledge: record('acknowledge', async ({ historyReview, tradeNo, stage, statusRevision }) => dismiss(async () => {
+            if (historyReview !== undefined) {
+              if (historyReview !== window.fakeHost.historyReview) return fail('BACKEND_GUARD_BLOCKED', '上一笔付款状态已变化，请先查看那一单。')
+              window.fakeHost.historyReview = null
+              return ok({ acknowledged: true })
+            }
+            if (setup.checkEnds || stage === 'expired') await Promise.resolve()
             if (tradeNo !== payment?.tradeNo || stage !== payment.stage || statusRevision !== payment.statusRevision) return fail('BACKEND_GUARD_BLOCKED', '订单已变')
-            if (setup.afterAcknowledgement) {
-              setPayment(newPayment(setup.afterAcknowledgement))
-              setup.afterAcknowledgement = null
+            if (setup.afterAcknowledgement?.length) {
+              setPayment(newPayment(setup.afterAcknowledgement.shift()))
+            } else if (previousQuote && stage === 'expired') {
+              const restored = { ...previousQuote, statusRevision: statusRevision + 1 }
+              previousQuote = null
+              setPayment(restored)
             } else setPayment(['success', 'failed', 'expired'].includes(payment.stage) ? null : { ...payment, acknowledged: true })
             return ok({ acknowledged: true })
           })),
@@ -274,7 +293,9 @@ function installFakeBridge() {
   if (setup.invoicePages === 'issued') overview.orders[0].state = 'issued'
   window.xingmangUi = api
   window.fakeHost = { calls, session, orders, overview, quotes: [], offer: setup.offer, emitAccount: (event) => emit('account', event), settleEarlier: () => { orders[1].status = 'success'; orders[1].completedAt = '2026-12-18T03:01:00Z'; emit('billing', { type: 'balance-changed', sessionRevision: 1, balance: snapshot() }) }, emitInvoices: () => emit('invoice', { type: 'invoices-changed', sessionRevision: 1 }), setQuietly: (value) => { payment = value }, setPayment: (change) => { if (change.stage === 'success') balance += payment.creditedUsd ?? 0; setPayment({ ...payment, ...change }) } }
+  window.fakeHost.historyReview = setup.historyReview
   window.fakeHost.usageRows = usageRows
+  window.fakeHost.changedPrices = setup.changedPrices
   window.fakeHost.requestUsage = () => emit('window', { type: 'page-requested', page: 'usage', source: 'notification' })
 }
 
@@ -1175,9 +1196,31 @@ export default function register({ check, open, visit }) {
 
   const priorOrder = { tradeNo: 'USR-prior', kind: 'topup', stage: 'confirming', methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, topupAmount: 20, creditedUsd: 20, planId: null, planTitle: null, createdAt: '2026-12-26T10:00:00Z', expiresAt: null, canReopen: true, acknowledged: false, statusRevision: 1 }
 
+  check('closing during a pending reopen dismisses that exact order again and preserves a later receipt', async page => {
+    await openRecharge(page, { payment: { ...priorOrder, stage: 'waiting' }, hold: 'reopen' })
+    const dialog = payDialog(page)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await page.locator('.xm-toast').getByRole('button', { name: '继续支付' }).click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    assert.equal(await dialog.getByRole('button', { name: '重新打开支付窗口' }).isDisabled(), true)
+    await dialog.getByRole('button', { name: '关闭' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    // 第二次关闭必须送到主进程，哪怕这笔订单上一次关闭后就已经标成看过。
+    assert.deepEqual(await called(page, 'acknowledge'), [
+      [{ tradeNo: priorOrder.tradeNo, stage: 'waiting', statusRevision: 1 }],
+      [{ tradeNo: priorOrder.tradeNo, stage: 'confirming', statusRevision: 2 }],
+    ])
+    await push(page, { tradeNo: 'USR-older', stage: 'success', statusRevision: 3, acknowledged: false, canReopen: false })
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('充值成功').waitFor()
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: priorOrder.tradeNo }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
   check('recharge retries an unreadable receipt and shows success before a new order', async (page) => {
     await openRecharge(page, { payment: { ...priorOrder, stage: 'success', canReopen: false }, lockPaymentFile: true })
     await page.getByText('暂时读不到付款记录，请稍后重试。', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '查看订单', exact: true }).count(), 0)
     await option(page, '$20').click()
     const pay = tier(page, '立即支付 ¥18')
     await pay.click()
@@ -1194,6 +1237,147 @@ export default function register({ check, open, visit }) {
     await pay.click()
     await payDialog(page).getByText('等待支付宝付款').waitFor()
     assert.equal((await called(page, 'createTopup')).length, 1)
+  })
+
+  const historyReview = '865e799b-b4b9-4d31-924f-e31d13fb912b'
+  const reviewOrders = (page) => page.getByRole('button', { name: '查看订单', exact: true })
+  const confirmReview = (page) => tier(page, '我已核对，恢复付款')
+
+  check('damaged payment history requires loaded orders and one explicit review before a new recharge', async (page) => {
+    await openRecharge(page, { historyReview, hold: 'acknowledge' })
+    await page.getByText('本机付款记录有损坏，原件已保留。请先到「订单发票」核对是否有已付款但未到账的订单。').waitFor()
+    await page.evaluate(() => { window.fakeHost.offline = true })
+    await reviewOrders(page).click()
+    const retry = tier(page, '重试')
+    await retry.waitFor()
+    assert.equal(await confirmReview(page).count(), 0)
+    await page.evaluate(() => { window.fakeHost.offline = false })
+    await retry.click()
+    const orders = settings(page).locator('.order-table')
+    await orders.getByText('已支付', { exact: true }).click()
+    await orders.getByText('USR900').waitFor()
+    const confirm = confirmReview(page)
+    await confirm.waitFor()
+    assert.match(await settings(page).innerText(), /已付款但未到账[\s\S]*联系客服[\s\S]*确认后不会自动付款/)
+    assert.deepEqual(await called(page, 'acknowledge'), [])
+    await confirm.evaluate((button) => { button.click(); button.click() })
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }]])
+    assert.equal(await tier(page, '正在确认…').isDisabled(), true)
+    assert.equal(await page.getByText('已恢复付款。如需付款，请重新下单。').count(), 0)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('已恢复付款。如需付款，请重新下单。').waitFor()
+    await confirm.waitFor({ state: 'detached' })
+    await orders.getByText('已支付', { exact: true }).waitFor()
+    await tier(page, '余额充值').click()
+    await option(page, '$20').click()
+    const pay = tier(page, '立即支付 ¥18')
+    await pay.waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.deepEqual(await called(page, 'reopen'), [])
+    await pay.click()
+    await payDialog(page).getByText('等待支付宝付款').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+  })
+
+  check('damaged payment history is rechecked when an acknowledged order times out on the orders page', async (page) => {
+    await openRecharge(page, { historyReview, payment: { ...priorOrder, acknowledged: true, canReopen: false } })
+    await tier(page, '订单发票').click()
+    await confirmReview(page).waitFor()
+    // 留在本页等到旧单结束自动查询。重新读到的凭据才属于现在这份记录。
+    const newer = '530185f7-1fb2-4226-9c2c-314f61ca6f13'
+    await page.evaluate((review) => {
+      window.fakeHost.historyReview = review
+      window.fakeHost.setPayment({ stage: 'unconfirmed' })
+    }, newer)
+    await settings(page).getByText('本机付款记录有损坏，原件已保留。', { exact: true }).waitFor()
+    await confirmReview(page).click()
+    await page.getByText('已恢复付款。如需付款，请重新下单。').waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview: newer }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    assert.deepEqual(await called(page, 'reopen'), [])
+  })
+
+  check('damaged payment history cannot be confirmed twice across a payment event during review', async (page) => {
+    await openRecharge(page, { historyReview, payment: { ...priorOrder, acknowledged: true, canReopen: false }, hold: 'acknowledge' })
+    await tier(page, '订单发票').click()
+    await confirmReview(page).click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await push(page, { stage: 'unconfirmed' })
+    assert.equal(await tier(page, '正在确认…').isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('已恢复付款。如需付款，请重新下单。').waitFor()
+    assert.equal(await confirmReview(page).count(), 0)
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }]])
+  })
+
+  check('an unread receipt takes priority over damaged history as it arrives on the orders page', async (page) => {
+    await openRecharge(page, { historyReview, payment: { ...priorOrder, acknowledged: true, canReopen: false } })
+    await tier(page, '订单发票').click()
+    await confirmReview(page).waitFor()
+    await page.evaluate(() => {
+      // 上一次重读的损坏提醒还在路上时，同一笔已经到账。
+      window.fakeHost.setPayment({ stage: 'unconfirmed' })
+      window.fakeHost.setPayment({ stage: 'success', acknowledged: false })
+    })
+    await confirmReview(page).waitFor({ state: 'detached' })
+    await tier(page, '余额充值').click()
+    await payDialog(page).getByText('充值成功').waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [])
+    await payDialog(page).getByRole('button', { name: '完成' }).click()
+    await tier(page, '订单发票').click()
+    await confirmReview(page).waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ tradeNo: priorOrder.tradeNo, stage: 'success', statusRevision: 3 }]])
+  })
+
+  check('damaged payment history found at checkout never replays that click or dismisses a surviving receipt', async (page) => {
+    await openRecharge(page, { payment: { ...priorOrder, acknowledged: true }, hold: 'createTopup' })
+    await option(page, '$20').click()
+    await tier(page, '立即支付 ¥18').click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await page.evaluate((review) => {
+      window.fakeHost.historyReview = review
+      window.fakeHost.release()
+    }, historyReview)
+    await reviewOrders(page).click()
+    await confirmReview(page).waitFor()
+    // 客户还在核对历史时，主进程已收到前一单的到账回执，通知还没到界面。
+    await page.evaluate((receipt) => window.fakeHost.setQuietly(receipt), { ...priorOrder, stage: 'success', statusRevision: 2, canReopen: false })
+    await confirmReview(page).click()
+    await page.getByText('已恢复付款。如需付款，请重新下单。').waitFor()
+    await tier(page, '余额充值').click()
+    await payDialog(page).getByText('充值成功').waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }]])
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
+    await payDialog(page).getByRole('button', { name: '完成' }).click()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }], [{ tradeNo: priorOrder.tradeNo, stage: 'success', statusRevision: 2 }]])
+  })
+
+  check('damaged payment history blocks a balance purchase and rejects stale confirmation even with no orders', async (page) => {
+    await openRecharge(page)
+    const buy = await selectBalance(page)
+    await page.evaluate((review) => {
+      window.fakeHost.historyReview = review
+      window.fakeHost.orders.length = 0
+    }, historyReview)
+    await buy.click()
+    await reviewOrders(page).click()
+    await settings(page).getByText('暂无订单').waitFor()
+    await confirmReview(page).waitFor()
+    const reads = (await called(page, 'listOrders')).length
+    const newer = '530185f7-1fb2-4226-9c2c-314f61ca6f13'
+    await page.evaluate((review) => { window.fakeHost.historyReview = review }, newer)
+    await confirmReview(page).click()
+    await page.getByText('上一笔付款状态已变化，请先查看那一单。').waitFor()
+    assert.equal(await page.getByText('已恢复付款。如需付款，请重新下单。').count(), 0)
+    await confirmReview(page).waitFor()
+    assert.ok((await called(page, 'listOrders')).length > reads)
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }]])
+    await confirmReview(page).click()
+    await page.getByText('已恢复付款。如需付款，请重新下单。').waitFor()
+    assert.deepEqual(await called(page, 'acknowledge'), [[{ historyReview }], [{ historyReview: newer }]])
+    assert.deepEqual(await called(page, 'buyWithBalance'), [])
+    assert.deepEqual(await called(page, 'createSubscription'), [])
   })
 
   check('payment echoes allow the first checkout click during an ordered close and status read', async (page) => {
@@ -1388,8 +1572,8 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
   })
 
-  check('two declined checkout quotes remain resumable and the earlier one requires its own confirmation', async (page) => {
-    await openRecharge(page, { changedPrices: { 20: 19.35, 60: 56.7 }, hold: 'reopen' })
+  async function declineTwoQuotes(page, setup = {}) {
+    await openRecharge(page, { changedPrices: { 20: 19.35, 60: 56.7 }, ...setup })
     const dialog = payDialog(page)
     for (const [amount, quote, charge] of [[20, 18, '19.35'], [60, 54, '56.70']]) {
       await option(page, `$${amount}`).click()
@@ -1398,6 +1582,70 @@ export default function register({ check, open, visit }) {
       assert.ok((await dialog.innerText()).includes(`¥${charge}`))
       await dialog.getByRole('button', { name: '暂不支付' }).click()
     }
+  }
+
+  check('two declined checkout quotes refresh both recent entries on the same page', async (page) => {
+    await declineTwoQuotes(page)
+    const recent = settings(page).locator('.order-table')
+    await recent.getByRole('button', { name: '继续支付' }).nth(1).waitFor()
+    assert.equal((await called(page, 'listOrders')).length >= 3, true)
+    await recent.locator('.rec-row').filter({ hasText: '¥19.35' }).getByRole('button', { name: '继续支付' }).click()
+    await payDialog(page).getByText('应付金额已变化').waitFor()
+    assert.match(await payDialog(page).innerText(), /¥19\.35[\s\S]*USR1/)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR1' }]])
+    assert.equal((await called(page, 'createTopup')).length, 2)
+  })
+
+  for (const retry of [false, true]) {
+    check(`two declined checkout quotes allow one ${retry ? 'retry' : 'different tier'} on the first click after the second expires`, async page => {
+      await declineTwoQuotes(page, { expireSecondQuote: !retry, expireOnConfirm: retry })
+      // 第三单按报价收，不再触发变价后的整排报价刷新，只应核一次客户选中的档位。
+      await page.evaluate(() => { window.fakeHost.changedPrices = null })
+      const dialog = payDialog(page)
+      const before = (await called(page, 'quote')).length
+      if (retry) {
+        await page.locator('.xm-toast').getByRole('button', { name: '继续支付' }).click()
+        await dialog.getByRole('button', { name: '确认并打开支付窗口' }).click()
+        await dialog.getByText('支付已超时').waitFor()
+        await dialog.getByRole('button', { name: '重新支付' }).click()
+      } else {
+        await option(page, '$20').click()
+        await tier(page, '立即支付 ¥18').click()
+      }
+      await dialog.getByText('等待支付宝付款').waitFor()
+      assert.match(await dialog.innerText(), /USR3/)
+      const amount = retry ? 60 : 20
+      assert.deepEqual((await called(page, 'quote')).slice(before), [[{ amount }]])
+      assert.deepEqual(await called(page, 'createTopup'), [20, 60, amount].map(value => [{ amount: value, paymentMethod: 'alipay' }]))
+      assert.deepEqual(await called(page, 'reopen'), retry ? [[{ tradeNo: 'USR2' }], [{ tradeNo: 'USR2', confirm: true }]] : [])
+    })
+  }
+
+  for (const section of ['recharge', 'orders']) {
+    check(`a background order expiry refreshes ${section} without removing the current checkout`, async page => {
+      await declineTwoQuotes(page)
+      if (section === 'orders') await tier(page, '订单发票').click()
+      const row = (price) => settings(page).locator('.rec-row').filter({ hasText: price })
+      const resume = (price) => row(price).getByRole('button', { name: '继续支付' })
+      await resume('¥19.35').waitFor()
+      await resume('¥56.70').waitFor()
+      const reads = (await called(page, 'listOrders')).length
+      await page.evaluate(() => {
+        window.fakeHost.orders.find(({ tradeNo }) => tradeNo === 'USR1').status = 'expired'
+        window.fakeHost.setPayment({ otherConfirmableTradeNos: [] })
+      })
+      await resume('¥19.35').waitFor({ state: 'detached' })
+      await row('¥19.35').getByText('已过期').waitFor()
+      assert.equal((await called(page, 'listOrders')).length, reads + 1)
+      assert.equal(await resume('¥56.70').isEnabled(), true)
+      assert.deepEqual(await called(page, 'reopen'), [])
+      assert.equal((await called(page, 'createTopup')).length, 2)
+    })
+  }
+
+  check('two declined checkout quotes remain resumable and the earlier one requires its own confirmation', async (page) => {
+    await declineTwoQuotes(page, { hold: 'reopen' })
+    const dialog = payDialog(page)
     await tier(page, '订单发票').click()
     const resume = (price) => settings(page).locator('.rec-row').filter({ hasText: price }).getByRole('button', { name: '继续支付' })
     await resume('¥56.70').waitFor()
@@ -1437,7 +1685,7 @@ export default function register({ check, open, visit }) {
   check('approving another payment cannot open or replace the held order that appears next', async (page) => {
     const payment = { tradeNo: 'USR-got', kind: 'topup', stage: 'crediting', statusRevision: 5, methodType: 'alipay', methodName: '支付宝', payable: { amount: 18, currency: 'CNY' }, creditedUsd: 20, canReopen: false, acknowledged: false }
     const afterAcknowledgement = { tradeNo: 'USR-held', kind: 'subscription', stage: 'unconfirmed', planId: 3, planTitle: '进阶套餐', payable: { amount: 10, currency: 'USD' }, confirmation: { quoted: null } }
-    await openRecharge(page, { payment, afterAcknowledgement })
+    await openRecharge(page, { payment, afterAcknowledgement: [afterAcknowledgement] })
     await payDialog(page).getByRole('button', { name: '关闭' }).click()
     assert.deepEqual(await called(page, 'acknowledge'), [])
     await option(page, '$20').click()
@@ -1453,6 +1701,31 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: 'USR-held', confirm: true }]])
     assert.deepEqual(await called(page, 'createTopup'), [])
     assert.deepEqual(await called(page, 'createSubscription'), [])
+  })
+
+  check('after a restart two unread receipts lead to the interrupted third order before any new payment', async page => {
+    const first = { ...priorOrder, tradeNo: 'USR-first', stage: 'success', canReopen: false }
+    const second = { ...first, tradeNo: 'USR-second', statusRevision: 2 }
+    const third = { ...priorOrder, tradeNo: 'USR-third', statusRevision: 3, canReopen: false }
+    await openRecharge(page, { payment: first, afterAcknowledgement: [second, third] })
+    const dialog = payDialog(page)
+    for (const [index, receipt] of [first, second].entries()) {
+      await dialog.getByText('充值成功').waitFor()
+      await dialog.getByRole('button', { name: '完成' }).click()
+      assert.deepEqual((await called(page, 'acknowledge'))[index], [{ tradeNo: receipt.tradeNo, stage: 'success', statusRevision: receipt.statusRevision }])
+    }
+    await dialog.getByText('USR-third').waitFor()
+    assert.match(await dialog.innerText(), /正在确认/)
+    assert.equal(await dialog.getByRole('button', { name: '重新打开支付窗口' }).count(), 0)
+    assert.equal((await called(page, 'acknowledge')).length, 2)
+    await dialog.getByRole('button', { name: '关闭' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'reopen'), [])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+    await option(page, '$20').click()
+    await tier(page, '立即支付 ¥18').click()
+    await dialog.getByText('等待支付宝付款').waitFor()
+    assert.deepEqual(await called(page, 'createTopup'), [[{ amount: 20, paymentMethod: 'alipay' }]])
   })
 
   check('after a restart the unfinished order is shown first and a new one needs another click', async (page) => {

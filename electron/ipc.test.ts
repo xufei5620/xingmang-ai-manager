@@ -29,6 +29,7 @@ import { XINGMANG_AI_SKILL_KEY_NAME, XINGMANG_IMAGE_MCP_NO_NODE_WARNING, resolve
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
 import { passwordChangeUnconfirmedMessage } from './password-change-unconfirmed'
 import { PaymentCheckoutRejected } from './payment-window'
+import type { RelayBackendClient } from './relay-backend'
 import { assetThumbnailUrl } from './asset-thumbnail'
 import type { AiOperationProgressObserver } from './ai-operation-progress'
 import { AiAnswerCutOffError, aiAnswerCutOffMessages } from './ai-answer-cut-off'
@@ -10774,6 +10775,171 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换，请重试')
       expect(paymentWindow.open).not.toHaveBeenCalled()
       expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it('asks about a changed form amount once before opening the same classic top-up order', async () => {
+      const accountService = accountServiceStub()
+      const parent = { isDestroyed: () => false }
+      electronMocks.browserWindowFromWebContents.mockReturnValue(parent)
+      const { paymentWindow } = register(serviceStub(), undefined, undefined, accountService)
+      const form = {
+        action: 'https://pay.example.test/submit', allowedOrigin: 'https://pay.example.test', method: 'POST' as const,
+        tradeNo: 'order-1', fields: [{ name: 'money', value: '19.98' }, { name: 'sign', value: 'form-only' }],
+      }
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue(form)
+      electronMocks.showMessageBox.mockImplementationOnce(async () => {
+        expect(paymentWindow.open).not.toHaveBeenCalled()
+        return { response: 1 }
+      })
+      const input = { amount: 20, paymentMethod: 'alipay', shownPayable: 20 }
+      const receipt = await electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), input)
+      expect(electronMocks.showMessageBox).toHaveBeenCalledExactlyOnceWith(parent, expect.objectContaining({
+        detail: expect.stringMatching(/¥20\.00.*¥19\.98/s),
+        defaultId: 0, cancelId: 0, buttons: ['暂不支付', '打开支付窗口'],
+      }))
+      expect(accountService.createTopupPayment).toHaveBeenCalledExactlyOnceWith({ amount: 20, paymentMethod: 'alipay' })
+      expect(paymentWindow.open).toHaveBeenCalledExactlyOnceWith(form, parent)
+      expect(receipt).toEqual({ opened: true, tradeNo: 'order-1', confirmedPayableText: '¥19.98' })
+      expect(JSON.stringify([receipt, electronMocks.showMessageBox.mock.calls])).not.toMatch(/form-only|pay\.example\.test/)
+    })
+
+    it.each([
+      { amount: 21, currency: 'CNY', text: '¥21.00' },
+      { amount: 20, currency: 'USD', text: '$20.00' },
+      { amount: null, currency: null, text: '未提供' },
+    ])('leaves the classic payment window closed when the customer declines a changed or missing price ($text)', async ({ amount, currency, text }) => {
+      const accountService = accountServiceStub()
+      electronMocks.browserWindowFromWebContents.mockReturnValue({ isDestroyed: () => false })
+      const { paymentWindow } = register(serviceStub(), undefined, undefined, accountService)
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://pay.example.test/only-in-main', tradeNo: 'order-2', expiresAt: null,
+        ...(amount !== null && currency ? { payable: { amount, currency } } : {}),
+      })
+      const payment = electronMocks.handlers.get('account:create-topup-payment')!
+      const result = await payment(trustedEvent(), { amount: 20, paymentMethod: 'alipay', shownPayable: 20 })
+      expect(result).toEqual({ opened: false, tradeNo: null })
+      expect(electronMocks.showMessageBox).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({
+        detail: expect.stringContaining(text),
+      }))
+      expect(JSON.stringify(electronMocks.showMessageBox.mock.calls)).not.toContain('only-in-main')
+      expect(accountService.createTopupPayment).toHaveBeenCalledOnce()
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it('never opens a classic top-up for a switched account or a closed window after confirmation', async () => {
+      const accountService = accountServiceStub()
+      let closed = false
+      electronMocks.browserWindowFromWebContents.mockReturnValue({ isDestroyed: () => closed })
+      const { paymentWindow } = register(serviceStub(), undefined, undefined, accountService)
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://pay.example.test/order', tradeNo: 'order-3', expiresAt: null,
+        payable: { amount: 21, currency: 'CNY' },
+      })
+      const payment = electronMocks.handlers.get('account:create-topup-payment')!
+      const input = { amount: 20, paymentMethod: 'alipay', shownPayable: 20 }
+      electronMocks.showMessageBox.mockImplementationOnce(async () => {
+        vi.mocked(accountService.getSessionRevision!).mockReturnValue(2)
+        return { response: 1 }
+      })
+      await expect(payment(trustedEvent(), input)).rejects.toThrow('账号刚刚切换')
+      electronMocks.showMessageBox.mockImplementationOnce(async () => {
+        closed = true
+        return { response: 1 }
+      })
+      await expect(payment(trustedEvent(), input)).resolves.toEqual({ opened: false, tradeNo: null })
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it.each(['wxpay', 'stripe'])('confirms a historical classic QR order for %s without exposing the code', async (paymentMethod) => {
+      const { accountService, paymentWindow } = register()
+      const historical: RelayBackendClient = accountService
+      historical.getActiveSiteId = () => 'solov-api'
+      const parent = { isDestroyed: () => false }
+      electronMocks.browserWindowFromWebContents.mockReturnValue(parent)
+      const openQrCode = vi.fn()
+      Object.assign(paymentWindow, { openQrCode })
+      const qr = { code: 'weixin://checkout/qr-only', tradeNo: 'qr-order', amount: 15, currency: 'USD', expiresAt: null }
+      vi.mocked(historical.createTopupPayment).mockResolvedValue({ kind: 'qrcode', ...qr })
+      electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+      const result = await electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), {
+        amount: 15, paymentMethod, shownPayable: 15,
+      })
+      expect(result).toEqual({ opened: true, tradeNo: qr.tradeNo, confirmedPayableText: '$15.00' })
+      expect(electronMocks.showMessageBox).toHaveBeenCalledOnce()
+      expect(openQrCode).toHaveBeenCalledExactlyOnceWith(qr, parent)
+      expect(JSON.stringify([result, electronMocks.showMessageBox.mock.calls])).not.toContain('qr-only')
+    })
+
+    it('does not open a classic order that expired while the price was being confirmed', async () => {
+      const { accountService, paymentWindow } = register()
+      electronMocks.browserWindowFromWebContents.mockReturnValue({ isDestroyed: () => false })
+      const now = Date.now()
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://pay.example.test/order', tradeNo: 'expires-soon',
+        expiresAt: new Date(now + 60_000).toISOString(), payable: { amount: 16, currency: 'CNY' },
+      })
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+      try {
+        electronMocks.showMessageBox.mockImplementationOnce(async () => {
+          clock.mockReturnValue(now + 60_001)
+          return { response: 1 }
+        })
+        await expect(electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), {
+          amount: 15, paymentMethod: 'alipay', shownPayable: 15,
+        })).rejects.toThrow('订单已过期')
+        expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+      } finally {
+        clock.mockRestore()
+      }
+    })
+
+    it('does not place another classic top-up while the first request is in flight', async () => {
+      const { accountService, paymentWindow } = register()
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://pay.example.test/order', tradeNo: 'order-4', expiresAt: null,
+        payable: { amount: 20, currency: 'CNY' },
+      })
+      const payment = electronMocks.handlers.get('account:create-topup-payment')!
+      const input = { amount: 20, paymentMethod: 'alipay' }
+      const results = await Promise.allSettled([payment(trustedEvent(), input), payment(trustedEvent(), input)])
+      expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+      expect(accountService.createTopupPayment).toHaveBeenCalledOnce()
+      expect(paymentWindow.openUrl).toHaveBeenCalledOnce()
+    })
+
+    it('rejects an unidentified or invalid changed classic order and fails closed if the price prompt fails', async () => {
+      const { accountService, paymentWindow } = register()
+      electronMocks.browserWindowFromWebContents.mockReturnValue({ isDestroyed: () => false })
+      const order = {
+        kind: 'url' as const, url: 'https://pay.example.test/order', tradeNo: 'order-6', expiresAt: null,
+        payable: { amount: 21, currency: 'CNY' },
+      }
+      vi.mocked(accountService.createTopupPayment)
+        .mockResolvedValueOnce({ ...order, tradeNo: null })
+        .mockResolvedValueOnce({ ...order, payable: { amount: 21, currency: 'untrusted string' } })
+        .mockResolvedValueOnce(order)
+      const pay = () => electronMocks.handlers.get('account:create-topup-payment')!(trustedEvent(), {
+        amount: 20, paymentMethod: 'alipay', shownPayable: 20,
+      })
+      await expect(pay()).rejects.toThrow('请先到「我的订单」核对')
+      await expect(pay()).rejects.toThrow('支付通道暂时异常')
+      expect(electronMocks.showMessageBox).not.toHaveBeenCalled()
+      electronMocks.showMessageBox.mockRejectedValueOnce(new Error('sensitive OS error'))
+      await expect(pay()).rejects.toThrow('支付通道暂时异常')
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it.each([20, null])('opens a classic order without another prompt for a matching or undisplayed quote (%s)', async (shownPayable) => {
+      const { accountService, paymentWindow } = register()
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue({
+        kind: 'url', url: 'https://pay.example.test/order', tradeNo: 'order-5', expiresAt: null,
+        payable: { amount: shownPayable ?? 21, currency: 'CNY' },
+      })
+      const payment = electronMocks.handlers.get('account:create-topup-payment')!
+      await expect(payment(trustedEvent(), { amount: 20, paymentMethod: 'alipay', shownPayable }))
+        .resolves.toEqual({ opened: true, tradeNo: 'order-5' })
+      expect(electronMocks.showMessageBox).not.toHaveBeenCalled()
+      expect(paymentWindow.openUrl).toHaveBeenCalledOnce()
     })
 
     it('closes the payment window from the recharge page like its own close button, keeping the order confirmation alive', async () => {

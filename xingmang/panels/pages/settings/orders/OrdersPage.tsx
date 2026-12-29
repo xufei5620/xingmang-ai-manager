@@ -6,6 +6,7 @@ import { formatMoney } from '../records/money'
 import { Pager } from '../records/Pager'
 import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
+import { SettingsCard, SettingsRow } from '../SettingsLayout'
 import { OrderRow } from './OrderRow'
 import { defaultOrdersFilter, isOrdersFiltered, orderKindLabels, orderStatuses, type OrderKind, type OrderRecord, type OrderStatus, type OrdersFilter, type OrdersSummary } from './orders-view'
 
@@ -21,6 +22,7 @@ export function BillingTabs({ current, onChange }: { current: 'orders' | 'invoic
 
 export interface OrdersPageProps {
   data: OrdersData
+  historyReview?: { busy: boolean; onConfirm(): void }
   filter: OrdersFilter
   /** 筛选里列哪几种，不给就全列。站点查不到的那种不要列出来。 */
   kinds?: ReadonlyArray<OrderKind>
@@ -46,17 +48,36 @@ export interface OrdersPageProps {
 const allKinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
 const commonStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'unknown', 'expired', 'failed']
 
-export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [], today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
+export function OrdersPage({ data, historyReview, filter, kinds = allKinds, extraStatuses = [], today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
   const ready = data.status === 'ready' ? data : null
   const filtered = isOrdersFiltered(filter)
   const refine = (change: Partial<OrdersFilter>) => onFilterChange({ ...filter, ...change, page: 1 })
   const clear = () => onFilterChange({ ...defaultOrdersFilter, pageSize: filter.pageSize })
   const trailing = <BillingTabs current="orders" onChange={onShowInvoices} />
+  const review = ready && historyReview && (
+    <div className="settings-page" style={{ marginBottom: 16 }}>
+      <SettingsCard>
+        <SettingsRow
+          className="wraps"
+          title={<span className="settings-warning" role="status">本机付款记录有损坏，原件已保留。</span>}
+          description="如有已付款但未到账的订单，请先联系客服，避免重复付款。确认后不会自动付款。"
+        >
+          <Button disabled={historyReview.busy} onClick={historyReview.onConfirm}>{historyReview.busy ? '正在确认…' : '我已核对，恢复付款'}</Button>
+        </SettingsRow>
+      </SettingsCard>
+    </div>
+  )
   if (ready && !ready.hasAny) {
-    return <SettingsPage section="orders" actions={trailing}><EmptyRecords title="暂无订单"><Button onClick={onRecharge}>充值</Button></EmptyRecords></SettingsPage>
+    return (
+      <SettingsPage section="orders" actions={trailing}>
+        {review}
+        <EmptyRecords title="暂无订单">{!historyReview && <Button onClick={onRecharge}>充值</Button>}</EmptyRecords>
+      </SettingsPage>
+    )
   }
   return (
     <SettingsPage section="orders" actions={trailing}>
+      {review}
       <div className="rec-filters">
         <DayRangeChip allowAll range={filter.range} today={today} earliest={earliest} onChange={(range) => refine({ range })} />
         <FilterChip

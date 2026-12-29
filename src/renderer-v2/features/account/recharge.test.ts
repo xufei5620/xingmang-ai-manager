@@ -4,6 +4,7 @@ import {
   balancePurchaseLine,
   balancePurchaseShortfallUsd,
   billingPreferenceNote,
+  buildTopupPaymentInput,
   followPurchasePlan,
   invoicePortalOpenedText,
   invoicePortalOpenFailed,
@@ -80,6 +81,15 @@ function plan(overrides: Partial<AccountSubscriptionPlan> = {}): AccountSubscrip
 }
 
 describe('recharge', () => {
+  it('passes only the CNY quote actually displayed, rounded as on the recharge page', () => {
+    const method = { type: 'alipay', provider: 'epay' } as const
+    expect(buildTopupPaymentInput(20, method, 19.988)).toEqual({ amount: 20, paymentMethod: 'alipay', shownPayable: 19.99 })
+    expect(buildTopupPaymentInput(20, method, null)).toEqual({ amount: 20, paymentMethod: 'alipay', shownPayable: null })
+    expect(buildTopupPaymentInput(20, { type: 'stripe', provider: 'stripe' }, 19.98)).toEqual({
+      amount: 20, paymentMethod: 'stripe', shownPayable: null,
+    })
+  })
+
   it('credits a multiplier tier by its rate and treats other tiers as the credited amount', () => {
     expect(topupCreditedUsd(20)).toBe(20)
     expect(topupCreditedUsd(20, 1.1)).toBe(22)

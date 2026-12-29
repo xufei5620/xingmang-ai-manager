@@ -209,6 +209,13 @@ export function validatePaymentQrCurrency(currency: string): string {
   return currency.toUpperCase()
 }
 
+// 有单号的码到期后仍要交给窗口继续查单。没单号就不能把收码当成开窗成功，也不能断言没有扣款。
+export function assertUntrackedQrActive({ tradeNo, expiresAt }: PaymentQrCodeInput): void {
+  if (!tradeNo?.trim() && expiresAt && Date.parse(expiresAt) <= Date.now()) {
+    throw new Error('付款码已过期，请先核对订单状态，避免重复付款。')
+  }
+}
+
 export function validatePaymentQrCode(input: PaymentQrCodeInput): PaymentQrCodeInput {
   if (!input || typeof input !== 'object') throw new PaymentCheckoutRejected('二维码支付信息格式异常')
   if (typeof input.code !== 'string' || input.code.length === 0 || input.code.length > paymentQrLimits.codeLength) {
@@ -714,7 +721,7 @@ export function createPaymentWindowController(
       if (closeWindow()) reportClosed(order, tradeNo, reason, qrCheck)
     }
     let endPageWait = () => {}
-    const committedOrExpired = new Promise<void>((resolve) => { endPageWait = resolve })
+    const committedOrClosed = new Promise<void>((resolve) => { endPageWait = resolve })
     const closeIfQrExpired = () => {
       if (Date.now() < qrDeadline) return false
       // 首次导航还在等时，先结束等待。销毁窗口引起的 ERR_ABORTED 不能再报一次「打开失败」。
@@ -738,8 +745,10 @@ export function createPaymentWindowController(
     }
     window.once('ready-to-show', reveal)
     let endProxyWait = () => {}
+    const closed = new Promise<void>((resolve) => { endProxyWait = resolve })
     window.on('closed', () => {
       endProxyWait()
+      endPageWait()
       const wasActive = paymentWindow === window
       const wasSilent = silentClosures.delete(window)
       const order = activeOrder?.window === window ? activeOrder : null
@@ -772,17 +781,14 @@ export function createPaymentWindowController(
       // 付款窗口每次一个新分区，不照着设就跟系统代理走：下单成功、付款页打不开（代理 PX-2）。
       // 只换连法，导航白名单、权限、下载照旧全拦。
       const proxySetup = applyPageProxyMode(window.webContents.session, options.proxyMode?.() ?? 'system')
-      if (expiresAt) {
-        // 设置代理没有固定耗时。二维码到期时直接收窗、接着查单，不等代理返回。
-        const closed = new Promise<void>((resolve) => { endProxyWait = resolve })
-        scheduleQrExpiry()
-        await Promise.race([proxySetup, closed])
-      } else {
-        await proxySetup
-      }
+      // 关窗就结束这次等待，不能让没返回的代理设置或首次导航一直占住付款操作。
+      if (expiresAt) scheduleQrExpiry()
+      await Promise.race([proxySetup, closed])
       // 设连法这一下里客户又点了一次付款、或者换了账号：这个窗口已经作废，交给新的那次。
       if (!isCurrent() || closeIfQrExpired()) return
-      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committedOrExpired)
+      await waitForPaymentPage(window.loadURL(targetUrl, loadOptions), committedOrClosed)
+      // 旧页面还没交给客户就被另一单替换，不能把新窗口当成旧页面打开成功。
+      if (paymentWindow && paymentWindow !== window) throw new Error('付款窗口已替换')
       if (!isCurrent() || closeIfQrExpired()) return
       showFallbackTimer = setTimeout(reveal, paymentWindowShowFallbackMs)
       showFallbackTimer.unref?.()
@@ -851,6 +857,8 @@ export function createPaymentWindowController(
       }
       void inspect()
     } catch (error) {
+      // 销毁时首次导航的 ERR_ABORTED 可能比 closed 先入队。关窗已经接手查单，不能再用「打开失败」盖掉它。
+      if (tradeNo && !paymentWindow) return
       if (isCurrent()) stopMonitoring()
       if (!window.isDestroyed()) destroySilently(window)
       release(window)
@@ -897,6 +905,8 @@ export function createPaymentWindowController(
       })
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
       await openTarget(dataUrl, { allowedOrigins: new Set([accountOrigin]), allowedHostSuffixes: [] }, parent, undefined, validated.tradeNo, validated.expiresAt)
+      // 生成图片、设置代理或首次导航期间码都可能到期。
+      assertUntrackedQrActive(validated)
     },
     close() {
       openRequestGeneration += 1

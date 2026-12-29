@@ -768,7 +768,7 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
         page,
         pageSize,
         total: filtered.length,
-        orders: filtered.slice(start, start + pageSize),
+        orders: filtered.slice(start, start + pageSize).map(order => ({ ...order })),
       })
     },
 
