@@ -1575,6 +1575,29 @@ describe('canvas service: boards, templates and the classic canvas', () => {
     expect(fs.readFileSync(path.join(directory, aside[0]), 'utf8')).toBe(newer)
   })
 
+  it.each([
+    ['solov', '2.0'], ['solov-api', '2.0'], ['solov', '2e0'], ['solov-api', '2e0'],
+  ] as const)('preserves both prompt files on %s with a broken body after version %s', async (siteId, version) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service } = f.open()
+    const file = path.join(f.account(), 'projects', 'v1', 'prompts.json')
+    const prompt = { title: '我的', text: '甲', category: '我的' }
+    dataOf(await service.savePrompt(prompt))
+    dataOf(await service.savePrompt({ ...prompt, text: '乙\n下一行' }))
+    const backup = fs.readFileSync(file + '.bak')
+    const newer = fs.readFileSync(file, 'utf8').replace('"version":1', '"version":' + version)
+    const broken = newer.replace('\\n', '\\q')
+    expect(() => JSON.parse(broken)).toThrow()
+    const update = { ok: false, error: { code: 'NEWER_VERSION' } }
+    for (const text of [newer, broken]) {
+      fs.writeFileSync(file, text)
+      expect(await service.listPrompts()).toMatchObject(update)
+      expect(await service.savePrompt({ ...prompt, text: '丙' })).toMatchObject(update)
+      expect(fs.readFileSync(file, 'utf8')).toBe(text)
+      expect(fs.readFileSync(file + '.bak')).toEqual(backup)
+    }
+  })
+
   it.each(['solov', 'solov-api'] as const)('protects the newer prompt shelf when a damaged escape breaks JSON parsing on %s', async (siteId) => {
     const fixture = await canvasServiceFixture({ siteId })
     const { service } = fixture.open()
