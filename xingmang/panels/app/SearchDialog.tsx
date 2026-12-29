@@ -1,4 +1,4 @@
-import { useContext, useState, type KeyboardEvent } from 'react'
+import { useContext, useRef, useState, type KeyboardEvent } from 'react'
 import emptyBird from '../assets/illustrations/empty-bird.png'
 import { classNames } from '../ui/class-names'
 import { Dialog } from '../ui/Dialog'
@@ -60,10 +60,19 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
   const [query, setQuery] = useState('')
   const [highlighted, setHighlighted] = useState(0)
   const search = useContext(settingsSearch)
+  const destination = useRef<HTMLElement>(null)
   const matches = matchSearchEntries(entries, openFeatures, query, search.unavailable)
   const current = Math.min(highlighted, matches.length - 1)
 
-  function choose(entry: SearchEntry) {
+  function choose(entry: SearchEntry, trigger: HTMLElement) {
+    // 设置自己接管焦点，关掉后仍应回到叫出搜索的位置。
+    const main = trigger.closest('.xm-app')?.querySelector('main')
+    if (entry.page !== 'settings' && main) {
+      // 只在换页时接一次焦点，不在正常 Tab 顺序里多停一次。
+      main.tabIndex = -1
+      main.addEventListener('blur', () => main.removeAttribute('tabindex'), { once: true })
+      destination.current = main
+    }
     if (entry.setting) search.request(entry.setting)
     onOpen(entry.setting ? 'settings' : entry.id, entry.setting)
   }
@@ -78,12 +87,12 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
       if (!chosen) return
       // 打开结果时焦点可能立刻移到对话输入框，别让同一次回车再往草稿里插一行。
       event.preventDefault()
-      if (!event.repeat) choose(chosen)
+      if (!event.repeat) choose(chosen, event.currentTarget)
     }
   }
 
   return (
-    <Dialog label="搜索" width={580} topPercent={13.34} className="xm-search" closeOnScrim onClose={onClose}>
+    <Dialog label="搜索" width={580} topPercent={13.34} className="xm-search" closeOnScrim returnFocus={destination} onClose={onClose}>
       <label className="xm-search-input">
         <Icon name="search" size={19} />
         <input
@@ -112,7 +121,7 @@ export function SearchDialog({ entries, openFeatures, onOpen, onClose }: SearchD
             tabIndex={-1}
             className={classNames('xm-menu-row', index === current && 'highlighted')}
             onMouseMove={() => setHighlighted(index)}
-            onClick={() => choose(entry)}
+            onClick={(event) => choose(entry, event.currentTarget)}
           >
             <Icon name={entry.icon} size={18} />{entry.label}
             {entry.setting && <small className="xm-setting-path">{entry.label === settingsSections[entry.setting.section].label ? '设置' : settingsSections[entry.setting.section].label}</small>}

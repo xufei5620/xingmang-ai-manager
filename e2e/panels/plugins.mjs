@@ -4,6 +4,24 @@ export default function register({ check, open }) {
   const openPlugins = (scenario = '技能插件') => open(scenario, '.plugins-page')
   const button = (within, name) => within.getByRole('button', { name, exact: true })
 
+  check('the customize button shows its focus ring on the first frame and takes focus back after Escape', async (page) => {
+    await openPlugins()
+    const customize = button(page, '自定义')
+    // 读焦点刚到时的样式，等到下一条浏览器命令时，按钮的过渡动画可能已经跑完了。
+    await customize.evaluate((element) => {
+      element.addEventListener('focus', () => {
+        const style = getComputedStyle(element)
+        element.dataset.firstOutline = style.outlineStyle + ' ' + style.outlineWidth
+      }, { once: true })
+    })
+    await page.getByLabel('搜索插件和技能').press('Tab')
+    assert.equal(await customize.getAttribute('data-first-outline'), 'solid 2px')
+    await page.keyboard.press('Enter')
+    await page.getByRole('menu', { name: '自定义' }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await customize.evaluate((element) => element.matches(':focus-visible')), true)
+  })
+
   check('the plugins page fits every window size without sideways scrolling', async (page) => {
     for (const viewport of [{ width: 960, height: 560 }, { width: 1100, height: 700 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)

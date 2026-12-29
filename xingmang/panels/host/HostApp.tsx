@@ -926,7 +926,8 @@ export function HostApp(props: HostAppProps) {
   }
 
   const searchEntries = [
-    ...pageSearchEntries.filter(({ id }) => isReady(id)),
+    // 设置是弹窗，不在主面板的页面名单里。搜索和账号菜单共用同一份开放名单。
+    ...pageSearchEntries.filter(({ page }) => page === 'settings' || isReady(page)),
     ...chatState.list.items.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${id}`, label: title, icon: 'message-circle' as const, page: 'history' as const })),
     ...teamworks.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${teamworkEntryPrefix}${id}`, label: title, icon: 'workflow' as const, page: 'history' as const })),
   ]
@@ -939,7 +940,7 @@ export function HostApp(props: HostAppProps) {
       accountRef={accountRef}
       agentsRef={agentsRef}
       messagesRef={messagesRef}
-      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || (insideApp && !webWorkOpen) ? goBack : undefined}
+      onBack={trail.current === 'conversation' || trail.current === 'teamwork' || trail.current === 'messages' || (insideApp && !webWorkOpen) ? goBack : undefined}
       topBar={{
         news: hostState.authenticated && domains && readyDomains.includes('announcements') && (
           // 换了人重新来，上一个人的公告不留在屏幕上。
@@ -956,7 +957,7 @@ export function HostApp(props: HostAppProps) {
           unreadCount: messages.snapshot?.unreadCount ?? 0,
           open: panel === 'messages',
           // 一条都没有时小面板是空的，直接去消息中心看“暂无消息”。
-          onOpen: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'sidebar'),
+          onOpen: () => messages.snapshot?.items.length ? setPanel('messages') : openPage('messages', 'page'),
         } : undefined,
       }}
       version={{ current: appUpdate.currentVersion ?? undefined, onOpen: () => openSection('updates') }}
@@ -1048,7 +1049,7 @@ export function HostApp(props: HostAppProps) {
               snapshot={messages.snapshot}
               canRecharge={openFeatures.has('recharge')}
               showToast={showToast}
-              navigate={(id) => openPage(id, 'sidebar')}
+              navigate={(id) => openPage(id, id === 'messages' ? 'page' : 'sidebar')}
               openConversation={openConversation}
               onClose={() => setPanel(null)}
             />

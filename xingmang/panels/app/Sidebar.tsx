@@ -151,6 +151,7 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
         <button
           ref={props.accountRef}
           type="button"
+          tabIndex={0}
           className="xm-nav-item account"
           aria-haspopup="menu"
           aria-expanded={props.accountOpen ?? false}

@@ -185,7 +185,11 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
       <PageHeader title={reportTitle(report.date, today)}>
         <Button disabled={state.runningReportId !== null} onClick={actions.runNow}>{state.runningReportId !== null ? <><Icon name="loader-circle" size={17} className="mail-spin" />分析中</> : <><Icon name="refresh-cw" size={16} />立即更新</>}</Button>
       </PageHeader>
-      <div ref={page} tabIndex={-1} className={classNames('mail-report', mail && 'reading')} onKeyDown={(event) => { if (event.key === 'Escape' && mail && !isImeComposing(event.nativeEvent)) closeMail() }}>
+      <div ref={page} tabIndex={-1} className={classNames('mail-report', mail && 'reading')} onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !mail || isImeComposing(event.nativeEvent)) return
+        event.stopPropagation()
+        closeMail()
+      }}>
         <div className="mail-main">
           <ScrollArea>
             <div className="mail-main-body">

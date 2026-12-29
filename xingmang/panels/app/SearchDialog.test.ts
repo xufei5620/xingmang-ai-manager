@@ -100,6 +100,14 @@ describe('search matching', () => {
     expect(matchSearchEntries(pageSearchEntries, allFeatures, '不存在')).toEqual([])
   })
 
+  it('finds settings only when the settings dialog is available', () => {
+    const found = matchSearchEntries(pageSearchEntries, allFeatures, ' 设置 ')
+    expect(found[0]?.id).toBe('settings')
+    // Everything after the dialog itself is one of its own sections, never a second copy of the dialog.
+    expect(found.slice(1).every(({ setting }) => setting)).toBe(true)
+    expect(matchSearchEntries(pageSearchEntries, firstReleaseFeatures, '设置')).toEqual([])
+  })
+
   it('never finds a page that is not open yet', () => {
     expect(matchSearchEntries(searchEntries, firstReleaseFeatures, '').map(({ label }) => label)).toEqual(['首页', '历史对话', '陶艺课预约', '每日销售报表', '竞品价格表', '订单表格', '记账小工具'])
     expect(matchSearchEntries(searchEntries, firstReleaseFeatures, '画布')).toEqual([])

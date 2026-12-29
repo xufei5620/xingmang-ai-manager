@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
+import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { isRepeatedClick } from './deliberate-click'
@@ -18,6 +18,8 @@ interface DialogProps {
   bare?: boolean
   /** 点空白处也能关。要客户做决定的弹窗不开。双击打开它的那第二下不算。 */
   closeOnScrim?: boolean
+  /** 选中结果会换页时，解除背景的 inert 后把焦点交给新页面。取消时仍回到原处。 */
+  returnFocus?: RefObject<HTMLElement | null>
   /** 不给就不能用 Esc 关。 */
   onClose?(): void
   children: ReactNode
@@ -32,7 +34,7 @@ function silenceBackground(root: HTMLElement): () => void {
   }
 }
 
-export function Dialog({ label, width, topPercent, className, bare, closeOnScrim, onClose, children }: DialogProps) {
+export function Dialog({ label, width, topPercent, className, bare, closeOnScrim, returnFocus, onClose, children }: DialogProps) {
   const overlayRoot = useContext(OverlayRootContext)
   const windowStrip = useContext(DialogWindowContext)
   const layer = useRef<HTMLDivElement>(null)
@@ -48,9 +50,10 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
     first?.focus({ preventScroll: true })
     return () => {
       restore()
-      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
+      const target = returnFocus?.current ?? previous
+      if (target instanceof HTMLElement) target.focus({ preventScroll: true })
     }
-  }, [overlayRoot])
+  }, [overlayRoot, returnFocus])
 
   useTopLayerKeys(layer, overlayRoot !== null, () => onClose?.())
 

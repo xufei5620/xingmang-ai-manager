@@ -125,6 +125,7 @@
   transition: left .28s var(--ease-slide);
 }
 .xm-main.wide { left: 68px; }
+.xm-main:focus-visible { outline: 2px solid #4a86d8; outline-offset: -2px; }
 
 .xm-signed-out {
   position: absolute;
