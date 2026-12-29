@@ -1171,7 +1171,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const block = readAnswerBlock(answer, blockId)
     // 文件没写成时仍给客户看原文，但文件任务的对话不能代替文件发给下一家。
     const fileTask = task.plan.writes.length > 0
-    const text = live.resultStream?.read(blockId, answer, task.partialText) ?? readResultText(answer, blockId)
+    const readText = (partial?: string) => live.resultStream?.read(blockId, answer, partial) ?? readResultText(answer, blockId)
+    if (!fileTask && task.partialText && !readText()) {
+      // 接着做的这一轮只回了说明。半篇草稿不能当成定稿往下交，带去的补充也不算落实。
+      await holdForCustomer(team, task, 'text-missing', '没有收到续写的正文，写到一半的草稿已保留。请继续，或换一个 AI。')
+      return
+    }
+    const text = readText(task.partialText)
     task.resultText = fileTask && task.changed.length > 0 ? undefined : text || undefined
     task.resultSummary = cleanLine(block?.summary, 80) || (!fileTask && cleanLine(task.resultText, 80)) || '已完成'
     task.partialText = undefined

@@ -102,6 +102,11 @@ export interface AntigravityStatus {
    * Antigravity 用客户自己的 Google 账号登录。命令行和桌面端读的是同一份设置，所以两张卡一起算。缺省 = 用当前账号。
    */
   official?: true
+  /**
+   * 选了官方账号，可 Antigravity 还连着别处：客户自己的或另一个站点的网关，也可能是读不出来、没法确认。
+   * 这时不带 official，界面不能把它写成 Google 账号。
+   */
+  external?: true
 }
 
 /** 首页 Antigravity 卡上「切回官方账号 / 改用当前账号」的结果：两张卡的新状态和直接上屏的一句话。 */
@@ -301,6 +306,8 @@ const desktopNotOfficialMessage = '已安装的 Antigravity 不是 Google 官方
 const cliNotOfficialMessage = '已安装的 Antigravity 命令行不是 Google 官方签名版本，星芒不会打开它'
 // 两句同 Claude Desktop 卡上的切换（external-client-route-service.ts），只换了工具名和账号名。
 const switchedToOfficialMessage = '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。'
+// 设置里是客户自己的或另一个站点的网关，星芒不动它，Antigravity 就还照它连。不能说成已经换到 Google 账号。
+const externalInUseMessage = 'Antigravity 仍在使用外部配置，星芒未做改动。如需使用 Google 账号，请先移除该配置，再完全退出并重新打开 Antigravity。'
 const switchedToAccountMessage = '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。'
 // 切回官方账号时把客户原来接的别家网关放回去了（yoyo 12-15「外部网关备份」）：Antigravity 这时用的是那个网关，
 // 不是 Google 账号，所以不说上面那句。
@@ -565,6 +572,10 @@ function refusedByCodesign(error: unknown): boolean {
   return error instanceof CommandRunnerError && error.code === 'EXIT_NON_ZERO' && (error.exitCode === 1 || error.exitCode === 3)
 }
 
+function hasGatewayValues(values: NodeJS.ProcessEnv): boolean {
+  return antigravityGatewayVariableNames.some((name) => values[name] !== undefined)
+}
+
 export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const { platform, architecture, env, userHome } = deps
   const site = accountSiteFor(deps.packageSite ?? installedPackageSite)
@@ -774,6 +785,21 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
+  /** 设置文件以外的网关：当前用户的环境变量（Mac 是 gateway.sh），和星芒会原样交给 Antigravity 的那几个。只读，不迁移。 */
+  async function gatewayOutsideSettings(): Promise<boolean> {
+    return hasGatewayValues(withoutManagedAntigravityEnvironment(env)) || hasGatewayValues(await readLegacySettings())
+  }
+
+  /** 选了官方账号以后，Antigravity 是不是真的会用 Google 账号。读不出来的不算。 */
+  async function officialInEffect(): Promise<boolean> {
+    try {
+      return !hasGatewayValues(await readSettings()) && !await gatewayOutsideSettings()
+    } catch (error) {
+      log('warn', 'antigravity.settings.read-failed', '没读出 Antigravity 的设置', { error: errorText(error) })
+      return false
+    }
+  }
+
   // 1.0 的首次盘点不能调用 inspect()。经典版会在探测时异步迁移旧设置。
   // 工作台只核对本机缓存，选了 Google 来源也没有证据证明已登录或订阅有效。
   async function workbenchConfiguration(cachedAccountKey?: { owner: string; key: string }): Promise<WorkbenchToolConfiguration> {
@@ -781,8 +807,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       const owner = deps.accountOwner?.()
       const baseUrl = deps.gatewayBaseUrl()
       const values = await readSettings()
-      if (!antigravityGatewayVariableNames.some((name) => values[name] !== undefined)) {
-        return officialSelected() ? 'official' : 'missing'
+      if (!hasGatewayValues(values)) {
+        if (!officialSelected()) return 'missing'
+        return await gatewayOutsideSettings() ? 'custom' : 'official'
       }
       if (!isManagedSettings(values)) return 'custom'
       if (!owner || officialSelected() || !deps.cachedAccountKeys || deps.gatewayRouteSettled?.() === false) return 'unknown'
@@ -835,10 +862,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       return { supported: false, cliInstalled: false, desktopInstalled: false, configured: false }
     }
     // 升级上来的头一次检测顺手撤掉以前的版本写的那份：在后台做，不让首页等 PowerShell；搬进设置文件以后叫界面重读。
-    if (!legacyTried && settingsInReach()) void retireLegacySettings().catch(() => undefined)
-    // 官方账号时不看设置：卡上写「官方账号」，星芒写的那份打开时会再撤一遍。
+    const retiring = (!legacyTried && settingsInReach() ? retireLegacySettings() : legacyRound)?.catch(() => undefined)
+    // 官方账号时要等它撤完再看：客户选的是 Google 账号，设置里还有别的网关时 Antigravity 照那份连，不能写成「官方账号」。
     if (officialSelected()) {
-      return { supported: true, cliInstalled: cliInstalled(), desktopInstalled: desktopInstalled(), configured: false, official: true }
+      await retiring
+      const installed = { supported: true, cliInstalled: cliInstalled(), desktopInstalled: desktopInstalled(), configured: false }
+      return await officialInEffect() ? { ...installed, official: true } : { ...installed, external: true }
     }
     let configured = false
     try {
@@ -1269,7 +1298,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         throw error
       }
       log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { ...cleared })
-      return { status: await inspect(), message: cleared.restored ? restoredExternalMessage : switchedToOfficialMessage }
+      const status = await inspect()
+      if (cleared.restored) return { status, message: restoredExternalMessage }
+      return { status, message: status.external ? externalInUseMessage : switchedToOfficialMessage }
     }
     const { outcome } = await configureNow(resolveKey)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })

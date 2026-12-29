@@ -9,7 +9,7 @@ import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
 import type { AntigravityEnvironmentValues, AntigravityGatewayEnvironment } from './antigravity-gateway'
-import { antigravityConfigFilePath, buildAntigravityConfigBlocks, readAntigravityConfigFile, readAntigravityGatewayBackup, writeAntigravityConfigFile } from './antigravity-config-file'
+import { antigravityConfigFilePath, antigravityConfigGatewayValues, buildAntigravityConfigBlocks, readAntigravityConfigFile, readAntigravityGatewayBackup, writeAntigravityConfigFile } from './antigravity-config-file'
 import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
   antigravityCliLaunchQueueKey,
@@ -52,6 +52,8 @@ const writtenEnvironment: AntigravityGatewayEnvironment = {
   AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
   AGY_LLM_GATEWAY_MODELS: 'gemini-4-neon,gemini-4-carbon,gemini-4-hydrogen,gemini-pro-orchestrator',
 }
+
+const externalInUse = 'Antigravity 仍在使用外部配置，星芒未做改动。如需使用 Google 账号，请先移除该配置，再完全退出并重新打开 Antigravity。'
 
 const windowsHome = 'C:\\Users\\yoyo'
 const windowsLocalAppData = 'C:\\Users\\yoyo\\AppData\\Local'
@@ -1947,14 +1949,21 @@ describe('createAntigravityService keeping a gateway the customer set up', () =>
   function backupHarness(options: { blocks?: Record<string, unknown>, backup?: Record<string, unknown> | null, source?: AccountSourceTarget, restore?: 'restored' | 'skipped' | 'fails', backupFails?: 'read' | 'write', stored?: AntigravityEnvironmentValues } = {}) {
     let source: AccountSourceTarget = options.source ?? 'account'
     let backup = options.backup ?? null
+    let stored = options.stored ?? writtenEnvironment
     const order: string[] = []
     const saved: AccountSourceTarget[] = []
     const restored: unknown[] = []
     const h = harness({
       files: [windowsDesktop],
-      stored: options.stored ?? writtenEnvironment,
+      stored,
       overrides: {
         externalGatewayBackupPath: backupPath,
+        readSettingsFile: async () => stored,
+        clearSettingsFile: async (_fileOptions, isManaged) => {
+          if (!isManaged(stored)) return 'unchanged'
+          stored = {}
+          return 'removed'
+        },
         accountSource: () => source,
         saveAccountSource: async (next) => { saved.push(next); source = next },
         readSettingsBlocks: async () => options.blocks ?? {},
@@ -1974,7 +1983,9 @@ describe('createAntigravityService keeping a gateway the customer set up', () =>
         restoreSettingsBlocks: async (_fileOptions, blocks) => {
           if (options.restore === 'fails') throw new Error('Antigravity 的设置写入被系统占用，请稍后重试')
           restored.push(blocks)
-          return options.restore ?? 'restored'
+          if (options.restore === 'skipped') return 'skipped'
+          stored = antigravityConfigGatewayValues({ ...blocks })
+          return 'restored'
         },
       },
     })
@@ -2019,16 +2030,16 @@ describe('createAntigravityService keeping a gateway the customer set up', () =>
     expect(h.restored).toEqual([theirs])
     expect(h.backup()).toBeNull()
     expect(result).toEqual({
-      status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: false, official: true },
+      status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: false, external: true },
       message: '已恢复 Antigravity 原来的外部配置。请完全退出命令行和桌面端后从系统重新打开。',
     })
   })
 
   it('drops the backup without putting it back when the customer has set up something else since', async () => {
-    const h = backupHarness({ backup: theirs, restore: 'skipped' })
+    const h = backupHarness({ backup: theirs, restore: 'skipped', stored: { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://gateway.example.net' } })
     const result = await h.service.switchSource('official', resolveKey)
     expect(h.backup()).toBeNull()
-    expect(result.message).toBe('已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。')
+    expect(result).toMatchObject({ status: { external: true }, message: externalInUse })
   })
 
   it('keeps the backup and the earlier choice when it cannot put the blocks back, so the next switch tries again', async () => {
@@ -2667,6 +2678,8 @@ describe('withoutManagedAntigravityEnvironment', () => {
 describe('createAntigravityService on the official account', () => {
   const ownGateway: AntigravityEnvironmentValues = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://gateway.example.com' }
 
+  const otherSite = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://api.solov.cc' }
+
   function officialHarness(options: HarnessOptions & { source?: AccountSourceTarget } = {}) {
     let source: AccountSourceTarget = options.source ?? 'official'
     let stored: AntigravityEnvironmentValues = options.stored ?? {}
@@ -2720,7 +2733,7 @@ describe('createAntigravityService on the official account', () => {
   it('leaves a gateway the user set up themselves, and settings that are not there, alone', async () => {
     for (const stored of [ownGateway, {}]) {
       const h = officialHarness({ files: [windowsDesktop], source: 'account', stored })
-      await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { official: true } })
+      await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: stored === ownGateway ? { external: true } : { official: true } })
       expect(h.clears).toEqual([])
       expect(h.stored()).toEqual(stored)
     }
@@ -2822,10 +2835,32 @@ describe('createAntigravityService on the official account', () => {
     expect([...h.saved, ...elevated.saved, ...h.clears, ...elevated.clears]).toEqual([])
   })
 
-  it('reports both cards on the official account without reading the settings', async () => {
-    const h = officialHarness({ files: [windowsCli, windowsDesktop], stored: writtenEnvironment })
-    await expect(h.service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true })
-    expect(h.reads.count).toBe(0)
+  it('reports both cards on the official account only when no gateway is left in its settings', async () => {
+    const both = { supported: true, cliInstalled: true, desktopInstalled: true, configured: false }
+    const files = [windowsCli, windowsDesktop]
+    await expect(officialHarness({ files }).service.inspect()).resolves.toEqual({ ...both, official: true })
+    for (const stored of [ownGateway, otherSite, writtenEnvironment]) {
+      await expect(officialHarness({ files, stored }).service.inspect()).resolves.toEqual({ ...both, external: true })
+    }
+    const unreadable = officialHarness({ files, overrides: { readSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } } })
+    await expect(unreadable.service.inspect()).resolves.toEqual({ ...both, external: true })
+  })
+
+  // 另一个站点的安装包留下的那份，这个包不动它。选了官方账号以后 Antigravity 还照那份连，哪一处都不能说成 Google 账号。
+  it.each([['xm', otherSite], ['api', writtenEnvironment]] as const)('never calls it the official account while the settings of the other site are in use (%s package)', async (packageSite, stored) => {
+    const baseUrl = packageSite === 'xm' ? gatewayBaseUrl : 'https://api.solov.cc'
+    for (const platform of ['win32', 'darwin'] as const) {
+      const place = platform === 'win32' ? { files: [windowsCli, windowsDesktop] } : { files: [macCli], directories: [macBundle] }
+      for (const left of [{ stored }, { legacy: stored }]) {
+        const h = officialHarness({ platform, ...place, ...left, source: 'account', overrides: { packageSite, gatewayBaseUrl: () => baseUrl } })
+        const result = await h.service.switchSource('official', resolveKey)
+        expect(result).toMatchObject({ status: { external: true }, message: externalInUse })
+        expect(result.status).not.toHaveProperty('official')
+        await expect(h.service.inspect()).resolves.toEqual(result.status)
+        expect((await h.service.inspectForWorkbench()).cli.configuration).toBe('custom')
+        expect([h.clears, h.legacyClears, h.writes]).toEqual([[], [], []])
+      }
+    }
   })
 
   it('opens the Windows app without a key, after taking away settings the app wrote', async () => {
