@@ -12,6 +12,7 @@ const mostPages = 20
 
 export interface AllOrders {
   readonly orders: readonly TopupOrder[]
+  readonly paymentNeedsReview?: true
   /** 订单多到没读完，手上只有最近的这些。合计和搜索都只算这些，页面上要写明。 */
   readonly partial: boolean
 }
@@ -20,17 +21,19 @@ export interface AllOrders {
 export async function readAllOrders(billing: Pick<BillingDomainService, 'topup'>, current: () => boolean = () => true): Promise<UiResult<AllOrders>> {
   const orders = new Map<number, TopupOrder>()
   let partial = true
+  let paymentNeedsReview = false
   for (let page = 1; page <= mostPages; page += 1) {
     if (!current()) return { ok: false, error: { code: 'STALE', customerMessage: '订单已重新读取。', retryable: false } }
     const result = await readResult(() => billing.topup.listTopupOrders({ page, pageSize }))
     if (!result.ok) return result
+    if (result.data.paymentNeedsReview) paymentNeedsReview = true
     for (const order of result.data.orders) orders.set(order.id, order)
     if (result.data.orders.length === 0 || page * result.data.pageSize >= result.data.total) {
       partial = false
       break
     }
   }
-  return uiOk({ orders: [...orders.values()], partial })
+  return uiOk({ orders: [...orders.values()], partial, ...(paymentNeedsReview && { paymentNeedsReview: true as const }) })
 }
 
 /** 没读全时按订单号去找更早的那一笔。站点要整个单号对上才给，认不得搜索词的会把第一页原样回来，所以再核一遍。 */

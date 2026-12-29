@@ -6,6 +6,7 @@ import { formatMoney } from '../records/money'
 import { Pager } from '../records/Pager'
 import { EmptyRecords, ExportButton, RecordTableHead, RecordsFailed, RecordsSkeleton, SearchBox, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
+import { SettingsCard, SettingsRow } from '../SettingsLayout'
 import { OrderRow } from './OrderRow'
 import { defaultOrdersFilter, isOrdersFiltered, orderKindLabels, orderStatuses, type OrderKind, type OrderRecord, type OrderStatus, type OrdersFilter, type OrdersSummary } from './orders-view'
 
@@ -17,6 +18,16 @@ export type OrdersData =
 
 export function BillingTabs({ current, onChange }: { current: 'orders' | 'invoices'; onChange(tab: 'orders' | 'invoices'): void }) {
   return <Segmented label="订单发票" options={[{ value: 'orders', label: '订单' }, { value: 'invoices', label: '发票' }]} value={current} onChange={onChange} />
+}
+
+export function PaymentReviewNotice({ onShowOrders }: { onShowOrders(): void }) {
+  return (
+    <SettingsCard className="settings-lead">
+      <SettingsRow className="wraps" title={<span role="alert">有一笔付款没核对上</span>} description="请先核对订单和扣款记录，避免重复付款。">
+        <Button onClick={onShowOrders}>查看订单</Button>
+      </SettingsRow>
+    </SettingsCard>
+  )
 }
 
 export interface OrdersPageProps {
@@ -31,6 +42,7 @@ export interface OrdersPageProps {
   expandedId: string | null
   onExpand(id: string | null): void
   onFilterChange(filter: OrdersFilter): void
+  onReviewPayment?(): void
   onShowInvoices(): void
   onRecharge(): void
   onContinuePayment(order: OrderRecord): void
@@ -46,17 +58,24 @@ export interface OrdersPageProps {
 const allKinds = Object.keys(orderKindLabels) as ReadonlyArray<OrderKind>
 const commonStatuses: ReadonlyArray<OrderStatus> = ['paid', 'pending', 'unknown', 'expired', 'failed']
 
-export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [], today, earliest, expandedId, onExpand, onFilterChange, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
+export function OrdersPage({ data, filter, kinds = allKinds, extraStatuses = [], today, earliest, expandedId, onExpand, onFilterChange, onReviewPayment, onShowInvoices, onRecharge, onContinuePayment, onOpenInvoice, onContactSupport, onCopy, onExport, onRetry }: OrdersPageProps) {
   const ready = data.status === 'ready' ? data : null
   const filtered = isOrdersFiltered(filter)
   const refine = (change: Partial<OrdersFilter>) => onFilterChange({ ...filter, ...change, page: 1 })
   const clear = () => onFilterChange({ ...defaultOrdersFilter, pageSize: filter.pageSize })
   const trailing = <BillingTabs current="orders" onChange={onShowInvoices} />
+  const notice = onReviewPayment && <PaymentReviewNotice onShowOrders={onReviewPayment} />
   if (ready && !ready.hasAny) {
-    return <SettingsPage section="orders" actions={trailing}><EmptyRecords title="暂无订单"><Button onClick={onRecharge}>充值</Button></EmptyRecords></SettingsPage>
+    return (
+      <SettingsPage section="orders" actions={trailing}>
+        {notice}
+        <EmptyRecords title="暂无订单"><Button onClick={onRecharge}>充值</Button></EmptyRecords>
+      </SettingsPage>
+    )
   }
   return (
     <SettingsPage section="orders" actions={trailing}>
+      {notice}
       <div className="rec-filters">
         <DayRangeChip allowAll range={filter.range} today={today} earliest={earliest} onChange={(range) => refine({ range })} />
         <FilterChip

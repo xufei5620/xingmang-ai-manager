@@ -340,13 +340,25 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   // 充值页把最后一次报价、查看规则和下单串行。只留本次登录最近的一份，不把预取的其他档位当成确认。
   let shownTopup: { lease: BillingLease; info: ReturnType<typeof topupInfo> } | undefined
   let shownPrice: { lease: BillingLease; amount: number; payableAmount: number } | undefined
+  async function paymentNotice(lease: BillingLease) {
+    if (!options.payments?.store.needsReview) return {}
+    check(lease)
+    try {
+      if (await options.payments.store.needsReview(lease)) return { paymentNeedsReview: true as const }
+    } catch (error) {
+      // 本机文件一时读不到也要能查站点订单。付款前仍由 assertCanStart 单独核对。
+      options.payments.onStoreError?.(error)
+    }
+    return {}
+  }
   const topup = {
     getTopupInfo: () => run(async lease => {
       requireBilling()
       const info = topupInfo(await paymentInfo(lease))
+      const notice = await paymentNotice(lease)
       check(lease)
       shownTopup = { lease, info }
-      return info
+      return { ...info, ...notice }
     }, true),
     quoteTopupAmount: (input: unknown) => run(async lease => {
       requireBilling()
@@ -425,7 +437,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
         query === undefined ? undefined : fields(query, ['page', 'pageSize', 'keyword']),
       ))
       const { page, pageSize, total, orders } = await client.listTopupOrders(input)
-      return { page, pageSize, total, orders: orders.map(order => ({
+      const notice = page === 1 ? await paymentNotice(lease) : {}
+      return { page, pageSize, total, ...notice, orders: orders.map(order => ({
         id: order.id, amount: order.amount,
         paidAmount: lease.siteId === 'api' && !order.paidCurrency ? 0 : order.money,
         ...(lease.siteId === 'api' ? { paidCurrency: order.paidCurrency ?? null } : {}),

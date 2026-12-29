@@ -226,7 +226,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
   )
   const data: RechargeData = !info || !siteId
     ? loaded.status === 'failed' ? loaded : { status: 'loading' }
-    : { status: 'ready', amounts, tiers, minimum: info.minTopup, methods, supportsCodes: info.redemptionEnabled, recentOrders }
+    : { status: 'ready', amounts, tiers, minimum: info.minTopup, methods, supportsCodes: info.redemptionEnabled, recentOrders, paymentNeedsReview: info.paymentNeedsReview }
 
   function pay(value: number, paymentMethod: string) {
     if (!info || quote.status !== 'ready' || value !== amount || paymentMethod !== methodId) return

@@ -190,6 +190,11 @@ function OrdersSettings(props: HostSettingsProps) {
       expandedId={expandedId}
       onExpand={setExpandedId}
       onFilterChange={setFilter}
+      onReviewPayment={value?.paymentNeedsReview ? () => {
+        setExpandedId(null)
+        setFilter(defaultOrdersFilter)
+        retry()
+      } : undefined}
       onShowInvoices={() => showInvoices(noTarget)}
       onRecharge={() => openSection('recharge')}
       onContinuePayment={(order) => void continuePayment(order)}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 // 只在本机假主程序里读报价和用量。每次点“重新获取金额”只允许再问一次价格。
-function installBillingReads({ stallQuote, siteId }) {
+function installBillingReads({ stallQuote, siteId, paymentNeedsReview }) {
   // 档位在充值页打开时就预取，不能等选好金额后才挂起第一笔报价。
   if (stallQuote) {
     const schedule = window.setTimeout.bind(window)
@@ -41,11 +41,11 @@ function installBillingReads({ stallQuote, siteId }) {
       getCapabilities: async () => ok({ siteId, supportsTopup: true }),
       getBalance: async () => ok({ displayAmount: 10 }),
       topup: {
-        getTopupInfo: async () => ok({ amountOptions: [20], discounts: {}, minTopup: 1, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 1 }] }),
+        getTopupInfo: async () => ok({ paymentNeedsReview, amountOptions: [20], discounts: {}, minTopup: 1, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 1 }] }),
         listTopupOrders: async ({ page, pageSize }) => {
           const history = window.orderHistory
           const mode = history.mode
-          if (!mode || mode === 'empty') return ok({ orders: [], page, pageSize, total: 0 })
+          if (!mode || mode === 'empty') return ok({ paymentNeedsReview, orders: [], page, pageSize, total: 0 })
           history.pages.push(page)
           if (mode === 'slow') await new Promise((resolve) => setTimeout(resolve, 1050))
           if (mode === 'stall' && page === 2) await new Promise((resolve) => { history.release = resolve })
@@ -59,7 +59,7 @@ function installBillingReads({ stallQuote, siteId }) {
             return { id, tradeNo: 'USR' + id, amount: 20, paidAmount: 18, paidCurrency: 'CNY', paymentMethod: 'alipay',
               paymentProvider: 'epay', status, createdAt, completedAt: status === 'success' ? createdAt : null }
           })
-          return ok({ orders, page, pageSize, total })
+          return ok({ paymentNeedsReview, orders, page, pageSize, total })
         },
         quoteTopupAmount: async ({ amount }) => {
           reads.quotes += 1
@@ -80,7 +80,7 @@ function installBillingReads({ stallQuote, siteId }) {
 }
 
 export default function register({ check, open, visit }) {
-  function checkBilling(name, run, { stallQuote = false, orderSite } = {}) {
+  function checkBilling(name, run, { stallQuote = false, orderSite, paymentNeedsReview } = {}) {
     check(name, async (shared) => {
       await open('首页')
       const origin = new URL(shared.url()).origin
@@ -88,7 +88,7 @@ export default function register({ check, open, visit }) {
       try {
         await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
         if (orderSite) await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
-        await page.addInitScript(installBillingReads, { stallQuote, siteId: orderSite ?? 'xm' })
+        await page.addInitScript(installBillingReads, { stallQuote, siteId: orderSite ?? 'xm', paymentNeedsReview })
         await visit(page, '/xingmang/panels/host/index.html', '.composer')
         await page.getByRole('button', { name: /充值/ }).first().click()
         if (orderSite) await page.clock.pauseAt(new Date('2026-12-29T01:00:00Z'))
@@ -103,6 +103,25 @@ export default function register({ check, open, visit }) {
     await page.evaluate((next) => { window.orderHistory.mode = next }, mode)
     await settings.getByRole('button', { name: '订单发票' }).click()
   }
+
+  checkBilling('a damaged payment notice opens orders and rechecks an empty list without paying', async (page, settings) => {
+    await settings.getByRole('button', { name: '到账 $20', exact: true }).waitFor()
+    assert.match(await settings.innerText(), /有一笔付款没核对上/)
+    await settings.getByRole('button', { name: '查看订单', exact: true }).click()
+    await settings.getByText('暂无订单', { exact: true }).waitFor()
+    assert.match(await settings.innerText(), /有一笔付款没核对上/)
+    await page.evaluate(() => { window.orderHistory.mode = 'paid' })
+    await settings.getByRole('button', { name: '查看订单', exact: true }).click()
+    await settings.getByText('已支付', { exact: true }).first().waitFor()
+    assert.match(await settings.innerText(), /有一笔付款没核对上/)
+    const search = settings.getByPlaceholder('搜索订单号')
+    await search.fill('UNRELATED')
+    await settings.getByText('没有符合条件的订单').waitFor()
+    await settings.getByRole('button', { name: '查看订单', exact: true }).click()
+    await settings.getByText('已支付', { exact: true }).first().waitFor()
+    assert.equal(await search.inputValue(), '')
+    assert.equal(await page.evaluate(() => window.billingReads.orders), 0)
+  }, { orderSite: 'xm', paymentNeedsReview: true })
 
   for (const site of ['xm', 'api']) {
     for (const action of ['opening', 'settling']) {

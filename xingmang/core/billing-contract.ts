@@ -60,6 +60,8 @@ export interface TopupPaymentMethod {
 }
 
 export interface TopupInfo {
+  /** 本机有付款记录未能核实，只提示客户查看订单，不推断付款结果。 */
+  readonly paymentNeedsReview?: true
   readonly onlineTopupEnabled: boolean
   readonly stripeTopupEnabled: boolean
   readonly creemTopupEnabled: boolean
@@ -125,6 +127,8 @@ export interface TopupOrdersQuery {
 }
 
 export interface TopupOrdersPage {
+  /** 只在第一页提示，含没有查到订单的情况。 */
+  readonly paymentNeedsReview?: true
   readonly page: number
   readonly pageSize: number
   readonly total: number

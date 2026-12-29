@@ -1,6 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { resolveRelocatedPath } from '../relocated-folders'
+import {
+  assertSafeDataFile, createUnchangedFileCheck, ensureSafeDataDirectory, localPathPresentSync, readSafeFileBytes, removeSafeDataFile,
+  renameWithTransientRetry, SafeDataReadLimitError, writeAtomicSafeBinaryFile, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
 
 const label = '付款确认记录'
 const maximumBytes = 32 * 1024
@@ -41,6 +46,7 @@ export interface PaymentOwner {
 export interface BillingPaymentStore {
   read(owner: PaymentOwner): Promise<StoredPayment[]>
   write(owner: PaymentOwner, payments: readonly StoredPayment[]): Promise<void>
+  needsReview?(owner: PaymentOwner): Promise<boolean>
 }
 
 function text(value: unknown, limit: number): value is string {
@@ -84,6 +90,90 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
   }
 }
 
+interface PaymentHistory {
+  payments: StoredPayment[]
+  reviewSince?: number
+}
+
+function parseHistory(bytes: Buffer) {
+  let state: unknown
+  try { state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { return null }
+  if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)) return null
+  const payments = state.payments.flatMap(item => parseStoredPayment(item) ?? []).slice(-maximumStoredPayments)
+  // 跟单到期后不再一直催人，另存的原件不随提醒过期删除。
+  const since = state.reviewSince
+  const now = Date.now()
+  const reviewSince = typeof since === 'number' && Number.isSafeInteger(since) && since > 0
+    && since <= now && now - since < storedPaymentLifetimeMs ? since : undefined
+  return { payments, reviewSince, damaged: payments.length !== state.payments.length }
+}
+
+function saveHistory(file: string, { payments, reviewSince }: PaymentHistory, beforeReplace: () => void) {
+  const state = { version: 1, payments: payments.slice(-maximumStoredPayments), reviewSince }
+  return writeAtomicSafeUtf8File(file, `${JSON.stringify(state)}\n`, label, { beforeReplace })
+}
+
+function backupPath(file: string) {
+  return `${file}.unverified-${randomUUID()}.bak`
+}
+
+// 超限的原件不能读入内存。给改名和写提醒之间留一个固定的中间名，重启还能接着做。
+async function finishOversizedRecovery(file: string, pending: string) {
+  const unchanged = createUnchangedFileCheck(pending, label)
+  if (!unchanged()) throw new Error('付款确认记录已变化')
+  const recovered = assertSafeDataFile(file, label) ? null : { payments: [], reviewSince: Date.now() }
+  if (recovered) {
+    await saveHistory(file, recovered, () => {
+      if (!unchanged() || localPathPresentSync(file)) throw new Error('付款确认记录已变化')
+    })
+  }
+  const backup = backupPath(file)
+  await renameWithTransientRetry(pending, backup, () => {
+    if (!unchanged() || localPathPresentSync(backup)) throw new Error('付款确认记录已变化')
+  })
+  return recovered
+}
+
+async function readHistory(file: string): Promise<PaymentHistory> {
+  const pending = `${file}.oversized`
+  if (localPathPresentSync(pending)) {
+    const recovered = await finishOversizedRecovery(file, pending)
+    if (recovered) return recovered
+  }
+  const unchanged = createUnchangedFileCheck(file, label)
+  if (!unchanged()) return { payments: [] }
+  let bytes: Buffer | null
+  try {
+    bytes = await readSafeFileBytes(file, label, maximumBytes)
+    if (bytes === null) throw new Error('付款确认记录已变化')
+  } catch (error) {
+    // 占用、权限和路径错误仍须拦住新付款，不能把暂时读不到的回执当成坏文件。
+    if (!(error instanceof SafeDataReadLimitError)) throw error
+    await renameWithTransientRetry(file, pending, () => {
+      if (!unchanged() || localPathPresentSync(pending)) throw new Error('付款确认记录已变化')
+    })
+    const recovered = await finishOversizedRecovery(file, pending)
+    if (!recovered) throw new Error('付款确认记录已变化')
+    return recovered
+  }
+  const history = parseHistory(bytes)
+  if (history && !history.damaged) return history
+
+  const backup = backupPath(file)
+  function checkSource() {
+    if (!unchanged()) throw new Error('付款确认记录已变化')
+  }
+  function checkBackup() {
+    checkSource()
+    if (localPathPresentSync(backup)) throw new Error('付款确认记录备份已存在')
+  }
+  const recovered = { payments: history?.payments ?? [], reviewSince: Date.now() }
+  // 先逐字节留底，再原子替换。中断时仍从原文件读得到同一批有效回执。
+  await writeAtomicSafeBinaryFile(backup, bytes, label, { beforeReplace: checkBackup })
+  await saveHistory(file, recovered, checkSource)
+  return recovered
+}
+
 /** 每个账号一个文件，换账号时谁也读不到别人的。 */
 export function createBillingPaymentStore(rootDirectory: string): BillingPaymentStore {
   const root = path.resolve(rootDirectory)
@@ -91,7 +181,7 @@ export function createBillingPaymentStore(rootDirectory: string): BillingPayment
 
   function fileFor({ siteId, userId }: PaymentOwner): string {
     if ((siteId !== 'xm' && siteId !== 'api') || !Number.isSafeInteger(userId) || userId <= 0) throw new Error('付款账号标识格式错误')
-    return path.join(root, `${siteId}-${userId}.json`)
+    return resolveRelocatedPath(path.join(root, `${siteId}-${userId}.json`))
   }
   function queued<T>(work: () => Promise<T>): Promise<T> {
     const result = tail.then(work)
@@ -100,20 +190,18 @@ export function createBillingPaymentStore(rootDirectory: string): BillingPayment
   }
 
   return {
-    read: owner => queued(async () => {
-      const content = await readSafeUtf8File(fileFor(owner), label, maximumBytes)
-      if (content === null) return []
-      let state: unknown
-      // 坏掉的记录当作没有：订单都在站点上，丢的只是「重启后自动去问一次」。
-      try { state = JSON.parse(content) } catch { return [] }
-      if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)) return []
-      return state.payments.slice(-maximumStoredPayments).flatMap(item => parseStoredPayment(item) ?? [])
-    }),
+    read: owner => queued(async () => (await readHistory(fileFor(owner))).payments),
+    needsReview: owner => queued(async () => (await readHistory(fileFor(owner))).reviewSince !== undefined),
     write: (owner, payments) => queued(async () => {
       const file = fileFor(owner)
-      if (payments.length === 0) return removeSafeDataFile(file, label)
+      const { reviewSince } = await readHistory(file)
+      if (payments.length === 0 && !reviewSince) return removeSafeDataFile(file, label)
       ensureSafeDataDirectory(root, label)
-      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments) })}\n`, label)
+      const unchanged = createUnchangedFileCheck(file, label)
+      const existed = unchanged()
+      await saveHistory(file, { payments: [...payments], reviewSince }, () => {
+        if (unchanged() !== existed) throw new Error('付款确认记录已变化')
+      })
     }),
   }
 }

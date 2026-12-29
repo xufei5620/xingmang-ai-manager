@@ -1418,17 +1418,130 @@ describe('billing payment store', () => {
   beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-payments-')) })
   afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
 
-  it('keeps accounts apart, removes empty files, and ignores damaged ones', async () => {
+  it.each([
+    ['truncated', Buffer.from('{"version":1,"payments":[')],
+    ['newer', Buffer.from(JSON.stringify({ version: 2, payments: [payment] }))],
+    ['wrong shape', Buffer.from('{"version":1,"payments":{}}')],
+    ['invalid UTF-8', Buffer.from([0x7b, 0xff, 0x7d])],
+    ['empty', Buffer.alloc(0)],
+    ['oversized', Buffer.alloc(32 * 1024 + 1, 65)],
+  ] as const)('preserves payment files (%s) and warns only the owner without blocking a fresh top-up', async (_, original) => {
+    const file = path.join(root, 'xm-3.json')
+    fs.writeFileSync(file, original)
+    const f = fixture(createBillingPaymentStore(root))
+    try {
+      f.client.listTopupOrders.mockResolvedValue({ page: 1, pageSize: 20, total: 0, orders: [] })
+      const { topup } = f.adapter.service
+      expect(await topup.listTopupOrders()).toMatchObject({ ok: true, data: { paymentNeedsReview: true, orders: [] } })
+      expect(await topup.getTopupInfo()).toMatchObject({ ok: true, data: { paymentNeedsReview: true } })
+      expect(await f.payments.getCurrent()).toEqual({ ok: true, data: null })
+      expect(f.readStatus).not.toHaveBeenCalled()
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      f.state.userId = 4
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      const other = await topup.listTopupOrders()
+      expect(other.ok).toBe(true)
+      expect(other).not.toHaveProperty('data.paymentNeedsReview')
+      f.state.userId = 3
+      f.state.revision += 1
+      f.adapter.onSessionChanged()
+      expect(await f.pay()).toMatchObject({ ok: true })
+      expect(f.client.createTopupPayment).toHaveBeenCalledTimes(1)
+      const restarted = fixture(createBillingPaymentStore(root))
+      try {
+        expect(await restarted.adapter.service.topup.getTopupInfo()).toMatchObject({ ok: true, data: { paymentNeedsReview: true } })
+        expect(await restarted.payments.getCurrent()).toMatchObject({ ok: true, data: firstOrder })
+        expect(await restarted.pay()).toMatchObject(blocked)
+        expect(restarted.client.createTopupPayment).not.toHaveBeenCalled()
+      } finally { restarted.adapter.dispose() }
+      const backups = fs.readdirSync(root).filter(name => name.endsWith('.bak'))
+      expect(backups).toHaveLength(1)
+      expect(fs.readFileSync(path.join(root, backups[0])).equals(original)).toBe(true)
+    } finally { f.adapter.dispose() }
+  })
+
+  it('retains valid receipts beside a damaged item and never clears the warning on a background write', async () => {
+    const receipt = { ...payment, receipt: 'success' as const }
+    const original = JSON.stringify({ version: 1, payments: [receipt, { tradeNo: 'bad' }] })
+    fs.writeFileSync(path.join(root, 'xm-3.json'), original)
+    const store = createBillingPaymentStore(root)
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const f = fixture(store)
+    try {
+      expect(await Promise.all([store.read(mine), store.read(mine)])).toEqual([[receipt], [receipt]])
+      expect(await f.payments.getCurrent()).toMatchObject({ ok: true, data: { ...firstOrder, stage: 'success' } })
+      expect(await f.pay()).toMatchObject(blocked)
+      expect(f.client.createTopupPayment).not.toHaveBeenCalled()
+      await store.write(mine, [])
+      expect(await f.adapter.service.topup.getTopupInfo()).toMatchObject({ ok: true, data: { paymentNeedsReview: true } })
+      const backups = fs.readdirSync(root).filter(name => name.endsWith('.bak'))
+      expect(backups).toHaveLength(1)
+      expect(fs.readFileSync(path.join(root, backups[0]), 'utf8')).toBe(original)
+    } finally { f.adapter.dispose() }
+  })
+
+  it('recovers an oversized file across an interruption before the notice is saved', async () => {
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const file = path.join(root, 'xm-3.json')
+    const original = Buffer.alloc(32 * 1024 + 1, 0xff)
+    fs.writeFileSync(file, original)
+    const rename = fs.promises.rename
+    const interrupted = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (to === file) throw new Error('interrupted')
+      await rename(from, to)
+    })
+    try {
+      await expect(createBillingPaymentStore(root).read(mine)).rejects.toThrow('interrupted')
+    } finally { interrupted.mockRestore() }
+    const store = createBillingPaymentStore(root)
+    expect(await store.needsReview?.(mine)).toBe(true)
+    expect(await store.needsReview?.({ siteId: 'api', userId: 3 })).toBe(false)
+    const backup = fs.readdirSync(root).find(name => name.endsWith('.bak'))
+    expect(backup).toBeDefined()
+    expect(fs.readFileSync(path.join(root, backup!)).equals(original)).toBe(true)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + storedPaymentLifetimeMs + 1)
+    try {
+      expect(await store.needsReview?.(mine)).toBe(false)
+      await store.write(mine, [])
+      expect(fs.existsSync(file)).toBe(false)
+      expect(fs.readFileSync(path.join(root, backup!)).equals(original)).toBe(true)
+    } finally { clock.mockRestore() }
+  })
+
+  it('never replaces a receipt repaired while the damaged bytes were being saved', async () => {
+    const mine = { siteId: 'xm', userId: 3 } as const
+    const file = path.join(root, 'xm-3.json')
+    fs.writeFileSync(file, '{')
+    const repaired = JSON.stringify({ version: 1, payments: [payment] })
+    const rename = fs.promises.rename
+    const repair = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (String(to).endsWith('.bak')) fs.writeFileSync(file, repaired)
+    })
+    const store = createBillingPaymentStore(root)
+    try {
+      await expect(store.read(mine)).rejects.toThrow()
+    } finally { repair.mockRestore() }
+    expect(fs.readFileSync(file, 'utf8')).toBe(repaired)
+    expect(await store.read(mine)).toEqual([payment])
+  })
+
+  it('keeps accounts apart, removes empty files, and preserves damaged ones separately', async () => {
     const store = createBillingPaymentStore(path.join(root, 'payments'))
     const mine = { siteId: 'xm', userId: 3 } as const
     await store.write(mine, [payment])
     expect(await store.read(mine)).toEqual([payment])
     expect(await store.read({ siteId: 'xm', userId: 4 })).toEqual([])
     expect(await store.read({ siteId: 'api', userId: 3 })).toEqual([])
+    await store.write(mine, [])
+    expect(fs.readdirSync(path.join(root, 'payments'))).toEqual([])
     fs.writeFileSync(path.join(root, 'payments', 'xm-3.json'), '{')
     expect(await store.read(mine)).toEqual([])
     await store.write(mine, [])
-    expect(fs.readdirSync(path.join(root, 'payments'))).toEqual([])
+    const backup = fs.readdirSync(path.join(root, 'payments')).find(name => name.endsWith('.bak'))
+    expect(backup).toBeDefined()
+    expect(fs.readFileSync(path.join(root, 'payments', backup!), 'utf8')).toBe('{')
     await expect(store.read({ siteId: 'xm', userId: 0 })).rejects.toThrow()
   })
 

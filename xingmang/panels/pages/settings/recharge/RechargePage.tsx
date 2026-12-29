@@ -3,6 +3,7 @@ import { SettingsPage } from '../../../app/SettingsDialog'
 import { Button } from '../../../ui/controls'
 import { Icon } from '../../../ui/Icon'
 import { RecentOrders } from '../orders/OrderRow'
+import { PaymentReviewNotice } from '../orders/OrdersPage'
 import type { OrderRecord } from '../orders/orders-view'
 import { estimateTextWidth, MethodPicker, PayPanel, type BillRow } from '../purchase/PurchaseParts'
 import { useCountedAmount } from '../purchase/use-counted-amount'
@@ -25,6 +26,7 @@ export type RechargeData =
       methods: ReadonlyArray<TopupMethod>
       supportsCodes: boolean
       recentOrders: ReadonlyArray<OrderRecord>
+      paymentNeedsReview?: true
     }
 
 export interface RechargePageProps {
@@ -108,6 +110,7 @@ export function RechargePage(props: RechargePageProps) {
 
   return (
     <SettingsPage section="recharge" actions={supportsCodes && <Button onClick={props.onUseCode}><Icon name="ticket" size={16} />使用充值码</Button>}>
+      {data.paymentNeedsReview && <PaymentReviewNotice onShowOrders={props.onShowOrders} />}
       {methods.length === 0
         ? <EmptyRecords short title="暂时无法充值，请稍后再试"><Button onClick={props.onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
         : (
