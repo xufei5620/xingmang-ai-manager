@@ -466,7 +466,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
 
   async function writeCodexRelayDotenv(host: string | null, existingOnly = false): Promise<void> {
     try {
-      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, host, process.env, existingOnly))
+      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, host, process.env, existingOnly, platform))
     } catch (error) {
       // 写不进去不挡打开，跟以前一样跟着电脑里的代理走。
       runtimeLog?.log('warn', 'network', 'codex-relay-dotenv.failed', '没能让 Codex 直接连接星芒', { error: errorCodeOf(error) ?? 'unknown' })
@@ -694,6 +694,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           // 客户写在 ~/.zshrc 里的代理这里看不到，所以每次都问；脚本里才接到 NO_PROXY 后面。
           await toolDirectHosts(provider, null),
         )
+        if (provider === 'codex' && plan.noProxyHosts?.length) plan.codexRelayDotenv = true
         if (verifyProject) await verifyProject()
         await launchMacosTerminalForService(plan)
       } catch (error) {

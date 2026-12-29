@@ -10,6 +10,7 @@ import type { CommandSpec } from './command-runner'
 import {
   buildMacosAppendedPathLines,
   buildMacosClosedProxyGuard,
+  buildMacosRelayNoProxyLines,
   buildMacosTerminalScript,
   cleanupStaleTerminalDirectories,
   launchMacosTerminal,
@@ -377,6 +378,21 @@ describe('macOS terminal launcher', () => {
       launcherPath: '/tmp/launcher',
       env: { HOME: '/tmp/home', PATH: '/usr/bin' },
     })).toThrow('absolute')
+  })
+
+  it('only exports the dotenv suffix for Codex with a direct route', () => {
+    expect(buildMacosRelayNoProxyLines([], true)).toEqual([])
+    expect(buildMacosRelayNoProxyLines(['a.test']).join('\n')).not.toContain('XINGMANG_CODEX_SHELL_NO_PROXY')
+  })
+
+  it.runIf(zshAvailable)('keeps both login shell spellings in the Codex dotenv suffix without the relay', () => {
+    const lines = ['set -eu', ...buildMacosRelayNoProxyLines(['a.test'], true), 'print -rn -- "$XINGMANG_CODEX_SHELL_NO_PROXY"']
+    function suffix(env: Record<string, string>): string {
+      return execFileSync('/bin/zsh', ['-f'], { input: lines.join('\n'), env, encoding: 'utf8' })
+    }
+    expect(suffix({})).toBe('')
+    expect(suffix({ no_proxy: '*.lan' })).toBe(',*.lan')
+    expect(suffix({ NO_PROXY: 'corp.example', no_proxy: '10.0.0.0/8' })).toBe(',corp.example,10.0.0.0/8')
   })
 
   it.runIf(zshAvailable)('adds the direct hosts after what the login shell set, and leaves NO_PROXY alone without them', () => {
